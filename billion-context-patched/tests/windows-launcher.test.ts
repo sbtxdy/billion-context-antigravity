@@ -1,0 +1,645 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import {
+    copyFileSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    utimesSync,
+    writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PATCHED_DIR = path.resolve(TEST_DIR, "..");
+const REPO_ROOT = path.resolve(PATCHED_DIR, "..");
+
+const LAUNCH_PS1 = path.join(REPO_ROOT, "launch-antigravity.ps1");
+const STOP_PS1 = path.join(REPO_ROOT, "stop-bili-proxy.ps1");
+const LAUNCH_CMD = path.join(REPO_ROOT, "launch-antigravity.cmd");
+const STOP_CMD = path.join(REPO_ROOT, "stop-bili-proxy.cmd");
+const SILENT_VBS = path.join(REPO_ROOT, "launch-antigravity-silent.vbs");
+const DASHBOARD_CMD = path.join(REPO_ROOT, "open-bili-dashboard.cmd");
+const CONFIG_JSON = path.join(REPO_ROOT, "bili-antigravity.json");
+
+function hasExecutable(exe: string): boolean {
+    const r = spawnSync(exe, ["-NoProfile", "-Command", "exit 0"], {
+        encoding: "utf8",
+        timeout: 10_000,
+    });
+    return r.error === undefined && r.status === 0;
+}
+
+function availablePowerShells(): string[] {
+    if (process.platform !== "win32") return [];
+    return ["pwsh", "powershell.exe"].filter((exe) => hasExecutable(exe));
+}
+
+function preferredPowerShell(): string | null {
+    return availablePowerShells()[0] ?? null;
+}
+
+interface PsRunResult {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+}
+
+/** Async spawn keeps Node's event loop unblocked so local loopback HTTP mocks respond immediately. */
+function runPsFileAsync(
+    exe: string,
+    filePath: string,
+    args: string[] = [],
+    opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<PsRunResult> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(
+            exe,
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", filePath, ...args],
+            {
+                cwd: opts.cwd,
+                env: opts.env ?? process.env,
+                stdio: ["ignore", "pipe", "pipe"],
+            },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+        child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+
+        const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error(`${exe} timed out after ${opts.timeoutMs ?? 20_000}ms`));
+        }, opts.timeoutMs ?? 20_000);
+
+        child.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+        });
+        child.once("close", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+        });
+    });
+}
+
+async function runPsInlineAsync(
+    exe: string,
+    scriptContent: string,
+    opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<PsRunResult> {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-ps-run-"));
+    const scriptPath = path.join(tmpDir, "runner.ps1");
+    // UTF-8 BOM lets Windows PowerShell 5.1 parse non-ASCII literals reliably.
+    writeFileSync(scriptPath, `\uFEFF${scriptContent}`, "utf8");
+    try {
+        return await runPsFileAsync(exe, scriptPath, [], { cwd: opts.cwd ?? tmpDir, env: opts.env });
+    } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
+
+async function startMockLoopbackServer(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+): Promise<{ port: number; close: () => Promise<void> }> {
+    const server = http.createServer(handler);
+    await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    return {
+        port: addr.port,
+        close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+}
+
+function psQuote(s: string): string {
+    return `'${s.replace(/'/g, "''")}'`;
+}
+
+test("root Windows launcher entry scripts and isolation invariants hold", () => {
+    for (const file of [LAUNCH_PS1, STOP_PS1, LAUNCH_CMD, STOP_CMD, SILENT_VBS, DASHBOARD_CMD, CONFIG_JSON]) {
+        assert.ok(existsSync(file), `Expected root launcher file to exist: ${path.basename(file)}`);
+    }
+
+    const launchCmd = readFileSync(LAUNCH_CMD, "utf8");
+    assert.match(launchCmd, /chcp 65001/i);
+    assert.match(launchCmd, /where pwsh/i);
+    assert.match(launchCmd, /launch-antigravity\.ps1/);
+    assert.match(launchCmd, /%\*/);
+
+    const stopCmd = readFileSync(STOP_CMD, "utf8");
+    assert.match(stopCmd, /chcp 65001/i);
+    assert.match(stopCmd, /where pwsh/i);
+    assert.match(stopCmd, /stop-bili-proxy\.ps1/);
+    assert.match(stopCmd, /%\*/);
+
+    const silentVbs = readFileSync(SILENT_VBS, "utf8");
+    assert.match(silentVbs, /pwsh\.exe/i);
+    assert.match(silentVbs, /powershell\.exe/i);
+    assert.match(silentVbs, /-WindowStyle Hidden/i);
+    assert.match(silentVbs, /-Gui/);
+    assert.match(silentVbs, /launch-antigravity\.ps1/);
+
+    const dashCmd = readFileSync(DASHBOARD_CMD, "utf8");
+    assert.match(dashCmd, /http:\/\/127\.0\.0\.1:8787\/__bili\//);
+
+    const launchPs1 = readFileSync(LAUNCH_PS1, "utf8");
+    const stopPs1 = readFileSync(STOP_PS1, "utf8");
+
+    // Process-scoped isolation: never mutate Windows user/machine environment or bind 0.0.0.0
+    for (const [name, content] of [
+        ["launch-antigravity.ps1", launchPs1],
+        ["stop-bili-proxy.ps1", stopPs1],
+        ["launch-antigravity.cmd", launchCmd],
+        ["stop-bili-proxy.cmd", stopCmd],
+        ["launch-antigravity-silent.vbs", silentVbs],
+    ] as const) {
+        assert.doesNotMatch(content, /\bsetx\b/i, `${name} must not call setx`);
+        assert.doesNotMatch(content, /SetEnvironmentVariable/i, `${name} must not mutate global env`);
+        assert.doesNotMatch(content, /HKCU:\\Environment|HKLM:\\/i, `${name} must not modify registry env`);
+        assert.doesNotMatch(content, /0\.0\.0\.0/, `${name} must stay loopback-only`);
+    }
+
+    assert.match(launchPs1, /\$agyPsi\.Environment\['CLOUD_CODE_URL'\]\s*=\s*\$CloudCodeUrl/);
+    assert.match(launchPs1, /--no-auto-update/);
+    assert.match(launchPs1, /\$psi\.Environment\['ACP_AUTO_UPDATE'\]\s*=\s*'0'/);
+    assert.match(launchPs1, /\$psi\.Environment\['BILI_AUTO_UPDATE'\]\s*=\s*'0'/);
+    assert.match(stopPs1, /\/__bili\/shutdown/);
+});
+
+test("bili-antigravity.json enforces loopback, redaction, error exemption, and safe snip watermarks", () => {
+    const raw = JSON.parse(readFileSync(CONFIG_JSON, "utf8")) as Record<string, any>;
+
+    assert.equal(raw.host, "127.0.0.1");
+    assert.equal(typeof raw.port, "number");
+    assert.ok(raw.port >= 1024 && raw.port <= 65535);
+    assert.equal(raw.autoUpdate, false);
+    assert.equal(raw.logFile, "../bili.log");
+
+    assert.equal(raw.compress?.ccr?.enabled, true);
+    assert.equal(raw.compress?.ccr?.exemptErrors, true);
+    assert.equal(raw.compress?.ccr?.previewMode, "structured");
+    assert.equal(raw.compress?.ingestClean?.redactSecrets, true);
+    assert.equal(raw.compress?.compressAudit?.redactSecrets, true);
+
+    const agyProvider = raw.providers?.["https://daily-cloudcode-pa.googleapis.com"];
+    assert.ok(agyProvider, "Antigravity provider block must exist");
+    const emergencyPct = Number.parseFloat(String(agyProvider.compress?.emergencyThresholdPercent ?? ""));
+    const snipTrigger = Number(agyProvider.compress?.batchPrune?.snipTriggerRatio);
+    const snipTarget = Number(agyProvider.compress?.batchPrune?.snipTargetRatio);
+    assert.equal(agyProvider.compress?.batchPrune?.idleColdMinutes, 0);
+    assert.ok(Number.isFinite(emergencyPct) && emergencyPct > 0);
+    assert.ok(snipTarget > 0 && snipTarget < snipTrigger, "snipTargetRatio must be below snipTriggerRatio");
+    assert.ok(snipTrigger * 100 < emergencyPct, "lossless snip must trigger before hard emergency threshold");
+});
+
+test("PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines", async (t) => {
+    const shells = availablePowerShells();
+    if (process.platform !== "win32") {
+        t.skip("Windows PowerShell syntax parse requires win32");
+        return;
+    }
+    assert.ok(shells.length > 0, "Expected at least one PowerShell engine (pwsh or powershell.exe) on Windows");
+
+    for (const exe of shells) {
+        const script = `
+$files = @(${psQuote(LAUNCH_PS1)}, ${psQuote(STOP_PS1)})
+foreach ($f in $files) {
+    $tokens = $null
+    $errs = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errs)
+    if ($errs -and $errs.Count -gt 0) {
+        $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+        Write-Error "Parse failed ($f): $msg"
+        exit 1
+    }
+}
+Write-Output "PARSE_OK"
+`;
+        const res = await runPsInlineAsync(exe, script);
+        assert.equal(res.status, 0, `${exe} failed to parse root .ps1 scripts: ${res.stderr || res.stdout}`);
+        assert.match(res.stdout, /PARSE_OK/);
+    }
+});
+
+test("launch-antigravity.ps1 helper functions validate health probe, BOM PID parsing, and staleness detection", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    let healthStatus = 200;
+    const srv = await startMockLoopbackServer((req, res) => {
+        if (req.url === "/__bili/health") {
+            res.writeHead(healthStatus, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: healthStatus === 200 }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-launch-helpers-"));
+    try {
+        const pidFile = path.join(tmpDir, "bili-proxy.pid");
+        const entryJs = path.join(tmpDir, "dist", "index.js");
+        const cfgFile = path.join(tmpDir, "bili-antigravity.json");
+        mkdirSync(path.dirname(entryJs), { recursive: true });
+        writeFileSync(entryJs, "// stub\n", "utf8");
+        writeFileSync(cfgFile, "{}\n", "utf8");
+
+        const nowMs = Date.now();
+        const tOld = new Date(nowMs - 120_000);
+        const tFuture = new Date(nowMs + 120_000);
+        // entryJs older than current PowerShell process, cfgFile newer than current process
+        utimesSync(entryJs, tOld, tOld);
+        utimesSync(cfgFile, tFuture, tFuture);
+
+        // BOM-prefixed PID must parse cleanly
+        writeFileSync(pidFile, "\uFEFF43210\n", "utf8");
+
+        const psCode = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
+$fnAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-ProxyHealthy','Get-PidFromFile','Get-ProxyStaleReasons') }, $true)
+foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
+
+$HealthUrl = "http://127.0.0.1:${srv.port}/__bili/health"
+$PidFile = ${psQuote(pidFile)}
+$EntryJs = ${psQuote(entryJs)}
+$ConfigFile = ${psQuote(cfgFile)}
+
+$healthy200 = Test-ProxyHealthy
+$bomPid = Get-PidFromFile
+
+[System.IO.File]::WriteAllText($PidFile, "not-a-pid", [System.Text.UTF8Encoding]::new($false))
+$badPid = Get-PidFromFile
+
+$curProc = [System.Diagnostics.Process]::GetCurrentProcess()
+$staleReasons = @(Get-ProxyStaleReasons -ProxyProcess $curProc)
+
+[System.IO.File]::SetLastWriteTimeUtc($ConfigFile, $curProc.StartTime.ToUniversalTime().AddMinutes(-5))
+$freshReasons = @(Get-ProxyStaleReasons -ProxyProcess $curProc)
+
+[PSCustomObject]@{
+    healthy200 = $healthy200
+    bomPid = $bomPid
+    badPid = $badPid
+    staleReasons = $staleReasons
+    freshReasons = $freshReasons
+} | ConvertTo-Json -Compress
+`;
+        const res = await runPsInlineAsync(exe, psCode);
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+        const parsed = JSON.parse(res.stdout.trim());
+        assert.equal(parsed.healthy200, true);
+        assert.equal(parsed.bomPid, 43210);
+        assert.equal(parsed.badPid, null);
+        assert.deepEqual(parsed.staleReasons, ["bili-antigravity.json"]);
+        assert.deepEqual(parsed.freshReasons, []);
+
+        // Confirm 503 health returns false
+        healthStatus = 503;
+        const psUnhealthy = `
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ProxyHealthy' }, $true)
+Invoke-Expression $fn.Extent.Text
+$HealthUrl = "http://127.0.0.1:${srv.port}/__bili/health"
+if (Test-ProxyHealthy) { Write-Output "TRUE" } else { Write-Output "FALSE" }
+`;
+        const res503 = await runPsInlineAsync(exe, psUnhealthy);
+        assert.equal(res503.status, 0, res503.stderr);
+        assert.equal(res503.stdout.trim(), "FALSE");
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("stop-bili-proxy.ps1 prefers graceful /__bili/shutdown and cleans PID without force-killing", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-stop-graceful-"));
+    const stateFile = path.join(tmpDir, "alive.flag");
+    const killedLog = path.join(tmpDir, "killed.log");
+    writeFileSync(stateFile, "1", "utf8");
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+    writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99101\n", "utf8");
+
+    let shutdownPostCount = 0;
+    const srv = await startMockLoopbackServer((req, res) => {
+        if (req.method === "POST" && req.url === "/__bili/shutdown") {
+            shutdownPostCount++;
+            writeFileSync(stateFile, "0", "utf8");
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    try {
+        // Use $global: inside the ephemeral child PowerShell process so shadowed cmdlets
+        // resolve mock state regardless of which nested script calls them.
+        const wrapper = `
+$global:MockStateFile = ${psQuote(stateFile)}
+$global:MockKilledLog = ${psQuote(killedLog)}
+function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) }
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
+        if ($Id -contains 99101) {
+            return [PSCustomObject]@{ Id = 99101; ProcessName = 'node' }
+        }
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
+        return @([PSCustomObject]@{ ProcessId = 99101; CommandLine = 'node C:\\sandbox\\billion-context-patched\\dist\\index.js start' })
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
+        return @([PSCustomObject]@{ OwningProcess = 99101 })
+    }
+    return @()
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockKilledLog -Value ($Id -join ',')
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${srv.port}
+`;
+        const res = await runPsInlineAsync(exe, wrapper, { cwd: tmpDir });
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+        assert.equal(shutdownPostCount, 1, "Must call POST /__bili/shutdown once");
+        assert.equal(existsSync(killedLog), false, "Graceful shutdown must not call Stop-Process -Force");
+        assert.equal(existsSync(path.join(tmpDir, "bili-proxy.pid")), false, "PID file must be removed");
+        assert.match(res.stdout, /\[OK\]/);
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("stop-bili-proxy.ps1 fallback force-stop targets only matching bili node processes", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-stop-fallback-"));
+    const killedLog = path.join(tmpDir, "killed.log");
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+    writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99201\n", "utf8");
+
+    const srv = await startMockLoopbackServer((_req, res) => {
+        res.writeHead(500);
+        res.end("stuck");
+    });
+
+    try {
+        const wrapper = `
+$global:MockAlive = @{ 99201 = $true; 99202 = $true; 99203 = $true; 99204 = $true; 99205 = $true }
+$global:MockKilledLog = ${psQuote(killedLog)}
+function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) }
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    $meta = @{
+        99201 = 'node'
+        99202 = 'node'
+        99203 = 'node'
+        99204 = 'Antigravity'
+        99205 = 'node'
+    }
+    $out = @()
+    foreach ($one in $Id) {
+        if ($global:MockAlive[$one] -and $meta.ContainsKey($one)) {
+            $out += [PSCustomObject]@{ Id = $one; ProcessName = $meta[$one] }
+        }
+    }
+    return $out
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    $all = @(
+        [PSCustomObject]@{ ProcessId = 99201; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' },
+        [PSCustomObject]@{ ProcessId = 99202; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start --port 8787' },
+        [PSCustomObject]@{ ProcessId = 99203; CommandLine = 'node C:\\other-app\\vite.js' },
+        [PSCustomObject]@{ ProcessId = 99205; CommandLine = 'node C:\\unrelated\\dev-server.js' }
+    )
+    return @($all | Where-Object { $global:MockAlive[$_.ProcessId] })
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    $out = @()
+    foreach ($pidCandidate in @(99201, 99204, 99205)) {
+        if ($global:MockAlive[$pidCandidate]) {
+            $out += [PSCustomObject]@{ OwningProcess = $pidCandidate }
+        }
+    }
+    return $out
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    foreach ($one in $Id) {
+        $global:MockAlive[$one] = $false
+        Add-Content -Path $global:MockKilledLog -Value "$one"
+    }
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${srv.port}
+`;
+        const res = await runPsInlineAsync(exe, wrapper, { cwd: tmpDir });
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+        assert.ok(existsSync(killedLog), `Expected fallback force-stop log; stdout=${res.stdout} stderr=${res.stderr}`);
+        const killed = readFileSync(killedLog, "utf8")
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .sort();
+        assert.deepEqual(
+            killed,
+            ["99201", "99202"],
+            "Must force-stop only bili node PIDs, never unrelated node or Antigravity",
+        );
+        assert.equal(existsSync(path.join(tmpDir, "bili-proxy.pid")), false, "PID file must be cleaned up");
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("launch-antigravity.ps1 fails fast on missing artifacts and protects live proxy when user declines restart", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-launch-sandbox-"));
+    const fakeLocalAppData = path.join(tmpDir, "LocalAppData");
+    const fakeAgyDir = path.join(fakeLocalAppData, "Programs", "antigravity");
+    const fakeAgyExe = path.join(fakeAgyDir, "Antigravity.exe");
+    const fakeEntryJs = path.join(tmpDir, "billion-context-patched", "dist", "index.js");
+    const fakeConfig = path.join(tmpDir, "bili-antigravity.json");
+    const sandboxLaunch = path.join(tmpDir, "launch-antigravity.ps1");
+    copyFileSync(LAUNCH_PS1, sandboxLaunch);
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+
+    let shutdownCalls = 0;
+    const srv = await startMockLoopbackServer((req, res) => {
+        if (req.url === "/__bili/health") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+        if (req.url === "/__bili/shutdown") {
+            shutdownCalls++;
+            res.writeHead(200);
+            res.end();
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    try {
+        const env = { ...process.env, LOCALAPPDATA: fakeLocalAppData };
+
+        // 1. Missing dist/index.js must fail fast with non-zero exit
+        const missingBuild = await runPsFileAsync(
+            exe,
+            sandboxLaunch,
+            ["-ProxyOnly", "-Port", String(srv.port)],
+            { cwd: tmpDir, env },
+        );
+        assert.notEqual(missingBuild.status, 0, "Missing dist/index.js must exit non-zero");
+        assert.match(missingBuild.stdout + missingBuild.stderr, /npm run build/);
+
+        // Create dist/index.js and config, but omit Antigravity.exe
+        mkdirSync(path.dirname(fakeEntryJs), { recursive: true });
+        writeFileSync(fakeEntryJs, "// stub\n", "utf8");
+        writeFileSync(fakeConfig, "{}\n", "utf8");
+
+        // 2. Missing Antigravity.exe without -ProxyOnly must fail fast
+        const missingExe = await runPsFileAsync(
+            exe,
+            sandboxLaunch,
+            ["-Port", String(srv.port)],
+            { cwd: tmpDir, env },
+        );
+        assert.notEqual(missingExe.status, 0, "Missing Antigravity.exe must exit non-zero");
+        assert.match(missingExe.stdout + missingExe.stderr, /Antigravity\.exe/);
+
+        // 3. Running Antigravity + user answers 'n' must exit 0 without touching running proxy
+        mkdirSync(fakeAgyDir, { recursive: true });
+        writeFileSync(fakeAgyExe, "stub", "utf8");
+
+        const stopCalledLog = path.join(tmpDir, "stop-called.log");
+        const declineScript = `
+$global:MockStopLog = ${psQuote(stopCalledLog)}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Name -contains 'Antigravity') {
+        return @([PSCustomObject]@{ Id = 88801; ProcessName = 'Antigravity' })
+    }
+    if ($Id -contains 88802) {
+        return [System.Diagnostics.Process]::GetProcessById(${process.pid})
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @([PSCustomObject]@{ OwningProcess = 88802 })
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockStopLog -Value "STOP"
+}
+function Read-Host { param([string]$Prompt) return 'n' }
+
+& ${psQuote(sandboxLaunch)} -Port ${srv.port}
+`;
+        const declined = await runPsInlineAsync(exe, declineScript, { cwd: tmpDir, env });
+        assert.equal(declined.status, 0, declined.stderr || declined.stdout);
+        assert.match(declined.stdout, /\[CANCEL\]/);
+        assert.equal(existsSync(stopCalledLog), false, "Declining restart must not stop any process");
+        assert.equal(shutdownCalls, 0, "Declining restart must not shut down the running proxy");
+
+        // 4. -ProxyOnly when proxy is healthy & stale while Antigravity is running must NOT kill live proxy
+        const futureDate = new Date(Date.now() + 120_000);
+        utimesSync(fakeEntryJs, futureDate, futureDate);
+        const proxyOnlyKeep = `
+$global:MockStopLog = ${psQuote(stopCalledLog)}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Name -contains 'Antigravity') {
+        return @([PSCustomObject]@{ Id = 88801; ProcessName = 'Antigravity' })
+    }
+    if ($Id -contains 88802) {
+        return [System.Diagnostics.Process]::GetProcessById(${process.pid})
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @([PSCustomObject]@{ OwningProcess = 88802 })
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockStopLog -Value "STOP"
+}
+
+& ${psQuote(sandboxLaunch)} -ProxyOnly -Port ${srv.port}
+`;
+        const kept = await runPsInlineAsync(exe, proxyOnlyKeep, { cwd: tmpDir, env });
+        assert.equal(kept.status, 0, kept.stderr || kept.stdout);
+        assert.match(kept.stdout, /\[WARN\]/);
+        assert.match(kept.stdout, /\[DONE\]/);
+        assert.equal(existsSync(stopCalledLog), false, "-ProxyOnly must not kill a live proxy while Antigravity is running");
+        assert.equal(shutdownCalls, 0, "-ProxyOnly without -RestartProxy must keep serving proxy alive");
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
