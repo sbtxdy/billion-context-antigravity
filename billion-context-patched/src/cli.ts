@@ -1,53 +1,12 @@
 #!/usr/bin/env node
 /**
- * `bili` — billion-context proxy CLI.
- *
- * Usage:
- *   bili                          start the proxy (default command)
- *   bili start                    start the proxy (explicit)
- *   bili start --port 9000        override listen port
- *   bili start --host 0.0.0.0     override listen host
- *   bili start --debug            verbose logging
- *   bili start -c NAME            named config: <configDir>/NAME.json
- *                                  (NAME "billion-context" = the default file;
- *                                  per-model test configs need no env vars)
- *   bili start --config FILE      path to config file (default: XDG)
- *   bili start --passthrough      forward without compression
- *   bili pi/codex/claude/omp [args]   start a proxy + launch a client via cert-MITM
- *   bili -i pi                     launch pi on the IN-PROCESS engine (≡ bili pi-inline)
- *   bili -s pi                     force the proxy posture: spawn/attach, never inline
- *   bili export [id] [--full]     export a persisted session as a handoff doc
- *                                  (--jsonl: deterministic JSONL dump #2671)
- *   bili acp-cache diff <dir>     attribute cache breaks from ACP_DUMP_BODY dumps
- *   bili sessions ls|rm|archive|restore [id]   manage persisted sessions
- *   bili storage gc [--days N]    run the storage sweep now (--dry-run plans only)
- *   bili storage backup [--keep N]             consistent index.db snapshot (+retention)
- *   bili storage repair [--from <backup.db>]   restore from backup / salvage no-backup
- *   bili pack install <spec>      install a custom compress prompt pack from npm (#5319)
- *   bili test pi                  non-polluting pi smoke test
- *   bili --version
- *   bili --help
- *
- * Flags override values from the config file / env. See README §Configuration
- * for the full config-file schema (which also supports `debug`, `port`, etc.
- * — flags are just convenient overrides).
+ * `bili` — billion-context proxy CLI (Antigravity Edition).
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
-import { startServer, restartForceCloseOf } from "./server.js";
-import { serveStartupFailurePage } from "./startup-failure-page.js";
+import { startServer } from "./server.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
 import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
-import { log as loggerLog } from "./logger.js";
-import { createAutoRestartHandler } from "./restart.js";
-import { checkForUpdate, forceInstallVersion, findInstallDir, readDiskVersion, startAutoUpdate } from "./update.js";
-import { clearPin, formatPinUntil, parsePinDuration, resolvePinState, writePin } from "./update-pin.js";
-import { DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
-import { registerUpdateActions } from "./server/update-actions.js";
-import { startAdvisoryWatcher, getAdvisoryState, advisoryDeferring, advisoryBlocksVersion, advisoryAwaitingFirstCheck } from "./advisory.js";
-import { startReleaseNotesWatcher } from "./update-notes.js";
-import { startRemoteNoticesWatcher } from "./remote-notices.js";
-import { hydrateNoticeReceipts } from "./notice-store.js";
 import { hydrateResignPending } from "./apig-resign.js";
 import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
@@ -55,208 +14,40 @@ import { resolveProxy } from "./upstream-proxy.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
 import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
-import { installPackFromNpm, removePackFile } from "./pack-install.js";
-import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
-import { VERSION, PACKAGE_NAME, BUILD_COMMIT } from "./version.js";
+import { VERSION, BUILD_COMMIT } from "./version.js";
 
-const HELP = `bili ${VERSION} — billion-context proxy
+const HELP = `bili ${VERSION} — billion-context proxy (Antigravity)
 
 Usage:
   bili [start] [options]           start the proxy (default: reads ${defaultConfigFile()})
-  bili pi [opts --] [args]         start a proxy + launch pi against it (cert-MITM)
-  bili pi-test [opts --] [args]    like bili pi but injects --no-extensions (clean test)
-  bili pi-inline [opts --] [args]  launch pi on the in-process engine — no proxy at all (BILI_PI_INLINE)
-  bili opencode-inline [opts --] [args]  launch opencode on the in-process engine — no proxy at all (BILI_OPENCODE_INLINE)
-  bili codex [opts --] [args]      start a proxy + launch codex against it (cert-MITM)
-  bili claude [opts --] [args]     start a proxy + launch claude against it (cert-MITM)
-  bili omp [opts --] [args]        start a proxy + launch omp against it (cert-MITM)
-  bili opencode [opts --] [args]   start a proxy + launch opencode against it (cert-MITM)
-  bili hermes [opts --] [args]     start a proxy + launch hermes-agent against it (/bili/ rewrite)
-  bili dsh [opts --] [args]        start a proxy + launch deepseek-harness against it (/bili/ rewrite)
-  bili codebuddy [opts --] [args]  start a proxy + launch codebuddy against it (/bili/ rewrite)
-  bili qoder [opts --] [args]      start a proxy + launch qoder against it (cert-MITM)
-  bili trae [opts --] [args]       start a proxy + launch Trae CLI against it (cert-MITM)
-  bili jcode [opts --] [args]      start a proxy + launch jcode against it (cert-MITM)
-  bili kimi [opts --] [args]       start a proxy + launch Kimi Code against it (cert-MITM)
-  bili gemini [opts --] [args]     start a proxy + launch Gemini CLI against it (GOOGLE_GEMINI_BASE_URL /bili/ rewrite)
-  bili iflow [opts --] [args]      start a proxy + launch iFlow CLI against it (IFLOW_BASE_URL /bili/ rewrite)
-  bili qwen [opts --] [args]       start a proxy + launch Qwen Code against it (cert-MITM)
-  bili antigravity [opts --] [args] start a proxy + launch Antigravity CLI (agy) against it (CLOUD_CODE_URL /bili/ rewrite)
-  bili mcode [opts --] [args]      start a proxy + launch MiniMax Code against it (cert-MITM)
-  bili aider [opts --] [args]      start a proxy + launch aider against it (cert-MITM)
-  bili copilot [opts --] [args]    start a proxy + launch Copilot CLI against it (cert-MITM)
-  bili kiro [opts --] [args]       start a proxy + launch Kiro CLI (kiro-cli) against it (cert-MITM)
-  bili amp [opts --] [args]        start a proxy + launch Amp against it (cert-MITM)
-  bili crush [opts --] [args]      start a proxy + launch Crush against it (cert-MITM)
-  bili zed [opts --] [args]        start a proxy + launch the Zed editor against it (cert-MITM)
-  bili goose [opts --] [args]      start a proxy + launch Goose against it (base-URL redirect)
-  bili test pi                     non-polluting pi smoke test through the proxy
   bili export [session] [--full]   list sessions / export one as a Markdown handoff
-                                    (--full includes original messages; --output FILE;
-                                    --jsonl renders a deterministic JSONL dump from the
-                                    unified tables, falling back to the legacy tail)
-  bili sessions ls                  list persisted sessions: id, label, size (decoded
-                                    bytes), last-updated, storage status (active/archived)
-  bili sessions rm <id>             delete one session outright — files + index.db rows,
-                                    shared-content refs released; VACUUMs afterwards
-                                    (--no-vacuum skips the shrink)
-  bili sessions archive <id>        move one session out of index.db into the single
-                                    append-only archive log (rows swept, restorable)
-   bili sessions restore <id>        bring an archived session back into index.db
-   bili sessions foreign-blocks      list fold blocks whose covered messages never
-                                     belonged to their session's transcript (dry-run;
-                                     --apply reversibly archives them, --restore
-                                     <sid>:<bid> brings one back). Catches legacy
-                                     cross-session fold blocks that linger after upgrade
-   bili storage gc                   run the storage sweep now (#3911): archive sessions
-                                    older than storage.archiveAfterDays (default 365),
-                                    release unreferenced content, shrink index.db
-                                    (--days N overrides the age; --vacuum full|incremental;
-                                    prints the sweep plan first, --dry-run stops there)
-  bili storage backup               online-consistent index.db snapshot into <sessions>/backups/
-                                    (VACUUM INTO; verified with quick_check; --keep N retention,
-                                    default 3) — safe while the proxy runs
-  bili storage repair [--from f.db] restore a proven index.db from a backup (verified,
-                                    broken file quarantined in place), or WITHOUT --from
-                                    salvage the corrupt file row-by-row into a fresh schema
-                                    (requires the proxy stopped)
-  bili pack install <npm-spec>     npm-install a custom compress prompt pack
-  bili pack list / remove <name>   list resolvable packs / delete a local pack file
-                                   (--project targets ./.billion-context/packs/ instead;
-                                    install also accepts --force to replace an existing pack)
-  bili acp-cache diff <dir>        offline prefix-diff attribution over ACP_DUMP_BODY
-                                   dumps: pairs adjacent requests per session and classifies
-                                   each (pure-append / mid-stream-rewrite / prefix-stable-miss);
-                                   --json machine output, --log FILE correlates [acp-usage]
-                                   lines (default <dir>/bili.log), --no-log skips, --session SID filters
-  bili update [version] [--force]  check for & install a newer version now — or
-                                   install an EXACT published version (master temp
-                                   builds included); an explicit install clears a
-                                   pin; --force reinstalls even the exact version
-                                   you are already on (repair a broken install)
-  bili pin [duration]              hold the installed version: auto-upgrade keeps
-                                   checking & reporting but never installs; duration
-                                   1h/12h/1d/7d/forever (default forever); no arg =
-                                   show pin status
-  bili unpin                       release the pin now (same as: bili pin --clear)
-  bili install [ref] [duration]    install from a git ref (branch/tag/PR number/PR
-                                   URL, e.g. bili install 7738), built from source;
-                                   auto-pins the result (default ${DEFAULT_INSTALL_PIN_DURATION}) so
-                                   auto-upgrade stays check-only; --force rebuilds even
-                                   when that ref is already installed — bili install
-                                   status shows what is installed from where
-  bili doctor                      audit every install lane: versions, owners,
-                                    freshness vs registry, running proxy processes
-                                    (read-only; --json for machine-readable output);
-                                    --fix converges drifted dsh-profile ledgers
-                                    (manifest/lockfile/copy) to the on-disk copy
-                                    and prints every change it makes
-  bili plugin install <agent>      install the thin plugin into a host (pi/omp/
-                                    claude/codex/opencode/dsh/kimi; original backed up once)
-                                    --with-mcp (opencode only) also adds the mcp.bili
-                                    MCP face; default is the native plugin tools only
-  bili plugin remove <agent>       remove it again
-  bili plugin update [agent]      update each lane's bili presence through its
-                                    own owner (#991): reference lanes follow the
-                                    global install, dsh bundles refresh through
-                                    dsh's channel, host-owned copies are pointed
-                                    at their host's updater — never overwritten
-  bili plugin list                 show install status + installed (on-disk) version for every host
-  bili mcp                         run the bili MCP server standalone (stdio)
-  bili plugin-register <id>        pre-bind a conversation to the plugin mode
-                                    (--origin URL, --agent name)
+  bili sessions ls|rm|archive|restore|foreign-blocks [id]
+  bili storage gc|backup|repair    manage local SQLite session storage
+  bili acp-cache diff <dir>        offline prefix-diff attribution over ACP_DUMP_BODY dumps
   bili --version                   print version
   bili --help                      show this help
 
-Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili hermes / bili dsh / bili codebuddy / bili qoder / bili trae / bili jcode / bili kimi / bili gemini / bili iflow / bili qwen / bili antigravity / bili mcode / bili aider / bili copilot / bili amp / bili crush / bili zed / bili goose / bili kiro):
-  Brings up a proxy on an independent port (a fresh instance every launch), then runs the client pointed at it via HTTPS_PROXY + the proxy's
-  MITM CA — no config-file edits. Discovered HTTPS upstream domains are
-  auto-whitelisted for MITM so the proxy TLS-terminates exactly the hosts the
-  client uses; HTTP / localhost providers go direct. pi/claude/qoder trust the CA
-  via NODE_EXTRA_CA_CERTS, codex/trae/jcode/aider/copilot/amp/crush/zed via SSL_CERT_FILE, kiro via both
-  (aider also REQUESTS_CA_BUNDLE). Goose trusts neither (rustls), so it is redirected per-endpoint instead. Proxy killed on client exit.
-  bili flags (-F, --mitm-domain, --port, ...) must precede the client name;
-  everything after the client name is passed through to the client.
-    bili pi                               # launch pi through the proxy
-    bili pi -- print "hi"                 # args after the client are passed through
-    bili pi-test                          # pi through the proxy with extensions off (proxy owns compression)
-    bili pi-inline                        # pi with the in-process engine — no proxy, no MITM certs
-    bili opencode-inline                  # opencode with the in-process engine — no proxy, no MITM certs
-    bili codex                            # launch codex through the proxy
-    bili claude                           # launch claude through the proxy
-    bili omp                              # launch omp through the proxy (pi-based; /bili/ rewrite)
-    bili hermes                           # launch hermes-agent through the proxy (/bili/ rewrite of ~/.hermes/config.yaml)
-    bili dsh --profile web "task"         # launch deepseek-harness through the proxy (/bili/ rewrite of ~/.dsh/settings.yaml)
-    bili codebuddy                        # launch codebuddy through the proxy (CODEBUDDY_BASE_URL /bili/ rewrite)
-    bili qoder                            # launch qoder through the proxy (cert-MITM; model endpoint is hardcoded https, so no /bili/ rewrite)
-    bili trae                             # launch Trae CLI through the proxy (cert-MITM; model host via TRAE_CLI_API_HOST or --mitm-domain)
-    bili jcode                            # launch jcode through the proxy (cert-MITM; zai leg whitelisted by default)
-    bili kimi                             # launch Kimi Code through the proxy (cert-MITM; provider/model hosts from ~/.kimi-code/config.toml or the managed OAuth endpoints)
-    bili gemini                           # launch Gemini CLI through the proxy (GOOGLE_GEMINI_BASE_URL /bili/ rewrite; API-key & gateway auth)
-    bili iflow                            # launch iFlow CLI through the proxy (IFLOW_BASE_URL /bili/ rewrite of apis.iflow.cn/v1)
-    bili qwen                             # launch Qwen Code through the proxy (cert-MITM; DashScope/Qwen gateways whitelisted by default, custom relays via --mitm-domain)
-    bili antigravity                      # launch Antigravity CLI (agy) through the proxy (CLOUD_CODE_URL /bili/ rewrite of daily-cloudcode-pa.googleapis.com — real default upstream, #3129)
-    bili mcode                            # launch MiniMax Code through the proxy (cert-MITM; provider hosts from ~/.minimax*/config.yaml or the official agent.minimax.* endpoints)
-    bili aider                            # launch aider through the proxy (cert-MITM; endpoint from OPENAI_API_BASE/--openai-api-base/.aider.conf.yml or api.openai.com+api.anthropic.com by default)
-    bili copilot                          # launch Copilot CLI through the proxy (cert-MITM; api.githubcopilot.com + plan subdomains whitelisted by default)
-    bili kiro                             # launch Kiro CLI through the proxy (cert-MITM; runtime.<region>.kiro.dev model gateways whitelisted; developer/system roles re-voiced as user)
-    bili amp                              # launch Amp through the proxy (cert-MITM; ampcode.com whitelisted by default)
-    bili crush                            # launch Crush through the proxy (cert-MITM; api.anthropic.com/api.openai.com/openrouter.ai + crush.json base_urls whitelisted)
-    bili zed                              # launch the Zed editor through the proxy (cert-MITM; built-in provider hosts + settings.json api_urls whitelisted; Linux TLS env)
-    bili goose                            # launch Goose through the proxy (openai/anthropic legs via *_HOST envs, custom providers via a regenerated config overlay — real config untouched)
-    bili test pi                          # quick end-to-end check of the pi path
-    bili --mitm-domain api.foo.com pi     # add a domain to the MITM whitelist (flags precede the client)
-    bili -F http://127.0.0.1:7897 codex   # route bili's upstream through a proxy (gost-style -F)
-
 Options (override config file / env):
-  -i, --inline                     run the client's compression IN-PROCESS (pi/opencode;
-                                   same as "bili pi-inline"; must precede the client name)
-  -s, --server                     force the proxy posture — spawn/attach, never inline
-                                   (pi/opencode; overrides an inherited BILI_PI_INLINE=1)
-  -F <url>                         upstream proxy to forward through (gost-style;
-                                   http://host:port; must precede the client name)
-  --port <N>                       listen port (start: 8787; launcher default: random free port)
+  -F <url>                         upstream proxy to forward through (http://host:port)
+  --port <N>                       listen port (default 8787)
   --host <ADDR>                    listen host (default 127.0.0.1)
-  --mitm-domain <domain>           extra MITM domain (repeatable; launcher only)
-  -c, --config <NAME|FILE>         config to use (default: XDG location); a bare NAME
-                                   selects <configDir>/NAME.json ("billion-context"
-                                   = billion-context.json), so per-model test configs
-                                   need no BILI_CONFIG_FILE env
+  -c, --config <NAME|FILE>         config to use (default: XDG location)
   --debug                          verbose logging
   --passthrough                    forward without compression
   --no-passthrough                 force compression on (overrides config)
-  --no-auto-update                 disable background self-update this run
-  --auto-restart-on-update         self-restart when a newer version is already installed on disk (default off)
-
-Config: ${defaultConfigFile()}
-  Set port/host/debug/providers/compress/autoUpdate there. See README §Configuration.
-  Env vars (ACP_*, BILI_*) also work and override the file; CLI flags win.
+  --no-auto-update                 accepted for compatibility (auto-update is always off)
 
 Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "update" | "pin" | "unpin" | "install" | "help" | "version" | "export" | "acp-cache" | "sessions" | "storage" | "pack";
+    command: "start" | "help" | "version" | "export" | "acp-cache" | "sessions" | "storage";
     overrides: Record<string, string | undefined>;
-    updateVersion?: string;
-    /** --force on `update`: reinstall even when the exact version is already on disk. */
-    updateForce?: boolean;
-    pinDuration?: string;
-    pinClear?: boolean;
-    installRef?: string;
-    installDuration?: string;
-    installStatusCmd?: boolean;
-    /** --force on `install`: rebuild even when ref@sha is already installed. */
-    installForce?: boolean;
     exportSelector?: string;
     exportOutput?: string;
     exportFull?: boolean;
     exportJsonl?: boolean;
-    packAction?: "install" | "remove" | "list";
-    packSpec?: string;
-    packProject?: boolean;
-    packForce?: boolean;
     acpCacheDir?: string;
     acpCacheLog?: string;
     acpCacheNoLog?: boolean;
@@ -283,10 +74,6 @@ export function parseArgs(argv: string[]): Parsed {
     let exportOutput: string | undefined;
     let exportFull = false;
     let exportJsonl = false;
-    let packAction: Parsed["packAction"];
-    let packSpec: string | undefined;
-    let packProject = false;
-    let packForce = false;
     let acpCacheDir: string | undefined;
     let acpCacheLog: string | undefined;
     let acpCacheNoLog = false;
@@ -303,15 +90,6 @@ export function parseArgs(argv: string[]): Parsed {
     let storageKeep: number | undefined;
     let storageFrom: string | undefined;
     let jsonOutput = false;
-    let updateVersion: string | undefined;
-    let updateForce = false;
-    let installForce = false;
-    let commandForce = false;
-    let pinDuration: string | undefined;
-    let pinClear = false;
-    let installRef: string | undefined;
-    let installDuration: string | undefined;
-    let installStatusCmd = false;
 
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i]!;
@@ -329,16 +107,6 @@ export function parseArgs(argv: string[]): Parsed {
                 break;
             case "--no-auto-update":
                 overrides.ACP_AUTO_UPDATE = "0";
-                break;
-            case "--clear":
-                pinClear = true;
-                break;
-            case "--force":
-                commandForce = true;
-                packForce = true;
-                break;
-            case "--auto-restart-on-update":
-                overrides.ACP_AUTO_RESTART_ON_UPDATE = "1";
                 break;
             case "--passthrough":
                 overrides.ACP_PASSTHROUGH = "1";
@@ -361,9 +129,6 @@ export function parseArgs(argv: string[]): Parsed {
                 exportOutput = val;
                 break;
             }
-            case "--project":
-                packProject = true;
-                break;
             case "--json":
                 jsonOutput = true;
                 break;
@@ -492,29 +257,6 @@ export function parseArgs(argv: string[]): Parsed {
         const cmd = positional[0]!;
         if (cmd === "start") {
             command = "start";
-        } else if (cmd === "update") {
-            command = "update";
-            if (commandForce) updateForce = true;
-            for (const p of positional.slice(1)) {
-                if (p === "--force") { updateForce = true; continue; }
-                if (p.startsWith("-")) { console.error(`bili: unknown option ${p} (update takes [version] [--force])`); process.exit(2); }
-                if (updateVersion !== undefined) { console.error("bili: update takes at most one version"); process.exit(2); }
-                updateVersion = p;
-            }
-        } else if (cmd === "pin" || cmd === "unpin") {
-            command = cmd;
-            if (cmd === "pin") pinDuration = positional[1];
-        } else if (cmd === "install") {
-            command = "install";
-            if (commandForce) installForce = true;
-            for (const p of positional.slice(1)) {
-                if (p === "--force") { installForce = true; continue; }
-                if (p.startsWith("-")) { console.error(`bili: unknown option ${p} (install takes [ref] [duration] [--force] | status)`); process.exit(2); }
-                if (p === "status") { installStatusCmd = true; continue; }
-                if (installRef === undefined) { installRef = p; continue; }
-                if (installDuration === undefined) { installDuration = p; continue; }
-                console.error("bili: install takes at most a ref and a duration"); process.exit(2);
-            }
         } else if (cmd === "export") {
             command = "export";
             exportSelector = positional[1];
@@ -546,20 +288,6 @@ export function parseArgs(argv: string[]): Parsed {
                 console.error(`bili sessions: unknown action "${sub ?? ""}" (try "bili sessions ls|rm|archive|restore|foreign-blocks")`);
                 process.exit(2);
             }
-        } else if (cmd === "pack" || cmd === "packs") {
-            command = "pack";
-            const action = positional[1];
-            if (action !== "install" && action !== "remove" && action !== "list") {
-                console.error(`bili pack: unknown action "${action ?? ""}" (try "bili pack install <npm-spec> | remove <name> | list")`);
-                process.exit(2);
-            }
-            packAction = action;
-            const arg = positional[2];
-            if (packAction !== "list" && arg === undefined) {
-                console.error(`bili pack ${packAction}: <${packAction === "install" ? "npm-spec" : "name"}> is required`);
-                process.exit(2);
-            }
-            packSpec = arg;
         } else if (cmd === "storage") {
             command = "storage";
             const sub = positional[1];
@@ -573,19 +301,12 @@ export function parseArgs(argv: string[]): Parsed {
             process.exit(2);
         }
     }
-    if (pinClear && command !== "pin" && command !== "unpin") {
-        console.error("bili: --clear only applies to `bili pin`");
-        process.exit(2);
-    }
 
-    return { command, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, packAction, packSpec, packProject, packForce };
+    return { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput };
 }
 
 export async function main(): Promise<void> {
-    const { command, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
-    // -c/--config fail-fast: a bare NAME that resolves to a missing
-    // <configDir>/NAME.json names the typo + the available siblings instead of
-    // silently starting on an empty config (see paths.ts for path behavior).
+    const { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput } = parseArgs(process.argv.slice(2));
     const configRef = overrides.BILI_CONFIG_FILE ?? process.env.BILI_CONFIG_FILE;
     if (configRef && command !== "help" && command !== "version") {
         const configErr = checkNamedConfigRef(configRef);
@@ -599,8 +320,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "version") {
-        // "0.1.187 (8f9faf9e)" — the commit identifies the exact build for
-        // locally-installed test trees whose semver matches a released version.
         process.stdout.write(`${VERSION} (${BUILD_COMMIT})\n`);
         return;
     }
@@ -614,34 +333,7 @@ export async function main(): Promise<void> {
         }
         return;
     }
-    if (command === "pack") {
-        try {
-            if (packAction === "list") {
-                for (const p of listResolvedPacks()) {
-                    console.log(`${p.name}\t${p.version ?? "-"}\t${p.source}${p.description ? `  ${p.description}` : ""}`);
-                }
-                return;
-            }
-            if (packAction === "install") {
-                const r = installPackFromNpm(packSpec!, { project: packProject, force: packForce });
-                console.log(`installed pack "${r.name}"${r.version ? ` v${r.version}` : ""} -> ${r.file}`);
-                return;
-            }
-            if (packAction === "remove") {
-                console.log(`removed ${removePackFile(packSpec!, packProject)}`);
-                return;
-            }
-        } catch (error) {
-            console.error(`bili pack: ${error instanceof Error ? error.message : String(error)}`);
-            process.exit(1);
-        }
-        return;
-    }
     if (command === "export") {
-        // The store lives where `sessionsDir()` points — which reads the config
-        // file via BILI_CONFIG_FILE. Apply the -c/--config override BEFORE the
-        // command (same as doctor/update below); without it `-c <name> export`
-        // silently exports from the default store.
         for (const [k, v] of Object.entries(overrides)) {
             if (v !== undefined) process.env[k] = v;
         }
@@ -655,14 +347,6 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "sessions" || command === "storage") {
-        // Storage maintenance (#3928): standalone, no proxy needed — same
-        // shape as export/doctor. The module owns all store access; failures
-        // carry their own exit codes (1 = operation failed, 2 = usage).
-        // Apply -c/--config (and friends) BEFORE the command: runSessionsCommand
-        // opens the store at sessionsDir(), which resolves sessions.dir from the
-        // config file named by BILI_CONFIG_FILE — this branch used to return
-        // before the generic override loop below, so `-c <name> sessions ls`
-        // silently listed the DEFAULT store (#7858).
         for (const [k, v] of Object.entries(overrides)) {
             if (v !== undefined) process.env[k] = v;
         }
@@ -682,256 +366,19 @@ export async function main(): Promise<void> {
         }
         return;
     }
-    if (command === "update") {
-        // Manual one-shot update — bypasses the throttle. Apply flag
-        // overrides first so `-F <proxy>` reaches loadOptions; the registry
-        // and tarball egress then honor the same upstream-proxy decision as
-        // model traffic (#609), and the configured channel (updateTag) so
-        // `bili update` follows the same dist-tag as the background
-        // auto-updater.
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
-        let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
-        let updateTag: string | undefined;
-        try {
-            const o = loadOptions();
-            updaterResolveProxy = (url) => resolveProxy(o.routes, o.proxy, url, o.proxyFallback);
-            updateTag = o.updateTag;
-        } catch (e) {
-            console.error(`bili update: config load failed (${String(e)}); updater egress goes direct`);
-        }
-        if (updateVersion) {
-            // #6804: install an EXACT published version (release or master
-            // temp build). Explicit action: bypasses the throttle like a bare
-            // `bili update`, and forceInstallVersion clears any local pin on
-            // success (an explicit install beats a hold by definition).
-            const v = updateVersion.replace(/^v/, "");
-            const installDir = await findInstallDir(PACKAGE_NAME);
-            const disk = installDir ? await readDiskVersion(installDir) : undefined;
-            if ((disk ?? VERSION) === v && !updateForce) {
-                console.log(`Already on ${v} — nothing to do. (--force reinstalls anyway.)`);
-                return;
-            }
-            if ((disk ?? VERSION) === v) {
-                console.log(`Already on ${v} — --force: reinstalling anyway.`);
-            }
-            const result = await forceInstallVersion(v, installDir, { packageName: PACKAGE_NAME, currentVersion: VERSION, autoUpdate: true, resolveProxy: updaterResolveProxy, updateTag }, "manual", "manual-cli", { allowSameVersion: updateForce });
-            if (!result.ok) {
-                console.error(`bili update: ${(result.error ?? "install failed").replace(/^advisory [^:]+: /, "")}`);
-                process.exit(1);
-            }
-            console.log(`Installed ${v}. Restart bili to finish.`);
-            return;
-        }
-        await checkForUpdate(
-            { packageName: PACKAGE_NAME, currentVersion: VERSION, autoUpdate: true, resolveProxy: updaterResolveProxy, updateTag },
-            true,
-        );
-        return;
-    }
-    if (command === "pin" || command === "unpin") {
-        // #6804: local version pin — hold the installed version. Auto-upgrade
-        // keeps checking + reporting but never installs (see the guard in
-        // checkForUpdate). Machine-level state in the cache dir
-        // (.pin.json); no config key. Pin target = the ON-DISK version when
-        // detectable (that is what the updater compares against), else the
-        // running version.
-        const installDir = await findInstallDir(PACKAGE_NAME);
-        const disk = installDir ? await readDiskVersion(installDir) : undefined;
-        const version = disk ?? VERSION;
-        if (command === "unpin" || pinClear) {
-            const removed = await clearPin();
-            console.log(removed ? `Pin on ${version} released. Auto-upgrade resumes on the next check.` : `No pin to release.`);
-            return;
-        }
-        if (!pinDuration) {
-            const state = await resolvePinState(version);
-            if (state.kind === "none") {
-                console.log(`No pin — installed ${version}, auto-upgrade is active. Set one with: bili pin [1h|12h|1d|7d|forever]`);
-            } else if (state.kind === "active") {
-                console.log(`Pinned ${version} — ${formatPinUntil(state.pin)} (set ${new Date(state.pin.setAt).toISOString()}). Release with: bili unpin`);
-            } else {
-                console.log(`No pin — the record on ${state.pin.version} ${state.kind === "expired" ? "expired" : `is stale (installed ${version})`} and was removed.`);
-            }
-            return;
-        }
-        const parsed = parsePinDuration(pinDuration);
-        if ("error" in parsed) {
-            console.error(parsed.error);
-            process.exit(2);
-        }
-        const now = Date.now();
-        const until = parsed.ms !== undefined ? now + parsed.ms : undefined;
-        await writePin({ v: 1, version, setAt: now, ...(until !== undefined ? { until } : {}) });
-        console.log(`Pinned ${version} — ${formatPinUntil({ until })}. Auto-upgrade keeps checking but will not install; release with: bili unpin`);
-        return;
-    }
-    if (command === "install") {
-        // #7806: source-build install from a git ref (branch/tag/PR number/
-        // PR URL) — the lane for code that was never published, where
-        // `bili update [version]` (#6804) cannot reach. Auto-pins the result
-        // (default 30d) so auto-upgrade stays check-only; explicit `bili
-        // update` / `unpin` still break through. Never kills running
-        // processes; the new build takes effect on restart.
-        if (installStatusCmd) {
-            // `status` takes no other arguments — a stray ref would otherwise
-            // be silently ignored (R2 review, #7806).
-            if (installRef !== undefined || installDuration !== undefined) {
-                console.error("bili install: status takes no ref/duration arguments");
-                process.exit(2);
-            }
-            const st = await installStatus();
-            console.log(st.line);
-            return;
-        }
-        if (!installRef) {
-            console.error(`bili install: a ref is required — branch, tag, PR number or PR URL (e.g. bili install 7738), or: bili install status`);
-            process.exit(2);
-        }
-        try {
-            const r = await installFromRef(installRef, {
-                pinDurationText: installDuration,
-                force: installForce,
-                log: (line) => console.error(`  ${line}`),
-            });
-            if (r.skipped) {
-                console.log(`already installed: ${r.version} from ${r.spec.kind === "pr" ? `PR ${r.spec.ref.split("/")[1]}` : r.spec.ref} (${r.sha.slice(0, 8)}) — nothing rebuilt. (--force rebuilds.)`);
-                return;
-            }
-            const what = r.spec.kind === "pr" ? `PR ${r.spec.ref.split("/")[1]}` : r.spec.ref;
-            console.log(`installed ${r.version} from ${what} (${r.sha.slice(0, 8)}) → ${r.installDir}`);
-            console.log(`pinned ${r.pinDescription} — auto-upgrade keeps checking but will not install; \`bili unpin\` (or an explicit \`bili update\`) resumes moving.`);
-            console.log("Restart bili and any running sessions to run the new build.");
-        } catch (error) {
-            console.error(`bili install: ${error instanceof Error ? error.message : String(error)}`);
-            process.exit(1);
-        }
-        return;
-    }
+
     for (const [k, v] of Object.entries(overrides)) {
         if (v !== undefined) process.env[k] = v;
     }
 
-    // CLI flags override env (which overrides the config file inside
-    // loadOptions). Merge into process.env so loadOptions picks them up.
-    // First run: seed a template config so the user has a file to edit rather
-    // than a bare error. No-op if it already exists.
     ensureConfigTemplate();
     const opts = loadOptions();
-    // #2833: SQLite engine self-bootstrap — bounded (60s budget, #3338) and fail-safe; only
-    // fetches when unified storage is requested AND no builtin/host engine
-    // exists, so the common case costs nothing. Must complete before the first
-    // session store opens (the store resolves its engine at construction).
     const bootstrapOutcome = await ensureSqliteEngine({
         resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
     });
     recordEngineBootstrap(bootstrapOutcome);
-    let server: Awaited<ReturnType<typeof startServer>>;
-    try {
-        server = await startServer(opts);
-    } catch (err) {
-        // #5096: a launcher-spawned child that dies pre-listen holds the
-        // port with a failure page instead of leaving the web UI unreachable;
-        // resolves immediately (rethrow, normal exit-1 path) when manual.
-        await serveStartupFailurePage(opts, err);
-        throw err;
-    }
+    await startServer(opts);
 
-    // #3754: config-file edits don't hot-reload — this process holds whatever
-    // loadOptions() resolved at startup until restart. Log the effective
-    // update-lane values once so an operator can verify what actually took
-    // effect (the #3752 "I set autoUpdate:false and nothing changed" trap).
-    loggerLog("info", `[update] effective settings (this process, until restart): autoUpdate=${opts.autoUpdate} advisoryCheck=${opts.advisoryCheck} releaseNotesCheck=${opts.releaseNotesCheck} autoRestartOnUpdate=${opts.autoRestartOnUpdate ?? false}`);
-
-    // Start background auto-update after the server is listening so a slow
-    // registry check never delays startup or races the listen socket.
-    // Resolver reads opts fields per call, so web-UI hot-reload of proxy
-    // settings (server.ts mutates opts in place) is picked up live (#609).
-    // #3719: one shared options object — the background loop and the web
-    // 更新/Updates tab's manual actions run on identical throttle/lock/
-    // proxy/advisory gates.
-    const updateOpts = {
-            packageName: PACKAGE_NAME,
-            currentVersion: VERSION,
-            autoUpdate: true,
-            resolveProxy: (url: string) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
-            updateTag: opts.updateTag,
-            // F2 (review): an advisory whose target cannot be resolved on the
-            // registry must not stall the normal self-update loop forever —
-            // advisoryDeferring() goes false while lastError says "cannot resolve".
-            advisoryActive: advisoryDeferring,
-            // #1588-A: even when no advisory is active against this machine,
-            // never install a candidate that falls inside a freshly parsed
-            // affected range (rollback-form advisories cover latest too).
-            advisoryBlocksVersion,
-            // #2456: defer the post-restart follow-latest install until the
-            // advisory's first check has consulted its feed — otherwise the
-            // update loop's first check races it and installs an affected
-            // latest before the #1588-A candidate gate can see the range.
-            advisoryAwaitingFirstCheck,
-            onStaleInstall: createAutoRestartHandler({
-                enabled: opts.autoRestartOnUpdate ?? false,
-                packageName: PACKAGE_NAME,
-                server,
-                host: opts.host,
-                portProvider: () => {
-                    const addr = server.address();
-                    return addr && typeof addr === "object" ? addr.port : opts.port;
-                },
-                log: loggerLog,
-                destroyLingeringSockets: restartForceCloseOf(server),
-            }),
-        };
-    // The manual channel is independent of the auto channel: installs whose
-    // auto-update is off still need the panel's 立即检查/升级 buttons to work.
-    if (opts.autoUpdate) {
-        startAutoUpdate(updateOpts);
-    }
-    registerUpdateActions(updateOpts);
-    // #1481: the advisory watcher runs independently of autoUpdate — its whole
-    // point is to reach installs whose auto-update is off.
-    if (opts.advisoryCheck) {
-        startAdvisoryWatcher({
-            packageName: PACKAGE_NAME,
-            currentVersion: VERSION,
-            advisoryUrl: opts.advisoryUrl,
-            resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
-            onStaleInstall: createAutoRestartHandler({
-                enabled: opts.autoRestartOnUpdate ?? false,
-                packageName: PACKAGE_NAME,
-                server,
-                host: opts.host,
-                portProvider: () => {
-                    const addr = server.address();
-                    return addr && typeof addr === "object" ? addr.port : opts.port;
-                },
-                log: loggerLog,
-                destroyLingeringSockets: restartForceCloseOf(server),
-            }),
-        });
-    }
-    // #1870 release-notes visibility (#1977 silent by default) — fetch +
-    // cache only (never installs, never restarts). Runs independently of
-    // autoUpdate for the same reason as the advisory watcher: installs with
-    // auto-update off still deserve to learn when a critical-tier fix exists.
-    if (opts.releaseNotesCheck) {
-        startReleaseNotesWatcher({
-            packageName: PACKAGE_NAME,
-            currentVersion: VERSION,
-            releaseNotesUrl: opts.releaseNotesUrl,
-            resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
-        });
-    }
-    // #5548 P3: remote announcements feed (display-only, like release notes)
-    // — independent of autoUpdate for the same reason as the other watchers.
-    startRemoteNoticesWatcher({
-        remoteAnnouncementsUrl: opts.remoteAnnouncementsUrl,
-        resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
-    });
-    // #5548: notice dismissal receipts ride the unified storage — hydrate the
-    // in-memory view once at boot (and migrate any legacy JSON file one time).
-    void hydrateNoticeReceipts();
     void hydrateResignPending();
     void hydrateRolloutIdentity();
     void hydrateAffinityUnified();

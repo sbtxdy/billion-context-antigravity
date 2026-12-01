@@ -305,7 +305,6 @@ test("unknown /__bili/ path → 404 locally, not forwarded to upstream (#346)", 
         assert.equal(parsed.error?.message, "no such management endpoint", "the message stays byte-identical for existing consumers");
         assert.equal(parsed.error?.version, VERSION, "the running version is reported in the 404 body");
         assert.equal(typeof parsed.error?.commit, "string");
-        assert.equal(typeof parsed.error?.stale, "boolean");
     } finally {
         process.env.BILI_CONFIG_FILE = prevConfig;
         proxy.closeAllConnections?.();

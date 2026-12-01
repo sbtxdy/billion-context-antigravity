@@ -58,11 +58,17 @@ export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, sh
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
 import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import type { SeparatorManifest } from "./server/responses-ordering.js";
-import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
-import { getAdvisoryState, cannotResolveTarget } from "./advisory.js";
-import { pckNoticeActive } from "./pck-notice.js";
-import { PACKAGE_NAME, VERSION } from "./version.js";
+import { VERSION } from "./version.js";
+
+function isVersionNewer(candidate: string, current: string): boolean {
+    const parse = (v: string) => v.replace(/^v/, "").split("-")[0]!.split(".").map((n) => Number(n) || 0);
+    const a = parse(candidate), b = parse(current);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+    }
+    return false;
+}
 import {
     coreToGoogle,
     googleToCore,
@@ -1497,15 +1503,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     (opts.passthroughSource === "env"
                         ? "Unset ACP_PASSTHROUGH (or drop --passthrough) and restart to re-enable compression."
                         : "Clear it in the web UI (概览 page) or remove \"passthrough\": true from the config file to re-enable compression."),
-            );
-        }
-        // #5079: first upgrade onto the default-off pck switch — tell relay /
-        // account-pool users their affinity signal is off until they opt back in.
-        if (pckNoticeActive(effectivePromptCacheRouting(opts.promptCache))) {
-            log(
-                "info",
-                `[pck] prompt_cache_key self-stamping is OFF by default now (#5079). ` +
-                    "Upstreams that route prefix cache by this key (relays like workbuddy panel/hub, account pools) need it ON — set promptCache.routing=auto (or ACP_PROMPT_CACHE_ROUTING=auto) or use the web UI switch; direct official-API users can ignore this.",
             );
         }
         // #2090 plan A: signed requests refused earlier that the user has not

@@ -14,7 +14,7 @@ export default defineConfig({
     splitting: false,
     shims: false,
     external: ["jimp"],
-    noExternal: ["acp-kernel", "fzstd", "node-forge", "semver", "tar", "undici", "jsonc-parser", "ws"],
+    noExternal: ["acp-kernel", "fzstd", "node-forge", "undici", "jsonc-parser", "ws"],
     banner: {
         js: "import { createRequire as __biliCreateRequire } from 'node:module';\nconst require = __biliCreateRequire(import.meta.url);",
     },

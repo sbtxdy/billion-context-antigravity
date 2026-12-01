@@ -2,7 +2,7 @@ import { MESSAGES } from "./i18n.js";
 
 // Dependency-free, DOM-free builders so they run in both the proxy (/__bili/session-report)
 // and unit tests; title/label (user PII) masked by default, upstream host + metrics kept.
-type Locale = "zh-CN" | "en" | "ko";
+type Locale = "zh-CN";
 
 interface ReportOpts {
     /** Mask title/label (user PII). Defaults to true. */
@@ -64,8 +64,8 @@ interface SvgReport {
     h: number;
 }
 
-function tr(lang: string, key: string, args?: Record<string, string | number>): string {
-    const loc: Locale = lang === "en" || lang === "ko" ? lang : "zh-CN";
+function tr(_lang: string, key: string, args?: Record<string, string | number>): string {
+    const loc: Locale = "zh-CN";
     let s = MESSAGES[loc][key] ?? key;
     if (args) for (const [k, v] of Object.entries(args)) s = s.split("{" + k + "}").join(String(v));
     return s;

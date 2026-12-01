@@ -155,25 +155,7 @@ export const WEB_CLIENT = `(function () {
     var __name = function (fn) { return fn; };
     const mdApi = (${makeMdRender.toString()})();
     const MESSAGES=${JSON.stringify(MESSAGES)};
-    let locale = "zh-CN";
-    try {
-        // #2321: an embedding host may pin the locale explicitly (?lang=zh|en) —
-        // it outranks both the stored choice and the browser default so the
-        // framed UI follows the host's language. Regex parse + typeof guard on
-        // purpose: this IIFE also executes in vm sandboxes without URLSearchParams
-        // and in host contexts with no location global at all (test harnesses).
-        const search = typeof location !== "undefined" ? location.search || "" : "";
-        const pinMatch = /[?&]lang=([^&]*)/i.exec(search);
-        const pinned = pinMatch && pinMatch[1] ? pinMatch[1] : null;
-        if (pinned === "zh" || pinned === "zh-CN") locale = "zh-CN";
-        else if (pinned === "en" || pinned === "ko") locale = pinned;
-        else {
-            const saved = localStorage.getItem("bili-language");
-            if (saved === "en" || saved === "zh-CN" || saved === "ko") locale = saved;
-            else if (/^en([-_]|$)/i.test(navigator.language || "")) locale = "en";
-            else if (/^ko([-_]|$)/i.test(navigator.language || "")) locale = "ko";
-        }
-    } catch (e) {}
+    const locale = "zh-CN";
     // #3373: when the panel is served through a host relay under a path
     // prefix (e.g. /app/dsh/__bili/…), the wire root is that prefixed path,
     // not the site root. Derive it from the document's own pathname — the
@@ -213,15 +195,8 @@ export const WEB_CLIENT = `(function () {
         if (packSelEl && prev && packNames.includes(prev)) packSelEl.value = prev;
         if (rerenderQuick) rerenderQuick();
     }
-    const LOCALE_CYCLE = ["zh-CN", "en", "ko"];
-    const LOCALE_NAMES = { "zh-CN": "中文", en: "English", ko: "한국어" };
-    function nextLocale() {
-        return LOCALE_CYCLE[(LOCALE_CYCLE.indexOf(locale) + 1) % LOCALE_CYCLE.length];
-    }
     function t(key, vars) {
-        let text = MESSAGES[locale][key];
-        if (text === undefined && locale === "ko") text = MESSAGES.en[key];
-        if (text === undefined) text = MESSAGES["zh-CN"][key];
+        let text = MESSAGES["zh-CN"][key];
         if (text === undefined) text = key;
         if (vars) for (const name of Object.keys(vars)) text = text.split("{" + name + "}").join(String(vars[name]));
         return text;
@@ -643,12 +618,10 @@ export const WEB_CLIENT = `(function () {
         document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
         document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-ph"))); });
         document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.setAttribute("title", t(el.getAttribute("data-i18n-title"))); });
-        const tog = $("language-toggle");
-        if (tog) tog.textContent = LOCALE_NAMES[nextLocale()];
         bindSessionColumns();
     }
 
-    const PAGES = ["overview", "sessions", "config", "updates", "connect", "logs", "blog"];
+    const PAGES = ["overview", "sessions", "config", "connect", "logs"];
     let current = "overview";
     let sessionsCache = [];
     // #1682: last overview alert payload — lets a dismiss re-render without refetching.
@@ -5866,8 +5839,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (name === "overview") loadOverview();
         else if (name === "sessions") loadSessions(detailId);
         else if (name === "config") loadConfig();
-        else if (name === "updates") loadUpdates();
-        else if (name === "blog") loadBlog(detailId);
         else if (name === "logs") loadLogs();
     }
     window.addEventListener("hashchange", route);
@@ -5875,19 +5846,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") chartZooms.forEach((z) => { if (z.range) z.setRange(null); }); });
 
     function initStaticHandlers() {
-        const tog = $("language-toggle");
-        if (tog) tog.addEventListener("click", () => {
-            locale = nextLocale();
-            try { localStorage.setItem("bili-language", locale); } catch (e) {}
-            // #2321: a ?lang= pin would silently re-force the old language on a
-            // plain reload — drop it so the manual choice sticks.
-            if (/[?&]lang=[^&]*/i.test(location.search)) {
-                const qs = location.search.slice(1).replace(/(?:^|&)lang=[^&]*/i, "").replace(/^[?&]+|[?&]+$/g, "");
-                location.href = location.pathname + (qs ? "?" + qs : "") + location.hash;
-            } else {
-                location.reload();
-            }
-        });
         // #1937: search is server-side (?q=) — debounced re-query, not a local filter.
         const search = $("ses-search");
         if (search) {

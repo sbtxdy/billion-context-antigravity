@@ -66,12 +66,8 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
-import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
-import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
 import { excludeDeadRefRanges } from "./acp-status.js";
-import { describeAdvisory, getAdvisoryState } from "./advisory.js";
-import { describeUpdateReady, getUpdateVisibility } from "./update-notes.js";
 import { warnCacheCollapse } from "./cache-warn.js";
 import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
 import { billOutputUsage } from "./billing.js";
@@ -2303,45 +2299,15 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     if (protectedMassLine !== undefined) {
         preFooter.push(protectedMassLine);
     }
-    const adv = getAdvisoryState();
-    if (adv.active) {
-        preFooter.push(`⚠️ CRITICAL ADVISORY: ${describeAdvisory(adv.active, adv.lastError)}`);
-    }
-    // #2904: no-ceiling degraded state set by restoreOutputBudget — surface it
-    // here because the only other signal is a once-per-model log warn invisible
-    // to GUI hosts (#1158). Marker is single-slot, last-model-wins; shown only for
-    // the active model, so a healthy value / model switch clears it automatically.
     const obd = session.metadata.outputBudgetDegraded as { model?: string; value?: number; ts?: number } | undefined;
     const lastModel = typeof session.metadata.lastModel === "string" ? session.metadata.lastModel : undefined;
     if (obd !== undefined && obd.model !== undefined && obd.value !== undefined && obd.model === lastModel) {
         preFooter.push(`⚠️ OUTPUT BUDGET: model "${obd.model}" has NO known output ceiling — outgoing max_tokens restored to ${obd.value} tokens from the client's own estimate (no ceiling to back it); longer replies may cut off at the output limit. Declare an output limit in bili config or set maxTokens on the host model item (#2904).`);
     }
-    const upd = getUpdateVisibility(VERSION);
-    if (upd.visible) {
-        // #1870 visibility for the silent courier, #1977 display policy:
-        // silent unless the span carries a critical-tier entry — one line,
-        // same before-footer slot as the advisory (remote-doc text; the
-        // $-escape below already covers it).
-        preFooter.push(describeUpdateReady(upd));
-    }
     const webUrl = webSessionUrl(deps.webOrigin, session.id);
     if (webUrl !== undefined) {
         preFooter.push(`Web UI: ${webUrl}`);
     }
-    // #3719: latest-release pointer — sync cache read only, so the status path
-    // stays network-free and fast; the web endpoint (and the fire-and-forget
-    // refresh below) warm the cache. Fail silent: no line until a fetch lands.
-    const clLatest = latestChangelog();
-    if (clLatest !== undefined) {
-        preFooter.push(`changelog: ${clLatest.tag} ${clLatest.url}`);
-    } else {
-        warmChangelogOnce(); // once per process; never throws
-    }
-    // #4906: same fire-and-forget cadence as the changelog warm above — one
-    // GitHub-master blog pull when this process starts out COLD (no live
-    // master overlay yet); processes that already hold a master overlay keep
-    // the status path network-free. Internal guard; never throws.
-    warmBlogRefreshOnce();
     if (panel !== undefined && preFooter.length > 0) {
         // Escape $ so advisory text (remote doc content) cannot be read as
         // replace() pattern syntax ($&, $\`, $') and corrupt the box lines.

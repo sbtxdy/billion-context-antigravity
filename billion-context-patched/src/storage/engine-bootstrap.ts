@@ -57,7 +57,12 @@ import { cacheDir } from "../paths.js";
 
 import { isBunRuntime, probeBuiltinSqlite, probeBunSqlite, probeHostBetterSqlite3, registerSelfDownloadedBetterSqlite3, type BetterSqlite3Ctor } from "./driver.js";
 import { fileStorageAutoDownload, fileStorageUnified, resolveStorageMode, resolveSqliteAutoDownload, updateRegistryBase } from "../knobs.js";
-import { normalizeRegistryBase } from "../update.js";
+
+function normalizeRegistryBase(raw: string | undefined): string | undefined {
+    const s = raw?.trim();
+    if (!s) return undefined;
+    return s.replace(/\/+$/, "");
+}
 import { proxyDispatcher } from "../upstream-proxy.js";
 
 /** The separate ABI-keyed binding artifact a JS-only npm tarball needs. */

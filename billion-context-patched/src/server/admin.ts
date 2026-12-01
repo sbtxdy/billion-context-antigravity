@@ -9,7 +9,6 @@ import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveRes
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
-import { cannotResolveTarget, getAdvisoryState } from "../advisory.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
@@ -18,28 +17,18 @@ import { getBlindTunnelStats } from "../mitm.js";
 import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
-import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
-import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
-import { dismissUpgradeNotice } from "../pck-notice.js";
-import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";
-import { remoteAnnouncementPayloads, remoteDismissKey, remoteDismissMode } from "../remote-notices.js";
 import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { pckAblations } from "../pck-probe.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
-import { detectStaleInstall, getLastInstall } from "../update.js";
-import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
-import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
+import { VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
-import { handleChangelogGet } from "../web/changelog.js";
-import { kickBlogRefresh } from "../web/blog-refresh.js";
-import { handleBlogAssetGet, handleBlogGet } from "../web/blogfeed.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
@@ -379,38 +368,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (mUserPack !== null && req.method === "GET") return handleUserPackGet(res, mUserPack[1]);
     if (mUserPack !== null && req.method === "PUT") return handleUserPackPut(req, res, mUserPack[1]);
     if (mUserPack !== null && req.method === "DELETE") return handleUserPackDelete(res, mUserPack[1]);
-    // #3719: per-release notes for the panel's changelog section — same
-    // read-only admin gating as every other /__bili/ GET above (the gates run
-    // before dispatch). Always answers 200; offline degrades to empty+error.
-    if (req.method === "GET" && req.url === "/__bili/changelog") return handleChangelogGet(res);
-    // #4587: panel-embedded blog/articles — bundled markdown rendered server-side
-    // into a JSON feed, plus its images under a guarded asset route. Read-only,
-    // fail-soft, no config surface; same gating as every other /__bili/ GET above.
-    if (req.method === "GET" && req.url === "/__bili/blog") {
-        handleBlogGet(res);
-        // #4906: opportunistically pull newer master content in the background
-        // — fire-and-forget, single-flight + TTL-gated inside; this response
-        // still serves the bundled floor / last good overlay instantly.
-        kickBlogRefresh();
-        return;
-    }
-    if (req.method === "GET" && req.url !== undefined && req.url.startsWith("/__bili/blog-assets/")) {
-        handleBlogAssetGet(res, req.url);
-        return;
-    }
-    // #3719: dedicated 更新/Updates tab — self-update state plus manual
-    // check/install actions. Same gating as every /__bili/ route above (the
-    // gates run before dispatch); an unwired process (autoUpdate off) answers
-    // the state read normally and the action POSTs with fail-soft error strings.
-    if (req.method === "GET" && req.url === "/__bili/update/state") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(await updateStateSnapshot(VERSION)));
-        return;
-    }
-    if (req.method === "POST" && req.url === "/__bili/update/check") return handleUpdateCheck(res);
-    if (req.method === "POST" && req.url === "/__bili/update/install") return handleUpdateInstall(req, res, log);
-    if (req.method === "POST" && req.url === "/__bili/update/pin") return handleUpdatePin(req, res, log);
-    if (req.method === "POST" && req.url === "/__bili/update/pin/clear") return handleUpdatePinClear(res, log);
     if (req.method === "PUT" && req.url === "/__bili/config") {
         return handleConfigPut(req, res, () => {
             const fresh = loadOptions();
@@ -443,14 +400,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // #2102: wipe the diagnostic conflict ledgers (global, or one session via
     // ?session=<id>). Loopback + trusted-origin gated like every /__bili/ path.
     if (req.method === "POST" && req.url?.startsWith("/__bili/conflicts/clear")) return handleConflictsClear(req.url, res, log);
-    // #5079: silence the prompt_cache.routing default-off upgrade notice.
-    if (req.method === "POST" && req.url === "/__bili/notices/dismiss") return handleNoticeDismiss(req, res, log);
-    // #5548: unified built-in notice surface (same payload as the overview field).
-    if (req.method === "GET" && req.url === "/__bili/notices") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ notices: mergedNotices(process.env, remoteAnnouncementPayloads()) }, null, 2));
-        return;
-    }
     // #3923/#3959: dismiss the surfaced split-brain notice (body {"sessionId": string}).
     if (req.method === "POST" && req.url === "/__bili/storage/split-brain/ack") return handleSplitBrainAck(req, res, log);
     if (req.method === "GET" && req.url === "/__bili/upstream") {
@@ -1045,15 +994,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // in v0.1.189), so carry the running vs on-disk version in the body — the
     // skew becomes visible from the error itself instead of log archaeology.
     if (isAdminPath) {
-        let diskVersion: string | undefined;
-        let stale = false;
-        try {
-            ({ diskVersion, stale } = await detectStaleInstall(PACKAGE_NAME, VERSION));
-        } catch {
-            // fs hiccup: report the running version only, never fail the 404
-        }
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT, diskVersion, stale } }));
+        res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT } }));
         return;
     }
 }
@@ -1127,131 +1069,6 @@ function handleConflictsClear(url: string, res: http.ServerResponse, log: (level
     log("info", `[conflict] ledger cleared via web UI: ${cleared.events} event(s) across ${cleared.sessions} session(s)${sessionId ? ` (session ${sessionId})` : ""}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, cleared }, null, 2));
-}
-
-// ---- #3719: web 更新/Updates tab actions ---------------------------------
-
-/** POST /__bili/update/check — run ONE check-only registry pass through the
- *  shared update options (#4791): full gate ladder, structured verdict
- *  ({status, latest?, candidate?, note?}), NO download/install — installs
- *  happen on /__bili/update/install. Always HTTP 200: an unwired process
- *  answers {ok:false, error} so the panel can show the string verbatim
- *  instead of failing the fetch. */
-async function handleUpdateCheck(res: http.ServerResponse): Promise<void> {
-    if (!updateActionsAvailable()) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "self-update not wired in this process" }, null, 2));
-        return;
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(await triggerManualCheck(), null, 2));
-}
-
-/** POST /__bili/update/install {"version":"x.y.z"} — pin a specific version
- *  (upgrade or rollback). Malformed JSON or a version outside plain semver
- *  characters → 400 like the other POSTs; execution always answers 200
- *  {ok, error?} with the updater's own result shape. */
-async function handleUpdateInstall(req: http.IncomingMessage, res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
-    let rawVersion: string | undefined;
-    try {
-        const doc: unknown = JSON.parse((await readBody(req)).toString("utf8"));
-        if (doc && typeof doc === "object" && typeof (doc as { version?: unknown })["version"] === "string") rawVersion = (doc as { version: string })["version"];
-    } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: 'expected JSON body {"version": "<x.y.z>"}' }, null, 2));
-        return;
-    }
-    const version = rawVersion?.trim();
-    if (version === undefined || version.length === 0 || !/^[0-9A-Za-z.+-]+$/.test(version)) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "version must be plain semver characters (digits, dots, +, -) only" }, null, 2));
-        return;
-    }
-    log("info", `[update] web panel requested install ${version}`);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(await installVersionAction(version), null, 2));
-}
-
-/** POST /__bili/update/pin {"duration":"1h"} — hold the INSTALLED version
- *  (#6804): the auto-updater keeps checking + reporting but never installs.
- *  `duration` uses the `bili pin` vocabulary ("1h"/"12h"/"1d"/"7d"/"forever");
- *  omitted/empty body = indefinite. Always HTTP 200 {ok, error?}. */
-async function handleUpdatePin(req: http.IncomingMessage, res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
-    let duration: string | undefined;
-    try {
-        const raw = (await readBody(req)).toString("utf8");
-        if (raw.trim().length > 0) {
-            const doc: unknown = JSON.parse(raw);
-            if (doc === null || typeof doc !== "object" || Array.isArray(doc)) throw new Error("pin body must be a JSON object");
-            const d: unknown = (doc as { duration?: unknown })["duration"];
-            if (d !== undefined && typeof d !== "string") throw new Error("pin duration must be a string");
-            if (typeof d === "string") duration = d;
-        }
-    } catch {
-        // malformed body: pin is input-optional, but a GARBAGE duration (or a
-        // non-object body / non-string duration) must not become "indefinite"
-        // — reject it like the other POSTs.
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: 'expected JSON body {"duration": "1h" | "12h" | "1d" | "7d" | "forever"} (or no body for indefinite)' }, null, 2));
-        return;
-    }
-    if (duration !== undefined && !/^(?:[0-9]+(?:h|d|m|s))+$|^forever$/i.test(duration.trim())) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "duration must look like 1h / 12h / 1d / 7d / forever (see `bili pin --help`)" }, null, 2));
-        return;
-    }
-    log("info", `[update] web panel requested a pin of the installed version ${duration ? `for ${duration}` : "indefinitely"}`);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(await pinCurrentAction(VERSION, duration), null, 2));
-}
-
-/** POST /__bili/update/pin/clear — release the local version pin (#6804).
- *  Always HTTP 200 {ok, error?}. */
-async function handleUpdatePinClear(res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
-    log("info", `[update] web panel requested to release the version pin`);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(await clearPinAction(), null, 2));
-}
-
-// #5079: server-side dismissal of the pck default-off upgrade notice (body {"id": string}).
-async function handleNoticeDismiss(req: http.IncomingMessage, res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
-    let id = "";
-    try {
-        const doc: unknown = JSON.parse((await readBody(req)).toString("utf8"));
-        if (doc && typeof doc === "object" && typeof (doc as { id?: unknown })["id"] === "string") id = (doc as { id: string })["id"];
-    } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: 'expected JSON body {"id": "<notice id>"}' }, null, 2));
-        return;
-    }
-    // #5548 P2/P3 fix: persistent dismissals are stored CONTENT-ADDRESSED
-    // (id@hash) exactly like the visibility gate filters on them — storing
-    // the bare id landed on the builtin allowlist and 400'd every file/feed
-    // dismissal (caught by live smoke test 2026-11-03).
-    const localKey = localDismissKey(id);
-    const remoteKey = localKey === undefined ? remoteDismissKey(id) : undefined;
-    const declMode = localKey !== undefined ? localDismissMode(id) : remoteKey !== undefined ? remoteDismissMode(id) : "builtin";
-    if (declMode === "always") {
-        log("info", `[notices] dismiss for always-mode ${id} accepted as no-op`);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }, null, 2));
-        return;
-    }
-    if (declMode === "instance") {
-        markInstanceDismissal(id);
-        log("info", `[notices] instance-mode ${id} dismissed for this process`);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }, null, 2));
-        return;
-    }
-    if (!dismissUpgradeNotice(localKey ?? remoteKey ?? id)) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: `unknown notice: ${id}` }, null, 2));
-        return;
-    }
-    log("info", `[notices] notice ${id} dismissed via web UI`);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true }, null, 2));
 }
 
 // #3923/#3959: dismiss the surfaced split-brain notice (body {"sessionId": string}).
@@ -1414,66 +1231,7 @@ function sendStats(res: http.ServerResponse): void {
     res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
-/** #2152: the `advisory` field exposed by BOTH /__bili/status and /__bili/overview —
- *  computed once and shared so the two surfaces cannot drift apart again (that
- *  divergence is what left the web banner dead: overview never carried the field).
- *  null when no advisory is active; otherwise the active entry plus targetFailed
- *  (pinned target unresolvable on the registry → banner falls back to @latest). */
-function currentAdvisoryPayload() {
-    const adv = getAdvisoryState();
-    return adv.active ? { ...adv.active, targetFailed: cannotResolveTarget(adv.lastError) } : null;
-}
-
-/** #3619: the `updatePolicy` field exposed by BOTH /__bili/status and
- *  /__bili/overview (same single-source discipline as the advisory payload):
- *  whether auto-upgrades are frozen/pinned right now, which policy source is
- *  in effect, and the staggered upgrade moment when one is pending. */
-function updatePolicyPayload() {
-    const st = getUpdatePolicyState();
-    const planned = getPlannedUpgrade();
-    return {
-        source: st?.source ?? "unknown",
-        fetchedAt: st?.fetchedAt !== undefined ? new Date(st.fetchedAt).toISOString() : null,
-        hold: st?.doc?.hold ?? false,
-        pinned: st?.doc?.pinned ?? null,
-        blocked: st?.doc?.blocked ?? [],
-        error: st?.error ?? null,
-        plannedUpgrade: planned ? { tag: planned.tag, version: planned.version, at: new Date(planned.at).toISOString() } : null,
-    };
-}
-
-/** Stale-install state for the web UI badge (#811): whether the on-disk
- *  version is newer than the running process, plus the opt-in flag state and
- *  the live in-flight request count. */
-// #1870/#1977 web surface: the /acp panel and acp_status carry the critical
-// update payload, but the web UI had NO update notice at all — the browser only
-// had the disk-vs-running stale banner. Shared single source (the #2152
-// advisory-parity lesson): one helper feeds BOTH /__bili/status and
-// /__bili/overview, so the web banner's data source can never drift from the
-// panel's. STRUCTURED, not a baked English sentence: the client composes the
-// sentence per locale (zh/en) from kind/version/summary, and "available"
-// carries the MINIMUM fixed version so every locale can say "v{version} 或更新版本 /
-// v{version} or newer". null when the span is invisible (routine/recommended-
-// only or clean install — silent by default, #1977).
-function updateReadyPayload(): { kind: "available" | "ready"; version: string; summary: string } | null {
-    return updateBannerPayload(getUpdateVisibility(VERSION));
-}
-
-// laneHost: the host:port this lane was addressed by (req.headers.host) — surfaces on
-// the status/overview wires so multi-lane machines can tell instances apart.
-async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
-    let diskVersion: string | undefined;
-    let stale = false;
-    let lastInstall: Awaited<ReturnType<typeof getLastInstall>>;
-    try {
-        ({ diskVersion, stale } = await detectStaleInstall(PACKAGE_NAME, VERSION));
-        // #3754: which channel put the on-disk version there — fresh read per
-        // call so installs done by other processes are visible too. Fail-open
-        // inside getLastInstall (absent/corrupt → undefined).
-        lastInstall = await getLastInstall();
-    } catch {
-        // fs hiccup: report running state only, never fail the status endpoint
-    }
+async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHost?: string): Promise<void> {
     res.writeHead(200, { "content-type": "application/json" });
     const splitWarnings = splitSessionWarnings(listSessions());
     for (const w of splitWarnings) {
@@ -1482,7 +1240,7 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
 }
 
 // #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:
@@ -1507,16 +1265,6 @@ function sendResignStatus(res: http.ServerResponse): void {
 }
 
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
-    let diskVersion: string | undefined;
-    let stale = false;
-    let lastInstall: Awaited<ReturnType<typeof getLastInstall>>;
-    try {
-        ({ diskVersion, stale } = await detectStaleInstall(PACKAGE_NAME, VERSION));
-        // #3754: same single-source read as sendStatus (#2152 parity).
-        lastInstall = await getLastInstall();
-    } catch {
-        // fs hiccup: report running state only, never fail the overview endpoint
-    }
     let overview;
     try {
         overview = await buildOverview();
@@ -1532,15 +1280,7 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         version: VERSION,
         origin: laneHost ?? null,
         commit: BUILD_COMMIT,
-        diskVersion,
-        stale,
-        lastInstall,
-        updateReady: updateReadyPayload(),
-        autoRestartOnUpdate: opts.autoRestartOnUpdate,
-        advisory: currentAdvisoryPayload(),
         resolverWedge: getResolverWedgeState(),
-        updatePolicy: updatePolicyPayload(),
-        notices: mergedNotices(process.env, remoteAnnouncementPayloads()),
         inFlight: totalInFlight(),
         blindTunnels: getBlindTunnelStats(),
         conflicts: summarizeConflicts(listSessions()),

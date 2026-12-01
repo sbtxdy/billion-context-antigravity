@@ -47,6 +47,5 @@ test("#3816: the config page warns while the draft enables the relay", () => {
             `cfg.relay_warn missing in ${locale}`,
         );
     }
-    assert.ok(!/\p{Script=Han}/u.test(MESSAGES.en["cfg.relay_warn"]), "en value has no Chinese residue");
     assert.ok(/adminRelay/.test(MESSAGES["zh-CN"]["cfg.relay_warn"]), "zh names the knob");
 });

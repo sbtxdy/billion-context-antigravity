@@ -516,7 +516,7 @@ test("#3959 web: status carries secondProcess/splitBrain; ack endpoint clears; p
         assert.ok(WEB_CLIENT.includes("#5082"), "client cites #5082 where coexistence is declared supported");
         assert.ok(WEB_CLIENT.includes('t("sys.storage_second_process_shared"'), "informational branch uses the shared-topology copy");
         assert.ok(WEB_CLIENT.includes('classList.add("info")'), "informational branch swaps to info styling");
-        for (const locale of ["zh-CN", "en"] as const) {
+        for (const locale of ["zh-CN"] as const) {
             for (const key of [
                 "sys.storage_second_process_shared_title",
                 "sys.storage_second_process_shared",

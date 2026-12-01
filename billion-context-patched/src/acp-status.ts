@@ -25,11 +25,7 @@ import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
 import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
-import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
-import { getUpdateVisibility, updateBannerPayload } from "./update-notes.js";
-import { loadOptions } from "./config.js";
-import { pckNoticeActive } from "./pck-notice.js";
 import { VERSION, BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
 import { storageStatusLabel } from "./persist.js";
@@ -526,54 +522,13 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         extra.push("");
         extra.push(...formatConflictSection(cevents, Date.now(), conflictClientOf(ctx.session)));
     }
-    const adv = getAdvisoryState();
-    if (adv.active) {
-        // #1577: native/plugin lanes spawn the proxy with stdio→log file on an
-        // ephemeral port, so the stderr warn and web banner never reach the
-        // user's terminal. acp_status is the one surface they actually look at
-        // — surface the active advisory here (instance-level, like #897).
-        extra.push("");
-        extra.push(`CRITICAL ADVISORY (instance-level): bili is auto-updating through the self-updater's safety chain — ${describeAdvisory(adv.active, adv.lastError)}. Live state: the advisory field of GET /__bili/status.`);
-    }
     // #5221 phase 2 (owner ruling 2026-10-31): suspected persistent local-resolver
-    // wedge — detection-only alarm surface, same lane as the advisory above.
+    // wedge — detection-only alarm surface.
     const rw = getResolverWedgeState();
     if (rw) {
         extra.push("");
         extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) that resolved fine before (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy). Live state: the resolverWedge field of GET /__bili/status.`);
     }
-    const upd = getUpdateVisibility(VERSION);
-    const updateAction = updateBannerPayload(upd);
-    if (updateAction) {
-        // #1870 + #1977: the self-updater is a silent courier on native
-        // lanes — the "Restart to finish" log line never reaches
-        // pi/opencode/dsh users, so disk runs new while the process runs old.
-        // This is the surface agents actually poll — but by default it is
-        // SILENT (#1977: not every release deserves the user's attention);
-        // it only speaks when the span carries a critical-tier entry,
-        // telling them a restart is actionable NOW, or that a critical fix
-        // exists while auto-update is off.
-        extra.push("");
-        const lines: string[] = [];
-        if (updateAction.kind === "ready") {
-            lines.push(`CRITICAL UPDATE READY (instance-level): ${updateAction.version} downloaded — restart this agent's proxy to finish (running ${upd.runningVersion}).`);
-        } else {
-            lines.push(`CRITICAL UPDATE AVAILABLE (instance-level): release with a critical-tier fix on the channel — running ${upd.runningVersion}.`);
-        }
-        for (const e of upd.span) {
-            lines.push(`  · ${e.version} [${e.tier}] ${e.summary}`);
-        }
-        // No install command on purpose: hosts differ (npm -g / opencode
-        // plugin / dsh / pi) — naming the version is host-neutral advice.
-        lines.push("Live state: the update field of GET /__bili/status.");
-        extra.push(...lines);
-    }
-    // #2645 probe-and-remember: bili learned (via A/B retry at egress) which
-    // upstream origin+model pair(s) reject prompt_cache_key and now withholds
-    // the key there until proxy restart. The memory is process-local and
-    // config-free, so this is where an operator can see that their
-    // relay/account pool's prefix-cache affinity may have degraded — naming
-    // the destination, model, and affected sessions.
     const pckAbled = pckAblations();
     if (pckAbled.length > 0) {
         extra.push("");
@@ -588,22 +543,6 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         }
         lines.push("If this destination is your relay/account pool, its prefix-cache affinity for the listed sessions may degrade until restart.");
         extra.push(...lines);
-    }
-    // #5079: bili's own prompt_cache_key stamping is OFF by default now. An
-    // operator upgrading onto a relay/account-pool upstream that routes its
-    // prefix cache by that key must re-enable it explicitly — surface it here
-    // (the /acp channel) while the effective routing is "disabled" and the
-    // notice has not been dismissed for this instance. Read through
-    // loadOptions() so the web switch and ACP_PROMPT_CACHE_ROUTING both show
-    // up without threading opts through the loop ctx; a config-read failure
-    // just hides the line rather than breaking status.
-    try {
-        if (pckNoticeActive(loadOptions().promptCache.routing)) {
-            extra.push("");
-            extra.push("PCK SELF-STAMPING OFF BY DEFAULT (instance-level, #5079): bili no longer adds OpenAI's prompt_cache_key to requests on its own. If your upstream routes prefix cache by this key (relays such as workbuddy panel/hub, account pools), turn it back on: set \"promptCache\": {\"routing\": \"auto\"} in billion-context.json or use the web UI switch (or ACP_PROMPT_CACHE_ROUTING=auto) — otherwise traffic may route randomly and miss the prefix cache. Direct official-API users can ignore this.");
-        }
-    } catch {
-        // config unreadable — hide the line, never break acp_status
     }
     const blind = getBlindTunnelStats();
     if (blind.total > 0) {
