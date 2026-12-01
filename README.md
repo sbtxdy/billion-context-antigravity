@@ -22,9 +22,12 @@
 - **Gemini 4 窗口与后缀识别（#7573 / PR #7576）**：支持 Gemini 4 上下文窗口配置与 `-xhigh` 等档位后缀归一化。
 - **无签名 Sibling FunctionCall 处理（#7913 / PR #7915）**：修复 Gemini 3+/4+ 会话中同级函数调用的 `thoughtSignature` 兼容问题。
 
-### 3. 自研长会话与 Prompt Cache 增强
-- **Ingest Clean（`src/ingest-clean.ts`）**：实时入站确定性工具输出清洗（折叠重复行与冗余空行），配合前缀缓存安全冻结（replay freeze）与源码读写工具排除列表，避免破坏上游 Prompt Cache。
-- **Batch Prune（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`，可按需恢复原图），由 fold piggyback 或 CADOC 盈亏平衡门控触发。
+### 3. 自研长会话与 Prompt Cache 增强（v2.0.0）
+- **CCR 报错豁免、结构化预览与切片拉取（`kernel/src/ccr-preview.ts`、`kernel/src/ccr.ts`）**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取，避免整文件回注撑爆上下文。
+- **Ingest Clean 与敏感凭证脱敏（`src/ingest-clean.ts`、`src/secret-redact.ts`）**：实时入站确定性清洗（折叠 ANSI、重复行与冗余空行），并在开启 `redactSecrets` 时对 live-zone 工具输出（含短 `.env` 与 `read_file` 结果）执行线性时间、幂等脱敏，配合前缀缓存安全冻结（replay freeze）避免破坏上游 Prompt Cache。
+- **Batch Prune 空闲冷缓存与无损 Emergency Snip（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并新增冷缓存空窗（`idleColdMinutes`）免费归档与高水位无损 Emergency Snip（Antigravity 默认 `44% → 36%`，抢在 `46%` 有损硬截断前将旧大工具输出归档进 CCR 内容库，支持 Google Round 2+ 重放）。
+- **轻量级零 LLM 压缩审计与相对日期锚定（`src/compress-audit.ts`、`src/stream.ts`）**：在 `compress` 提交前执行零 LLM 4 维质量审计（路径锚点、报错信号、幻觉 `mNNNNN` ref、退化占位检测），默认 `warn` 模式在回执附带非阻塞诊断（可切 `strict` 拦截严重缺陷）；同步对摘要中的敏感凭证脱敏，并按消息覆盖时间戳将中英文相对日期（如 `昨天`、`上周`、`yesterday`）幂等锚定为显式 ISO 日期。
+- **Metrics v2 离线评测框架（`benchmarks/`）**：内置 4 个确定性端到端压测场景（`npm run bench -- --assert`），量化 Token 缩减率、Prompt Cache 前缀一致率、报错/预览保真度、脱敏与审计精度、以及 SHA-256 无损切片还原效率。
 - **Anchored Summary & Self-Compact Rubric（`kernel/src/compression-rules.ts`、`kernel/src/prompts.ts`）**：可选开启的锚点槽位增量摘要（`anchoredSummary`）与自压缩触发准绳（`selfCompactRubric`），降低多轮压缩的信息衰减。
 - **Antigravity / Gemini 4 & Vertex Claude 细节增强**：
   - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
@@ -47,8 +50,9 @@
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
-    ├── src/                       # 代理主源码（含 batch-prune.ts、ingest-clean.ts 等增强）
-    ├── kernel/                    # acp-kernel 压缩内核源码与测试
+    ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
+    ├── kernel/                    # acp-kernel 压缩内核源码与测试（含 ccr-preview）
+    ├── benchmarks/                # Metrics v2 离线确定性评测套件
     ├── pi-subagents/              # 内置子包源码与测试
     ├── scripts/                   # 构建与检查脚本
     └── tests/                     # 单元测试套件
@@ -115,8 +119,8 @@ npm run build
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`、`outputSteering`、`ingestClean` 与 `batchPrune`。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的压缩触发阈值、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`（含 `exemptErrors` + `structured` 预览）、`outputSteering`、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `idleColdMinutes` + 无损 `snipEnabled`）。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的压缩触发阈值（含 `44% → 36%` 无损 Snip 水位，抢在 `46%` 硬截断之前）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
 
 ---
 
@@ -131,8 +135,13 @@ npm run typecheck
 # 运行 kernel 单元测试
 npm --prefix kernel test
 
-# 运行 Antigravity / v1internal 核心补丁单测
+# 运行 Metrics v2 离线确定性评测（带断言门禁）
+npm run bench -- --assert
+
+# 运行 v2.0.0 增强模块与 Antigravity / v1internal 核心补丁单测
 node --import ./tests/preload-test-env.mjs --import tsx --test `
+  tests/batch-prune-idle-snip.test.ts `
+  tests/compress-audit-and-redact.test.ts `
   tests/issue6457-v1internal-checkpoint.test.ts `
   tests/issue6842-google-signed-ordinary-text.test.ts `
   tests/issue6963-v1internal-continuation.test.ts `
