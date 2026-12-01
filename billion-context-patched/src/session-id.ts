@@ -1,6 +1,3 @@
-import { pckKeyAbated } from "./pck-probe.js";
-import { isCodexClient } from "./codex-compact.js";
-import { claudeLaneTokenIn } from "./claude-lane-token.js";
 import { resolveWireClientProfile } from "./server/lane-decisions.js";
 import type { PromptCacheRouting } from "./config.js";
 
@@ -194,7 +191,7 @@ function wireClientSignals(headers: Record<string, string | string[] | undefined
     return {
         headerNames,
         conversationSourceName: conversationHeaderSource(headers)?.name,
-        codexUserAgent: isCodexClient(headers),
+        codexUserAgent: false,
         personaSplitOff,
     };
 }
@@ -244,25 +241,7 @@ export function claudeAnthropicPersonaOrderApplies(headers: Record<string, strin
  *  substring, so the wrapper shape does not matter). Returns undefined when
  *  absent — the overwhelmingly common case (main turns, other hosts,
  *  un-upgraded installs) keeps resolution byte-identical to before. */
-export function claudeSubagentLaneTokenOf(messages: unknown): string | undefined {
-    if (!Array.isArray(messages)) return undefined;
-    for (const msg of messages) {
-        if (msg === null || typeof msg !== "object") continue;
-        const m = msg as { role?: unknown; content?: unknown };
-        if (m.role !== "user") continue;
-        if (typeof m.content === "string") return claudeLaneTokenIn(m.content);
-        if (Array.isArray(m.content)) {
-            for (const block of m.content) {
-                if (block === null || typeof block !== "object") continue;
-                const b = block as { type?: unknown; text?: unknown };
-                if (b.type === "text" && typeof b.text === "string") {
-                    const tok = claudeLaneTokenIn(b.text);
-                    if (tok !== undefined) return tok;
-                }
-            }
-        }
-        return undefined;
-    }
+export function claudeSubagentLaneTokenOf(_messages: unknown): string | undefined {
     return undefined;
 }
 
@@ -393,7 +372,7 @@ export function resolveRelayAffinityPck(
     sessionId?: string,
     modelId?: unknown,
 ): RelayAffinityPckDecision {
-    const ablated = pckKeyAbated(egressUrl, upstreamOrigin, modelId);
+    const ablated = false;
     const internalLane = identityHeaderName === "x-bili-plugin-conversation";
     const raw = typeof clientPck === "string" ? clientPck.trim() : "";
     // #5079: the plugin lane's identity always derives from the bili-internal

@@ -8,9 +8,6 @@ import { log as loggerLog } from "./logger.js";
 import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
-import { DEFAULT_MITM_DOMAINS, matchesAnyMitmDomain } from "./mitm-domains.js";
-
-import { parseCompatRoles } from "./compat-roles.js";
 import { parseModelEndpointPatterns, type ModelEndpointPattern } from "./model-endpoints.js";
 import { parseCompatDropFields } from "./compat-drop.js";
 import type { ImageBillingMode } from "./image-tokens.js";
@@ -19,9 +16,13 @@ import type { OutputSteeringConfig } from "./output-steering.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
 import type { CompressAuditConfig } from "./compress-audit.js";
-import { parseExternalSummaryChain, type ExternalSummaryChain, validSummaryCredentialName } from "./external-summary-settings.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
 import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
+
+const VALID_CREDENTIAL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+function validSummaryCredentialName(name: string): boolean {
+    return VALID_CREDENTIAL_NAME_RE.test(name);
+}
 
 export function safeReadJson(path: string): unknown {
     try {
@@ -216,7 +217,6 @@ export type CompressSettings = {
      *  (whole-chain replace at provider/model level, no sub-merge). File shape:
      *  references into the named providers table ("glm/glm-4.9-flash"),
      *  expanded at request-config time (see NamedProviderRecipe). */
-    externalSummary?: ExternalSummaryChain;
     /** Effective context window used by the compression engine — this is the
      *  model's context size. It is the **denominator** the kernel uses for its
      *  usage ratio (`usage = tokens / modelContextLimit`); it is NOT a
@@ -1356,30 +1356,8 @@ function mitmTwinCovers(routes: ProviderRoutes, target: URL): boolean {
  *  deliberately NOT checked here — keeping config load free of client-config
  *  file IO — and stay covered by the runtime [route] miss warning (#2317),
  *  which carries the same scheme-mismatch hint. */
-function warnInertMitmLaneKeys(routes: ProviderRoutes, env: NodeJS.ProcessEnv): void {
-    const fileConfig = loadConfigFile();
-    const mitmEnabled = (env.BILI_MITM ?? (fileConfig.mitm?.enabled === false ? "0" : "1")) !== "0";
-    if (!mitmEnabled) return;
-    const whitelist = [...DEFAULT_MITM_DOMAINS, ...resolveMitmDomains(env)];
-    for (const key of Object.keys(routes)) {
-        let u: URL;
-        try {
-            u = new URL(key);
-        } catch {
-            continue;
-        }
-        // http:// keys are never warned: MITM terminates TLS only, so a plain
-        // HTTP upstream has no MITM-lane traffic at all.
-        if (u.protocol !== "https:") continue;
-        if (!matchesAnyMitmDomain(u.hostname, whitelist)) continue;
-        if (!routeCarriesFields(routes[key])) continue;
-        if (mitmTwinCovers(routes, u)) continue;
-        const twin = "mitm://" + key.slice("https://".length);
-        warnNamedProviderOnce(
-            `mitm-inert:${key}`,
-            `providers."${key}" is inert for MITM-lane traffic to ${u.host} — CONNECT traffic looks up "${twin}", which has no entry, so these settings never apply to proxy-routed clients. Add a "${twin}" entry to cover them (the https:// entry still serves /bili/-embedded requests).`,
-        );
-    }
+function warnInertMitmLaneKeys(_routes: ProviderRoutes, _env: NodeJS.ProcessEnv): void {
+    // MITM lane removed in Antigravity single-channel build.
 }
 
 /** #3675: compress-block keys written on the ROUTE ROOT (URL lane or named
@@ -1928,7 +1906,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         promptCache: {
             routing: parsePromptCacheRouting(env.ACP_PROMPT_CACHE_ROUTING ?? fileConfig.promptCache?.routing),
         },
-        compat: { roles: parseCompatRoles(fileConfig.compat?.roles) ?? {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
+        compat: { roles: {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
         streamErrorShape: parseStreamErrorShape(env.BILI_STREAM_ERROR_SHAPE ?? fileConfig.compat?.streamErrorShape),
         degenerateTurn: parseDegenerateTurn(env.BILI_DEGENERATE_TURN ?? fileConfig.compat?.degenerateTurn),
         imageBilling: parseImageBilling(fileConfig.imageBilling),
@@ -3313,8 +3291,6 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
             }
         }
         const compat: ProviderRoute["compat"] = {};
-        const compatRoles = parseCompatRoles(obj.compat?.roles);
-        if (compatRoles) compat.roles = compatRoles;
         const compatDrops = parseCompatDropFields(obj.compat?.dropFields);
         if (compatDrops) compat.dropFields = compatDrops;
         if (Object.keys(compat).length > 0) route.compat = compat;
@@ -3482,17 +3458,6 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const obj = v as Record<string, unknown>;
     const out: CompressSettings = {};
-    if (obj.externalSummary !== undefined) {
-        try { out.externalSummary = parseExternalSummaryChain(obj.externalSummary); }
-        catch (error) {
-            // Keep the "unparseable values reject the whole compress block"
-            // contract, but make the rejection VISIBLE with the specific
-            // reason — silently dropping the block also reverts custom
-            // prompts/knobs to defaults, which must never pass unnoticed.
-            loggerLog("warn", `[config] compress.externalSummary is invalid (${error instanceof Error ? error.message : String(error)}); ignoring the whole compress section`);
-            return undefined;
-        }
-    }
     const numberOrPercent = (value: unknown): value is number | string =>
         typeof value === "number" && Number.isFinite(value)
         || (typeof value === "string" && /^\d+(\.\d+)?%$/.test(value.trim()));

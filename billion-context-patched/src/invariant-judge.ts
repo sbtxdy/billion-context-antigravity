@@ -55,8 +55,6 @@ import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "ac
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
 import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
-import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
-import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
 
 // `<acp tokens="N" type="T">ref</acp>`; angle brackets hex-escaped per KDD#2.
 // An optional leading newline is consumed too — the renderer injects the tag on
@@ -488,7 +486,7 @@ export function judgeInboundOutbound(
   // to the client. Skipping it here suppresses exactly the ownership verdict
   // (insertion / carrier-drift for a marker), while every other element keeps
   // being judged — and it grants no exemption to anything.
-  const isUnattributableSeparator = (k: number): boolean => ownershipUnknown && isSeparatorCoreShaped(exit[k]!);
+  const isUnattributableSeparator = (_k: number): boolean => false;
   const isProvenOrUnattributableSeparator = (k: number): boolean =>
     (ownedSep !== undefined && ownedSep.has(k)) || isUnattributableSeparator(k);
   // #564/#2627 continuity: an entry marker the producer proved it owned last
@@ -732,13 +730,6 @@ interface InvariantJudgeInput {
    *  the first client index of the live tail; the judge then validates only that
    *  suffix against the outbound (the rendered prefix is exempt). Absent ⇒ legacy. */
   renderTailStart?: number;
-  /** Producer-owned claims bound to the exact serialized Responses body.
-   *  Validated here against the same parsed wire used for the exit projection. */
-  separatorManifest?: SeparatorManifest;
-  /** #564/#2627: bili minted separator claims for this request, then an opaque
-   *  host rewrite destroyed their proof. Ownership is UNKNOWN (not "absent"), so
-   *  the judge must not report separator-ownership findings for this send while
-   *  still running every non-separator check. See JudgeOptions. */
   separatorOwnershipUnknown?: boolean;
   /** #4401: active-block coverage from host state (see JudgeOptions.coveredIds). */
   coveredIds?: ReadonlySet<string>;
@@ -830,27 +821,17 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
   if (!armed()) return undefined;
   try {
     const entry = input.originalMessages ?? [];
-    let parsed = input.parsed;
-    if (parsed === undefined && input.separatorManifest !== undefined && input.protocol === "responses" && typeof input.body === "string") {
-      parsed = JSON.parse(input.body) as Record<string, unknown>;
-    }
+    const parsed = input.parsed;
     const exitCores0 = parseExitCores(input.body, input.protocol, parsed);
     if (!exitCores0) return undefined; // unparseable/unknown wire → skip, never false-positive
     const exitCores = fault ? fault([...exitCores0]) : exitCores0;
-    const separatorProvenance = input.separatorManifest !== undefined && input.protocol === "responses" && Array.isArray(parsed?.input)
-      ? separatorCoreProvenance(separatorProvenanceSet(input.separatorManifest, parsed.input, typeof input.body === "string" ? input.body : undefined), exitCores)
-      : undefined;
     const v = judgeInboundOutbound(entry, exitCores, {
       renderTailStart: input.renderTailStart,
-      ...(separatorProvenance !== undefined ? { separatorProvenance } : {}),
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
     });
-    // Every judged request reports its verdict (ok or not): consumers must be
-    // able to see folded-but-clean traffic too, not just violations — that is
-    // how the live I2 path proves a real fold stayed green (#3842).
     (sink ?? defaultSink(input.sessionId, "main"))({ ...v, lane: "main" });
-    return separatorProvenance !== undefined && separatorProvenance.size > 0 ? separatorProvenance : undefined;
+    return undefined;
   } catch {
     // advisory layer: a judge failure must never disturb the request
     return undefined;
@@ -872,46 +853,23 @@ export function maybeJudgeContinuity(
   body: string | Buffer,
   protocol: string | undefined,
   sessionId?: string,
-  /** #564/#2627: producer-recorded ordering-separator slots for `body`, the
-   *  exact wire array those slots index into, and the core list that array was
-   *  rendered from (the lockstep partner that assigns each marker its real wire
-   *  index). Absent on non-Responses wires and on rounds whose fold added no
-   *  marker — the judge then behaves as before. */
-  slots?: readonly SeparatorSlot[],
-  bodyArr?: readonly unknown[],
-  /** #564/#2627: what this function (or the main-lane judge) returned for
-   *  `prev` — the entry markers bili proved it owned when it sent them. */
+  _slots?: readonly unknown[],
+  _bodyArr?: readonly unknown[],
   prevSeparatorProvenance?: ReadonlySet<number>,
 ): ReadonlySet<number> | undefined {
-  const hasSlots = Array.isArray(slots) && slots.length > 0 && Array.isArray(bodyArr);
-  if (!armed() || (!prev && !hasSlots)) return undefined;
+  if (!armed() || !prev) return undefined;
   try {
     const exitCores0 = parseExitCores(body, protocol);
     if (!exitCores0) return undefined;
     const exitCores = fault ? fault([...exitCores0]) : exitCores0;
-    // #564/#2627: the producer's carrier objects are matched against `bodyArr` —
-    // the exact array the sent body was serialized from — by one linear reference
-    // walk. The owned wire indexes are then translated to exit-core indexes with
-    // the `wireIndex` the codec stamps, so the exemption lands on the parsed core
-    // that came from the producer's item and nowhere else. A missing or replaced
-    // carrier, or an absent array (shed round), claims nothing.
-    const provenance = (() => {
-      if (!hasSlots) return undefined;
-      const manifest = collectSeparatorManifest(bodyArr!, slots!, typeof body === "string" ? body : undefined);
-      if (manifest === undefined) return undefined;
-      const owned = separatorCoreProvenance(separatorProvenanceSet(manifest, bodyArr!, typeof body === "string" ? body : undefined), exitCores);
-      return owned.size > 0 ? owned : undefined;
-    })();
-    const entry = prev ? parseExitCores(prev, protocol) : undefined;
-    if (!entry) return provenance;
+    const entry = parseExitCores(prev, protocol);
+    if (!entry) return undefined;
     const v = judgeInboundOutbound(entry, exitCores, {
-      ...(provenance !== undefined ? { separatorProvenance: provenance } : {}),
       ...(prevSeparatorProvenance !== undefined && prevSeparatorProvenance.size > 0 ? { entrySeparatorProvenance: prevSeparatorProvenance } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
-    return provenance;
+    return undefined;
   } catch {
-    // advisory layer: a judge failure must never disturb the request
     return undefined;
   }
 }

@@ -1,9 +1,6 @@
-import { anthropicToCore, googleToCore, openaiToCore } from "acp-kernel/wire";
+import { googleToCore } from "acp-kernel/wire";
 import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { stripRawStage } from "./marker/engine.js";
-import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./loop/adapter-responses.js";
-import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
-import { replaceBiliCompactionItems } from "./codex-compact.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./store.js";
@@ -73,7 +70,7 @@ import type { WireProtocol } from "./util.js";
  *  v1, so identified resumes on those wires (codex over /v1/responses;
  *  gemini clients with a conversation header) inherited nothing but lineage
  *  and re-folded everything the parent had already folded. */
-const SUPPORTED: ReadonlySet<WireProtocol> = new Set<WireProtocol>(["openai", "anthropic", "responses", "google"]);
+const SUPPORTED: ReadonlySet<WireProtocol> = new Set<WireProtocol>(["google"]);
 
 interface ForkAdoptionPlan {
     /** Blocks to seed (active adoptables + their tier children, inactive). */
@@ -111,26 +108,8 @@ interface ForkAdoptionPlan {
 export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
     const clone = structuredClone(parsed) as Record<string, unknown>;
-    if (protocol === "responses") {
-        if (Array.isArray(clone.input)) {
-            const { items, replaced, dropped } = replaceBiliCompactionItems(clone.input);
-            if (replaced + dropped > 0) clone.input = items;
-        }
-        normalizeResponsesMessageItems(clone.input);
-        sanitizeResponsesInputIds(clone.input);
-        dropWhitespaceResponsesMessages(clone.input);
-        stripRawStage(clone, "responses");
-        return responsesToCoreWithToolImages(clone as Parameters<typeof responsesToCoreWithToolImages>[0]).msgs;
-    }
-    if (protocol === "google") {
-        stripRawStage(clone, "google");
-        return googleToCore(clone as Parameters<typeof googleToCore>[0]).msgs;
-    }
-    stripRawStage(clone, protocol);
-    if (protocol === "openai") {
-        return openaiToCore(clone as Parameters<typeof openaiToCore>[0]).msgs;
-    }
-    return anthropicToCore(clone as Parameters<typeof anthropicToCore>[0]).msgs;
+    stripRawStage(clone, "google");
+    return googleToCore(clone as Parameters<typeof googleToCore>[0]).msgs;
 }
 
 /** Refs cited by placeholder-shaped incoming messages (#1341). Such a

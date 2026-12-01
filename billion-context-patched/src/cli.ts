@@ -7,7 +7,6 @@ import { startServer } from "./server.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
 import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
-import { hydrateResignPending } from "./apig-resign.js";
 import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
@@ -379,7 +378,6 @@ export async function main(): Promise<void> {
     recordEngineBootstrap(bootstrapOutcome);
     await startServer(opts);
 
-    void hydrateResignPending();
     void hydrateRolloutIdentity();
     void hydrateAffinityUnified();
 }

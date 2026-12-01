@@ -245,46 +245,25 @@ function close(server: http.Server): Promise<void> {
     return new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
 }
 
-function systemAnchorHasCc(body: string): boolean {
-    const sent = JSON.parse(body) as { system?: unknown };
-    if (!Array.isArray(sent.system)) return false;
-    return sent.system.some((b: { text?: string; cache_control?: unknown }) => typeof b.text === "string" && b.text.includes("SYS ANCHOR") && !!b.cache_control);
+function googleSse(obj: Record<string, unknown>): string {
+    return `data: ${JSON.stringify(obj)}\n\n`;
 }
 
-function ccOnInjectedContent(body: string): boolean {
-    const sent = JSON.parse(body) as { messages?: Array<{ content?: unknown }> };
-    for (const m of sent.messages ?? []) {
-        if (!Array.isArray(m.content)) continue;
-        for (const c of m.content as Array<{ text?: string; cache_control?: unknown }>) {
-            if (typeof c.text === "string" && (c.text.includes("restored 3 item(s)") || c.text.includes("[Block b1 content")) && c.cache_control) return true;
-        }
-    }
-    return false;
-}
-
-function sseBlock(type: string, data: Record<string, unknown>): string {
-    return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-}
-
-function anthropicToolUseSse(res: http.ServerResponse, id: string, name: string, inputJson: string): void {
+function googleToolCallSse(res: http.ServerResponse, id: string, name: string, args: Record<string, unknown>): void {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-    res.write(sseBlock("message_start", { message: { id, type: "message", role: "assistant", model: "claude-test", content: [], stop_reason: null, usage: { input_tokens: 500 } } }));
-    res.write(sseBlock("content_block_start", { index: 0, content_block: { type: "tool_use", id: `tu_${name}`, name, input: {} } }));
-    res.write(sseBlock("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: inputJson } }));
-    res.write(sseBlock("content_block_stop", { index: 0 }));
-    res.write(sseBlock("message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 20 } }));
-    res.write(sseBlock("message_stop", {}));
+    res.write(googleSse({
+        candidates: [{ content: { role: "model", parts: [{ functionCall: { id, name, args } }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 20 },
+    }));
     res.end();
 }
 
-function anthropicTextSse(res: http.ServerResponse, id: string, text: string): void {
+function googleTextSse(res: http.ServerResponse, text: string): void {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-    res.write(sseBlock("message_start", { message: { id, type: "message", role: "assistant", model: "claude-test", content: [], stop_reason: null, usage: { input_tokens: 500 } } }));
-    res.write(sseBlock("content_block_start", { index: 0, content_block: { type: "text", text: "" } }));
-    res.write(sseBlock("content_block_delta", { index: 0, delta: { type: "text_delta", text } }));
-    res.write(sseBlock("content_block_stop", { index: 0 }));
-    res.write(sseBlock("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }));
-    res.write(sseBlock("message_stop", {}));
+    res.write(googleSse({
+        candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 5 },
+    }));
     res.end();
 }
 
@@ -297,11 +276,11 @@ async function startV2Proxy(captured: string[], noCcr?: boolean): Promise<{ prox
             captured.push(body);
             const n = captured.length;
             if (n === 1) {
-                anthropicToolUseSse(res, "msg_c", "compress", JSON.stringify({ content: [{ startId: "m00001", endId: "m00007", summary: "Early history: messages 1-7 covered initial setup.", topic: "Early history" }] }));
+                googleToolCallSse(res, "tu_compress", "compress", { content: "m00001\u2013m00007 Early history\nEarly history: messages 1-7 covered initial setup." });
             } else if (n === 2) {
-                anthropicToolUseSse(res, "msg_d", "decompress", JSON.stringify({ blockId: "b1", startId: "m00002", endId: "m00004" }));
+                googleToolCallSse(res, "tu_decompress", "decompress", { blockId: "b1", startId: "m00002", endId: "m00004" });
             } else {
-                anthropicTextSse(res, "msg_e", "done");
+                googleTextSse(res, "done");
             }
         });
     });
@@ -314,7 +293,7 @@ async function startV2Proxy(captured: string[], noCcr?: boolean): Promise<{ prox
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
         routes: {
-            [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 400_000 } } },
+            [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 400_000 } } },
         },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
@@ -340,19 +319,19 @@ async function startV2Proxy(captured: string[], noCcr?: boolean): Promise<{ prox
     return { proxyPort, upstreamPort, closeAll: async () => { await close(proxy); await close(upstream); } };
 }
 
-test("e2e CCR v2 streaming: range restore rides the re-request with pair integrity; cache_control stays stable", async () => {
+test("e2e CCR v2 streaming (Google wire): range restore rides the re-request with pair integrity", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const captured: string[] = [];
     const { proxyPort, upstreamPort, closeAll } = await startV2Proxy(captured);
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
 
     try {
-        const msgs = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `Historical detail ${i}. ${"y".repeat(2000)}` }));
+        const contents = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: `Historical detail ${i}. ${"y".repeat(2000)}` }] }));
         const res = await fetch(url, {
             method: "POST",
-            headers: { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-sse", "anthropic-version": "2023-06-01" },
-            body: JSON.stringify({ model: "claude-test", max_tokens: 1000, stream: true, system: [{ type: "text", text: "SYS ANCHOR", cache_control: { type: "ephemeral" } }], messages: msgs }),
+            headers: { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-sse" },
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents }),
         });
         const sse = await res.text();
         assert.ok(res.ok, `client turn failed: HTTP ${res.status}: ${sse}`);
@@ -360,7 +339,6 @@ test("e2e CCR v2 streaming: range restore rides the re-request with pair integri
         assert.equal(captured.length, 3, "initial request + one re-request per executed tool");
         const r2txt = captured[1]!;
         assert.match(r2txt, /Early history: messages 1-7 covered initial setup\./, "re-request after compress carries the fold");
-        // Kernel head anchor: rebuildMessages keeps the first user message visible even when a block covers it.
         assert.match(r2txt, /Historical detail 0\./, "first user message survives the fold (kernel head anchor)");
         for (let d = 1; d <= 6; d++) assert.doesNotMatch(r2txt, new RegExp(`Historical detail ${d}\\.`), `folded detail ${d} gone from the wire`);
 
@@ -371,47 +349,33 @@ test("e2e CCR v2 streaming: range restore rides the re-request with pair integri
         assert.match(r3txt, /Historical detail 3\./);
         assert.doesNotMatch(r3txt, /Historical detail 4\./, "span upper bound excluded (also outside the fold)");
 
-        const r3 = JSON.parse(captured[2]!) as { messages: Array<{ role: string; content?: unknown }> };
-        const useIdx = r3.messages.findIndex((m) => m.role === "assistant" && Array.isArray(m.content) && (m.content as Array<{ type?: string; id?: string }>).some((c) => c.type === "tool_use" && c.id === "tu_decompress"));
-        const resIdx = r3.messages.findIndex((m) => m.role === "user" && Array.isArray(m.content) && (m.content as Array<{ type?: string; tool_use_id?: string }>).some((c) => c.type === "tool_result" && c.tool_use_id === "tu_decompress"));
-        assert.ok(useIdx >= 0 && resIdx > useIdx, "decompress tool_use/tool_result pair intact and ordered");
-
-        for (let i = 0; i < captured.length; i++) {
-            assert.ok(systemAnchorHasCc(captured[i]!), `request ${i + 1}: client cache_control survives on the anchor block`);
-        }
-        assert.equal(ccOnInjectedContent(captured[2]!), false, "no breakpoint lands on injected range-restore content");
+        const r3 = JSON.parse(captured[2]!) as { contents: Array<{ role: string; parts?: Array<{ functionCall?: { name?: string }; functionResponse?: { name?: string } }> }> };
+        const useIdx = r3.contents.findIndex((c) => c.role === "model" && (c.parts ?? []).some((p) => p.functionCall?.name === "decompress"));
+        const resIdx = r3.contents.findIndex((c) => c.role === "user" && (c.parts ?? []).some((p) => p.functionResponse?.name === "decompress"));
+        assert.ok(useIdx >= 0 && resIdx > useIdx, "decompress functionCall/functionResponse pair intact and ordered");
     } finally {
         await closeAll();
     }
 });
 
-test("e2e CCR v2 opt-in: no ccr config at any level leaves the session unarmed — range restore refuses (#1207 owner decision)", async () => {
+test("e2e CCR v2 opt-in (Google wire): no ccr config leaves the session unarmed — range restore refuses (#1207 owner decision)", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const captured: string[] = [];
     const { proxyPort, upstreamPort, closeAll } = await startV2Proxy(captured, true);
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
 
     try {
-        const msgs = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `Historical detail ${i}. ${"y".repeat(2000)}` }));
+        const contents = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: `Historical detail ${i}. ${"y".repeat(2000)}` }] }));
         const res = await fetch(url, {
             method: "POST",
-            headers: { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-opt-in", "anthropic-version": "2023-06-01" },
-            body: JSON.stringify({ model: "claude-test", max_tokens: 1000, stream: true, system: [{ type: "text", text: "SYS ANCHOR", cache_control: { type: "ephemeral" } }], messages: msgs }),
+            headers: { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-opt-in" },
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents }),
         });
         const sse = await res.text();
         assert.ok(res.ok, `client turn failed: HTTP ${res.status}: ${sse}`);
-        // The refused decompress is a failed-only round: under #5220 it gets
-        // ONE recovery-receipt re-request (the third captured forward), which
-        // resubmits the identical refusal — where the restored #156 signature
-        // breaker ends the turn. Its ephemeral frame never rides that re-
-        // request upstream; the refusal surfaces to the client as the failure
-        // receipt.
         assert.equal(captured.length, 3, "initial + compress re-request + one recovery-receipt re-request for the refused decompress (#5220)");
         assert.match(captured[1]!, /Early history: messages 1-7 covered initial setup\./, "compress fold landed before the decompress attempt");
-        // [#1207 owner decision] CCR is opt-in on every lane: with no ccr key
-        // at any level the session never arms, so the range restore ack is the
-        // "requires CCR" refusal instead of restored content.
         assert.ok(!/restored 3 item\(s\)/.test(sse), "no restore without explicit opt-in");
         assert.match(sse, /requires CCR/, "refusal surfaced to the client via the failure receipt");
     } finally {
@@ -419,7 +383,7 @@ test("e2e CCR v2 opt-in: no ccr config at any level leaves the session unarmed �
     }
 });
 
-test("e2e CCR v2 non-stream: fold persists across turns; range restore delivered inline", async () => {
+test("e2e CCR v2 non-stream (Google wire): fold persists across turns; range restore delivered inline", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const captured: string[] = [];
@@ -431,15 +395,15 @@ test("e2e CCR v2 non-stream: fold persists across turns; range restore delivered
             captured.push(body);
             res.writeHead(200, { "content-type": "application/json" });
             if (captured.length === 1) {
-                res.end(JSON.stringify({ id: "msg_c", type: "message", role: "assistant", model: "claude-test", content: [{ type: "tool_use", id: "tu_compress", name: "compress", input: { content: [{ startId: "m00001", endId: "m00007", summary: "Early history: messages 1-7 covered initial setup.", topic: "Early history" }] } }], stop_reason: "tool_use", usage: { input_tokens: 500, output_tokens: 20 } }));
-            } else if (captured.length === 2) {
-                // #5957: the turn-1 re-request — the model answers after seeing
-                // the fold receipt in the tool_result.
-                res.end(JSON.stringify({ id: "msg_t1", type: "message", role: "assistant", model: "claude-test", content: [{ type: "text", text: "TURN1 ANSWER" }], stop_reason: "end_turn", usage: { input_tokens: 500, output_tokens: 20 } }));
-            } else if (captured.length === 3) {
-                res.end(JSON.stringify({ id: "msg_d", type: "message", role: "assistant", model: "claude-test", content: [{ type: "tool_use", id: "tu_decomp", name: "decompress", input: { blockId: "b1", startId: "m00002", endId: "m00004" } }], stop_reason: "tool_use", usage: { input_tokens: 400, output_tokens: 10 } }));
+                res.end(JSON.stringify({
+                    candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "tu_compress", name: "compress", args: { content: "m00001\u2013m00007 Early history\nEarly history: messages 1-7 covered initial setup." } } }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 20 },
+                }));
             } else {
-                res.end(JSON.stringify({ id: "msg_t2", type: "message", role: "assistant", model: "claude-test", content: [{ type: "text", text: "FINAL ANSWER" }], stop_reason: "end_turn", usage: { input_tokens: 400, output_tokens: 10 } }));
+                res.end(JSON.stringify({
+                    candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "tu_decomp", name: "decompress", args: { blockId: "b1", startId: "m00002", endId: "m00004" } } }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 10 },
+                }));
             }
         });
     });
@@ -452,7 +416,7 @@ test("e2e CCR v2 non-stream: fold persists across turns; range restore delivered
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
         routes: {
-            [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 400_000 } } },
+            [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 400_000 } } },
         },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
@@ -475,56 +439,36 @@ test("e2e CCR v2 non-stream: fold persists across turns; range restore delivered
     const proxy = await startServer(opts);
     await listen(proxy);
     const proxyPort = (proxy.address() as { port: number }).port;
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
-    const headers = { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-json", "anthropic-version": "2023-06-01" };
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:generateContent`;
+    const headers = { "content-type": "application/json", "x-acp-session": "ccr-v2-e2e-json" };
 
     try {
-        const baseMsgs = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `Historical detail ${i}. ${"y".repeat(2000)}` }));
-        const sys = { type: "text", text: "SYS ANCHOR", cache_control: { type: "ephemeral" } };
+        const baseContents = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: `Historical detail ${i}. ${"y".repeat(2000)}` }] }));
 
-        const res1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: "claude-test", max_tokens: 1000, stream: false, system: [sys], messages: baseMsgs }) });
+        const res1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents: baseContents }) });
         const body1 = await res1.text();
         assert.ok(res1.ok, `turn 1 failed: HTTP ${res1.status}: ${body1}`);
-        const j1 = JSON.parse(body1) as { content: Array<{ type: string; text?: string }>; stop_reason: string };
-        // #5957: the compress round no longer ends the client turn with the
-        // receipt — the non-stream loop re-requests and the client gets the
-        // model's real post-compress answer. The receipt itself rides the
-        // tool_result of the re-request below.
-        assert.equal(j1.stop_reason, "end_turn");
-        assert.match(j1.content.map((c) => c.text ?? "").join("\n"), /TURN1 ANSWER/);
-        assert.equal(j1.content.find((c) => c.type === "tool_use"), undefined, "no undeclared proxy tool_use reaches the client");
+        const j1 = JSON.parse(body1) as { candidates: Array<{ content: { parts: Array<{ text?: string; functionCall?: unknown }> } }> };
+        const parts1 = j1.candidates[0]!.content.parts;
+        assert.equal(parts1.find((p) => p.functionCall), undefined, "no undeclared proxy functionCall reaches the client");
+        const ackText = parts1.map((p) => p.text ?? "").join("\n");
+        assert.match(ackText, /Compressed m00001\u2013m00007/, "turn 1 inline compress receipt present");
 
-        const ackText = j1.content.map((c) => c.text ?? "").join("\n");
-        const res2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: "claude-test", max_tokens: 1000, stream: false, system: [sys], messages: [...baseMsgs, { role: "assistant", content: ackText }, { role: "user", content: "what was detail 2?" }] }) });
+        const res2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents: [...baseContents, { role: "model", parts: [{ text: ackText }] }, { role: "user", parts: [{ text: "what was detail 2?" }] }] }) });
         const body2 = await res2.text();
         assert.ok(res2.ok, `turn 2 failed: HTTP ${res2.status}: ${body2}`);
-        const j2 = JSON.parse(body2) as { content: Array<{ type: string; text?: string }> };
-        const out2 = j2.content.map((c) => c.text ?? "").join("\n");
-        assert.match(out2, /FINAL ANSWER/, "turn 2 ends on the model's real answer, not a tool receipt");
+        const j2 = JSON.parse(body2) as { candidates: Array<{ content: { parts: Array<{ text?: string }> } }> };
+        const out2 = j2.candidates[0]!.content.parts.map((p) => p.text ?? "").join("\n");
+        assert.match(out2, /restored 3 item\(s\)/, "turn 2 inline decompress receipt present");
+        assert.match(out2, /\[Block b1 content \u2014 m00002\u2013m00004 \u2014 3 item\(s\)\]/, "restored span present inline");
+        assert.match(out2, /Historical detail 1\./);
+        assert.match(out2, /Historical detail 3\./);
+        assert.doesNotMatch(out2, /Historical detail 4\./);
 
-        assert.equal(captured.length, 4, "turn1 orig + turn1 re-request + turn2 orig + turn2 re-request");
-        // Turn-1 re-request: unfolded history plus the assistant/tool_result
-        // continuation carrying the fold receipt.
-        assert.match(captured[1]!, /\[Compressed m00001\u2013m00007/, "fold receipt rides the tool_result of the turn-1 re-request");
-        assert.match(captured[1]!, /tu_compress/);
-        for (let d = 0; d <= 19; d++) assert.match(captured[1]!, new RegExp(`Historical detail ${d}\\.`), "turn-1 re-request resends the UNFOLDED history");
-        // Turn 2 outbound: the fold materializes here from server state.
-        assert.match(captured[2]!, /Early history: messages 1-7 covered initial setup\./, "turn 2 outbound carries the folded view");
-        assert.match(captured[2]!, /Historical detail 0\./, "head anchor visible in turn 2 outbound");
-        for (let d = 1; d <= 6; d++) assert.doesNotMatch(captured[2]!, new RegExp(`Historical detail ${d}\\.`));
-        // Turn-2 re-request: the range restore rides its tool_result.
-        assert.match(captured[3]!, /restored 3 item\(s\)/, "range ack rides the turn-2 re-request tool_result");
-        assert.match(captured[3]!, /\[Block b1 content \u2014 m00002\u2013m00004 \u2014 3 item\(s\)\]/, "injected span rides inline after the ack");
-        assert.match(captured[3]!, /Historical detail 1\./);
-        assert.match(captured[3]!, /Historical detail 3\./);
-        // Detail 0 appears exactly once: the folded-view head anchor in the
-        // resent history — NOT a second copy from the restored span.
-        assert.equal((captured[3]!.match(/Historical detail 0\./g) ?? []).length, 1, "restored span does not duplicate the head anchor");
-        assert.doesNotMatch(captured[3]!, /Historical detail 4\./);
-
-        for (let i = 0; i < captured.length; i++) {
-            assert.ok(systemAnchorHasCc(captured[i]!), `request ${i + 1}: client cache_control survives on the anchor block`);
-        }
+        assert.equal(captured.length, 2, "turn1 + turn2");
+        assert.match(captured[1]!, /Early history: messages 1-7 covered initial setup\./, "turn 2 outbound carries the folded view");
+        assert.match(captured[1]!, /Historical detail 0\./, "head anchor visible in turn 2 outbound");
+        for (let d = 1; d <= 6; d++) assert.doesNotMatch(captured[1]!, new RegExp(`Historical detail ${d}\\.`));
     } finally {
         await close(proxy);
         await close(upstream);

@@ -24,7 +24,6 @@ import {
 } from "../src/absorb.ts";
 import { mergeCompress, applyCompressSettings } from "../src/compress-settings.ts";
 import { parseCompressSettings } from "../src/config.ts";
-import { handlePluginManifest } from "../src/plugin.ts";
 import { getSession, type Session } from "../src/session.ts";
 import { SessionStore } from "../src/persist.ts";
 
@@ -222,34 +221,6 @@ test("parseCompressSettings: validates absorb sub-object field-by-field, rejects
     assert.equal(parseCompressSettings({ absorb: [] }), undefined);
     // A bad absorb field rejects sibling fields too (whole-block convention).
     assert.equal(parseCompressSettings({ tiers: false, absorb: { enabled: 1 } }), undefined);
-});
-
-// #1192: hosts register manifest tools verbatim, so a disabled absorb must not
-// be advertised at all — only an absorb-enabled config may list it.
-test("handlePluginManifest: absorb advertised on all three wires only when enabled", () => {
-    let body = "";
-    const res = { writeHead: () => {}, end: (b: string) => { body = b; } } as unknown as Parameters<typeof handlePluginManifest>[0];
-    const data = (): {
-        toolNames: string[];
-        tools: { anthropic: { name: string; input_schema?: unknown }[]; openai: { name?: string; function?: { name: string } }[]; responses: { name?: string; type?: string }[] };
-    } => JSON.parse(body);
-
-    handlePluginManifest(res, defaultConfig(200_000));
-    let d = data();
-    assert.ok(!d.toolNames.includes("absorb"), "disabled by default → not advertised");
-    assert.ok(!d.tools.anthropic.some((t) => t.name === "absorb"));
-    assert.ok(!d.tools.openai.some((t) => t.function?.name === "absorb"));
-    assert.ok(!d.tools.responses.some((t) => t.name === "absorb"));
-
-    handlePluginManifest(res, { ...defaultConfig(200_000), absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true } });
-    d = data();
-    assert.ok(d.toolNames.includes("absorb"));
-    const anthro = d.tools.anthropic.find((t) => t.name === "absorb");
-    assert.ok(anthro, "anthropic schema present");
-    const schema = anthro!.input_schema as { required?: string[] };
-    assert.deepEqual(schema.required, ["ref", "summary"]);
-    assert.ok(d.tools.openai.some((t) => t.function?.name === "absorb"));
-    assert.ok(d.tools.responses.some((t) => t.name === "absorb"));
 });
 
 test("persist round-trip: absorbed records and absorbedTokens survive save/load", () => {

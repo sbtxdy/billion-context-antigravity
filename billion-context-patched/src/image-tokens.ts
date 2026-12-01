@@ -26,8 +26,6 @@
 //            serving a true byte-billing relay set imageBilling:"bytes" on that
 //            route (or BILI_IMAGE_BILLING=bytes).
 
-import { responsesToolImageParts } from "./responses-tool-output.js";
-
 export const REMOTE_IMAGE_TOKENS = 4096;
 
 /** #767: flat per-image cost in pixels mode when the container has no parsable
@@ -277,7 +275,7 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
         if (!Array.isArray(input)) return 0;
         for (const item of input) {
             if (!isObj(item)) continue;
-            const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
+            const parts = Array.isArray(item.content) ? item.content : undefined;
             if (!parts) {
                 // #3398/#3412-review: unknown top-level item types are NOT
                 // priced here — codex's control carriers (compaction,
@@ -434,7 +432,7 @@ export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "resp
         if (!Array.isArray(input)) return 0;
         for (const item of input) {
             if (!isObj(item)) continue;
-            const parts = Array.isArray(item.content) ? item.content : responsesToolImageParts(item);
+            const parts = Array.isArray(item.content) ? item.content : undefined;
             if (!parts) continue; // #3398 lockstep: no opaque top-level-item charge (see cost walker).
             for (const part of parts) {
                 if (!isObj(part)) continue;

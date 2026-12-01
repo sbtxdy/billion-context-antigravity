@@ -56,13 +56,16 @@ import {
     buildCompressHybridSystemPrompt,
     defaultPrompts,
     WHEN_NOT_TO_COMPRESS,
+    FUNCTION_ACP_TAGS_TIMESTAMPED,
+    LEAN_HOW_TO_COMPRESS,
+    LEAN_HOW_TO_COMPRESS_TIMESTAMPED,
     ACP_TOOL_NAMES,
     COMPRESS_TOOL_NAME,
 } from "acp-kernel";
 import type { CompressPromptSections, Prompts, SectionOverride, ToolPrompts } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
-import { EXTERNAL_SUMMARY_NOTE } from "./external-summary-surface.js";
+import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 
 export {
     COMPRESS_TOOL_NAME,
@@ -803,6 +806,17 @@ const SUMMARY_BUDGET_NOTE =
  *  external-summary disclosure instead: the model's summary is only a hint the
  *  kernel never checks against the cap (the service's output is), so the
  *  budget rule cannot apply (#4460). */
-export function withSummaryBudgetNote(text: string, external: boolean): string {
-    return text + (external ? EXTERNAL_SUMMARY_NOTE : SUMMARY_BUDGET_NOTE);
+export function withSummaryBudgetNote(text: string): string {
+    return text + SUMMARY_BUDGET_NOTE;
+}
+
+export function messageTimestampSections(
+    sections: CompressPromptSections | undefined,
+    kind: "function" | "hybrid" = "function",
+): CompressPromptSections | undefined {
+    if (!resolveMessageTimestamps(loadConfigFile().compress)) return sections;
+    const out: CompressPromptSections = { ...sections };
+    if (kind === "function" && out.acpTags === undefined) out.acpTags = FUNCTION_ACP_TAGS_TIMESTAMPED;
+    if (out.howToCompress === LEAN_HOW_TO_COMPRESS) out.howToCompress = LEAN_HOW_TO_COMPRESS_TIMESTAMPED;
+    return out;
 }

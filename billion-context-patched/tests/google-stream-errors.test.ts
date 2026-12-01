@@ -7,7 +7,6 @@ import { createCore, createInitialState } from "acp-kernel";
 import { createGoogleAdapter } from "../src/loop/adapter-google.ts";
 import { runCompressLoop } from "../src/loop/core.ts";
 import type { LoopCtx, ParsedStreamEvent } from "../src/loop/core.ts";
-import { pipePluginChatWithStrip } from "../src/plugin.ts";
 
 const quota = { code: 429, status: "RESOURCE_EXHAUSTED", message: "quota exhausted for fixture-model" };
 const unavailable = { code: 503, status: "UNAVAILABLE", message: "fixture service temporarily unavailable" };
@@ -152,15 +151,3 @@ test("#6629: a Google error after a proxy tool keeps its cause without replaying
     assert.doesNotMatch(result.output, /finishReason/);
 });
 
-test("#6629: the plugin-owned Google path still forwards the provider error verbatim", async () => {
-    const frame = sse({ error: quota });
-    const chunks: Buffer[] = [];
-    const response = {
-        destroyed: false, writableEnded: false,
-        write(chunk: Buffer | string) { chunks.push(Buffer.from(chunk)); return true; },
-        end() { this.writableEnded = true; return this; },
-        once() { return this; },
-    };
-    await pipePluginChatWithStrip(new Response(frame).body!, response as unknown as http.ServerResponse, "google");
-    assert.equal(Buffer.concat(chunks).toString("utf8"), frame);
-});

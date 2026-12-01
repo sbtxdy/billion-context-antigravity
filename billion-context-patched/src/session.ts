@@ -6,7 +6,6 @@ import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
-import { agentProviderRecipes } from "./agent-providers.js";
 import { durableMessageToolPaths, withDurableProtection } from "./durable-message-guards.js";
 import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
@@ -917,7 +916,7 @@ function liveFileOverlayConfig(base: Config): Config {
     const compress = loadConfigFile().compress;
     if (!compress || !hasCompressSettings(compress)) return base;
     const limit = resolveContextLimitValue(compress.modelContextLimit, base.modelContextLimit);
-    return applyCompressSettings(base, limit, compress, { ...agentProviderRecipes(), ...loadNamedProviders() });
+    return applyCompressSettings(base, limit, compress, loadNamedProviders());
 }
 
 export function effectiveConfig(session: Session | undefined, fallback: Config): Config {

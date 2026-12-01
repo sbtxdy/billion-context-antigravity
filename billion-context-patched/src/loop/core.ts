@@ -12,7 +12,6 @@ import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
-import type { SeparatorSlot } from "../server/responses-ordering.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
@@ -28,14 +27,11 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
-import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
-import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
-import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
@@ -266,7 +262,7 @@ export interface LoopCtx {
      *  built from the fold this loop just materialized, so their separators are
      *  minted here rather than by prepare; without this the continuity judge
      *  would read a newly added marker as a mid-insertion. */
-    separatorSlots?: () => readonly SeparatorSlot[] | undefined;
+    separatorSlots?: () => readonly unknown[] | undefined;
     /** #564/#2627: the core list `separatorSlots` indexes into, as rendered into
      *  this round's wire. Read together with the slots so the judge maps producer
      *  identity to a final wire index instead of searching the array. */
@@ -452,9 +448,7 @@ export async function executeProxyToolAsync(
     // carries the image bytes; the loop attaches them as an ephemeral carrier
     // message (see proxyResults below).
     if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
-    if (toolName !== "compress") return executeProxyTool(toolName, args, ctx, callId, rawArguments);
-    const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-    return applyConfiguredCompression(input, ctx, callId, signal);
+    return executeProxyTool(toolName, args, ctx, callId, rawArguments);
 }
 
 export function executeProxyTool(
@@ -664,7 +658,7 @@ export async function* runCompressLoop(
         // (the loop's own round budget already bounds amplification; arming the
         // hold from loop verdicts lets the relay's pre-forward gate protect the
         // NEXT client turn without changing loop behavior mid-flight).
-        const throttledSend = fetchWithRetry(
+        return fetchWithRetry(
             requestOptions.url,
             {
                 method: "POST",
@@ -675,33 +669,11 @@ export async function* runCompressLoop(
             undefined,
             signal,
             (info) => {
-                if (info.status === 429) {
-                    const modelScope = throttle429ModelScope(info.status, requestModel, info.detail);
-                    noteUpstreamThrottle429(requestOptions.url, requestOptions.headers, null, Date.now(), modelScope); // Retry-After is not carried on replay metadata.
-                }
-                // #189: correlate the rejection with the rewrite that
-                // preceded it (shrink ratio + fold point), if any.
                 const lc = lastCompressSuffix(ctx.session.lastCompress);
                 ctx.log(`[acp-proxy: upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
                 loggerLog("warn", `[acp-loop] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);
             },
         );
-        // fetchWithRetry only ever RESOLVES ok responses — non-ok terminal
-        // states (incl. 429) throw UpstreamHttpError — so there is no settled
-        // 429 response here. An ok send resolves any throttle hold armed by
-        // the retry callback above; a terminal 429 re-notes the governor
-        // (retry-after is not carried on the error) before rethrowing.
-        try {
-            const upstreamSend = await throttledSend;
-            noteUpstreamThrottleResolved(requestOptions.url, requestOptions.headers, upstreamSend.response.status, Date.now(), requestModel);
-            return upstreamSend;
-        } catch (error) {
-            if (error instanceof UpstreamHttpError && error.status === 429) {
-                const modelScope = throttle429ModelScope(error.status, requestModel, error.body);
-                noteUpstreamThrottle429(requestOptions.url, requestOptions.headers, null, Date.now(), modelScope);
-            }
-            throw error;
-        }
     };
 
     // #1455: single adoption point for every loop-originated upstream body so
@@ -946,11 +918,14 @@ export async function* runCompressLoop(
                     if (ev.kind === "text") {
                         assistantText += ev.delta;
                         let tp = roundParts[roundParts.length - 1];
-                        if (!tp || tp.kind !== "text" || tp.rawGooglePart !== undefined || ev.rawGooglePart !== undefined) {
-                            tp = { kind: "text", text: "", ...(ev.rawGooglePart ? { rawGooglePart: ev.rawGooglePart } : {}) };
+                        if (!tp || tp.kind !== "text" || tp.rawGooglePart !== undefined) {
+                            tp = { kind: "text", text: "" };
                             roundParts.push(tp);
                         }
                         tp.text += ev.delta;
+                        if (ev.rawGooglePart) {
+                            tp.rawGooglePart = { ...ev.rawGooglePart, text: tp.text };
+                        }
                         if (!ctx.textProtocol && (ev.raw || ev.rawHandled)) {
                             recordReplyText("text", ev.delta);
                             if (ev.raw) yield fwd(ev.raw, true);
@@ -1948,11 +1923,6 @@ export async function* runCompressLoop(
         // server/thread-tracking.ts). In `finally` on purpose: an id whose
         // stream later died mid-parse was still consumed upstream, and this
         // runs on every exit shape including throws.
-        if (threadContinue) {
-            for (const id of adapter.threadResponseIds?.() ?? []) {
-                recordThreadTail(ctx.session, id);
-            }
-        }
         if (activeClearTimer) {
             activeClearTimer();
             activeClearTimer = null;

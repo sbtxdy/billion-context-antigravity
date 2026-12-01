@@ -10,13 +10,9 @@ import {
     type NudgeDecision,
     type CompressibleRange,
 } from "acp-kernel";
-import { keepaliveStatusFor } from "./cache-keepalive.js";
 import { conflictClientOf, conflictEventsOf, formatConflictSection } from "./conflict-watch.js";
 import { getOpenUpstreamCircuits } from "./upstream-alerts.js";
-import { activeThrottleHolds } from "./upstream-throttle.js";
 import { dshLedgerFloorTokens } from "./server/budget.js";
-import { getBlindTunnelStats } from "./mitm.js";
-import { pckAblations } from "./pck-probe.js";
 import { getUnrecognizedPathStats } from "./server/observability.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { coveredRefSpan } from "./decompress-shared.js";
@@ -27,7 +23,6 @@ import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./ses
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
 import { VERSION, BUILD_COMMIT } from "./version.js";
-import { isExternalSummaryBlock } from "./external-summary-marker.js";
 import { storageStatusLabel } from "./persist.js";
 import { storageStatusWire } from "./storage/runtime-status.js";
 import { toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -257,16 +252,6 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             extra.push("NOTE: the token figures in the report above are local estimates and run well below what upstream actually bills (tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; use the breakdown only to locate what to compress.");
         }
     }
-    // #3376: idle cache-keepalive state — only-when-observed (absent = zero
-    // bytes), so a long-idle cache hit is explainable instead of reading as luck.
-    const keepalive = keepaliveStatusFor(ctx.session.id);
-    if (keepalive) {
-        const cadLabel = keepalive.cadenceMs >= 60_000 ? `${Math.round(keepalive.cadenceMs / 60_000)}min` : `${Math.round(keepalive.cadenceMs / 1000)}s`;
-        let kaLine = `CACHE KEEPALIVE: armed tier=${keepalive.tierLabel} cadence=${cadLabel} · pings=${keepalive.pingCount}`;
-        if (keepalive.lastHitAt !== undefined) kaLine += ` · last-hit ${Math.max(0, Math.round((Date.now() - keepalive.lastHitAt) / 60_000))}m ago`;
-        extra.push("");
-        extra.push(kaLine);
-    }
     // Context analysis: init size, nudge cadence, harvest (acceptance) rate and
     // the plain-language verdict — the question that used to take hours of
     // manual log forensics (session-aedc188c investigation, 2026-11-08).
@@ -431,17 +416,6 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         }
         if (openCircuits.length > 4) extra.push(`UPSTREAM CIRCUIT OPEN — (+${openCircuits.length - 4} more host(s))`);
     }
-    // #4204: display counterpart of the egress-side 429 governor. Account
-    // holds are per origin+credential; a verified KeyRing model refusal has
-    // its own origin+credential+model hold. Both answer locally (zero egress).
-    const throttleHolds = activeThrottleHolds();
-    if (throttleHolds.length > 0) {
-        for (const h of throttleHolds.slice(0, 4)) {
-            extra.push("");
-            extra.push(`UPSTREAM 429 HOLD — ${h.host}${h.model === undefined ? "" : ` (model ${h.model})`}: ${h.streak} consecutive upstream 429(s); outbound sends answered locally until ${new Date(h.nextAttemptAt).toISOString()} (${h.terminal ? "TERMINAL — local 424 outside SDK retry sets until a probe succeeds" : "backoff window"}); zero egress while held, clears on a resolved non-429 response in the same scope (#4204).`);
-        }
-        if (throttleHolds.length > 4) extra.push(`UPSTREAM 429 HOLD — (+${throttleHolds.length - 4} more origin+credential[+model] key(s))`);
-    }
     const shrinkAt = ctx.session.stats.emergencyShrinkAt;
     if (typeof shrinkAt === "number") {
         const ageMin = Math.max(0, Math.round((Date.now() - shrinkAt) / 60000));
@@ -487,7 +461,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         for (const b of ctx.session.state.blocks) {
             if (!b.active) continue;
             const s = coveredRefSpan(ctx.session.state, b);
-            if (s) spans.push(`${b.blockId}=${s.text}${isExternalSummaryBlock(b) ? " ⚡ext" : ""}`);
+            if (s) spans.push(`${b.blockId}=${s.text}`);
         }
         if (spans.length > 0) {
             extra.push("");
@@ -528,34 +502,6 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     if (rw) {
         extra.push("");
         extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) that resolved fine before (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy). Live state: the resolverWedge field of GET /__bili/status.`);
-    }
-    const pckAbled = pckAblations();
-    if (pckAbled.length > 0) {
-        extra.push("");
-        const lines: string[] = [];
-        for (const a of pckAbled.slice(0, 5)) {
-            const model = a.model ? ` (model ${a.model})` : "";
-            const sessions = a.sessions.length > 0 ? ` Affected session(s): ${a.sessions.join(", ")}.` : "";
-            lines.push(`CACHE ROUTING KEY BLOCKED (instance-level): upstream ${a.origin}${model} rejects OpenAI's prompt_cache_key body field — confirmed ${a.confirmations}× by A/B retry since process start (request with the key \u2192 400, identical request without it \u2192 accepted); bili withholds the key there until restart.${sessions}`);
-        }
-        if (pckAbled.length > 5) {
-            lines.push(`\u2026${pckAbled.length - 5} more destination(s): GET /__bili/status field pckSuppressions.`);
-        }
-        lines.push("If this destination is your relay/account pool, its prefix-cache affinity for the listed sessions may degrade until restart.");
-        extra.push(...lines);
-    }
-    const blind = getBlindTunnelStats();
-    if (blind.total > 0) {
-        // #897: CONNECT traffic to non-MITM hosts was blind-relayed — it never
-        // entered any session, so "no compressed blocks" can be a routing
-        // misconfiguration, not just a short conversation. Surface it here
-        // where an operator actually looks when compression appears dead.
-        const hosts = Object.entries(blind.hosts)
-            .sort((a, b) => b[1] - a[1])
-            .map(([h, n]) => `${h}×${n}`)
-            .join(", ");
-        extra.push("");
-        extra.push(`UNDECRYPTED TRAFFIC (instance-level): ${blind.total} CONNECT tunnel(s) to host(s) outside the MITM whitelist were blind-relayed since instance start — that traffic was never decrypted, so it never entered any session and CANNOT be compressed (${hosts}). To compress such a client: add its model domain to "mitm".domains in billion-context.json, restart bili, and make the client trust bili's root CA. Exact per-host counts: the blindTunnels field of GET /__bili/stats.`);
     }
     const unrec = getUnrecognizedPathStats();
     if (unrec.total > 0) {

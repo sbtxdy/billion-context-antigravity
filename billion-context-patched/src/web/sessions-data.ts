@@ -1,7 +1,6 @@
 import { defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
 import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
-import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdparty-scan.js";
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
@@ -13,14 +12,12 @@ import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing
  *  couples to billing.ts's internal export surface (see #4916 unused-export
  *  gate: ResolvedBillingPrice itself stays module-private there). */
 type LivePrice = NonNullable<ReturnType<typeof resolveBillingPrice>>;
-import { keepaliveStatusFor, type KeepaliveStatus } from "../cache-keepalive.js";
 import { METADATA_FOLD_COVERAGE } from "../fold-reconcile.js";
 import { markdownToHtml } from "./markdown.js";
 import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
 import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
 import { dataDir, sessionsDirRelocated } from "../paths.js";
-import { isExternalSummaryBlock } from "../external-summary-marker.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import * as path from "node:path";
@@ -182,7 +179,6 @@ interface WebSessionSummary {
     coverageLostFrozenTokens?: number;
     /** #3376: idle prompt-cache keepalive snapshot state — live sessions only
      *  (the snapshot lives in memory and dies with the process). */
-    keepalive?: KeepaliveStatus;
 }
 
 interface WebOverview {
@@ -987,8 +983,6 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // #4571: engine-lane stamp (handle.ts); only the two known values pass —
     // anything else in a hand-edited file renders as "not stamped".
     const engineLane = metaRec["engineLane"] === "inline" || metaRec["engineLane"] === "server" ? metaRec["engineLane"] : undefined;
-    // #3376: idle cache-keepalive state — memory-only, so live rows only.
-    const keepalive = live ? keepaliveStatusFor(s.id) : undefined;
     const best = displayContextBest(s);
     // Subagent dispatch prompts are identical across children, so an old
     // set-once title may be pure boilerplate. displaySessionTitle falls back
@@ -1022,7 +1016,6 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         ...(typeof s.metadata.effectiveContextLimit === "number" ? { contextWindow: s.metadata.effectiveContextLimit } : {}),
         ...(selfHeal ? { selfHeal } : {}),
         ...(autoModeForge ? { autoModeForge } : {}),
-        ...(keepalive ? { keepalive } : {}),
         lastSeen: new Date(s.lastSeen).toISOString(),
         ...(s.restored ? { restored: true } : {}),
         ...(hasLedger ? { hasLedger: true } : {}),
@@ -1448,7 +1441,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     // are not compressors — keep both out of the session evidence card so such
     // sessions render no conflict block at all.
     // Recording (acp_status #2261 calm footer) is unchanged.
-    const conflicts = conflictEventsOf(session).filter((e) => !(e.kind === "third-party-plugin" && (isSiblingConflictDetail(e.detail) || isDisplayOnlyConflictDetail(e.detail))));
+    const conflicts = conflictEventsOf(session);
     const conflictClient = conflicts.length > 0 ? conflictClientOf(session) : undefined;
 
     // #3917: tier-tree edges. `directBlockIds` is the child list; the tree needs
@@ -1648,7 +1641,6 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 ...(span === null && b.startRef !== undefined ? { startRef: b.startRef } : {}),
                 ...(span === null && b.endRef !== undefined ? { endRef: b.endRef } : {}),
                 active: b.active,
-                ...(isExternalSummaryBlock(b) ? { external: true } : {}),
                 ...(parentBlockIdOf.get(b.blockId) !== undefined ? { parentBlockId: parentBlockIdOf.get(b.blockId) } : {}),
                 directBlockIds: (b.directBlockIds || []).slice(),
                 effectiveMessageCount: (b.effectiveMessageIds || []).length,

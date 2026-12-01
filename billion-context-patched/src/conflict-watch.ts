@@ -10,8 +10,6 @@
 // no conversation data — only the evidence notes.
 
 import { markDirty, type Session } from "./session.js";
-import { isCodexClient } from "./codex-compact.js";
-import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "./thirdparty-scan.js";
 
 type ConflictKind = "third-party-plugin" | "unannounced-rewrite" | "orphan-reap" | "native-compaction" | "native-compaction-inferred" | "identity-orphan" | "id-churn-adoption";
 
@@ -114,7 +112,6 @@ export function conflictClientOf(session: Session): string | undefined {
     const hint = session.metadata.clientHint;
     if (typeof hint !== "string" || !hint) return undefined;
     if (/^[a-z][a-z0-9-]*$/.test(hint)) return hint;
-    if (isCodexClient({ "user-agent": hint })) return "codex";
     return undefined;
 }
 
@@ -161,8 +158,8 @@ function isSuspectedEvent(e: ConflictEvent): boolean {
 // dropped) and orphan reaps (summarized content left the client history).
 // Severity surfaces must grade by tier — cross-session aggregate counts of
 // unconfirmed signals are NOT evidence of same-conversation double compression.
-function isNeutralEvent(e: ConflictEvent): boolean {
-    return e.kind === "third-party-plugin" && (isSiblingConflictDetail(e.detail) || isDisplayOnlyConflictDetail(e.detail));
+function isNeutralEvent(_e: ConflictEvent): boolean {
+    return false;
 }
 
 function isConfirmedConflictEvent(e: ConflictEvent): boolean {
@@ -331,8 +328,6 @@ export function summarizeConflicts(sessions: Session[], now: number = Date.now()
         if (c && !summary.clients.includes(c)) summary.clients.push(c);
         for (const e of events) {
             summary.kinds[e.kind] = (summary.kinds[e.kind] ?? 0) + 1;
-            if (e.kind === "third-party-plugin" && isSiblingConflictDetail(e.detail)) summary.sibling += 1;
-            if (e.kind === "third-party-plugin" && isDisplayOnlyConflictDetail(e.detail)) summary.displayOnly += 1;
             if (isSuspectedEvent(e)) summary.suspected += 1;
             const isActive = now - e.at <= CONFLICT_ACTIVE_WINDOW_MS;
             if (isActive) summary.active += 1; else summary.historical += 1;

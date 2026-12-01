@@ -42,8 +42,6 @@ import * as path from "node:path";
 import { summarizeConflicts } from "../conflict-watch.js";
 import { attributionStatusWire } from "../server/attribution-status.js";
 import { snapshotShadowStatusWire } from "../server/snapshot-render.js";
-import { dshProfileDirs } from "../dsh-channel.js";
-import { resolveDshHome } from "../client-config.js";
 import { safeReadJson } from "../config.js";
 import { recentClientUas } from "../client-ua-registry.js";
 import { redactForPublish } from "../log-mask.js";
@@ -258,33 +256,7 @@ function observedUaLines(): string[] {
 }
 
 function hostClientVersionLines(): string[] {
-    const lines: string[] = ["--- host client versions ---"];
-    let dirs: string[] = [];
-    try { dirs = dshProfileDirs(process.env); } catch { dirs = []; }
-    if (dirs.length === 0) {
-        lines.push(`dsh: no profiles under DSH_HOME (${path.basename(resolveDshHome(process.env)) || "?"}/profiles missing — dsh has never run here, or DSH_HOME points elsewhere)`);
-    } else {
-        for (const dir of dirs.slice(0, DSH_PROFILE_CAP)) {
-            const versions = DSH_REPORT_PACKAGES.map((p) => dshPackageVersion(dir, p));
-            if (versions.every((v) => v === undefined)) {
-                // #5146: three bare "?"s told triage nothing about WHERE the version
-                // truth lives — on DSH Desktop bundle installs the @deepseek-ai core
-                // ships inside the app, not under the profile's node_modules (which
-                // holds third-party plugins like billion-context alone), so every
-                // lookup missed and reports lost the host-version dimension entirely.
-                lines.push(`dsh profile ${path.basename(dir)}: (no @deepseek-ai packages under this profile bundle — on desktop installs the core ships inside the app; include the app version)`);
-            } else {
-                const vers = DSH_REPORT_PACKAGES.map((p, i) => `${p.split("/")[1]} ${versions[i] ?? "?"}`).join(", ");
-                lines.push(`dsh profile ${path.basename(dir)}: ${vers}`);
-            }
-        }
-        if (dirs.length > DSH_PROFILE_CAP) lines.push(`… ${dirs.length - DSH_PROFILE_CAP} more profile(s)`);
-    }
-    // #4649: appended AFTER the dsh part and outside the early-return path — a
-    // machine with no dsh profiles at all (the #4648 codex case) must still get
-    // its observed client versions.
-    lines.push(...observedUaLines());
-    return lines;
+    return ["--- host client versions ---", ...observedUaLines()];
 }
 
 // #3611: the user's config file AS WRITTEN (not the resolved options — a

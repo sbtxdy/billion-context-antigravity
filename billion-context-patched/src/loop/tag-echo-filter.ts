@@ -1,5 +1,7 @@
 import { parseChainCheckpoint, TAG_OPEN } from "../chain-checkpoint.js";
-import { CODEX_FORGED_HANDOFF_HEADER, FORGED_SUMMARY_HEADER } from "../codex-compact.js";
+
+const CODEX_FORGED_HANDOFF_HEADER = "[bili] context summary after compaction:";
+const FORGED_SUMMARY_HEADER = "[Compressed conversation section]";
 
 // Streaming-safe stripper for model-emitted literal ACP render tags (#206).
 // Compressed history is rendered to the model as render tags; models sometimes

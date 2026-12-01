@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import { responsesToCoreWithToolImages, coreToResponsesWithToolImages } from "../src/responses-tool-output.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -335,15 +334,15 @@ test("executeReadOriginalImage: invalid / unknown / evicted refs fail cleanly", 
 // one real request through startServer and checks BOTH halves: upstream saw the
 // shrunken image, while the remembered session view keeps the original bytes
 // byte-exact and contains no synthetic note messages.
-test("persistence invariant: remembered session view keeps ORIGINAL image bytes while egress sends shrunken (#3400)", async () => {
-    const fake = await startFakeUpstream("anthropic");
+test("persistence invariant: session incomingImageIndex keeps ORIGINAL image bytes while Google egress sends shrunken (#3400)", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
+    const fake = await startFakeUpstream("google");
     const opts: ProxyOptions = {
         port: 0,
         host: "127.0.0.1",
         upstream: fake.url,
-        routes: { [fake.url]: { models: { "claude-test": { context: 100_000 } } } },
+        routes: { [fake.url]: { models: { "gemini-test": { context: 100_000 } } } },
         modelContextLimit: 100_000,
         kernelConfig: defaultConfig(100_000),
         compress: { injectTool: true, injectNudge: true },
@@ -366,37 +365,32 @@ test("persistence invariant: remembered session view keeps ORIGINAL image bytes 
     try {
         await once(proxy, "listening");
         const port = (proxy.address() as { port: number }).port;
-        const res = await fetch(`http://127.0.0.1:${port}/bili/${fake.url}/v1/messages`, {
+        const res = await fetch(`http://127.0.0.1:${port}/bili/${fake.url}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-persist-pin" },
             body: JSON.stringify({
-                model: "claude-test", max_tokens: 1024, stream: true,
-                messages: [{ role: "user", content: [
-                    { type: "text", text: "look at this" },
-                    { type: "image", source: { type: "base64", media_type: "image/png", data: BIG.b64 } },
-                ]}],
+                contents: [{ role: "user", parts: [
+                    { text: "look at this" },
+                    { inlineData: { mimeType: "image/png", data: BIG.b64 } },
+                ] }],
             }),
         });
         assert.equal(res.status, 200);
         await res.text();
 
-        // Egress half: the forwarded body carried the SHRUNKEN image.
-        const fwdBody = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
-        const fwdImage = fwdBody?.messages?.flatMap((m) => m.content ?? []).find((c) => c.type === "image");
-        assert.ok(fwdImage, "forwarded body carries the image block");
-        assert.notEqual(fwdImage.source?.data, BIG.b64, "egress copy must be downscaled");
+        // Egress half: the forwarded Google body carried the SHRUNKEN image.
+        const fwdBody = fake.requests[0]?.body as { contents?: Array<{ parts?: Array<{ inlineData?: { data?: string } }> }> } | undefined;
+        const fwdImage = fwdBody?.contents?.flatMap((c) => c.parts ?? []).find((p) => p.inlineData?.data);
+        assert.ok(fwdImage, "forwarded body carries the inlineData image part");
+        assert.notEqual(fwdImage.inlineData?.data, BIG.b64, "egress copy must be downscaled");
 
-        // Storage half: the remembered view keeps the ORIGINAL bytes byte-exact.
+        // Storage half: session incomingImageIndex keeps the ORIGINAL bytes byte-exact.
         const session = peekSession("wc-persist-pin");
         assert.ok(session, "session exists after the turn");
-        const stored = session.transient?.pluginMessages;
-        assert.ok(stored, "rememberPluginMessages must have run for the forwarded turn");
-        const originalKept = stored.processed.some((m) => {
-            const block = (m as BiliMessage).rawAnthropicBlock as { type?: string; source?: { data?: string } } | undefined;
-            return block?.type === "image" && block?.source?.data === BIG.b64;
-        });
-        assert.ok(originalKept, "remembered processed view must keep the ORIGINAL big-image bytes");
-        assert.ok(!stored.processed.some((m) => String(m.id).startsWith("acp_imgnote_")), "synthetic note messages must not enter the stored view");
+        const indexedRefs = [...(session.incomingImageIndex?.keys() ?? [])];
+        assert.ok(indexedRefs.length >= 1, "original image indexed on session");
+        const restored = await executeReadOriginalImage({ ref: indexedRefs[0]! }, session, log);
+        assert.equal(restored.image?.base64, BIG.b64, "restored original must match BIG.b64 byte-exact");
     } finally {
         await new Promise<void>((resolve, reject) => proxy.close((e) => (e ? reject(e) : resolve())));
         await fake.close();
@@ -440,11 +434,6 @@ test("PTC original receipt: Responses steady and rebuilt outputs protect only ma
         const steady = await applyImageRescaleItems(input, ctx) as typeof input;
         assert.ok(steady[0].output[1].image_url === responseImage(BIG.b64).image_url, "matching original survives steady egress");
         assert.ok(steady[0].output[2].image_url !== responseImage(OTHER).image_url, "unrelated PTC image still shrinks");
-        const projection = responsesToCoreWithToolImages({ input });
-        const generic = await applyImageRescalePass(projection.msgs, ctx);
-        const rebuilt = coreToResponsesWithToolImages(generic, projection.customToolCallIds) as typeof input;
-        assert.ok(rebuilt[0].output[1].image_url === responseImage(BIG.b64).image_url, "matching original survives generic/rebuilt egress");
-        assert.ok(rebuilt[0].output[2].image_url !== responseImage(OTHER).image_url, "unrelated rebuilt image still shrinks");
         assert.equal(JSON.stringify(input), before, "history is untouched");
     }
 });
@@ -459,9 +448,6 @@ test("PTC original receipt: missing, malformed, mismatched and unrelated receipt
         ] }];
         const steady = await applyImageRescaleItems(input, ctx) as typeof input;
         assert.ok(steady[0].output[1].image_url !== responseImage(BIG.b64).image_url, "invalid receipt follows ordinary shrink");
-        const generic = await applyImageRescalePass(responsesToCoreWithToolImages({ input }).msgs, ctx);
-        const rebuilt = coreToResponsesWithToolImages(generic) as typeof input;
-        assert.ok(rebuilt[0].output[1].image_url !== responseImage(BIG.b64).image_url);
         const anth: BiliMessage = { id: "negative", role: "tool", contentType: "tool-result", toolName: "run_code", text: receipt,
             rawAnthropicBlock: { type: "tool_result", tool_use_id: "ptc", content: [
                 { type: "text", text: receipt }, { type: "image", source: { type: "base64", media_type: "image/png", data: BIG.b64 } },

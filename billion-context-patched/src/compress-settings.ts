@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
 import { configDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { shippedPacksSource } from "./chat-pack.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
@@ -125,10 +124,6 @@ export function mergeCompress(
         priceProfile: priceProfileLevels.length > 0 ? Object.assign({}, ...priceProfileLevels) : undefined,
         reconcile: pick("reconcile"),
         promptPack: pick("promptPack"),
-        // Whole-chain replace (same semantics as `tiers`/`rules`): an
-        // `externalSummary` object at a deeper level replaces the entire
-        // chain above it — there is no per-target or per-budget sub-merge.
-        externalSummary: pick("externalSummary"),
         degenerateRetry: degenerateRetryLevels.length > 0 ? Object.assign({}, ...degenerateRetryLevels) : undefined,
         anchoredSummary: pick("anchoredSummary"),
         selfCompactRubric: pick("selfCompactRubric"),
@@ -327,7 +322,6 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // the predicate from this list on the session-stamp read path.
 export type ResolvedKernelConfig = Config & {
     preserveRecentTools?: string[];
-    externalSummary?: ExternalSummarySettings;
     protectedUserPatterns?: string[];
     ingestClean?: Partial<IngestCleanConfig>;
     batchPrune?: Partial<BatchPruneConfig>;
@@ -479,12 +473,6 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         neverPreserveRecentTools: s.neverPreserveRecentTools ?? base.neverPreserveRecentTools,
         // base is Config (0.0.92 lacks the field) — the cast keeps both kernel windows compiling.
         preserveRecentTools: s.preserveRecentTools ?? (base as ResolvedKernelConfig).preserveRecentTools,
-        // Host-only field, same inheritance pattern: never present on a raw
-        // kernel Config, carried through re-application unchanged. The chain
-        // (provider/model references) expands against the named recipes
-        // HERE, at resolve time — the executor still receives a fully
-        // expanded ExternalSummarySettings and never sees references.
-        externalSummary: s.externalSummary !== undefined ? expandExternalSummaryChainTolerant(s.externalSummary, recipes) : (base as ResolvedKernelConfig).externalSummary,
         ...(absorb !== undefined ? { absorb } : {}),
         // #5765: one-switch opt-in — absent `s.blockOps` leaves base untouched
         // (off); a present block normalizes enabled (absent/false = off).

@@ -13,7 +13,7 @@ import {
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "./yield-loop.js";
 import { bufferedSseEvents } from "./sse-util.js";
-import { buildCompressSystemPrompt, parseCompressInput } from "./compress-tool.js";
+import { buildCompressSystemPrompt, messageTimestampSections, parseCompressInput } from "./compress-tool.js";
 import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js";
 import { applyAbsorbView } from "./absorb.js";
 import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./store.js";
@@ -28,17 +28,14 @@ import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDead
 import { peekRegistryOutputLimit } from "./registry.js";
 import { safePrefix } from "./text-safe.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "./util.js";
-import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
-import { messageTimestampSections } from "./external-summary-surface.js";
-import { isCodexClient } from "./codex-compact.js";
-import { describeExternalSummaryFailure, summaryLengthBudgetClause } from "./external-summary.js";
-// #3635: the failure description moved to the leaf module next to its data
-// type; re-exported here for importers that historically reached it via preflight.
-export { describeExternalSummaryFailure };
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { newExternalCallId } from "./external-summary-marker.js";
 import { wrapV1Internal } from "./v1internal.js";
+
+function summaryLengthBudgetClause(lengthBudget: number | undefined, minChars: number): string {
+    if (lengthBudget === undefined || lengthBudget < minChars) return "";
+    return ` Keep the summary under ${lengthBudget} characters.`;
+}
 
 // #247: proactive pre-forward compression. When the session's real context
 // (previous turn's upstream input_tokens) exceeds the current model's window
@@ -295,8 +292,6 @@ export interface PreflightDeps {
     upstreamOrigin?: string;
     /** #2133: compress.streamSummary resolved true for this request (three-level cascade). The self-learn flag only sees 400 "stream required" rejections, so gateways that time out long non-streaming completions (Cloudflare 524) can never self-heal — this forces SSE from the first attempt instead. */
     forceStreamSummary?: boolean;
-    /** One external-summary deadline shared by every range/chunk in this invocation. */
-    externalSummary?: ConfiguredSummaryPlan;
     /** #2155: compress.streamSummary resolved FALSE for this request (explicit operator opt-out anywhere in the cascade). Neither learn path (400 "stream required" nor the 524/504 gateway-timeout first-hit learn) may arm, and an already-armed session flag is ignored — the operator said this upstream must never stream summaries. */
     streamSummaryOff?: boolean;
     /** #2189: the client's billing-attribution block from the INBOUND anthropic system (extractBillingAttributionBlock). Carried into every summary call as system[0]; absent → legacy string system unchanged. */
@@ -1441,17 +1436,6 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     const system = systemOverride ?? buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
         `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
         summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
-    if (deps.externalSummary) {
-        const batch = await deps.externalSummary.summarize([{ instructions: system, content, minSummaryChars: MIN_SUMMARY_CHARS,
-            maxSummaryChars: deps.config.compress.maxSummaryLength }], deps.signal);
-        const result = batch.results[0];
-        // Observability parity with the model-tool path (external-summary-compress
-        // logs "[external-summary] completed" there): this path used to be fully
-        // silent on success, which made executor attribution impossible from logs.
-        deps.log("info", `[external-summary] completed (preflight) 1/1 range(s); ${describeExternalSummaryFailure(batch)}`);
-        return result?.status === "success" ? { summary: result.summary, external: true }
-            : { unusable: describeExternalSummaryFailure(batch), transient: false };
-    }
     // #626: the session remembers upstreams that require stream:true, so the
     // extra 400 round-trip is paid at most once per session (persisted with
     // the session metadata). #663: likewise, per URL+model, upstreams that
@@ -1680,7 +1664,7 @@ async function requestSummary(deps: PreflightDeps, system: string, content: stri
         && !rejectedModels.includes(configuredSummaryModel);
     const effectiveModel = useOverrideModel ? configuredSummaryModel : deps.model;
     const buildWireJson = (targetModel: string): string => {
-        const rawPayload = summaryPayload(deps.protocol, targetModel, system, content, stream, includeMaxOutputTokens, safeHost(deps.url), deps.config.modelContextLimit, deps.billingBlock, isCodexClient(deps.headers));
+        const rawPayload = summaryPayload(deps.protocol, targetModel, system, content, stream, includeMaxOutputTokens, safeHost(deps.url), deps.config.modelContextLimit, deps.billingBlock, false);
         const wirePayload = deps.v1Meta
             ? wrapV1SummaryPayload(rawPayload, targetModel !== deps.model ? { ...deps.v1Meta, model: targetModel } : deps.v1Meta)
             : rawPayload;
@@ -1977,17 +1961,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         }
         deps.log("warn", `[preflight] fold epoch confirmation pending for ${deps.session.id}, but the verbatim payload (~${Math.round(result.payloadEstimate + viewDeltaCorrection)} tokens) exceeds the model window ${limit} — folding the resent history instead of refusing the turn (#6069)`);
     }
-    if (deps.externalSummary === undefined) {
-        try {
-            // The plan rides the request Config rail: deps.config is this
-            // request's resolved Config (three-level cascade), so the plan
-            // always matches the settings the wire path itself resolved.
-            deps = { ...deps, externalSummary: configuredSummaryPlan((deps.config as ResolvedKernelConfig).externalSummary, deps.session.id) };
-        } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            deps.log("warn", `[external-summary] configuration unavailable; using legacy preflight: ${detail}`);
-        }
-    }
     const budget = Math.max(MIN_CHUNK_TOKENS, Math.floor(limit * CHUNK_FRACTION));
     // applyCompression rejects ranges below config.compress.minCompressRange
     // chars, so never spend a summarization call on a chunk that can't apply.
@@ -2049,7 +2022,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // about another. Gated off when an external summary lane is configured:
     // the walk's probes then run through that executor, not the model path
     // this verdict describes.
-    const probeGated = !deps.externalSummary;
+    const probeGated = true;
     const probeKey = `${safeHost(deps.url) ?? "?"}|${deps.model}`;
     let probeState = probeGated ? readDeterministicProbeState(deps.session.metadata) : undefined;
     let probeDead = probeGated && probeState?.dead === true && probeState.key === probeKey;
@@ -2765,7 +2738,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             const creditBefore = deps.session.stats.compressCreditTokens;
             // #2146: internal lane — must not arm the model-facing loop breaker.
             const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: deps.compressReason === "growth" ? "preflight auto-fold (growth)" : "preflight overflow compress" }] });
-            if (externalFold) for (const range of fold.ranges) range.compressCallId = newExternalCallId();
             const applied = applyRanges(fold, ctx, { loopTracking: false });
             if (applied.outcome === "refused") {
                 deps.log("warn", `[preflight] ${applied.text}`);
@@ -2810,198 +2782,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // and on ≥2 viable ranges (a single range keeps the legacy path
         // byte-identically).
         if (!emergencyFold && ordered.length >= 2 && !budgetHit) {
-            const batchPlan = deps.externalSummary;
-            if (batchPlan) {
-                type BatchNomination = {
-                    skipKey: string;
-                    startRef: string;
-                    endRef: string;
-                    content: string;
-                    chunks: string[];
-                    instructions: string;
-                    effectiveMessageIds: string[];
-                    targetKey: string;
-                    spanUnits: number;
-                    offset: number;
-                };
-                const nominations: BatchNomination[] = [];
-                let workTotal = 0;
-                let reservedCalls = 0;
-                for (let oi = 0; oi < ordered.length && nominations.length < MAX_PREFLIGHT_SUMMARY_BATCH; oi++) {
-                    const range = ordered[oi];
-                    const skipKey = `${range.startRef}:${range.endRef}`;
-                    if (skipSet.has(skipKey)) continue;
-                    const { refToIdx } = refMaps(messages, deps.session.state);
-                    const startIdx = refToIdx.get(range.startRef);
-                    const endIdx = refToIdx.get(range.endRef);
-                    if (startIdx === undefined || endIdx === undefined || startIdx > endIdx) {
-                        skipSet.add(skipKey);
-                        const why = startIdx === undefined
-                            ? `start ref ${range.startRef} is absent from the current messages`
-                            : endIdx === undefined
-                                ? `end ref ${range.endRef} is absent from the current messages`
-                                : `position resolution inverted the range (${startIdx} > ${endIdx})`;
-                        deps.log("warn", `[preflight] skipping range ${skipKey}: ${why}`);
-                        noteSkip(`${skipKey}: ${why}`);
-                        continue;
-                    }
-                    if (!triedKeys.has(skipKey)) {
-                        triedKeys.add(skipKey);
-                        rangesTried += 1;
-                    }
-                    // #4740: the min-chars floor applies in BOTH regimes. With
-                    // minUnits = 0 a pair range whose tool-result alone exceeds the
-                    // budget split into [call-only fragment][oversized result], and
-                    // the fragment's preview is atomically rejected by the kernel's
-                    // minCompressRange gate (a 64-char call vs min 5000) — in this
-                    // batch lane the range then never folds at all (one span per
-                    // range), and in the walk it burns a preview per round.
-                    const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
-                    const span = spans.pop();
-                    if (!span) continue;
-                    const [cs, ce] = span;
-                    const maps = refMaps(messages, deps.session.state);
-                    let startRef = maps.idxToRef.get(cs);
-                    let endRef = maps.idxToRef.get(ce);
-                    if (!startRef || !endRef) {
-                        deps.log("warn", `[preflight] dropping span ${cs}..${ce} of range ${skipKey}: boundary message has no ref in the current state`);
-                        noteSkip(`${skipKey}: span ${cs}..${ce} boundary message has no ref`);
-                        continue;
-                    }
-                    if (refNum(startRef) > refNum(endRef)) {
-                        deps.log("warn", `[preflight] normalized reversed range ${startRef}–${endRef} → ${endRef}–${startRef} (non-monotonic refs after client history rewrite, #1001)`);
-                        [startRef, endRef] = [endRef, startRef];
-                    }
-                    const preview = deps.core.applyCompression({
-                        messages,
-                        state: deps.session.state,
-                        config: activeConfig,
-                        ranges: [{ startRef, endRef, summary: "x".repeat(Math.max(MIN_SUMMARY_CHARS, activeConfig.compress.minSummaryLength)) }],
-                    });
-                    const previousBlockIds = new Set(deps.session.state.blocks.map((block) => block.blockId));
-                    const planned = preview.state.blocks.find((block) => !previousBlockIds.has(block.blockId));
-                    if (!planned) {
-                        const verdict = safePrefix([...preview.result.errors, ...preview.result.warnings].join("; "), 300)
-                            || "the kernel created no block and reported no error";
-                        deps.log("warn", `[preflight] preview rejected range ${skipKey}: ${verdict}`);
-                        noteSkip(`${skipKey}: preview rejected — ${verdict}`);
-                        // No skipSet here, mirroring the walk: a rejected span (e.g. a
-                        // sub-minimum tail) must not poison the whole range — its older
-                        // chunks may still be foldable in later rounds.
-                        continue;
-                    }
-                    // Direct raw messages render host-side (#781 image notes live in
-                    // BiliMessage sidecars the kernel never sees); consumed child
-                    // blocks render through the kernel from the original state.
-                    // Byte-identical to the walk's renderer below.
-                    const idxById = new Map(messages.map((m, i) => [m.id, i]));
-                    const byRaw = deps.session.state?.messageRefs?.byRaw;
-                    const parts: string[] = [];
-                    const droppedParts: string[] = [];
-                    for (const id of planned.directMessageIds) {
-                        const i = idxById.get(id);
-                        if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
-                        const m = messages[i];
-                        let text = m.text ?? "";
-                        const notes = imagePlaceholdersForSummary(m, byRaw?.[m.id]);
-                        if (notes.length > 0) {
-                            const note = notes.join(" ");
-                            text = text === IMAGE_PLACEHOLDER ? note : text ? `${text}\n${note}` : note;
-                        }
-                        if (!text) { droppedParts.push(`message ${id} rendered no text`); continue; }
-                        const label =
-                            m.contentType === "tool-call"
-                                ? `assistant tool-call ${m.toolName ?? "?"}`
-                                : m.contentType === "tool-result"
-                                    ? `tool result ${m.toolName ?? "?"}`
-                                    : m.contentType === "reasoning"
-                                        ? "assistant reasoning"
-                                        : m.role;
-                        parts.push(`[${label}]\n${text}`);
-                    }
-                    for (const nid of planned.directBlockIds) {
-                        const nb = deps.session.state.blocks.find((b) => b.blockId === nid);
-                        if (!nb) { droppedParts.push(`child block ${nid} missing from state`); continue; }
-                        const label = nb.topic ? `${nb.blockId}: ${nb.topic}` : nb.blockId;
-                        parts.push(`[summarized ${label}]\n${nb.summary}`);
-                    }
-                    if (droppedParts.length > 0) {
-                        deps.log("debug", `[preflight] range ${skipKey}: ${droppedParts.length} part(s) rendered nothing (${droppedParts.slice(0, 3).join("; ")})`);
-                    }
-                    const content = parts.join("\n\n");
-                    if (content.length === 0) {
-                        deps.log("warn", `[preflight] planned block for range ${skipKey} rendered no text: ${droppedParts.slice(0, 5).join("; ") || "all parts empty"}`);
-                        noteSkip(`${skipKey}: planned block rendered no text (${droppedParts.slice(0, 3).join("; ") || "all parts empty"})`);
-                        // No skipSet here either (walk parity): an empty render for one
-                        // span does not make the rest of the range unrenderable.
-                        continue;
-                    }
-                    const spanUnits = baselineKnown
-                        ? planned.compressedTokens
-                        : coveredMessageChars(messages, planned.effectiveMessageIds);
-                    const chunks = splitSummaryContent(content, budget, countText);
-                    // Track reservations locally: they count against the pass
-                    // budget only once the batch actually fires (≥2 nominations).
-                    // A sub-batch set falls through to the walk, which reserves
-                    // its own calls — committing here too would double-book them.
-                    if (summaryCalls + reservedCalls + chunks.length > summaryBudget) break;
-                    reservedCalls += chunks.length;
-                    // Same system prompt summarizeRange builds for the serial path
-                    // (per-chunk length budget spread over maxSummaryLength, #1775).
-                    const maxSummary = activeConfig.compress.maxSummaryLength;
-                    const perChunkBudget = maxSummary > 0 ? Math.floor((maxSummary - (chunks.length - 1) * SUMMARY_JOIN_GAP) / chunks.length) : undefined;
-                    const instructions =
-                        buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
-                        `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
-                        summaryLengthBudgetClause(perChunkBudget, MIN_SUMMARY_CHARS);
-                    nominations.push({ skipKey, startRef, endRef, content, chunks, instructions, effectiveMessageIds: [...planned.effectiveMessageIds], targetKey: foldTargetKey(planned, deps.session.state), spanUnits, offset: workTotal });
-                    workTotal += chunks.length;
-                }
-                if (nominations.length >= 2) {
-                    summaryCalls += reservedCalls;
-                    const workItems = nominations.flatMap((nom) => nom.chunks.map((chunk) => ({ content: chunk, instructions: nom.instructions, minSummaryChars: MIN_SUMMARY_CHARS, maxSummaryChars: deps.config.compress.maxSummaryLength })));
-                    const batch = await batchPlan.summarize(workItems, deps.signal);
-                    const assembled = nominations.map((nom): string | undefined => {
-                        const entries = batch.results.slice(nom.offset, nom.offset + nom.chunks.length);
-                        if (entries.length < nom.chunks.length || entries.some((entry) => entry.status !== "success")) return undefined;
-                        const candidate = entries.map((entry) => (entry.status === "success" ? entry.summary : "")).join("\n\n");
-                        // Acceptance identical to the walk: absolute cap, then net-
-                        // shrink monotonicity (#861/#1775/#1819), rescue-truncate
-                        // when truncating still nets savings.
-                        const shrinkOk = (text: string): boolean => countText(text) <= nom.spanUnits * NET_SHRINK_TOLERANCE;
-                        const maxSummary = activeConfig.compress.maxSummaryLength;
-                        if (maxSummary <= 0 || candidate.length <= maxSummary) {
-                            return shrinkOk(candidate) ? candidate : undefined;
-                        }
-                        if (candidate.length < nom.content.length) {
-                            const rescued = truncateSummaryToLimit(candidate, maxSummary, activeConfig.compress.minSummaryLength);
-                            if (rescued !== null && shrinkOk(rescued)) {
-                                deps.log("warn", `[preflight] range ${nom.skipKey}: assembled summary ${candidate.length} chars exceeded maxSummaryLength (${maxSummary}); truncated to ${rescued.length} chars`);
-                                return rescued;
-                            }
-                        }
-                        return undefined;
-                    });
-                    const successful = assembled.filter((candidate) => candidate !== undefined).length;
-                    deps.log("info", `[external-summary] completed (preflight) ${successful}/${nominations.length} range(s); calls=${workItems.length}; ${describeExternalSummaryFailure(batch)}`);
-                    if (batch.status === "deadline" && batch.results.every((entry) => entry.attempts.length === 0)) {
-                        poolQueueDrop = true;
-                        deps.log("warn", `[external-summary] the whole batch died in the shared pool queue before a single candidate dispatched (deadline, 0 attempts) — pool congestion; stopping this fold instead of queueing further rounds, the next turn retries (#2657 × #2678 fusion)`);
-                    }
-                    for (let ni = 0; ni < nominations.length; ni++) {
-                        const candidate = assembled[ni];
-                        if (candidate === undefined) continue;
-                        const nom = nominations[ni];
-                        commitFold(nom.skipKey, nom.startRef, nom.endRef, candidate, nom.effectiveMessageIds, true, nom.targetKey);
-                    }
-                }
-            }
-            // Fresh-session parallel fold (owner decision 2026-11-22, #2383
-            // follow-up). Sibling of the external-summary batch lane above —
-            // that one only runs when an explicit external summary runtime is
-            // configured; this is the in-model path for FRESH sessions, where
-            // the serial walk below would pay N sequential 15-40s ladder
-            // rounds to fold a megabytes-of-raw-history first resend:
             if (freshParallelFold && !(probeGated && probeDead)) {
                     type FreshNomination = {
                         skipKey: string;
@@ -3852,8 +3632,5 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // char-count upper bound was the trigger arm, never the reject-forward gate.
     // #5974: corrected scale — fitsWindow must reflect the predicted OUTBOUND size, not just the blind view.
     result.fitsWindow = result.payloadEstimate + viewDeltaCorrection < limit;
-    if (deps.externalSummary !== undefined) {
-        result.externalDispatch = { calls: deps.externalSummary.stats.calls, attempts: deps.externalSummary.stats.attempts };
-    }
     return result;
 }

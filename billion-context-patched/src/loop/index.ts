@@ -8,39 +8,25 @@ export type {
     ToolCallEmit,
     ExtractedTextTriggers,
 } from "./core.js";
-export { createResponsesAdapter } from "./adapter-responses.js";
-export { createOpenaiAdapter } from "./adapter-openai.js";
-export { createAnthropicAdapter } from "./adapter-anthropic.js";
 export { createGoogleAdapter } from "./adapter-google.js";
-import { createResponsesAdapter } from "./adapter-responses.js";
-import { createOpenaiAdapter } from "./adapter-openai.js";
-import { createAnthropicAdapter } from "./adapter-anthropic.js";
 import { createGoogleAdapter } from "./adapter-google.js";
 import type { CompressLoopAdapter } from "./core.js";
-import type { ResponsesProjection } from "acp-kernel/wire";
-import type { AnthropicRequestBody } from "acp-kernel/wire";
 
 export function pickAdapter(
     protocol: "responses" | "openai" | "anthropic" | "google",
     requestBody: Record<string, unknown>,
-    textProtocol?: boolean,
-    responsesProjection?: ResponsesProjection,
-    anthropicSystem?: AnthropicRequestBody["system"],
-    openaiSystem?: string,
+    _textProtocol?: boolean,
+    _responsesProjection?: unknown,
+    _anthropicSystem?: unknown,
+    _openaiSystem?: string,
     absorbName?: string,
     google?: { system?: string; model?: string },
     systemNotes?: string[],
-    streamErrorShape?: "protocol" | "completion",
-    anthropicCacheMarks?: Map<string, { type: "ephemeral" }>,
-    anthropicClientCacheControls?: Map<string, unknown>,
-    absorbArmed?: boolean,
+    _streamErrorShape?: "protocol" | "completion",
+    _anthropicCacheMarks?: Map<string, { type: "ephemeral" }>,
+    _anthropicClientCacheControls?: Map<string, unknown>,
+    _absorbArmed?: boolean,
 ): CompressLoopAdapter {
-    // #1455: how upstream stream failures are presented to the client —
-    // protocol-native error frames (default) or legacy synthesized completion.
-    const shape = streamErrorShape ?? "protocol";
-    if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, systemNotes);
-    if (protocol === "openai") return createOpenaiAdapter(requestBody, openaiSystem, absorbName, systemNotes, shape);
-    if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, systemNotes, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed);
     if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, systemNotes);
-    throw new Error(`[acp-loop] unknown protocol: ${protocol}`);
+    throw new Error(`[acp-loop] unsupported protocol (Antigravity Google-only build): ${protocol}`);
 }

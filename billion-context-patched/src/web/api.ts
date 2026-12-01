@@ -21,9 +21,6 @@ import {
 } from "../config.js";
 import { log } from "../logger.js";
 import { validateHttpProxy } from "../upstream-proxy.js";
-import { SummaryCredentialStore, type SummaryCredentialState } from "../external-summary-credentials.js";
-import { parseExternalSummaryChain, expandExternalSummaryChain } from "../external-summary-settings.js";
-import { agentProviderRecipes, agentRegistryStatus } from "../agent-providers.js";
 import { billingOverrides, parseBillingSettings, resolveBillingPrice, type BillingPrice } from "../billing.js";
 import { buildOverview } from "./sessions-data.js";
 
@@ -202,44 +199,6 @@ export async function handlePackTemplatesGet(res: ServerResponse): Promise<void>
 export async function handleConfigGet(res: ServerResponse): Promise<void> {
     const upstream = readUpstreamSettings();
     const config = readConfig();
-    const rawCompress = config.compress && typeof config.compress === "object" ? config.compress as Record<string, unknown> : undefined;
-    const credentialStatus: Record<string, boolean> = {};
-    // #3488: additive five-state view (missing vs invalid value vs unreadable
-    // store) alongside the legacy boolean record scripts already consume.
-    const credentialDetail: Record<string, SummaryCredentialState> = {};
-    let hideInvalidSummary = false;
-    // Disabled chains skip strict target validation (an inert chain must not
-    // brick the config view), so surface credential status from the raw
-    // target list when the parsed chain carries no targets.
-    const rawCredentialRefs = (value: unknown): string[] => {
-        const targets = (value && typeof value === "object" ? (value as { targets?: unknown }).targets : undefined);
-        if (!Array.isArray(targets)) return [];
-        return [...new Set(targets.filter((item): item is { credentialRef: string } =>
-            !!item && typeof item === "object" && typeof (item as { credentialRef?: unknown }).credentialRef === "string")
-            .map((item) => item.credentialRef))];
-    };
-    if (rawCompress?.externalSummary !== undefined) {
-        try {
-            const chain = parseExternalSummaryChain(rawCompress.externalSummary);
-            // Credential status now comes from the named recipes the chain
-            // references (refs themselves carry no credential). Legacy
-            // inline-target files still surface their refs via the raw scan.
-            const refs = chain.targets.length > 0
-                ? Object.values(loadNamedProviders()).flatMap((recipe) => recipe.credentialRef !== undefined ? [`secret:${recipe.credentialRef}`] : recipe.apiKeyEnv !== undefined ? [`env:${recipe.apiKeyEnv}`] : [])
-                : rawCredentialRefs(rawCompress.externalSummary);
-            const store = new SummaryCredentialStore();
-            for (const ref of refs) {
-                const state = store.status(ref);
-                credentialStatus[ref] = state === "configured";
-                credentialDetail[ref] = state;
-            }
-        } catch {
-            // A manually edited invalid block can contain inline credentials.
-            // Never echo that block through either structured or raw config GET.
-            config.compress = { ...rawCompress, externalSummary: { invalid: true } };
-            hideInvalidSummary = true;
-        }
-    }
     const parseError = configParseError();
     if (parseError) log("warn", `[acp-web] ${parseError} — showing empty view; PUT is blocked until fixed`);
     res.writeHead(200, { "content-type": "application/json" });
@@ -249,26 +208,10 @@ export async function handleConfigGet(res: ServerResponse): Promise<void> {
         upstreamProxy: upstream.proxy ?? null,
         upstreamProxyMode: upstream.mode,
         compress: config.compress ?? null,
-        externalSummaryCredentials: credentialStatus,
-        externalSummaryCredentialStatus: credentialDetail,
-        agentProviders: agentRegistryStatus(),
         passthrough: passthroughState(process.env),
-        ...(existsSync(configFile()) ? { raw: hideInvalidSummary ? JSON.stringify(config, null, 2) : readFileSync(configFile(), "utf8") } : {}),
+        ...(existsSync(configFile()) ? { raw: readFileSync(configFile(), "utf8") } : {}),
         ...(parseError ? { parseError } : {}),
     }, null, 2));
-}
-
-export async function handleSummaryCredentialPut(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const raw = await readJsonBody(req);
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return sendError(res, 400, "expected credential object");
-    const body = raw as Record<string, unknown>;
-    if (Object.keys(body).some((key) => key !== "name" && key !== "key") || typeof body.name !== "string"
-        || (body.key !== null && typeof body.key !== "string")) return sendError(res, 400, "expected name and key (null deletes)");
-    try {
-        new SummaryCredentialStore().set(body.name, body.key as string | null);
-    } catch { return sendError(res, 400, "could not save credential; check the name, key and private store permissions"); }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, configured: body.key !== null }));
 }
 
 export async function handleConfigPut(
@@ -342,26 +285,6 @@ export async function handleConfigPut(
         // #4899: same loud validation for the billing block in whole-file saves.
         if (next.billing !== undefined && next.billing !== null && parseBillingSettings(next.billing) === undefined) return sendError(res, 400, 'invalid billing settings (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } }, prices in $/Mtok)');
         if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
-        // The chain references named recipes — validate the expansion against
-        // the providers table BEING SAVED (not the on-disk one), so a save
-        // cannot strand the config on a dangling reference. Only enabled
-        // chains are strict (a disabled chain is inert by contract).
-        if (next.compress !== undefined && next.compress !== null) {
-            const parsed = parseCompressSettings(next.compress);
-            if (parsed?.externalSummary?.enabled === true) {
-                // #2336: agent-registry recipes are a fallback layer — a
-                // chain may reference them without duplicating the dialing
-                // config in the file (file recipes win on name collision,
-                // matching the request-path merge order).
-                const fileRecipes = next.providers !== undefined && typeof next.providers === "object" && !Array.isArray(next.providers)
-                    ? collectNamedProviders(next.providers as Record<string, unknown>)
-                    : loadNamedProviders();
-                const recipes = { ...agentProviderRecipes(), ...fileRecipes };
-                try { expandExternalSummaryChain(parsed.externalSummary, recipes); } catch (error) {
-                    return sendError(res, 400, `compress.externalSummary cannot be resolved: ${String(error)}`);
-                }
-            }
-        }
         if (next.passthrough !== undefined && next.passthrough !== null && typeof next.passthrough !== "boolean") return sendError(res, 400, "passthrough must be a boolean or null");
         if (next.passthrough === true && passthroughState(process.env).source === "env") return sendError(res, 409, "passthrough is forced by the ACP_PASSTHROUGH environment variable (or --passthrough flag); unset it and restart to change here");
         // #3666: dsh.* settings were removed — whole-file saves preserve any
@@ -429,18 +352,6 @@ export async function handleConfigPut(
     if (hasCompress) {
         compress = body.compress === null ? {} : parseCompressSettings(body.compress);
         if (compress === undefined) return sendError(res, 400, "invalid compress settings");
-        // Same dangling-reference guard as the whole-file save: the chain
-        // must expand against the providers BEING SAVED (or the on-disk
-        // table when providers are untouched) plus the agent-registry
-        // fallback layer (#2336 — file recipes win on name collision).
-        if (compress.externalSummary?.enabled === true) {
-            const fileRecipes = hasProviders && body.providers !== null && typeof body.providers === "object" && !Array.isArray(body.providers)
-                ? collectNamedProviders(body.providers as Record<string, unknown>)
-                : loadNamedProviders();
-            try { expandExternalSummaryChain(compress.externalSummary, { ...agentProviderRecipes(), ...fileRecipes }); } catch (error) {
-                return sendError(res, 400, `compress.externalSummary cannot be resolved: ${String(error)}`);
-            }
-        }
     }
 
     // #4899: billing prices — the pricing editor's structured save. An empty

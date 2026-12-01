@@ -32,7 +32,6 @@ import { startServer } from "../src/server.ts";
 import { type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { handlePluginManifest } from "../src/plugin.ts";
 import {
     BILI_ACP_TOOLS_ANTHROPIC,
     BILI_ACP_TOOLS_OPENAI,
@@ -542,71 +541,13 @@ test("wire-contract B: compress keeps every advertised call-form property", () =
 // Layer C: plugin manifest (the MCP bridge's verbatim schema source)
 // ---------------------------------------------------------------------------
 
-interface ManifestDoc {
-    ok: boolean;
-    protocolVersion: number;
-    version: string;
-    toolNames: string[];
-    tools: { anthropic: ToolShape[]; openai: ToolShape[]; responses: ToolShape[] };
-}
-
-function captureManifest(config: Parameters<typeof handlePluginManifest>[1]): ManifestDoc {
-    let raw: unknown;
-    const res = {
-        writeHead(): void { /* noop */ },
-        end(b: unknown): void { raw = b; },
-    } as unknown as http.ServerResponse;
-    handlePluginManifest(res, config);
-    return JSON.parse(String(raw)) as ManifestDoc;
-}
-
-function assertManifestLegal(m: ManifestDoc, label: string): void {
-    assert.equal(m.ok, true, `${label}: manifest ok`);
-    const failures: string[] = [];
-    for (const t of m.tools.anthropic) failures.push(...VALIDATORS.anthropic(syntheticBody("anthropic", t)).map((s) => `manifest[${label}].anthropic[${t.name ?? "?"}]: ${s}`));
-    for (const t of m.tools.openai) failures.push(...VALIDATORS["openai-chat"](syntheticBody("openai-chat", t)).map((s) => `manifest[${label}].openai[${toolNameOf("openai-chat", t) ?? "?"}]: ${s}`));
-    for (const t of m.tools.responses) failures.push(...VALIDATORS.responses(syntheticBody("responses", t)).map((s) => `manifest[${label}].responses[${t.name ?? "?"}]: ${s}`));
-    assert.equal(failures.length, 0, failures.join("\n"));
-}
-
-test("wire-contract C: default manifest serves only legal base tools", () => {
-    const m = captureManifest(defaultConfig(100_000));
-    assertManifestLegal(m, "default");
-    const anthNames = new Set(m.tools.anthropic.map((t) => t.name));
-    for (const n of BILI_ACP_TOOLS_ANTHROPIC.map((t) => t.name)) assert.ok(anthNames.has(n), `default manifest: base tool ${n} present`);
-    for (const optIn of ["absorb", "acp_retrieve"]) assert.ok(!anthNames.has(optIn), `default manifest: ${optIn} absent when disabled (#1192)`);
-    assert.ok(!anthNames.has("acp_rule"), "default manifest: acp_rule absent — opt-in like absorb (#1192 discipline)");
-    const offM = captureManifest({ ...defaultConfig(100_000), rules: { enabled: false } });
-    assert.ok(!new Set(offM.tools.anthropic.map((t) => t.name)).has("acp_rule"), "disabled manifest: acp_rule absent (#1192)");
-    assertCompressFormsKept(m.tools.anthropic.find((t) => t.name === "compress") as ToolShape, "manifest-default");
-});
-
-test("wire-contract C: opt-in manifest advertises absorb/acp_rule/acp_retrieve legally", () => {
-    const config = { ...defaultConfig(100_000), absorb: { ...K.DEFAULT_ABSORB_CONFIG, enabled: true }, rules: { enabled: true }, ccr: { ...K.DEFAULT_CCR_CONFIG, enabled: true } };
-    const m = captureManifest(config);
-    assertManifestLegal(m, "optin");
-    const anthNames = new Set(m.tools.anthropic.map((t) => t.name));
-    const openAiNames = new Set(m.tools.openai.map((t) => toolNameOf("openai-chat", t)));
-    const respNames = new Set(m.tools.responses.map((t) => t.name));
-    for (const n of ["absorb", "acp_rule", "acp_retrieve"]) {
-        assert.ok(anthNames.has(n), `optin manifest: anthropic advertises ${n}`);
-        assert.ok(openAiNames.has(n), `optin manifest: openai advertises ${n}`);
-    }
-    for (const n of ["absorb", "acp_rule"]) assert.ok(respNames.has(n), `optin manifest: responses advertises ${n}`);
-    assert.ok(!respNames.has("acp_retrieve"), "optin manifest: responses does NOT advertise acp_retrieve (#1271)");
-    assertCompressFormsKept(m.tools.anthropic.find((t) => t.name === "compress") as ToolShape, "manifest-optin");
-});
-
 // ---------------------------------------------------------------------------
-// Layer D: live forward matrix — 4 protocols x proxy mode (items 1 + 4a)
+// Layer D: live forward matrix — Antigravity Google wire
 // ---------------------------------------------------------------------------
 
 interface Lane {
     wire: Wire;
-    /** Protocol marker for the `/bili/<protocol>/<url>` form. Unset keeps the bare
-     *  `/bili/<url>` URL every pre-existing lane uses, byte for byte. */
     protocol?: string;
-    /** When set, the fake enforces this lane's own contract instead of the wire's. */
     lane?: "vertex-anthropic";
     model: string;
     path: string;
@@ -614,65 +555,7 @@ interface Lane {
     clientToolNames: string[];
 }
 
-/** Phase 0's captured client body, replayed through the proxy here so the contract
- *  layer sees the bytes a real Claude Code-on-Vertex turn sends (45 KB, twelve
- *  client tools). The client tool names are derived from the same bytes rather
- *  than listed: the assertion is "everything the client owned survives", and a
- *  hardcoded copy would quietly stop asserting that the day the capture changes. */
-const VERTEX_CAPTURED_BODY = JSON.parse(
-    readFileSync(new URL("./fixtures/vertex-anthropic/turn-streaming.body.json", import.meta.url), "utf8"),
-) as Record<string, unknown>;
-const VERTEX_CAPTURED_TOOL_NAMES = ((VERTEX_CAPTURED_BODY.tools ?? []) as Array<{ name?: unknown }>)
-    .map((t) => t.name)
-    .filter((n): n is string => typeof n === "string");
-
 const LANES: Lane[] = [
-    {
-        wire: "anthropic",
-        model: "claude-test",
-        path: "/v1/messages",
-        clientBody: {
-            model: "claude-test",
-            max_tokens: 1024,
-            stream: true,
-            messages: [{ role: "user", content: "hello" }],
-            tools: [{ name: "client_tool", description: "client-owned", input_schema: { type: "object", properties: {} } }],
-        },
-        clientToolNames: ["client_tool"],
-    },
-    {
-        // Anthropic on Vertex: the same wire, a different endpoint contract —
-        // the model lives in the publisher path, the version in the body, and
-        // the stream ends at message_stop with no [DONE]. The lane-scoped fake
-        // holds WC-019/WC-020/WC-021; this row is what runs them through the
-        // proxy instead of against the fake directly.
-        wire: "anthropic",
-        protocol: "anthropic",
-        lane: "vertex-anthropic",
-        model: "claude-opus-5-5",
-        path: "/v1/projects/aolshev-playground/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict",
-        clientBody: VERTEX_CAPTURED_BODY,
-        clientToolNames: VERTEX_CAPTURED_TOOL_NAMES,
-    },
-    {
-        wire: "openai-chat",
-        model: "gpt-test",
-        path: "/v1/chat/completions",
-        clientBody: { model: "gpt-test", max_tokens: 64_000, stream: true, messages: [{ role: "user", content: "hello" }] },
-        clientToolNames: [],
-    },
-    {
-        wire: "responses",
-        model: "resp-test",
-        path: "/v1/responses",
-        clientBody: {
-            model: "resp-test",
-            stream: true,
-            instructions: "wire-contract smoke",
-            input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
-        },
-        clientToolNames: [],
-    },
     {
         wire: "google",
         model: "gemini-test",
@@ -789,7 +672,7 @@ for (const lane of LANES) {
     });
 }
 
-test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surface legally", async () => {
+test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surface legally on Google", async () => {
     const lane = LANES[0];
     const fake = await startFakeUpstream(lane.wire);
     let rig: Rig | undefined;
@@ -797,7 +680,7 @@ test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surf
         rig = await startRig(fake.url, lane.model, { absorb: { enabled: true }, rules: true, ccr: { enabled: true } });
         const res = await fetch(`${rig.proxyUrl}${lane.path}`, {
             method: "POST",
-            headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-anth-optin" },
+            headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-google-optin" },
             body: JSON.stringify(lane.clientBody),
         });
         assert.equal(res.status, 200, "opt-in turn completed");
@@ -806,68 +689,6 @@ test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surf
         const fwdNames = extractForwardedNames(lane.wire, fake.requests[0].body);
         const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "acp_rule", "absorb", "acp_retrieve"].sort();
         assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + acp_rule (rules:true) + absorb/acp_retrieve + client tools");
-        const fwdTools = (fake.requests[0].body as ToolShape).tools;
-        const compress = (Array.isArray(fwdTools) ? fwdTools : []).find((t) => (t as ToolShape).name === "compress") as ToolShape;
-        assert.ok(compress, "opt-in forwarded body carries compress");
-        assertCompressFormsKept(compress, "forwarded-optin");
-    } finally {
-        if (rig) await rig.close();
-        await fake.close();
-    }
-});
-
-// ---------------------------------------------------------------------------
-// WC-013 gates (#1757): pi-ai-style fixed reasoning.summary vs a strict-schema
-// upstream. Negative control pins the opt-in default (untouched forward ⇒ the
-// fake's native 400 relays); positive control pins compat.dropFields stripping.
-// ---------------------------------------------------------------------------
-
-const PI_AI_RESPONSES_BODY = {
-    model: "resp-test",
-    stream: true,
-    reasoning: { effort: "high", summary: "auto" },
-    input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
-};
-
-test("WC-013 negative control: unconfigured bili forwards reasoning.summary untouched; the strict upstream's 400 relays", async () => {
-    const fake = await startFakeUpstream("responses");
-    let rig: Rig | undefined;
-    try {
-        rig = await startRig(fake.url, "resp-test", {});
-        const res = await fetch(`${rig.proxyUrl}/v1/responses`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-wc013-neg" },
-            body: JSON.stringify(PI_AI_RESPONSES_BODY),
-        });
-        assert.equal(res.status, 400, "dropFields is opt-in — without config the field reaches the strict upstream and its 400 relays");
-        const err = (await res.json()) as { error?: { message?: string } };
-        assert.ok(err.error?.message?.includes("WC-013"), `relayed error envelope names WC-013, got: ${err.error?.message}`);
-        assert.ok(fake.violations.some((v) => v.includes("WC-013")), "fake recorded a WC-013 violation");
-        const fwd = fake.requests[0].body as Record<string, unknown>;
-        assert.deepEqual(fwd.reasoning, { effort: "high", summary: "auto" }, "unconfigured forward carries reasoning.summary byte-for-byte");
-    } finally {
-        if (rig) await rig.close();
-        await fake.close();
-    }
-});
-
-test("WC-013 configured: compat.dropFields strips reasoning.summary before forward; sibling keys survive", async () => {
-    const fake = await startFakeUpstream("responses");
-    let rig: Rig | undefined;
-    try {
-        rig = await startRig(fake.url, "resp-test", {}, { dropFields: ["reasoning.summary"] });
-        const res = await fetch(`${rig.proxyUrl}/v1/responses`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-wc013-pos" },
-            body: JSON.stringify(PI_AI_RESPONSES_BODY),
-        });
-        assert.equal(res.status, 200, "configured bili strips the field — the strict upstream accepts the turn");
-        await res.text();
-        assert.equal(fake.violations.length, 0, `no violations expected:\n${fake.violations.join("\n")}`);
-        const fwd = fake.requests[0].body as Record<string, unknown>;
-        const reasoning = fwd.reasoning as Record<string, unknown> | undefined;
-        assert.equal(reasoning?.effort, "high", "sibling key reasoning.effort survives the drop");
-        assert.ok(!reasoning || !("summary" in reasoning), "reasoning.summary stripped before forward");
     } finally {
         if (rig) await rig.close();
         await fake.close();

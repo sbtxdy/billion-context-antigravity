@@ -31,9 +31,6 @@
 // the anonymous prefix-affinity ladder (src/prefix-affinity.ts), which this
 // retirement does not touch.
 
-import { createHash } from "node:crypto";
-import { isClaudeLaneToken } from "./claude-lane-token.js";
-
 export type SessionOrderResolution = {
     key: string;
     /** "raw" = the stamped id rides verbatim; "derived-persona" = a valid
@@ -43,29 +40,7 @@ export type SessionOrderResolution = {
     reason?: string;
 };
 
-const fp16 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
-
-/** #2944 order-primary resolution (post-#7525 GA). `rawId` MUST be a
- *  client-minted, unambiguous conversation id (the caller's provenance
- *  contract — ids that fail it stay on the anonymous ladder).
- *
- *  `personaTag` is consumed ONLY by the lane-token branch (it is the
- *  `fp16(tag)` segment of the lane key, so persisted token lanes stay
- *  byte-stable across tag wording changes of the same persona); a valid
- *  `laneToken` (#5095 D1-C) outranks everything: the token — not the tag,
- *  not the history — is what isolates parallel same-persona dispatches,
- *  and a token'd request never claims the raw id. */
-export function resolveSessionOrder(rawId: string, personaTag?: string, laneToken?: string): SessionOrderResolution {
-    const tag = personaTag !== undefined && personaTag.trim().length > 0 ? personaTag : "";
-    if (isClaudeLaneToken(laneToken)) {
-        // #5095 D1-C: deterministic per-dispatch lane. The token is unique
-        // per dispatch, so no corroboration is needed: the same token on
-        // every pass of one dispatch recomputes the same key; two parallel
-        // dispatches of the SAME persona (identical tag hash) get distinct
-        // keys by construction.
-        const laneKey = `${rawId}|sub:${tag !== "" ? `${fp16(tag)}:` : ""}t:${laneToken}`;
-        return { key: laneKey, action: "derived-persona", reason: "dispatch lane token — per-dispatch persona lane (#5095)" };
-    }
+export function resolveSessionOrder(rawId: string, _personaTag?: string, _laneToken?: string): SessionOrderResolution {
     return { key: rawId, action: "raw", reason: "client-stamped id rides verbatim (trust-stamped-id GA, #7525)" };
 }
 

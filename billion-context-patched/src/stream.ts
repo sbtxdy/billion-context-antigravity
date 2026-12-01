@@ -10,16 +10,13 @@ import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
-import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
-import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
-import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
@@ -1997,25 +1994,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const prev = beforeSummaries.get(b.blockId);
             return prev === undefined || prev !== b.summary;
         });
-        syncSubagentSessions(ctx.session, changedBlocks, ctx.compressMessages ?? ctx.messages);
-        // #4313 toggle (PR #5236; default-on follow-up): the [start – end]
-        // coverage span rides the same flag as the wire tags — default ON; the
-        // opt-out (file `compress.messageTimestamps: false` or env "0") keeps
-        // receipts byte-identical to pre-feature master. Storage still stamps
-        // unconditionally; this only gates the display span.
         const messageTimestampsOn = resolveMessageTimestamps(loadConfigFile().compress);
-        const subagentMap = subagentSessionsOf(ctx.session);
         for (const b of changedBlocks) {
             msg += `\n${summaryFingerprintLine(b.blockId, b.summary, messageTimestampsOn ? blockCoverageTimes(b, res.state) : null)}`;
             logMsg += `\n${summaryFingerprintLogLine(b.blockId, b.summary)}`;
-            const ids = subagentMap[b.blockId];
-            if (ids !== undefined && ids.length > 0) {
-                // block id + opaque ses_ identifier only — no summary text, so the
-                // note is safe in the log copy as well (#1718 scope is excerpts).
-                const note = `\n${subagentSessionNote(b.blockId, ids)}`;
-                msg += note;
-                logMsg += note;
-            }
         }
         // #2544: receipt fingerprint lines once showed labeled head/tail
         // excerpts and were read as "only the ends were stored", triggering
@@ -2102,10 +2084,9 @@ export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
     return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
 }
 
-export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, _signal?: AbortSignal): Promise<unknown> {
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
+        executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

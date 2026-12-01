@@ -2,20 +2,16 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
-import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
+import { loadNamedProviders, loadOptions, loadRoutes } from "../config.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
-import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
+import { listResolvedPacks } from "../compress-settings.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
-import { getBlindTunnelStats } from "../mitm.js";
-import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
-import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
@@ -25,7 +21,6 @@ import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInF
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
-import { pckAblations } from "../pck-probe.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
@@ -229,7 +224,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url?.startsWith("/__bili/cache-report")) return sendCacheReport(res, req.url);
     if (req.method === "GET" && req.url?.startsWith("/__bili/session-report")) return sendSessionReport(res, req.url);
     if (req.method === "GET" && req.url === "/__bili/status") return sendStatus(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined);
-    if (req.method === "GET" && req.url === "/__bili/resign") return sendResignStatus(res);
     if (req.method === "GET" && req.url === "/__bili/overview") return sendOverview(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined);
     // #5146: per-host upstream health (alerts + open circuits) for DSH's frame-level
     // banner — loopback-gated like every other /__bili/* route above. The DSH
@@ -299,7 +293,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -454,56 +448,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         return;
     }
 
-    // Cooperative plugin protocol (see src/plugin.ts + docs/plugin-protocol.md): the
-    // manifest serves the exact tool schemas the wire injector uses, and the
-    // tool endpoint lets an agent-side plugin execute compress/decompress/
-    // search_context/acp_status against the session the plugin drives. Both
-    // live under the /__bili/ loopback + trusted-origin gate above.
-    if (req.method === "GET" && req.url === "/__bili/plugin/manifest") {
-        // [#1271/#1278] kernelConfig carries no file/global compress settings; resolve the
-        // GLOBAL view exactly like the request path does (applyCompressSettings) so every
-        // opt-in tool — acp_retrieve (#1271), absorb (#1278) — is advertised exactly when the
-        // operator enabled it at the global level. Unset fields floor to kernel defaults
-        // (DEFAULT_CCR_CONFIG et al. inside applyCompressSettings); per-request/route overrides
-        // are still enforced at execution time, so the manifest stays conservative as #1192
-        // requires. Do not "simplify" this back to `config`.
-        // #3243: pass the pack surface's tool descriptions too — resolved from the SAME
-        // global settings (no route/model context exists at manifest time), so registered
-        // tool descriptions follow the top-level promptPack while per-request system prompts
-        // may still honor deeper provider/model levels.
-        const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
-    }
-    if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
-        return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/fork") {
-        try {
-            return await handlePluginFork((await readBody(req)).toString("utf8"), res);
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, code: "INVALID_REQUEST", error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "GET" && req.url?.startsWith("/__bili/plugin/status")) {
-        const query = req.url.slice(req.url.indexOf("?") + 1);
-        const params = new URLSearchParams(query);
-        const conversationId = params.get("conversationId")?.trim() ?? "";
-        if (!conversationId) {
-            res.writeHead(400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "conversationId query parameter is required" }));
-            return;
-        }
-        // Web UI origin as the user's browser dials it: the ACTUAL bound port
-        // (req.socket.localPort differs from opts.port when listening on port 0).
-        const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
-        // #3862: pass the requesting origin through so the handler can echo it
-        // back for cross-origin browser readers (the dsh client Context tab);
-        // only origins the gate above admitted ever reach this line.
-        const reqOrigin = req.headers.origin;
-        return handlePluginStatus(conversationId, res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true }, params.get("fallback") === "latest", typeof reqOrigin === "string" && reqOrigin.length > 0 ? reqOrigin : undefined);
-    }
     if (req.method === "POST" && req.url === "/__bili/watcher") {
         // #7: an ATTACHING claude session registers its host pid so the shared
         // proxy outlives the first spawner's exit. Only proxies started in
@@ -893,106 +837,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify({ ok: deleted, deleted }));
         return;
     }
-    if (req.method === "POST" && req.url === "/__bili/plugin/tool") {
-        try {
-            const body = await readBody(req);
-            const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
-            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true });
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/register") {
-        try {
-            const body = await readBody(req);
-            handlePluginRegister(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/agent-providers") {
-        // #2336 agent-registry fallback: a plugin host reports its dialing
-        // recipes (key bytes resolved in the agent's memory). Names only in
-        // the response — the key never crosses a log or GET surface.
-        // #2585: intake is per-entry — a refused entry is logged and named in
-        // the response instead of discarding the whole report.
-        try {
-            const body = await readBody(req);
-            const report = parseAgentProviderReport(JSON.parse(body.toString("utf8")));
-            recordAgentProviders(report.agent, report.registered);
-            const names = Object.keys(report.registered).sort();
-            log("info", `[agent-providers] ${report.agent} registered: ${names.join(", ") || "(none)"} (#2336)`);
-            for (const s of report.skipped) log("warn", `[agent-providers] ${report.agent} skipped ${s.name}: ${s.reason} (this provider stays unresolved) (#2585)`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, agent: report.agent, registered: names, skipped: report.skipped }));
-            return;
-        } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            log("warn", `[agent-providers] report rejected: ${sanitizeAgentProviderField(msg, 200)} (#2585)`);
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: msg }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/runtime-info") {
-        try {
-            const body = await readBody(req);
-            handlePluginRuntimeInfo(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/attribution") {
-        // #3581: event-driven takeover-health report from a host plugin (refusal
-        // transitions only — healthy lanes never hit this route).
-        try {
-            const body = await readBody(req);
-            handlePluginAttribution(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/compact") {
-        try {
-            const body = await readBody(req);
-            handlePluginCompact(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/session-name") {
-        // #2322: host-provided conversation name (pi /name) — becomes the
-        // session's display title in the web UI (clear = empty string).
-        try {
-            const body = await readBody(req);
-            handlePluginSessionName(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    // Unknown /__bili/ or /__acp/ path → 404 locally. These are bili's own
-    // management prefixes; forwarding would leak the internal path to the
-    // upstream (which 403s it) — #346. #3100: a frozen pre-update process 404s
-    // routes that only exist in newer builds (the query-form UI route landed
-    // in v0.1.189), so carry the running vs on-disk version in the body — the
-    // skew becomes visible from the error itself instead of log archaeology.
     if (isAdminPath) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT } }));
@@ -1228,7 +1072,7 @@ function sendStats(res: http.ServerResponse): void {
         };
     });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
+    res.end(JSON.stringify({ sessions, unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
 async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHost?: string): Promise<void> {
@@ -1241,27 +1085,6 @@ async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHos
         }
     }
     res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
-}
-
-// #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:
-// every known/observed signature scheme with its current effective policy,
-// plus the remembered refusals and which of them are still unresolved.
-function sendResignStatus(res: http.ServerResponse): void {
-    const names = new Set<string>([...Object.keys(KNOWN_SIGNATURE_SCHEMES), ...Object.keys(readPendingRefusals())]);
-    const schemes: Record<string, { known?: { label: string; source: string; builtIn?: boolean }; builtIn: boolean; enabled: boolean; passthrough: boolean; passthroughApplies: boolean }> = {};
-    for (const name of [...names].sort()) {
-        const st = resolveResignSettings(process.env, undefined, name);
-        schemes[name] = { known: KNOWN_SIGNATURE_SCHEMES[name], builtIn: name === APIG_RESIGN_SCHEME, enabled: st.enabled, passthrough: st.passthrough, passthroughApplies: name === APIG_RESIGN_SCHEME };
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({
-        builtinScheme: APIG_RESIGN_SCHEME,
-        builtinCredentialSource: "dsh credentials service (jet-hub state.json) — the only scheme bili re-signs itself",
-        envOverrides: { BILI_RESIGN: process.env.BILI_RESIGN ?? null, BILI_RESIGN_PASSTHROUGH: process.env.BILI_RESIGN_PASSTHROUGH ?? null },
-        schemes,
-        pending: readPendingRefusals(),
-        unresolved: Object.keys(unresolvedRefusals()),
-    }, null, 2));
 }
 
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
@@ -1282,11 +1105,9 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         commit: BUILD_COMMIT,
         resolverWedge: getResolverWedgeState(),
         inFlight: totalInFlight(),
-        blindTunnels: getBlindTunnelStats(),
         conflicts: summarizeConflicts(listSessions()),
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),
-        pckSuppressions: pckAblations(),
         storage: storageStatusWire(),
         attribution: attributionStatusWire(),
     }, null, 2));

@@ -17,8 +17,6 @@
 // hosts, and ~-normalizes home paths across the whole blob. Length is bounded
 // at ingest (UA_MAX_CHARS) so one hostile UA cannot bloat the pasteable blob.
 
-import { isCodexClient } from "./codex-compact.js";
-import { sniffScanClient } from "./thirdparty-scan.js";
 import { safePrefix } from "./text-safe.js";
 
 // Read directly (wire literal) instead of via plugin.ts — same discipline as
@@ -50,10 +48,6 @@ function headerString(headers: Record<string, string | string[] | undefined>, na
 export function clientFamilyOf(headers: Record<string, string | string[] | undefined>): string {
     const agent = headerString(headers, BILI_PLUGIN_MARKER);
     if (agent && agent !== "mcp") return agent;
-    const sniffed = sniffScanClient(headers);
-    if (sniffed) return sniffed;
-    const ua = headerString(headers, "user-agent");
-    if (ua && isCodexClient({ "user-agent": ua })) return "codex";
     return OTHER_FAMILY;
 }
 

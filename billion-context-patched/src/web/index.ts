@@ -6,7 +6,6 @@ export {
     handleConfigPut,
     handlePackTemplatesGet,
     handlePricingGet,
-    handleSummaryCredentialPut,
     handleUserPackDelete,
     handleUserPackGet,
     handleUserPackPut,
