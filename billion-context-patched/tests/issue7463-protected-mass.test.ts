@@ -5,7 +5,6 @@ import { assignRefs, createCore, createInitialState, defaultConfig, emptyRefMap 
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { handleAcpStatus } from "../src/acp-status.ts";
-import { buildContextView } from "../src/context-view.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 import {
   PROTECTED_MASS_RENDER_FLOOR,
@@ -225,14 +224,3 @@ function makeNudge(): NudgeDecision {
     };
 }
 
-test("#7463: buildContextView carries the protected-mass ledger when provided (web/dsh Context tab attribution)", () => {
-    const ctx = withRefs(makeCtx(buildSession(12, 8000, "bash"), { preserveRecentMessages: 3, preserveRecentTokens: 100 }));
-    block(ctx, 20);
-    const bare = buildContextView({ nudge: makeNudge(), systemPromptTokens: 0, limit: 100000, session: ctx.session });
-    assert.ok(bare !== null, "view builds without the ledger");
-    assert.equal("protectedMass" in bare, false, "absent by default (no audit input)");
-    const mass: ProtectedMassLedger = { hardTokens: 9000, hardCount: 2, zoneTokens: 8000, zoneCount: 9, topCarriers: [{ tokens: 6000, label: "user hi" }] };
-    const withMass = buildContextView({ nudge: makeNudge(), systemPromptTokens: 0, limit: 100000, session: ctx.session, protectedMass: mass });
-    assert.ok(withMass !== null);
-    assert.deepEqual(withMass.protectedMass, mass, "field passes through untouched");
-});

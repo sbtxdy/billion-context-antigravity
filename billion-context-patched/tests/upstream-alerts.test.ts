@@ -576,13 +576,13 @@ test("#1682: banner renders active alerts, dismisses per instance, hides on reco
         assert.equal(banner!.children.length, 2, "title + one row");
         const title = banner!.children[0];
         assert.equal(title.className, "banner-title");
-        assert.equal(title.textContent, "⚠️ Upstream connection problems");
+        assert.equal(title.textContent, "⚠️ 上游连接异常");
         const row = banner!.children[1];
         assert.equal(row.className, "alert-row");
         const msg = row.children[0];
         const btn = row.children[1];
-        assert.match(msg.textContent, /Cannot reach chatgpt\.example\.com \(connect-timeout ×2, since \d{2}-\d{2} \d{2}:\d{2}\) — TCP handshake never completed/);
-        assert.equal(btn.textContent, "Got it");
+        assert.match(msg.textContent, /无法连接 chatgpt\.example\.com（connect-timeout ×2，首次 \d{2}-\d{2} \d{2}:\d{2}）— TCP 握手未完成/);
+        assert.equal(btn.textContent, "知道了");
         assert.equal(btn.className, "btn sm alert-dismiss");
 
         // 2) dismiss stores the instance key (kind|host|firstSeen) and hides the banner
@@ -629,7 +629,7 @@ test("banner drops the skipped-proxy advice when the latest failure did not skip
         const current = await runWebClient(base, "#/overview", new Map());
         await waitFor(() => current.els.get("alerts-banner")?.hidden === false, "current failure banner");
         const message = current.els.get("alerts-banner")!.children[1].children[0].textContent;
-        assert.match(message, /relay\.example\.com \(connect-timeout ×2/);
+        assert.match(message, /relay\.example\.com（connect-timeout ×2/);
         assert.ok(!message.includes("127.0.0.1:7890"));
         assert.ok(!message.includes("HTTPS_PROXY"));
     } finally {

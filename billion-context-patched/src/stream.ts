@@ -1,20 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
 import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
-import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
-import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
+import { excludeDeadRefRanges, liveCompressionRanges } from "./acp-status.js";
+import { prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
-import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
-import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
+import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
-import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
+import { adoptContentStore, ccrEnabled, contentStoreOf } from "./store.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
-import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
+import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
@@ -51,47 +48,6 @@ export type RewriteCtx = {
     lastNudge?: NudgeDecision;
 };
 
-// Dispatch all four ACP proxy tools to the same logic the OpenAI/Responses
-// path uses (loop/core.ts executeProxyTool). compress mutates context
-// (handled by applyRanges); the other three are read-only queries whose result
-// becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
-    if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
-    }
-    if (toolName === "decompress") {
-        const ack = resolveDecompress(args, ctx);
-        // #1179 CCR v2: range-restore rides the same ephemeral channel as
-        // acp_retrieve; this non-stream rewrite has no separate re-request, so
-        // drained injections ride inline right after the ack. Whole-block
-        // decompress queues nothing — behavior unchanged.
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
-    }
-    if (toolName === "search_context") {
-        return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
-    }
-    if (toolName === "acp_status") {
-        return handleAcpStatus(args, ctx);
-    }
-    if (toolName === "acp_cache") {
-        return handleAcpCache(ctx.session, args);
-    }
-    const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
-    if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
-        return executeAbsorb(args, undefined, absorb, ctx);
-    }
-    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        // Non-stream rewrite has no re-request to ride, so the full text rides
-        // inline right after the ack inside the converted text block.
-        const ack = executeRetrieve(args, ctx.session);
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
-    }
-    return toolFail(`[Unknown proxy tool: ${toolName}]`);
-}
 
 /** Numeric part of a ref ("m00042" → 42, "b3" → 3); 0 for non-numeric. Used to
  *  order ranges by position when picking the fold point (#189 observability). */
@@ -347,7 +303,6 @@ function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: stri
     } else {
         ctx.log(`[warn: compress-loop] failure ${n} in armed streak (last spec: ${label})`);
     }
-    if (freshCause === "external-summary") return externalSummaryPauseParagraph(n);
     if (freshCause.startsWith("substrate-destruction")) {
         return substrateDestructionPauseParagraph(n);
     }
@@ -378,37 +333,6 @@ export function compressBreakerDetail(session: Session): { n: number; threshold:
     return { n: s.n, threshold: COMPRESS_LOOP_THRESHOLD, decayMinutes: Math.round(COMPRESS_LOOP_DECAY_MS / 60000), ...(s.cause !== undefined ? { cause: s.cause } : {}) };
 }
 
-function externalSummaryPauseParagraph(n: number): string {
-    return ` [COMPRESS CIRCUIT BREAKER: ${n} consecutive compress failures in this session. External summary requests are paused; changing ranges does not repair a failed summary service. Continue the task without compressing. Requests may resume after the external summary configuration or resolved credentials change, or after 10 minutes of cooldown. One successful fold clears the failure streak.]`;
-}
-
-export function externalSummaryBreakerRefusal(ctx: RewriteCtx, planFingerprint: string, ranges: readonly { summaryMaxChars?: number }[] = []): string {
-    const caps = [...new Set(ranges.map((range) => Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength)))].sort((a, b) => a - b);
-    const fingerprint = createHash("sha256").update(JSON.stringify([
-        planFingerprint, ctx.config.compress.minSummaryLength, ctx.config.compress.maxSummaryLength, caps,
-    ])).digest("hex");
-    const key = "externalSummaryConfigHash";
-    const previous = ctx.session.metadata[key];
-    const streak = readCompressLoopStreak(ctx.session);
-    if (streak?.cause === "external-summary" && ((typeof previous === "string" && previous !== fingerprint) || Date.now() - streak.lastAt > COMPRESS_LOOP_DECAY_MS)) {
-        // #7300 reworked clearCompressLoopStreak into a success gate with a
-        // substantial-fold guard; a config repair is not a compression success,
-        // so erase the streak directly (original #6905 repair semantics).
-        clearCompressFailures(ctx.session);
-        writeCompressLoopStreak(ctx.session, undefined);
-    }
-    if (previous !== fingerprint) {
-        ctx.session.metadata[key] = fingerprint;
-        markDirty(ctx.session);
-    }
-    const detail = compressBreakerDetail(ctx.session);
-    return detail?.cause === "external-summary" ? externalSummaryPauseParagraph(detail.n) : "";
-}
-
-export function recordExternalSummaryFailure(ctx: RewriteCtx, ranges: ParsedRange[], advice: string): string {
-    const key = normalizedSpecKey(ranges);
-    return recordCompressFailure(ctx.session, key, advice, false) + noteCompressLoopFailure(ctx, key, undefined, "external-summary");
-}
 
 export function compressBreakerArmed(session: Session): boolean {
     return compressBreakerDetail(session) !== undefined;
@@ -2080,49 +2004,5 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
     return step.value;
 }
 
-export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
-}
-
-export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, _signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
-        executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
-}
-
-function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
-    if (!body || typeof body !== "object") return body;
-    const b = body as { content?: unknown[]; stop_reason?: string };
-    if (!Array.isArray(b.content)) return body;
-    let converted = false;
-    let sawRealToolUse = false;
-    const newContent: unknown[] = [];
-    for (const block of b.content) {
-        const blk = block as { type?: string; name?: string; input?: unknown; id?: string };
-        if (blk.type === "tool_use" && typeof blk.name === "string" && isProxyToolFor(blk.name, ctx.session, ctx.config)) {
-            converted = true;
-            const args = (blk.input && typeof blk.input === "object" ? blk.input : {}) as Record<string, unknown>;
-            const text = yield { name: blk.name, args, id: blk.id };
-            newContent.push({ type: "text", text });
-        } else {
-            if (blk.type === "tool_use") sawRealToolUse = true;
-            newContent.push(block);
-        }
-    }
-    b.content = newContent;
-    if (converted && !sawRealToolUse) b.stop_reason = "end_turn";
-    // Absorb signature in whole text (m00885): drop only when the request
-    // actually instructed the model about absorb — the shape check alone
-    // cannot tell an emission from a user-quoted fragment.
-    const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
-    let requestText: string | undefined;
-    for (const blk of newContent) {
-        const t = (blk as { type?: string; text?: string }).text;
-        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
-            ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
-            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
-        }
-    }
-    return body;
-}
 
 export type { CompressionState };

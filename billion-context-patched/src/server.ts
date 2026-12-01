@@ -7,7 +7,6 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
-import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
@@ -23,30 +22,6 @@ import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
 // "acp-kernel/wire" (kernel #215).
-import {
-    anthropicToCore,
-    coreToAnthropic,
-    conversationSignalAnthropic,
-    extractSystem,
-    buildSystem,
-    type AnthropicRequestBody,
-} from "acp-kernel/wire";
-import {
-    openaiToCore,
-    coreToOpenai,
-    injectOpenaiSystem,
-    conversationSignalOpenai,
-    type OpenAIRequestBody,
-    type OpenAITool,
-} from "acp-kernel/wire";
-import {
-    type ResponsesRequestBody,
-    type ResponseInputItem,
-    type ResponsesProjection,
-    injectResponsesDeveloperMessage,
-    conversationIdentityResponses,
-    conversationSignalResponses,
-} from "acp-kernel/wire";
 import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
@@ -155,26 +130,6 @@ import { FoundationRejectError } from "./snapshot/plane.js";
 import { EgressAuthorityRejectError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
-// #1205: sessions already warned about codec-dropped content parts (e.g.
-// DeepSeek Files API file refs) — one warn per session per distinct type-set;
-// attachment flows resend the same history every turn. Same bounded-FIFO shape
-// as warnedChainSessions above.
-const warnedWireDropKeys = new Set<string>();
-const WARNED_WIREDROP_KEY_CAP = 4096;
-export function _resetWireDropWarningsForTest(): void {
-    warnedWireDropKeys.clear();
-}
-export function warnDroppedOpenaiParts(parsed: unknown, sessionId: string, log: (level: string, msg: string) => void): void {
-    const report = droppedOpenaiParts(parsed);
-    if (!report) return;
-    const key = `${sessionId}:${report.types.join(",")}`;
-    if (warnedWireDropKeys.has(key)) return;
-    warnedWireDropKeys.add(key);
-    if (warnedWireDropKeys.size > WARNED_WIREDROP_KEY_CAP) {
-        warnedWireDropKeys.delete(warnedWireDropKeys.values().next().value as string);
-    }
-    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166), but parts riding assistant/tool messages and the leading system/developer run still reduce to text-only`);
-}
 
 // #1284: upstream targets already warned about a "not a model conversation →
 // relaying verbatim" verdict — misrouted third-party endpoints can retry in
@@ -405,28 +360,6 @@ export function googleModelFromPath(urlPath: string): string | undefined {
     }
 }
 
-/** Anthropic-on-Vertex carries the model in the URL path and never in the body:
- *  `POST /v1/projects/<project>/locations/<loc>/publishers/anthropic/models/
- *  <model>:rawPredict` (and `:streamRawPredict`). The Vertex Messages body has
- *  no `model` field at all — `anthropic_version` replaces it — so this is the
- *  only place every model-keyed decision on that wire can learn the id
- *  (window resolution, compress thresholds, price profile, fallback logging).
- *
- *  Deliberately a sibling of googleModelFromPath rather than a widening of it:
- *  that one's contract is Gemini, and its `:countTokens` arm must not start
- *  matching Anthropic paths. Anthropic's `:countTokens` is not served on
- *  Vertex (the endpoint 404s for any model id), so it is not matched here and
- *  such a path yields no model. Returns undefined when the path carries no
- *  publishers/anthropic/models segment or an undecodable id. */
-export function vertexAnthropicModelFromPath(urlPath: string): string | undefined {
-    const m = /\/publishers\/anthropic\/models\/([^/:?]+):(?:streamRawPredict|rawPredict)\b/.exec(urlPath);
-    if (!m || !m[1]) return undefined;
-    try {
-        return decodeURIComponent(m[1]);
-    } catch {
-        return m[1];
-    }
-}
 
 
 /** #2895: per-server force-close handle attached to every startServer()
@@ -1967,8 +1900,8 @@ export type Prepared = {
     responseExtraHeaders?: Record<string, string>;
     responsesTextProtocol?: boolean;
     resetAfterSuccess?: boolean;
-    responsesProjection?: ResponsesProjection;
-    anthropicSystem?: AnthropicRequestBody["system"];
+    responsesProjection?: unknown;
+    anthropicSystem?: unknown;
     /** #2189: the client's billing-attribution block captured from the INBOUND
      *  anthropic system (pre-anchor). Preflight summary calls must carry it —
      *  subscription-OAuth upstreams answer calls lacking it with 429
@@ -2290,329 +2223,6 @@ const ACP_TAG_MARK = "\x3cacp ";
 // nonexistent (preflight), so acp_summary survives as the carrier and
 // systemToUser later re-voices the survivors as USER messages (leaving them at
 // their anchors) for strict backends (#377).
-/** True for a signed Anthropic thinking-family message: a reasoning message
- *  with a signature, or a verbatim redacted_thinking block sidecar. */
-function hasSignedThinkingBlock(m: BiliMessage): boolean {
-    if (m.contentType === "reasoning") return typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0;
-    const raw = m.rawAnthropicBlock as { type?: unknown } | undefined;
-    return raw?.type === "redacted_thinking";
-}
-
-/** [#3222] Compute #651's drop set BEFORE core.processTurn runs: the kernel's
- *  hide-compress-calls node removes inactive-block call+result pairs INSIDE
- *  processTurn, so a pass computed on the post-turn view has lost its anchors
- *  and leaks the pre-call reasoning forever (applies to the bare name too).
- *  The inbound history always carries them. Kernel message ids are never
- *  reused within a session, so the id set stays valid across the post-turn
- *  view AND the relay round-2 re-render alike. Empty set = nothing to drop
- *  (disabled or no match) → applyReasoningDrop is a no-op. */
-export function planReasoningDrop(
-    msgs: BiliMessage[],
-    reasoning: CompressReasoningConfig | undefined,
-    strictEcho: boolean,
-): Set<string> {
-    // [#684] strict-echo upstreams: reasoning must round-trip with tool_calls,
-    // so #651's drop must not fire. Learned/static strictness both land here.
-    if (strictEcho) return new Set();
-    // [#1658] Anthropic-wire twin of that gate, detected from the payload
-    // itself: a reasoning message carrying a signature is a SIGNED thinking
-    // block on the wire (the kernel stamps thinkingSignature from the wire
-    // signature; only the Anthropic codec does), and signed thinking must
-    // round-trip with its tool_use sibling or the upstream rejects the pair
-    // (#684 invariant). Dropping the pre-compress run would orphan it, so
-    // any signed thinking in view disables the drop for this request.
-    // Presence-based and per-request: Claude sessions without extended
-    // thinking keep #651's savings.
-    // [#1960] redacted_thinking blocks are signed too, but the kernel codec
-    // carries them as a `text` message whose rawAnthropicBlock is the verbatim
-    // block (never contentType "reasoning"), so they must arm the gate as well:
-    // dropping a sibling reasoning run rewrites the assistant message that
-    // holds them -> "thinking or redacted_thinking blocks ... cannot be modified".
-    if (msgs.some(hasSignedThinkingBlock)) return new Set();
-    return dropCompressReasoningIds(msgs, reasoning);
-}
-
-/** Apply a planReasoningDrop set to any view derived from the same inbound
- *  history (steady post-turn view, relay round-2 re-render). Ops log line
- *  when anything was dropped. */
-export function applyReasoningDrop(
-    msgs: BiliMessage[],
-    plan: Set<string>,
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): BiliMessage[] {
-    if (plan.size === 0) return msgs;
-    const out = msgs.filter((m) => !plan.has(m.id));
-    if (out.length !== msgs.length) {
-        log("info", `[${sessionId}] compress-reasoning: dropped ${msgs.length - out.length} reasoning message(s) from closed compress turns (#651)`);
-    }
-    return out;
-}
-
-/** [#651] Strip oversized reasoning from closed compress turns (see
- *  src/reasoning-drop.ts) with an ops log line when anything was dropped.
- *  Standalone form for callers holding an anchor-intact array (tests, ad-hoc
- *  views); the steady request path plans around core.processTurn via
- *  planReasoningDrop/applyReasoningDrop (#3222). */
-export function withReasoningDrop(
-    msgs: BiliMessage[],
-    reasoning: CompressReasoningConfig | undefined,
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-    strictEcho: boolean,
-): BiliMessage[] {
-    return applyReasoningDrop(msgs, planReasoningDrop(msgs, reasoning, strictEcho), log, sessionId);
-}
-
-// #2864: identity dedup shared by the three reasoning-pair sentinels below.
-// A violation lives in the CLIENT'S re-sent history, so the same violating
-// message re-fires on EVERY request (276 warns in one session, zero
-// incremental info — #2864). Each distinct violating message is reported ONCE
-// per episode: while it keeps violating on consecutive requests only its
-// cumulative count grows (silent); a NEW identity — or one that stopped
-// violating and violated again — fires the warning again, naming only the new
-// identities plus the ongoing count/window. Identities are stable wire ids
-// (tool-call / tool_use / call_id), a content digest when none exists; body
-// text is never printed. State lives in THIS proxy process: counts reset on
-// restart, which is exactly the "window" named in the log line. Bounded like
-// warnedWireDropKeys (#1205): FIFO eviction, worst case a one-off re-report.
-const reasoningViolationState = new Map<string, { seq: number; entries: Map<string, { count: number; lastSeen: number }> }>();
-const REASONING_VIOLATION_KEY_CAP = 512;
-const REASONING_VIOLATION_ENTRY_CAP = 4096;
-
-export function _resetReasoningViolationReportsForTest(): void {
-    reasoningViolationState.clear();
-}
-
-function fnv1aHex(text: string): string {
-    let h = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        h ^= text.charCodeAt(i);
-        h = Math.imul(h, 0x01000193);
-    }
-    return (h >>> 0).toString(16).padStart(8, "0");
-}
-
-/** Identity for one violating message/item. Stable wire ids win; an id-less
- *  payload falls back to a digest of its JSON form (input capped — the digest
- *  only needs stability, not collision resistance beyond 32 bits). */
-function violationIdentity(wire: string, ids: string[], fallback: unknown): { key: string; display: string } {
-    const clean = [...new Set(ids.filter((i) => i.length > 0))].sort();
-    if (clean.length > 0) {
-        const shown = clean.slice(0, 3).join(", ") + (clean.length > 3 ? ` (+${clean.length - 3})` : "");
-        return { key: `${wire}|${clean.join("|")}`, display: shown };
-    }
-    const digest = fnv1aHex(JSON.stringify(fallback ?? null).slice(0, 8192));
-    return { key: `${wire}|~${digest}`, display: `~${digest}` };
-}
-
-/** Advance this session|wire episode tracker over the current violator set.
- *  Returns the NEW/revived identities (the only ones worth a warning) plus how
- *  many previously-reported ones are still violating and their max repeat. */
-function trackViolationEpisode(sessionKey: string, current: Array<{ key: string; display: string }>): { fresh: Array<{ display: string; revived: boolean }>; ongoing: number; maxRepeat: number } {
-    let state = reasoningViolationState.get(sessionKey);
-    if (!state) {
-        state = { seq: 0, entries: new Map() };
-        reasoningViolationState.set(sessionKey, state);
-        if (reasoningViolationState.size > REASONING_VIOLATION_KEY_CAP) {
-            const oldest = reasoningViolationState.keys().next().value;
-            if (oldest !== undefined) reasoningViolationState.delete(oldest);
-        }
-    }
-    state.seq += 1;
-    const fresh: Array<{ display: string; revived: boolean }> = [];
-    let ongoing = 0;
-    let maxRepeat = 0;
-    for (const c of current) {
-        const e = state.entries.get(c.key);
-        if (e && e.lastSeen === state.seq - 1) {
-            e.count += 1;
-            e.lastSeen = state.seq;
-            ongoing += 1;
-            if (e.count > maxRepeat) maxRepeat = e.count;
-            continue;
-        }
-        const revived = e !== undefined;
-        if (revived) {
-            e!.count = 1;
-            e!.lastSeen = state.seq;
-        } else {
-            state.entries.set(c.key, { count: 1, lastSeen: state.seq });
-            if (state.entries.size > REASONING_VIOLATION_ENTRY_CAP) {
-                const oldestEntry = state.entries.keys().next().value;
-                if (oldestEntry !== undefined) state.entries.delete(oldestEntry);
-            }
-        }
-        fresh.push({ display: c.display, revived });
-    }
-    return { fresh, ongoing, maxRepeat };
-}
-
-function violationTail(ongoing: number, maxRepeat: number): string {
-    return ongoing > 0
-        ? `; ${ongoing} already reported (up to ×${maxRepeat} repeats)`
-        : "";
-}
-
-/** Format the first-seen naming clause for a fired warning. */
-function violationNamed(fresh: Array<{ display: string; revived: boolean }>, ongoing: number, maxRepeat: number): string {
-    const named = fresh.slice(0, 3).map((f) => f.display).join(", ") + (fresh.length > 3 ? `, …+${fresh.length - 3}` : "");
-    return `${named}${fresh.some((f) => f.revived) ? " (re-violating after recovery)" : ""}${violationTail(ongoing, maxRepeat)} (window: since this proxy started)`;
-}
-
-/** [#684] Exit sentinel: in a thinking session, an assistant tool_calls
- *  message WITHOUT reasoning_content while sibling turns carry it is the
- *  signature of a split turn — strict-echo upstreams reject the whole request.
- *  The kernel turn gate makes this unreachable; warn if a new path
- *  reintroduces it. [#762] presence, not emptiness: a BLANK echo ("") is what
- *  DeepSeek accepts — counting it as absent fired on every turn of every
- *  healthy thinking session (38× in one). Only a missing field is the
- *  rejection signature. [#2864] identity dedup: each distinct violating
- *  message reports once per episode (see the tracker above), not once per
- *  request of a persistent violation. */
-export function warnReasoningPairs(
-    wireMessages: unknown[],
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): void {
-    let withRc = 0;
-    const violators: Array<{ key: string; display: string }> = [];
-    for (const m of wireMessages) {
-        const msg = m as { role?: string; tool_calls?: unknown; reasoning_content?: unknown };
-        if (msg?.role !== "assistant") continue;
-        if (typeof msg.reasoning_content === "string") {
-            withRc++;
-            continue;
-        }
-        const tcs = Array.isArray(msg.tool_calls) ? (msg.tool_calls as Array<{ id?: unknown }>) : undefined;
-        if (!tcs || tcs.length === 0) continue;
-        violators.push(violationIdentity("openai", tcs.map((t) => (typeof t?.id === "string" ? t.id : "")), tcs));
-    }
-    if (withRc === 0) return;
-    // Advance the episode clock even when nothing currently violates — a
-    // healed request IS the gap that makes a later re-violation a new episode.
-    const tracked = trackViolationEpisode(`${sessionId}|openai`, violators);
-    if (tracked.fresh.length === 0) return;
-    log("warn", `[${sessionId}] reasoning-pair-violated: ${violators.length} assistant tool-call message(s) lack reasoning_content while ${withRc} carry it — strict-echo upstreams (DeepSeek thinking mode) will reject the request; first seen: ${violationNamed(tracked.fresh, tracked.ongoing, tracked.maxRepeat)} (#684/#762/#2864)`);
-}
-
-// [#5688] shared egress repair for adjacent per-turn effort directives —
-// implementation moved to its own leaf module so loop/ can import it without
-// a server.ts import cycle; re-exported here for existing consumers.
-
-/** [#684] Anthropic-wire twin of the openai sentinel, narrowed by [#1327]:
- *  warn only when bili itself lost thinking — a tool_use block that rode an
- *  inbound assistant message WITH a thinking block now rides an outbound
- *  assistant message with none. Outbound-only asymmetry (some tool_use turns
- *  think, others don't) is ordinary Claude Code traffic: turns without
- *  extended thinking never carry a block. #651's dropCompressReasoning can no
- *  longer create this shape either — since [#1658] the drop is gated out
- *  whenever signed thinking is in view. Turns match by stable tool_use id
- *  (the kernel codec round-trips it verbatim); benign asymmetry stays fully
- *  silent. Any remaining fire means another path lost thinking (e.g. a fold
- *  pruned the block while preserving the tool_use) — investigate. [#2864]
- *  identity dedup like the openai twin: each lost tool_use reports once per
- *  episode, not once per request of a persistent violation. [#5998] the
- *  inbound scan counts SIGNED thinking only: an unsigned thinking block is
- *  never a replayable asset on any upstream — signature-verifying peers
- *  reject it ("thinking.signature: Field required") and never-signing relays
- *  require exactly the bytes they produced verbatim — so its absence from the
- *  outbound rebuild is by design, not a violation; only a lost SIGNED pair is
- *  reportable. */
-export function warnAnthropicThinkingPairs(
-    inboundMessages: unknown[],
-    outboundMessages: unknown[],
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): void {
-    const signedThinking = (b: { type?: string; signature?: unknown }) =>
-        b?.type === "thinking" && typeof b.signature === "string" && b.signature.length > 0;
-    const thinkingIds = new Set<string>();
-    for (const m of inboundMessages) {
-        const msg = m as { role?: string; content?: Array<{ type?: string; id?: string; signature?: unknown }> };
-        if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
-        if (!msg.content.some(signedThinking)) continue;
-        for (const b of msg.content) {
-            if (b?.type === "tool_use" && typeof b.id === "string") thinkingIds.add(b.id);
-        }
-    }
-    if (thinkingIds.size === 0) return;
-    const lost: Array<{ key: string; display: string }> = [];
-    for (const m of outboundMessages) {
-        const msg = m as { role?: string; content?: Array<{ type?: string; id?: string }> };
-        if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
-        if (msg.content.some((b) => b?.type === "thinking")) continue;
-        for (const b of msg.content) {
-            if (b?.type === "tool_use" && typeof b.id === "string" && thinkingIds.has(b.id)) {
-                lost.push(violationIdentity("anthropic", [b.id], b));
-            }
-        }
-    }
-    // Episode clock advances on every scanned request even when nothing was
-    // lost this time (same healed-gap semantics as the openai twin).
-    const tracked = trackViolationEpisode(`${sessionId}|anthropic`, lost);
-    if (tracked.fresh.length === 0) return;
-    log("warn", `[${sessionId}] thinking-pair-violated: ${lost.length} tool_use block(s) lost their inbound thinking block in the outbound rebuild — a stripped signature pair is rejected by the API; first seen: ${violationNamed(tracked.fresh, tracked.ongoing, tracked.maxRepeat)} (#684/#1327/#2864)`);
-}
-
-/** [#684,#1479] Responses-wire sentinel, run-based: the rejection signature on
- *  strict-echo upstreams is an assistant RUN (maximal consecutive stretch of
- *  reasoning / assistant message / function_call / custom_tool_call items) that
- *  carries a tool call but NO reasoning item. The old immediate-precedence check
- *  reset on every non-reasoning item and flagged every healthy [reasoning,
- *  message, function_call] turn and multi-call run (#1479: 798× in one session's
- *  log, mostly passing requests) — a message between the echo and the calls is
- *  normal run order, not a violation. Names the orphaned call_ids. [#2864]
- *  identity dedup like the openai twin: each orphaned call reports once per
- *  episode, not once per request of a persistent violation. */
-export function warnResponsesReasoningPairs(
-    input: unknown[],
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): void {
-    let withReasoning = 0;
-    let split = 0;
-    let runs = 0;
-    const orphans: Array<{ key: string; display: string }> = [];
-    let runCalls = 0;
-    let runReasoning = 0;
-    let runIdents: Array<{ key: string; display: string }> = [];
-    const closeRun = (): void => {
-        if (runCalls > 0 && runReasoning === 0) {
-            split += runCalls;
-            runs++;
-            orphans.push(...runIdents);
-        }
-        runCalls = 0;
-        runReasoning = 0;
-        runIdents = [];
-    };
-    for (const item of input) {
-        const it = item as { type?: string; role?: string; call_id?: string };
-        const t = it?.type;
-        if (t === "reasoning") {
-            withReasoning++;
-            runReasoning++;
-            continue;
-        }
-        if (t === "function_call" || t === "custom_tool_call") {
-            runCalls++;
-            runIdents.push(violationIdentity("responses", typeof it.call_id === "string" ? [it.call_id] : [], it));
-            continue;
-        }
-        // a call's output belongs to the same assistant turn as the call
-        if (t === "function_call_output" || t === "custom_tool_call_output") continue;
-        if (t === "message" && it.role === "assistant") continue;
-        closeRun();
-    }
-    closeRun();
-    if (withReasoning === 0) return;
-    // Episode clock advances on every scanned request even when no run is
-    // orphaned right now (same healed-gap semantics as the openai twin).
-    const tracked = trackViolationEpisode(`${sessionId}|responses`, orphans);
-    if (tracked.fresh.length === 0) return;
-    log("warn", `[${sessionId}] reasoning-pair-violated: ${split} tool-call item(s) in ${runs} assistant run(s) lack any reasoning item while ${withReasoning} exist — strict-echo upstreams will reject the request; first seen: ${violationNamed(tracked.fresh, tracked.ongoing, tracked.maxRepeat)} (#684/#1479/#2864)`);
-}
 
 /** Carrier-evidence index for stripKernelSummaries (#2042).
  *
@@ -2930,21 +2540,6 @@ export function usageGradeInputBaseline(session: Session): number {
 // the request. Strip on those branches too. A body WITHOUT the field passes
 // back byte-identical, so #661's fingerprinting contract is untouched in the
 // normal case.
-export function scrubAnthropicPck(protocol: WireProtocol | null, bodyBuffer: Buffer, log: (level: string, msg: string) => void): Buffer {
-    if (protocol !== "anthropic" || bodyBuffer.length === 0) return bodyBuffer;
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
-    } catch {
-        return bodyBuffer;
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
-    const p = parsed as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(p, "prompt_cache_key")) return bodyBuffer;
-    delete p.prompt_cache_key;
-    log("debug", `stripped prompt_cache_key from verbatim anthropic forward (#1403)`);
-    return Buffer.from(JSON.stringify(p), "utf8");
-}
 
 // #6539: protocol-neutral egress scrub for the bili-owned msgid transport
 // fields (biliMsgIds / biliLedgerSeqs, src/msgid-pin.ts). Same contract as
@@ -3002,54 +2597,8 @@ export function isCountTokensRequest(method: string, urlPath: string, hasBody: b
         method === "POST" &&
         hasBody &&
         !knobCountTokensPassthrough() &&
-        (urlPath.endsWith("/messages/count_tokens") || googlePathKind(urlPath) === "count-tokens")
+        googlePathKind(urlPath) === "count-tokens"
     );
-}
-
-export function prepareCountTokens(
-    parsed: AnthropicRequestBody,
-    core: CompressionCore,
-    config: Config,
-    log: (level: string, msg: string) => void,
-    session: Session,
-): Prepared {
-    const sessionId = session.id;
-    try {
-        const { msgs, cacheControls } = anthropicToCore(parsed);
-        // Read-only preview: same policy as the google twin above.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
-        const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
-        log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);
-        const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
-        delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-        delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
-        delete (rebuilt as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-        return {
-            body: JSON.stringify(rebuilt),
-            session,
-            processedMessages: [],
-            originalMessages: msgs,
-            protocol: "anthropic",
-            stream: false,
-            compressInjected: false,
-        };
-    } catch (err) {
-        log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
-        const fallback: AnthropicRequestBody = { ...parsed };
-        delete (fallback as Record<string, unknown>).prompt_cache_key;
-        delete (fallback as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
-        delete (fallback as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-        return {
-            body: JSON.stringify(fallback),
-            session,
-            processedMessages: [],
-            originalMessages: [],
-            protocol: "anthropic",
-            stream: false,
-            compressInjected: false,
-        };
-    }
 }
 
 type ForwardTarget = {
@@ -3548,11 +3097,8 @@ export function outboundContextEstimates(
 ): OutboundContextEstimates {
     let msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
     const project = (value: unknown): void => {
-        switch (prepared.protocol) {
-            case "anthropic": msgs = anthropicToCore(value as AnthropicRequestBody).msgs; break;
-            case "openai": msgs = openaiToCore(value as OpenAIRequestBody).msgs; break;
-            case "responses": msgs = []; break;
-            case "google": msgs = googleToCore(value as GoogleRequestBody).msgs; break;
+        if (prepared.protocol === "google") {
+            msgs = googleToCore(value as GoogleRequestBody).msgs;
         }
     };
     let raw: string | Record<string, unknown>;
@@ -3731,9 +3277,6 @@ export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?:
     return { tokens: breakdown.total, breakdown };
 }
 
-function responsesPreflightMeter(_prepared: Prepared, _limit: number): { tokens: number; fuseWindow: number; measure: (view: CoreMessage[]) => number } | undefined {
-    return undefined;
-}
 
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
@@ -3818,8 +3361,7 @@ export async function preflightCompressIfNeeded(
     // the same quantity so a no-usage failure can't arm lastInputTokens to raw-
     // history scale and fire preflight on a payload that actually fits.
     const { textEstimate, overheadEstimate, imageTokens } = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
-    const measuredWire = responsesPreflightMeter(prepared, limit);
-    const wireMeter = measuredWire && measuredWire.tokens > measuredWire.fuseWindow ? measuredWire : undefined;
+    const wireMeter: { tokens: number; fuseWindow: number; measure: (view: CoreMessage[]) => number } | undefined = undefined;
     // #553: anonymous requests resolve their session by prefix affinity. After
     // an ACP compression breaks the chain hash, the client's replay mints a NEW
     // session id (a fork) whose lastInputTokens is 0 — yet it carries the full
@@ -4310,7 +3852,6 @@ export async function preflightCompressIfNeeded(
         log,
         imageReserve: imageTokens,
         wireOverhead: overheadEstimate,
-        measureWireTokens: wireMeter?.measure,
         unknownBaseline,
         upstreamOrigin: currentOrigin,
         forceStreamSummary,
@@ -4340,18 +3881,13 @@ export async function preflightCompressIfNeeded(
                 session.stats.lastInputTokens = probeTextSize;
                 session.stats.lastInputTokensSource = "estimate";
             }
-            const correctiveMeter = wireMeter ? responsesPreflightMeter(probe, limit) : undefined;
-            const probeCalibrated = Math.max(
-                applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens,
-                correctiveMeter?.tokens ?? 0,
-            );
+            const probeCalibrated = applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens;
             const divergence = Math.round(probeCalibrated - result.payloadEstimate);
             if (probeCalibrated >= limit && divergence >= Math.max(10_000, Math.round(limit * 0.02))) {
                 log("warn", `[${session.id}] preflight view fits (~${Math.round(result.payloadEstimate)} tok) but the rebuilt body measures ~${Math.round(probeCalibrated)} tok (Δ~${divergence} tok) — running one corrective second pass with the measured divergence as its exit bar (#5974)`);
                 const corrective = await preflightCompress({
                     ...preflightDeps,
                     viewDeltaCorrection: divergence,
-                    measureWireTokens: correctiveMeter?.measure,
                 }, prepared.originalMessages);
                 // Phase 1 exited early-fit (failure undefined), so phase 2's verdicts are strictly newer.
                 result.compressedRanges += corrective.compressedRanges;

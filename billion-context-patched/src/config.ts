@@ -11,7 +11,6 @@ import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
 import { parseModelEndpointPatterns, type ModelEndpointPattern } from "./model-endpoints.js";
 import { parseCompatDropFields } from "./compat-drop.js";
 import type { ImageBillingMode } from "./image-tokens.js";
-import type { ReasoningGuardConfig } from "./reasoning-guard.js";
 import type { OutputSteeringConfig } from "./output-steering.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
@@ -685,7 +684,6 @@ export type CompressSettings = {
      *  rounds), and folds to ONE response with true summed usage. Merged sub-field-wise
      *  across the three levels like `absorb`/`reasoning`; off unless enabled at some
      *  level. See src/reasoning-guard.ts. */
-    reasoningGuard?: ReasoningGuardConfig;
     /** [#1093] Output-side compression levers — verbosity steering (a conciseness
      *  directive appended to the system-prompt tail) and effort routing (clamp an
      *  already-sent effort field down on mechanical continuation turns). Resolved
@@ -2712,7 +2710,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
     "acknowledgePromptsRisk", "absorb", "blockOps", "ccr", "search",
-    "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
+    "prompts", "promptPack", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
     "maxSummaryLength", "minSummaryLength",
@@ -3764,33 +3762,6 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("promptPack" in obj && obj.promptPack !== undefined) {
         if (typeof obj.promptPack !== "string" || obj.promptPack.trim().length === 0) ok = false;
         else out.promptPack = obj.promptPack.trim();
-    }
-    if ("reasoningGuard" in obj && obj.reasoningGuard !== undefined) {
-        const rg = obj.reasoningGuard;
-        if (!rg || typeof rg !== "object" || Array.isArray(rg)) {
-            ok = false;
-        } else {
-            const rgo = rg as Record<string, unknown>;
-            const cleaned: ReasoningGuardConfig = {};
-            for (const key of ["enabled", "maxContinue", "maxTierN", "markerText", "base", "offset", "debugLog"] as const) {
-                if (!(key in rgo)) continue;
-                const v = rgo[key];
-                if (key === "enabled") {
-                    if (typeof v !== "boolean") { ok = false; continue; }
-                    cleaned.enabled = v;
-                } else if (key === "debugLog") {
-                    if (typeof v !== "boolean") { ok = false; continue; }
-                    cleaned.debugLog = v;
-                } else if (key === "markerText") {
-                    if (typeof v !== "string" || v.trim().length === 0) { ok = false; continue; }
-                    cleaned.markerText = v.trim();
-                } else {
-                    if (typeof v !== "number" || !Number.isFinite(v)) { ok = false; continue; }
-                    (cleaned as Record<string, unknown>)[key] = v;
-                }
-            }
-            if (ok) out.reasoningGuard = cleaned;
-        }
     }
     if ("outputSteering" in obj && obj.outputSteering !== undefined) {
         const os = obj.outputSteering;
