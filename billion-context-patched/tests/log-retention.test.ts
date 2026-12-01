@@ -41,7 +41,7 @@ function writeGeneration(logPath: string, at: number, bytes: number, counter: st
     const dir = path.join(archiveOf(logPath), `${generationStamp(at)}-${pid}-${counter}`);
     fs.mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE });
     const file = path.join(dir, "bili.log");
-    const head = `${new Date(at).toISOString().slice(0, 23)} [info] [v=0] seal ${counter}\n`;
+    const head = `${new Date(at).toISOString()} [info] [v=0] seal ${counter}\n`;
     fs.writeFileSync(file, head + "x".repeat(Math.max(0, bytes - head.length)));
     return file;
 }

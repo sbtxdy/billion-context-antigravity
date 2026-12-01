@@ -491,32 +491,6 @@ async function forwardCaptured(
     // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
     // ids are HEADERS. Never folded into the header JSON. Evidence table:
     // never pruned, and this must NEVER break the request path.
-    let egDebugRowId = 0;
-    try {
-        const store = getStore();
-        if (store) {
-            const sid = prepared?.session?.id ?? "";
-            const incHdrs = maskHeadersForLog(req.headers as Record<string, string>);
-            const outHdrs = maskHeadersForLog(headers);
-            const idsObj: Record<string, unknown> = {};
-            const bodyStr = typeof wireBody === "string" ? wireBody : "";
-            const m = bodyStr.match(/"x-bili-msg-ids"\s*:\s*\[([^\]]*)\]/);
-            if (m) idsObj["body.x-bili-msg-ids"] = m[1].split(",").filter((s) => s.trim() !== "").length;
-            else if (bodyStr.includes("\"x-bili-msg-ids\"")) idsObj["body.x-bili-msg-ids"] = "present-unparsed";
-            const tail = req.headers["x-bili-pf-tail-ids"];
-            if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
-            const branch = req.headers["x-bili-branch-ids"];
-            if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
-            egDebugRowId = store.egressOpLogStore()?.egDebugInsert({
-                sessionId: sid,
-                ts: Date.now(),
-                url: upstreamUrl,
-                incHeaders: JSON.stringify(incHdrs),
-                outHeaders: JSON.stringify(outHdrs),
-                ids: JSON.stringify(idsObj),
-            }) ?? 0;
-        }
-    } catch { /* evidence table — never throw into the request path */ }
     const dispatcher = proxyDispatcher(proxyUrl);
     // #7693: the auto image-shed byte-budget backstop was removed — the proxy no
     // longer trims images from the outbound copy. An oversized frame reaches the
@@ -1141,17 +1115,13 @@ async function forwardCaptured(
         if (UPSTREAM_HOP_HEADERS.has(lower) || RESPONSE_ONLY_STRIP_HEADERS.has(lower) || respConnNamed.has(lower)) return;
         respHeaders[k] = v;
     });
-    if (opts.debug || egDebugRowId > 0) {
+    if (opts.debug) {
         const respLog: Record<string, string> = {};
         for (const [k, v] of Object.entries(respHeaders)) {
             const masked = maskHeaderForLog(k, v);
             respLog[k] = masked.length > 300 ? masked.slice(0, 300) + "..." : masked;
         }
-        const responseHeaderJson = JSON.stringify(respLog);
-        if (opts.debug) log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${responseHeaderJson}`);
-        if (egDebugRowId > 0) {
-            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, responseHeaderJson); } catch { /* evidence table */ }
-        }
+        log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${JSON.stringify(respLog)}`);
     }
     if (rawBase) {
         try {

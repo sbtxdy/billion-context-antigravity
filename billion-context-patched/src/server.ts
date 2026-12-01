@@ -125,9 +125,7 @@ import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
 import { droppedOpenaiParts } from "./wire-drop-warn.js";
 import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
-import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
-import { EgressAuthorityRejectError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
 
@@ -493,18 +491,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         process.exit(1);
     }
     log("info", `[persist] ${getStore().enabled ? "enabled" : "disabled"}`);
-    // Egress usage plane (8th egress table): the cache ledger is in-memory;
-    // these sinks append its event stream to egress_usage (null store =
-    // legacy backend → the ledger simply never survives a restart, same as
-    // before this plane existed). Sink failures are swallowed inside the
-    // emitter (warn-once) — the stream degrades, the request never does.
-    setEgressUsageSink((sessionId, events) => {
-        getStore().egressOpLogStore()?.egressUsageAppend(sessionId, events);
-    });
-    setEgressUsageStatsSink((sessionId, json) => {
-        const st = getStore().egressOpLogStore();
-        st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
-    });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local
     // state (prefixAffinity.trackedChains for the byte-prefix path, the plugin
@@ -689,44 +675,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         try {
             await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
         } catch (err) {
-            // #4817/#4804: an anchored WS delta continuation whose seam check
-            // failed is OWNED by the WS session above — it answers with the
-            // client's standard 400 previous_response_not_found frame, clears
-            // the checkpoint chain, and the client's full replay re-anchors.
-            // Swallowing it into the generic 503 here would retain the
-            // checkpoint and loop the client on the same deterministic miss.
-            // The rethrow rides ONLY the request the WS session stamped
-            // (WS_ANCHORED_REQ_PROP); plain-HTTP lanes keep the 503 shape.
-            if (err instanceof SnapshotAnchorFallbackError && (req as unknown as Record<symbol, unknown>)[WS_ANCHORED_REQ_PROP] !== undefined) throw err;
-            // #6181 B1/B2: an R3 identity fault (the client declared a
-            // snapshot envelope that fails the identity gates) is a HARD 400
-            // with the identity marker — NOT the generic 503, NOT a silent
-            // raw forward: the host must learn that the envelope is broken.
-            // Both lanes rethrow FoundationRejectError into this funnel; it
-            // throws before processTurn, so the session is untouched.
-            // #7574 item 5: the answer also carries x-bili-msgid-mode: full —
-            // the same contract as the msgid delta re-anchor 400 in handle.ts:
-            // a rejected identity envelope means "no pin this turn, resend in
-            // full form". Clients recover from the status alone today; the
-            // header keeps the two refusals one protocol.
             if (err instanceof FoundationRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "snapshot_identity_fault" } }));
-                } else {
-                    res.end();
-                }
-                return;
-            }
-            // #6785 ruling 7439-5: a pinned session whose op-log has no
-            // healthy point fails the turn — a 500 with the unreadable
-            // marker, never the generic forward-on-client-bytes degrade.
-            // The session latches metadata.egressFlowUnreadable, so retries
-            // hit the same error until session-level recovery.
-            if (err instanceof EgressAuthorityRejectError) {
-                if (!res.headersSent) {
-                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
-                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
                 } else {
                     res.end();
                 }

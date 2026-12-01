@@ -14,7 +14,6 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
@@ -31,7 +30,7 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
@@ -41,8 +40,6 @@ import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, e
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
-import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -193,15 +190,8 @@ export async function prepareGoogle(
         // (#651 keeps reasoning-drop off this wire — Gemini validates
         // thoughtSignature — so only tokenCount + processTurn consume the
         // render view, unlike the openai/responses lanes' third consumer.)
-        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
-        // row = sentinel rid 0; live and cold rebuild are one number space).
-        // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
-        // #4241: the render lane replaced the view (reference-inequality is the
-        // discriminator — maybeSnapshotView returns the SAME array when idle),
-        // so the judged baseline is the rendered transcript, not the inbound.
-        judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        let renderMsgs = msgs;
+        judgeBaseline = undefined;
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
@@ -239,8 +229,7 @@ export async function prepareGoogle(
                 log("warn", `[${sessionId}] ${kindLabel} detected pre-turn (${preRewrite.knownIncoming}/${preRewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${preRewrite.knownBefore} known) — rebasing ACP state before processTurn (#6469/#4758)`);
                 recordConflict(session, "unannounced-rewrite", `${preRewrite.knownIncoming}/${preRewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${preRewrite.knownBefore} known (${kindLabel})`);
                 applyPreTurnRewriteRebase(session, new Set(msgs.map((m) => m.id)), log);
-                // Drop any stale snapshot view rendered against pre-rewrite history.
-                renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
+                renderMsgs = msgs;
                 judgeBaseline = undefined;
                 preTurnRewriteHandled = true;
             }
@@ -457,30 +446,6 @@ export async function prepareGoogle(
         // instead of being re-serialized into a new shape.
         const extraSystemParts = sysParts.slice(googleClientSystem ? 1 : 0);
         systemInstruction = extraSystemParts.length > 0 ? { parts: sysParts.map((text) => ({ text })) } : parsed.systemInstruction;
-        // #7398 all-lanes (ruling 7439-4/5): the single shared authority
-        // seam (egress-lane-io), POST-kernel: the swapped core becomes the
-        // outbound rebuild and the recorded bytes. Unreadable flow → hard
-        // fail.
-        // #7574: the swap (server authority) is armed by the ONE shared rule
-        // (egressAuthorityArmed — same as the OpenAI lane). Every other main
-        // turn is only recorded.
-        if (!isTitleGen && egressPlaneGateOn()) {
-            const st = getStore().egressOpLogStore();
-            if (st) {
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen });
-                // The reject check sits AFTER processTurn here (the openai
-                // lane has it pre-kernel, prepare-openai.ts:384): the decision
-                // does not depend on the turn content, but the record needs
-                // the transformed lane shape. A rejected turn leaves only
-                // in-memory kernel state — nothing is recorded and the retry
-                // self-heals (single-txn, idempotent).
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session));
-                if (served !== null) {
-                    rebuiltContents = coreToGoogle(served, { model });
-                }
-            }
-        }
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session));
         }
@@ -543,11 +508,6 @@ export async function prepareGoogle(
             nudgeOutcome = "gated";
         }
     } catch (err) {
-        // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
-        // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
-        // forward below would send the CLIENT'S bytes, which the ruling
-        // forbids (the openai lane already rethrows this exact error).
-        if (err instanceof EgressAuthorityRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }

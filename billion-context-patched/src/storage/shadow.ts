@@ -34,9 +34,8 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { splitMediaContent } from "./identity.js";
-import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
-import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
+import { effectiveJsonWriterOff, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, type StorageBackend } from "./backend.ts";
@@ -430,13 +429,7 @@ export class UnifiedShadow {
             try {
                 store = UnifiedStore.open(`${dir}/index.db`, undefined, {
                     walJournalSizeLimitBytes: walLimit,
-                    // KDD #25 (discussions/7735): an eg-mode fresh database gets
-                    // only the core trio + egress groups; the 12 legacy tables
-                    // are probed back in on a later open once the flag is off.
-                    // BILI_TEST_FORCE_FULL_DDL (TEST-ONLY escape hatch): suites
-                    // asserting the LEGACY table shape while egressPlane=1
-                    // simulate a pre-gate DB and set it — production never does.
-                    legacyTables: !egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
+                    legacyTables: true,
                 });
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
@@ -718,24 +711,7 @@ export class UnifiedShadow {
             phase = "verify-sample";
             const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
             this.ingestCounts.set(legacy.id, count);
-            // #7574: only while the plane is switched ON. The marker is saved
-            // with the session, so after an install turns the plane off it
-            // would otherwise keep the sampled verification off and keep the
-            // delta fast path latched forever for that session.
-            if (legacy.metadata?.egressAuthority === true && egressPlaneGateOn() && this.driftedSessions.delete(legacy.id)) {
-                this.driftStreaks.delete(legacy.id);
-                if (this.frozenEnvelopeIds.delete(legacy.id)) {
-                    this.frozenEnvelopeSince.delete(legacy.id);
-                    loggerLog("info", `[storage] egress-active ${legacy.id}: stale drift latch cleared — flow table is the single byte generation, delta fast path restored (#7439 R-C)`);
-                }
-            }
-            // #7439 item 1: BatchedViewVerification is disabled for egress-on
-            // sessions — its two legs are messages-reconciliation, and keeping
-            // it re-latches the known canonical≠client divergence (the #5677
-            // chronic loop source). The egress probe (client bytes vs flow
-            // sampled rows) is the sole verification for egress-on sessions.
-            const egressOn = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-            if (!egressOn && !this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+            if (!this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
@@ -927,46 +903,6 @@ export class UnifiedShadow {
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
-                // #7577 (b): egress-on sessions do not persist tsStamps (it is
-                // trimmed on write — see ingest.ts KSTATE_TRIM_FIELDS); re-derive
-                // it from the live egress view (row.msgid IS the kernel raw id,
-                // row.ts the first-observed wall clock) so the kernel's <acp
-                // time=> stamps survive restarts. The async (MySQL) leg has no
-                // egress tables — the egress plane is the SQLite lane only.
-                const egressOn =
-                    view.metadata["egressAuthority"] === true
-                    // The skeleton row a fork materializes for an egress-on
-                    // parent carries no metadata_json (the unified upsert
-                    // never runs for armed sessions) — but the flow rows
-                    // themselves are the egress-on proof.
-                    || store.egressStateMaxSeq(id) > 0;
-                if (egressOn) {
-                    // #7658 PR-B: the FULL egress-on kstate retirement — the
-                    // unified legs are frozen for these sessions (the
-                    // kstate_json column never tracks the live state), so the
-                    // load IS the rebuild point: blocks + messageRefs +
-                    // tsStamps + the residual sidecar come from the op log
-                    // (block ledger replay at its own high-water + the live
-                    // message-flow view). ANY replay corruption keeps the
-                    // stored state verbatim (no fuzzy guessing — same
-                    // discipline as the message-log degrade ladder); lastPassIds
-                    // self-heals on the first pass (deliberately not rebuilt).
-                    // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
-                    // ONE switch; the former egressKstateRebuild gate was removed.
-                    try {
-                        const max = store.egressBlockMaxSeq(id);
-                        const replay = max > 0
-                            ? store.egressBlockReplay(id, max)
-                            : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-                        Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
-                    } catch (err) {
-                        loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
-                    }
-                    if (view.state.tsStamps === undefined) {
-                        const derived = store.egressTsStamps(id);
-                        if (derived !== null) view.state.tsStamps = derived;
-                    }
-                }
                 return view as LegacySessionLike;
             });
             if (!unified) return null;
@@ -1267,14 +1203,6 @@ export class UnifiedShadow {
         return this.sync.snapPinLiveIds(sessionId);
     }
 
-    /** #7398 seg 3: the sqlite UnifiedStore behind this shadow — the egress
-     *  op-log recorder's narrow seam. Null on network backends (mysql): the
-     *  shadow tables are sqlite-lane only, and the recorder skips the turn
-     *  exactly as it does when no sidecar opened. */
-    egressOpLogSync(): UnifiedStore | null {
-        return this.sync;
-    }
-
     /** #6181 M3: persisted R3 breaker latch (see UnifiedStore.snapR3Latched). */
     snapR3Latched(sessionId: string): boolean {
         if (this.sync === null) return false;
@@ -1564,10 +1492,7 @@ export class UnifiedShadow {
                 phase = "verify-sample";
                 const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
                 this.ingestCounts.set(legacy.id, count);
-                // #7439 item 1: BatchedViewVerification disabled for egress-on
-                // sessions (same rationale as the sync path above).
-                const egressOnAsync = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-                if (!egressOnAsync && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+                if ((count - 1) % VERIFY_EVERY_INGESTS === 0) {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);

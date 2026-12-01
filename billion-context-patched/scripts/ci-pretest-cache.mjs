@@ -73,13 +73,6 @@ export const COMPONENTS = [
         dir: "kernel",
         inputs: ["src", "tsup.config.ts", "tsconfig.json", "package.json", "package-lock.json"],
     },
-    {
-        name: "pi-subagents",
-        dir: "pi-subagents",
-        // package.json is a BUILD INPUT here, not just metadata: tsup.config.ts
-        // inlines CURRENT_VERSION from it into the bundle.
-        inputs: ["src", "tsup.config.ts", "tsconfig.json", "package.json"],
-    },
 ];
 
 /** Never hashed inside a walk — build outputs and deps are not inputs. */

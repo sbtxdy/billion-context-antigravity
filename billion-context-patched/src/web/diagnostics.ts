@@ -41,7 +41,6 @@ import os from "node:os";
 import * as path from "node:path";
 import { summarizeConflicts } from "../conflict-watch.js";
 import { attributionStatusWire } from "../server/attribution-status.js";
-import { snapshotShadowStatusWire } from "../server/snapshot-render.js";
 import { safeReadJson } from "../config.js";
 import { recentClientUas } from "../client-ua-registry.js";
 import { redactForPublish } from "../log-mask.js";
@@ -343,10 +342,6 @@ const TOPICS: Record<string, TopicDef> = {
     // "copy diagnostics / report on GitHub" buttons straight on the banner.
     // #3611: the ledger section alone was not diagnosable (no client version,
     // no config, no log evidence) — the matching log signatures ride along.
-    "snapshot-shadow": {
-        title: () => `Snapshot-render shadow mismatch (bili v${VERSION}, node ${process.version}, ${process.platform}-${process.arch})`,
-        section: () => snapshotShadowDiagnosticsLines(),
-    },
     // #3581/#3651: the takeover-attribution banner ships "copy diagnostics /
     // report on GitHub" buttons wired to topic=attribution, but the topic was
     // never registered — the blob fell back to the generic title and printed
@@ -379,32 +374,6 @@ interface DiagnosticsReport {
     url: string;
 }
 
-/** #3756 follow-up: snapshot-render shadow lane — the engine computes the
- *  would-be view on every armed turn and classifies the diff against the
- *  legacy outbound. This section lists the watching sessions and the worst
- *  offenders so a user can attach it to a report with one click. */
-function snapshotShadowDiagnosticsLines(): string[] {
-    const wire = snapshotShadowStatusWire();
-    const lines = [
-        `snapshot-shadow: enabled=${wire.enabled} watching=${wire.watching} totalErrors=${wire.errors}`,
-    ];
-    if (wire.worst) {
-        lines.push(`worst: ${wire.worst.sessionId}${wire.worst.label ? ` (${wire.worst.label})` : ""} lastErrors=${wire.worst.lastErrors.join("; ") || "(none recorded)"}`);
-    } else {
-        lines.push("worst: (no session with error-class entries)");
-    }
-    lines.push("--- per-session shadow blobs ---");
-    let listed = 0;
-    for (const s of listSessions()) {
-        const b = s.metadata["snapshotShadow"] as { turns?: number; errors?: number; lastClass?: string; lastReason?: string; lastErrors?: string[] } | undefined;
-        if (!b || typeof b !== "object" || !((b.turns ?? 0) > 0)) continue;
-        lines.push(`${s.id}${s.meta.label !== s.id ? ` (${s.meta.label})` : ""}: turns=${b.turns} errors=${b.errors ?? 0} lastClass=${b.lastClass ?? "watch"}${b.lastReason ? ` reason=${b.lastReason}` : ""}${b.lastErrors?.length ? ` lastErrors=${b.lastErrors.join(";")}` : ""}`);
-        listed++;
-        if (listed >= 40) { lines.push("(…more sessions truncated)"); break; }
-    }
-    if (listed === 0) lines.push("(no watching sessions in the live pool)");
-    return lines;
-}
 
 // #3581/#3651: the takeover-attribution banner's diagnostic section. The
 // evidence lives in the HOST process (the proxy only learns of a refusal when a

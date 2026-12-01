@@ -877,7 +877,13 @@ export function createGoogleAdapter(
                         editedParts[i] = { ...part, text: clean };
                     }
                     if (clean.length === 0) continue;
-                    partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
+                    partEvents.push({
+                        kind: "text",
+                        delta: clean,
+                        rawHandled: true,
+                        ...(signed ? { rawGooglePart: part } : {}),
+                        ...(i > 0 ? { partBoundary: true } : {}),
+                    });
                 }
                 // Decide wire output only after every prose sibling has been
                 // cleaned. Each complete frame belongs to one event, regardless

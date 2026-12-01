@@ -24,7 +24,6 @@ import {
     fileStorageArchiveAfterDays,
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
-    egressPlaneGateOn,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
@@ -1403,11 +1402,11 @@ export class SessionStore {
                 // instead of a rollback through viewFor.
                 if (!importedNewer && dbAt !== null && payload.savedAt > dbAt) {
                     this.log("warn", `[persist] newer envelope for ${id} (savedAt ${payload.savedAt}) could not be imported — serving the envelope view, unified row kept at ${dbAt}`);
-                    return this.withEgressUsageReplay(buildSession(payload));
+                    return buildSession(payload);
                 }
-                return this.withEgressUsageReplay(buildSession(viewToRecord(view)));
+                return buildSession(viewToRecord(view));
             }
-            return this.withEgressUsageReplay(buildSession(payload));
+            return buildSession(payload);
         }
         return buildSession(payload);
     }
@@ -2006,41 +2005,6 @@ export class SessionStore {
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
         this.logColdLoad(id, "unified store", session, record.savedAt);
-        return this.withEgressUsageReplay(session);
-    }
-
-    /** Egress usage plane (8th egress table): a cold-loaded egress-on
-     *  session whose in-memory cache ledger is EMPTY (fresh process; a
-     *  7+1-table instance has no envelope ledger) is rebuilt from the
-     *  egress_usage event stream — the ledger's own recordCacheSample /
-     *  pushFold re-run, so the output is byte-identical to the live run
-     *  (modulo the documented seam-observation boundary). A restored
-     *  non-empty envelope ledger (legacy 19-table mode) wins over the
-     *  stream. Best-effort: a damaged stream starts an empty ledger with a
-     *  warn — the load never fails on analytics. */
-    private withEgressUsageReplay(session: Session): Session {
-        if (session.metadata?.["egressAuthority"] !== true) return session;
-        if (!cacheLedgerIsEmpty(session)) return session;
-        const st = this.egressOpLogStore();
-        if (!st) return session;
-        try {
-            const rows = st.egressUsageRows(session.id);
-            if (rows.length === 0) return session;
-            const events: Array<{ type: "M" | "S" | "F"; at: number; payload?: unknown }> = [];
-            for (const r of rows) {
-                let payload: unknown;
-                try {
-                    payload = r.rowType === "M" ? undefined : JSON.parse(r.payloadText);
-                } catch {
-                    continue;
-                }
-                events.push({ type: r.rowType, at: r.at, payload });
-            }
-            const n = rebuildCacheLedgerFromUsageEvents(session, events);
-            this.log("info", `[persist] rebuilt the cache ledger for ${session.id} from the egress_usage stream (${n.lines} line(s), ${n.folds} fold(s))`);
-        } catch (err) {
-            this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
-        }
         return session;
     }
 
@@ -2536,13 +2500,6 @@ export class SessionStore {
         return this.liveShadow().snapPinLiveIds(sessionId);
     }
 
-    /** #7398 seg 3: egress op-log surface (dual tables egress_state/
-     *  egress_flow). Null when the sqlite lane is unavailable (legacy mode,
-     *  network backends) — callers skip recording for the turn (shadow lane,
-     *  zero impact). */
-    egressOpLogStore(): import("./storage/store.js").UnifiedStore | null {
-        return this.replicasAvailable() ? this.liveShadow().egressOpLogSync() : null;
-    }
 
     /** #6181 M3: whether this sid's R3 breaker latch persisted from a
      *  previous process (a restart must not re-arm a misbehaving host). */
@@ -2902,70 +2859,6 @@ export class SessionStore {
         return row;
     }
 
-    /** #7577 D5 / review (c): egress-on sessions have no checkpoint substrate
-     *  (checkpoints are retired for them), so the admin "create replica" path
-     *  FORKS THE SESSION TO NOW instead — a full copy as of the current
-     *  flow high water (the FLOW clock is the reference clock — dual clocks,
-     *  owner ruling 2026-11-24): the four egress op-log tables (the content
-     *  authority; block rows align via their flow_op_seq pointer) plus the
-     *  unified kernel-state rows. The child is a new, loadable session; the
-     *  parent is never mutated. Forking at an EARLIER op_seq is deliberately
-     *  NOT supported: the unified kernel-state rows only exist at *now*, so a
-     *  point below the high water would pair content-at-X with
-     *  kernel-state-at-now (inconsistent). That needs the point-reconstruction
-     *  materializer — a follow-up, not this PR. */
-    async forkEgressSnapshot(sessionId: string, childId?: string): Promise<{ childId: string; opSeq: number }> {
-        await this.ready();
-        // Resident if it is actively loaded; otherwise load the persisted
-        // (idle) session — a point-fork of an egress-on session does not need
-        // the parent to be in-flight, only present.
-        const parent = peekSession(sessionId) ?? (await this.loadAsync(sessionId));
-        if (!parent) throw new Error(`[storage] forkEgressSnapshot: session ${sessionId} does not exist`);
-        if (parent.metadata["egressAuthority"] !== true) throw new Error(`[storage] forkEgressSnapshot: session ${sessionId} is not an egress-on session`);
-        const cid = childId ?? `fork-${randomUUID()}`;
-        if (peekSession(cid) !== undefined || (await this.loadAsync(cid))) throw new Error(`[storage] forkEgressSnapshot: child ${cid} already exists`);
-        // Deep-copy the mutable fields: persistForkSession mutates the child
-        // (fork-base receipt, tail fold, resident drops), so the child must
-        // not alias the parent's state/metadata/lock chain. `transient` is
-        // in-flight request state — never carried into a fork child. The
-        // contentStore is shared by design: saveContentStore snapshots it to
-        // disk under the child's id, and dropResidentContentStore reassigns
-        // the CHILD's field only (the parent keeps its own handle).
-        const child: Session = {
-            ...parent,
-            id: cid,
-            meta: structuredClone(parent.meta),
-            stats: structuredClone(parent.stats),
-            metadata: (() => {
-                // The unreadable latch is a per-session failure state (ruling
-                // 7439-5): the parent's damaged log must not mark the fork as
-                // unreadable — the child got its own verbatim copy, and whether
-                // THAT is healthy is decided by the child's own first recovery
-                // walk.
-                const { egressFlowUnreadable: _dropped, ...rest } = parent.metadata;
-                void _dropped;
-                return { ...rest, derivedFromSessionId: sessionId };
-            })(),
-            state: structuredClone(parent.state),
-            blockContents: new Map([...(parent.blockContents ?? new Map()).entries()].map(([k, v]) => [k, structuredClone(v)])),
-            lastMessages: parent.lastMessages ? structuredClone(parent.lastMessages) : undefined,
-            pluginSnapshot: parent.pluginSnapshot ? structuredClone(parent.pluginSnapshot) : undefined,
-            decompositionLog: parent.decompositionLog ? structuredClone(parent.decompositionLog) : undefined,
-            transient: undefined,
-            lockChain: undefined,
-            persisted: false,
-            inFlight: 0,
-            pendingRetrievals: [],
-        };
-        await this.persistForkSession(sessionId, child);
-        // #7577 (dual clocks, owner ruling 2026-11-24): report the FLOW high
-        // water (egress_flow's MAX) — the reference clock for point forks.
-        // Block rows align to it via their flow_op_seq pointer; the block
-        // table's own op_seq space is self-contained and not part of the
-        // watermark.
-        const opSeq = this.egressOpLogStore()?.egressStateMaxSeq(cid) ?? 0;
-        return { childId: cid, opSeq };
-    }
 
     async listReplicas(sessionId?: string): Promise<CheckpointRow[]> {
         await this.ready();
@@ -3268,12 +3161,10 @@ export class SessionStore {
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-                if (!this.egressProjectionFrozen(session)) {
-                    this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
-                        tail && tail.length > 0
-                            ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
-                }
+                this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+                    tail && tail.length > 0
+                        ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
+                        : undefined, session.contentStore ?? undefined);
                 this.noteOwnCommit(session.id, record);
                 return record;
             }
@@ -3293,7 +3184,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            this.shadow?.record(disk);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3413,34 +3304,8 @@ export class SessionStore {
         loggerLog("error", `[persist] ${sessionId}: skipping ${route} envelope save — JSON envelope writes FROZEN since ${since} (digest-drift escalation #4323); the unified store keeps receiving the save and compression continues from the in-memory view, but the two copies are NOT converging — see the [storage] DIGEST DRIFT lines for the divergence diagnosis (#5408)`);
     }
 
-    /** #7474 P2 (ruling 7439, proposal comment-19805485): the egress-on
-     *  session's transcript authority lives in the op log
-     *  (egress_state/egress_flow), so the per-turn unified-index ingest — the
-     *  O(ledger) double bookkeeping behind the 2s→5.7s @10w-row steady RT
-     *  (#7474) — stops: the messages projection is FROZEN and rebuilt lazily
-     *  by the first legacy FULL ingest after the plane rolls back (the rollback
-     *  turn resends full client history, the delta probe misses, the full path
-     *  re-interns everything). Gated on the LIVE plane flag so a mid-process
-     *  rollback resumes normal ingest at once. The JSON envelope (where
-     *  active) keeps flowing — only the unified legs are skipped. */
-    private egressProjectionFrozen(session: Session): boolean {
-        return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
-    }
-
-    /** #3397 (PR #6326): durability-before-render — make a session's unified-index
-     *  rows durable SYNCHRONOUSLY (the small SQLite ingest) WITHOUT writing the
-     *  JSON envelope. The incremental lane calls this the instant a turn's
-     *  response has fully left, so the refs the model just saw are on disk before
-     *  the debounced envelope save (#5155) settles. A crash in that window no
-     *  longer leaves rendered refs unbacked (the #3397 orphaned-generation gap
-     *  that made long sessions cite refs the gate rejects as "above the highest
-     *  allocated ref"). The large JSON envelope stays debounced — only the small
-     *  row ingest moves ahead of it. Mirrors the debounced path's ingest legs
-     *  (stale-disk guard + rawTail + live CCR + noteOwnCommit), minus the
-     *  envelope write and its landing stamp. */
     ingestRowsNow(session: Session): void {
         if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
-        if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
@@ -3513,7 +3378,7 @@ export class SessionStore {
             return;
         }
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        if (this.writerOffActive() || frozen) {
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
             // Phase 3 (#2960): index-only persistence — the builder closure
             // runs the sidecar ingest (raw tail + live CCR) and the stale-disk
@@ -3572,19 +3437,9 @@ export class SessionStore {
                     // removed together with the 3-strike breaker itself
                     // (2026-10-30 owner policy: index writes are never
                     // abandoned, jsonWriter=off accepts index-only persistence).
-                    if (this.egressProjectionFrozen(session)) {
-                        // #7474 P2 (ruling 7439): the build above did NOT land
-                        // in the unified store (op-log authority) — do not
-                        // stamp it as durable: the durableRevision gate is what
-                        // authorizes the droppable-field discharge to
-                        // reconstruct thinned fields FROM that store, and for
-                        // this session that store holds nothing to read back.
-                        this.lastSaveLanded.set(session.id, true);
-                    } else {
-                        this.noteDurable(session.id, proofRevision);
-                        this.lastSaveLanded.set(session.id, true);
-                        this.runIdleSpillIfIdle(session.id);
-                    }
+                    this.noteDurable(session.id, proofRevision);
+                    this.lastSaveLanded.set(session.id, true);
+                    this.runIdleSpillIfIdle(session.id);
                     settledOk = true;
                     // #3818 writerOff safety valve REMOVED (#4216/#4242):
                     // the orphan/reap shape is now representable — its
@@ -3816,7 +3671,7 @@ export class SessionStore {
             throw new Error(`Originals were not saved for ${session.id}`);
         }
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        if (this.writerOffActive() || frozen) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
             // #3133: drop the armed microtask (token mismatch below) — this
             // sync build subsumes it; later mutations re-arm on their own.
@@ -3825,24 +3680,12 @@ export class SessionStore {
             const rec = this.guardedBuild(session)();
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
-            if (!this.egressProjectionFrozen(session)) {
-                this.noteDurable(session.id, proofRevision); // #4788 D2: index-only build landed
-                this.lastSaveLanded.set(session.id, true);
-                this.foldResidentTail(session);
-                this.dropResidentBlockContents(session);
-                this.dropResidentMetadata(session);
-                this.dropResidentContentStore(session);
-            } else {
-                // #7474 P2 (ruling 7439): the build above deliberately did NOT
-                // land in the unified store (the op log is the transcript
-                // authority), so the droppable-field discharge — which
-                // reconstructs thinned fields FROM that store — must not run:
-                // a thinned resident metadata/block-content would 502 on the
-                // next turn's re-materialization (#4788 D2). The session keeps
-                // its full residency for its lifetime; the flow table already
-                // holds the same bytes on disk.
-                this.lastSaveLanded.set(session.id, true);
-            }
+            this.noteDurable(session.id, proofRevision); // #4788 D2: index-only build landed
+            this.lastSaveLanded.set(session.id, true);
+            this.foldResidentTail(session);
+            this.dropResidentBlockContents(session);
+            this.dropResidentMetadata(session);
+            this.dropResidentContentStore(session);
             return;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
@@ -4137,7 +3980,7 @@ export class SessionStore {
         if (!this.saveContentStore(session)) return false;
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
         const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
+        if (this.writerOffActive() || frozen) {
             if (frozen) this.noteFrozenSkip(session.id, "flushSync");
             // #3133: same subsume rule as writeNow.
             this.writerOffPending.delete(session.id);
@@ -4155,21 +3998,12 @@ export class SessionStore {
             }
             this.maybeCutForkBase(session);
             if (rec) this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only flush landed
-            if (!this.egressProjectionFrozen(session)) {
-                this.noteDurable(session.id, proofRevision); // #4788 D2: index-only flush landed
-                this.lastSaveLanded.set(session.id, true);
-                this.foldResidentTail(session);
-                this.dropResidentBlockContents(session);
-                this.dropResidentMetadata(session);
-                this.dropResidentContentStore(session);
-            } else {
-                // #7474 P2 (ruling 7439): build did not land in the unified
-                // store — do not stamp it durable and do not thin resident
-                // fields that can only be re-materialized from that store
-                // (#4788 D2). Full residency stays; the flow table holds the
-                // same bytes on disk.
-                this.lastSaveLanded.set(session.id, true);
-            }
+            this.noteDurable(session.id, proofRevision); // #4788 D2: index-only flush landed
+            this.lastSaveLanded.set(session.id, true);
+            this.foldResidentTail(session);
+            this.dropResidentBlockContents(session);
+            this.dropResidentMetadata(session);
+            this.dropResidentContentStore(session);
             return true;
         }
         // Mirror the kernel flushSync contract: a sync commit supersedes any

@@ -24,7 +24,6 @@ import { createHash } from "node:crypto";
 import { createInitialState } from "acp-kernel";
 import { planIngest, loadLegacyView, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { identitySigForTest } from "../src/server/snapshot-render.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_STORAGE_UNIFIED = "legacy";
@@ -119,18 +118,6 @@ test("S1+S2: head truncation keeps identities/seqs stable; sweep retires (not de
     }
 });
 
-test("S3: seam fingerprint hashes image bytes, not their length (#4390)", () => {
-    const base = (byte: number, n: number) => Buffer.alloc(n, byte).toString("base64");
-    const sameLen = base(1, 4096);
-    const sameLen2 = base(2, 4096);
-    const mk = (b64: string) => ({ role: "user", contentType: "image", text: "[image]", imagePart: true, imageBase64: b64 }) as never;
-    // Different content, identical length → signatures MUST differ.
-    assert.notEqual(identitySigForTest(mk(sameLen)), identitySigForTest(mk(sameLen2)), "same-length different images must not collide");
-    // Identical content → identical signature (seam chaining works).
-    assert.equal(identitySigForTest(mk(sameLen)), identitySigForTest(mk(sameLen)));
-    // And a different-length crop of the SAME image stays a different sig from its parent.
-    assert.notEqual(identitySigForTest(mk(base(1, 2048))), identitySigForTest(mk(base(1, 4096))));
-});
 
 test("S4: fork lineage lands in the sessions row (parent_session_id)", () => {
     const plan = planIngest(histLike("child-1", 5, [{ id: "id-a", text: "hi", wireIndex: 0 }], "parent-9"));

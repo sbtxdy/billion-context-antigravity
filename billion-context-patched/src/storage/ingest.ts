@@ -39,7 +39,6 @@ import { splitMediaContent, identityOfStoredContent } from "./identity.js";
  * (#4192). The loader rebuilds the state object in exactly this order.
  */
 import { COMPRESSION_STATE_FIELDS as MERGE_STATE_FIELDS } from "../state-hydration.js";
-import { KSTATE_RESIDUAL_FIELDS } from "./egress-block.js";
 
 /** Fields owned by dedicated tables/columns — never inside kstate_json. */
 const TABLE_OWNED_FIELDS = new Set(["blocks", "messageRefs", "deadRefs", "nextBlockId", "nextRunId"]);
@@ -169,6 +168,17 @@ function serializeForStore(m: CoreMessage): string {
     return stringifyForStore(copy);
 }
 
+function identityForStore(m: CoreMessage, content: string): string {
+    try {
+        return identityOfStoredContent(content);
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw new RangeError(`message ${m.id}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
+        }
+        throw err;
+    }
+}
+
 /** #5627: V8's serializer recurses into arbitrarily nested data, so a
  *  pathologically nested message dies as the generic "Maximum call stack
  *  size exceeded" naming nothing. Re-throw naming the OFFENDING MESSAGE so
@@ -249,7 +259,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        const identity = identityForStore(m, entry.content);
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
@@ -597,34 +607,9 @@ function finishPlan(
           })
         : [];
 
-    // #7577 D4: egress-on sessions do not persist tsStamps/tokenSnapshot/
-    // lastPassIds in the kstate column: tsStamps is derived on load from the
-    // egress view (the I rows carry the kernel raw msgid + first-observed
-    // wall-clock ts), tokenSnapshot is recomputed by the kernel's render
-    // pass, and lastPassIds self-heals after the first compress pass.
-    // Excluding them keeps the column bounded (<2KB residual sidecar).
-    const egressOn = session.metadata["egressAuthority"] === true;
-    const KSTATE_TRIM_FIELDS = new Set(["tsStamps", "tokenSnapshot", "lastPassIds"]);
-    // #7658 PR-B: the write-side half of the kstate retirement. When an
-    // egress-on session DOES get a unified write (the arm point, or the first
-    // legacy ingest after the plane rolls back with a stale in-memory state),
-    // the column carries ONLY the bounded residual — the same field set the
-    // block-ledger sidecar carries. Everything else (blocks, messageRefs,
-    // tsStamps, tokenSnapshot, lastPassIds) is rebuildable from the op log at
-    // load (rebuildEgressKstateOverlay); storing it would only grow the
-    // column and create a second, stale authority.
-    // NOTE: an armed egress-on session's unified legs are frozen anyway
-    // (egressProjectionFrozen) — this gate covers the arm-point and
-    // rollback-window writes.
-    // KDD #25 (owner ruling 2026-11-26): folded into egressPlane — ONE
-    // switch; the former egressKstateRetireWrites gate was removed.
-    const retireWrites = egressOn;
-    const KSTATE_RESIDUAL_SET = new Set<string>(KSTATE_RESIDUAL_FIELDS);
     const kstateRaw: Record<string, unknown> = {};
     for (const field of MERGE_STATE_FIELDS) {
         if (TABLE_OWNED_FIELDS.has(field)) continue;
-        if (egressOn && KSTATE_TRIM_FIELDS.has(field)) continue;
-        if (retireWrites && !KSTATE_RESIDUAL_SET.has(field)) continue;
         const v = (session.state as Record<string, unknown>)[field];
         if (v !== undefined) kstateRaw[field] = v;
     }
