@@ -138,7 +138,7 @@ interface LedgerLine {
      *  of host churn). Sparse: omitted unless booked. The seam arm sets `seam`
      *  above instead. Lets the web trajectory chart paint the same bucket
      *  membership the economics card aggregates. */
-    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep";
+    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune";
     /** #1535: 1 iff `model` differs from the previous sample's KNOWN model
      *  (unknown sides never flag); marks the re-billed stable prefix on the
      *  first request after a model switch. Sparse: omitted unless set. */
@@ -235,6 +235,13 @@ interface CacheLedger {
     /** #3769: orphans swept on the CURRENT sample (0 = none); read by detectSeam's
      *  orphan-sweep arm, refreshed each recordCacheSample. Transient. */
     sweepThisSample?: number;
+    /** High-water of session.metadata.batchPrune.commits — lets detectSeam
+     *  attribute a standalone batch-prune mid-history break (emergency-snip,
+     *  idle-cold-cache, cadoc-profitable) instead of counting it as an
+     *  unexplained seam suspect. */
+    lastBatchPruneCommits?: number;
+    /** Batch-prune commits landed on the CURRENT sample (0 = none). Transient. */
+    batchPruneThisSample?: number;
     consumedFoldSeq: number;
     sampleSeq: number;
     foldSeqCounter: number;
@@ -312,6 +319,12 @@ interface CacheLedger {
          *  the break — kept out of the unexplained seam tally. */
         orphanSweepSeams: number;
         orphanSweepMissed: number;
+        /** Mid-history breaks attributed to sanctioned batch-prune commits
+         *  (emergency-snip / idle-cold-cache / cadoc-profitable) without a
+         *  compress fold claiming the break. Sparse: omitted when 0 so
+         *  storage goldens for non-batchPrune sessions remain byte-identical. */
+        batchPruneSeams?: number;
+        batchPruneMissed?: number;
         /** #2929: the provider-side arm split by idle gap — samples settled more
          *  than PROVIDER_TTL_GAP_MS after the previous sample are normal TTL
          *  expiry, not an abnormal provider failure. */
@@ -463,6 +476,12 @@ export interface SeamSlot {
      *  next loop round's continuity verdict reads them as entry-side ownership.
      *  Preserved across byte-identical re-notes like keyFp. */
     ownedSeparatorCores?: ReadonlySet<number>;
+    /** Per-message short SHA-256 (16 hex) captured from the parsed outbound body
+     *  at send time (bounded by INBOUND_MSG_CAP). Enables exact msgIndex and
+     *  mid-rewrite vs pure-append proof even for payloads exceeding SEAM_BODY_CAP. */
+    msgFps?: string[];
+    /** Short SHA-256 (16 hex) of outbound system + tools prefix surface. */
+    sysToolsFp?: string;
 }
 
 // #3023: message-count ceiling for the inbound pair. The per-message
@@ -766,7 +785,43 @@ export function generationParamFp(body: Record<string, unknown> | null | undefin
  *  the outbound credential fingerprint (#2131) — likewise inherited from the
  *  prior slot on a byte-identical re-note without a fresh capture. `effFp` is
  *  the generation-parameter fingerprint (#3803) — same inheritance rule. */
-export function noteForwardedBody(session: Session, body: string, msgs?: number | null, keyFp?: string, effFp?: string): void {
+function extractWireEnvelope(parsed: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (Array.isArray(parsed.messages) || Array.isArray(parsed.input) || Array.isArray(parsed.contents)) return parsed;
+    const req = parsed.request;
+    if (req && typeof req === "object" && !Array.isArray(req)) {
+        const rec = req as Record<string, unknown>;
+        if (Array.isArray(rec.contents) || Array.isArray(rec.messages) || Array.isArray(rec.input)) return rec;
+    }
+    return null;
+}
+
+function captureWireFingerprints(
+    parsed: Record<string, unknown> | null | undefined,
+): { msgFps?: string[]; sysToolsFp?: string } {
+    const env = extractWireEnvelope(parsed);
+    if (!env) return {};
+    const arr = [env.messages, env.input, env.contents].find((v): v is unknown[] => Array.isArray(v));
+    if (!arr || arr.length > INBOUND_MSG_CAP) return {};
+    const msgFps = arr.map((item) =>
+        createHash("sha256").update(JSON.stringify(item) ?? "null", "utf8").digest("hex").slice(0, 16),
+    );
+    const sysTools: Record<string, unknown> = {};
+    for (const k of ["system", "systemInstruction", "instructions", "tools", "toolConfig", "tool_choice"] as const) {
+        if (env[k] !== undefined) sysTools[k] = env[k];
+    }
+    const sysToolsFp = createHash("sha256").update(canonicalJson(sysTools), "utf8").digest("hex").slice(0, 16);
+    return { msgFps, sysToolsFp };
+}
+
+export function noteForwardedBody(
+    session: Session,
+    body: string,
+    msgs?: number | null,
+    keyFp?: string,
+    effFp?: string,
+    parsed?: Record<string, unknown> | null,
+): void {
     // #2868: encode to UTF-8 ONCE here — digest, capped head and retained full
     // body all consume this same buffer, so no later comparison re-encodes.
     // Caps are BYTES (the old code-unit caps overshot them up to 3× on CJK).
@@ -790,6 +845,11 @@ export function noteForwardedBody(session: Session, body: string, msgs?: number 
     const sameBytes = prior !== undefined && prior.bytes === buf.byteLength && prior.full !== null && prior.full.equals(buf);
     const digest = sameBytes ? prior.digest : createHash("sha256").update(buf).digest("hex");
     const samePayload = prior !== undefined && prior.digest === digest;
+    const wireFps = samePayload && prior.msgFps !== undefined
+        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp }
+        : parsed !== undefined
+          ? captureWireFingerprints(parsed)
+          : {};
     transient.sentBody = {
         order: ++captureOrder,
         requestId: "requestId" in transient ? transient.requestId : undefined,
@@ -802,6 +862,8 @@ export function noteForwardedBody(session: Session, body: string, msgs?: number 
         keyFp: keyFp ?? (samePayload ? prior.keyFp : undefined),
         effFp: effFp ?? (samePayload ? prior.effFp : undefined),
         ownedSeparatorCores: samePayload ? prior.ownedSeparatorCores : undefined,
+        ...(wireFps.msgFps !== undefined ? { msgFps: wireFps.msgFps } : {}),
+        ...(wireFps.sysToolsFp !== undefined ? { sysToolsFp: wireFps.sysToolsFp } : {}),
     };
     if ("round" in transient && transient.round > 1) {
         delete transient.imageFacts;
@@ -957,8 +1019,9 @@ function seamLcp(a: Buffer, b: Buffer): { lcpBytes: number; msgIndex: number | n
     // parse — the same outcome as before #2868.
     const msgsOf = (s: Buffer): unknown[] => {
         try {
-            const p = JSON.parse(s.toString("utf8")) as { messages?: unknown; input?: unknown; contents?: unknown };
-            const arr = p.messages ?? p.input ?? p.contents;
+            const p = JSON.parse(s.toString("utf8")) as Record<string, unknown>;
+            const env = extractWireEnvelope(p);
+            const arr = env ? (env.messages ?? env.input ?? env.contents) : undefined;
             return Array.isArray(arr) ? arr : [];
         } catch {
             return [];
@@ -1140,62 +1203,117 @@ function detectSeam(session: Session, led: CacheLedger): void {
         // means CLIPPED (bytes > cap) — an exactly-at-cap body is fully stored.
         const prevCapped = prev.bytes > SEAM_BODY_CAP;
         const curCapped = cur.bytes > SEAM_BODY_CAP;
-        // Client reverted/trimmed history: the miss is the sanctioned
-        // one-time re-bill of the retained prefix (or the gap's TTL). Only
-        // trust the parsed counts when BOTH sides are fully stored — a side
-        // clipped at SEAM_BODY_CAP parses to zero messages and would fake a
-        // shrink (or hide one); those pairs go to the #2131 byte/count arms.
-        if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.curMsgs < f.prevMsgs) {
-            line.prov = "rewind";
-            agg.rewinds += 1;
-            agg.rewindMissed += line.tr;
-            return;
+        const hasFpPair =
+            prev.msgFps !== undefined &&
+            cur.msgFps !== undefined &&
+            prev.msgFps.length > 0 &&
+            cur.msgFps.length > 0;
+        let fpDivIdx = -1;
+        let sysToolsChanged = false;
+        if (hasFpPair) {
+            const pFps = prev.msgFps!;
+            const cFps = cur.msgFps!;
+            sysToolsChanged =
+                prev.sysToolsFp !== undefined &&
+                cur.sysToolsFp !== undefined &&
+                prev.sysToolsFp !== cur.sysToolsFp;
+            let k = 0;
+            const lim = Math.min(pFps.length, cFps.length);
+            while (k < lim && pFps[k] === cFps[k]) k++;
+            fpDivIdx = k;
+            // Refine capped/unknown forensics using exact send-time per-message
+            // fingerprints + full-buffer byteLcp (when retained under BODY_FULL_CAP)
+            // so >512 KiB payloads report the exact divergent msgIndex & byte offset.
+            if (f.msgIndex === null || prevCapped || curCapped || sysToolsChanged) {
+                const exactLcp = prev.full !== null && cur.full !== null ? byteLcp(prev.full, cur.full) : f.lcpBytes;
+                const msgDiverged = fpDivIdx < Math.min(pFps.length, cFps.length);
+                f = {
+                    lcpBytes: exactLcp,
+                    msgIndex: sysToolsChanged && !msgDiverged ? null : fpDivIdx,
+                    prevMsgs: pFps.length,
+                    curMsgs: cFps.length,
+                };
+            }
         }
-        if (cur.head.byteLength < prev.head.byteLength && f.lcpBytes >= cur.head.byteLength - 4) {
-            // #2131: the WHOLE current payload survives inside the previous
-            // one — a JSON array only diverges from its own longer superstring
-            // in the closing-bracket region (the 4-byte tolerance), so this is
-            // a sanctioned client-side trim/fold re-bill of the retained prefix,
-            // NOT a provider miss. Must run before the byte-stable arm, which
-            // would otherwise read "all of cur survives" and book it provider-side.
-            line.prov = "rewind";
-            agg.rewinds += 1;
-            agg.rewindMissed += line.tr;
-            return;
-        }
-        if (f.lcpBytes >= cur.head.byteLength) {
-            // Wire was byte-stable against the previous request — the
-            // upstream simply did not serve its cache. Provider-side. Above
-            // the cap this covers the identical-recorded-head case: anything
-            // past SEAM_BODY_CAP is beyond recorded evidence either way.
-            bookProvider();
-            return;
-        }
-        // #2059: tail-append turns — the previous request's ENTIRE message list
-        // survives byte-identically as this one's prefix (msgIndex == prevMsgs)
-        // and only the tail grew, so there is NO mid-history break: provider-side
-        // again. The byte-LCP test above can't see it (it demands the whole body
-        // match, which a growing conversation never satisfies), so before this the
-        // common append+no-cache case falsely cried seam. Both bodies must be
-        // uncapped: one truncated at SEAM_BODY_CAP parses to zero messages and
-        // would fake the msgIndex == prevMsgs == 0 signature; prevMsgs > 0 keeps
-        // an empty prior list out.
-        if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.msgIndex === f.prevMsgs && f.curMsgs > f.prevMsgs) {
-            bookProvider();
-            return;
-        }
-        if (prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4) {
-            // #2131: the WHOLE previous payload survives inside the longer
-            // current one (JSON appends diverge only in the previous body's
-            // closing-bracket region — the 4-byte tolerance). Under the cap the
-            // #2059 arm above already decided clean appends, so reaching here
-            // means a clipped side was involved and the parsed counts are blind;
-            // the exact counts captured at send time must prove pure tail
-            // growth. Without them the pair is indistinguishable from a real
-            // break and falls through to suspect.
-            if (prev.msgs !== null && cur.msgs !== null && cur.msgs > prev.msgs) {
+        // When both sides carry per-message fingerprints past SEAM_BODY_CAP, decide
+        // rewind / pure-append / mid-history-break directly from those exact hashes
+        // instead of blindly trusting the 512 KiB truncated head.
+        if (hasFpPair && (prevCapped || curCapped)) {
+            const pLen = prev.msgFps!.length;
+            const cLen = cur.msgFps!.length;
+            if (!sysToolsChanged && fpDivIdx === cLen && cLen < pLen) {
+                line.prov = "rewind";
+                agg.rewinds += 1;
+                agg.rewindMissed += line.tr;
+                return;
+            }
+            if (!sysToolsChanged && fpDivIdx === pLen && cLen >= pLen) {
                 bookProvider();
                 return;
+            }
+            // Otherwise: proven mid-history rewrite or sys/tools change past 512 KiB —
+            // fall through to client / batch-prune / orphan-sweep / seam-suspect with exact msgIndex.
+        } else if (hasFpPair && sysToolsChanged) {
+            // Unified with the >512 KiB branch: a proven system/tools rewrite
+            // under 512 KiB is never booked as a benign provider-side append miss.
+        } else {
+            // Client reverted/trimmed history: the miss is the sanctioned
+            // one-time re-bill of the retained prefix (or the gap's TTL). Only
+            // trust the parsed counts when BOTH sides are fully stored — a side
+            // clipped at SEAM_BODY_CAP parses to zero messages and would fake a
+            // shrink (or hide one); those pairs go to the #2131 byte/count arms.
+            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.curMsgs < f.prevMsgs) {
+                line.prov = "rewind";
+                agg.rewinds += 1;
+                agg.rewindMissed += line.tr;
+                return;
+            }
+            if (cur.head.byteLength < prev.head.byteLength && f.lcpBytes >= cur.head.byteLength - 4) {
+                // #2131: the WHOLE current payload survives inside the previous
+                // one — a JSON array only diverges from its own longer superstring
+                // in the closing-bracket region (the 4-byte tolerance), so this is
+                // a sanctioned client-side trim/fold re-bill of the retained prefix,
+                // NOT a provider miss. Must run before the byte-stable arm, which
+                // would otherwise read "all of cur survives" and book it provider-side.
+                line.prov = "rewind";
+                agg.rewinds += 1;
+                agg.rewindMissed += line.tr;
+                return;
+            }
+            if (f.lcpBytes >= cur.head.byteLength) {
+                // Wire was byte-stable against the previous request — the
+                // upstream simply did not serve its cache. Provider-side. Above
+                // the cap this covers the identical-recorded-head case when
+                // send-time per-message fingerprints were not supplied.
+                bookProvider();
+                return;
+            }
+            // #2059: tail-append turns — the previous request's ENTIRE message list
+            // survives byte-identically as this one's prefix (msgIndex == prevMsgs)
+            // and only the tail grew, so there is NO mid-history break: provider-side
+            // again. The byte-LCP test above can't see it (it demands the whole body
+            // match, which a growing conversation never satisfies), so before this the
+            // common append+no-cache case falsely cried seam. Both bodies must be
+            // uncapped: one truncated at SEAM_BODY_CAP parses to zero messages and
+            // would fake the msgIndex == prevMsgs == 0 signature; prevMsgs > 0 keeps
+            // an empty prior list out.
+            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.msgIndex === f.prevMsgs && f.curMsgs > f.prevMsgs) {
+                bookProvider();
+                return;
+            }
+            if (prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4) {
+                // #2131: the WHOLE previous payload survives inside the longer
+                // current one (JSON appends diverge only in the previous body's
+                // closing-bracket region — the 4-byte tolerance). Under the cap the
+                // #2059 arm above already decided clean appends, so reaching here
+                // means a clipped side was involved and the parsed counts are blind;
+                // the exact counts captured at send time must prove pure tail
+                // growth. Without them the pair is indistinguishable from a real
+                // break and falls through to suspect.
+                if (prev.msgs !== null && cur.msgs !== null && cur.msgs > prev.msgs) {
+                    bookProvider();
+                    return;
+                }
             }
         }
         // No decisive byte/count shape (visible break in the recorded region,
@@ -1230,6 +1348,18 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
         // Inbound prefix-stable or a clean tail boundary: the outbound
         // mid-list break is bili-side — fall through to the seam bucket.
+    }
+    // Standalone batch-prune commit (emergency-snip / idle-cold-cache /
+    // cadoc-profitable) without a fold claiming the break: attribute to
+    // batch-prune instead of reporting an unexplained seam suspect.
+    if ((led.batchPruneThisSample ?? 0) > 0) {
+        line.prov = "batch-prune";
+        agg.batchPruneSeams = (agg.batchPruneSeams ?? 0) + 1;
+        agg.batchPruneMissed = (agg.batchPruneMissed ?? 0) + line.tr;
+        if (agg.batchPruneSeams === 1) {
+            loggerLog("info", `[${session.id}] [cache-seam] mid-history break attributed to batch-prune (${led.batchPruneThisSample} commit(s)): hit ${line.hitPct}% (re-billed=${Math.round(line.tr)} tok) — sanctioned local pruning, not an unexplained seam`);
+        }
+        return;
     }
     // #3769: a proactive failed-compress cleanup (orphan rotation) landed in this
     // window. After the fold-gated fix such a cleanup only rides along a committed
@@ -1501,6 +1631,34 @@ function detectOrphanSweeps(session: Session, led: CacheLedger): void {
     led.sweepThisSample = delta > 0 ? delta : 0;
 }
 
+function detectBatchPruneCommits(session: Session, led: CacheLedger): void {
+    const bp = session.metadata?.batchPrune as { commits?: unknown; committed?: Record<string, { committedAt?: unknown }> } | undefined;
+    const n = typeof bp?.commits === "number" && Number.isFinite(bp.commits) && bp.commits >= 0 ? Math.floor(bp.commits) : 0;
+    if (led.lastBatchPruneCommits === undefined) {
+        // Sparse: leave keys absent when batchPrune has never committed,
+        // preserving byte-identical storage goldens for untouched sessions.
+        if (n === 0) return;
+        led.lastBatchPruneCommits = n;
+        const prevLine = led.lines[led.lines.length - 1];
+        if (!prevLine) return; // first sample of session -> baseline only
+        const committedValues = bp?.committed && typeof bp.committed === "object" ? Object.values(bp.committed) : [];
+        // Pre-upgrade sessions persisted `committed` entries without `committedAt`;
+        // baseline those without attributing so an upgrade's first unrelated seam
+        // is never masked as batch-prune. Only fresh timestamped commits (or
+        // minimal synthetic `{ commits: N }` stubs with no entries) attribute.
+        const hasTimestamps = committedValues.some((e) => typeof e?.committedAt === "number");
+        const hasFreshCommit = committedValues.length === 0
+            ? true
+            : hasTimestamps && committedValues.some((e) => typeof e?.committedAt === "number" && e.committedAt >= prevLine.at);
+        if (hasFreshCommit) led.batchPruneThisSample = n;
+        return;
+    }
+    const delta = n - led.lastBatchPruneCommits;
+    led.lastBatchPruneCommits = n;
+    if (delta > 0) led.batchPruneThisSample = delta;
+    else delete led.batchPruneThisSample;
+}
+
 /** Record one provider usage report into the session ledger. `input` must be
  *  NORMALIZED (cached included — promptInputTotal semantics). `cached === null`
  *  means the provider reported NO cache-hit tokens (unmeasurable): such samples
@@ -1513,6 +1671,7 @@ export function recordCacheSample(
     const led = getCacheLedger(session);
     detectNewFolds(session, led);
     detectOrphanSweeps(session, led);
+    detectBatchPruneCommits(session, led);
     const prevLine = led.lines[led.lines.length - 1];
     // #1536: unknown-cache samples still need a prev/cur pair so the fold chain
     // stays consistent, but decompose with cached=0 then QUARANTINE every derived
@@ -2440,7 +2599,7 @@ interface BiliCacheReport extends CacheReport {
     recovery?: RecoveryReport;
     stability: BodyStability;
     /** #2131: line set widened with the per-call body-stability fields. */
-    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" }>;
+    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" }>;
     modelSwitches: ModelSwitchStats;
     /** #3803: host generation-parameter switches (reasoning effort / thinking config) — a provider cache-namespace flip that re-bills the whole stable prefix once, distinct from any byte change. */
     effSwitches: ModelSwitchStats;
@@ -2464,7 +2623,7 @@ interface BiliCacheReport extends CacheReport {
      *  is booked as new content, never as a prefix re-pay. */
     initialBills: { samples: number; inputTokens: number };
     invalidation: InvalidationTokenBreakdown;
-    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number } };
+    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number } };
 }
 
 export function buildSessionCacheReport(session: Session): BiliCacheReport {
@@ -2757,7 +2916,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         invalidation,
         stability,
         recovery,
-        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed } },
+        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 } },
     };
 }
 
@@ -2943,6 +3102,10 @@ function formatSeam(r: BiliCacheReport): string {
             if (e.client) out.push(`    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · inbound message[${e.client.idx}] ${e.client.role}/${e.client.cls} ${e.client.len}B JSON · outbound ${fmtTok(e.lcpBytes)}B @ message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
         }
     }
+    if (r.seam.batchPrune.count > 0) {
+        out.push("✂ BATCH-PRUNE SEAM (sanctioned lossless pruning commit)");
+        out.push(`  ${r.seam.batchPrune.count} sample(s) · ${fmtTok(r.seam.batchPrune.missed)} tok re-billed when batch-prune committed outside a compress fold — sanctioned local pruning, not an unexplained rebuild seam`);
+    }
     if (r.seam.orphanSweep.count > 0) {
         out.push("🧹 ORPHAN CLEANUP SEAM (proactive failed-compress rotation — #3769)");
         out.push(`  ${r.seam.orphanSweep.count} sample(s) · ${fmtTok(r.seam.orphanSweep.missed)} tok re-billed when failed-compress records were rotated out of history without a fold claiming the break — bili's own cleanup, not an upstream or host rewrite`);
@@ -3018,7 +3181,7 @@ export function rebuildCacheLedgerFromUsageEvents(
         foldSeqCounter: 0,
         folds: [],
         lines: [],
-        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0 },
+        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0, batchPruneSeams: 0, batchPruneMissed: 0 },
     };
     meta[LEDGER_KEY] = led;
     // The loaded session's state.blocks is ALREADY fully materialized (the

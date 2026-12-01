@@ -25,7 +25,7 @@ import {
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
-import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -256,7 +256,7 @@ export interface LoopCtx {
      *  re-request reflects the compression the model just performed instead
      *  of the pre-compress view (stale view = model sees zero effect + a
      *  finished deliverable → wraps up and stops). */
-     refreshFolded?: (current: CoreMessage[]) => CoreMessage[] | Promise<CoreMessage[]>;
+     refreshFolded?: (current: CoreMessage[], opts?: { foldCommitted?: boolean }) => CoreMessage[] | Promise<CoreMessage[]>;
     /** #564/#2627: producer-recorded ordering-separator slots for the CURRENT
      *  round's body, read fresh for each continuity check. Round 2+ bodies are
      *  built from the fold this loop just materialized, so their separators are
@@ -606,9 +606,62 @@ export async function* runCompressLoop(
             if (wireBodyStr !== beforeEgress) wireShedRewrote = true;
         }
         requestOptions.resign?.(requestOptions.headers, wireBodyStr);
+        // v1internal wraps the standard Google payload under `{ project, ..., request: { contents, ... } }`.
+        // Round 1 records the UNWRAPPED inner Google payload in noteForwardedBody / invariant-judge /
+        // generationParamFp; unwrap here too so Round 2+ compares apples-to-apples instead of diverging
+        // at byte 2 (`{"contents":` vs `{"project":`) with curMsgs=0.
+        const v1InnerObj =
+            !Array.isArray(wireObj.messages) &&
+            !Array.isArray(wireObj.input) &&
+            !Array.isArray(wireObj.contents) &&
+            wireObj.request &&
+            typeof wireObj.request === "object" &&
+            !Array.isArray(wireObj.request) &&
+            (Array.isArray((wireObj.request as Record<string, unknown>).contents) ||
+                Array.isArray((wireObj.request as Record<string, unknown>).messages) ||
+                Array.isArray((wireObj.request as Record<string, unknown>).input))
+                ? (wireObj.request as Record<string, unknown>)
+                : null;
+        let forensicsObj: Record<string, unknown> = v1InnerObj ?? wireObj;
+        let forensicsBodyStr: string | Buffer | null =
+            !wireShedRewrote && v1InnerObj !== null
+                ? scrubLoneSurrogateEscapesOnJson(JSON.stringify(v1InnerObj))
+                : wireBodyStr;
+        if (wireShedRewrote && v1InnerObj !== null) {
+            // If an egress transform rewrote a v1internal envelope, try unwrapping
+            // the rewritten inner `request` so continuity / image counting still
+            // inspect standard Google JSON; if the transform emitted an opaque
+            // envelope, skip continuity judging rather than feeding outer JSON.
+            let unwrappedRewritten: Record<string, unknown> | null = null;
+            if (typeof wireBodyStr === "string") {
+                try {
+                    const parsedRw = JSON.parse(wireBodyStr) as Record<string, unknown> | null;
+                    if (
+                        parsedRw &&
+                        typeof parsedRw === "object" &&
+                        parsedRw.request &&
+                        typeof parsedRw.request === "object" &&
+                        !Array.isArray(parsedRw.request)
+                    ) {
+                        const inner = parsedRw.request as Record<string, unknown>;
+                        if (Array.isArray(inner.contents) || Array.isArray(inner.messages) || Array.isArray(inner.input)) {
+                            unwrappedRewritten = inner;
+                        }
+                    }
+                } catch {
+                    unwrappedRewritten = null;
+                }
+            }
+            if (unwrappedRewritten !== null) {
+                forensicsObj = unwrappedRewritten;
+                forensicsBodyStr = scrubLoneSurrogateEscapesOnJson(JSON.stringify(unwrappedRewritten));
+            } else {
+                forensicsBodyStr = null;
+            }
+        }
         // #2131 follow-up: the message array lives under `messages` (chat),
         // `input` (Responses) or `contents` (Google) depending on wire shape.
-        const wireArr = [wireObj.messages, wireObj.input, wireObj.contents].find((v): v is unknown[] => Array.isArray(v));
+        const wireArr = [forensicsObj.messages, forensicsObj.input, forensicsObj.contents].find((v): v is unknown[] => Array.isArray(v));
         // #3938 (PR-A): loop rounds 2+ have no client inbound — their I1 entry
         // ground truth is the PREVIOUS outbound. Grab it BEFORE noteForwardedBody
         // overwrites the slot; clipped/oversized bodies retain no full copy and
@@ -621,15 +674,20 @@ export async function* runCompressLoop(
         // noteForwardedBody is a string-only forensics sink; an opaque egress
         // envelope (Buffer) is lossy-converted — advisory pairing only, and the
         // provenance judge below already skips when the body was rewritten.
-        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
+        const noteBodyText = forensicsBodyStr !== null
+            ? (typeof forensicsBodyStr === "string" ? forensicsBodyStr : forensicsBodyStr.toString("utf8"))
+            : (typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"));
+        noteForwardedBody(ctx.session, noteBodyText, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), wireShedRewrote ? undefined : forensicsObj);
         // #564/#2627: provenance is resolved against the array that belongs to
-        // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
+        // `forensicsBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which
         // would exempt the wrong element), hand over NO array and let the judge
         // skip the separator exemption for that round. The markers proven for the
         // previous body are its entry-side ownership; the ones proven for this
         // body ride its slot to the next round.
-        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, wireBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores);
+        const ownedSeparatorCores = forensicsBodyStr !== null
+            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores)
+            : undefined;
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
         // #1843 L1: capture the round's image facts for the learning layer — the
@@ -640,13 +698,14 @@ export async function* runCompressLoop(
             // of re-probing and re-parsing the string form — unless the bytes
             // were rewritten after that serialization (user egress-transform), in
             // which case the pre-rewrite object no longer describes what was sent.
+            const imgProbeBody = forensicsBodyStr ?? wireBodyStr;
             const nImages = wireShedRewrote
-                ? countImagesInRawBody(ctx.protocol, wireBodyStr)
-                : countImagesInParsedBody(ctx.protocol, wireObj);
+                ? countImagesInRawBody(ctx.protocol, imgProbeBody)
+                : countImagesInParsedBody(ctx.protocol, forensicsObj);
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,
-                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
+                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, imgProbeBody),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
                 });
@@ -1611,15 +1670,86 @@ export async function* runCompressLoop(
                         // append-only and would carry them forever.
                     }
                 }
-                // #1097: retrieval injections ride the same re-request channel
-                // as the ack pairs above — ack first, full text second. Their
-                // ids (acp_retrieved_*) are structurally excluded from ref
-                // assignment, so they never consume message numbers.
-                for (const injection of drainPendingRetrievals(ctx.session)) {
-                    coreMessages.push(injection);
-                    // #2701: retrieval injections carry full retrieved text the
-                    // model must see — deliverable on a threads turn via the delta.
-                    if (threadContinue) threadDelta.push(injection);
+                // Only drain queued retrievals when this loop will actually issue a
+                // re-request round; when real tool calls ride in parallel (`realCalls > 0`),
+                // returning to the client must NOT discard either existing pendingRetrievals
+                // or the freshly executed proxy tool results (e.g. acp_retrieve / search_context).
+                const willReRequest = proxyResults.length > 0 && realCalls === 0;
+                const absorbName = activeAbsorbToolName(ctx.session, ctx.config);
+                if (willReRequest) {
+                    // #1097: retrieval injections ride the same re-request channel
+                    // as the ack pairs above — ack first, full text second. Their
+                    // ids (acp_retrieved_*) are structurally excluded from ref
+                    // assignment, so they never consume message numbers.
+                    for (const injection of drainPendingRetrievals(ctx.session)) {
+                        coreMessages.push(injection);
+                        // #2701: retrieval injections carry full retrieved text the
+                        // model must see — deliverable on a threads turn via the delta.
+                        if (threadContinue) threadDelta.push(injection);
+                    }
+                } else {
+                    const queue = ctx.session.pendingRetrievals ?? (ctx.session.pendingRetrievals = []);
+                    // Any range-restore injection already queued during this round
+                    // (e.g. range decompress) also rides the deferred next-turn path.
+                    for (const item of queue) {
+                        if (!item.ccr && !item.deferredProxy && item.ref.startsWith("acp_retrieved_range_")) {
+                            item.deferredProxy = true;
+                        }
+                    }
+                    let deferredCount = 0;
+                    for (const pr of proxyResults) {
+                        if (!functionCallIds.has(pr.callId)) continue;
+                        const isMutatingSuccess =
+                            (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result);
+                        if (isMutatingSuccess) continue;
+                        // Range decompress already queued the full restored content into
+                        // pendingRetrievals; skip queueing its redundant ack stub.
+                        if (pr.name === "decompress" && pr.result.includes("— full content follows]")) continue;
+                        const text = pr.image
+                            ? `[bili · ${pr.name} result]\n${pr.result}\n[bili] 原图已读取,完整分辨率的原始图片如下。`
+                            : `[bili · ${pr.name} result]\n${pr.result}`;
+                        if (pr.image) {
+                            if (queue.some((p) => (p.injection as BiliMessage).imageBase64 === pr.image!.base64)) continue;
+                        } else if (queue.some((p) => p.injection.text === text)) {
+                            continue;
+                        }
+                        const injId = `acp_deferred_${pr.callId}`;
+                        const injection: BiliMessage = {
+                            id: injId,
+                            role: "user",
+                            contentType: "text",
+                            text,
+                            ...(pr.image
+                                ? {
+                                      toolName: pr.name,
+                                      imageBase64: pr.image.base64,
+                                      imageMediaType: pr.image.mediaType,
+                                  }
+                                : {}),
+                        };
+                        queue.push({
+                            ref: injId,
+                            tokens: Math.ceil(text.length / 4),
+                            chars: text.length,
+                            queuedAt: Date.now(),
+                            ccr: false,
+                            deferredProxy: true,
+                            injection,
+                        });
+                        while (queue.length > 16) {
+                            const evicted = queue[0];
+                            if (evicted) {
+                                loggerLog("warn", `[acp-loop] deferred retrieval queue cap (16) reached — evicting ${evicted.ref}`);
+                                dropRetrievals(ctx.session, [evicted.ref], "deferred retrieval queue cap (16) exceeded");
+                            } else {
+                                queue.shift();
+                            }
+                        }
+                        deferredCount += 1;
+                    }
+                    if (deferredCount > 0) {
+                        ctx.log(`[acp-loop] round ${round}: deferred ${deferredCount} proxy tool result(s) for next-turn delivery (parallel real tool calls)`);
+                    }
                 }
                 const anyCompressFailed = proxyResults.some(
                     (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr.result),
@@ -1639,13 +1769,14 @@ export async function* runCompressLoop(
                 // its refresh is a harmless identical-view re-fold. Falls back
                 // to the pre-compress view (previous behavior) if the host hook
                 // is absent or throws.
-                const absorbName = activeAbsorbToolName(ctx.session, ctx.config);
                 if (
+                    willReRequest &&
                     ctx.refreshFolded &&
                     proxyResults.some((pr) => (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result))
                 ) {
+                    const foldCommitted = proxyResults.some((pr) => pr.name === "compress" && !proxyToolResultFailed(pr.result));
                     try {
-                        const refreshed = await ctx.refreshFolded(coreMessages);
+                        const refreshed = await ctx.refreshFolded(coreMessages, { foldCommitted });
                         if (refreshed.length > 0) {
                             replaceMessages(coreMessages, refreshed);
                             // The fold has now materialized in a request the

@@ -468,6 +468,7 @@ export function createGoogleAdapter(
     absorbName?: string,
     model?: string,
     notes?: string[],
+    systemParts?: string[],
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -507,9 +508,11 @@ export function createGoogleAdapter(
             delete rebuilt.model;
             delete rebuilt.stream;
             delete rebuilt.max_tokens;
-            const parts = [clientSystem, systemPrompt]
-                .filter((p): p is string => typeof p === "string" && p.length > 0)
-                .map((text) => ({ text }));
+            const parts = systemParts && systemParts.length > 0
+                ? systemParts.map((text) => ({ text }))
+                : [clientSystem, systemPrompt]
+                      .filter((p): p is string => typeof p === "string" && p.length > 0)
+                      .map((text) => ({ text }));
             if (parts.length > 0) rebuilt.systemInstruction = { parts };
             return rebuilt;
         },

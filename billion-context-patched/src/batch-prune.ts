@@ -96,6 +96,9 @@ interface CommittedPruneEntry {
     replacementText?: string;
     savedTokens: number;
     committedAtTurn: number;
+    /** Epoch ms when this entry was committed (used by cache-ledger to tell
+     *  fresh commits apart from pre-upgrade hydrated history). */
+    committedAt?: number;
 }
 
 interface BatchPruneLedger {
@@ -107,6 +110,9 @@ interface BatchPruneLedger {
     /** Epoch ms of the last batch-prune pass (persisted so idle detection is
      *  unaffected by session.lastSeen refresh at request arrival). */
     lastPassAtMs?: number;
+    /** Turn counter of the most recent emergency-snip commit (persisted so
+     *  consecutive high-water turns cannot repeatedly nuke a hot cache). */
+    lastSnipTurn?: number;
 }
 
 interface BatchPruneCandidate {
@@ -187,6 +193,9 @@ interface ApplyBatchPruneOptions {
     config?: Partial<BatchPruneConfig>;
     ledger?: BatchPruneLedger;
     foldJustCommitted?: boolean;
+    /** Whether to advance `ledger.turnCounter` by 1 (default true; pass false
+     *  for in-loop fold-piggyback passes within the same client turn). */
+    advanceTurn?: boolean;
     cachedPrefixTokens?: number;
     priceProfile?: PriceProfile;
     recoverableRefs?: ReadonlySet<string>;
@@ -401,6 +410,9 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
                     : {}),
                 savedTokens: finiteNonNegative(entry.savedTokens, 0),
                 committedAtTurn: finiteIntAtLeast(entry.committedAtTurn, 0, 0),
+                ...(typeof entry.committedAt === "number" && Number.isFinite(entry.committedAt) && entry.committedAt > 0
+                    ? { committedAt: Math.floor(entry.committedAt) }
+                    : {}),
             };
         }
     }
@@ -413,6 +425,10 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         typeof raw.lastPassAtMs === "number" && Number.isFinite(raw.lastPassAtMs) && raw.lastPassAtMs > 0
             ? Math.floor(raw.lastPassAtMs)
             : undefined;
+    const lastSnipTurn =
+        typeof raw.lastSnipTurn === "number" && Number.isFinite(raw.lastSnipTurn) && raw.lastSnipTurn >= 0
+            ? Math.floor(raw.lastSnipTurn)
+            : undefined;
     return {
         turnCounter: finiteIntAtLeast(raw.turnCounter, 0, 0),
         lastCommitTurn,
@@ -420,6 +436,7 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         totalSavedTokens: finiteNonNegative(raw.totalSavedTokens, 0),
         committed,
         ...(lastPassAtMs !== undefined ? { lastPassAtMs } : {}),
+        ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
     };
 }
 
@@ -443,6 +460,10 @@ function isSyntheticAcpMessage(m: BiliMessage): boolean {
     return (
         m.id.startsWith("acp_summary_") ||
         m.id.startsWith("acp_imgnote_") ||
+        m.id.startsWith("acp_loop_") ||
+        m.id.startsWith("acp_tail_") ||
+        m.id.startsWith("acp_retrieved_") ||
+        m.id.startsWith("acp_deferred_") ||
         typeof m.summaryOfBlockId === "string"
     );
 }
@@ -1749,7 +1770,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
 
     const countTokens = opts.countTokens ?? defaultCountTokens;
     const estimateImageTokens = opts.estimateImageTokens ?? defaultEstimateImageTokens;
-    const nextTurn = baseLedger.turnCounter + 1;
+    const nextTurn = opts.advanceTurn === false ? baseLedger.turnCounter : baseLedger.turnCounter + 1;
     const nowMs =
         typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) && opts.nowMs > 0
             ? Math.floor(opts.nowMs)
@@ -1824,6 +1845,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let remainingPendingSavings = pendingSavingsTokens;
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
+    let lastSnipTurn = baseLedger.lastSnipTurn;
 
     const commitCandidate = (c: BatchPruneCandidate) => {
         if (c.storeSpec && nextStore) {
@@ -1832,6 +1854,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         const committedEntry: CommittedPruneEntry = {
             ...c.entry,
             committedAtTurn: nextTurn,
+            committedAt: nowMs ?? Date.now(),
         };
         nextCommitted[c.messageId] = committedEntry;
         committedIds.add(c.messageId);
@@ -1849,6 +1872,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     }
 
     // 4. Lossless 0-LLM emergency snip when context exceeds snipTriggerRatio.
+    //    Pre-plan all snip candidates BEFORE mutating so we can enforce an economic
+    //    minimum-relief floor and post-snip cooldown (never nuke a 400k+ hot cache
+    //    for a few thousand tokens, nor fire turn-after-turn when excludeTools
+    //    prevents reaching targetRatio).
     const modelContextLimit =
         typeof opts.modelContextLimit === "number" && Number.isFinite(opts.modelContextLimit) && opts.modelContextLimit > 0
             ? opts.modelContextLimit
@@ -1863,27 +1890,27 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         } else {
             baselineTokens = estimatePrefixTokens(out, countTokens, estimateImageTokens);
         }
-        let effectiveTokens = Math.max(0, baselineTokens - committedSavingsTokens);
+        const effectiveTokens = Math.max(0, baselineTokens - committedSavingsTokens);
         const triggerTokens = modelContextLimit * cfg.snipTriggerRatio;
         const targetTokens = modelContextLimit * Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
 
         if (effectiveTokens >= triggerTokens) {
-            // 4a. Flush any deferred normal candidates first (dedup/error-input/media).
+            const plannedSnip: BatchPruneCandidate[] = [];
+            const plannedIds = new Set<string>(committedIds);
+            let plannedTokens = effectiveTokens;
+
+            // 4a. Deferred normal candidates (dedup/error-input/media)
             if (!gate.allow && candidates.length > 0) {
                 for (const c of candidates) {
-                    if (committedIds.has(c.messageId)) continue;
-                    commitCandidate(c);
-                    snipCommittedCount += 1;
-                    snipSavingsTokens += c.savedTokens;
-                    effectiveTokens = Math.max(0, effectiveTokens - c.savedTokens);
+                    if (plannedIds.has(c.messageId)) continue;
+                    plannedSnip.push(c);
+                    plannedIds.add(c.messageId);
+                    plannedTokens = Math.max(0, plannedTokens - c.savedTokens);
                 }
-                pendingCount = 0;
-                remainingPendingSavings = 0;
             }
 
-            // 4b. Archive oldest tool results into contentStore and replace with
-            // structured placeholders until reaching targetTokens.
-            if (effectiveTokens > targetTokens && allowCcrArchive && nextStore && opts.refByRawId) {
+            // 4b. Plan oldest archivable tool results until reaching targetTokens.
+            if (plannedTokens > targetTokens && allowCcrArchive && nextStore && opts.refByRawId) {
                 const snipProtectedStart = Math.max(0, out.length - cfg.snipKeepRecentMessages);
                 const turnAges = computeMessageTurnAges(out);
                 const { calls } = pairToolCallsAndResults(out);
@@ -1893,7 +1920,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 const passB: number[] = [];
                 for (let i = 0; i < snipProtectedStart; i++) {
                     const m = out[i]!;
-                    if (!m.id || isSyntheticAcpMessage(m) || committedIds.has(m.id)) continue;
+                    if (!m.id || isSyntheticAcpMessage(m) || plannedIds.has(m.id)) continue;
                     if (m.role !== "tool" && m.contentType !== "tool-result") continue;
                     if (messageCarriesInlineImage(m)) continue;
                     const toolName = effectiveToolResultName(m);
@@ -1907,7 +1934,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 }
 
                 for (const idx of [...passA, ...passB]) {
-                    if (effectiveTokens <= targetTokens) break;
+                    if (plannedTokens <= targetTokens) break;
                     const msg = out[idx]!;
                     const text = readMessageText(msg);
                     const ref = opts.refByRawId[msg.id]!;
@@ -1926,15 +1953,62 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                         countTokens,
                     });
                     if (!candidate) continue;
-                    commitCandidate(candidate);
-                    snipCommittedCount += 1;
-                    snipSavingsTokens += candidate.savedTokens;
-                    effectiveTokens = Math.max(0, effectiveTokens - candidate.savedTokens);
+                    plannedSnip.push(candidate);
+                    plannedIds.add(candidate.messageId);
+                    plannedTokens = Math.max(0, plannedTokens - candidate.savedTokens);
                 }
             }
 
-            if (snipCommittedCount > 0) {
-                gateReason = "emergency-snip";
+            const plannedSnipSavings = plannedSnip.reduce((sum, c) => sum + c.savedTokens, 0);
+            if (plannedSnipSavings > 0) {
+                const needToShed = Math.max(1, effectiveTokens - targetTokens);
+                const reachesTarget = effectiveTokens - plannedSnipSavings <= targetTokens;
+                const hardCliff = effectiveTokens >= modelContextLimit * 0.92;
+                const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache;
+                const turnsSinceLastSnip =
+                    typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0
+                        ? Math.max(0, nextTurn - baseLedger.lastSnipTurn)
+                        : Number.POSITIVE_INFINITY;
+                const prefixMinFloor = Math.round(cachedPrefixTokens * 0.05);
+                const snipMinFloor = Math.max(
+                    Math.min(cfg.minSavingsTokens, Math.round(needToShed * 0.5)),
+                    prefixMinFloor,
+                );
+                const cooldownBreakSavings = Math.max(
+                    cfg.minSavingsTokens * 2,
+                    Math.round(cachedPrefixTokens * 0.15),
+                );
+
+                let allowSnip = true;
+                let snipBlockReason: BatchCommitGateReason | null = null;
+                if (!hardCliff && !freeRewrite) {
+                    if (turnsSinceLastSnip < cfg.minCooldownTurns && plannedSnipSavings < cooldownBreakSavings) {
+                        allowSnip = false;
+                        snipBlockReason = "cooldown";
+                    } else if (prefixMinFloor > 0 && plannedSnipSavings < prefixMinFloor) {
+                        allowSnip = false;
+                        snipBlockReason = "below-min-savings";
+                    } else if (!reachesTarget && plannedSnipSavings < snipMinFloor) {
+                        allowSnip = false;
+                        snipBlockReason = "below-min-savings";
+                    }
+                }
+
+                if (allowSnip) {
+                    for (const c of plannedSnip) {
+                        commitCandidate(c);
+                        snipCommittedCount += 1;
+                        snipSavingsTokens += c.savedTokens;
+                    }
+                    if (!gate.allow && candidates.length > 0) {
+                        pendingCount = 0;
+                        remainingPendingSavings = 0;
+                    }
+                    lastSnipTurn = nextTurn;
+                    gateReason = "emergency-snip";
+                } else if (committedNow === 0 && snipBlockReason !== null) {
+                    gateReason = snipBlockReason;
+                }
             }
         }
     }
@@ -1952,6 +2026,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             totalSavedTokens: baseLedger.totalSavedTokens + committedSavingsTokens,
             committed: nextCommitted,
             ...(nextPassAtMs !== undefined ? { lastPassAtMs: nextPassAtMs } : {}),
+            ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
         },
         committedNow,
         committedSavingsTokens,

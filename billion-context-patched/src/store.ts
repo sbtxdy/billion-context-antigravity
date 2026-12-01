@@ -349,9 +349,20 @@ export function commitRetrievals(session: Session, refs: Iterable<string>): void
     if (ccr.size > 0) session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + ccr.size;
 }
 
+function isRetryableRetrievalDropReason(reason: string): boolean {
+    if (reason === "upstream circuit open" || reason === "upstream network failure") return true;
+    const m = /^upstream HTTP (\d{3})$/.exec(reason);
+    if (!m) return false;
+    const status = Number(m[1]);
+    return status === 429 || (status >= 500 && status <= 599);
+}
+
 /** Undelivered loss: remove the refs from carrier + ledger, log refs+count+
  *  reason at warn, bump the failure counter, and queue a corrective note for
- *  the next round. Idempotent. */
+ *  the next round. Deferred proxy-loop items (`deferredProxy: true`) stay
+ *  queued across retryable failures (429/5xx/network/circuit-open) so the
+ *  client's immediate retry still delivers them, and drop loudly with a
+ *  corrective note on non-retryable 4xx, eviction, or TTL expiry. Idempotent. */
 export function dropRetrievals(session: Session, refs: Iterable<string>, reason: string): void {
     const requested = [...new Set(refs)];
     if (requested.length === 0) return;
@@ -361,16 +372,28 @@ export function dropRetrievals(session: Session, refs: Iterable<string>, reason:
     const inCarrier = carrier.filter((p) => reqSet.has(p.ref));
     const inLedger = ledger.filter((e) => reqSet.has(e.ref));
     if (inCarrier.length === 0 && inLedger.length === 0) return;
-    session.pendingRetrievals = carrier.filter((p) => !reqSet.has(p.ref));
+    const retryable = isRetryableRetrievalDropReason(reason);
+    const keptDeferred = retryable ? inCarrier.filter((p) => p.deferredProxy && !p.ccr) : [];
+    const keptRefs = new Set(keptDeferred.map((p) => p.ref));
+    if (keptDeferred.length > 0) {
+        loggerLog("warn", `[ccr] keeping ${keptDeferred.length} deferred proxy retrieval(s) queued for retry (${reason}): ${keptDeferred.map((p) => p.ref).join(", ")}`);
+    }
+    const droppedCarrier = inCarrier.filter((p) => !keptRefs.has(p.ref));
+    session.pendingRetrievals = carrier.filter((p) => !reqSet.has(p.ref) || keptRefs.has(p.ref));
     session.metadata.ccrUndelivered = ledger.filter((e) => !reqSet.has(e.ref));
-    // Plain carriers (#1207 range restore) lose on failure exactly as before — silently removed.
-    // Only CCR acks get the observable loss (log + counter + corrective note).
-    const ccrRefs = [...new Set([...inCarrier.filter((p) => p.ccr).map((p) => p.ref), ...inLedger.map((e) => e.ref)])];
-    if (ccrRefs.length === 0) return;
-    const tok = inCarrier.filter((p) => p.ccr).reduce((s, p) => s + p.tokens, 0);
-    session.stats.retrieveDropped = (session.stats.retrieveDropped ?? 0) + ccrRefs.length;
-    loggerLog("warn", `[ccr] ${ccrRefs.length} retrieval(s) not delivered (${reason}): ${ccrRefs.join(", ")}${tok ? ` (${tok} tok)` : ""}`);
-    bufferDropNote(session, ccrRefs, reason);
+    // Plain carriers (#1207 range restore without deferredProxy) lose on failure silently as before.
+    // CCR acks AND non-retryable/expired deferredProxy items get observable loss (log + counter + corrective note).
+    const observableRefs = [
+        ...new Set([
+            ...droppedCarrier.filter((p) => p.ccr || p.deferredProxy).map((p) => p.ref),
+            ...inLedger.map((e) => e.ref),
+        ]),
+    ];
+    if (observableRefs.length === 0) return;
+    const tok = droppedCarrier.filter((p) => p.ccr || p.deferredProxy).reduce((s, p) => s + p.tokens, 0);
+    session.stats.retrieveDropped = (session.stats.retrieveDropped ?? 0) + observableRefs.length;
+    loggerLog("warn", `[ccr] ${observableRefs.length} retrieval(s) not delivered (${reason}): ${observableRefs.join(", ")}${tok ? ` (${tok} tok)` : ""}`);
+    bufferDropNote(session, observableRefs, reason);
 }
 
 /** Loud TTL expiry: drop items still waiting for a qualifying request past the
@@ -378,7 +401,7 @@ export function dropRetrievals(session: Session, refs: Iterable<string>, reason:
 export function pruneExpiredRetrievals(session: Session, now = Date.now()): void {
     const ttl = retrievalTtlMs();
     if (ttl <= 0) return;
-    const expired = carrierOf(session).filter((p) => p.ccr && now - p.queuedAt > ttl).map((p) => p.ref);
+    const expired = carrierOf(session).filter((p) => (p.ccr || p.deferredProxy) && now - p.queuedAt > ttl).map((p) => p.ref);
     if (expired.length > 0) dropRetrievals(session, expired, `still queued after ${ttl}ms without a delivery request`);
 }
 

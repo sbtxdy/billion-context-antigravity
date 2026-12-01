@@ -38,6 +38,8 @@
   - 校验：`billion-context-patched/kernel/tests/issue7913-gemini-unsigned-sibling.test.ts` → `groups signed + unsigned parallel calls with their results as one atomic turn`、`withdraws the whole turn when the signed half folds and the unsigned sibling stays visible`；`billion-context-patched/tests/wire-contract.test.ts` → `WC-018 validates user-side part order on the Google wire (plain text before functionResponse)`、`WC-027 validates that a signing conversation never leads a model content with an unsigned functionCall`
 - **AC-7 路由配置解析、后缀窗口归一化与流式异常/失控保护**：路由表按 `{ url: { models } }` 解析；推理后缀剥离回退基础窗口；中途 Google 报错不丢已生成内容；失控枚举被拦截且正常短文不误判。
   - 校验：`billion-context-patched/tests/routing.test.ts` → `providers map is parsed as { url: { models } }`；`billion-context-patched/tests/issue-393-registry-window.test.ts` → `#393: modelVariants strips inference suffixes (original first)`、`#393: bundledSnapshotLookup resolves the -thinking variant to the base model's window`；`billion-context-patched/tests/google-stream-errors.test.ts` → `#6629: text and reported usage survive a later Google error`；`billion-context-patched/tests/runaway-guard.test.ts` → `instance-A shape (265 monotonic tokens=0 tags) trips as acp-enumeration`、`legit short message (<=11 scattered tags, varied tokens) does NOT trip`
+- **AC-8 压缩内循环系统提示分段对齐与 `v1internal` 解包取证**：Round 2+ 内部重发完整保留 Round 1 `systemInstruction.parts` 分段结构（含多段客户端系统提示与多段代理系统指令），保持字节级前缀一致；内循环的请求体取证、连续性自检与生成参数指纹均对 `v1internal` 内层 `request` 解包后记录，与 Round 1 同口径对齐。
+  - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-1: v1internal Round 2 re-request keeps systemInstruction byte-identical to Round 1 and records unwrapped forensics`
 
 ## 5. 明确不做什么（Non-Goals）
 

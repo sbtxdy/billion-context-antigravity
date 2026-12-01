@@ -1,11 +1,11 @@
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
-import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
+import { activeBlockCoveredIds, activeSanctionedRewriteIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { type CompressionCore, type Config, type CoreMessage, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
+import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
 import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../cache-ledger.js";
@@ -15,7 +15,7 @@ import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } 
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { blockOpsEnabled } from "../acp-block-ops.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
-import { normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
+import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { type ProxyOptions } from "../config.js";
@@ -35,7 +35,7 @@ import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, withSessionLock, type Session } from "../session.js";
-import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals, retrieveToolName } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals, retrieveToolName } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
@@ -860,7 +860,7 @@ async function forwardCaptured(
         // #3803: the generation-parameter fingerprint rides the SAME full parse as the message count —
         // it is extracted from sentParsed (the complete object), never from the capped body head, so a
         // trailing-field flip is seen even when the body exceeds SEAM_BODY_CAP.
-        noteForwardedBody(prepared.session, sentBody, Array.isArray(sentArr) ? (sentArr as unknown[]).length : null, credentialFingerprint(headers), generationParamFp(sentParsed));
+        noteForwardedBody(prepared.session, sentBody, Array.isArray(sentArr) ? (sentArr as unknown[]).length : null, credentialFingerprint(headers), generationParamFp(sentParsed), sentParsed);
         // #3023: the client's own resent view — the protocol conversion of the
         // inbound bytes BEFORE processTurn folded/replaced anything, captured
         // with the exact same pairing semantics so detectSeam can attribute a
@@ -881,6 +881,11 @@ async function forwardCaptured(
             : undefined;
         // #564/#2627: keep the proven marker indexes with the body just noted, so a
         // compress-loop round re-sending these markers judges them as bili's own.
+        const sanctionedRewrittenIds = activeSanctionedRewriteIds(prepared.session.metadata);
+        const sanctionedTailTexts =
+            prepared.sanctionedTailTexts && prepared.sanctionedTailTexts.length > 0
+                ? new Set(prepared.sanctionedTailTexts.map((t) => t.trim()).filter(Boolean))
+                : undefined;
         const ownedSeparatorCores = maybeRunInvariantJudge({
             parsed: sentParsed,
             originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
@@ -889,6 +894,8 @@ async function forwardCaptured(
             sessionId: prepared.session.id,
             ...(renderTailStart !== undefined ? { renderTailStart } : {}),
             coveredIds: activeBlockCoveredIds(prepared.session.state),
+            ...(sanctionedRewrittenIds ? { sanctionedRewrittenIds } : {}),
+            ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
         });
         const sentSlot = lastForwardedBody(prepared.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
@@ -1559,7 +1566,7 @@ async function forwardCaptured(
             const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
             const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
             const adapter = pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
-            const refreshFolded = async (current: CoreMessage[]): Promise<CoreMessage[]> => {
+            const refreshFolded = async (current: CoreMessage[], refreshOpts?: { foldCommitted?: boolean }): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
                     const turn = core.processTurn({
                         messages: prepared.originalMessages,
@@ -1573,7 +1580,7 @@ async function forwardCaptured(
                     adoptContentStore(prepared.session, turn.contentStore);
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
-                    let out = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
+                    let out = stripKernelSummaries(viewed as BiliMessage[], turn.state) as BiliMessage[];
                     if (prepared.protocol === "google") {
                         const resolvedLoopCfg = loopConfig as ResolvedKernelConfig;
                         if (resolvedLoopCfg.ingestClean?.enabled === true && prepared.session.metadata.ingestClean) {
@@ -1586,9 +1593,55 @@ async function forwardCaptured(
                                 }).messages;
                             }
                         }
-                        if (resolvedLoopCfg.batchPrune?.enabled === true && prepared.session.metadata.batchPrune) {
+                        if (resolvedLoopCfg.batchPrune?.enabled === true) {
                             const bpLedger = normalizeBatchPruneLedger(prepared.session.metadata.batchPrune);
-                            if (Object.keys(bpLedger.committed).length > 0) {
+                            if (refreshOpts?.foldCommitted === true) {
+                                // Piggyback pending lossless batch-prune candidates (dedup-read,
+                                // purge-error-input, shed-old-media) onto the just-committed fold
+                                // so they ride the single fold cache-break for free without double-
+                                // advancing turnCounter within the same client turn.
+                                const recoverableRefs = prepared.session.incomingImageIndex
+                                    ? new Set(prepared.session.incomingImageIndex.keys())
+                                    : new Set<string>();
+                                const cachedPrefix =
+                                    usageGradeInputBaseline(prepared.session) ||
+                                    effectiveTokenCount(prepared.session, out).tokens;
+                                const bpRes = applyBatchPrunePass(out, {
+                                    config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0 },
+                                    ledger: bpLedger,
+                                    foldJustCommitted: true,
+                                    advanceTurn: false,
+                                    cachedPrefixTokens: cachedPrefix,
+                                    priceProfile: prepared.session.metadata.cachePriceProfile as PriceProfile | undefined,
+                                    recoverableRefs,
+                                    refByRawId: prepared.session.state.messageRefs.byRaw,
+                                    nowMs: Date.now(),
+                                    contentStore: contentStoreOf(prepared.session),
+                                    retrieveToolName: retrieveToolName(prepared.session),
+                                    allowCcrArchive: ccrEnabled(prepared.session),
+                                    excludeTools: resolvedLoopCfg.ccr?.excludeTools,
+                                    ccrPreview: resolvedLoopCfg.ccr
+                                        ? {
+                                              maxHeadChars: resolvedLoopCfg.ccr.maxHeadChars,
+                                              maxPreviewChars: resolvedLoopCfg.ccr.maxPreviewChars,
+                                              maxPreviewLines: resolvedLoopCfg.ccr.maxPreviewLines,
+                                          }
+                                        : undefined,
+                                });
+                                out = bpRes.messages;
+                                if (bpRes.committedNow > 0 || prepared.session.metadata.batchPrune !== undefined) {
+                                    prepared.session.metadata.batchPrune = bpRes.ledger;
+                                }
+                                if (bpRes.contentStoreChanged && bpRes.contentStore) {
+                                    adoptContentStore(prepared.session, bpRes.contentStore);
+                                }
+                                if (bpRes.committedNow > 0 || bpRes.contentStoreChanged) {
+                                    markDirty(prepared.session);
+                                }
+                                if (bpRes.committedNow > 0) {
+                                    log("info", `[${prepared.session.id}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}, in-loop), replayed ${bpRes.replayedCount}`);
+                                }
+                            } else if (Object.keys(bpLedger.committed).length > 0) {
                                 out = replayBatchPruneCommitted(out, bpLedger, {
                                     refByRawId: prepared.session.state.messageRefs.byRaw,
                                     contentStore: contentStoreOf(prepared.session),
@@ -1598,14 +1651,26 @@ async function forwardCaptured(
                             }
                         }
                     }
+                    // Preserve ephemeral Round-1 tail injections (deferred retrievals +
+                    // corrective notes) right before in-loop records so an in-turn compress
+                    // or absorb never strips just-delivered content/images from Round 2.
+                    out = [
+                        ...out,
+                        ...(prepared.attachedTailMessages ?? []),
+                        ...(records as BiliMessage[]),
+                    ];
                     return prepared.dropReasoning ? prepared.dropReasoning(out) : out;
                 });
             };
             const loopDumpDir = opts.dumpSse;
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+            const baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            const loopMessages = prepared.attachedTailMessages && prepared.attachedTailMessages.length > 0
+                ? [...baseLoopMessages, ...prepared.attachedTailMessages]
+                : baseLoopMessages;
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,

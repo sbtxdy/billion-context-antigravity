@@ -39,6 +39,8 @@
   - 校验：在 `billion-context-patched/` 运行 `npm run bench -- --assert`
 - **AC-7 常规去重策略独立边界单测**：`dedupReads`、`purgeErrorInputs`、`shedOldMedia` 在混合历史与边界长度下的专项单测。
   - 校验：`[待补测试]`（当前主要随压测场景与主链路间接地验证，尚缺三项子开关的独立单元测试）
+- **AC-8 热缓存 Emergency Snip 经济门槛、冷却防抖与循环内压缩顺风车**：非硬危急水位（`< 92%`）且热缓存状态下，Emergency Snip 执行前先预规划总省量，须满足前缀比例底线（`>= 5%` 已缓存前缀）与冷却间隔（`minCooldownTurns`，突破冷却需显著大额省量）才允许放行，并持久化 `lastSnipTurn` 防止连环破缓存；同轮循环内 `compress` 成功折叠后通过 `refreshFolded` 顺风车提交待落地的 `dedup-read`/`purge-error-input`/`shed-old-media`（不重复递增 `turnCounter`），仅借单次折叠断层零额外缓存代价完成瘦身。
+  - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-3a: emergency-snip refuses unprofitable hot-cache break (e356fcd3 replay), enforces cooldown, and allows hard-cliff rescue`、`AC-3b: in-loop compress refreshes view and commits pending dedup-read via fold-piggyback`、`P0 #2 & P1 #5/#7: deferredProxy retry/drop observability, pre-upgrade batchPrune baseline, and reachesTarget floor`
 
 ## 5. 明确不做什么（Non-Goals）
 

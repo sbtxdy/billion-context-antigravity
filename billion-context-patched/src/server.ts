@@ -1874,10 +1874,19 @@ export type Prepared = {
      *  so a wire without this field would rebuild against `undefined`. */
     model?: string;
     /** Google wire: the client's own `systemInstruction` text (the kernel hoists
-     *  it out of the fold space) and the path-derived model. Both are needed to
-     *  rebuild `systemInstruction` and to synthesize chunks on every compress
-     *  loop round. */
-    google?: { system?: string; model?: string };
+     *  it out of the fold space), the path-derived model, and the exact Round-1
+     *  systemInstruction part list so Round 2+ re-requests preserve byte parity. */
+    google?: { system?: string; model?: string; systemParts?: string[] };
+    /** Producer-proven texts injected at the trailing Google user turn
+     *  (nudge / sysNotes / deferred retrievals) so invariant-judge never
+     *  false-positives when normalizeGoogleUserPartOrder places text before
+     *  functionResponse. */
+    sanctionedTailTexts?: string[];
+    /** Ephemeral user-side tail messages (deferred retrievals + corrective
+     *  drop notes) attached to Round 1 on the Google wire; preserved into
+     *  in-loop Round 2+ re-requests and refreshFolded so an in-turn compress/
+     *  absorb never strips the retrieved content or images from Round 2. */
+    attachedTailMessages?: BiliMessage[];
     /** #1085: stable-system-anchor update notes for this turn — re-injected
      *  as trailing user messages so compress-loop rounds see the same
      *  updated-instructions context the main request did. */

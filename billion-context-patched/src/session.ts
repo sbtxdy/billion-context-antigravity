@@ -318,6 +318,12 @@ export type PendingRetrieval = {
     injection: CoreMessage;
     /** CCR acp_retrieve riders carry the delivery ledger/TTL/counters; other ephemeral carriers (e.g. range restore #1207) only ride along and are removed at the delivery outcome. */
     ccr?: boolean;
+    /** Deferred proxy-loop result queued when real tool calls rode in parallel
+     *  (`realCalls > 0`): preserved across retryable upstream failures (429/5xx/
+     *  network/circuit-open) and surfaced via loud drop + corrective note on
+     *  non-retryable 4xx, eviction, or TTL expiry (without double-counting
+     *  retrieveDelivered on HTTP 2xx). */
+    deferredProxy?: boolean;
 };
 
 export type Session = {

@@ -20,13 +20,13 @@ export function pickAdapter(
     _anthropicSystem?: unknown,
     _openaiSystem?: string,
     absorbName?: string,
-    google?: { system?: string; model?: string },
+    google?: { system?: string; model?: string; systemParts?: string[] },
     systemNotes?: string[],
     _streamErrorShape?: "protocol" | "completion",
     _anthropicCacheMarks?: Map<string, { type: "ephemeral" }>,
     _anthropicClientCacheControls?: Map<string, unknown>,
     _absorbArmed?: boolean,
 ): CompressLoopAdapter {
-    if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, systemNotes);
+    if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, systemNotes, google?.systemParts);
     throw new Error(`[acp-loop] unsupported protocol (Antigravity Google-only build): ${protocol}`);
 }

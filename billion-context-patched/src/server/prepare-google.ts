@@ -17,14 +17,14 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
@@ -101,7 +101,12 @@ export async function prepareGoogle(
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     const inboundMessageCount = Array.isArray(parsed.contents) ? parsed.contents.length : 1;
     let googleClientSystem = "";
+    let googleSystemParts: string[] | undefined;
     let sysNotes: string[] = [];
+    let attachedRetrievals: PendingRetrieval[] | undefined;
+    let attachedRetrievalNoteIds: string[] | undefined;
+    const sanctionedTailTexts: string[] = [];
+    const attachedTailMessages: BiliMessage[] = [];
     let googleOutboundSystem: string | undefined;
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
@@ -371,7 +376,10 @@ export async function prepareGoogle(
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
                 foldJustCommitted: foldCoveredBefore !== null,
-                cachedPrefixTokens: session.stats.lastInputTokens ?? tokenCount,
+                cachedPrefixTokens:
+                    session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0
+                        ? session.stats.lastInputTokens
+                        : tokenCount,
                 priceProfile: session.metadata.cachePriceProfile as PriceProfile | undefined,
                 recoverableRefs,
                 refByRawId: session.state.messageRefs.byRaw,
@@ -445,12 +453,88 @@ export async function prepareGoogle(
         // original `systemInstruction` object then rides through byte-identical
         // instead of being re-serialized into a new shape.
         const extraSystemParts = sysParts.slice(googleClientSystem ? 1 : 0);
-        systemInstruction = extraSystemParts.length > 0 ? { parts: sysParts.map((text) => ({ text })) } : parsed.systemInstruction;
+        if (extraSystemParts.length > 0) {
+            googleSystemParts = sysParts.slice();
+            systemInstruction = { parts: sysParts.map((text) => ({ text })) };
+        } else {
+            const parsedSys = parsed.systemInstruction as { parts?: Array<{ text?: unknown }> } | undefined;
+            if (Array.isArray(parsedSys?.parts) && parsedSys.parts.length > 0 && parsedSys.parts.every((p) => typeof p?.text === "string")) {
+                googleSystemParts = parsedSys.parts.map((p) => p.text as string);
+            } else {
+                googleSystemParts = undefined;
+            }
+            systemInstruction = parsed.systemInstruction;
+        }
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session));
         }
+        const appendSanctionedTail = (text: string): void => {
+            sanctionedTailTexts.push(text);
+            rebuiltContents = appendGoogleNudge(rebuiltContents, text, model);
+        };
         if (sysNotes.length > 0) {
-            rebuiltContents = appendGoogleNudge(rebuiltContents, sysNotes.join("\n\n---\n\n"), model);
+            appendSanctionedTail(sysNotes.join("\n\n---\n\n"));
+        }
+        if (!isTitleGen) {
+            pruneExpiredRetrievals(session);
+            const pending = snapshotPendingRetrievals(session);
+            if (pending.length > 0) {
+                attachedRetrievals = pending;
+                for (let idx = 0; idx < pending.length; idx++) {
+                    const item = pending[idx]!;
+                    const inj = item.injection as BiliMessage;
+                    const text = typeof inj.text === "string" ? inj.text : "";
+                    const imgData = typeof inj.imageBase64 === "string" && inj.imageBase64.length > 0 ? inj.imageBase64 : undefined;
+                    if (text.length > 0) {
+                        appendSanctionedTail(text);
+                    }
+                    if (imgData !== undefined) {
+                        const imgPart = {
+                            inlineData: {
+                                mimeType: inj.imageMediaType ?? "image/png",
+                                data: imgData,
+                            },
+                        };
+                        const last = rebuiltContents[rebuiltContents.length - 1];
+                        if (last && (last.role ?? "user") !== "model") {
+                            const parts = Array.isArray(last.parts) ? last.parts : [];
+                            rebuiltContents = [
+                                ...rebuiltContents.slice(0, -1),
+                                { ...last, parts: normalizeGoogleUserPartOrder([...parts, imgPart], { model }) },
+                            ];
+                        } else {
+                            rebuiltContents = [...rebuiltContents, { role: "user", parts: [imgPart] }];
+                        }
+                    }
+                    if (text.length > 0 || imgData !== undefined) {
+                        attachedTailMessages.push({
+                            id: `acp_tail_ret_${idx}`,
+                            role: "user",
+                            contentType: "text",
+                            text,
+                            ...(imgData !== undefined
+                                ? {
+                                      imageBase64: imgData,
+                                      imageMediaType: inj.imageMediaType ?? "image/png",
+                                  }
+                                : {}),
+                        });
+                    }
+                }
+                log("info", `[${sessionId}] [ccr] attached ${pending.length} deferred retrieval(s) to trailing user turn`);
+            }
+            const dropNotes = snapshotRetrievalNotes(session);
+            const renderedNotes = renderRetrievalNotes(dropNotes);
+            if (renderedNotes) {
+                attachedRetrievalNoteIds = dropNotes.map((n) => n.id);
+                appendSanctionedTail(renderedNotes);
+                attachedTailMessages.push({
+                    id: "acp_tail_drop_notes",
+                    role: "user",
+                    contentType: "text",
+                    text: renderedNotes,
+                });
+            }
         }
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
@@ -463,7 +547,7 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers), model);
+                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -479,7 +563,7 @@ export async function prepareGoogle(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, false), visibilityMarkers), model);
+                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, false), visibilityMarkers));
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -495,7 +579,7 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers), model);
+                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -537,7 +621,7 @@ export async function prepareGoogle(
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

@@ -38,6 +38,8 @@
   - 校验：`billion-context-patched/kernel/tests/prompts.test.ts` → `defaultPrompts mirrors the verbatim rule constants`、`languagePreservation: true appends the rule to all canonical rules (#493)`；`billion-context-patched/kernel/tests/rules.test.ts` → `addRule deduplicates identical content and points at the existing id`、`addRule enforces the count cap`
 - **AC-7 锚点槽位增量摘要与自压缩触发准绳开关**：`anchoredSummary` 与 `selfCompactRubric` 启用/关闭时分别按配置注入或省略对应压缩指导段。
   - 校验：`[待补测试]`（`kernel/src/compression-rules.ts` 与 `kernel/src/prompts.ts` 中这两个新增开关尚无专门单元测试）
+- **AC-8 并发真实工具与代理检索结果的下一轮可靠投递**：单轮模型同时发起真实工具调用与 `acp_retrieve`/`search_context`/`decompress`/`acp_read_original_image` 等代理工具调用时，代理不丢弃待投递正文与原图，而是延迟并按 Google `WC-018` 顺序挂载到下一轮尾部用户消息；若下一轮 Round 1 紧接着触发 `compress`/`absorb` 重渲染仍完整保留；可重试上游故障（`429`/`5xx`/断网/熔断）保队待重试，不可重试 `4xx`/超 TTL/满队驱逐则记录告警、递增丢弃计数并生成纠错提示。
+  - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-2: parallel real tool + acp_retrieve defers retrieved content to next turn with WC-018 order and zero invariant-judge warnings`、`P0 #1: deferred retrieval survives Turn 2 in-loop compress + refreshFolded into Round 2`、`P0 #2 & P1 #5/#7: deferredProxy retry/drop observability, pre-upgrade batchPrune baseline, and reachesTarget floor`
 
 ## 5. 明确不做什么（Non-Goals）
 

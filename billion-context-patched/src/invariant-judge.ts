@@ -161,6 +161,26 @@ interface JudgeOptions {
   // when the exit actually carries fold evidence (anchor or success receipt);
   // zero carriers + missing covered cells is the anomaly that must stay red.
   coveredIds?: ReadonlySet<string>;
+  /** Producer-proven message ids deterministically transformed by ingestClean
+   *  or batchPrune ledgers (role/contentType/toolCallId must still match). */
+  sanctionedRewrittenIds?: ReadonlySet<string>;
+  /** Producer-proven normalized texts injected at the trailing Google user turn
+   *  (nudge / sysNotes / deferred retrievals) so normalizeGoogleUserPartOrder
+   *  placing text before functionResponse never false-positives mid-insertion. */
+  sanctionedTailTexts?: ReadonlySet<string>;
+}
+
+const BILI_RESIZED_LINE_RE = /^\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+KB\), original \d+×\d+ \(\d+KB\)/;
+const BILI_RESIZED_SUFFIX_RE = /(?:\n\n|\n)?\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+KB\), original \d+×\d+ \(\d+KB\)[^\n]*/g;
+
+function isRescaleNote(m: CoreMessage): boolean {
+  if (m.role !== "user" || m.contentType !== "text") return false;
+  const lines = (m.text ?? "").trim().split("\n").map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => BILI_RESIZED_LINE_RE.test(l));
+}
+
+function normRawText(raw: string): string {
+  return normalizeEchoArtifacts(raw.replace(RENDER_TAG_RE, "").replace(BILI_RESIZED_SUFFIX_RE, "")).trim();
 }
 
 function normText(m: CoreMessage): string {
@@ -170,7 +190,7 @@ function normText(m: CoreMessage): string {
   // #1634, dead ref-close #2862 …) so an echo shape one side legitimately
   // removed can never read as a mid-history rewrite. RENDER_TAG_RE stays as
   // a belt for the kernel's canonical render form.
-  return normalizeEchoArtifacts((m.text ?? "").replace(RENDER_TAG_RE, "")).trim();
+  return normRawText(m.text ?? "");
 }
 
 function isReasoning(m: CoreMessage): boolean {
@@ -369,13 +389,41 @@ function isSanctionedCompressTwin(a: CoreMessage, b: CoreMessage): boolean {
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
-function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
+function stableEqual(
+  a: CoreMessage,
+  b: CoreMessage,
+  sanctionedRewrittenIds?: ReadonlySet<string>,
+): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName) && isSanctionedCompressTwin(a, b)) return true; // #4401/#5866
-  return normText(a) === normText(b);
+  if (normText(a) === normText(b)) return true;
+  // Producer-proven local transform (ingestClean / batchPrune ledger): the
+  // exact inbound id was deterministically cleaned/pruned while preserving
+  // role, contentType, and toolName. Note: Gemini functionCalls without wire
+  // ids synthesize toolCallId === id from arg hashes, so purge-error-input
+  // changes that synthetic id — only veto on EXPLICIT wire toolCallId mismatch.
+  // Also enforce minimal non-empty output integrity so empty/wiped corruption
+  // never slips through silently.
+  if (
+    sanctionedRewrittenIds !== undefined &&
+    sanctionedRewrittenIds.has(a.id) &&
+    (!a.toolName || !b.toolName || a.toolName === b.toolName)
+  ) {
+    const explicitIdA = Boolean(a.toolCallId && a.toolCallId !== a.id);
+    const explicitIdB = Boolean(b.toolCallId && b.toolCallId !== b.id);
+    if (!explicitIdA || !explicitIdB || a.toolCallId === b.toolCallId) {
+      const bNorm = normText(b);
+      const bMedia = (b as { imagePart?: boolean; imageBase64?: string }).imagePart === true
+        || typeof (b as { imageBase64?: string }).imageBase64 === "string";
+      if (bMedia || bNorm.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Lockstep with isMcpBiliCompress (src/config.ts, #2970/#3222): canonical bare
@@ -529,6 +577,16 @@ export function judgeInboundOutbound(
   // shadow's job (outbound-vs-previous-outbound), not this inbound-vs-outbound.
   const rts = opts.renderTailStart;
   const renderLane = typeof rts === "number" && Number.isFinite(rts) && rts >= 0;
+  const sanctionedRewrittenIds = opts?.sanctionedRewrittenIds;
+  const normalizedSanctionedTails =
+    opts?.sanctionedTailTexts && opts.sanctionedTailTexts.size > 0
+      ? new Set([...opts.sanctionedTailTexts].map(normRawText).filter(Boolean))
+      : undefined;
+  const isSanctionedTailMsg = (m: CoreMessage): boolean =>
+    normalizedSanctionedTails !== undefined &&
+    m.role === "user" &&
+    m.contentType === "text" &&
+    normalizedSanctionedTails.has(normText(m));
 
   let j = 0;
   if (renderLane) {
@@ -553,7 +611,7 @@ export function judgeInboundOutbound(
       for (let k = j; k < exit.length; k++) {
         const x = exit[k];
         if (isReasoning(x)) continue;
-        if (!eCarrier && isCarrier(x)) continue;
+        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x))) continue;
         if (ownedSep !== undefined && ownedSep.has(k)) continue;
         // #564/#2627: exact equality is fidelity evidence on its own — it says
         // "this client element is still here, byte for byte" and never that bili
@@ -561,7 +619,7 @@ export function judgeInboundOutbound(
         // opaque rewrite that lost producer proof must not hide an UNCHANGED
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
-        if (stableEqual(e, x)) { found = k; break; }
+        if (stableEqual(e, x, sanctionedRewrittenIds)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
@@ -577,7 +635,7 @@ export function judgeInboundOutbound(
       if (located) {
         for (let k = j; k < found; k++) {
           const x = exit[k];
-          if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+          if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isProvenOrUnattributableSeparator(k)) continue;
           violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before tail inbound[${i}]: ${fp(x)}` });
         }
       }
@@ -610,13 +668,13 @@ export function judgeInboundOutbound(
       for (let k = j; k < freezeEnd; k++) {
         const x = exit[k];
         if (isReasoning(x)) continue;
-        if (!eCarrier && isCarrier(x)) continue;
+        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x))) continue;
         if (ownedSep !== undefined && ownedSep.has(k)) continue;
         // #564/#2627 (see the render-tail scan): byte equality first — an
         // unchanged client element is fidelity evidence even when producer
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
-        if (stableEqual(e, x)) { found = k; break; }
+        if (stableEqual(e, x, sanctionedRewrittenIds)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;
@@ -643,19 +701,24 @@ export function judgeInboundOutbound(
 
       for (let k = j; k < found; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isProvenOrUnattributableSeparator(k)) continue;
         violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before inbound[${i}]: ${fp(x)}` });
       }
       matched++;
       j = found + 1;
     }
 
-    // Carrier pinning (I2): a non-carrier element sitting before the fold carrier
-    // that exceeds the matched frozen prefix means the anchor drifted.
-    if (folded && sumIdx > matched) {
-      for (let k = matched; k < sumIdx; k++) {
+    // Carrier pinning (I2): a non-carrier element sitting between the last
+    // matched exit cursor `j` and the fold carrier `sumIdx` means the anchor
+    // drifted. Use exit index `j` (NOT non-reasoning count `matched`): whenever
+    // reasoning parts sit in the frozen prefix, `j > matched`, so starting at
+    // `matched` re-inspected already-matched messages and false-positived.
+    // Deliberately do NOT exempt `isSanctionedTailMsg` before `sumIdx`: tail
+    // injections belong at the trailing user turn, never ahead of a fold carrier.
+    if (folded && sumIdx > j) {
+      for (let k = j; k < sumIdx; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isProvenOrUnattributableSeparator(k)) continue;
         violations.push({ kind: "carrier-drift", index: -1, detail: `element before fold carrier at outbound[${k}]: ${fp(x)}` });
         break;
       }
@@ -733,6 +796,27 @@ interface InvariantJudgeInput {
   separatorOwnershipUnknown?: boolean;
   /** #4401: active-block coverage from host state (see JudgeOptions.coveredIds). */
   coveredIds?: ReadonlySet<string>;
+  /** Producer-proven message ids deterministically transformed by ingestClean / batchPrune. */
+  sanctionedRewrittenIds?: ReadonlySet<string>;
+  /** Producer-proven trailing Google user texts (nudge / sysNotes / deferred retrievals). */
+  sanctionedTailTexts?: ReadonlySet<string>;
+}
+
+/** Collect producer-proven message ids committed in ingestClean and batchPrune ledgers. */
+export function activeSanctionedRewriteIds(metadata: Record<string, unknown> | undefined): Set<string> | undefined {
+  if (!metadata || typeof metadata !== "object") return undefined;
+  let set: Set<string> | undefined;
+  const addKeys = (obj: unknown): void => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    for (const id of Object.keys(obj as Record<string, unknown>)) {
+      if (id.length > 0) (set ??= new Set()).add(id);
+    }
+  };
+  const ingest = metadata.ingestClean as { cleanedById?: unknown } | undefined;
+  addKeys(ingest?.cleanedById);
+  const bp = metadata.batchPrune as { committed?: unknown } | undefined;
+  addKeys(bp?.committed);
+  return set;
 }
 
 // Host-state side of #4401: the ids an ACTIVE fold block covers. These are the
@@ -825,6 +909,8 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
       renderTailStart: input.renderTailStart,
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
+      ...(input.sanctionedRewrittenIds !== undefined ? { sanctionedRewrittenIds: input.sanctionedRewrittenIds } : {}),
+      ...(input.sanctionedTailTexts !== undefined ? { sanctionedTailTexts: input.sanctionedTailTexts } : {}),
     });
     (sink ?? defaultSink(input.sessionId, "main"))({ ...v, lane: "main" });
     return undefined;
