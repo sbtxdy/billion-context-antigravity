@@ -47,11 +47,6 @@ const ALLOWED_EXTERNALS = [
         kinds: ["dynamic"],
         reason: "#3516 optional image-rescale dependency — loaded at first use (src/image-rescale.ts) and degrades to pass-through when absent; a static form would crash thin installs at module load",
     },
-    {
-        spec: "mysql2/promise",
-        kinds: ["dynamic"],
-        reason: "#4008 storage driver — loaded at openBackend(\"mysql\") time only (src/storage/backend.ts); a static form crashes thin installs at module load even when sqlite is selected",
-    },
 ];
 
 // Import forms, each capturing the bare specifier. Static forms first; the

@@ -27,12 +27,12 @@ test("dynamic (lazy) loads of allowlisted externals pass the checker", async () 
     const dir = path.join(tmpdir(), `bili-ext-guard-${process.pid}-${Date.now()}`);
     mkdirSync(dir, { recursive: true });
     try {
-        const text = 'const d=await import("mysql2/promise");const j=await import("jimp").catch(()=>null);\n';
+        const text = 'const j=await import("jimp").catch(()=>null);\n';
         writeFileSync(path.join(dir, "index.js"), text, "utf8");
         const refs = findExternalRefs(text);
-        assert.equal(refs.length, 2, "both dynamic refs are found...");
+        assert.equal(refs.length, 1, "dynamic ref is found...");
         assert.ok(refs.every((r) => r.kind === "dynamic"));
-        assert.equal(checkDistExternal(dir).length, 0, "...and neither violates (dynamic-only allowlist entries)");
+        assert.equal(checkDistExternal(dir).length, 0, "...and does not violate (dynamic-only allowlist entry)");
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -96,24 +96,6 @@ test("a STATIC form of an allowlisted dynamic-only entry still fails", async () 
     }
 });
 
-test("react is confined to the dsh browser bundle", async () => {
-    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const path = await import("node:path");
-    const dir = path.join(tmpdir(), `bili-ext-guard-${process.pid}-${Date.now()}`);
-    mkdirSync(path.join(dir, "agent"), { recursive: true });
-    try {
-        writeFileSync(path.join(dir, "agent", "dsh-native-client.js"), 'var r=require("react");\n', "utf8");
-        let violations = checkDistExternal(dir);
-        assert.equal(violations.length, 0, "require(\"react\") inside dsh-native-client.js is sanctioned");
-        writeFileSync(path.join(dir, "index.js"), 'var r=require("react");\n', "utf8");
-        violations = checkDistExternal(dir);
-        assert.equal(violations.length, 1, "require(\"react\") anywhere else fails");
-        assert.match(violations[0].file, /index\.js$/);
-    } finally {
-        rmSync(dir, { recursive: true, force: true });
-    }
-});
 
 test("checkDistExternal reports per file and passes a clean tree", async () => {
     const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");

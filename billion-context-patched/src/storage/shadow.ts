@@ -39,7 +39,7 @@ import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
-import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
+import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
@@ -581,33 +581,10 @@ export class UnifiedShadow {
         fileUnified?: string,
         fileWalLimit?: number,
         fileBackend?: string,
-        fileMysqlDsn?: string,
+        _fileMysqlDsn?: string,
         fileJsonWriter?: string,
     ): Promise<UnifiedShadow | null> {
-        const backendName = resolveBackendName(env, fileBackend);
-        if (backendName !== "mysql") return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
-        const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
-        const dsn = (env.BILI_MYSQL_DSN ?? fileMysqlDsn ?? "").trim();
-        if (!dsn) {
-            const msg = "[storage] storage.backend=mysql selected but no DSN is configured (BILI_MYSQL_DSN or storage.mysql.dsn) — REFUSING TO START; configure the DSN or unset storage.backend (see the CONFIGURATION storage section)";
-            loggerLog("error", msg);
-            recordSidecarOpenFailure("mysql backend selected without a DSN");
-            throw new Error(msg);
-        }
-        try {
-            const backend = await openBackend("mysql", dsn);
-            await backend.init?.();
-            const shadow = new UnifiedShadow(mode, null, legacyLoad ?? (() => null), backend);
-            recordSidecarInstance(shadow);
-            loggerLog("info", `[storage] unified ${mode === "full" ? "FULL" : "shadow"} mode on the MYSQL backend (dsn host ${dsn.replace(/:[^:@/]*@/, ":***@")}) — async shadow facade; JSON envelopes keep being written (writerOff is sqlite-only)`);
-            return shadow;
-        } catch (err) {
-            const errStr = String(err);
-            loggerLog("error", `[storage] mysql backend failed to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); fix the connection or unset storage.backend`);
-            recordSidecarOpenFailure(errStr);
-            throw err;
-        }
+        return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
     }
 
     /** #4942 test seam: build a shadow directly on an async backend without
