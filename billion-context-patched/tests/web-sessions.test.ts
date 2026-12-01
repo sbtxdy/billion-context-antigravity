@@ -1607,3 +1607,97 @@ withSessionsDir("session pages split top-level and child sessions", async () => 
     const top = await buildSessionPage({ kind: "top", pageSize: 20 });
     assert.deepEqual(top.sessions.map((s) => s.id), ["tree-parent"]);
 });
+
+test("dashboard overview renders cleanly against real renderPage() DOM IDs (no missing-element TypeError)", async () => {
+    const root = path.join(tmpdir(), `bili-web-ov-smoke-${process.pid}-${Date.now()}`);
+    mkdirSync(root, { recursive: true });
+    const biliConfig = path.join(root, "billion-context.json");
+    writeFileSync(biliConfig, '{"providers":{}}\n', "utf8");
+    const prevConfig = process.env.BILI_CONFIG_FILE;
+    const prevSessions = process.env.BILI_SESSIONS_DIR;
+    process.env.BILI_CONFIG_FILE = biliConfig;
+    process.env.BILI_SESSIONS_DIR = root;
+
+    const store = new SessionStore({ dir: root, debounceMs: 0, enabled: true });
+    await store.writeNow(makeSession("ov-smoke-1", { protocol: "google", label: "Smoke" }, { requests: 2, inputTokens: 4000, cachedTokens: 2000, contextTokens: 1500 }));
+    _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1:1",
+        routes: {},
+        proxy: "",
+        proxyMode: "direct",
+        proxySource: "direct",
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: { injectTool: true, injectNudge: true },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    if (!proxy.listening) await once(proxy, "listening");
+    const port = (proxy.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+        const page = await (await fetch(`${base}/__bili/`)).text();
+        const realIds = new Set<string>();
+        for (const m of page.matchAll(/id="([^"]+)"/g)) realIds.add(m[1]);
+        const els = new Map<string, DomEl>();
+        for (const id of realIds) els.set(id, makeDomStub("div"));
+        const documentStub = {
+            hidden: false,
+            body: makeDomStub("body"),
+            documentElement: makeDomStub("html"),
+            // Strict lookup: returns null for any ID absent from renderPage() HTML.
+            getElementById: (id: string) => els.get(id) ?? null,
+            createElement: (t: string) => makeDomStub(t),
+            createDocumentFragment: () => makeDomStub("fragment"),
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            addEventListener() { },
+            removeEventListener() { },
+            execCommand() { return true; },
+        };
+        const sandbox: Record<string, unknown> = {
+            console,
+            setTimeout, clearTimeout, clearInterval,
+            setInterval: () => 0,
+            fetch: (url: string, init?: unknown) => globalThis.fetch(new URL(url, base).toString(), init as RequestInit | undefined),
+            document: documentStub,
+            window: { addEventListener() { }, innerWidth: 1440, innerHeight: 900 },
+            location: { hash: "#/" },
+            navigator: { language: "zh-CN" },
+            localStorage: { getItem: () => null, setItem() { } },
+        };
+        vm.createContext(sandbox);
+        vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
+        await waitFor(
+            () => (els.get("recent-body")?.innerHTML ?? "").includes("ov-smoke-1"),
+            "overview recent-body must render session row without missing-element crash",
+        );
+        assert.ok((els.get("sys-version")?.textContent ?? "").length > 0, "sys-version populated");
+        assert.equal(els.get("toast-host")?.children.length ?? 0, 0, "no error toast emitted during overview load");
+    } finally {
+        if (prevConfig === undefined) delete process.env.BILI_CONFIG_FILE; else process.env.BILI_CONFIG_FILE = prevConfig;
+        if (prevSessions === undefined) delete process.env.BILI_SESSIONS_DIR; else process.env.BILI_SESSIONS_DIR = prevSessions;
+        await close(proxy);
+        _resetDiskCacheForTest();
+        rmrf(root);
+    }
+});

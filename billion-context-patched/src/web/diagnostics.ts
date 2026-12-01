@@ -66,11 +66,9 @@ const LOG_LINE_MAX_CHARS = 240;
 // primary diagnostic evidence for a `threw` episode); bound it so a pathological
 // message cannot outgrow the pasteable blob budget.
 const ATTRIBUTION_ERROR_MAX_CHARS = 500;
-const DSH_PROFILE_CAP = 8;
 // #4649: display budget for the observed-UA lines (the registry itself is
 // bounded tighter — 24 families × 8 UAs — so the blob stays pasteable).
 const OBSERVED_UA_LINES = 12;
-const DSH_REPORT_PACKAGES = ["@deepseek-ai/dsh", "@deepseek-ai/dsh-compaction-basic", "@deepseek-ai/dsh-web-app"] as const;
 
 function humanUptime(seconds: number): string {
     const h = Math.floor(seconds / 3600);
@@ -224,22 +222,7 @@ function conflictDiagnosticsLines(summary: ReturnType<typeof summarizeConflicts>
     return lines;
 }
 
-// #3611: the version truth for a plugin-lane host lives in each profile bundle,
-// not in any header bili receives. compaction-basic is listed because bili's
-// checkpoint-framing pin (#2432) targets its output bytes — a drift there is
-// the first suspect when native-compaction-inferred events appear; web-app
-// presence decides whether the #3354 load-time disable overlay applies.
-function dshPackageVersion(profileDir: string, pkg: string): string | undefined {
-    try {
-        const doc = JSON.parse(readFileSync(path.join(profileDir, "node_modules", ...pkg.split("/"), "package.json"), "utf8")) as { version?: unknown };
-        return typeof doc.version === "string" && doc.version.length > 0 ? doc.version : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-// #4649: the dsh profile bundles only carry the version truth for the dsh lane;
-// every OTHER client's version lives in its User-Agent, which bili sees on each
+// #4649: client version lives in its User-Agent, which bili sees on each
 // request. The registry (src/client-ua-registry.ts) keeps a bounded recent
 // sample; publish this so a non-dsh conflict report carries its own client
 // version instead of forcing `codex --version` round-trips (#4648). The values

@@ -73,7 +73,7 @@ function resolveSpec(fromFile, spec) {
     let p = path.resolve(root, path.dirname(fromFile), spec);
     if (!p.endsWith(".ts") && !p.endsWith(".js")) p += ".ts";
     if (p.endsWith(".js")) p = p.slice(0, -3) + ".ts";
-    const rel = path.relative(root, p);
+    const rel = path.relative(root, p).replace(/\\/g, "/");
     return SRC_FILES.includes(rel) ? rel : null;
 }
 

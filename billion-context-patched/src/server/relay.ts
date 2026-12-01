@@ -30,7 +30,7 @@ import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { pickAdapter, runCompressLoop } from "../loop/index.js";
-import { containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
+import { containsToolCallXmlFragment, createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
@@ -62,6 +62,133 @@ function extractModelFromBody(body: string | Buffer): string | undefined {
         return typeof parsed.model === "string" && parsed.model !== "" ? parsed.model : undefined;
     } catch {
         return undefined;
+    }
+}
+
+/** #460: strip echoed <acp> render tags from ordinary unsigned Google response text
+ *  parts without touching thought parts or thoughtSignature-bearing parts (#6842).
+ *  Handles both plain GenerateContentResponse and v1internal { response: ... } frames. */
+function stripGoogleResponseObj(obj: Record<string, unknown>, filterText: (s: string) => string): { changed: boolean; wrapped: boolean } {
+    const wrapped = Boolean(
+        obj.response &&
+        typeof obj.response === "object" &&
+        !Array.isArray(obj.response) &&
+        Array.isArray((obj.response as Record<string, unknown>).candidates),
+    );
+    const inner = wrapped ? (obj.response as Record<string, unknown>) : obj;
+    const candidates = inner.candidates;
+    if (!Array.isArray(candidates)) return { changed: false, wrapped };
+    let changed = false;
+    for (const cand of candidates) {
+        const parts = (cand as { content?: { parts?: unknown[] } })?.content?.parts;
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as Record<string, unknown>;
+            if (p.thought === true || p.thoughtSignature !== undefined || typeof p.text !== "string") continue;
+            const next = filterText(p.text);
+            if (next !== p.text) {
+                p.text = next;
+                changed = true;
+            }
+        }
+    }
+    return { changed, wrapped };
+}
+
+/** Lightweight #460 tag-echo stripper for non-rewriter Google turns (v1internal
+ *  continuation legs, sidePassthrough, or injectTool=false). Leaves untouched frames
+ *  byte-verbatim and never mutates session state or billing. */
+async function pipeGoogleWithTagStrip(
+    body: ReadableStream<Uint8Array>,
+    res: http.ServerResponse,
+    isStream: boolean,
+    logFn: (msg: string) => void,
+): Promise<void> {
+    if (!isStream) {
+        const raw = await readStreamToBuffer(body);
+        const text = raw.toString("utf8");
+        try {
+            const parsed = JSON.parse(text) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const { changed } = stripGoogleResponseObj(parsed as Record<string, unknown>, (s) => stripAcpTags(s));
+                if (changed) {
+                    logFn("[tag-echo] stripped echoed <acp> tag(s) from non-rewriter Google JSON response");
+                    if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(parsed));
+                    return;
+                }
+            }
+        } catch { /* non-JSON body — forward verbatim */ }
+        if (!res.writableEnded && !res.destroyed) res.end(raw);
+        return;
+    }
+    let droppedCount = 0;
+    const filter = createTagEchoFilter(() => { droppedCount++; });
+    const reader = body.getReader();
+    const decoder = new StringDecoder("utf8");
+    let buf = "";
+    let sawWrapped = false;
+    let lastChunk = "";
+    const writeOut = async (chunk: string) => {
+        if (!chunk || res.writableEnded || res.destroyed) return;
+        if (!res.write(chunk)) await awaitDrain(res);
+    };
+    const flushTail = async () => {
+        const rem = filter.flush();
+        if (!rem) return;
+        const inner = { candidates: [{ content: { role: "model", parts: [{ text: rem }] }, index: 0 }] };
+        await writeOut(`data: ${JSON.stringify(sawWrapped ? { response: inner } : inner)}\n\n`);
+    };
+    const processFrame = async (frame: string) => {
+        const lines = frame.split("\n");
+        const dataLines: string[] = [];
+        for (const l of lines) {
+            if (l.startsWith("data:")) dataLines.push(l.slice(5).trimStart());
+        }
+        if (dataLines.length === 0) {
+            await writeOut(frame + "\n\n");
+            return;
+        }
+        const payload = dataLines.join("\n").trim();
+        if (payload === "[DONE]") {
+            await flushTail();
+            await writeOut(frame + "\n\n");
+            return;
+        }
+        try {
+            const parsed = JSON.parse(payload) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const { changed, wrapped } = stripGoogleResponseObj(parsed as Record<string, unknown>, (s) => filter.push(s));
+                if (wrapped) sawWrapped = true;
+                if (changed) {
+                    const otherLines = lines.filter((l) => !l.startsWith("data:"));
+                    const prefix = otherLines.length > 0 ? otherLines.join("\n") + "\n" : "";
+                    await writeOut(`${prefix}data: ${JSON.stringify(parsed)}\n\n`);
+                    return;
+                }
+            }
+        } catch { /* non-JSON SSE frame — pass verbatim */ }
+        await writeOut(frame + "\n\n");
+    };
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += normalizeSseLineEndings(decoder.write(Buffer.from(value)));
+            let idx: number;
+            while ((idx = buf.indexOf("\n\n")) !== -1) {
+                const frame = buf.slice(0, idx);
+                buf = buf.slice(idx + 2);
+                await processFrame(frame);
+            }
+        }
+        lastChunk = buf + normalizeSseLineEndings(decoder.end());
+        if (lastChunk.trim().length > 0) await processFrame(lastChunk.replace(/\n+$/, ""));
+        await flushTail();
+    } finally {
+        reader.releaseLock();
+        if (droppedCount > 0) logFn(`[tag-echo] stripped ${droppedCount} echoed <acp> tag(s) from non-rewriter Google stream`);
+        if (!res.writableEnded && !res.destroyed) res.end();
     }
 }
 
@@ -1383,7 +1510,11 @@ async function forwardCaptured(
         prepared.compressInjected &&
         prepared.processedMessages.length > 0;
     if (!useRewriter || prepared === null) {
-        await pipeThrough(responseBody, res);
+        if (prepared !== null && responseBody) {
+            await pipeGoogleWithTagStrip(responseBody, res, prepared.stream, (msg) => log("info", `[${prepared.session.id}] ${msg}`));
+        } else {
+            await pipeThrough(responseBody, res);
+        }
         return;
     }
     const ctx: RewriteCtx = {

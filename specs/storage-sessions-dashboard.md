@@ -19,8 +19,8 @@
 
 1. **会话持久保存与跨重启恢复**：代理正常停机或重启后，已压缩块、CCR 内容仓库与会话统计从 SQLite 无缝恢复，无需重新压缩。
 2. **数据库异常检测与备份自愈**：发现截断或损坏的索引库时通过校验告警、隔离旧库并从验证通过的备份恢复或抢救可用记录；兼容旧版本读写后的回退自愈。
-3. **异常会话自愈与垃圾回收**：插件通道失联成为僵尸会话或连续 nudge 无收益时自动降级/抑制，健康信号恢复后自动复位；超龄且从未压缩的小会话按门槛安全清理，畸形状态文件不被误判为空文件误删。
-4. **本地监控看板与实时日志检索**：用户访问 `http://127.0.0.1:8787/__bili/` 查看费用节省、缓存命中曲线、压缩块树、在线调整计费单价，以及带上下文合并的日志检索和一键脱敏诊断导出。
+3. **异常会话自愈与垃圾回收**：超龄且从未压缩的小会话按门槛安全清理，畸形状态文件不被误判为空文件误删。
+4. **简体中文监控看板与实时日志检索**：用户访问 `http://127.0.0.1:8787/__bili/` 查看简体中文总览、费用节省、缓存命中曲线、压缩块树、在线调整计费单价，以及带上下文合并的日志检索和一键脱敏诊断导出。
 
 ## 4. 验收条件（Acceptance Criteria）
 
@@ -32,13 +32,15 @@
   - 校验：`billion-context-patched/tests/issue7156-storage-corruption.test.ts` → `#7156 FIX 1: an empty payload_json degrades to NULL instead of killing webSummaryRows`、`#7156 FIX 4 (2026-11-21 per-session rework): open no longer writes — a pre-verdict corruption boots, then surfaces loudly at the first ingest write`；`billion-context-patched/tests/issue7574-storage-rollback-selfheal.test.ts` → `a session the older build only read (never saved) is intact after re-upgrading`
 - **AC-4 增量缓存账本闭合与会话垃圾回收安全**：增量账本与批处理一致、冷启动归入新内容桶；GC 同时满足年龄/未压缩/体积三重门槛且保留含畸形状态的合法 JSON。
   - 校验：`billion-context-patched/tests/cache-ledger.test.ts` → `incremental ledger closes the same identity as kernel batch`、`cold-start miss lands in the new-content bucket (no baseline, #1891); pure append is new content`；`billion-context-patched/tests/session-gc.test.ts` → `isGcEligible: age + never-compressed + size gates all required`、`gcSessionFiles: keep valid JSON with malformed state or malformed companion content`
-- **AC-5 僵尸会话自愈与优雅断连**：僵尸插件会话自动降级到代理工具注入并在请求头恢复后回切；空转 nudge 达窗口后自动抑制；客户端优雅关闭正确收尾。
-  - 校验：`billion-context-patched/tests/issue2155-self-heal.test.ts` → `integration: zombie plugin session degrades to proxy tool injection, then recovers when the header returns`、`integration: nudge-idle loop (non-plugin) suppresses the nudge after the window`；`billion-context-patched/tests/graceful-close.test.ts` → `#1982 graceful client-side close (MITM + plain-TCP legs)`
+- **AC-5 看板概览页真实 DOM 渲染无空指针报错**：以 `renderPage()` 实际输出的严格 DOM ID 集合驱动前端脚本加载 `#/`，无 `TypeError`、无错误弹窗且 `#recent-body` 与版本栏正确填充。
+  - 校验：`billion-context-patched/tests/web-sessions.test.ts` → `dashboard overview renders cleanly against real renderPage() DOM IDs (no missing-element TypeError)`、`#1535: web UI stays aligned with the model-switch column`
 - **AC-6 管理端点安全、计费配置强校验、日志查询与诊断强制脱敏**：拦截 DNS-rebinding、未知 `/__bili/` 本地 404、管理探针返回真实健康态；定价 `PUT` 拒绝非法格式（`400`）且损坏配置阻断写入（`409`）；日志上下文重叠区间自动合并；诊断导出无条件强制脱敏。
   - 校验：`billion-context-patched/tests/admin-origin.test.ts` → `admin endpoints: DNS-rebinding Host is rejected with and without Origin (#115)`、`unknown /__bili/ path → 404 locally, not forwarded to upstream (#346)`；`billion-context-patched/tests/admin-probe.test.ts` → `integration: absolute-form management probes answer with real health state (#1073)`；`billion-context-patched/tests/billing-web.test.ts` → `#4899 pricing PUT: invalid shapes are rejected loudly (400), never silently dropped`、`#4899 pricing PUT: a broken config file still blocks every structured save (409 guard intact)`；`billion-context-patched/tests/web-logs-query.test.ts` → `ctx: overlapping ranges merge into one contiguous block`；`billion-context-patched/tests/web-storage-diagnostics-redaction.test.ts` → `#4427 redactForPublish composes secret scrub + host mask + home-path strip in one pass`、`#4427 publish redaction holds even when local host-masking is disabled`
 
 ## 5. 明确不做什么（Non-Goals）
 
+- 不支持 MySQL 等远端数据库后端，存储后端固定为纯本机 SQLite（兼容既有 `index.db` 表结构）。
+- 不保留英文/韩文多语言切换、在线自动升级/博客/更新日志页、外部轻模型代写摘要或默认关闭的实验性 egress op-log 层。
 - 不向局域网或公网开放监控看板与 `/__bili/shutdown` 管理接口。
 - 不在检测到配置语法损坏或未知状态数据时通过“静默覆盖/清空”强行恢复。
 - 不把用户隐私路径、本机用户名或 API 密钥原样输出到可分享诊断包中。

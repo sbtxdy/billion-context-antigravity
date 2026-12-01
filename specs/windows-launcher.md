@@ -1,7 +1,7 @@
 # 模块规格：Windows 启动与进程管理（windows-launcher）
 
 - **状态**：现状基准（Baseline）
-- **管辖范围**：`launch-antigravity.ps1`、`launch-antigravity.cmd`、`launch-antigravity-silent.vbs`、`stop-bili-proxy.ps1`、`stop-bili-proxy.cmd`、`open-bili-dashboard.cmd`、`bili-antigravity.json`，以及代理侧 Windows/端口治理模块 `billion-context-patched/src/listen-policy.ts`、`billion-context-patched/src/port-owner.ts`、`billion-context-patched/src/win-cmd.ts`。
+- **管辖范围**：`launch-antigravity.ps1`、`launch-antigravity.cmd`、`launch-antigravity-silent.vbs`、`stop-bili-proxy.ps1`、`stop-bili-proxy.cmd`、`open-bili-dashboard.cmd`、`bili-antigravity.json`，以及代理侧 Windows/端口治理模块 `billion-context-patched/src/listen-policy.ts`、`billion-context-patched/src/port-owner.ts`。
 
 ## 1. 解决什么问题（Problem）
 
@@ -29,9 +29,7 @@
   - 校验：`billion-context-patched/tests/listen-policy.test.ts` → `decideEaddrinuse: strict-port and manual launches keep their fail-fast reasons`、`isPortBusyError: Windows cross-family collisions count as busy, real privilege errors do not`
 - **AC-3 端口归属探测准确识别外来进程**：健康接口返回 `pid` 与 `instanceId`，可识别真实外来进程监听而不误杀自身或无归属进程。
   - 校验：`billion-context-patched/tests/port-owner.test.ts` → `probeOwnerInfo: extracts pid + instanceId from a health body`、`findForeignOwner: real socket answering a foreign pid is detected`
-- **AC-4 Windows 子进程参数构造防命令注入与转义破坏**：通过 `.exe` 直接拉起不触发外壳转义，经 `comspec` 路径时拒绝不安全字符类并保持反斜杠往返无损。
-  - 校验：`billion-context-patched/tests/win-cmd-argv.test.ts` → `winCmdUnsafeToken: every #2196 corruption class is refused`、`planClientSpawn win32: .exe direct spawn never triggers the guard (Node encodes argv losslessly)`
-- **AC-5 一键启动、双引擎语法兼容、陈旧检测与不伤在役代理**：在可用 `pwsh` 与 Windows PowerShell 5.1 下均 0 语法错误；健康探针、BOM PID 解析与陈旧检测准确；缺产物/缺主程序快速失败，用户取消或运行中 `-ProxyOnly` 不强杀在役代理，严禁改全局环境变量。
+- **AC-4 一键启动、双引擎语法兼容、陈旧检测与不伤在役代理**：在可用 `pwsh` 与 Windows PowerShell 5.1 下均 0 语法错误；健康探针、BOM PID 解析与陈旧检测准确；缺产物/缺主程序快速失败，用户取消或运行中 `-ProxyOnly` 不强杀在役代理，严禁改全局环境变量。
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines`、`launch-antigravity.ps1 helper functions validate health probe, BOM PID parsing, and staleness detection`、`launch-antigravity.ps1 fails fast on missing artifacts and protects live proxy when user declines restart`
 - **AC-6 优雅停机与防误杀过滤**：先调用 `POST /__bili/shutdown` 优雅排空并删除 `bili-proxy.pid`（不触发强杀）；卡死兜底强杀仅针对匹配的 bili `node` 进程，绝不误杀无关 `node` 或 `Antigravity`。
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `stop-bili-proxy.ps1 prefers graceful /__bili/shutdown and cleans PID without force-killing`、`stop-bili-proxy.ps1 fallback force-stop targets only matching bili node processes`

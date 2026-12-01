@@ -423,3 +423,57 @@ test("#6963 E: the replayed leg streams its response back enveloped", async () =
         proxy.close(); upstream.close();
     }
 });
+
+test("#6963 F: continuation leg strips echoed <acp> tags while preserving thoughtSignature", async () => {
+    let callCount = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            callCount++;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (callCount === 1) {
+                res.write(`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "leg1 ok" }] }, finishReason: "STOP" }] } })}\n\n`);
+                res.end();
+                return;
+            }
+            const frame = {
+                response: {
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [
+                                { thought: true, text: "thinking <acp>m00001</acp>", thoughtSignature: "sig-keep-6963f" },
+                                { text: 'Answer <acp tokens="1.2K" type="text">m00001</acp>verified!' },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                },
+            };
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request({ convId: CONV_ID, tools: true }));
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-f" } }));
+        assert.equal(leg2.status, 200);
+        const frames = ssePayloads(leg2.text) as Array<{ response?: { candidates?: Array<{ content?: { parts?: Array<Record<string, unknown>> } }> } }>;
+        const parts = frames.flatMap((f) => f.response?.candidates?.[0]?.content?.parts ?? []);
+        const thoughtPart = parts.find((p) => p.thought === true);
+        assert.equal(thoughtPart?.thoughtSignature, "sig-keep-6963f", "thoughtSignature preserved verbatim");
+        const visibleText = parts.filter((p) => p.thought !== true).map((p) => String(p.text ?? "")).join("");
+        assert.ok(!visibleText.includes("<acp"), `echoed <acp> tag must be stripped, got: ${visibleText}`);
+        assert.ok(visibleText.includes("verified!"), `visible prose preserved, got: ${visibleText}`);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});

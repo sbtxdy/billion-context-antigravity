@@ -900,10 +900,7 @@ export const WEB_CLIENT = `(function () {
             });
             $("sys-version").textContent = d.version ? (d.commit ? d.version + " (" + d.commit + ")" : d.version) : "?";
             $("sys-lane").textContent = d.origin || t("common.none");
-            $("sys-disk-version").textContent = d.diskVersion || t("common.none");
             $("sys-inflight").textContent = String(d.inFlight || 0);
-            const bt = d.blindTunnels || {};
-            $("sys-blind").textContent = String(bt.total != null ? bt.total : 0);
             const rb = $("recent-body");
             rb.innerHTML = "";
             const recent = (o.recent || []).slice(0, 8);
@@ -918,92 +915,7 @@ export const WEB_CLIENT = `(function () {
         }
     }
     function renderBanners(d) {
-        // #1870 web surface: critical update notice (#1977 — only critical
-        // spans ever reach here; the server sends null otherwise). Kept ABOVE
-        // the stale banner: it carries the release context (version + summary),
-        // while stale-banner stays the generic disk-vs-running restart cue.
-        const ub = $("update-banner");
-        if (ub) {
-            const u = d.updateReady;
-            if (u && typeof u === "object" && typeof u.version === "string") {
-                // compose per locale from kind/version/summary — "available"
-                // carries the MINIMUM fixed version, so each locale can say
-                // "v{version} 或更新版本" / "v{version} or newer" separately.
-                const vars = { version: u.version, summary: u.summary || "" };
-                // #3719 item3: locale-aware summary — zh gets summaryZh when
-                // the entry carries one (release-notes bilingual support).
-                if (locale === "zh-CN" && typeof u.summaryZh === "string" && u.summaryZh) vars.summary = u.summaryZh;
-                const line = u.kind === "ready" ? t("sys.update_ready", vars) : t("sys.update_available", vars);
-                ub.hidden = false;
-                ub.classList.add("show");
-                ub.innerHTML = "<strong>" + t("sys.update") + "</strong> " + escapeHtml(line);
-                // #3719 item3: one-click upgrade straight from the banner when
-                // the fix is still "available" (ready = already on disk, just
-                // restart). Reuses the phase-2 install endpoint + its safety
-                // chain; feedback stays inside the banner.
-                if (u.kind === "available") {
-                    const btn = document.createElement("button");
-                    btn.type = "button";
-                    btn.className = "banner-upgrade-now";
-                    btn.textContent = t("sys.update_now", { version: u.version });
-                    btn.addEventListener("click", async () => {
-                        btn.disabled = true;
-                        btn.textContent = t("sys.updating", {});
-                        try {
-                            const r = await json(API_ROOT + "/update/install", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: u.version }) });
-                            if (r && (r.ok || r.already)) btn.textContent = t("sys.update_done", { version: u.version });
-                            else { btn.textContent = String((r && r.error) || "install failed"); btn.disabled = false; }
-                        } catch (e) {
-                            btn.textContent = String((e && e.message) || e);
-                            btn.disabled = false;
-                        }
-                    });
-                    ub.appendChild(btn);
-                }
-            } else {
-                ub.hidden = true;
-                ub.classList.remove("show");
-                ub.innerHTML = "";
-            }
-        }
-        // #3619: hold/pinned are the policy BRAKE states (auto-upgrades frozen
-        // fleet-wide) — the issue requires them user-visible with the escape hatch.
-        const upb = $("update-policy-banner");
-        if (upb) {
-            const lines = [];
-            const up = d.updatePolicy;
-            if (up && typeof up === "object") {
-                if (up.hold === true) lines.push(t("sys.policy_hold"));
-                if (typeof up.pinned === "string" && up.pinned) lines.push(t("sys.policy_pinned", { version: up.pinned }));
-            }
-            if (lines.length) {
-                upb.hidden = false;
-                upb.classList.add("show");
-                upb.innerHTML = "<strong>" + t("sys.policy_title") + "</strong> " + lines.map(escapeHtml).join("<br>");
-            } else {
-                upb.hidden = true;
-                upb.classList.remove("show");
-                upb.innerHTML = "";
-            }
-        }
-        const stale = $("stale-banner");
-        if (d.stale) {
-            stale.hidden = false;
-            stale.classList.add("show");
-            stale.innerHTML = "<strong>" + t("sys.stale", { disk: d.diskVersion || "?", running: d.version || "?" }) + "</strong> " + (d.autoRestartOnUpdate ? t("sys.stale_auto") : t("sys.stale_manual"));
-        } else {
-            stale.hidden = true;
-            stale.classList.remove("show");
-            stale.innerHTML = "";
-        }
-        // #3581/#3651: takeover-attribution failure notice — under the #3651
-        // owner contract only DIAGNOSABLE failures reach this surface (threw
-        // episodes report error text + masked endpoint; by-design agentless
-        // lanes never report), so a visible banner always names what failed.
-        // Shown only when traffic is actually going direct: at least one agent
-        // is degraded AND no session is live (live > 0 means compression is
-        // still serving this host, so the bare "0 running" sub-line is not
-        // misleading).
+        // #3581/#3651: takeover-attribution failure notice.
         const attEl = $("attribution-banner");
         if (attEl) {
             const att = d.attribution;
@@ -1266,75 +1178,6 @@ export const WEB_CLIENT = `(function () {
                 kb.hidden = true;
                 kb.classList.remove("show");
                 kb.innerHTML = "";
-            }
-        }
-        // #2861: host-side metering plugin notice — dismissal is server-side
-        // (POST /__bili/host-plugins/dismiss) so one close silences every browser.
-        const hb = $("host-plugin-banner");
-        if (hb) {
-            const hns = Array.isArray(d.hostPluginNotices) ? d.hostPluginNotices : [];
-            if (hns.length > 0) {
-                hb.hidden = false;
-                hb.classList.add("show");
-                hb.innerHTML = bili_hostPluginBanner(hns, { on: t("hostplug.on"), desc: t("hostplug.desc"), hint: t("hostplug.hint"), dismiss: t("hostplug.dismiss_btn") });
-                for (const btn of Array.from(hb.querySelectorAll(".host-plugin-dismiss"))) {
-                    btn.addEventListener("click", async () => {
-                        busy(btn, true);
-                        try {
-                            await json(API_ROOT + "/host-plugins/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: btn.getAttribute("data-hpid") || "" }) });
-                            toast(t("hostplug.dismissed"), "ok");
-                            await loadOverview(true);
-                        } catch (e) {
-                            toast(e.message, "err");
-                        } finally {
-                            busy(btn, false);
-                        }
-                    });
-                }
-            } else {
-                hb.hidden = true;
-                hb.classList.remove("show");
-                hb.innerHTML = "";
-            }
-        }
-        // #5548: built-in notices — one region, one loop; per-notice activity
-        // is decided server-side (src/notices.ts registry), dismissal stays
-        // server-side (POST /__bili/notices/dismiss) so one close silences
-        // every browser. Tone + i18n keys come from the payload.
-        const nr = $("notices-banner-region");
-        if (nr) {
-            const list = Array.isArray(d.notices) ? d.notices : [];
-            nr.innerHTML = "";
-            for (const n of list) {
-                if (!n || typeof n !== "object" || typeof n.id !== "string") continue;
-                const el = document.createElement("div");
-                el.className = "banner " + (n.tone === "ok" ? "ok" : n.tone === "warn" ? "warn" : "");
-                // .banner is display:none until .show — #5548's loop never added it,
-                // so every merged notice (builtin + file + feed) rendered invisibly.
-                el.classList.add("show");
-                el.dataset.id = n.id;
-                nr.appendChild(el);
-                if (n.source !== "builtin") {
-                    el.innerHTML = bili_noticeBanner({ on: bili_pickLoc(n.title), desc: bili_pickLoc(n.desc), hint: bili_pickLoc(n.hint), dismiss: t("notices.dismiss_btn"), cta: n.ctaUrl ? { label: n.ctaLabel ?? "", url: n.ctaUrl } : null, hideDismiss: !!n.suppressDismiss });
-                } else {
-                    const k = n.keys && typeof n.keys === "object" ? n.keys : {};
-                    el.innerHTML = bili_noticeBanner({ on: t(String(k.on)), desc: t(String(k.desc)), hint: t(String(k.hint)), dismiss: k.dismiss ? t(String(k.dismiss)) : t("notices.dismiss_btn"), cta: null, hideDismiss: false });
-                }
-            }
-            for (const btn of Array.from(nr.querySelectorAll(".notice-dismiss"))) {
-                btn.addEventListener("click", async () => {
-                    busy(btn, true);
-                    const holder = btn.closest(".banner");
-                    try {
-                        await json(API_ROOT + "/notices/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: holder ? holder.dataset.id : "" }) });
-                        toast(t("notices.dismissed"), "ok");
-                        await loadOverview(true);
-                    } catch (e) {
-                        toast(e.message, "err");
-                    } finally {
-                        busy(btn, false);
-                    }
-                });
             }
         }
         // #1682: global upstream-connection alert banner — visible on every view,
@@ -4200,11 +4043,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             ptInp.value = (cp && Array.isArray(cp.protectedTools)) ? cp.protectedTools.join(", ") : "";
             const nv = (cp && Array.isArray(cp.neverPreserveRecentTools)) ? cp.neverPreserveRecentTools : null;
             neInp.value = nv ? nv.filter((x) => typeof x === "string").join(", ") : "";
-            const m = (draft.mitm && typeof draft.mitm === "object" && !Array.isArray(draft.mitm)) ? draft.mitm : null;
-            mitmInp.value = (m && Array.isArray(m.domains)) ? m.domains.filter((x) => typeof x === "string").join(", ") : "";
-            const ds = (draft.dsh && typeof draft.dsh === "object" && !Array.isArray(draft.dsh)) ? draft.dsh : null;
-            dshCtxRow.inp.checked = ds ? ds.contextTab !== false : true;
-            dshLblInp.value = (ds && typeof ds.contextTabLabel === "string") ? ds.contextTabLabel : "";
         }
         function commit(mutate) {
             const fresh = freshDraft();
@@ -4266,25 +4104,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         imgHint.className = "dim small";
         imgHint.textContent = t("cfg.q_imgrescale_hint");
         imgRow.ctl.appendChild(imgHint);
-        const dshCtxRow = row("quick-dsh-ctxtab", t("cfg.q_dsh_ctxtab"));
-        qCtrls.push(dshCtxRow.inp);
-        dshCtxRow.inp.addEventListener("change", () => commit((d) => {
-            const ds = (d.dsh && typeof d.dsh === "object" && !Array.isArray(d.dsh)) ? d.dsh : {};
-            if (dshCtxRow.inp.checked) delete ds.contextTab; else ds.contextTab = false;
-            if (Object.keys(ds).length === 0) delete d.dsh; else d.dsh = ds;
-        }));
-        const dshCtxHint = document.createElement("span");
-        dshCtxHint.className = "dim small";
-        dshCtxHint.textContent = t("cfg.q_dsh_ctxtab_hint");
-        dshCtxRow.ctl.appendChild(dshCtxHint);
-        const dshLblInp = textRow("quick-dsh-ctxtab-label", t("cfg.q_dsh_ctxtab_label"));
-        qCtrls.push(dshLblInp);
-        dshLblInp.addEventListener("change", () => commit((d) => {
-            const v = dshLblInp.value.trim();
-            const ds = (d.dsh && typeof d.dsh === "object" && !Array.isArray(d.dsh)) ? d.dsh : {};
-            if (v.length > 0) ds.contextTabLabel = v; else delete ds.contextTabLabel;
-            if (Object.keys(ds).length === 0) delete d.dsh; else d.dsh = ds;
-        }));
         const abRow = row("quick-absorb", t("cfg.q_absorb"));
         qCtrls.push(abRow.inp);
         abRow.inp.addEventListener("change", () => commit((d) => {
@@ -5050,14 +4869,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const sameAsDefault = list.length === NEVER_DEFAULT.length && NEVER_DEFAULT.every((x) => list.indexOf(x) >= 0);
             if (!compressOf(d)) d.compress = {};
             if (list.length === 0 || sameAsDefault) delete d.compress.neverPreserveRecentTools; else d.compress.neverPreserveRecentTools = list;
-        }));
-        const mitmInp = textRow("quick-mitm", t("cfg.q_mitm"), t("cfg.q_mitm_ph"));
-        qCtrls.push(mitmInp);
-        mitmInp.addEventListener("change", () => commit((d) => {
-            const domains = mitmInp.value.split(",").map((s) => s.trim()).filter(Boolean);
-            if (domains.length === 0) { delete d.mitm; return; }
-            if (!d.mitm || typeof d.mitm !== "object" || Array.isArray(d.mitm)) d.mitm = {};
-            d.mitm.domains = domains;
         }));
         const moreA = document.createElement("a");
         moreA.href = t("cfg.q_more_url");

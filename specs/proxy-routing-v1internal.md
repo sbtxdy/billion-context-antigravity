@@ -5,7 +5,7 @@
 
 ## 1. 解决什么问题（Problem）
 
-在 Antigravity 桌面端与 Google `v1internal`（Gemini / Vertex Claude）及其他多协议上游之间透明中转请求与流式响应，确保封包解包、上下文窗口识别、签名与思考分片兼容、续写回放、鉴权失败透传及防刷屏失控保护全部稳定可靠，不因协议细节触发上游 400 或中断长对话主循环。
+专精 Antigravity 桌面端与 Google `v1internal`（覆盖 Gemini 4 与 Vertex Claude）之间的透明请求转发与流式响应处理，确保封包解包、上下文窗口识别、签名与思考分片兼容、续写回放、非改写分支 `<acp>` 回显标签剥离、鉴权失败透传及防刷屏失控保护全部稳定可靠，不因协议细节触发上游 400 或中断长对话主循环。
 
 ## 2. 可量化达标标准（Quantifiable Metrics）
 
@@ -30,8 +30,8 @@
   - 校验：`billion-context-patched/tests/issue6457-v1internal-checkpoint.test.ts` → `#6457 B: over-window checkpoint → truncated (requestType preserved, anchor + most-recent tail kept, fits window, no tool injection)`、`#6457 C: pathological checkpoint (single giant message) → local 413, nothing forwarded upstream`
 - **AC-3 带签名普通文本与思考分片保真**：SSE 转发与重请求重建中按字节保留签名普通文本及相邻分片边界；思考分片携签名直达推理通道。
   - 校验：`billion-context-patched/tests/issue6842-google-signed-ordinary-text.test.ts` → `#6842 a: signed ordinary text with marker-like text is forwarded byte-exact (SSE)`、`#6842 f: the issue's repro — two adjacent signed text parts keep both signatures AND their part boundary on the re-request`；`billion-context-patched/tests/adapter-google.test.ts` → `google parseStream: thought parts reach reasoning with their signature`
-- **AC-4 续写请求精确字节回放**：续写轮次按字节一致回放铸币轮次出站内容，且 `countTokens` 不污染续写缓存。
-  - 校验：`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 A: a continuation leg replays the minting leg's egress inner byte-identical`、`#6963 C: countTokens egress does not clobber the continuation cache`
+- **AC-4 续写请求精确字节回放与回显标签剥离**：续写轮次按字节一致回放铸币轮次出站内容且 `countTokens` 不污染续写缓存；非改写分支（续写轮次/旁路/`injectTool=false`）响应剥离模型回显的 `<acp>` 渲染标签，同时原样保留 `thoughtSignature`。
+  - 校验：`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 A: a continuation leg replays the minting leg's egress inner byte-identical`、`#6963 C: countTokens egress does not clobber the continuation cache`、`#6963 F: continuation leg strips echoed <acp> tags while preserving thoughtSignature`
 - **AC-5 401 直接透传与 400 限定降级重试**：重请求遇 `401` 直接返回不降级剥离；中性 `400` 保持降级重试能力。
   - 校验：`billion-context-patched/tests/issue6964-401-strip-retry.test.ts` → `#6964 a: a 401 on the re-request propagates — no doomed strip-retry`、`#6964 b: a neutral 400 on the re-request still gets the degraded strip-retry (gate scoped to 400)`
 - **AC-6 无签名同级函数调用与 Google 线协议契约**：签名与无签名并行工具调用及结果作为原子轮次折叠；用户侧分片顺序与签名首帧满足线协议契约。
@@ -42,13 +42,14 @@
 ## 5. 明确不做什么（Non-Goals）
 
 - 不代管或缓存用户的 Google/Anthropic 登录凭据与 OAuth 刷新流程（认证失败交还客户端处理）。
+- 不承接 OpenAI / Anthropic 直连 / Responses / CommandCode / WebSocket / HTTPS MITM 证书拦截等非 Antigravity 协议与外部客户端通道。
 - 不为后台 side-request 注入压缩工具或篡改其 `requestType`。
 - 不在代理层替模型伪造缺失的 `thoughtSignature`。
 - 不修改或跳过上游安全策略响应（Google safety feedback 保持为终止策略响应）。
 
 ## 6. 技术约束（Constraints）
 
-- 必须保持 Google、Anthropic、OpenAI、Responses 四类线协议适配互不回归，所有出站消息结构必须通过 `wire-contract` 约束检查。
-- 透传 `v1internal` 响应顶层错误帧时禁止二次封包嵌套；对带 `thoughtSignature` 的文本分片严禁运行会破坏字节一致性的标记剥离。
+- 聚焦 Google / `v1internal` 单线协议适配，所有出站消息结构必须通过 `wire-contract` Google 线协议约束检查。
+- 透传 `v1internal` 响应顶层错误帧时禁止二次封包嵌套；对带 `thoughtSignature` 的文本分片及 `thought: true` 分片严禁运行会破坏字节一致性的标记剥离。
 - 流式 SSE 解码必须正确处理多字节 UTF-8 与跨 TCP 分片截断的 `\r\n` 边界。
 - 未注册控制面路径不得污染未识别路径告警统计，同时严格保留客户端传入的原始路由上下文。
