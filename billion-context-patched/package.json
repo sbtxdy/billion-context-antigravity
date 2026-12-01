@@ -33,7 +33,8 @@
     "test:e2e": "node --import ./tests/preload-test-env.mjs --import tsx --test tests/e2e/e2e-codex.test.ts",
     "test:e2e:fake": "node --import ./tests/preload-test-env.mjs --import tsx --test tests/e2e/e2e-codex-fake.test.ts",
     "test:e2e:image": "node --import ./tests/preload-test-env.mjs --import tsx --test tests/e2e/e2e-image-billing.test.ts",
-    "gate:local": "node scripts/release-gate-local.mjs"
+    "gate:local": "node scripts/release-gate-local.mjs",
+    "bench": "node --import tsx benchmarks/run.ts"
   },
   "keywords": [
     "context",
