@@ -15,7 +15,7 @@ import net from "node:net";
 
 type LivenessState = "alive" | "busy" | "dead";
 
-export interface LivenessVerdict {
+interface LivenessVerdict {
     state: LivenessState;
     /** Failure class for non-alive verdicts (ECONNREFUSED / HTTP status / timeout class). */
     detail?: string;

@@ -21,7 +21,7 @@ import type { WireProtocol } from "../util.js";
 import { isNudgeEchoText } from "./anchors.js";
 import { consumeAcpStatusBody, type StatusBodyResult } from "./status-body.js";
 
-export interface RawStripCounts {
+interface RawStripCounts {
     panels: number;
     statusBodies: number;
     statusBodyLines: number;

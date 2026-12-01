@@ -189,7 +189,7 @@ export function withUpstreamFailure(err: Error, detail: UpstreamFailureDetail): 
     return err;
 }
 
-export function upstreamFailureOf(err: unknown): UpstreamFailureDetail | undefined {
+function upstreamFailureOf(err: unknown): UpstreamFailureDetail | undefined {
     if (err !== null && typeof err === "object") {
         const value = (err as Record<symbol, unknown>)[UPSTREAM_FAILURE];
         if (value !== null && typeof value === "object") return value as UpstreamFailureDetail;

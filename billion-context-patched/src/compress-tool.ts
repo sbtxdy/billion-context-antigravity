@@ -301,14 +301,14 @@ export const CODE_MODE_OMNIBUS_TOOL_NAMES: ReadonlySet<string> = new Set([RUN_CO
  *  inject.ts/plugin.ts pick the mode via ptcNoteMode()/the literal "binding"). */
 type AcpNoteMode = "binding" | "exempt" | "none";
 
-export const PTC_BINDING_NOTE = " Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.";
+const PTC_BINDING_NOTE = " Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.";
 
-export const PTC_EXEMPT_NOTE = " If a harness rule says only `run_code` may be called directly, this tool is the exception: it has no run_code SDK binding, so call it DIRECTLY as a normal tool call — the proxy executes it server-side.";
+const PTC_EXEMPT_NOTE = " If a harness rule says only `run_code` may be called directly, this tool is the exception: it has no run_code SDK binding, so call it DIRECTLY as a normal tool call — the proxy executes it server-side.";
 
 // The model cannot tell from the tool name alone what provides these tools;
 // name the project (owner request in #3252) so billion-context problems land
 // in its issue tracker instead of the host's.
-export const PROJECT_URL_NOTE = " Context management is provided by billion-context — report billion-context problems at github.com/ranxianglei/billion-context/issues.";
+const PROJECT_URL_NOTE = " Context management is provided by billion-context — report billion-context problems at github.com/ranxianglei/billion-context/issues.";
 
 function acpNoteFor(name: string | undefined, mode: AcpNoteMode): string | undefined {
     if (name === undefined || !ACP_TOOL_NAMES.has(name)) return undefined;
@@ -327,15 +327,6 @@ export function withAcpNotes<T extends { name?: string; description?: string }>(
     return tools.map((t) => {
         const note = skip?.has(String(t?.name)) ? undefined : acpNoteFor(t?.name, mode);
         return note && typeof t.description === "string" ? { ...t, description: t.description + note } : t;
-    });
-}
-
-/** Same as withAcpNotes for OpenAI/Google-style entries where the name and
- *  description live one level down under `function`. */
-export function withAcpNotesOpenAI<T extends { function: { name?: string; description?: string } }>(tools: readonly T[], mode: AcpNoteMode, skip?: ReadonlySet<string>): T[] {
-    return tools.map((t) => {
-        const note = skip?.has(String(t?.function?.name)) ? undefined : acpNoteFor(t?.function?.name, mode);
-        return note && typeof t.function.description === "string" ? { ...t, function: { ...t.function, description: t.function.description + note } } : t;
     });
 }
 
@@ -382,7 +373,7 @@ export function mcpBiliToolName(name: string): string {
  *  cannot rewrite in plugin mode). Static string + per-session-stable tool
  *  table = cache-stable, the same premise the surface flag itself rides
  *  (#3403). */
-export const MCP_DIALECT_NOTE = "On this host the context-management tools are exposed under MCP-prefixed names: call `mcp__bili__compress` (not `compress`) — likewise `mcp__bili__decompress`, `mcp__bili__search_context`, `mcp__bili__acp_status`.";
+const MCP_DIALECT_NOTE = "On this host the context-management tools are exposed under MCP-prefixed names: call `mcp__bili__compress` (not `compress`) — likewise `mcp__bili__decompress`, `mcp__bili__search_context`, `mcp__bili__acp_status`.";
 
 // #5765: the block-ops clause is appended only when blockOps is enabled —
 // the note must never name a tool the outbound tool table doesn't carry
@@ -474,9 +465,6 @@ const READ_ORIGINAL_IMAGE_PARAM_SCHEMA = {
     },
     required: ["ref"],
 };
-export const READ_ORIGINAL_IMAGE_TOOL = { name: READ_ORIGINAL_IMAGE_TOOL_NAME, description: READ_ORIGINAL_IMAGE_TOOL_DESCRIPTION, input_schema: READ_ORIGINAL_IMAGE_PARAM_SCHEMA };
-export const READ_ORIGINAL_IMAGE_TOOL_OPENAI = { type: "function" as const, function: { name: READ_ORIGINAL_IMAGE_TOOL_NAME, description: READ_ORIGINAL_IMAGE_TOOL_DESCRIPTION, parameters: READ_ORIGINAL_IMAGE_PARAM_SCHEMA } };
-export const READ_ORIGINAL_IMAGE_TOOL_RESPONSES = { type: "function" as const, name: READ_ORIGINAL_IMAGE_TOOL_NAME, description: READ_ORIGINAL_IMAGE_TOOL_DESCRIPTION, parameters: READ_ORIGINAL_IMAGE_PARAM_SCHEMA };
 export const READ_ORIGINAL_IMAGE_TOOL_GOOGLE = { name: READ_ORIGINAL_IMAGE_TOOL_NAME, description: READ_ORIGINAL_IMAGE_TOOL_DESCRIPTION, parameters: READ_ORIGINAL_IMAGE_PARAM_SCHEMA };
 
 // #1097: acp_retrieve — resolve a stored ID-referenced message back to its full
@@ -662,42 +650,6 @@ export function parseCompressInput(input: unknown, callId?: string, options: { q
     return { ranges: parsed.ranges, diagnostics: parsed.diagnostics };
 }
 
-// #1439: shared by the streaming Responses adapter AND the non-streaming JSON
-// loop so both recognize the same triggers — a private copy in one path drifted.
-interface ResponsesTextTriggerCall {
-    name: string;
-    callId: string;
-    arguments: string;
-}
-export function extractResponsesTextTriggers(
-    text: string,
-): { clean: string; calls: ResponsesTextTriggerCall[] } {
-    const calls: ResponsesTextTriggerCall[] = [];
-    let clean = text;
-    let hadTrigger = false;
-    const triggers = [
-        { name: "compress", open: ACP_TEXT_OPEN, close: ACP_TEXT_CLOSE, requirePayload: true },
-        { name: "acp_status", open: ACP_STATUS_OPEN, close: ACP_STATUS_CLOSE, requirePayload: false },
-        { name: "search_context", open: ACP_SEARCH_OPEN, close: ACP_SEARCH_CLOSE, requirePayload: true },
-        { name: "decompress", open: ACP_DECOMPRESS_OPEN, close: ACP_DECOMPRESS_CLOSE, requirePayload: true },
-    ];
-    for (const t of triggers) {
-        let start = clean.indexOf(t.open);
-        while (start >= 0) {
-            const end = clean.indexOf(t.close, start + t.open.length);
-            if (end < 0) break;
-            hadTrigger = true;
-            const payload = clean.slice(start + t.open.length, end).trim();
-            if (payload.length > 0 || !t.requirePayload) {
-                const stamp = `${Date.now()}-${calls.length}`;
-                calls.push({ name: t.name, callId: `call_text_${stamp}`, arguments: payload.length > 0 ? payload : "{}" });
-            }
-            clean = clean.slice(0, start) + clean.slice(end + t.close.length);
-            start = clean.indexOf(t.open);
-        }
-    }
-    return { clean: hadTrigger ? clean : text, calls };
-}
 
 // #189 staged-compression / prefix-survival guidance, appended to the nudge
 // text ONLY when BILI_MAX_SHRINK_PER_COMPRESS is set (the "smooth transition"

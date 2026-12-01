@@ -804,10 +804,6 @@ export function _setInvariantJudgeForTest(enabled: boolean, s?: Sink): void {
   sink = enabled ? (s ?? null) : null;
 }
 
-export function _setInvariantJudgeFaultForTest(fn?: Fault | null): void {
-  fault = fn ?? null;
-}
-
 function armed(): boolean {
   if (armedOverride !== null) return armedOverride;
   return invariantJudgeEnabled();

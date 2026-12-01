@@ -37,7 +37,7 @@ export function configDir(): string {
  *  a bare NAME selects <configDir>/NAME.json — "billion-context" is the
  *  default file itself, so per-purpose siblings ("dsh-test", "ework-qq")
  *  switch the whole config without touching env vars. */
-export function resolveConfigFileRef(ref: string): string {
+function resolveConfigFileRef(ref: string): string {
     if (ref.includes("/") || ref.includes("\\") || statSync(ref, { throwIfNoEntry: false })?.isFile()) return path.resolve(ref);
     return path.join(configDir(), `${ref}.json`);
 }
@@ -167,13 +167,7 @@ export function defaultLogFile(): string {
     return path.join(stateDir(), "bili.log");
 }
 
-/** Last-detected routing bypass for the claude lane (#2290): written by the
- *  SessionStart hook when the session environment indicates the managed
- *  ANTHROPIC_BASE_URL will not be honored (e.g. Claude Desktop overrides it),
- *  read by `bili doctor` to surface the finding after the fact. */
-export function claudeRoutingWarningFile(): string {
-    return path.join(stateDir(), "claude-routing-warning.json");
-}
+
 /** Body-dump dir (ACP_DUMP_BODY / BILI_DUMP_4XX): ACP_DUMP_DIR override first,
  *  else the XDG state dir so dumps co-locate with bili.log on every platform. */
 export function dumpsDir(): string {
@@ -182,9 +176,4 @@ export function dumpsDir(): string {
     return path.join(stateDir(), "dumps");
 }
 
-/** CA dir: root CA + dynamically-signed host certificates for MITM mode.
- *  Lives under the data dir (the private key is sensitive but regenerable).
- *  Created lazily by ca.ts on first MITM use. */
-export function caDir(): string {
-    return path.join(dataDir(), "ca");
-}
+

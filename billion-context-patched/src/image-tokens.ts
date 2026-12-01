@@ -32,7 +32,7 @@ export const REMOTE_IMAGE_TOKENS = 4096;
  *  dimensions. Sits well above both published first-party ceilings (OpenAI
  *  high-detail max 85 + 170×16 = 2805; Anthropic ~1534) while staying far below
  *  base64/4 for any inline image over ~64KB. */
-export const PIXEL_IMAGE_FALLBACK_TOKENS = 16_384;
+const PIXEL_IMAGE_FALLBACK_TOKENS = 16_384;
 
 export type ImageBillingMode = "auto" | "pixels" | "bytes";
 export type ResolvedImageBilling = "pixels" | "bytes";

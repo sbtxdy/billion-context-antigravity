@@ -544,7 +544,7 @@ const VARIANT_SUFFIXES = [
     "-low",
 ];
 
-export function modelVariants(name: string): string[] {
+function modelVariants(name: string): string[] {
     const variants: string[] = [name];
     let current = name;
     for (;;) {

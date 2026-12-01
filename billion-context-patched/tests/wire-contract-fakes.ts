@@ -336,16 +336,6 @@ export function verifySdkHmac(req: {
 }
 
 
-/** The exact upstream error Go answers when x-opencode-session is absent (#2760). */
-export function goMissingSessionIdEnvelope(): { status: number; body: string } {
-    return {
-        status: 400,
-        body: JSON.stringify({
-            error: { type: "MissingSessionID", message: "Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/docs/go/#where-can-i-use-it" },
-        }),
-    };
-}
-
 /** WC-016: models OpenCode Go's strictest header validation — a non-empty
  *  x-opencode-session is mandatory. Apply only to requests destined for Go. */
 export function validateGoSessionHeaders(headers: Record<string, unknown>): string[] {
@@ -572,7 +562,7 @@ function validateGeminiSchema(schema: unknown, path: string, out: string[]): voi
 }
 
 /** WC-005, WC-009, WC-011, WC-012, WC-013 on a Responses-API body (flat function entries). */
-export function validateResponsesBody(body: unknown): string[] {
+function validateResponsesBody(body: unknown): string[] {
     const out: string[] = [];
     if (!isPlainObject(body)) return out;
     if (body.type === "response.create") out.push(...validateResponsesWsCreate(body));
@@ -777,7 +767,7 @@ export const VALIDATORS: Record<Wire, (body: unknown) => string[]> = {
     google: validateGoogleBody,
 };
 
-export interface CapturedRequest {
+interface CapturedRequest {
     url: string;
     body: unknown;
     /** Present on the Vertex Anthropic lane: the model read off the publisher path (the body never carries one). */

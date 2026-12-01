@@ -60,7 +60,7 @@ export function isMaskHostsEnabled(): boolean {
     return maskHostsEnabled;
 }
 
-export function isPublicApiHost(host: string): boolean {
+function isPublicApiHost(host: string): boolean {
     const h = host.replace(/^\[|\]$/g, "").toLowerCase();
     return PUBLIC_HOST_SUFFIXES.some((s) => h === s || h.endsWith(`.${s}`));
 }
@@ -69,7 +69,7 @@ function hostMaskedOff(host: string): boolean {
     return !maskHostsEnabled || isPublicApiHost(host);
 }
 
-export function maskHostForLog(host: string): string {
+function maskHostForLog(host: string): string {
     return hostMaskedOff(host) ? host : PRIVATE_HOST;
 }
 
@@ -208,7 +208,7 @@ export function redactForPublish(text: string): string {
  *  0.0.0.0 identify bili's own local proxy, never an external party (same
  *  carve-out logic as maskIpsInText). Used where the masked value must stay
  *  actionable (attribution-health endpoints, host-side event lines). */
-export function maskUrlForDiagnostics(url: string): string {
+function maskUrlForDiagnostics(url: string): string {
     try {
         const u = new URL(url);
         // Node keeps the brackets in hostname for bracketed IPv6 ([::1]).

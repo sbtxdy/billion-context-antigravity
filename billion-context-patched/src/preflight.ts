@@ -52,7 +52,7 @@ function summaryLengthBudgetClause(lengthBudget: number | undefined, minChars: n
 // content — via dedicated summarization calls sized to fit the smaller
 // window, before the payload is forwarded.
 
-export const MAX_PREFLIGHT_ROUNDS = 16;
+const MAX_PREFLIGHT_ROUNDS = 16;
 const CHUNK_FRACTION = 0.6;
 const MIN_CHUNK_TOKENS = 2000;
 const MIN_SUMMARY_CHARS = 50;
@@ -71,7 +71,7 @@ const SUMMARY_JOIN_GAP = 2;
 const MAX_SUMMARY_OUTPUT_TOKENS = 32768;
 // #574: bound on upstream summarization calls per invocation — the multi-range
 // walk can otherwise spend a call per viable range in a block-dense history.
-export const MAX_SUMMARY_CALLS_PER_PREFLIGHT = 16;
+const MAX_SUMMARY_CALLS_PER_PREFLIGHT = 16;
 // #2678/#2667: how many disjoint ranges one preflight round nominates into a
 // SINGLE external-summary batch call. Sized at the executor pool's default
 // concurrency (src/external-summary-runtime.ts): beyond that, extra work items
@@ -205,7 +205,7 @@ const FRESH_PARALLEL_FOLDS = 2;
 // EMERGENCY_FOLD_COVERAGE switches every fold to a deterministic digest
 // (zero upstream calls), so structurally unconvergent payloads converge too.
 
-export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
+type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 
 // #2189: subscription-OAuth credentials (Claude Code login) accept only
 // requests whose system carries the client's billing-attribution block; every
@@ -215,7 +215,7 @@ export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 // summary side-path carry it too. cache_control is dropped (it pinned the
 // client's own placement, not one in bili's summary system); scanning instead
 // of index-0-only survives a host relocating the block.
-export const BILLING_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:";
+const BILLING_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:";
 
 export function extractBillingAttributionBlock(
     system: string | Array<Record<string, unknown>> | undefined,
@@ -236,7 +236,7 @@ export function extractBillingAttributionBlock(
 // limits carry descriptive messages. Retrying the identical shape cannot
 // succeed, so callers fail fast on this signature instead of burning the
 // replay budget. Both halves are required so real-limit wording can't trip it.
-export function isCredentialShapeRejection(status: number, body: string): boolean {
+function isCredentialShapeRejection(status: number, body: string): boolean {
     if (status !== 429) return false;
     try {
         const parsed = JSON.parse(body) as { error?: { type?: unknown; message?: unknown } };
@@ -1243,7 +1243,7 @@ function responsesTerminalDiagnosis(json: Record<string, unknown>): string | nul
 // without this split a flaky summarizer kills the whole preflight. The
 // diagnosis strings are test-pinned, so matching them keeps the classifier in
 // lockstep with what the operator sees.
-export function emptySummaryIsSizeDriven(diagnosis: string): boolean {
+function emptySummaryIsSizeDriven(diagnosis: string): boolean {
     // #2309: reason=max_output_tokens is the Responses-side spelling of the
     // same size signal — the span outgrew the summarizer's output budget.
     return /context_length_exceeded|too long|finish_reason=length\b|stop_reason=max_tokens\b|reason=max_output_tokens\b/i.test(diagnosis);
@@ -1259,7 +1259,7 @@ export function emptySummaryIsSizeDriven(diagnosis: string): boolean {
 // classified here — truncation mid-stream stays the transient case #1767/#780
 // defend. A non-zero answer under MIN_SUMMARY_CHARS also stays off this path:
 // only a genuinely EMPTY normal stop proves the probe path itself is dead.
-export function isDeterministicEmptyCompletion(protocol: PreflightProtocol, json: unknown): boolean {
+function isDeterministicEmptyCompletion(protocol: PreflightProtocol, json: unknown): boolean {
     if (!json || typeof json !== "object") return false;
     if (extractSummaryText(protocol, json as Record<string, unknown>).trim().length > 0) return false;
     const o = json as Record<string, unknown>;
@@ -1808,7 +1808,7 @@ function digestLabelCategory(label: string): string {
     return label;
 }
 
-export function deterministicDigest(entries: DigestEntry[], startRef: string, endRef: string, opts: DeterministicDigestOptions): string {
+function deterministicDigest(entries: DigestEntry[], startRef: string, endRef: string, opts: DeterministicDigestOptions): string {
     const { maxSummary, minSummaryLength, shrinkBound, countText } = opts;
     const totalChars = entries.reduce((sum, entry) => sum + entry.text.length, 0);
     const header = `[deterministic digest ${startRef}:${endRef}] ${entries.length} message(s), ~${totalChars} char(s) total. Emergency fast-path under extreme overflow (#2383): structural digest, no LLM summary; originals preserved - decompress this block to restore them verbatim.`;

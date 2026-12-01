@@ -52,7 +52,7 @@ export interface BatchPruneConfig {
     snipMinToolTokens: number;
 }
 
-export const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
+const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
     enabled: false,
     dedupReads: true,
     purgeErrorInputs: true,
@@ -74,20 +74,20 @@ export const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.fre
     snipMinToolTokens: 250,
 });
 
-export const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
+const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
     w: 1,
     r: 0.1,
     q: 4,
 });
 
-export type PruneStrategyKind =
+type PruneStrategyKind =
     | "dedup-read"
     | "purge-error-input"
     | "shed-old-media"
     | "idle-tool-fold"
     | "emergency-snip";
 
-export interface CommittedPruneEntry {
+interface CommittedPruneEntry {
     kind: PruneStrategyKind;
     stubText?: string;
     argFieldPatches?: Record<string, string>;
@@ -98,7 +98,7 @@ export interface CommittedPruneEntry {
     committedAtTurn: number;
 }
 
-export interface BatchPruneLedger {
+interface BatchPruneLedger {
     turnCounter: number;
     lastCommitTurn: number;
     commits: number;
@@ -109,7 +109,7 @@ export interface BatchPruneLedger {
     lastPassAtMs?: number;
 }
 
-export interface BatchPruneCandidate {
+interface BatchPruneCandidate {
     messageId: string;
     messageIndex: number;
     kind: PruneStrategyKind;
@@ -120,7 +120,7 @@ export interface BatchPruneCandidate {
     storeSpec?: StoreSpec;
 }
 
-export type BatchCommitGateReason =
+type BatchCommitGateReason =
     | "disabled"
     | "no-pending"
     | "fold-piggyback"
@@ -131,7 +131,7 @@ export type BatchCommitGateReason =
     | "cadoc-unprofitable"
     | "cadoc-profitable";
 
-export interface BatchCommitGateInput {
+interface BatchCommitGateInput {
     foldJustCommitted: boolean;
     idleColdCache?: boolean;
     pendingSavingsTokens: number;
@@ -141,26 +141,26 @@ export interface BatchCommitGateInput {
     priceProfile?: PriceProfile;
 }
 
-export interface BatchCommitGateDecision {
+interface BatchCommitGateDecision {
     allow: boolean;
     reason: Exclude<BatchCommitGateReason, "disabled">;
     expectedSavingsUnits: number;
     rewriteCostUnits: number;
 }
 
-export interface ImageTokenEstimateInfo {
+interface ImageTokenEstimateInfo {
     mimeType: string;
     base64: string;
     bytes: number;
 }
 
-export interface CcrPreviewHints {
+interface CcrPreviewHints {
     maxHeadChars?: number;
     maxPreviewChars?: number;
     maxPreviewLines?: number;
 }
 
-export interface ScanBatchPruneOptions {
+interface ScanBatchPruneOptions {
     config?: Partial<BatchPruneConfig>;
     committedIds?: ReadonlySet<string>;
     /** Refs proven recoverable from disk via `decompress({ imageRef })`. */
@@ -183,7 +183,7 @@ export interface ScanBatchPruneOptions {
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
 
-export interface ApplyBatchPruneOptions {
+interface ApplyBatchPruneOptions {
     config?: Partial<BatchPruneConfig>;
     ledger?: BatchPruneLedger;
     foldJustCommitted?: boolean;
@@ -216,7 +216,7 @@ export interface ApplyBatchPruneOptions {
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
 
-export interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
+interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     messages: T[];
     ledger: BatchPruneLedger;
     committedNow: number;
@@ -283,7 +283,7 @@ function finiteRatioInUnit(v: unknown, fallback: number): number {
     return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
 }
 
-export function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
+function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
     if (!raw || typeof raw !== "object") {
         return { ...DEFAULT_BATCH_PRUNE_CONFIG };
     }
@@ -527,7 +527,7 @@ function messageCarriesInlineImage(m: BiliMessage): boolean {
  * real user turns strictly after each message. Split user parts of the same
  * wire content (matching `wireIndex` or `imagePart: true`) stay in one turn.
  */
-export function computeMessageTurnAges(messages: readonly BiliMessage[]): number[] {
+function computeMessageTurnAges(messages: readonly BiliMessage[]): number[] {
     const n = messages.length;
     const isUserTurnStart = new Array<boolean>(n).fill(false);
 
@@ -1110,7 +1110,7 @@ function buildCallArgsByCallId(calls: readonly ExtractedCall[]): Map<string, str
  * 3. `shed-old-media`: aged inline images with verified `recoverableRefs` handles
  * 4. `idle-tool-fold` (when `includeIdleToolFold` is true): lossless CCR archive of aged tool results
  */
-export function scanBatchPruneCandidates(
+function scanBatchPruneCandidates(
     messages: readonly BiliMessage[],
     opts: ScanBatchPruneOptions = {},
 ): BatchPruneCandidate[] {

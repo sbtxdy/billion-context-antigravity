@@ -15,7 +15,7 @@ export interface IngestCleanConfig {
     redactSecrets?: boolean;
 }
 
-export const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> = Object.freeze({
+const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> = Object.freeze({
     enabled: false,
     minChars: 1200,
     maxConsecutiveBlankLines: 2,
@@ -38,28 +38,28 @@ export const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> 
     redactSecrets: false,
 });
 
-export interface IngestCleanLedger {
+interface IngestCleanLedger {
     /** Message id -> deterministic cleaned text or serialized Google response patch JSON. */
     cleanedById: Record<string, string>;
     /** Bounded FIFO list of observed raw message ids (already seen / sent upstream). */
     seenIds: string[];
 }
 
-export interface CleanTextResult {
+interface CleanTextResult {
     text: string;
     changed: boolean;
     savedChars: number;
     redactedCount?: number;
 }
 
-export interface ApplyIngestCleanOptions {
+interface ApplyIngestCleanOptions {
     config?: Partial<IngestCleanConfig>;
     ledger?: IngestCleanLedger;
     /** Message ids already sent to upstream Prompt Cache (never retroactively cleaned). */
     alreadySentIds?: ReadonlySet<string>;
 }
 
-export interface ApplyIngestCleanResult<T extends BiliMessage = BiliMessage> {
+interface ApplyIngestCleanResult<T extends BiliMessage = BiliMessage> {
     messages: T[];
     ledger: IngestCleanLedger;
     cleanedCount: number;
@@ -95,7 +95,7 @@ function finiteIntAtLeast(v: unknown, min: number, fallback: number): number {
     return typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.floor(v)) : fallback;
 }
 
-export function resolveIngestCleanConfig(raw?: Partial<IngestCleanConfig>): Required<IngestCleanConfig> {
+function resolveIngestCleanConfig(raw?: Partial<IngestCleanConfig>): Required<IngestCleanConfig> {
     if (!raw || typeof raw !== "object") {
         return {
             ...DEFAULT_INGEST_CLEAN_CONFIG,
@@ -166,14 +166,14 @@ export function normalizeIngestCleanLedger(raw?: unknown): IngestCleanLedger {
     return { cleanedById, seenIds };
 }
 
-export function extractToolBasename(toolName: string): string {
+function extractToolBasename(toolName: string): string {
     const trimmed = toolName.trim().toLowerCase();
     if (!trimmed) return "";
     const parts = trimmed.split(/(?::|\/|\.|__)+/).filter(Boolean);
     return parts.length > 0 ? parts[parts.length - 1]! : trimmed;
 }
 
-export function isToolExcludedFromIngestClean(
+function isToolExcludedFromIngestClean(
     toolName: string | undefined,
     excludeTools: readonly string[],
 ): boolean {
@@ -213,7 +213,7 @@ export function isToolExcludedFromIngestClean(
 }
 
 /** Deterministic, lossless-semantics cleaner + optional credential redactor for tool outputs. */
-export function cleanToolOutputText(
+function cleanToolOutputText(
     text: string,
     cfg: Partial<IngestCleanConfig> = DEFAULT_INGEST_CLEAN_CONFIG,
     opts?: { noiseClean?: boolean },

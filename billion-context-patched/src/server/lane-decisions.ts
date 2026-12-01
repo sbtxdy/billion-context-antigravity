@@ -391,7 +391,7 @@ function systemOf(parsed: unknown): string | Array<Record<string, unknown>> | un
  * incremental-turn requests already send deltas, and the breaker holds the
  * lane after repeated verified misses. Row-driven truth table:
  * tests/lane-decisions-matrix.test.ts (watermarkGateAllowed rows). */
-export function watermarkGateAllowed(input: {
+function watermarkGateAllowed(input: {
     featureOn: boolean;
     pluginMode: boolean;
     titleGen: boolean;

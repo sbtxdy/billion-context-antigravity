@@ -69,12 +69,9 @@ for (const protocol of ["google"] as const) {
                 for await (const chunk of req) chunks.push(Buffer.from(chunk));
                 calls.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
                 const first = calls.length === 1;
-                const frames = protocol === "anthropic" ? anthropic(first) : protocol === "google" ? google(first) : [
-                    { id: "chat-7", choices: [{ index: 0, delta: { content: "Final answer 你好🔥" }, finish_reason: null }] },
-                    { id: "chat-7", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 60, completion_tokens: 7 } },
-                ];
+                const frames = google(first);
                 res.writeHead(200, { "content-type": "text/event-stream" });
-                res.end(frames.map(value => frame(value, multiline)).join("") + (protocol === "openai" ? "data: [DONE]\n\n" : ""));
+                res.end(frames.map(value => frame(value, multiline)).join(""));
             });
             upstream.listen(0, "127.0.0.1");
             await once(upstream, "listening");
@@ -93,44 +90,28 @@ for (const protocol of ["google"] as const) {
             if (!proxy.listening) await once(proxy, "listening");
             try {
                 const proxyPort = (proxy.address() as import("node:net").AddressInfo).port;
-                const path = protocol === "openai" ? "/v1/chat/completions" : protocol === "anthropic" ? "/v1/messages" : "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
-                const body = protocol === "google" ? { contents: [{ role: "user", parts: [{ text: "Report status then answer." }] }] }
-                    : { model: protocol === "openai" ? "gpt-test" : "claude-test", stream: true, max_tokens: 2048, messages: [{ role: "user", content: "Report status then answer." }] };
+                const path = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+                const body = { contents: [{ role: "user", parts: [{ text: "Report status then answer." }] }] };
                 const response = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}${path}`, {
                     method: "POST", headers: { "content-type": "application/json", "x-acp-session": `multiline-${protocol}-${multiline}` }, body: JSON.stringify(body),
                 });
                 const text = await response.text();
                 assert.equal(response.status, 200);
                 assert.match(text, /Final answer 你好🔥/);
-                assert.equal(calls.length, protocol === "openai" ? 1 : 2, "no empty-reply retry; exactly one status continuation on signed wires");
+                assert.equal(calls.length, 2, "no empty-reply retry; exactly one status continuation on signed wires");
                 const frames = parseFrames(text);
-                if (protocol === "anthropic") {
-                    const deltas = frames.filter(value => value.type === "content_block_delta").map(value => value.delta as Record<string, unknown>);
-                    assert.equal(deltas.map(value => value.thinking ?? "").join(""), thought);
-                    assert.equal(deltas.map(value => value.signature ?? "").join(""), signature);
-                    const messages = calls[1]!.messages as Array<{ content: Array<Record<string, unknown>> }>;
-                    const replayed = messages.flatMap(message => Array.isArray(message.content) ? message.content : []).find(value => value.type === "thinking");
-                    assert.ok(replayed);
-                    assert.equal(replayed.thinking, thought);
-                    assert.equal(replayed.signature, signature);
-                    const starts = frames.filter(value => value.type === "content_block_start").map(value => value.index);
-                    assert.equal(new Set(starts).size, starts.length, "a continuation cannot reuse a client block index");
-                    const start = frames.find(value => value.type === "message_start")!;
-                    assert.deepEqual((start.message as Record<string, unknown>).usage, { input_tokens: 0, output_tokens: 0 });
-                } else if (protocol === "google") {
-                    const parts = frames.flatMap(value => (value.candidates as Array<{ content?: { parts?: Array<Record<string, unknown>> } }> | undefined)?.flatMap(candidate => candidate.content?.parts ?? []) ?? []);
-                    const visible = parts.find(part => part.thought === true);
-                    assert.ok(visible);
-                    assert.equal(visible.text, thought);
-                    assert.equal(visible.thoughtSignature, signature);
-                    const contents = calls[1]!.contents as Array<{ parts: Array<Record<string, unknown>> }>;
-                    const replayed = contents.flatMap(content => content.parts).find(part => part.thought === true);
-                    assert.ok(replayed);
-                    assert.equal(replayed.text, thought);
-                    assert.equal(replayed.thoughtSignature, signature);
-                    const call = contents.flatMap(content => content.parts).find(part => part.functionCall !== undefined);
-                    assert.equal(call?.thoughtSignature, "tool-signature");
-                }
+                const parts = frames.flatMap(value => (value.candidates as Array<{ content?: { parts?: Array<Record<string, unknown>> } }> | undefined)?.flatMap(candidate => candidate.content?.parts ?? []) ?? []);
+                const visible = parts.find(part => part.thought === true);
+                assert.ok(visible);
+                assert.equal(visible.text, thought);
+                assert.equal(visible.thoughtSignature, signature);
+                const contents = calls[1]!.contents as Array<{ parts: Array<Record<string, unknown>> }>;
+                const replayed = contents.flatMap(content => content.parts).find(part => part.thought === true);
+                assert.ok(replayed);
+                assert.equal(replayed.text, thought);
+                assert.equal(replayed.thoughtSignature, signature);
+                const call = contents.flatMap(content => content.parts).find(part => part.functionCall !== undefined);
+                assert.equal(call?.thoughtSignature, "tool-signature");
             } finally {
                 await close(proxy);
                 await close(upstream);

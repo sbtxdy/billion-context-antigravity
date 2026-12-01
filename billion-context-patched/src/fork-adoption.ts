@@ -105,7 +105,7 @@ interface ForkAdoptionPlan {
  *  in-place marking (prepareResponses's `__bili_inplace_sysdev`) is
  *  deliberately NOT replicated: marked or hoisted, those items contribute
  *  no core message either way, so the id set is identical. */
-export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
+function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
     const clone = structuredClone(parsed) as Record<string, unknown>;
     stripRawStage(clone, "google");
@@ -309,7 +309,7 @@ export function applyForkAdoption(session: Session, plan: ForkAdoptionPlan, pare
  *  the tag bytes the provider already cached. Ids absent from the parent's map
  *  are untouched: the stamp-timestamps node mints them honestly on arrival.
  *  Returns the number of entries seeded. */
-export function seedTimestampsFromParent(session: Session, parent: Session | undefined): number {
+function seedTimestampsFromParent(session: Session, parent: Session | undefined): number {
     const src = parent?.state.tsStamps;
     if (!src) return 0;
     const dst = { ...(session.state.tsStamps ?? {}) };
@@ -541,29 +541,6 @@ export function maybeAdoptResume(args: {
  *  path; #1834/#629 reserve forkAdoption for anonymous forks, and answering
  *  to two different switches left the weak path dark while the boot-time
  *  reconcile (below) still adopted. */
-export function maybeAdoptDerivedFork(args: {
-    session: Session;
-    parent: Session;
-    protocol: WireProtocol;
-    parsed: unknown;
-    upstreamOrigin: string;
-    enabled: boolean;
-    log: (level: string, msg: string) => void;
-}): void {
-    const { session, parent, protocol, parsed, upstreamOrigin, enabled, log } = args;
-    if (!enabled || session.metadata.derivedBlocksAdopted === true) return;
-    try {
-        const outcome = maybeAdoptResume({ session, parent, sharedDepth: 0, protocol, parsed, upstreamOrigin, blocksEnabled: true, // #5608-B: a declared-but-byte-mismatched fork may re-render old lines
-        armBoundaryNull: true, log });
-        if (outcome.adoptedActive > 0) {
-            session.metadata.derivedBlocksAdopted = true;
-        } else {
-            log("info", `[${session.id}] [derived] no blocks adopted from ${parent.id} yet (refs-only or none fully present); leaving the gate open so the boot reconcile can retry once the parent folds (#3351)`);
-        }
-    } catch (e) {
-        log("warn", `[${session.id}] [derived] block adoption from ${parent.id} failed (${String(e)}); continuing fresh (#2807)`);
-    }
-}
 
 /**
  * Lineage reconcile on boot (#2807 / #1333): the derived fork lineage is

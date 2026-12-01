@@ -112,7 +112,7 @@ function userPackFile(name: string): string {
     return join(configDir(), "packs", `${name}.json`);
 }
 
-export function packSurfaceHasContent(surface: ReturnType<typeof sanitizePackSurface>): boolean {
+function packSurfaceHasContent(surface: ReturnType<typeof sanitizePackSurface>): boolean {
     return Object.entries(surface).some(([, value]) =>
         value !== undefined &&
         (typeof value !== "object" || value === null ? true : Object.keys(value).length > 0));

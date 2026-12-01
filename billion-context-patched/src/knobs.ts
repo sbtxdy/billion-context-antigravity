@@ -367,17 +367,6 @@ export function persistEnabled(): boolean {
     return filePersist().enabled !== false;
 }
 
-// --- auto-mode classifier forge (#2740) ---
-
-/** BILI_AUTO_MODE_FORGE > autoModeForge.enabled > true (#2740 owner decision:
- *  local forge ON by default — zero egress/billing for the lane; "0"/"false"
- *  restores pure passthrough for users who pay for real verdicts). */
-export function autoModeForgeEnabled(): boolean {
-    const envRaw = process.env.BILI_AUTO_MODE_FORGE;
-    if (envRaw !== undefined) return !(envRaw === "0" || envRaw === "false");
-    return loadConfigFile().autoModeForge?.enabled !== false;
-}
-
 // --- pi/omp plugin tool guardrails (#3066, #3331) — read in the pi/omp host
 // process, so the env tier is what the launcher forwards; the FILE tier reads
 // the same state dir's config the proxy reads. ---
@@ -578,16 +567,6 @@ export function updateCheckIntervalMs(): number {
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : 3 * 60 * 1000;
 }
 
-/** BILI_UPDATE_POLICY_URL > update.policyUrl > undefined (caller applies the
- *  official-repo raw default). The override exists for TESTS — the production
- *  URL is fixed to the official repo (#3619 security boundary). */
-export function updatePolicyUrl(): string | undefined {
-    const envRaw = process.env.BILI_UPDATE_POLICY_URL;
-    if (envRaw !== undefined && envRaw.trim().length > 0) return envRaw.trim();
-    const f = loadConfigFile().update?.policyUrl;
-    return typeof f === "string" && f.trim().length > 0 ? f.trim() : undefined;
-}
-
 /** BILI_UPDATE_STAGGER_MIN_MS > update.staggerMinDelayMs > undefined. The
  *  undefined result means "not set locally": the caller composes with the
  *  remote policy's default window and then the built-in 15-min floor (#3619).
@@ -641,58 +620,13 @@ export function ccrRetrievalTtlMs(): number {
     return Number.isFinite(v) && v >= 0 ? v : 10 * 60 * 1000;
 }
 
-export type CodexCompactMode = "intercept" | "pass";
+type CodexCompactMode = "intercept" | "pass";
 
 /** BILI_CODEX_COMPACT > codexCompact > "intercept". Read per-request so the kill-switch flips without a restart. */
 export function codexCompactMode(): CodexCompactMode {
     const envRaw = process.env.BILI_CODEX_COMPACT;
     if (envRaw !== undefined) return envRaw.trim().toLowerCase() === "pass" ? "pass" : "intercept";
     return loadConfigFile().codexCompact === "pass" ? "pass" : "intercept";
-}
-
-/** BILI_DSH_AUTHORED_COMPACTION — #3733 bili-authored dsh client compaction.
- *  Default OFF ("0"/unset): the #1729 guard keeps refusing dsh's native
- *  compaction summarize calls, exactly as before. "1": when the session
- *  holds active fold blocks, the guard site answers the call LOCALLY with
- *  our folded snapshot (zero egress) instead of refusing — dsh records our
- *  checkpoint and its file shrinks (#3733/#3723). Read per-request so a
- *  running proxy flips without a restart. Env-only for the rollout window;
- *  the #2028-style file/web toggle follows once adopted. */
-export function dshAuthoredCompactionEnabled(): boolean {
-    const envRaw = process.env.BILI_DSH_AUTHORED_COMPACTION;
-    if (envRaw !== undefined) return envRaw.trim() !== "0";
-    // #3723/#3901 flip: ON by default since the 0.1.203 dogfood window held
-    // (the guard answers locally, zero egress — the failure mode is a dsh
-    // checkpoint not shrinking, never data loss). The config-file key
-    // `dsh.authoredCompaction` mirrors the env; "0"/false is the escape
-    // hatch back to the #1729 refusal path.
-    const file = loadConfigFile().dsh?.authoredCompaction;
-    if (typeof file === "boolean") return file;
-    return true;
-}
-
-/** BILI_DSH_CONTEXT_TAB > dsh.contextTab > true (#4237). Whether the official
- *  dsh client registers its per-session Context tab (conversation.view slot).
- *  Default ON = today's behavior; "0"/"false" (env) or false (file) hides the
- *  top-bar entry only — compression is untouched and the ledger stays
- *  reachable through the settings section, the plugin bundle config face, the
- *  Web UI and /acp. Resolved by the host half at page-load time and shipped to
- *  the browser half via the __BILI__ snapshot / /bili/origin route. */
-export function dshContextTabEnabled(): boolean {
-    const envRaw = process.env.BILI_DSH_CONTEXT_TAB;
-    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
-    return loadConfigFile().dsh?.contextTab !== false;
-}
-
-/** dsh.contextTabLabel (#4237): custom label for that Context tab. File-only
- *  on purpose (#2030 env-var discipline: a display preference, not a secret /
- *  spawn channel / host posture) and settable from the Web config page. A
- *  trimmed non-empty string wins over the built-in localized label; anything
- *  else keeps it. */
-export function dshContextTabLabel(): string | undefined {
-    const f = loadConfigFile().dsh?.contextTabLabel;
-    const s = typeof f === "string" ? f.trim() : "";
-    return s.length > 0 ? s : undefined;
 }
 
 type PluginBypassOverride = "auto" | "on" | "off";
@@ -780,16 +714,6 @@ export function dump4xxEnabled(): boolean {
     const envRaw = process.env.BILI_DUMP_4XX;
     if (envRaw !== undefined) return envRaw === "1";
     return fileDiag().dump4xx === true;
-}
-
-/** ACP_DEBUG > debug > false — the existing global verbose-debug switch,
- *  resolved EXACTLY like Options.debug (src/config.ts): same expression, so
- *  the two surfaces can never disagree on any input. Reused by the
- *  pi-lane nudge debug surface (src/nudge-debug.ts / src/agent/pi.ts) so the
- *  feature rides the familiar debug switch instead of adding a knob of its
- *  own. */
-export function debugEnabled(): boolean {
-    return (process.env.ACP_DEBUG ?? (loadConfigFile().debug ? "1" : "0")) === "1";
 }
 
 /** BILI_DUMP_4XX_MAX_BYTES > diagnostics.dump4xxMaxBytes > 2 MiB (floor 1 KiB). */
@@ -1104,25 +1028,6 @@ export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fil
  *  pure-sqlite default being in effect. */
 export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fileValue?: string): boolean {
     return resolveJsonWriterChoice(env, fileValue) === "off";
-}
-
-/** Snapshot-render SHADOW observability switch (#3756 follow-up): compute the
- *  snapshot view on every armed proxy turn WITHOUT using it (outbound bytes
- *  stay the legacy path), classify the diff against what was actually sent,
- *  and record per-session counters surfaced by the web panel + the
- *  `snapshot-shadow` diagnostics topic. This is how the fleet proves the
- *  render engine healthy BEFORE the rollout flip — the same dry-run-then-flip
- *  discipline storage used (#2815 shadow → #3818 full default).
- *  Env BILI_SNAPSHOT_SHADOW (0/false/off = off; 1/true/on = on) wins over the
- *  config-file `snapshot.shadow` boolean; absent everywhere = ON (the render
- *  lane itself stays rollout-gated at 0%, so the shadow lane is pure
- *  observation). Garbage spellings fall through to the file/default tier.
- *  Pure: env + file value in, decision out (never throws). */
-export function resolveSnapshotShadow(env: NodeJS.ProcessEnv = process.env, fileShadow?: boolean): boolean {
-    const raw = env.BILI_SNAPSHOT_SHADOW?.trim().toLowerCase();
-    if (raw === "1" || raw === "true" || raw === "on") return true;
-    if (raw === "0" || raw === "false" || raw === "off") return false;
-    return typeof fileShadow === "boolean" ? fileShadow : true;
 }
 
 /** SQLite engine self-download switch (#2833): env BILI_SQLITE_AUTO_DOWNLOAD

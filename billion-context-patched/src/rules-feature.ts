@@ -27,7 +27,7 @@ export function rulesEnabled(config: Config): boolean {
 // without a request context and falls back to the base kernel Config —
 // prepare* therefore stores the last resolved rules block per session for
 // that path to read.
-export function effectiveRulesConfig(session: Session | undefined, fallback: Config): NonNullable<Config["rules"]> | undefined {
+function effectiveRulesConfig(session: Session | undefined, fallback: Config): NonNullable<Config["rules"]> | undefined {
     const meta = session?.metadata[EFFECTIVE_RULES_KEY];
     if (meta && typeof meta === "object" && typeof (meta as Record<string, unknown>).enabled === "boolean") {
         return meta as NonNullable<Config["rules"]>;
@@ -46,7 +46,7 @@ export function effectiveRulesEnabled(session: Session | undefined, fallback: Co
     return effectiveRulesConfig(session, fallback)?.enabled === true;
 }
 
-export type RuleExecCtx = {
+type RuleExecCtx = {
     config: Config;
     session: Session;
     log?: (msg: string) => void;

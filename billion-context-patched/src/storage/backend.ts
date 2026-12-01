@@ -152,7 +152,7 @@ export interface StorageBackend {
     init?(): Promise<void>;
 }
 
-export type StorageReadView = Pick<StorageBackend, "getSessionRow" | "getMessages" | "getBlocks" | "getDeadRefs" | "getRefs" | "getCcrEntries" | "getOrphanViews" | "getStateFields">;
+type StorageReadView = Pick<StorageBackend, "getSessionRow" | "getMessages" | "getBlocks" | "getDeadRefs" | "getRefs" | "getCcrEntries" | "getOrphanViews" | "getStateFields">;
 
 /** The sqlite backend: the existing UnifiedStore behind the async contract.
  *  Synchronous under the hood; `Promise.resolve` wrapping only. */

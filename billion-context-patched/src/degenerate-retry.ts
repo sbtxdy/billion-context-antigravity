@@ -27,7 +27,7 @@ export const DEGENERATE_RETRY_NUDGE =
  *  present the model with a byte-identical prompt. Each sentence keeps the
  *  same contract as DEGENERATE_RETRY_NUDGE: push the pending action or an
  *  explicit final answer. */
-export const DEFAULT_DEGENERATE_RETRY_NUDGES: readonly string[] = [
+const DEFAULT_DEGENERATE_RETRY_NUDGES: readonly string[] = [
     DEGENERATE_RETRY_NUDGE,
     "Please continue with the unfinished task.",
     "You stopped before acting. Finish now: issue the pending tool call, or state your final answer in one line.",

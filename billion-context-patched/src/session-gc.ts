@@ -105,7 +105,7 @@ function num(v: unknown): number | null {
 
 /** Interpret a parsed session record (v3 envelope or legacy flat, grouped-then-
  *  flat fallbacks mirroring the readers in persist.ts). Null when unusable. */
-export function viewFromParsed(parsed: unknown): FileView | null {
+function viewFromParsed(parsed: unknown): FileView | null {
     const top = asRecord(parsed);
     if (!top) return null;
     const payload = asRecord(top.payload);
@@ -143,7 +143,7 @@ export function viewFromParsed(parsed: unknown): FileView | null {
  *  so the size gate never mixes estimators (chars÷4 undercounts CJK-heavy
  *  stores up to 4×). Null when the value is not a store envelope — the
  *  caller keeps the session rather than guessing at an unknown companion. */
-export function contentStoreTokens(parsed: unknown): number | null {
+function contentStoreTokens(parsed: unknown): number | null {
     const rec = asRecord(parsed);
     if (!rec || rec.version !== 1) return null;
     const byHash = asRecord(rec.byHash);
@@ -157,7 +157,7 @@ export function contentStoreTokens(parsed: unknown): number | null {
     return tokens;
 }
 
-export function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxTokens">): boolean {
+function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxTokens">): boolean {
     if (now - view.savedAt < cfg.maxAgeMs) return false;
     if (view.everCompressed) return false;
     // #1180: the companion store's lossless originals die with this file, so

@@ -107,7 +107,7 @@ export function conversationHeaderSource(headers: Record<string, string | string
 }
 
 /** Memory workers replay the parent history but keep their tool tail private. */
-export function zcodeMemoryConversation(parent: string, headers: Record<string, string | string[] | undefined>): string | undefined {
+function zcodeMemoryConversation(parent: string, headers: Record<string, string | string[] | undefined>): string | undefined {
     if (headers["x-zcode-query-source"] !== "project_memory_extract"
         || headers["x-zcode-session-type"] !== "other"
         || headers["x-session-id"] !== parent) return undefined;
@@ -227,7 +227,7 @@ export function instructionsFingerprintApplies(headers: Record<string, string | 
  * Detection only — the client-identity DECISION lives in the lane-decisions
  * wire-client registry (#3482 site 4), same shape as
  * instructionsFingerprintApplies above. */
-export function claudeAnthropicPersonaOrderApplies(headers: Record<string, string | string[] | undefined>): boolean {
+function claudeAnthropicPersonaOrderApplies(headers: Record<string, string | string[] | undefined>): boolean {
     return resolveWireClientProfile(wireClientSignals(headers)).personaOrderKeyed;
 }
 
@@ -241,9 +241,6 @@ export function claudeAnthropicPersonaOrderApplies(headers: Record<string, strin
  *  substring, so the wrapper shape does not matter). Returns undefined when
  *  absent — the overwhelmingly common case (main turns, other hosts,
  *  un-upgraded installs) keeps resolution byte-identical to before. */
-export function claudeSubagentLaneTokenOf(_messages: unknown): string | undefined {
-    return undefined;
-}
 
 /** #1916/#1307/#1314: whether the persona fingerprint (session id + system
  *  hash, "hash 不一样自动分裂") should participate in the compression-session
@@ -328,62 +325,6 @@ export function affinityToken(identity: ConversationIdentity): string | undefine
     return identity.clientProvided ? identity.value : undefined;
 }
 
-/**
- * #2218/#2645: decide what to do with `prompt_cache_key` on an outbound
- * OpenAI chat body.
- *
- * "stamp" — the proxy writes its own conversation id into the field. Only the
- * internal plugin lane qualifies (the winning conversation header is the
- * bili-internal x-bili-plugin-conversation one — body-keyed relays such as
- * the workbuddy panel read the body only and would otherwise fall to a
- * content digest) and the client sent no key of its own (client value wins).
- *
- * #2645 probe-and-remember (replaces the old destination-shape gate): under
- * `routing` auto/enabled, stamping applies to every destination shape —
- * loopback pools, docker/LAN/VPS pools, plain remote relays alike all keep
- * their affinity signal (the static loopback/rewritten-route heuristics hurt
- * the two big pool populations while trying to protect strict direct APIs).
- * The protection comes from the egress A/B seam (src/server/relay.ts +
- * src/pck-probe.ts): when an egress carrying the key 400s, the identical
- * request is re-sent once without it — accepted ⇒ causation confirmed and this
- * exact origin+model pair stops being stamped for the process lifetime
- * (in-memory, restart resets, surfaced via log/acp_status/web panel); still
- * failing ⇒ inconclusive, nothing learned. Client-supplied keys pass through
- * verbatim UNTIL their pair is A/B-ablated, after which they are withheld too
- * (otherwise every turn re-paid the 400 round trip); that withholding is
- * likewise in-memory and visible on the same surfaces. The A/B seam works in
- * EVERY routing mode, including disabled (it still guards client keys).
- *
- * #5079 routing switch: `routing === "disabled"` (the default) never stamps —
- * bili writes no prompt_cache_key of its own at all. A key echoing the
- * conversation id back on the plugin lane (`sessionId`) is bili's own prior
- * emission (dsh PI_CACHE_RETENTION / the omp/dsh extension stamp), not a
- * client value, so it is dropped too; any other client value stays
- * client-owned and passes through even under disabled.
- */
-type RelayAffinityPckDecision = "stamp" | "keep-client" | "drop";
-
-export function resolveRelayAffinityPck(
-    identityHeaderName: string | undefined,
-    clientPck: unknown,
-    egressUrl: string | undefined,
-    upstreamOrigin: string,
-    routing: PromptCacheRouting,
-    sessionId?: string,
-    modelId?: unknown,
-): RelayAffinityPckDecision {
-    const ablated = false;
-    const internalLane = identityHeaderName === "x-bili-plugin-conversation";
-    const raw = typeof clientPck === "string" ? clientPck.trim() : "";
-    // #5079: the plugin lane's identity always derives from the bili-internal
-    // header (pck promotion only fires without one), so a body key equal to
-    // the session id here can only be bili's own machinery echoing back.
-    const biliOwned = internalLane && raw.length > 0 && sessionId !== undefined && raw === sessionId;
-    if (clientPck !== undefined && !biliOwned) return ablated ? "drop" : "keep-client";
-    if (ablated || !internalLane) return "drop";
-    if (routing === "disabled") return "drop";
-    return "stamp";
-}
 
 /**
  * Promote a Responses body's `prompt_cache_key` over a content-fingerprint
@@ -411,25 +352,6 @@ export function preferPromptCacheKeyIdentity<T extends ConversationIdentity>(
     return { ...identity, value: pck, source: "prompt-cache-key", clientProvided: true };
 }
 
-/**
- * zed cloud wire thread_id promotion (#zed-cloud): cloud.zed.dev carries the
- * conversation id ONLY in the request envelope (`{thread_id, prompt_id,
- * provider, model, provider_request}`) — the inner provider body has none and
- * zed sends no roster conversation header. `thread_id` is zed's stable
- * per-thread uuid (the agent thread id), so it is exactly the missing signal
- * the content-fingerprint fallback stands in for. It only replaces the
- * fingerprint — real conversation headers and body session_ids stay stronger,
- * so this can never override an identity the client stated more explicitly.
- */
-export function preferZedThreadIdIdentity<T extends ConversationIdentity>(
-    identity: T | undefined,
-    threadId: unknown,
-): T | undefined {
-    if (!identity || identity.source !== "content-fingerprint") return identity;
-    const tid = typeof threadId === "string" ? threadId.trim() : "";
-    if (tid.length === 0) return identity;
-    return { ...identity, value: tid, source: "zed-thread-id", clientProvided: true };
-}
 
 /**
  * Codex turn-metadata partitioning (#316 / PR-A).
@@ -554,7 +476,7 @@ const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive age
  *  agent-id/system-prefix path byte-for-byte. */
 const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
-export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
+function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
     const raw = headers["x-claude-code-request-class"];
     const v = typeof raw === "string" ? raw.trim() : "";
     return v !== "" && (CLAUDE_REQUEST_CLASSES as readonly string[]).includes(v) ? v : undefined;

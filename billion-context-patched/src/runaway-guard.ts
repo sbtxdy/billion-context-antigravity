@@ -81,10 +81,10 @@ export const TEXT_RUN_THRESHOLD = DEFAULT_TEXT_RUN_THRESHOLD;
 // 200-char symbol-loop threshold. Give newline codepoints (`\n` / `\r`) a
 // higher effective ceiling while keeping every other codepoint (including
 // space " ", "\t", "=", "-", emoji) strictly on `baseThreshold`.
-export const NEWLINE_RUN_MULTIPLIER = 5;
-export const NEWLINE_RUN_FLOOR = 1000;
+const NEWLINE_RUN_MULTIPLIER = 5;
+const NEWLINE_RUN_FLOOR = 1000;
 
-export function effectiveTextRunThreshold(cp: string, baseThreshold: number): number {
+function effectiveTextRunThreshold(cp: string, baseThreshold: number): number {
     if (baseThreshold <= 0) return 0;
     if (cp === "\n" || cp === "\r") {
         return Math.max(baseThreshold * NEWLINE_RUN_MULTIPLIER, NEWLINE_RUN_FLOOR);

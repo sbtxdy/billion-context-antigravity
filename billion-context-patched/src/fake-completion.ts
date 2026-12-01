@@ -44,7 +44,7 @@ const RESPONSES_TOOL_BLOCK = /"type"\s*:\s*"function_call"/;
 // (`"functionCall":{"name":…}`) inside candidates[*].content.parts.
 const GOOGLE_TOOL_BLOCK = /"functionCall"\s*:\s*\{/;
 
-export function hasToolBlock(protocol: WireProtocol, rawText: string): boolean {
+function hasToolBlock(protocol: WireProtocol, rawText: string): boolean {
     switch (protocol) {
         case "anthropic":
             return ANTHROPIC_TOOL_BLOCK.test(rawText);
@@ -83,7 +83,7 @@ const TOOL_CLOSE_SCALE_CAP = 32;
 // tool tag OR 2+ distinct closing tags. A LONE closing tag in prose (a model
 // discussing tool-call code) does not qualify — that is the false positive the
 // plain fragment detector would otherwise trigger on.
-export function hasToolCallStructure(text: string): boolean {
+function hasToolCallStructure(text: string): boolean {
     if (!containsToolCallXmlFragment(text)) return false;
     const closes = new Set<string>();
     let closeCount = 0;

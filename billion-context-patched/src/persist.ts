@@ -367,7 +367,7 @@ export function fileNameMatchesId(base: string, id: string, protocol?: string, u
  *  file, counting the just-created copy. The newest copy carries the forensics;
  *  older copies of the same base are redundant history of an already-fresh-
  *  started session. */
-export const CORRUPT_SIBLING_CAP = 1;
+const CORRUPT_SIBLING_CAP = 1;
 
 /** #5779: bound `.corrupt-<ts>` quarantine copies so a hot session can no
  *  longer accumulate unbounded forensic weight on disk (issue #5779: 273 ×
@@ -376,7 +376,7 @@ export const CORRUPT_SIBLING_CAP = 1;
  *  even under clock skew; older ones are deleted. Best-effort: an unreadable
  *  dir or a locked file (Windows AV) skips the entry and the next quarantine
  *  retries the sweep. Returns removal counts for log lines; never throws. */
-export function pruneCorruptSiblings(baseFile: string, keepPath?: string): { removed: number; locked: number } {
+function pruneCorruptSiblings(baseFile: string, keepPath?: string): { removed: number; locked: number } {
     const dir = path.dirname(baseFile);
     const prefix = `${path.basename(baseFile)}.corrupt-`;
     const keepName = keepPath ? path.basename(keepPath) : undefined;
@@ -410,7 +410,7 @@ export function pruneCorruptSiblings(baseFile: string, keepPath?: string): { rem
  *  are fine, the process just could not afford them this round. The
  *  "Maximum call stack size exceeded" RangeError is structural pathology
  *  (genuinely pathological payload depth) and stays on the corruption side. */
-export function isAllocationFailureError(error: unknown): boolean {
+function isAllocationFailureError(error: unknown): boolean {
     return error instanceof RangeError && /allocation failed|heap out of memory/i.test(error.message);
 }
 
@@ -4317,7 +4317,7 @@ function restoreBlockContents(entries: Iterable<readonly [string, unknown]>): Ma
 /** #4942: the record→legacy-view adapter the sidecar ingest path runs on
  *  every committed record — exported so the hermetic seam suite can build a
  *  sidecar against a stub backend with the SAME adapter the store uses. */
-export function recordToLegacyView(record: unknown): LegacySessionLike | null {
+function recordToLegacyView(record: unknown): LegacySessionLike | null {
     const s = buildSession(record as PersistedSession);
     return toLegacyLike(s);
 }

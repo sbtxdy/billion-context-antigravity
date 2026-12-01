@@ -247,14 +247,6 @@ function overrideFor(feature: string, file: RolloutFileConfig | undefined): Roll
     return o && typeof o === "object" && !Array.isArray(o) ? o : {};
 }
 
-/** #5403 watermark intro notice: true when the user's file carries NO
- *  explicit override for the feature (neither shorthand nor object field —
- *  a salt/base-only entry still counts as having touched the knob), so a
- *  user who already made the call is never nagged. */
-export function featureOverrideAbsent(feature: string, file: RolloutFileConfig | undefined): boolean {
-    return Object.keys(overrideFor(feature, file)).length === 0;
-}
-
 function resolveInternal(feature: string, ctx: RolloutCtx, visited: Set<string>): RolloutDecision {
     const env = ctx.env ?? process.env;
     const file = ctx.file ?? loadConfigFile().rollout;

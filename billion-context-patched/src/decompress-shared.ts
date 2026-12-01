@@ -526,7 +526,7 @@ export function storeEffectiveSearchPlanAware(session: Session, on: boolean): vo
     session.metadata[EFFECTIVE_SEARCH_PLAN_KEY] = on;
 }
 
-export function effectiveSearchPlanAware(session: Session | undefined): boolean {
+function effectiveSearchPlanAware(session: Session | undefined): boolean {
     return session?.metadata[EFFECTIVE_SEARCH_PLAN_KEY] === true;
 }
 

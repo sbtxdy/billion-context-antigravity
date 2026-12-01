@@ -352,7 +352,7 @@ export function combineMessageProtectedPredicate(
 
 // Single source of truth for raw->resolved absorb: applyCompressSettings and the
 // plugin-lane base stamp (#1359) both go through this or they drift apart.
-export function resolveAbsorbSettings(s: CompressSettings["absorb"]): AbsorbConfig | undefined {
+function resolveAbsorbSettings(s: CompressSettings["absorb"]): AbsorbConfig | undefined {
     if (s === undefined) return undefined;
     const d = DEFAULT_ABSORB_CONFIG;
     return {

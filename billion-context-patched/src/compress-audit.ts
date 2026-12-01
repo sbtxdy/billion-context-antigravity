@@ -1,7 +1,7 @@
 import { detectErrorToolResult, type CoreMessage } from "acp-kernel";
 import { redactSecretsInText } from "./secret-redact.js";
 
-export type CompressAuditMode = "warn" | "strict";
+type CompressAuditMode = "warn" | "strict";
 
 export interface CompressAuditConfig {
     /** Enable lightweight zero-LLM audit on committed compression blocks. Default false (opt-in). */
@@ -18,7 +18,7 @@ export interface CompressAuditConfig {
     maxReportedPaths: number;
 }
 
-export const DEFAULT_COMPRESS_AUDIT_CONFIG: Readonly<Required<CompressAuditConfig>> = Object.freeze({
+const DEFAULT_COMPRESS_AUDIT_CONFIG: Readonly<Required<CompressAuditConfig>> = Object.freeze({
     enabled: false,
     mode: "warn",
     dateGrounding: false,
@@ -27,32 +27,32 @@ export const DEFAULT_COMPRESS_AUDIT_CONFIG: Readonly<Required<CompressAuditConfi
     maxReportedPaths: 4,
 });
 
-export interface DateGroundEntry {
+interface DateGroundEntry {
     phrase: string;
     resolved: string;
 }
 
-export interface DateGroundResult {
+interface DateGroundResult {
     text: string;
     changed: boolean;
     groundedCount: number;
     entries: DateGroundEntry[];
 }
 
-export type AuditFindingCode =
+type AuditFindingCode =
     | "missing_paths"
     | "missing_error_signal"
     | "hallucinated_refs"
     | "degenerate_summary";
 
-export interface AuditFinding {
+interface AuditFinding {
     code: AuditFindingCode;
     severity: "warn" | "critical";
     message: string;
     details?: string[];
 }
 
-export interface BlockAuditMetrics {
+interface BlockAuditMetrics {
     sourceTokens: number;
     sourcePaths: number;
     retainedPaths: number;
@@ -72,7 +72,7 @@ export interface BlockAuditReport {
     metrics: BlockAuditMetrics;
 }
 
-export interface SanitizeSummaryResult {
+interface SanitizeSummaryResult {
     summary: string;
     changed: boolean;
     redactedCount: number;
@@ -470,7 +470,7 @@ function detectDegenerateSummary(summary: string): string | null {
     return null;
 }
 
-export interface AuditBlockOptions {
+interface AuditBlockOptions {
     config?: Partial<CompressAuditConfig>;
     knownRefs?: ReadonlySet<string>;
     sourceTokens?: number;

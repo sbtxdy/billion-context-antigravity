@@ -66,7 +66,7 @@ import { logRequestCost } from "./request-cost.js";
 // nothing to drop (fast path). Gated by the `passDshExtensions` rollout flag
 // (default OFF = strip). RELEASE the intercept by flipping the flag to 100% once
 // the client-extension sideband ships (#6785 / discussion #7439). Exported for tests.
-export function withoutDshClientExtensions(parsed: unknown): unknown {
+function withoutDshClientExtensions(parsed: unknown): unknown {
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return parsed;
     const rec = parsed as Record<string, unknown>;
     if (!Object.keys(rec).some((k) => k.startsWith("dsh_"))) return parsed;

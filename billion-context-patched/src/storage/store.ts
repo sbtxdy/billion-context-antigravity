@@ -75,7 +75,7 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
-export function rewriteArchiveLog(file: string, text: string): void {
+function rewriteArchiveLog(file: string, text: string): void {
     const target = realpathSync(file);
     const tmp = `${target}.${randomUUID()}.tmp`;
     let fd: number | undefined;
@@ -418,7 +418,7 @@ export interface IngestSessionInput {
 const EXT_KEY_MAX = 256;
 const EXT_VALUE_MAX_BYTES = 4 * 1024 * 1024;
 
-export function validateExtKey(value: string, what: string): void {
+function validateExtKey(value: string, what: string): void {
     if (typeof value !== "string" || value.length === 0 || value.length > EXT_KEY_MAX) {
         throw new Error(`[storage] extension ${what} must be a non-empty string of at most ${EXT_KEY_MAX} characters`);
     }
@@ -430,7 +430,7 @@ export function validateExtKey(value: string, what: string): void {
     }
 }
 
-export function serializeExtValue(value: unknown): string {
+function serializeExtValue(value: unknown): string {
     const json = JSON.stringify(value);
     if (json === undefined) {
         throw new Error("[storage] extension values must be JSON-serializable (undefined/functions are not)");
@@ -449,18 +449,6 @@ export function serializeExtValue(value: unknown): string {
  *  entry is a review event and must be registered there too. The 4 MB
  *  serializeExtValue ceiling above stays as the last-resort tripwire for
  *  the session_ext side of the API. */
-export const KV_VALUE_MAX_CHARS = 256;
-export const KV_VALUE_WHITELIST = new Set(["prefix-affinity|v1", "plugin-conversations|table"]);
-
-export function assertKvValueSize(namespace: string, key: string, value: unknown): void {
-    if (KV_VALUE_WHITELIST.has(`${namespace}|${key}`)) return;
-    const json = JSON.stringify(value);
-    const size = json === undefined ? 0 : json.length;
-    if (size > KV_VALUE_MAX_CHARS) {
-        throw new Error(`[storage] kv value too large: ${namespace}|${key} = ${size} chars (max ${KV_VALUE_MAX_CHARS} — eg-plane cap: retire the payload or add a registered whitelist entry, discussions/7735)`);
-    }
-}
-
 /** Escapes LIKE metacharacters for the ESCAPE '\\' clause used by listKv. */
 function likeEscape(prefix: string): string {
     return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);

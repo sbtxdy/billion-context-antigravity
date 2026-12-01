@@ -19,7 +19,7 @@ export interface ConflictEvent {
     detail: string;
 }
 
-export const CONFLICT_LEDGER_MAX = 20;
+const CONFLICT_LEDGER_MAX = 20;
 
 /** #2102: events newer than this count as ACTIVE (live double-compression
  *  risk); older ones are historical stock. Internal constant — deliberately

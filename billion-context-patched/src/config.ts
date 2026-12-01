@@ -47,7 +47,7 @@ export function safeReadJson(path: string): unknown {
  *  return context windows (verified across OpenAI/Anthropic/zhipu/comfly),
  *  so the proxy cannot discover them at runtime — the user must declare them.
  */
-export type ProviderRoute = {
+type ProviderRoute = {
     models?: Record<string, ModelEntry>;
     /** Per-URL upstream HTTP proxy. Overrides the global `proxy`. Empty string
      *  means "explicitly direct" (override global with no proxy). Format:
@@ -161,7 +161,7 @@ export type ProviderRoutes = Record<string, ProviderRoute>; // key = upstream UR
  *  per-provider (`providers[url].cacheKeepalive`) — merged per-field
  *  provider-wins by resolveCacheKeepalive (src/cache-keepalive.ts); env BILI_
  *  CACHE_KEEPALIVE* wins over both. All fields optional; unset = default. */
-export interface CacheKeepaliveSettings {
+interface CacheKeepaliveSettings {
     /** Master switch. Default false (opt-in feature). */
     enabled?: boolean;
     /** Cadence factor applied to the TTL tier (default 0.9 → 5m tier pings
@@ -1305,10 +1305,6 @@ function warnInertRoutingFields(key: string, obj: Record<string, unknown> | null
     );
 }
 
-export function _resetNamedProviderWarningsForTest(): void {
-    seenNamedProviderWarnings.clear();
-}
-
 /** #3632: does a resolved route carry any routing field the request path
  *  consumes? Bare marker entries (`{}` values) earn no inert-lane warnings —
  *  there is nothing for them to apply. */
@@ -1623,7 +1619,7 @@ function normAbsorbValue(field: string, v: unknown): unknown {
     return v;
 }
 
-export function findAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: CompressSettings["absorb"]): string[] {
+function findAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: CompressSettings["absorb"]): string[] {
     const out: string[] = [];
     const check = (scope: string, level?: CompressSettings["absorb"]) => {
         if (!level) return;
@@ -1695,7 +1691,7 @@ const CCR_OPTIONAL_DEFAULTS = {
  *  sessions (base config governs there). Empty when base ccr is not enabled —
  *  no plugin session can arm then, so nothing diverges (#1273 keeps
  *  route-scoped-only enablement proxy-mode-only by design). */
-export function findCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): CcrOverrideDivergence[] {
+function findCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): CcrOverrideDivergence[] {
     const base = globalCompress?.ccr;
     if (base?.enabled !== true) return [];
     const out: CcrOverrideDivergence[] = [];
@@ -1953,74 +1949,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     };
 }
 
-/** The resolved mitm.domains tier exactly as loadOptions computes it (config
- *  file ∪ BILI_MITM_DOMAINS, deduped). Exported so launchers can mirror the
- *  precise whitelist their proxy child will use when deciding MITM vs blind
- *  tunnel (#1403) — pass the env the CHILD will see, not process.env. */
-export function resolveMitmDomains(env: NodeJS.ProcessEnv): string[] {
-    return dedupeDomains([
-        ...(loadConfigFile().mitm?.domains ?? []),
-        ...splitCsv(env.BILI_MITM_DOMAINS),
-    ]);
-}
-
-/** The mitm tier exactly as a spawned proxy child RECORDS it in its instance
- *  file (server.ts writes [] when mitm is disabled, even with domains
- *  configured): loadOptions' BILI_MITM / file mitm.enabled gate applied on top
- *  of its file-first/env-second union, evaluated against the env the child will
- *  actually see. `passed` is the explicit list a launcher injects into the
- *  child's BILI_MITM_DOMAINS at spawn time (CLI lanes); undefined/empty means
- *  the child inherits the ambient value (native lanes). Attachers must want
- *  THIS value — neither the raw caller list nor the raw union converges:
- *  domainless native bootstraps never matched a configured owner's tier, CLI
- *  lists miss the config-file layer, and a disabled-mitm child records []
- *  (#3436/#3540/#3551). */
-export function resolveRecordedMitmDomains(passed: readonly string[] | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
-    const fileConfig = loadConfigFile();
-    const enabled = (env.BILI_MITM ?? (fileConfig.mitm?.enabled === false ? "0" : "1")) !== "0";
-    if (!enabled) return [];
-    const effective = passed && passed.length > 0 ? passed.join(",") : env.BILI_MITM_DOMAINS;
-    return dedupeDomains([
-        ...(fileConfig.mitm?.domains ?? []),
-        ...splitCsv(effective),
-    ]);
-}
-
-/** #4850: passthrough-axis twin of resolveRecordedMitmDomains (#3436
- *  discipline) — an instance record carries the CONFIG-MERGED mode
- *  (`passthrough: true` in the config file flips a spawned child even when
- *  the launcher passed no --passthrough flag; an inherited ACP_PASSTHROUGH
- *  reaches the child the same way), while launcher callers pass a raw boolean
- *  flag (native lanes hardcode false). Attach-side shape checks must compare
- *  against what a spawned child would RECORD, not the raw caller input. */
-export function resolveRecordedPassthrough(flag: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-    return flag || passthroughState(env).enabled;
-}
-
-/** #1392: opted-in non-http(s) baseUrl providers — providers-table entries
- *  (key = provider id) with `compactionOptIn: true` ∪
- *  BILI_NON_HTTP_PROVIDERS, deduped. Exported so launchers can mirror the list
- *  to the client env (BILI_NON_HTTP_PROVIDERS) exactly like resolveMitmDomains. */
-export function resolveNonHttpProviders(env: NodeJS.ProcessEnv = process.env): string[] {
-    const out = new Set<string>();
-    // #1392: the opt-in lives in the existing providers table — the KEY is the
-    // provider id (a non-URL key is inert for routing: longest-prefix matching
-    // never hits it), and the entry's compactionOptIn===true opts it in. Only
-    // meaningful for providers whose baseUrl is not http(s); widening the
-    // candidate set is all it does — carriage evidence still decides.
-    const providers = loadConfigFile().providers;
-    if (providers && typeof providers === "object") {
-        for (const [id, v] of Object.entries(providers)) {
-            if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-            const key = id.trim();
-            if (key.length > 0 && (v as Record<string, unknown>).compactionOptIn === true) out.add(key);
-        }
-    }
-    for (const id of splitCsv(env.BILI_NON_HTTP_PROVIDERS)) {
-        out.add(id);
-    }
-    return [...out];
-}
 
 /** `pi.subagents` section of the config file (#2230 config-home): the home
  *  for the built-in pi-lane acp_delegate surface. Fields map 1:1 onto the
@@ -2028,7 +1956,7 @@ export function resolveNonHttpProviders(env: NodeJS.ProcessEnv = process.env): s
  *  two renames vs the deprecated acp.json keys: `prompt` replaces
  *  `delegatePrompt`, and `debug` is scoped to the sub-agent subsystem (the
  *  top-level `debug` key stays the proxy's own). See docs/configuration.md. */
-export interface PiSubagentsFileConfig {
+interface PiSubagentsFileConfig {
     /** Master switch, default true. `false` (or the boolean shorthand
      *  `"pi": {"subagents": false}`) removes the three tools, the
      *  system-prompt section and the fleet shortcut (new session required). */
@@ -2887,7 +2815,7 @@ interface ResignFileSettings {
  *  (lowercase, as it appears on the wire's Authorization header) so the
  *  field stays generic — adding a second re-signable scheme later adds a
  *  key, not a redesign (#1884). */
-export const RESIGN_BUILTIN_SCHEME = "sdk-hmac-sha256";
+const RESIGN_BUILTIN_SCHEME = "sdk-hmac-sha256";
 
 /** Scheme-keyed re-sign policy: key = lowercase Authorization scheme
  *  (e.g. "sdk-hmac-sha256"). The built-in key resolves out of the box
@@ -2901,7 +2829,7 @@ type ResignSchemeMap = Record<string, ResignFileSettings>;
  *  undefined when neither env nor file sets it — the signer then falls back
  *  to account-pool discovery. The free-quota model knob is resolved
  *  separately at level 3 (ModelEntry.benefit). */
-export interface ResignSettings {
+interface ResignSettings {
     enabled: boolean;
     passthrough: boolean;
     credentialRef?: string;
@@ -2916,7 +2844,7 @@ export interface ResignSettings {
  *  signature: the built-in key resolves with defaults when the file says
  *  nothing about it (out-of-box), and a scheme the file only mentions under
  *  a different key never leaks into another key's policy. */
-export function resolveResignSettings(env: NodeJS.ProcessEnv = process.env, provider: ResignSchemeMap = {}, scheme: string = RESIGN_BUILTIN_SCHEME): ResignSettings {
+function resolveResignSettings(env: NodeJS.ProcessEnv = process.env, provider: ResignSchemeMap = {}, scheme: string = RESIGN_BUILTIN_SCHEME): ResignSettings {
     const key = scheme.trim().toLowerCase();
     const file = loadConfigFile().resign?.[key] ?? {};
     const providerBlock = provider?.[key] ?? {};
@@ -3105,7 +3033,7 @@ function warnInertResignPassthrough(obj: Record<string, unknown>): void {
  *  range (32768–60999) so the ladder never lands on OS-assigned ports; 8787
  *  stays reserved as the USER zone (manual `bili start`). Env BILI_ZONE_PORT
  *  overrides the base for the whole zone. */
-export const ZONE_PORT_BASE = 18787;
+const ZONE_PORT_BASE = 18787;
 
 export function resolveZonePortBase(env: NodeJS.ProcessEnv = process.env): number {
     const fromEnv = Number.parseInt(env.BILI_ZONE_PORT ?? "", 10);
@@ -3121,7 +3049,7 @@ export function resolveZonePortBase(env: NodeJS.ProcessEnv = process.env): numbe
  *  The installer no longer persists this — zone drift is repaired by the
  *  SessionStart hook rewriting the managed block to the live origin every
  *  session. */
-export function resolveClaudeNativePort(env: NodeJS.ProcessEnv = process.env): number | undefined {
+function resolveClaudeNativePort(env: NodeJS.ProcessEnv = process.env): number | undefined {
     const fromEnv = Number.parseInt(env.BILI_CLAUDE_NATIVE_PORT ?? "", 10);
     if (Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv < 65536) return fromEnv;
     const fromFile = loadConfigFile().claude?.nativePort;
@@ -3152,86 +3080,6 @@ export function resolveMessageTimestamps(fileCompress?: CompressSettings, env: N
     return fileCompress?.messageTimestamps !== false;
 }
 
-/** #1660: explicit override of the zcode lane's port (env only — the store
- *  is re-derived at every bootstrap, nothing is baked at install time).
- *  Defined means a strict-port launch; undefined means the lane's sticky
- *  zone port. Legacy wrappers pinned to the old 48789 default are migrated
- *  by the bootstrap's origin-drift repair (routeZcodeConfig rewrites the
- *  store to the live origin). */
-export function resolveZcodeNativePort(env: NodeJS.ProcessEnv = process.env): number | undefined {
-    const fromEnv = Number.parseInt(env.BILI_ZCODE_PORT ?? "", 10);
-    if (Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv < 65536) return fromEnv;
-    return undefined;
-}
-
-/** Client-side routing exemptions (#1622): providers whose route declares
- *  `direct: true` are never pointed through bili by store-rewriting native
- *  lanes. Returns the normalized URL keys (the same key space findRoute
- *  matches against). */
-export function zcodeDirectPrefixes(env: NodeJS.ProcessEnv = process.env): string[] {
-    const routes = loadRoutes(env);
-    return Object.entries(routes).filter(([, r]) => r.direct === true).map(([k]) => k);
-}
-
-/** #1335: the native-hook attach-gate escape hatch. True when the user
- *  deliberately runs lifecycle-less resident daemons for native hooks to ride:
- *  env BILI_NATIVE_ATTACH_EXTERNAL (1/true vs 0/false) wins over the file's
- *  `native.attachExternal`, which must be exactly `true` (any other value —
- *  including garbage — leaves the gate closed). Default false. */
-export function resolveNativeAttachExternal(env: NodeJS.ProcessEnv = process.env): boolean {
-    const fromEnv = (env.BILI_NATIVE_ATTACH_EXTERNAL ?? "").trim().toLowerCase();
-    if (fromEnv === "1" || fromEnv === "true") return true;
-    if (fromEnv === "0" || fromEnv === "false") return false;
-    return loadConfigFile().native?.attachExternal === true;
-}
-
-/** #2905: ordered cross-lane attach fallbacks for native hooks (see the
- *  `native.attachLanePriority` field docs). Normalized: non-array/garbage →
- *  [], string elements trimmed + deduped, empty entries dropped. */
-export function resolveNativeAttachLanePriority(): string[] {
-    const raw = loadConfigFile().native?.attachLanePriority;
-    if (!Array.isArray(raw)) return [];
-    const out: string[] = [];
-    for (const item of raw) {
-        if (typeof item !== "string") continue;
-        const t = item.trim();
-        if (t.length > 0 && !out.includes(t)) out.push(t);
-    }
-    return out;
-}
-
-/** #3373: the /__bili/ admin relay gate (fail-closed). Read per use — the
- *  config file cache makes this cheap and hot edits apply without a host
- *  restart. */
-export function adminRelayEnabled(): boolean {
-    return loadConfigFile().security?.adminRelay === true;
-}
-
-/** #2877: the native-hook discovery policy. "own-lane" (default) rides only a
- *  same-lane daemon and never falls back to a lane-less / user-zone one;
- *  "global-fallback" restores the pre-#2877 fallback. Env
- *  BILI_NATIVE_ATTACH_POLICY wins over the file's native.attachPolicy; any
- *  unrecognized value leaves the default "own-lane". */
-export function resolveNativeAttachPolicy(env: NodeJS.ProcessEnv = process.env): "own-lane" | "global-fallback" {
-    const norm = (v: string | undefined) => (v ?? "").trim().toLowerCase();
-    const fromEnv = norm(env.BILI_NATIVE_ATTACH_POLICY);
-    if (fromEnv === "global-fallback" || fromEnv === "global") return "global-fallback";
-    if (fromEnv === "own-lane" || fromEnv === "ownlane" || fromEnv === "strict") return "own-lane";
-    const file = norm(loadConfigFile().native?.attachPolicy);
-    if (file === "global-fallback" || file === "global") return "global-fallback";
-    return "own-lane";
-}
-
-/** #2877: an explicit attach target origin (any URL, local or remote). When
- *  present a hook attaches only to that origin instead of discovering. Env
- *  BILI_MCP_PROXY (also set by --origin) wins over the file's native.attachUrl;
- *  empty/whitespace values are treated as unset. */
-export function resolveNativeAttachUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
-    const fromEnv = (env.BILI_MCP_PROXY ?? "").trim();
-    if (fromEnv.length > 0) return fromEnv;
-    const file = (loadConfigFile().native?.attachUrl ?? "").trim();
-    return file.length > 0 ? file : undefined;
-}
 
 /** Template written on first run so the user has a file to edit instead
  *  of having to invent the path/schema. Left empty on purpose: the proxy
@@ -3344,7 +3192,7 @@ function parseDeclaredWireProtocol(v: unknown): WireProtocol | undefined {
 
 /** #1843 L3: per-image token ceiling — positive integer only (lenient like
  *  parseImageBilling: anything else is dropped, never a throw). */
-export function parseImageTokenCap(value: unknown): number | undefined {
+function parseImageTokenCap(value: unknown): number | undefined {
     return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 

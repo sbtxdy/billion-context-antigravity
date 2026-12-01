@@ -46,7 +46,7 @@ function opaqueLabel(part: Record<string, unknown>): string {
 
 /** The images this core message carries, in wire order. Empty for plain-text
  *  messages (the common case — this is called per message per chunk). */
-export function messageImages(m: CoreMessage): ImageRef[] {
+function messageImages(m: CoreMessage): ImageRef[] {
     const mm = m as BiliMessage;
     // Anthropic: each image block becomes its own core message; the same
     // sidecar field also carries structured tool_results, so gate on type.

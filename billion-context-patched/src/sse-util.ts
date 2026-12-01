@@ -93,20 +93,6 @@ export function sseEventData(frame: string): string | null {
     return parts.length > 0 ? parts.join("\n") : null;
 }
 
-/** Replace the complete payload while preserving event/id/retry/comments.
- * Call only when an event needs rewriting; unedited frames stay verbatim. */
-export function replaceSseEventData(frame: string, data: string): string {
-    const out: string[] = [];
-    let replaced = false;
-    for (const line of frame.split("\n")) {
-        if (line === "data" || line.startsWith("data:")) {
-            if (!replaced) for (const part of data.split("\n")) out.push(`data: ${part}`);
-            replaced = true;
-        } else out.push(line);
-    }
-    return out.join("\n");
-}
-
 /** Read buffered SSE event payloads. Multiple data fields belong to ONE
  *  event and are joined with LF before a consumer parses JSON. Keep the final
  *  residual available: callers retain their own framing/terminal validity

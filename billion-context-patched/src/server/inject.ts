@@ -1,37 +1,13 @@
 import type { Config, PackSurface, Prompts, ToolPrompts } from "acp-kernel";
 import { applyAcpToolOverrides, buildBlockOpsSystemPrompt, defaultPrompts } from "acp-kernel";
 import type { ProxyOptions } from "../config.js";
-import { type AnthropicRequestBody, type GoogleFunctionDeclaration, type GoogleTool, type OpenAITool } from "acp-kernel/wire";
+import { type AnthropicRequestBody, type GoogleFunctionDeclaration, type GoogleTool } from "acp-kernel/wire";
 import { appendSystemText } from "../util.js";
 import { absorbEnabled, absorbToolName } from "../absorb.js";
 import { blockOpsEnabled } from "../acp-block-ops.js";
-import { PROXY_TOOL_NAMES, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, packOwnsDescription, ptcNoteMode, withAcpNotes, withAcpNotesOpenAI, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, packOwnsDescription, ptcNoteMode, withAcpNotes, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { forceTextProtocol as knobForceTextProtocol, renderNone as knobRenderNone } from "../knobs.js";
 import { GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-
-export const CODEX_EXEC_EXEMPT_NOTE = " This proxy-provided tool has no functions.exec SDK binding: call it DIRECTLY as a normal tool call using its declared name and namespace. Do not invoke it through tools.* inside functions.exec; the proxy executes the direct call server-side.";
-
-// Hint detection must not widen the shared omnibus reachability gate (#5592).
-function hasCodexExec(tools: readonly unknown[], namespace = ""): boolean {
-    for (const value of tools) {
-        if (value === null || typeof value !== "object") continue;
-        const tool = value as { type?: unknown; name?: unknown; tools?: unknown };
-        const name = typeof tool.name === "string" ? tool.name : "";
-        const qualifiedName = namespace ? `${namespace}.${name}` : name;
-        if ((tool.type === "custom" || tool.type === "function") && qualifiedName === "functions.exec") return true;
-        if (!Array.isArray(tool.tools)) continue;
-        if (tool.type === "namespace" && name && hasCodexExec(tool.tools, qualifiedName)) return true;
-        if (tool.type === "additional_tools" && hasCodexExec(tool.tools, namespace)) return true;
-    }
-    return false;
-}
-
-function withCodexExecNotes<T extends { name?: string; description?: string }>(tools: readonly T[], skip: ReadonlySet<string>): T[] {
-    return tools.map((tool) => typeof tool.name === "string" && PROXY_TOOL_NAMES.has(tool.name)
-        && !skip.has(tool.name) && typeof tool.description === "string"
-        ? { ...tool, description: tool.description + CODEX_EXEC_EXEMPT_NOTE }
-        : tool);
-}
 
 export function injectSystem(
     parsed: AnthropicRequestBody,
@@ -98,12 +74,6 @@ export function injectTool(tools: unknown[] | undefined, extras?: readonly { nam
     return mergeOwnedTools<unknown>(tools, acp, extras ?? [], (t) => (t as { name?: string })?.name);
 }
 
-export function injectOpenaiTool(tools: OpenAITool[] | undefined, extras?: readonly OpenAITool[], toolPrompts?: ToolPrompts, ccrOn = false): OpenAITool[] {
-    const mode = ptcNoteMode((tools ?? []).map((t) => t?.function?.name));
-    const acp = withAcpNotesOpenAI(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_OPENAI : BILI_ACP_TOOLS_OPENAI_NO_RANGE, toolPrompts) as OpenAITool[], mode, packOwnsDescription(toolPrompts));
-    return mergeOwnedTools<OpenAITool>(tools, acp, extras ?? [], (t) => t?.function?.name);
-}
-
 export function injectGoogleTool(tools: GoogleTool[] | undefined, extra?: { name: string }[], toolPrompts?: ToolPrompts, ccrOn = false): GoogleTool[] {
     const clientNames: (string | undefined)[] = [];
     for (const tool of tools ?? []) for (const decl of tool?.functionDeclarations ?? []) clientNames.push(decl?.name);
@@ -122,19 +92,4 @@ export function injectGoogleTool(tools: GoogleTool[] | undefined, extra?: { name
     return [...tools, { functionDeclarations: missing as GoogleFunctionDeclaration[] }];
 }
 
-/** When true, the Responses path teaches compression via a text trigger
- *  instead of a function tool. Used for hosts (OpenAI Codex code_mode) whose
- *  server-side tools are disabled the moment any `tools` entry is declared.
- *  In text mode we keep `tools` untouched (undefined) so code_mode stays
- *  active, and detect the trigger in the output_text stream instead. */
 export const FORCE_TEXT_PROTOCOL = knobForceTextProtocol();
-/** Inject all ACP tools (compress/decompress/search_context/acp_status) in
- *  Responses API flat format, matching the PROXY_TOOL_NAMES set the compress
- *  loop dispatches on. Idempotent. */
-export function injectResponsesTool(tools: unknown[] | undefined, toolsToAdd: readonly { name: string }[] = BILI_ACP_TOOLS_RESPONSES, toolPrompts?: ToolPrompts): unknown[] {
-    const mode = ptcNoteMode((tools ?? []).map((t) => (t as { name?: string })?.name));
-    const ownedDescriptions = packOwnsDescription(toolPrompts);
-    let base = withAcpNotes(applyAcpToolOverrides(toolsToAdd, toolPrompts), mode, ownedDescriptions);
-    if (hasCodexExec(tools ?? [])) base = withCodexExecNotes(base, ownedDescriptions);
-    return mergeOwnedTools<unknown>(tools, base, [], (t) => (t as { name?: string })?.name);
-}

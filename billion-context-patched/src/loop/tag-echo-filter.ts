@@ -444,14 +444,6 @@ export const MARKER_LINE = /^\p{So}(?:[ \t])?\[ACP\][^\n]*\n?/gmu;
 // filter pass, under-pushing leaks a forged marker.
 const MARKER_TAIL = /(?:^|\n)[^\x00-\x7F](?:[ \t])?(?:\[ACP|\[AC|\[A|\[)?$/u;
 
-/** Fast-path gate for the streaming pipes (#717): could this chunk contain a
- *  forged marker line, or leave a marker head undecidable across the chunk
- *  boundary? Coarse by design — a false positive costs one no-op filter pass,
- *  but skipping a chunk that carries or starts a forged line forwards it raw. */
-export function mayStartMarkerLine(s: string): boolean {
-    return s.includes("[ACP]") || MARKER_TAIL.test(s);
-}
-
 export function stripMarkerLines(text: string): string {
     return text.replace(MARKER_LINE, "");
 }
@@ -647,7 +639,7 @@ export function containsEchoResidue(s: string): boolean {
 // stitch it back together. Pure-prose chunks still skip the machine
 // (byte-identical passthrough); only chunks with a tag-head tail ("\x3c", "\x3c/",
 // "\x3ca", "\x3cac", "\x3cacp ...attrs", "\x3c/acp ...") engage it.
-export function mayStartRenderTag(s: string): boolean {
+function mayStartRenderTag(s: string): boolean {
     // MANGLED_OPEN carries its own ">" (PARTIAL_TAIL only sees unterminated
     // tails), so it is tested directly: a chunk with a complete mangled open
     // must engage the machine to drop it.
@@ -662,11 +654,8 @@ export function mayStartRenderTag(s: string): boolean {
 // mayStartRenderTag: isOrphanMarkupText (#1760) consumes those for
 // degenerate-turn accounting, where a prose tail such as "a<b" must stay
 // prose, not residue.
-const BROAD_TAG_HEAD_TAIL = new RegExp("\x3c\\/?[A-Za-z0-9]{0,16}$");
-export function mayStartDegenerateRenderTag(s: string): boolean {
-    return BROAD_TAG_HEAD_TAIL.test(s);
-}
 
+const BROAD_TAG_HEAD_TAIL = new RegExp("\x3c\\/?[A-Za-z0-9]{0,16}$");
 // #361: tool-call XML template fragments a model may echo from the context
 // (same source as acp tag echo — the model "writes the tool call as text").
 // Detected + warned for attribution, NOT stripped: a closing tool-XML tag
@@ -723,15 +712,10 @@ export function toolCallEmissionSpan(text: string): { start: number; end: number
     return { start: lead, end: lead + end };
 }
 
-/** Whole field is a tool-call emission (see above). */
-export function isToolCallEmission(text: string): boolean {
-    return toolCallEmissionSpan(text) !== null;
-}
-
 /** A field that opens on a tool-call CLOSE whose remainder is nothing but
  *  refs and whitespace — the tail half of an emission split across a field
  *  boundary (defensive; no production record yet). */
-export function isOrphanToolCallTail(text: string): boolean {
+function isOrphanToolCallTail(text: string): boolean {
     if (!TC_ORPHAN_HEAD.test(text)) return false;
     return /^\s*(?:m\d{4,}\s*)*$/.test(text.replace(TC_TAG_STRIP, ""));
 }
@@ -769,7 +753,7 @@ function canonicalEmissionForm(t: string): string {
  *  contained in the request bytes, whitespace/escape-insensitively; a
  *  model-invented emission (the production shape, where the ref points at a
  *  tool result the user never wrote) cannot match. */
-export function emissionEchoesRequest(spanText: string, requestText: string | undefined): boolean {
+function emissionEchoesRequest(spanText: string, requestText: string | undefined): boolean {
     if (typeof requestText !== "string" || requestText.length === 0 || spanText.length === 0) return false;
     if (requestText.includes(spanText)) return true;
     const needle = canonicalEmissionForm(spanText);
@@ -783,7 +767,7 @@ const TC_OPEN_NAMES = ["function_calls", "function", "tool_calls", "tool_call", 
  *  start of a tool call: "open" when a name head has reached its boundary
  *  (space/=/>), "prefix" while it may still grow into one, "none" when no
  *  name head remains possible. */
-export function toolCallOpenStatus(s: string): "none" | "prefix" | "open" {
+function toolCallOpenStatus(s: string): "none" | "prefix" | "open" {
     let prefix = false;
     for (const name of TC_OPEN_NAMES) {
         for (const head of ["\x3c" + name, "\x3cantml:" + name]) {
@@ -804,16 +788,6 @@ export function toolCallOpenStatus(s: string): "none" | "prefix" | "open" {
         }
     }
     return prefix ? "prefix" : "none";
-}
-
-/** Per-chunk gate: does the chunk contain or end with a tool-call open, so
- *  the streaming machine must engage to decide whether the field is a
- *  whole-field emission? */
-export function mayStartToolCallEmission(s: string): boolean {
-    for (let i = s.indexOf("\x3c"); i !== -1; i = s.indexOf("\x3c", i + 1)) {
-        if (toolCallOpenStatus(s.slice(i)) !== "none") return true;
-    }
-    return false;
 }
 
 // ─── #1634: bili-owned internal artifacts echoed by the model ───────────────
@@ -888,7 +862,7 @@ function headBlockCut(s: string): number {
     return -1;
 }
 
-export function stripBiliArtifacts(text: string): string {
+function stripBiliArtifacts(text: string): string {
     let out = text;
     for (;;) {
         const span = nextChainSpan(out);
@@ -940,7 +914,7 @@ const HEAD_PREFIX_TAIL = new RegExp("(?:^|\n)(" + [...new Set([
  *  internal artifact, or leave one undecidable across the chunk boundary?
  *  Coarse by design — a false positive costs one no-op filter pass, but
  *  skipping a chunk that carries or starts an artifact forwards it raw. */
-export function mayStartBiliInternal(s: string): boolean {
+function mayStartBiliInternal(s: string): boolean {
     return containsBiliInternalText(s) || CHAIN_PARTIAL_TAIL.test(s) || HEAD_PREFIX_TAIL.test(s);
 }
 
@@ -956,7 +930,7 @@ export function mayStartBiliInternal(s: string): boolean {
 // the one-shot retry (#732/#821) on a healthy turn. Tagged echoes need no help
 // here: their drop already sets sawStrippedEcho upstream.
 const TAG_PARTIAL_TAIL = new RegExp("(\x3c" + NAME + "\\s[^<>]*|\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?|\x3c\\/?[aAcCpPiI]*(?:\/)?)$");
-export function isOrphanMarkupText(s: string): boolean {
+function isOrphanMarkupText(s: string): boolean {
     return RENDER_TAG_DETECT.test(s) || TAG_PARTIAL_TAIL.test(s) || containsMarkerLineText(s) || mayStartBiliInternal(s);
 }
 
@@ -1794,31 +1768,6 @@ export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestTex
     return obj;
 }
 
-// Plugin-passthrough parity for the Anthropic wire: strip `delta.text` on
-// content_block_delta streams and `content[].text` on non-streaming message
-// bodies. Signed `thinking` / `redacted_thinking` blocks are LEFT byte-for-byte
-// (#1960/KDD#10): they are verified against their signature on replay, so any
-// rewrite desyncs them and bricks the session — matching the loop adapters'
-// "prose filters never touch thinking" treatment. Mutates in place.
-export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText?: string): T {
-    if (!obj || typeof obj !== "object") return obj;
-    const o = obj as Record<string, unknown>;
-    const d = o["delta"];
-    if (d && typeof d === "object") {
-        const dd = { ...(d as Record<string, unknown>) };
-        dd["text"] = stripIfString(dd["text"], drop, requestText);
-        o["delta"] = dd;
-    }
-    if (Array.isArray(o["content"])) {
-        o["content"] = (o["content"] as unknown[]).map((c) => {
-            if (!c || typeof c !== "object") return c;
-            const cc = c as Record<string, unknown>;
-            if (typeof cc["text"] !== "string") return c;
-            return { ...cc, text: stripIfString(cc["text"], drop, requestText) };
-        });
-    }
-    return obj;
-}
 
 // Strip render tags from the text fields of a Responses-API event/response
 // object (mutates in place). Handles the shapes that carry literal text:
@@ -1828,7 +1777,7 @@ export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText
 // fragment carriers) are deliberately untouched (#1039): they carry user
 // intent that hosts execute/persist, so a shape-based false positive would
 // silently corrupt data — only model prose is stripped.
-export function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     if (typeof o.text === "string") o.text = stripAcpTags(o.text, drop, requestText);

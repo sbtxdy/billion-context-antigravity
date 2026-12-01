@@ -27,7 +27,7 @@ interface TurnOutcome {
 // "max_output_tokens". Anchored + case-insensitive so no other reason
 // ("stop_sequence", "content_filter", "tool_use") can match.
 const MAX_OUTPUT_REASON_RE = /^(?:length|max_tokens|incomplete|max_output_tokens)$/i;
-export function isMaxOutputReason(reason: string | undefined): boolean {
+function isMaxOutputReason(reason: string | undefined): boolean {
     return typeof reason === "string" && MAX_OUTPUT_REASON_RE.test(reason);
 }
 

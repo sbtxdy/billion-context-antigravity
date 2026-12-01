@@ -10,27 +10,27 @@
  * 4. Lossless Recovery & Slice Efficiency (SHA-256 exact restore + sliced token savings)
  */
 
-export interface StageTokenBreakdown {
+interface StageTokenBreakdown {
     ingestCleanSavedTokens: number;
     ccrSavedTokens: number;
     batchPruneSavedTokens: number;
     foldSavedTokens: number;
 }
 
-export interface EfficiencyMetrics {
+interface EfficiencyMetrics {
     rawTokens: number;
     finalTokens: number;
     tokenReductionPct: number;
     stages: StageTokenBreakdown;
 }
 
-export interface CacheStabilityMetrics {
+interface CacheStabilityMetrics {
     prefixByteChecks: number;
     prefixByteMatches: number;
     prefixStabilityPct: number;
 }
 
-export interface FidelityMetrics {
+interface FidelityMetrics {
     errorOutputsTotal: number;
     errorOutputsPreserved: number;
     errorPreservationPct: number;
@@ -48,7 +48,7 @@ export interface FidelityMetrics {
     auditGoodCasesFalsePositive: number;
 }
 
-export interface RecoveryMetrics {
+interface RecoveryMetrics {
     archivedItemsTotal: number;
     losslessExactMatches: number;
     losslessRecoveryPct: number;
@@ -69,7 +69,7 @@ export interface ScenarioResult {
     recovery: RecoveryMetrics;
 }
 
-export interface BenchmarkSuiteReport {
+interface BenchmarkSuiteReport {
     schemaVersion: "metrics-v2";
     generatedAt: string;
     totalDurationMs: number;

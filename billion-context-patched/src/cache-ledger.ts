@@ -672,7 +672,7 @@ export function noteClientAbort(session: Session): void {
 // #5795: single source of truth for the credential header names — the 429
 // governor's hold key (upstream-throttle.ts) and the pre-ingest fast path
 // (server/handle.ts) must read exactly these headers or holds go unmatched.
-export const CREDENTIAL_HEADER_NAMES = ["authorization", "x-api-key", "api-key", "x-goog-api-key"] as const;
+const CREDENTIAL_HEADER_NAMES = ["authorization", "x-api-key", "api-key", "x-goog-api-key"] as const;
 
 /** #2131: stable fingerprint of the outbound credential — the ONLY form the
  *  key is ever persisted in (raw secrets never reach the ledger, logs or the
@@ -1329,7 +1329,7 @@ export function cacheLedgerIsEmpty(session: Session): boolean {
 // reconstructed — every other line/fold/agg field is byte-identical.
 type UsageSample = { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string };
 type UsageForkRow = { at: number; S: number; sigma: number; X?: number; V?: number; Vp?: number; bid: string };
-export type EgressUsageEvent =
+type EgressUsageEvent =
     | { type: "M"; at: number }
     | { type: "S"; at: number; payload: { s: UsageSample; model?: string } }
     | { type: "F"; at: number; payload: UsageForkRow };
@@ -2356,7 +2356,7 @@ function stampedPriceProfile(session: Session): PriceProfile | undefined {
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export interface ModelSwitchEvent {
+interface ModelSwitchEvent {
     seq: number;
     at: number;
     from: string | null;

@@ -45,7 +45,7 @@ import type { Session } from "./session.js";
 
 /** Consecutive idle/zombie rounds before a remedy arms. Constant by design
  * (#2155: no new config knobs); recorded in docs/technical-notes.md. */
-export const SELF_HEAL_WINDOW = 5;
+const SELF_HEAL_WINDOW = 5;
 
 /** #3004: wall-clock cap on the suppress-nudge remedy. Release is
  * evidence-based (a reduction or bili tool use lifts it), but when the agent
@@ -159,16 +159,6 @@ function declaresMcpBiliInList(entries: unknown, depth: number): boolean {
         if (declaresMcpBiliInList(rec["tools"], depth + 1)) return true;
     }
     return false;
-}
-
-/** Strict MCP-lane evidence: the request itself declares the fixed bili MCP
- *  server — either as flat `mcp__bili__<tool>` names (legacy/other hosts) or
- *  as a Codex-style Responses namespace entry named exactly `mcp__bili`.
- *  Bare ACP names can also be wire-injected by the proxy, so they must not
- *  authorize a pending MCP registration (#3522). */
-export function declaresMcpBiliToolsOnWire(parsed: unknown): boolean {
-    if (parsed === null || typeof parsed !== "object") return false;
-    return declaresMcpBiliInList((parsed as Record<string, unknown>)["tools"], 0);
 }
 
 export function countBiliToolUses(messages: CoreMessage[]): number {

@@ -57,7 +57,7 @@ export function scrubLoneSurrogateEscapesOnJson(text: string): string {
  *  U+FFFD escape. Strict upstream parsers reject the ENTIRE body for one
  *  unpaired escape (#1615 family: an ACP-status report re-decoded into a real
  *  half, which then re-serialized unpaired on every later request). */
-export function scrubLoneSurrogateEscapes(text: string): string {
+function scrubLoneSurrogateEscapes(text: string): string {
     if (text.indexOf("\\u") === -1) return text;
     const n = text.length;
     // Copy each unchanged span whole (slice) and hop between backslashes via
@@ -122,8 +122,4 @@ export function scrubLoneSurrogatesOnWire(text: string): string {
  *  one space; anything past `cap` code units is cut on a code-point boundary
  *  and marked with an ellipsis. Text already inside both bounds is returned
  *  unchanged apart from the outer trim callers did before. */
-export function boundedLine(text: string, cap: number): string {
-    const flat = text.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
-    if (flat.length <= cap) return flat;
-    return `${safePrefix(flat, cap - 1).trimEnd()}\u2026`;
-}
+

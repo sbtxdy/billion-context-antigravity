@@ -603,7 +603,7 @@ export function blockCoverageTimes(block: CompressionBlock, state: CompressionSt
 // bili.log must carry only the length — never the head/tail excerpts. The
 // model-facing receipt keeps the full fingerprint (#1294 integrity check);
 // the two consumers diverge by design.
-export function summaryFingerprintLogLine(blockId: string, summary: string): string {
+function summaryFingerprintLogLine(blockId: string, summary: string): string {
     return ` · ${blockId} summary ${summary.length}ch`;
 }
 
@@ -615,7 +615,7 @@ export function summaryFingerprintLogLine(blockId: string, summary: string): str
 // correlation dies, and guessing is impossible without the salt (which never
 // leaves the process).
 const MSG_ID_LOG_SALT = randomBytes(8).toString("hex");
-export function saltedMsgIdForLog(id: string, salt: string = MSG_ID_LOG_SALT): string {
+function saltedMsgIdForLog(id: string, salt: string = MSG_ID_LOG_SALT): string {
     return "x_" + createHash("sha256").update(`${salt}:${id}`).digest("hex").slice(0, 10);
 }
 
@@ -873,7 +873,7 @@ const DEGENERATE_FOLD_COVERAGE = 0.8;
  *  already-compressed warnings): with a truly empty view nothing else anchors,
  *  so every uncovered-boundary shape can only fail or corrupt.
  *  Null = no refusal, proceed. */
-export function noVisibleContextRefusal(
+function noVisibleContextRefusal(
     ctx: RewriteCtx,
     ranges: ParsedRange[],
     opts?: { loopTracking?: boolean },
@@ -931,7 +931,7 @@ export function noVisibleContextRefusal(
  *  A non-empty live view stays authoritative — the store is never consulted
  *  for it. Shared by the plain-compress lane (applyRanges) and the external-
  *  summary lane (applyConfiguredCompression). */
-export function recoverEvictedView(ctx: RewriteCtx): void {
+function recoverEvictedView(ctx: RewriteCtx): void {
     if ((ctx.compressMessages ?? ctx.messages).length > 0) return;
     const recovered = peekStoredTailView(ctx.session.id);
     if (recovered && recovered.length > 0) {
@@ -992,7 +992,7 @@ export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionS
     return stubs;
 }
 
-export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRange[]): Array<{ startRef: string; endRef: string }> {
+function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRange[]): Array<{ startRef: string; endRef: string }> {
     const stubs = visibleSummaryStubs(ctx.compressMessages ?? ctx.messages, ctx.session.state);
     if (stubs.size === 0) return [];
     const hits: Array<{ startRef: string; endRef: string }> = [];
@@ -1991,12 +1991,6 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
 }
 
 export type JsonToolCall = { name: string; args: unknown; id?: string };
-
-export function runJsonRewrite(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => string): unknown {
-    let step = steps.next();
-    while (!step.done) step = steps.next(execute(step.value));
-    return step.value;
-}
 
 export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => Promise<string>): Promise<unknown> {
     let step = steps.next();

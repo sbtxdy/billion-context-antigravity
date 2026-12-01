@@ -123,7 +123,7 @@ function makeDoc(els: Map<string, El>, chartRect: Rect): Doc {
     };
 }
 
-export interface RunResult {
+interface RunResult {
     els: Map<string, El>;
     document: Doc;
     window: Record<string, unknown>;

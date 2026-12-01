@@ -133,17 +133,13 @@ export { forward } from "./server/relay.js";
 // relaying verbatim" verdict — misrouted third-party endpoints can retry in
 // tight loops. Bounded FIFO, same shape as warnedWireDropKeys.
 export const NON_CONVERSATION_RELAY_WARN_CAP = 4096;
-export const nonConversationRelayWarned = new Set<string>();
+const nonConversationRelayWarned = new Set<string>();
 
 // #1295 review F4: (declaration, URL-pinned protocol) pairs already warned
 // about a modelEndpointPatterns/explicitProtocol conflict — a misconfigured
 // client retries in tight loops, so one warn per pair per process suffices.
 // Bounded FIFO, same shape as nonConversationRelayWarned.
 export const declPinConflictWarned = new Set<string>();
-
-export function getDeclPinConflictStats(): { total: number } {
-    return { total: declPinConflictWarned.size };
-}
 
 // #1073/#3245: a forward-proxy-style (absolute-form) request whose authority IS
 // this instance's own listening endpoint is a fetch of us, not a tunnel — e.g.
@@ -383,7 +379,7 @@ export function restartForceCloseOf(server: http.Server): (() => number) | undef
  *  The HTTP listener is ONE consumer of this context; the in-process inline
  *  engine (#3278) builds the SAME context without a socket, so both lanes share
  *  identical session/persist/logger setup. */
-export interface EngineContext {
+interface EngineContext {
     opts: ProxyOptions;
     core: CompressionCore;
     config: Config;
@@ -1997,7 +1993,7 @@ export const headroomEffectiveLogged = new Set<string>();
 /** #5191: per session|model|value dedup for the [arm-judge] line — the
  * session overflow arm's judging wall is session-scoped evidence, unlike the
  * config-derived [headroom] value, so the dedup key carries the session id. */
-export const armJudgingWallLogged = new Set<string>();
+const armJudgingWallLogged = new Set<string>();
 /** One-shot preflight fold gate — per-session "blocked trigger" log dedupe
  *  (managed sessions re-trigger every turn once growth outruns the fold).
  *  Process-lifetime like armJudgingWallLogged; never cleared. Not exported:
@@ -2061,7 +2057,7 @@ const WATCHER_HEARTBEAT_GRACE_MS = 15_000;
  *  Windows reuses pids aggressively, so a dead owner's number can read alive
  *  under any new process that takes it). No lastSeen = legacy registration =
  *  kill-0-only semantics. */
-export function watcherIsDead(alive: boolean, lastSeen: number | undefined, nowMs: number, heartbeatGraceMs: number): boolean {
+function watcherIsDead(alive: boolean, lastSeen: number | undefined, nowMs: number, heartbeatGraceMs: number): boolean {
     if (!alive) return true;
     return lastSeen !== undefined && nowMs - lastSeen > heartbeatGraceMs;
 }
@@ -3090,10 +3086,6 @@ export function outboundContextEstimate(
 // advice name the real cause instead of the misleading "set modelContextLimit".
 const routeMissWarned = new Set<string>();
 
-export function _resetRouteMissWarnedForTest(): void {
-    routeMissWarned.clear();
-}
-
 /** #2317: warn at most once per (upstream-origin, model). Origin (scheme+host+port)
  *  keys the dedupe so two relays on one host with different ports each warn — a
  *  hostname-only key would collide across them. */
@@ -3168,7 +3160,7 @@ export function warnModelNameMissIfNew(
  *  codex-route-miss branch fires when the shrink is codex-driven AND the request's
  *  upstream matched NO configured providers key (so the operator's pinned window was
  *  never consulted — advising "set modelContextLimit" would be wrong). */
-export function buildWindowShrinkNote(args: {
+function buildWindowShrinkNote(args: {
     reason: "operator" | "codex" | undefined;
     limit: number;
     nativeWindow?: number;

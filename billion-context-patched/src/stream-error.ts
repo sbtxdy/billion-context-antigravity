@@ -178,7 +178,7 @@ export function emitStreamError(res: http.ServerResponse, protocol: Protocol, me
  *  terminal event" (#721's no-terminal-seen) and "a terminal was arriving but
  *  its bytes never completed / were unrecognizable" can be told apart
  *  (#2347 forensics). Every field is plain-JSON safe. */
-export interface TruncationDiag {
+interface TruncationDiag {
     /** Which pipe path fired: clean EOF without a terminal, or a read error. */
     cause: "eof" | "read-error";
     /** Q4 classification — see the helpers in plugin.ts that build this. */

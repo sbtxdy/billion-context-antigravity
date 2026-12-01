@@ -20,7 +20,6 @@ export const BILI_PASSTHROUGH_HEADER = "x-bili-passthrough";
 // Internal request marker: OMP owns stream truncation recovery for its native
 // fetch calls; the proxy consumes this header and strips it before upstream egress.
 export const BILI_HOST_RECOVERY_OWNER_HEADER = "x-bili-host-recovery-owner";
-export const BILI_HOST_RECOVERY_OWNER_OMP = "omp";
 
 // #4079: the MINIMUM window both egress oversize guards size against. A
 // configured or declared window can be wrong SMALL — a stale
@@ -34,39 +33,6 @@ export const BILI_HOST_RECOVERY_OWNER_OMP = "omp";
 // 1M-token window could hold are stopped.
 export const MIN_ASSUMED_WINDOW_TOKENS = 1_000_000;
 
-// Session-ledger measurement (#5613): the wire bodies this host family sends
-// are billed upstream ~14% ABOVE the optimistic bytes/4 token FLOOR — the
-// floor is a strict lower bound, so a body that sits just under the window in
-// floor terms can already be OVER it in reality (the #5613 shape: a send that
-// passed every old "never false-refuse" check, then bricked the session
-// upstream). The over-window fuses therefore price media-excluded core text
-// at the CALIBRATED estimate (floor × this ratio) and only fail open when
-// even that fits; the bare floor remains the stronger "provably over" tier,
-// kept in the result shape for message wording. Owner-approved 2026-11-07:
-// large histories fail CLOSED locally instead of riding into a guaranteed
-// upstream 400.
-export const CALIBRATED_TEXT_TOKEN_RATIO = 1.14;
-
-/**
- * Cryptographic hash of a string, truncated to a 64-bit id (16 hex chars).
- *
- * Used for session-id derivation. The seed is the first user message content,
- * which is stable across turns within one conversation (the conversation grows
- * but its first message doesn't change) — so this produces a *deterministic*
- * session id that lets the proxy accumulate compression state across turns for
- * clients that don't send an explicit `x-acp-session` header.
- *
- * Determinism is a deliberate trade-off: it enables session continuity at the
- * cost that two *different* conversations that happen to share an opening
- * message will collapse onto the same session. The mitigation for that case is
- * for multi-agent setups to send an explicit `x-acp-session` header (see
- * README). Using SHA-256 (vs the previous 32-bit FNV-1a) drops the accidental
- * birthday-collision probability to negligible levels while preserving the
- * same-content → same-id invariant.
- */
-export function hashId(s: string): string {
-    return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
-}
 
 /**
  * #1954 safety signal. bili's Responses adapter replays `input` as the FULL
@@ -189,7 +155,7 @@ export type WireProtocol = "anthropic" | "openai" | "responses" | "google";
 // An advisor reply bundles several model calls and its top-level usage sums
 // them; `iterations` lists each call, and the last executor call read the
 // context the next request will carry. Undefined for a one-call reply.
-export function lastIterationContext(usage: Record<string, unknown>): number | undefined {
+function lastIterationContext(usage: Record<string, unknown>): number | undefined {
     const its = usage["iterations"];
     if (!Array.isArray(its) || its.length < 2) return undefined;
     for (let i = its.length - 1; i >= 0; i--) {
@@ -258,7 +224,7 @@ export function usageTotals(
  *  `billing_usage.semantic="openai"` alongside the raw OpenAI usage block. Returns
  *  true (input INCLUSIVE of cache_read), false (explicit split), or undefined
  *  (undeclared — caller falls back to heuristics). */
-export function declaredInclusiveFromUsage(usage: Record<string, unknown>): boolean | undefined {
+function declaredInclusiveFromUsage(usage: Record<string, unknown>): boolean | undefined {
     const bu = usage["billing_usage"];
     if (bu && typeof bu === "object") {
         const b = bu as Record<string, unknown>;
@@ -798,50 +764,3 @@ export function provenCompletionReserve(
     return wall;
 }
 
-/** System-carrier texts of a parsed request body, covering all four wire shapes:
- *  anthropic/openai-hoisted top-level `system` (string or text-block array),
- *  responses `instructions`, google `systemInstruction.parts`, and system/developer
- *  entries kept inside `messages[]`/`input[]` by raw clients (identical carrier
- *  list to estimateWireOverhead, src/server/budget.ts). */
-export function systemCarrierTexts(parsed: Record<string, unknown>): string[] {
-    const out: string[] = [];
-    const sys = parsed.system;
-    if (typeof sys === "string") out.push(sys);
-    else if (Array.isArray(sys)) pushBlockTexts(out, sys);
-    const inst = parsed.instructions;
-    if (typeof inst === "string") out.push(inst);
-    const si = parsed.systemInstruction;
-    if (typeof si === "object" && si !== null) {
-        const parts = (si as Record<string, unknown>).parts;
-        if (Array.isArray(parts)) pushBlockTexts(out, parts);
-    }
-    for (const key of ["messages", "input"]) {
-        const arr = parsed[key];
-        if (!Array.isArray(arr)) continue;
-        for (const entry of arr) {
-            if (typeof entry !== "object" || entry === null) continue;
-            const rec = entry as Record<string, unknown>;
-            if (rec.role !== "system" && rec.role !== "developer") continue;
-            const c = rec.content;
-            if (typeof c === "string") out.push(c);
-            else if (Array.isArray(c)) pushBlockTexts(out, c);
-        }
-    }
-    return out;
-}
-
-function pushBlockTexts(out: string[], blocks: unknown[]): void {
-    for (const b of blocks) {
-        const t = blockText(b);
-        if (t !== undefined) out.push(t);
-    }
-}
-
-function blockText(v: unknown): string | undefined {
-    if (typeof v === "string") return v;
-    if (typeof v === "object" && v !== null) {
-        const t = (v as Record<string, unknown>).text;
-        if (typeof t === "string") return t;
-    }
-    return undefined;
-}

@@ -444,10 +444,4 @@ export async function buildDiagnostics(topic?: string): Promise<DiagnosticsRepor
     return { blob, title, url };
 }
 
-export function _candidateLogReadsForTest(): number {
-    return candidateLogReads;
-}
 
-export function _resetCandidateLogReadsForTest(): void {
-    candidateLogReads = 0;
-}

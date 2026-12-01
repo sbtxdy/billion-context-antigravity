@@ -38,7 +38,7 @@ export const LAUNCHER_MODEL_WINDOWS: Readonly<Record<string, number>> = parseLau
 // (JSON model-id → maxOutput) read from the client's own config at launch
 // time. Consumed by the #924 output-headroom fallback at the rank below the
 // runtime-info protocol (#955) and above configured/registry.
-export function parseLauncherModelMaxOutputs(raw: string | undefined): Record<string, number> {
+function parseLauncherModelMaxOutputs(raw: string | undefined): Record<string, number> {
     if (!raw) return {};
     try {
         const parsed: unknown = JSON.parse(raw);
@@ -103,17 +103,13 @@ export function noteUnresolvedModelSession(model: string, sessionId: string): bo
     return rec.sessions === UNRESOLVED_MODEL_SESSION_THRESHOLD;
 }
 
-export function _resetUnresolvedModelSessionsForTest(): void {
-    unresolvedModelSessions.clear();
-}
-
 // Security cap on the beta-negotiated window: unbounded, a hostile
 // `context-<N>m` header would drive the effective window (and thus every
 // compression threshold) toward infinity, disabling all triggers until a real
 // 400 stalls the session (#1064 #12). Kept well above any shipping context
 // window so future betas still generalize while the header stays bounded
 // (#1064 #12).
-export const MAX_ANTHROPIC_BETA_WINDOW = 10_000_000;
+const MAX_ANTHROPIC_BETA_WINDOW = 10_000_000;
 
 /** Parse an `anthropic-beta` header for a larger-context beta (e.g.
  *  `context-1m-2025-08-07` → 1,000,000). The beta lets the CLIENT negotiate a

@@ -92,11 +92,11 @@ export function readProxyInstanceFile(file?: string): ProxyInstanceFile | { orig
     return undefined;
 }
 
-export function instanceFilePath(): string {
+function instanceFilePath(): string {
     return path.join(stateDir(), "proxy-origin");
 }
 
-export function portZoneFilePath(): string {
+function portZoneFilePath(): string {
     return path.join(stateDir(), "port-zone.json");
 }
 
@@ -105,7 +105,7 @@ export function portZoneFilePath(): string {
  *  once a lane runs at a drifted port, every later launch must TRY that
  *  port first — the lane's persistent wrappers and managed URLs point at
  *  it. Tolerates a missing/garbage file (undefined → base). */
-export function readZonePort(lane: string, file: string = portZoneFilePath()): number | undefined {
+function readZonePort(lane: string, file: string = portZoneFilePath()): number | undefined {
     let raw: string;
     try {
         raw = fs.readFileSync(file, "utf8");
@@ -125,15 +125,6 @@ export function readZonePort(lane: string, file: string = portZoneFilePath()): n
 /** #1660: record a lane's settled zone port (the spawn path writes the port
  * the child ACTUALLY bound — preferred or laddered). Best-effort RMW via the
  * same atomic tmp+rename as every registry marker; never throws. */
-export function writeZonePort(lane: string, port: number, file: string = portZoneFilePath()): void {
-    if (!Number.isInteger(port) || port <= 0 || port >= 65536) return;
-    let cur: { lanes?: Record<string, number> } = {};
-    try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { lanes?: Record<string, number> };
-        if (parsed !== null && typeof parsed === "object" && parsed.lanes !== null && typeof parsed.lanes === "object") cur = parsed;
-    } catch {}
-    atomicWriteJson({ lanes: { ...(cur.lanes ?? {}), [lane]: port } }, file);
-}
 
 /** #1660: the port a lane'd launch should TRY to bind — the lane's sticky
  *  record (a past ladder drift this lane still points at), else the zone
@@ -347,7 +338,7 @@ export async function findPresentUnverifiedSameLaneTwin(
  *  contents (local rebuild, npm link, unpublished branch) must not be
  *  confused for one codebase. Unreadable file → undefined → never attach. */
 const scriptFingerprints = new Map<string, string>();
-export function entryScriptFingerprint(scriptPath?: string): string | undefined {
+function entryScriptFingerprint(scriptPath?: string): string | undefined {
     if (!scriptPath) return undefined;
     const resolved = path.resolve(scriptPath);
     const cached = scriptFingerprints.get(resolved);
@@ -388,7 +379,7 @@ export function resolveOwnFingerprint(spawnedValue: string | undefined, scriptPa
  *  write must never leave a half-file behind (#406 family). Shared by the
  *  proxy-origin record, every registry marker, and the #5955 wedged-holder
  *  ledger. */
-export function atomicWriteJson(obj: unknown, filePath: string): void {
+function atomicWriteJson(obj: unknown, filePath: string): void {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     let descriptor: number | undefined;
@@ -428,94 +419,7 @@ export function clearProxyInstanceFile(instanceId: string, file?: string): void 
     }
 }
 
-/** Cross-process starting marker (#707): while a launcher sits between spawn
- *  and healthy, no instance record exists yet, so concurrent launches see
- *  nothing to attach to and double-spawn — two writers over one sessions dir.
- *  The starter claims this file with O_EXCL before spawning; concurrent
- *  callers find it and wait for the bring-up instead of spawning their own. */
-export interface ProxyStartingMarker {
-    token: string;
-    pid: number;
-    host: string;
-    port: number;
-    startedAt: number;
-    /** #1225: starter's lane — cross-lane concurrent launches skip the wait
-     *  instead of stalling behind a bring-up they could never attach to. */
-    lane?: string;
-}
 
-export function startingMarkerPath(): string {
-    return path.join(stateDir(), "proxy-starting");
-}
-
-export function readStartingMarker(file?: string): ProxyStartingMarker | undefined {
-    let raw: string;
-    try {
-        raw = fs.readFileSync(file ?? startingMarkerPath(), "utf8");
-    } catch {
-        return undefined;
-    }
-    try {
-        const parsed = JSON.parse(raw) as Partial<ProxyStartingMarker>;
-        if (typeof parsed.token !== "string" || parsed.token === "") return undefined;
-        if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return undefined;
-        if (typeof parsed.startedAt !== "number") return undefined;
-        return {
-            token: parsed.token,
-            pid: parsed.pid,
-            host: typeof parsed.host === "string" ? parsed.host : "",
-            port: typeof parsed.port === "number" ? parsed.port : 0,
-            startedAt: parsed.startedAt,
-            ...(typeof parsed.lane === "string" && parsed.lane !== "" ? { lane: parsed.lane } : {}),
-        };
-    } catch {
-        return undefined;
-    }
-}
-
-/** Claim the marker atomically across processes (O_EXCL create — a rename-based
- *  write would leave the same race at the marker level). Returns false when a
- *  claimant already holds it or the state dir is unwritable; coordination then
- *  degrades to the pre-#707 behavior instead of failing the launch. */
-export function claimStartingMarker(marker: ProxyStartingMarker, file?: string): boolean {
-    const filePath = file ?? startingMarkerPath();
-    let descriptor: number | undefined;
-    try {
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        descriptor = fs.openSync(filePath, "wx", 0o644);
-        fs.writeSync(descriptor, JSON.stringify(marker) + "\n", null, "utf8");
-        fs.fsyncSync(descriptor);
-        descriptor = undefined;
-        return true;
-    } catch {
-        if (descriptor !== undefined) {
-            try {
-                fs.closeSync(descriptor);
-            } catch {}
-        }
-        return false;
-    }
-}
-
-/** Remove the marker only if it still carries OUR token (a newer claimant may
- *  have taken it over). Mirrors clearProxyInstanceFile. */
-export function clearStartingMarker(token: string, file?: string): void {
-    const filePath = file ?? startingMarkerPath();
-    const current = readStartingMarker(filePath);
-    if (current && current.token === token) {
-        try {
-            fs.unlinkSync(filePath);
-        } catch {}
-    }
-}
-
-/** Unconditional best-effort removal — used only on markers the caller has
- *  already verified stale (dead owner / expired). */
-export function removeStartingMarker(file?: string): void {
-    try {
-        fs.unlinkSync(file ?? startingMarkerPath());
-    } catch {}
-}
 
 /** pid liveness (kill-0). EPERM means the process exists but is owned by
  *  another user — still alive. */
@@ -696,21 +600,6 @@ export function listInstances(): RegistryEntry[] {
     return readAllRegistryEntries();
 }
 
-/** Main script path from /proc/<pid>/cmdline (Linux); undefined on other platforms or when unreadable (#1235). */
-export function procMainScript(pid: number): string | undefined {
-    if (process.platform !== "linux") return undefined;
-    let raw: string;
-    try {
-        raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    } catch {
-        return undefined;
-    }
-    for (const arg of raw.split("\0")) {
-        if (!arg || arg.startsWith("-")) continue;
-        if (arg.includes("/") && (arg.endsWith(".js") || arg.endsWith(".mjs") || arg.endsWith(".cjs"))) return arg;
-    }
-    return undefined;
-}
 
 function reapDeadMarkers(ours: string): void {
     for (const name of readMarkerNames()) {
@@ -737,7 +626,7 @@ function lanesOverlap(a: string | undefined, b: string | undefined): boolean {
  *  differ after normalization. Unknown on either side = "not proven apart" →
  *  false (conservative): pre-#5046 markers carry no dir, so isolation cannot
  *  be claimed for them. */
-export function sessionsDirsDiffer(a: string | undefined, b: string | undefined): boolean {
+function sessionsDirsDiffer(a: string | undefined, b: string | undefined): boolean {
     if (a === undefined || b === undefined) return false;
     const x = path.resolve(a);
     const y = path.resolve(b);
@@ -813,7 +702,7 @@ export function warnOnNewPeers(
  *  so it is the authoritative multi-instance view behind attach decisions.
  *  Dead owners are skipped here (reaped lazily on the next registration).
  *  Markers from pre-#1232 builds carry no fingerprint → never attachable. */
-export function discoverLiveInstances(): ProxyInstanceFile[] {
+function discoverLiveInstances(): ProxyInstanceFile[] {
     const out: ProxyInstanceFile[] = [];
     for (const e of readAllRegistryEntries()) {
         if (!isPidAlive(e.pid)) continue;

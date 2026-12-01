@@ -57,8 +57,8 @@ import { normalizeGoogleUserPartOrder, type GooglePart } from "acp-kernel/wire";
 //   none             no checkpoint signal at all
 const CHAIN_TAG = "bili-chain";
 const SUPPORTED_CHECKPOINT_VERSION = 1;
-export const DEFAULT_MAX_FUTURE_SKEW_MS = 2 * 60 * 1000;
-export const DEFAULT_RECENT_CHECKPOINT_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_FUTURE_SKEW_MS = 2 * 60 * 1000;
+const DEFAULT_RECENT_CHECKPOINT_WINDOW_MS = 10 * 60 * 1000;
 // Generous parser ceiling: the generator emits ≤~200 chars (design target
 // ≤~120 with short ids); the cap only bounds malformed-tag scanning cost.
 const MAX_CHECKPOINT_CHARS = 512;
@@ -66,7 +66,7 @@ const MAX_CHECKPOINT_CHARS = 512;
 export const TAG_OPEN = "\x3cbili-chain ";
 const TAG_CLOSE = "/\x3e";
 
-export interface ChainCheckpoint {
+interface ChainCheckpoint {
     v: number;
     processor: string;
     issuedAt: number;
@@ -74,7 +74,7 @@ export interface ChainCheckpoint {
     digest: string;
 }
 
-export type ChainVerdict = "none" | "valid" | "recent-mismatch" | "stale" | "invalid";
+type ChainVerdict = "none" | "valid" | "recent-mismatch" | "stale" | "invalid";
 
 interface ChainCheckpointContext {
     candidates: ChainCheckpoint[];
@@ -131,7 +131,7 @@ export function parseChainCheckpoint(text: unknown): ChainCheckpoint | null {
     };
 }
 
-export function renderChainCheckpoint(cp: ChainCheckpoint): string {
+function renderChainCheckpoint(cp: ChainCheckpoint): string {
     return `${TAG_OPEN}v="${cp.v}" processor="${cp.processor}" issued-at="${cp.issuedAt}" request-id="${cp.requestId}" digest="${cp.digest}"${TAG_CLOSE}`;
 }
 
@@ -441,7 +441,7 @@ function jcsKeyCompare(a: string, b: string): number {
     return ca.length - cb.length;
 }
 
-export function jcsStringify(value: unknown): string {
+function jcsStringify(value: unknown): string {
     if (value === null || typeof value === "boolean") return JSON.stringify(value);
     if (typeof value === "number") return Object.is(value, -0) ? "-0" : JSON.stringify(value);
     if (typeof value === "string") return JSON.stringify(value);
@@ -452,11 +452,6 @@ export function jcsStringify(value: unknown): string {
         return "{" + keys.map((k) => JSON.stringify(k) + ":" + jcsStringify(obj[k])).join(",") + "}";
     }
     return "null";
-}
-
-export function computeRequestDigest(parsed: unknown, wire: WireProtocol): string {
-    const { stripped } = extractChainCarriers(parsed, wire);
-    return sha256Of(jcsStringify(stripped));
 }
 
 function sha256Of(canonical: string): string {
@@ -585,7 +580,7 @@ export function stampOutbound(parsed: unknown, wire: WireProtocol, processor: st
 // Generation-side digest (step 3 stamps with this): insert a zero-digest
 // carrier, strip carriers, canonicalize + hash — so the rendered tag carries
 // a digest that validates against the STAMPED body (round-trip property).
-export function computeCheckpointDigest(parsed: unknown, wire: WireProtocol, fields: Pick<ChainCheckpoint, "v" | "processor" | "issuedAt" | "requestId">): string | null {
+function computeCheckpointDigest(parsed: unknown, wire: WireProtocol, fields: Pick<ChainCheckpoint, "v" | "processor" | "issuedAt" | "requestId">): string | null {
     const stamped = insertCheckpointCarrier(parsed, wire, renderChainCheckpoint({ ...fields, digest: ZERO_DIGEST }));
     if (stamped === null) return null;
     const { stripped } = extractChainCarriers(stamped, wire);

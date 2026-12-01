@@ -1039,7 +1039,7 @@ export function usageAnchorCycleStale(stats: Session["stats"]): boolean {
 }
 
 /** Last measured usage or bounded overflow evidence, before status fallbacks. */
-export function evidenceInputBaseline(stats: Session["stats"]): number {
+function evidenceInputBaseline(stats: Session["stats"]): number {
     return stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "overflow-arm"
         ? stats.lastInputTokens
         : stats.lastUsageGradeTokens ?? 0;
@@ -1580,7 +1580,6 @@ function adoptOrCreate(id: string, meta: SessionMeta | undefined, reloaded: Sess
 }
 
 export function getSession(id: string, meta?: SessionMeta): Session {
-    if (publishingForks.has(id)) throw new Error("child fork publication in progress");
     const existing = sessions.get(id);
     if (existing) {
         stampExisting(existing, meta);
@@ -1599,10 +1598,6 @@ export function getSession(id: string, meta?: SessionMeta): Session {
  *  restart. On sqlite this is loadSync plus a microtask: identical behavior.
  *  Concurrent first-touches of the same id share ONE load (single-flight). */
 export async function getSessionAsync(id: string, meta?: SessionMeta): Promise<Session> {
-    // #5044 publication race ported to the async seam: a request landing on a
-    // child id while its fork is mid-publication must fail loudly instead of
-    // adopting a fresh empty session that would wedge the publication.
-    if (publishingForks.has(id)) throw new Error("child fork publication in progress");
     const existing = sessions.get(id);
     if (existing) {
         stampExisting(existing, meta);
@@ -1637,23 +1632,6 @@ export function createSession(id: string, meta?: Session["meta"]): Session {
     };
 }
 
-const publishingForks = new Set<string>();
-
-// #4942: async — the existence probe must reach the DB on network storage
-// backends, or a fork could silently clobber a DB-only child row.
-export async function publishForkSession(session: Session, parentId: string): Promise<void> {
-    if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
-    if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
-    publishingForks.add(session.id);
-    try {
-        makeResidentRoom(sessionWeight(session));
-        await getStore().persistForkSession(parentId, session);
-        session.persisted = getStore().enabled;
-        sessions.set(session.id, session);
-    } finally {
-        publishingForks.delete(session.id);
-    }
-}
 
 /** Mark a session as in-use by a request. Must be paired with releaseInFlight.
  *  Prevents LRU eviction of a session mid-stream. */
@@ -1722,7 +1700,7 @@ interface SplitSessionWarning {
     base: string;
     sessions: { id: string; requests: number; lastSeen: number }[];
 }
-export const SPLIT_CANARY_FRESH_MS = 10 * 60 * 1000;
+const SPLIT_CANARY_FRESH_MS = 10 * 60 * 1000;
 export function splitSessionWarnings(sessions: Session[], now: number = Date.now()): SplitSessionWarning[] {
     const byBase = new Map<string, Session[]>();
     for (const s of sessions) {

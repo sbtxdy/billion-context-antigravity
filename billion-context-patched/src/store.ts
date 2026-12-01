@@ -105,7 +105,7 @@ export function ccrLoopConfig(session: Session | undefined, config: KernelConfig
 // mechanics, no real plugin lane) are excluded so a placeholder is never emitted
 // on a wire that cannot round-trip it (silent loss, #1097). The arming gate and
 // the drain sites must stay in lockstep with this set.
-export const PLUGIN_CCR_WIRES: ReadonlySet<string> = new Set(["anthropic", "openai"]);
+const PLUGIN_CCR_WIRES: ReadonlySet<string> = new Set(["anthropic", "openai"]);
 
 export function ccrPluginWireOk(protocol: string): boolean {
     return PLUGIN_CCR_WIRES.has(protocol);
@@ -450,7 +450,7 @@ export function drainPendingRetrievals(session: Session): CoreMessage[] {
 // distinct ref across a long session. Map insertion order gives FIFO trim.
 const RETRIEVE_COUNT_CAP = 512;
 
-export function recordRetrieveHit(session: Session, ref: string): void {
+function recordRetrieveHit(session: Session, ref: string): void {
     const counts = session.retrieveCountsByRef ?? new Map<string, number>();
     counts.set(ref, (counts.get(ref) ?? 0) + 1);
     while (counts.size > RETRIEVE_COUNT_CAP) {

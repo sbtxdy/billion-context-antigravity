@@ -5,34 +5,8 @@
 // tool is binary success | failure. Consumers that only know the old envelope
 // shape ignore the extra fields and keep working off result text.
 type CompressOutcomeKind = "applied" | "partial" | "refused";
-export type ToolOutcomeKind = CompressOutcomeKind | "success" | "failure";
+type ToolOutcomeKind = CompressOutcomeKind | "success" | "failure";
 
-/** #2752: defensive parse of the endpoint's machine-readable `outcome` field —
- *  only the known enum values survive; anything else (legacy proxies without
- *  the field, typos, numbers) degrades to absent so old envelopes keep their
- *  exact shape and no new behavior is inferred from garbage. */
-export function parseToolOutcome(value: unknown): ToolOutcomeKind | undefined {
-    return value === "applied" || value === "partial" || value === "refused" || value === "success" || value === "failure" ? value : undefined;
-}
-
-/** #2752: defensive parse of the endpoint's `blocksCreated` counter — a finite
- *  non-negative integer only (the kernel emits exactly that); anything else is
- *  treated as absent rather than forwarded into host-visible structured state. */
-export function parseBlocksCreated(value: unknown): number | undefined {
-    return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
-}
-
-/** #2752: host-visible marker for a PARTIAL compress fold. The receipt's
- *  leading line reads as a clean success ("Compressed … → N block(s), … saved")
- *  with per-range errors riding after it — in large receipts a partial fold is
- *  indistinguishable from a full one without this line. Appended by the
- *  forwarding layer (agent/shared.ts + mcp.ts) ONLY when the endpoint reported
- *  outcome:"partial": applied needs no marker (the leading line says all-folded)
- *  and refused/failure already surface as isError/throw on every lane. */
-export function partialOutcomeNote(blocksCreated?: number): string {
-    const created = blocksCreated !== undefined ? `${blocksCreated} block(s) created; ` : "";
-    return `[acp-result: PARTIAL — ${created}some requested range(s) were NOT folded. Retry ONLY the failed range(s) listed above; do not re-fold the ranges that were applied.]`;
-}
 
 export interface ProxyToolResult {
     text: string;

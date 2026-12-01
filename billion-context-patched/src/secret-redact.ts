@@ -9,7 +9,7 @@
  * - High-confidence patterns only to avoid corrupting normal code identifiers or docs.
  */
 
-export interface SecretRedactResult {
+interface SecretRedactResult {
     text: string;
     changed: boolean;
     redactedCount: number;

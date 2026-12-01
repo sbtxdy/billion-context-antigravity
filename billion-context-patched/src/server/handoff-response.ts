@@ -5,7 +5,7 @@ import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
 
-export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
+const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
 export type HandoffReply = ReturnType<typeof createHandoffReply>;
 
