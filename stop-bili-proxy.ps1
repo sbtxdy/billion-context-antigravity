@@ -1,0 +1,143 @@
+﻿param(
+    [int]$Port = 8787
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
+$ShutdownUrl = "http://127.0.0.1:$Port/__bili/shutdown"
+
+function Get-BiliProxyPids {
+    $pidSet = [System.Collections.Generic.HashSet[int]]::new()
+
+    # 1. PID recorded in pid file (only if process exists and ProcessName is node)
+    if (Test-Path $PidFile) {
+        $rawPid = Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $rawPid) {
+            $cleanPid = $rawPid.Trim().TrimStart([char]0xFEFF)
+            $parsedPid = 0
+            if ([int]::TryParse($cleanPid, [ref]$parsedPid) -and $parsedPid -gt 0) {
+                $pidProc = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
+                if ($pidProc -and $pidProc.ProcessName -eq 'node') {
+                    $null = $pidSet.Add($parsedPid)
+                }
+            }
+        }
+    }
+
+    # 2. node.exe processes whose command line matches *billion-context-patched*dist*index.js*
+    $nodeCimByPid = @{}
+    try {
+        $nodeCimProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
+        foreach ($p in $nodeCimProcs) {
+            $procId = [int]$p.ProcessId
+            if ($procId -gt 0) {
+                $nodeCimByPid[$procId] = $p
+                if ($p.CommandLine -and $p.CommandLine -like '*billion-context-patched*dist*index.js*') {
+                    $null = $pidSet.Add($procId)
+                }
+            }
+        }
+    } catch {}
+
+    # 3. Processes listening on 127.0.0.1:$Port (node only, command line must contain billion-context or bili)
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        foreach ($conn in $listeners) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 0) { continue }
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+
+            $cmdLine = $null
+            if ($nodeCimByPid.ContainsKey($ownerPid)) {
+                $cmdLine = $nodeCimByPid[$ownerPid].CommandLine
+            } else {
+                $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+            }
+
+            if ($cmdLine -and ($cmdLine -like '*billion-context*' -or $cmdLine -like '*bili*')) {
+                $null = $pidSet.Add($ownerPid)
+            }
+        }
+    } catch {}
+
+    $result = [System.Collections.Generic.List[int]]::new()
+    foreach ($item in $pidSet) {
+        $result.Add($item)
+    }
+    return $result.ToArray()
+}
+
+function Test-PortListening {
+    param([int]$ListenPort)
+    try {
+        $conns = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+        return ($conns.Count -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+$stopped = $false
+$shutdownRequested = $false
+$initialPids = @(Get-BiliProxyPids)
+
+# 1. Try graceful HTTP shutdown first
+try {
+    $resp = Invoke-WebRequest -Uri $ShutdownUrl -Method Post -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+    if ($resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
+        $shutdownRequested = $true
+        $stopped = $true
+    }
+} catch {}
+
+# 2. Wait up to 6s (20 x 300ms) for graceful drain and SQLite lock release
+if ($shutdownRequested -or $initialPids.Count -gt 0) {
+    for ($i = 0; $i -lt 20; $i++) {
+        $remaining = @(Get-BiliProxyPids)
+        $portBusy = Test-PortListening -ListenPort $Port
+        if ($remaining.Count -eq 0 -and -not $portBusy) {
+            break
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+# 3. Force-stop any lingering target PIDs, then poll up to 2s to confirm exit and port release
+$remaining = @(Get-BiliProxyPids)
+if ($remaining.Count -gt 0) {
+    foreach ($targetPid in $remaining) {
+        Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+        $stopped = $true
+    }
+    for ($j = 0; $j -lt 10; $j++) {
+        $stillLeft = @(Get-BiliProxyPids)
+        $portBusy = Test-PortListening -ListenPort $Port
+        if ($stillLeft.Count -eq 0 -and -not $portBusy) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+$afterPids = @(Get-BiliProxyPids)
+if ($initialPids.Count -gt 0 -and $afterPids.Count -lt $initialPids.Count) {
+    $stopped = $true
+}
+
+# 4. Clean up PID file
+if (Test-Path $PidFile) {
+    Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+}
+
+if ($afterPids.Count -gt 0) {
+    Write-Host "[WARN] 仍有残留 billion-context 代理进程未能退出 (PID=$($afterPids -join ', '))。" -ForegroundColor Yellow
+} elseif ($stopped) {
+    Write-Host "[OK] billion-context 本地代理已停止。" -ForegroundColor Green
+} else {
+    Write-Host "[INFO] 未检测到正在运行的 billion-context 本地代理。" -ForegroundColor Cyan
+}

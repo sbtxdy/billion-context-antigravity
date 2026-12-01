@@ -1,0 +1,152 @@
+# billion-context-antigravity
+
+面向 **Antigravity Desktop (Windows)** 的上下文压缩代理增强版与一键启动套件。
+
+本项目基于开源项目 **[billion-context](https://github.com/ranxianglei/billion-context)**（及 **[acp-kernel](https://github.com/ranxianglei/acp-kernel)**）`v0.1.218`（上游基线提交 `bc0d6e99`）构建，集成了面向 Google `v1internal` / Antigravity 的多项待合并修复 PR、自研长会话缓存友好裁剪/清洗增强模块，以及零污染的 Windows 隔离启动与运维脚本。
+
+---
+
+## 核心特性
+
+### 1. Windows 一键隔离启动与进程治理
+- **隔离环境变量启动**：通过进程级 `CLOUD_CODE_URL=http://127.0.0.1:8787/bili/https://daily-cloudcode-pa.googleapis.com` 启动 Antigravity，不修改系统环境变量；退出后点击原版图标即可无缝切回官方直连。
+- **防 split-brain 与陈旧产物检测**：启动脚本自动检测 Electron 单实例冲突、清理残留代理进程，并在 `dist/index.js` 或 `bili-antigravity.json` 更新后按需安全重启代理。
+- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空与 SQLite 锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`）。
+
+### 2. 已集成的上游 Antigravity / `v1internal` 修复
+基于 `ranxianglei/billion-context` 基线 `bc0d6e99` 合入以下关键修复与测试：
+- **Side-request 超窗防护（#6457 / PR #6586）**：检测并安全截断 `v1internal` 后台辅助请求的超长上下文，避免触发致命 400 中断主循环。
+- **签名文本保留（#6842 / PR #6859）**：在 wire 转发与工具循环重建中保留带签名的普通文本分片（signed ordinary text parts）。
+- **Continuation Token 精确回放（#6963 / PR #6969）**：按字节一致缓存并回放 `v1internal` 续写请求主体，修复续写校验失配。
+- **401 剥离重试（#6964 / PR #6966）**：修复认证失败场景下的请求头处理与重试逻辑。
+- **Gemini 4 窗口与后缀识别（#7573 / PR #7576）**：支持 Gemini 4 上下文窗口配置与 `-xhigh` 等档位后缀归一化。
+- **无签名 Sibling FunctionCall 处理（#7913 / PR #7915）**：修复 Gemini 3+/4+ 会话中同级函数调用的 `thoughtSignature` 兼容问题。
+
+### 3. 自研长会话与 Prompt Cache 增强
+- **Ingest Clean（`src/ingest-clean.ts`）**：实时入站确定性工具输出清洗（折叠重复行与冗余空行），配合前缀缓存安全冻结（replay freeze）与源码读写工具排除列表，避免破坏上游 Prompt Cache。
+- **Batch Prune（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`，可按需恢复原图），由 fold piggyback 或 CADOC 盈亏平衡门控触发。
+- **Anchored Summary & Self-Compact Rubric（`kernel/src/compression-rules.ts`、`kernel/src/prompts.ts`）**：可选开启的锚点槽位增量摘要（`anchoredSummary`）与自压缩触发准绳（`selfCompactRubric`），降低多轮压缩的信息衰减。
+- **Antigravity / Gemini 4 & Vertex Claude 细节增强**：
+  - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
+  - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
+  - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
+  - 支持 `outputSteering`（`verbosityLevel` / `effortRouting`）、可选轻模型 `summaryModel` 自动回退，以及更稳健的 `v1internal` SSE UTF-8 分帧解码。
+
+---
+
+## 目录结构
+
+```text
+.
+├── bili-antigravity.json          # Antigravity 专用代理预设配置
+├── launch-antigravity.cmd         # 终端入口：启动代理并以代理模式打开 Antigravity
+├── launch-antigravity-silent.vbs  # 静默弹窗入口（适合放桌面快捷方式）
+├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -Gui / -Port）
+├── stop-bili-proxy.cmd            # 停止本地代理入口
+├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
+├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
+├── LICENSE                        # MIT License + 上游产品署名条款
+└── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
+    ├── src/                       # 代理主源码（含 batch-prune.ts、ingest-clean.ts 等增强）
+    ├── kernel/                    # acp-kernel 压缩内核源码与测试
+    ├── pi-subagents/              # 内置子包源码与测试
+    ├── scripts/                   # 构建与检查脚本
+    └── tests/                     # 单元测试套件
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+- **Windows 10 / 11**（已安装 PowerShell 7 `pwsh` 或 Windows PowerShell）
+- **Node.js >= 20**（附带 `npm`）
+- 已安装 **Antigravity Desktop**（默认检测 `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`）
+
+### 1. 克隆仓库并构建代理
+
+```powershell
+git clone https://github.com/sbtxdy/billion-context-antigravity.git
+cd billion-context-antigravity\billion-context-patched
+
+# 安装依赖（含 kernel 与 pi-subagents 子包）
+npm install --ignore-scripts --no-fund --no-audit
+npm --prefix kernel install --ignore-scripts --no-fund --no-audit
+npm --prefix pi-subagents install --ignore-scripts --no-fund --no-audit
+
+# 构建 kernel、pi-subagents 与代理主产物 dist/index.js
+npm run build
+```
+
+### 2. 启动 Antigravity（压缩代理模式）
+
+返回仓库根目录，任选以下方式：
+
+- **双击静默启动（推荐）**：直接双击 `launch-antigravity-silent.vbs`（可右键发送到桌面快捷方式）。
+- **命令行启动**：
+  ```powershell
+  .\launch-antigravity.cmd
+  ```
+- **常用 PowerShell 参数**：
+  ```powershell
+  # 仅在后台启动代理，不拉起桌面端
+  .\launch-antigravity.ps1 -ProxyOnly
+
+  # 强制关闭已有 Antigravity 并重启进入代理模式
+  .\launch-antigravity.ps1 -Restart
+
+  # 强制重启本地代理（例如修改配置或重新构建后）
+  .\launch-antigravity.ps1 -ProxyOnly -RestartProxy
+
+  # 自定义监听端口（默认 8787）
+  .\launch-antigravity.ps1 -Port 8787
+  ```
+
+### 3. 查看监控与停止代理
+- **实时面板**：双击 `open-bili-dashboard.cmd` 或访问 `http://127.0.0.1:8787/__bili/`
+- **停止代理**：双击 `stop-bili-proxy.cmd` 或运行 `.\stop-bili-proxy.ps1`
+- **切回官方直连**：完全退出 Antigravity 后，直接点击系统原版 Antigravity 图标打开即可。
+
+---
+
+## 配置说明
+
+默认配置文件位于仓库根目录的 [`bili-antigravity.json`](./bili-antigravity.json)：
+
+- `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
+- `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`、`outputSteering`、`ingestClean` 与 `batchPrune`。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的压缩触发阈值、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
+
+---
+
+## 验证与测试
+
+在 `billion-context-patched/` 目录下可执行类型检查与测试：
+
+```powershell
+# TypeScript 类型检查
+npm run typecheck
+
+# 运行 kernel 单元测试
+npm --prefix kernel test
+
+# 运行 Antigravity / v1internal 核心补丁单测
+node --import ./tests/preload-test-env.mjs --import tsx --test `
+  tests/issue6457-v1internal-checkpoint.test.ts `
+  tests/issue6842-google-signed-ordinary-text.test.ts `
+  tests/issue6963-v1internal-continuation.test.ts `
+  tests/issue6964-401-strip-retry.test.ts `
+  tests/issue3129-v1internal.test.ts `
+  tests/issue-393-registry-window.test.ts `
+  tests/routing.test.ts `
+  tests/wire-contract.test.ts
+```
+
+---
+
+## 致谢与许可证（Attribution & License）
+
+本项目使用了 **[billion-context](https://github.com/ranxianglei/billion-context)** 与 **[acp-kernel](https://github.com/ranxianglei/acp-kernel)**，感谢原作者 [@ranxianglei](https://github.com/ranxianglei) 及社区贡献者。
+
+遵循上游 **MIT License + 产品出处标注附加条款（Additional Term — Attribution on Product Surfaces）**，完整协议内容见根目录 [`LICENSE`](./LICENSE)。

@@ -1,0 +1,1444 @@
+import { defaultCountTokens, type PriceProfile, type TokenCountFn } from "acp-kernel";
+import type { BiliMessage, GooglePart } from "acp-kernel/wire";
+
+export interface BatchPruneConfig {
+    enabled: boolean;
+    dedupReads: boolean;
+    purgeErrorInputs: boolean;
+    shedOldMedia: boolean;
+    preserveRecentMessages: number;
+    errorMinAgeTurns: number;
+    errorInputMinChars: number;
+    keepRecentMediaTurns: number;
+    minSavingsTokens: number;
+    horizonTurns: number;
+    minCooldownTurns: number;
+}
+
+export const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
+    enabled: false,
+    dedupReads: true,
+    purgeErrorInputs: true,
+    shedOldMedia: true,
+    preserveRecentMessages: 8,
+    errorMinAgeTurns: 4,
+    errorInputMinChars: 1500,
+    keepRecentMediaTurns: 3,
+    minSavingsTokens: 12000,
+    horizonTurns: 6,
+    minCooldownTurns: 8,
+});
+
+export const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
+    w: 1,
+    r: 0.1,
+    q: 4,
+});
+
+export type PruneStrategyKind = "dedup-read" | "purge-error-input" | "shed-old-media";
+
+export interface CommittedPruneEntry {
+    kind: PruneStrategyKind;
+    stubText?: string;
+    argFieldPatches?: Record<string, string>;
+    googleCallPatches?: Record<string, Record<string, string>>;
+    toolCallPatches?: Record<string, Record<string, string>>;
+    replacementText?: string;
+    savedTokens: number;
+    committedAtTurn: number;
+}
+
+export interface BatchPruneLedger {
+    turnCounter: number;
+    lastCommitTurn: number;
+    commits: number;
+    totalSavedTokens: number;
+    committed: Record<string, CommittedPruneEntry>;
+}
+
+export interface BatchPruneCandidate {
+    messageId: string;
+    messageIndex: number;
+    kind: PruneStrategyKind;
+    turnAge: number;
+    savedTokens: number;
+    entry: Omit<CommittedPruneEntry, "committedAtTurn">;
+}
+
+export type BatchCommitGateReason =
+    | "disabled"
+    | "no-pending"
+    | "fold-piggyback"
+    | "cooldown"
+    | "below-min-savings"
+    | "cadoc-unprofitable"
+    | "cadoc-profitable";
+
+export interface BatchCommitGateInput {
+    foldJustCommitted: boolean;
+    pendingSavingsTokens: number;
+    cachedPrefixTokens: number;
+    turnsSinceLastCommit: number;
+    config?: Partial<Pick<BatchPruneConfig, "minCooldownTurns" | "minSavingsTokens" | "horizonTurns">>;
+    priceProfile?: PriceProfile;
+}
+
+export interface BatchCommitGateDecision {
+    allow: boolean;
+    reason: Exclude<BatchCommitGateReason, "disabled">;
+    expectedSavingsUnits: number;
+    rewriteCostUnits: number;
+}
+
+export interface ImageTokenEstimateInfo {
+    mimeType: string;
+    base64: string;
+    bytes: number;
+}
+
+export interface ScanBatchPruneOptions {
+    config?: Partial<BatchPruneConfig>;
+    committedIds?: ReadonlySet<string>;
+    /** Refs proven recoverable from disk via `decompress({ imageRef })`. */
+    recoverableRefs?: ReadonlySet<string>;
+    /** Map from raw message id to assigned `mNNNNN` ref. */
+    refByRawId?: Readonly<Record<string, string>>;
+    countTokens?: TokenCountFn;
+    estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
+}
+
+export interface ApplyBatchPruneOptions {
+    config?: Partial<BatchPruneConfig>;
+    ledger?: BatchPruneLedger;
+    foldJustCommitted?: boolean;
+    cachedPrefixTokens?: number;
+    priceProfile?: PriceProfile;
+    recoverableRefs?: ReadonlySet<string>;
+    refByRawId?: Readonly<Record<string, string>>;
+    countTokens?: TokenCountFn;
+    estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
+}
+
+export interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
+    messages: T[];
+    ledger: BatchPruneLedger;
+    committedNow: number;
+    committedSavingsTokens: number;
+    replayedCount: number;
+    pendingCount: number;
+    pendingSavingsTokens: number;
+    gateReason: BatchCommitGateReason;
+}
+
+type PlainRecord = Record<string, unknown>;
+
+const READ_FILE_TOOL_BASENAMES = new Set(["read_file", "view_file", "read", "cat", "open", "get_file"]);
+
+const PATH_ARG_KEYS = [
+    "path",
+    "Path",
+    "file_path",
+    "filePath",
+    "AbsolutePath",
+    "absolutePath",
+    "target_file",
+    "targetFile",
+    "filename",
+] as const;
+
+const PROTECTED_PATH_KEYS_LOWER = new Set(PATH_ARG_KEYS.map((k) => k.toLowerCase()));
+
+const START_LINE_KEYS = ["startLine", "StartLine", "start_line", "offset", "fromLine", "line_start"] as const;
+const END_LINE_KEYS = ["endLine", "EndLine", "end_line", "toLine", "line_end"] as const;
+const LIMIT_LINE_KEYS = ["limit", "Limit", "numLines", "line_count"] as const;
+
+const DEDUP_READ_MIN_CHARS = 600;
+const ERROR_SCAN_HEAD_CHARS = 400;
+const MAX_COMMITTED_ENTRIES = 4000;
+
+const ERROR_TEXT_RE =
+    /\b(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|ENOENT|EPERM|EACCES|EISDIR|ENOTDIR|EEXIST|ETIMEDOUT|ECONNREFUSED|Exception)\b|(?:\b(?:failed|failure)\b)|(?:"exit_code"\s*:\s*[1-9]\d*)|(?:"exitCode"\s*:\s*[1-9]\d*)|(?:exit\s+code[:\s]+[1-9]\d*)|(?:Target not found)|(?:not found in file)|(?:No match found)|(?:Permission denied)|(?:"is_?error"\s*:\s*true)/i;
+
+function hasOwn(obj: object, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainRecord(v: unknown): v is PlainRecord {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function finiteIntAtLeast(v: unknown, min: number, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.floor(v)) : fallback;
+}
+
+function finiteNonNegative(v: unknown, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
+export function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
+    if (!raw || typeof raw !== "object") {
+        return { ...DEFAULT_BATCH_PRUNE_CONFIG };
+    }
+    return {
+        enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_BATCH_PRUNE_CONFIG.enabled,
+        dedupReads: typeof raw.dedupReads === "boolean" ? raw.dedupReads : DEFAULT_BATCH_PRUNE_CONFIG.dedupReads,
+        purgeErrorInputs:
+            typeof raw.purgeErrorInputs === "boolean"
+                ? raw.purgeErrorInputs
+                : DEFAULT_BATCH_PRUNE_CONFIG.purgeErrorInputs,
+        shedOldMedia:
+            typeof raw.shedOldMedia === "boolean"
+                ? raw.shedOldMedia
+                : DEFAULT_BATCH_PRUNE_CONFIG.shedOldMedia,
+        preserveRecentMessages: finiteIntAtLeast(
+            raw.preserveRecentMessages,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.preserveRecentMessages,
+        ),
+        errorMinAgeTurns: finiteIntAtLeast(
+            raw.errorMinAgeTurns,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.errorMinAgeTurns,
+        ),
+        errorInputMinChars: finiteIntAtLeast(
+            raw.errorInputMinChars,
+            1,
+            DEFAULT_BATCH_PRUNE_CONFIG.errorInputMinChars,
+        ),
+        keepRecentMediaTurns: finiteIntAtLeast(
+            raw.keepRecentMediaTurns,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.keepRecentMediaTurns,
+        ),
+        minSavingsTokens: finiteIntAtLeast(
+            raw.minSavingsTokens,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.minSavingsTokens,
+        ),
+        horizonTurns: finiteIntAtLeast(raw.horizonTurns, 1, DEFAULT_BATCH_PRUNE_CONFIG.horizonTurns),
+        minCooldownTurns: finiteIntAtLeast(
+            raw.minCooldownTurns,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
+        ),
+    };
+}
+
+export function createBatchPruneLedger(): BatchPruneLedger {
+    return {
+        turnCounter: 0,
+        lastCommitTurn: -1,
+        commits: 0,
+        totalSavedTokens: 0,
+        committed: {},
+    };
+}
+
+export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
+    if (!isPlainRecord(raw)) return createBatchPruneLedger();
+    const committed: Record<string, CommittedPruneEntry> = {};
+    if (isPlainRecord(raw.committed)) {
+        for (const [id, entry] of Object.entries(raw.committed)) {
+            if (!id || !isPlainRecord(entry)) continue;
+            const kind = entry.kind;
+            if (kind !== "dedup-read" && kind !== "purge-error-input" && kind !== "shed-old-media") continue;
+            committed[id] = {
+                kind,
+                ...(typeof entry.stubText === "string" ? { stubText: entry.stubText } : {}),
+                ...(isPlainRecord(entry.argFieldPatches)
+                    ? { argFieldPatches: cloneStringMap(entry.argFieldPatches) }
+                    : {}),
+                ...(isPlainRecord(entry.googleCallPatches)
+                    ? { googleCallPatches: cloneNestedStringMap(entry.googleCallPatches) }
+                    : {}),
+                ...(isPlainRecord(entry.toolCallPatches)
+                    ? { toolCallPatches: cloneNestedStringMap(entry.toolCallPatches) }
+                    : {}),
+                ...(typeof entry.replacementText === "string"
+                    ? { replacementText: entry.replacementText }
+                    : {}),
+                savedTokens: finiteNonNegative(entry.savedTokens, 0),
+                committedAtTurn: finiteIntAtLeast(entry.committedAtTurn, 0, 0),
+            };
+        }
+    }
+    const lastCommitTurnRaw = raw.lastCommitTurn;
+    const lastCommitTurn =
+        typeof lastCommitTurnRaw === "number" && Number.isFinite(lastCommitTurnRaw)
+            ? Math.floor(lastCommitTurnRaw)
+            : -1;
+    return {
+        turnCounter: finiteIntAtLeast(raw.turnCounter, 0, 0),
+        lastCommitTurn,
+        commits: finiteIntAtLeast(raw.commits, 0, 0),
+        totalSavedTokens: finiteNonNegative(raw.totalSavedTokens, 0),
+        committed,
+    };
+}
+
+function cloneStringMap(obj: PlainRecord): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (typeof v === "string") out[k] = v;
+    }
+    return out;
+}
+
+function cloneNestedStringMap(obj: PlainRecord): Record<string, Record<string, string>> {
+    const out: Record<string, Record<string, string>> = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (isPlainRecord(v)) out[k] = cloneStringMap(v);
+    }
+    return out;
+}
+
+function isSyntheticAcpMessage(m: BiliMessage): boolean {
+    return (
+        m.id.startsWith("acp_summary_") ||
+        m.id.startsWith("acp_imgnote_") ||
+        typeof m.summaryOfBlockId === "string"
+    );
+}
+
+function toolBasename(toolName: string): string {
+    const trimmed = toolName.trim().toLowerCase();
+    if (!trimmed) return "";
+    const parts = trimmed.split(/(?::|\/|\.|__)+/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1]! : trimmed;
+}
+
+function readMessageText(m: BiliMessage): string {
+    if (typeof m.text === "string") return m.text;
+    const content = (m as unknown as PlainRecord).content;
+    return typeof content === "string" ? content : "";
+}
+
+function withUpdatedText<T extends BiliMessage>(m: T, nextText: string, extra?: Partial<BiliMessage>): T {
+    const hasStringContent = typeof (m as unknown as PlainRecord).content === "string";
+    const copy: T = {
+        ...m,
+        ...extra,
+        text: nextText,
+    };
+    if (hasStringContent) {
+        (copy as unknown as PlainRecord).content = nextText;
+    }
+    return copy;
+}
+
+function b64DecodedBytes(b64: string): number {
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    return Math.max(0, Math.floor(b64.length / 4) * 3 - pad);
+}
+
+function defaultEstimateImageTokens(info: ImageTokenEstimateInfo): number {
+    return Math.max(1024, Math.ceil(info.base64.length / 4));
+}
+
+function extractGoogleInlineImage(
+    part: PlainRecord,
+): { key: "inlineData" | "inline_data"; inline: PlainRecord; mimeType: string; data: string } | undefined {
+    for (const key of ["inlineData", "inline_data"] as const) {
+        const inline = part[key];
+        if (!isPlainRecord(inline) || typeof inline.data !== "string" || inline.data.length === 0) {
+            continue;
+        }
+        const mimeType =
+            typeof inline.mimeType === "string"
+                ? inline.mimeType
+                : typeof inline.mime_type === "string"
+                  ? inline.mime_type
+                  : "";
+        if (!mimeType.toLowerCase().startsWith("image/")) continue;
+        return { key, inline, mimeType, data: inline.data };
+    }
+    return undefined;
+}
+
+function messageCarriesInlineImage(m: BiliMessage): boolean {
+    if (typeof m.imageBase64 === "string" && m.imageBase64.length > 0) {
+        const mime = (m.imageMediaType ?? "image/png").toLowerCase();
+        if (mime.startsWith("image/")) return true;
+    }
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (const raw of m.rawGoogleParts) {
+            if (!isPlainRecord(raw)) continue;
+            if (extractGoogleInlineImage(raw)) return true;
+            const fr = raw.functionResponse;
+            if (isPlainRecord(fr) && Array.isArray(fr.parts)) {
+                for (const sub of fr.parts) {
+                    if (isPlainRecord(sub) && extractGoogleInlineImage(sub)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Compute per-message turn age from the end of the conversation by counting
+ * real user turns strictly after each message. Split user parts of the same
+ * wire content (matching `wireIndex` or `imagePart: true`) stay in one turn.
+ */
+export function computeMessageTurnAges(messages: readonly BiliMessage[]): number[] {
+    const n = messages.length;
+    const isUserTurnStart = new Array<boolean>(n).fill(false);
+
+    for (let i = 0; i < n; i++) {
+        const m = messages[i]!;
+        if (m.role !== "user" || isSyntheticAcpMessage(m)) continue;
+        if (i > 0) {
+            const prev = messages[i - 1]!;
+            if (prev.role === "user" && !isSyntheticAcpMessage(prev)) {
+                const sameWire =
+                    typeof m.wireIndex === "number" &&
+                    typeof prev.wireIndex === "number" &&
+                    m.wireIndex === prev.wireIndex;
+                if (sameWire || m.imagePart === true) {
+                    continue;
+                }
+            }
+        }
+        isUserTurnStart[i] = true;
+    }
+
+    const ages = new Array<number>(n).fill(0);
+    let userTurnsAfter = 0;
+    for (let i = n - 1; i >= 0; i--) {
+        ages[i] = userTurnsAfter;
+        if (isUserTurnStart[i]) {
+            userTurnsAfter++;
+        }
+    }
+    return ages;
+}
+
+/**
+ * CADOC economic breakeven & cooldown gate for batch history commits.
+ * - Piggybacks immediately (`fold-piggyback`) when a compress fold just committed.
+ * - Otherwise enforces cooldown, minimum token savings, and:
+ *     `pendingSavingsTokens * r * horizonTurns > max(0, cachedPrefixTokens - pendingSavingsTokens) * w`.
+ */
+export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommitGateDecision {
+    const pendingSavings = Math.max(0, Number.isFinite(input.pendingSavingsTokens) ? input.pendingSavingsTokens : 0);
+    const cachedPrefix = Math.max(0, Number.isFinite(input.cachedPrefixTokens) ? input.cachedPrefixTokens : 0);
+    const minCooldown = finiteIntAtLeast(
+        input.config?.minCooldownTurns,
+        0,
+        DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
+    );
+    const minSavings = finiteIntAtLeast(
+        input.config?.minSavingsTokens,
+        0,
+        DEFAULT_BATCH_PRUNE_CONFIG.minSavingsTokens,
+    );
+    const horizon = finiteIntAtLeast(
+        input.config?.horizonTurns,
+        1,
+        DEFAULT_BATCH_PRUNE_CONFIG.horizonTurns,
+    );
+
+    const w = finiteNonNegative(input.priceProfile?.w, DEFAULT_BATCH_PRUNE_PRICE_PROFILE.w);
+    const r = finiteNonNegative(input.priceProfile?.r, DEFAULT_BATCH_PRUNE_PRICE_PROFILE.r);
+
+    const expectedSavingsUnits = pendingSavings * r * horizon;
+    const rewriteCostUnits = Math.max(0, cachedPrefix - pendingSavings) * w;
+
+    if (pendingSavings <= 0) {
+        return { allow: false, reason: "no-pending", expectedSavingsUnits: 0, rewriteCostUnits };
+    }
+
+    if (input.foldJustCommitted) {
+        return { allow: true, reason: "fold-piggyback", expectedSavingsUnits, rewriteCostUnits };
+    }
+
+    const elapsed = Number.isFinite(input.turnsSinceLastCommit)
+        ? input.turnsSinceLastCommit
+        : input.turnsSinceLastCommit === Number.POSITIVE_INFINITY
+          ? Number.POSITIVE_INFINITY
+          : 0;
+    if (elapsed < minCooldown) {
+        return { allow: false, reason: "cooldown", expectedSavingsUnits, rewriteCostUnits };
+    }
+
+    if (pendingSavings < minSavings) {
+        return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits };
+    }
+
+    if (expectedSavingsUnits > rewriteCostUnits) {
+        return { allow: true, reason: "cadoc-profitable", expectedSavingsUnits, rewriteCostUnits };
+    }
+
+    return { allow: false, reason: "cadoc-unprofitable", expectedSavingsUnits, rewriteCostUnits };
+}
+
+interface ExtractedCall {
+    messageIndex: number;
+    messageId: string;
+    source: "google-part" | "tool-calls-array" | "core-tool-call";
+    subIndex: number;
+    toolName: string;
+    callId?: string;
+    args: PlainRecord;
+    rawArgsIsString?: boolean;
+}
+
+interface ToolResultInfo {
+    messageIndex: number;
+    message: BiliMessage;
+    toolName?: string;
+    toolCallId?: string;
+    text: string;
+    isError: boolean;
+}
+
+function tryParseJsonObject(text: string | undefined): PlainRecord | undefined {
+    if (typeof text !== "string") return undefined;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{")) return undefined;
+    try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return isPlainRecord(parsed) ? parsed : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function extractCallsFromMessage(m: BiliMessage, messageIndex: number): ExtractedCall[] {
+    if (m.role !== "assistant") return [];
+    const calls: ExtractedCall[] = [];
+
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (let idx = 0; idx < m.rawGoogleParts.length; idx++) {
+            const raw = m.rawGoogleParts[idx];
+            if (!isPlainRecord(raw) || !isPlainRecord(raw.functionCall)) continue;
+            const fc = raw.functionCall;
+            if (typeof fc.name !== "string" || fc.name.trim().length === 0) continue;
+            const args = isPlainRecord(fc.args) ? fc.args : {};
+            const callId =
+                typeof fc.id === "string" && fc.id.length > 0
+                    ? fc.id
+                    : m.rawGoogleParts.length === 1 && typeof m.toolCallId === "string"
+                      ? m.toolCallId
+                      : undefined;
+            calls.push({
+                messageIndex,
+                messageId: m.id,
+                source: "google-part",
+                subIndex: idx,
+                toolName: fc.name,
+                callId,
+                args,
+            });
+        }
+        if (calls.length > 0) return calls;
+    }
+
+    const rawToolCalls = (m as unknown as PlainRecord).toolCalls;
+    if (Array.isArray(rawToolCalls) && rawToolCalls.length > 0) {
+        for (let idx = 0; idx < rawToolCalls.length; idx++) {
+            const tc = rawToolCalls[idx];
+            if (!isPlainRecord(tc)) continue;
+            const fn = isPlainRecord(tc.function) ? tc.function : undefined;
+            const name =
+                typeof tc.name === "string"
+                    ? tc.name
+                    : typeof fn?.name === "string"
+                      ? fn.name
+                      : undefined;
+            if (!name) continue;
+            const rawArgs = tc.args ?? tc.arguments ?? fn?.arguments;
+            const args = isPlainRecord(rawArgs)
+                ? rawArgs
+                : typeof rawArgs === "string"
+                  ? tryParseJsonObject(rawArgs) ?? {}
+                  : {};
+            const callId = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : undefined;
+            calls.push({
+                messageIndex,
+                messageId: m.id,
+                source: "tool-calls-array",
+                subIndex: idx,
+                toolName: name,
+                callId,
+                args,
+                rawArgsIsString: typeof rawArgs === "string",
+            });
+        }
+        if (calls.length > 0) return calls;
+    }
+
+    if (m.contentType === "tool-call" && typeof m.toolName === "string" && m.toolName.trim().length > 0) {
+        const args = tryParseJsonObject(readMessageText(m)) ?? {};
+        calls.push({
+            messageIndex,
+            messageId: m.id,
+            source: "core-tool-call",
+            subIndex: 0,
+            toolName: m.toolName,
+            callId: typeof m.toolCallId === "string" && m.toolCallId.length > 0 ? m.toolCallId : undefined,
+            args,
+        });
+    }
+
+    return calls;
+}
+
+function isToolResultError(m: BiliMessage, text: string): boolean {
+    if (m.toolIsError === true) return true;
+    const rawIsError = (m as unknown as PlainRecord).isError;
+    if (rawIsError === true) return true;
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (const raw of m.rawGoogleParts) {
+            if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) continue;
+            const resp = raw.functionResponse.response;
+            if (isPlainRecord(resp)) {
+                if (resp.isError === true || resp.is_error === true || resp.error === true) return true;
+                if (typeof resp.error === "string" && resp.error.trim().length > 0) return true;
+                if (typeof resp.exit_code === "number" && resp.exit_code !== 0) return true;
+                if (typeof resp.exitCode === "number" && resp.exitCode !== 0) return true;
+            }
+        }
+    }
+    const head = text.slice(0, ERROR_SCAN_HEAD_CHARS);
+    return ERROR_TEXT_RE.test(head);
+}
+
+function effectiveToolResultName(m: BiliMessage): string | undefined {
+    if (typeof m.toolName === "string" && m.toolName.trim().length > 0) return m.toolName;
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (const raw of m.rawGoogleParts) {
+            if (isPlainRecord(raw) && isPlainRecord(raw.functionResponse)) {
+                const name = raw.functionResponse.name;
+                if (typeof name === "string" && name.trim().length > 0) return name;
+            }
+        }
+    }
+    return undefined;
+}
+
+function effectiveToolResultCallId(m: BiliMessage): string | undefined {
+    if (typeof m.toolCallId === "string" && m.toolCallId.length > 0) return m.toolCallId;
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (const raw of m.rawGoogleParts) {
+            if (isPlainRecord(raw) && isPlainRecord(raw.functionResponse)) {
+                const id = raw.functionResponse.id;
+                if (typeof id === "string" && id.length > 0) return id;
+            }
+        }
+    }
+    return undefined;
+}
+
+function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
+    calls: ExtractedCall[];
+    resultByCall: Map<ExtractedCall, ToolResultInfo>;
+} {
+    const calls: ExtractedCall[] = [];
+    const results: ToolResultInfo[] = [];
+
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.role === "assistant") {
+            calls.push(...extractCallsFromMessage(m, i));
+        } else if (m.role === "tool" || m.contentType === "tool-result") {
+            const text = readMessageText(m);
+            results.push({
+                messageIndex: i,
+                message: m,
+                toolName: effectiveToolResultName(m),
+                toolCallId: effectiveToolResultCallId(m),
+                text,
+                isError: isToolResultError(m, text),
+            });
+        }
+    }
+
+    const resultByCall = new Map<ExtractedCall, ToolResultInfo>();
+    const claimedResultIdx = new Set<number>();
+
+    // Pass 1: exact toolCallId matching.
+    const resultsById = new Map<string, ToolResultInfo[]>();
+    for (const r of results) {
+        if (!r.toolCallId) continue;
+        const arr = resultsById.get(r.toolCallId);
+        if (arr) arr.push(r);
+        else resultsById.set(r.toolCallId, [r]);
+    }
+
+    for (const call of calls) {
+        if (!call.callId) continue;
+        const bucket = resultsById.get(call.callId);
+        if (!bucket) continue;
+        const match = bucket.find(
+            (r) => r.messageIndex > call.messageIndex && !claimedResultIdx.has(r.messageIndex),
+        );
+        if (match) {
+            resultByCall.set(call, match);
+            claimedResultIdx.add(match.messageIndex);
+        }
+    }
+
+    // Pass 2: sequential fallback pairing for calls without explicit id match.
+    for (const call of calls) {
+        if (resultByCall.has(call)) continue;
+        const callBase = toolBasename(call.toolName);
+        const match = results.find((r) => {
+            if (r.messageIndex <= call.messageIndex || claimedResultIdx.has(r.messageIndex)) {
+                return false;
+            }
+            if (r.toolName) {
+                return r.toolName === call.toolName || toolBasename(r.toolName) === callBase;
+            }
+            return true;
+        });
+        if (match) {
+            resultByCall.set(call, match);
+            claimedResultIdx.add(match.messageIndex);
+        }
+    }
+
+    return { calls, resultByCall };
+}
+
+function normalizeFilePath(rawPath: string): string {
+    let p = rawPath.trim().replace(/\\/g, "/");
+    if (p.startsWith("//")) {
+        p = "//" + p.slice(2).replace(/\/+/g, "/");
+    } else {
+        p = p.replace(/\/+/g, "/");
+    }
+    if (p.startsWith("./")) p = p.slice(2);
+    if (/^[A-Z]:\//.test(p)) {
+        p = p[0]!.toLowerCase() + p.slice(1);
+    }
+    return p;
+}
+
+function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
+    for (const key of PATH_ARG_KEYS) {
+        const val = args[key];
+        if (typeof val === "string" && val.trim().length > 0) {
+            return { rawPath: val.trim(), normPath: normalizeFilePath(val) };
+        }
+    }
+    return undefined;
+}
+
+function extractFiniteInt(args: PlainRecord, keys: readonly string[]): number | undefined {
+    for (const k of keys) {
+        const v = args[k];
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+            return Math.floor(v);
+        }
+        if (typeof v === "string" && /^\d+$/.test(v.trim())) {
+            return Number.parseInt(v.trim(), 10);
+        }
+    }
+    return undefined;
+}
+
+interface LineRange {
+    start: number | null;
+    end: number | null;
+    label: string;
+}
+
+function extractLineRange(args: PlainRecord): LineRange {
+    const startRaw = extractFiniteInt(args, START_LINE_KEYS);
+    const endRaw = extractFiniteInt(args, END_LINE_KEYS);
+    const limitRaw = extractFiniteInt(args, LIMIT_LINE_KEYS);
+
+    let start: number | null = startRaw !== undefined ? startRaw : null;
+    let end: number | null = endRaw !== undefined ? endRaw : null;
+
+    if (end === null && limitRaw !== undefined && limitRaw > 0) {
+        const effectiveStart = start ?? 1;
+        start = effectiveStart;
+        end = effectiveStart + limitRaw - 1;
+    }
+
+    if (start !== null && end !== null && end < start) {
+        end = start;
+    }
+
+    let label = "";
+    if (start !== null && end !== null) {
+        label = ` (L${start}-L${end})`;
+    } else if (start !== null) {
+        label = ` (L${start}-EOF)`;
+    } else if (end !== null) {
+        label = ` (L1-L${end})`;
+    }
+    return { start, end, label };
+}
+
+function rangeSubsumes(newer: LineRange, older: LineRange): boolean {
+    const newStart = newer.start ?? 0;
+    const newEnd = newer.end ?? Number.POSITIVE_INFINITY;
+    const oldStart = older.start ?? 0;
+    const oldEnd = older.end ?? Number.POSITIVE_INFINITY;
+    return newStart <= oldStart && newEnd >= oldEnd;
+}
+
+function buildDedupReadStub(displayPath: string, rangeLabel: string, chars: number): string {
+    return `[acp-pruned: superseded read of ${displayPath}${rangeLabel} (${chars} chars) — newer read present later in session]`;
+}
+
+function buildErrorInputFieldStub(key: string, len: number, toolName: string): string {
+    return `[acp-pruned: oversized input field "${key}" (${len} chars) of failed ${toolName} call; error result preserved]`;
+}
+
+function buildAgedMediaStub(mimeType: string, bytes: number, ref: string): string {
+    const kb = Math.max(1, Math.round(bytes / 1024));
+    return `[acp-pruned: aged image (${mimeType}, ~${kb} KB) shed at batch boundary — restore via decompress({ imageRef: "${ref}" })]`;
+}
+
+function collectMediaInfos(m: BiliMessage): Array<{ mimeType: string; base64: string; bytes: number }> {
+    const out: Array<{ mimeType: string; base64: string; bytes: number }> = [];
+    if (Array.isArray(m.rawGoogleParts)) {
+        for (const raw of m.rawGoogleParts) {
+            if (!isPlainRecord(raw)) continue;
+            const topImg = extractGoogleInlineImage(raw);
+            if (topImg) {
+                out.push({
+                    mimeType: topImg.mimeType,
+                    base64: topImg.data,
+                    bytes: b64DecodedBytes(topImg.data),
+                });
+            }
+            const fr = raw.functionResponse;
+            if (isPlainRecord(fr) && Array.isArray(fr.parts)) {
+                for (const sub of fr.parts) {
+                    if (!isPlainRecord(sub)) continue;
+                    const subImg = extractGoogleInlineImage(sub);
+                    if (subImg) {
+                        out.push({
+                            mimeType: subImg.mimeType,
+                            base64: subImg.data,
+                            bytes: b64DecodedBytes(subImg.data),
+                        });
+                    }
+                }
+            }
+        }
+        if (out.length > 0) return out;
+    }
+
+    if (typeof m.imageBase64 === "string" && m.imageBase64.length > 0) {
+        const mimeType = m.imageMediaType ?? "image/png";
+        if (mimeType.toLowerCase().startsWith("image/")) {
+            out.push({
+                mimeType,
+                base64: m.imageBase64,
+                bytes: b64DecodedBytes(m.imageBase64),
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * Zero-LLM candidate scanner across all 3 deterministic pruning strategies:
+ * 1. `dedup-read`: superseded file reads
+ * 2. `purge-error-input`: oversized input fields of stale failed tool calls
+ * 3. `shed-old-media`: aged inline images with verified `recoverableRefs` handles
+ */
+export function scanBatchPruneCandidates(
+    messages: readonly BiliMessage[],
+    opts: ScanBatchPruneOptions = {},
+): BatchPruneCandidate[] {
+    const cfg = resolveBatchPruneConfig(opts.config);
+    const countTokens = opts.countTokens ?? defaultCountTokens;
+    const estimateImageTokens = opts.estimateImageTokens ?? defaultEstimateImageTokens;
+    const committedIds = opts.committedIds;
+    const protectedStartIndex = Math.max(0, messages.length - cfg.preserveRecentMessages);
+    const turnAges = computeMessageTurnAges(messages);
+
+    const candidates: BatchPruneCandidate[] = [];
+    const claimedMessageIds = new Set<string>();
+
+    const isEligibleTarget = (idx: number, m: BiliMessage): boolean => {
+        if (idx >= protectedStartIndex) return false;
+        if (!m.id || isSyntheticAcpMessage(m)) return false;
+        if (committedIds?.has(m.id)) return false;
+        if (claimedMessageIds.has(m.id)) return false;
+        return true;
+    };
+
+    const { calls, resultByCall } = pairToolCallsAndResults(messages);
+
+    // Strategy 1: dedup-read
+    if (cfg.dedupReads) {
+        interface ReadOccurrence {
+            normPath: string;
+            displayPath: string;
+            range: LineRange;
+            result: ToolResultInfo;
+        }
+        const readsByPath = new Map<string, ReadOccurrence[]>();
+
+        for (const call of calls) {
+            if (!READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) continue;
+            const result = resultByCall.get(call);
+            if (!result || result.isError) continue;
+            // A previously pruned stub carries no file content and must not supersede another read.
+            if (committedIds?.has(result.message.id) || result.text.startsWith("[acp-pruned:")) continue;
+            const pathInfo = extractPathArg(call.args);
+            if (!pathInfo) continue;
+            const range = extractLineRange(call.args);
+            const list = readsByPath.get(pathInfo.normPath);
+            const occ: ReadOccurrence = {
+                normPath: pathInfo.normPath,
+                displayPath: pathInfo.normPath,
+                range,
+                result,
+            };
+            if (list) list.push(occ);
+            else readsByPath.set(pathInfo.normPath, [occ]);
+        }
+
+        for (const list of readsByPath.values()) {
+            if (list.length < 2) continue;
+            list.sort((a, b) => a.result.messageIndex - b.result.messageIndex);
+            for (let i = 0; i < list.length - 1; i++) {
+                const older = list[i]!;
+                const msg = older.result.message;
+                if (!isEligibleTarget(older.result.messageIndex, msg)) continue;
+                // Images are governed solely by shed-old-media + recoverableRefs.
+                if (messageCarriesInlineImage(msg)) continue;
+                if (older.result.text.length < DEDUP_READ_MIN_CHARS) continue;
+
+                let superseded = false;
+                for (let j = i + 1; j < list.length; j++) {
+                    if (rangeSubsumes(list[j]!.range, older.range)) {
+                        superseded = true;
+                        break;
+                    }
+                }
+                if (!superseded) continue;
+
+                const stub = buildDedupReadStub(older.displayPath, older.range.label, older.result.text.length);
+                const savedTokens = Math.max(0, countTokens(older.result.text) - countTokens(stub));
+                if (savedTokens <= 0) continue;
+
+                claimedMessageIds.add(msg.id);
+                candidates.push({
+                    messageId: msg.id,
+                    messageIndex: older.result.messageIndex,
+                    kind: "dedup-read",
+                    turnAge: turnAges[older.result.messageIndex]!,
+                    savedTokens,
+                    entry: {
+                        kind: "dedup-read",
+                        stubText: stub,
+                        savedTokens,
+                    },
+                });
+            }
+        }
+    }
+
+    // Strategy 2: purge-error-input
+    if (cfg.purgeErrorInputs) {
+        const callsByMsgIdx = new Map<number, ExtractedCall[]>();
+        for (const call of calls) {
+            const arr = callsByMsgIdx.get(call.messageIndex);
+            if (arr) arr.push(call);
+            else callsByMsgIdx.set(call.messageIndex, [call]);
+        }
+
+        for (const [msgIdx, msgCalls] of callsByMsgIdx.entries()) {
+            const msg = messages[msgIdx]!;
+            if (!isEligibleTarget(msgIdx, msg)) continue;
+            const age = turnAges[msgIdx]!;
+            if (age < cfg.errorMinAgeTurns) continue;
+
+            let totalSavedTokens = 0;
+            const googleCallPatches: Record<string, Record<string, string>> = {};
+            const toolCallPatches: Record<string, Record<string, string>> = {};
+            let coreFieldPatches: Record<string, string> | undefined;
+            let replacementText: string | undefined;
+
+            for (const call of msgCalls) {
+                const result = resultByCall.get(call);
+                if (!result || !result.isError) continue;
+
+                const fieldPatches: Record<string, string> = {};
+                const nextArgs: PlainRecord = { ...call.args };
+                let callSavedTokens = 0;
+
+                for (const key of Object.keys(call.args).sort()) {
+                    if (PROTECTED_PATH_KEYS_LOWER.has(key.toLowerCase())) continue;
+                    const val = call.args[key];
+                    if (typeof val !== "string" || val.length < cfg.errorInputMinChars) continue;
+                    const stub = buildErrorInputFieldStub(key, val.length, call.toolName);
+                    if (stub.length >= val.length) continue;
+                    const delta = Math.max(0, countTokens(val) - countTokens(stub));
+                    if (delta <= 0) continue;
+                    fieldPatches[key] = stub;
+                    nextArgs[key] = stub;
+                    callSavedTokens += delta;
+                }
+
+                if (callSavedTokens <= 0) continue;
+                totalSavedTokens += callSavedTokens;
+
+                if (call.source === "google-part") {
+                    googleCallPatches[String(call.subIndex)] = fieldPatches;
+                    if (msgCalls.length === 1 && msg.contentType === "tool-call") {
+                        replacementText = JSON.stringify(nextArgs);
+                    }
+                } else if (call.source === "tool-calls-array") {
+                    toolCallPatches[String(call.subIndex)] = fieldPatches;
+                } else {
+                    coreFieldPatches = fieldPatches;
+                    replacementText = JSON.stringify(nextArgs);
+                }
+            }
+
+            if (totalSavedTokens <= 0) continue;
+
+            claimedMessageIds.add(msg.id);
+            candidates.push({
+                messageId: msg.id,
+                messageIndex: msgIdx,
+                kind: "purge-error-input",
+                turnAge: age,
+                savedTokens: totalSavedTokens,
+                entry: {
+                    kind: "purge-error-input",
+                    ...(coreFieldPatches ? { argFieldPatches: coreFieldPatches } : {}),
+                    ...(Object.keys(googleCallPatches).length > 0 ? { googleCallPatches } : {}),
+                    ...(Object.keys(toolCallPatches).length > 0 ? { toolCallPatches } : {}),
+                    ...(replacementText !== undefined ? { replacementText } : {}),
+                    savedTokens: totalSavedTokens,
+                },
+            });
+        }
+    }
+
+    // Strategy 3: shed-old-media (strictly gated on recoverableRefs)
+    if (cfg.shedOldMedia && opts.recoverableRefs && opts.refByRawId) {
+        for (let i = 0; i < messages.length; i++) {
+            const msg = messages[i]!;
+            if (!isEligibleTarget(i, msg)) continue;
+            const age = turnAges[i]!;
+            if (age < cfg.keepRecentMediaTurns) continue;
+
+            const mediaInfos = collectMediaInfos(msg);
+            if (mediaInfos.length === 0) continue;
+
+            const ref = opts.refByRawId[msg.id];
+            if (typeof ref !== "string" || ref.length === 0 || !opts.recoverableRefs.has(ref)) {
+                // Hard safety redline: never shed unrecoverable media.
+                continue;
+            }
+
+            const stubs = mediaInfos.map((info) => buildAgedMediaStub(info.mimeType, info.bytes, ref));
+            const stubText = stubs.join("\n");
+            const mediaTokens = mediaInfos.reduce((sum, info) => sum + estimateImageTokens(info), 0);
+            const stubTokens = countTokens(stubText);
+            const savedTokens = Math.max(1, mediaTokens - stubTokens);
+
+            claimedMessageIds.add(msg.id);
+            candidates.push({
+                messageId: msg.id,
+                messageIndex: i,
+                kind: "shed-old-media",
+                turnAge: age,
+                savedTokens,
+                entry: {
+                    kind: "shed-old-media",
+                    stubText,
+                    savedTokens,
+                },
+            });
+        }
+    }
+
+    candidates.sort((a, b) => a.messageIndex - b.messageIndex);
+    return candidates;
+}
+
+function attachMediaStubToFunctionResponse(resp: unknown, stubText: string): PlainRecord {
+    if (isPlainRecord(resp)) {
+        if (typeof resp.output === "string") {
+            return {
+                ...resp,
+                output: resp.output.length > 0 ? `${resp.output}\n${stubText}` : stubText,
+            };
+        }
+        if (Object.keys(resp).length === 0) {
+            return { output: stubText };
+        }
+        return { ...resp, acp_pruned_media: stubText };
+    }
+    return { output: stubText };
+}
+
+function projectSingleResponseText(resp: PlainRecord): string {
+    if (Object.keys(resp).length === 1 && typeof resp.output === "string") {
+        return resp.output;
+    }
+    return JSON.stringify(resp);
+}
+
+function applyDedupReadEntry<T extends BiliMessage>(m: T, stubText: string): T {
+    const extra: Partial<BiliMessage> = {};
+    if (Array.isArray(m.rawGoogleParts)) {
+        extra.rawGoogleParts = m.rawGoogleParts.map((raw) => {
+            if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) return raw;
+            const fr = raw.functionResponse;
+            return {
+                ...(raw as GooglePart),
+                functionResponse: {
+                    ...(fr as NonNullable<GooglePart["functionResponse"]>),
+                    response: { output: stubText },
+                },
+            };
+        });
+    }
+    if (isPlainRecord(m.rawAnthropicBlock) && m.rawAnthropicBlock.type === "tool_result") {
+        extra.rawAnthropicBlock = { ...m.rawAnthropicBlock, content: stubText };
+    }
+    if (
+        isPlainRecord(m.rawResponsesItem) &&
+        (m.rawResponsesItem.type === "function_call_output" ||
+            m.rawResponsesItem.type === "custom_tool_call_output")
+    ) {
+        extra.rawResponsesItem = { ...m.rawResponsesItem, output: stubText };
+    }
+    return withUpdatedText(m, stubText, extra);
+}
+
+function applyPurgeErrorInputEntry<T extends BiliMessage>(m: T, entry: CommittedPruneEntry): T {
+    const extra: Record<string, unknown> = {};
+
+    if (entry.googleCallPatches && Array.isArray(m.rawGoogleParts)) {
+        extra.rawGoogleParts = m.rawGoogleParts.map((raw, idx) => {
+            const patch = entry.googleCallPatches![String(idx)];
+            if (!patch || !isPlainRecord(raw)) return raw;
+            // Never alter thought parts or strip thoughtSignature.
+            if (raw.thought === true || !isPlainRecord(raw.functionCall)) return raw;
+            const fc = raw.functionCall;
+            if (!isPlainRecord(fc.args)) return raw;
+            const nextArgs: PlainRecord = { ...fc.args };
+            for (const [k, stub] of Object.entries(patch)) {
+                if (hasOwn(nextArgs, k)) nextArgs[k] = stub;
+            }
+            return {
+                ...(raw as GooglePart),
+                functionCall: {
+                    ...(fc as NonNullable<GooglePart["functionCall"]>),
+                    args: nextArgs,
+                },
+            };
+        });
+    }
+
+    const rawToolCalls = (m as unknown as PlainRecord).toolCalls;
+    if (entry.toolCallPatches && Array.isArray(rawToolCalls)) {
+        extra.toolCalls = rawToolCalls.map((tc, idx) => {
+            const patch = entry.toolCallPatches![String(idx)];
+            if (!patch || !isPlainRecord(tc)) return tc;
+            const fn = isPlainRecord(tc.function) ? tc.function : undefined;
+            const rawArgs = tc.args ?? tc.arguments ?? fn?.arguments;
+            const parsed = isPlainRecord(rawArgs)
+                ? { ...rawArgs }
+                : typeof rawArgs === "string"
+                  ? tryParseJsonObject(rawArgs)
+                  : undefined;
+            if (!parsed) return tc;
+            for (const [k, stub] of Object.entries(patch)) {
+                if (hasOwn(parsed, k)) parsed[k] = stub;
+            }
+            if (isPlainRecord(tc.args)) {
+                return { ...tc, args: parsed };
+            }
+            if (typeof tc.arguments === "string") {
+                return { ...tc, arguments: JSON.stringify(parsed) };
+            }
+            if (isPlainRecord(tc.arguments)) {
+                return { ...tc, arguments: parsed };
+            }
+            if (fn) {
+                return {
+                    ...tc,
+                    function: {
+                        ...fn,
+                        arguments: typeof fn.arguments === "string" ? JSON.stringify(parsed) : parsed,
+                    },
+                };
+            }
+            return tc;
+        });
+    }
+
+    let nextText = entry.replacementText;
+    if (nextText === undefined && entry.argFieldPatches) {
+        const parsed = tryParseJsonObject(readMessageText(m));
+        if (parsed) {
+            const nextArgs: PlainRecord = { ...parsed };
+            for (const [k, stub] of Object.entries(entry.argFieldPatches)) {
+                if (hasOwn(nextArgs, k)) nextArgs[k] = stub;
+            }
+            nextText = JSON.stringify(nextArgs);
+        }
+    }
+
+    if (nextText !== undefined) {
+        return withUpdatedText(m, nextText, extra as Partial<BiliMessage>);
+    }
+    if (Object.keys(extra).length > 0) {
+        return { ...m, ...extra } as T;
+    }
+    return m;
+}
+
+function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): T {
+    const stubLines = stubText.split("\n");
+    let stubCursor = 0;
+    const nextStub = (): string => {
+        const line = stubLines[Math.min(stubCursor, stubLines.length - 1)] ?? stubText;
+        stubCursor++;
+        return line;
+    };
+
+    if (Array.isArray(m.rawGoogleParts)) {
+        let modifiedFunctionResponse = false;
+        let lastProjectedFrText: string | undefined;
+
+        const nextParts = m.rawGoogleParts.map((raw) => {
+            if (!isPlainRecord(raw)) return raw;
+
+            // Top-level inlineData / inline_data image part
+            const topImg = extractGoogleInlineImage(raw);
+            if (topImg) {
+                const replacement: GooglePart = { text: nextStub() };
+                if (typeof raw.thoughtSignature === "string") {
+                    replacement.thoughtSignature = raw.thoughtSignature;
+                }
+                return replacement;
+            }
+
+            // Nested functionResponse.parts[] image part(s)
+            const fr = raw.functionResponse;
+            if (isPlainRecord(fr) && Array.isArray(fr.parts)) {
+                const keptParts: unknown[] = [];
+                const removedStubs: string[] = [];
+                for (const sub of fr.parts) {
+                    if (isPlainRecord(sub) && extractGoogleInlineImage(sub)) {
+                        removedStubs.push(nextStub());
+                        continue;
+                    }
+                    keptParts.push(sub);
+                }
+                if (removedStubs.length > 0) {
+                    modifiedFunctionResponse = true;
+                    const mergedStub = removedStubs.join("\n");
+                    const nextResp = attachMediaStubToFunctionResponse(fr.response, mergedStub);
+                    lastProjectedFrText = projectSingleResponseText(nextResp);
+                    const nextFr: PlainRecord = { ...fr, response: nextResp };
+                    if (keptParts.length > 0) {
+                        nextFr.parts = keptParts;
+                    } else {
+                        delete nextFr.parts;
+                    }
+                    return {
+                        ...(raw as GooglePart),
+                        functionResponse: nextFr as GooglePart["functionResponse"],
+                    };
+                }
+            }
+
+            return raw;
+        });
+
+        let nextText: string;
+        if (modifiedFunctionResponse && lastProjectedFrText !== undefined) {
+            nextText = lastProjectedFrText;
+        } else {
+            const visibleTexts = nextParts
+                .filter((p): p is GooglePart => isPlainRecord(p) && typeof p.text === "string" && p.thought !== true)
+                .map((p) => p.text!);
+            nextText = visibleTexts.length > 0 ? visibleTexts.join("\n") : stubText;
+        }
+
+        const copy = withUpdatedText(m, nextText, { rawGoogleParts: nextParts });
+        delete copy.imagePart;
+        delete copy.imageBase64;
+        delete copy.imageMediaType;
+        return copy;
+    }
+
+    const existing = readMessageText(m);
+    const nextText = !existing || existing === "[image]" ? stubText : `${existing}\n${stubText}`;
+    const copy = withUpdatedText(m, nextText);
+    delete copy.imagePart;
+    delete copy.imageBase64;
+    delete copy.imageMediaType;
+    return copy;
+}
+
+function applyCommittedEntry<T extends BiliMessage>(m: T, entry: CommittedPruneEntry): T {
+    if (entry.kind === "dedup-read" && typeof entry.stubText === "string") {
+        return applyDedupReadEntry(m, entry.stubText);
+    }
+    if (entry.kind === "purge-error-input") {
+        return applyPurgeErrorInputEntry(m, entry);
+    }
+    if (entry.kind === "shed-old-media" && typeof entry.stubText === "string") {
+        return applyShedOldMediaEntry(m, entry.stubText);
+    }
+    return m;
+}
+
+function estimatePrefixTokens(
+    messages: readonly BiliMessage[],
+    countTokens: TokenCountFn,
+    estimateImageTokens: (info: ImageTokenEstimateInfo) => number,
+): number {
+    let total = 0;
+    for (const m of messages) {
+        total += countTokens(readMessageText(m));
+        for (const info of collectMediaInfos(m)) {
+            total += estimateImageTokens(info);
+        }
+    }
+    return total;
+}
+
+function boundCommittedEntries(committed: Record<string, CommittedPruneEntry>): void {
+    const keys = Object.keys(committed);
+    if (keys.length <= MAX_COMMITTED_ENTRIES) return;
+    const drop = keys.length - MAX_COMMITTED_ENTRIES;
+    for (let i = 0; i < drop; i++) {
+        delete committed[keys[i]!];
+    }
+}
+
+/**
+ * Batch-commit pruning pass with Prompt Cache safety:
+ * 1. Deterministically replays all previously committed prune stubs (0% prefix drift).
+ * 2. Scans uncommitted history candidates across `dedup-read`, `purge-error-input`, and `shed-old-media`.
+ * 3. Atomically commits candidates ONLY when a fold just committed (`fold-piggyback`) or the
+ *    CADOC economic + cooldown gate approves (`cadoc-profitable`).
+ */
+export function applyBatchPrunePass<T extends BiliMessage>(
+    messages: readonly T[],
+    opts: ApplyBatchPruneOptions = {},
+): ApplyBatchPruneResult<T> {
+    const cfg = resolveBatchPruneConfig(opts.config);
+    const baseLedger = normalizeBatchPruneLedger(opts.ledger);
+
+    if (!cfg.enabled) {
+        return {
+            messages: messages.slice(),
+            ledger: baseLedger,
+            committedNow: 0,
+            committedSavingsTokens: 0,
+            replayedCount: 0,
+            pendingCount: 0,
+            pendingSavingsTokens: 0,
+            gateReason: "disabled",
+        };
+    }
+
+    const countTokens = opts.countTokens ?? defaultCountTokens;
+    const estimateImageTokens = opts.estimateImageTokens ?? defaultEstimateImageTokens;
+    const nextTurn = baseLedger.turnCounter + 1;
+
+    // 1. Deterministic replay of all previously committed entries.
+    const out: T[] = new Array(messages.length);
+    const committedIds = new Set<string>(Object.keys(baseLedger.committed));
+    let replayedCount = 0;
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.id && hasOwn(baseLedger.committed, m.id)) {
+            out[i] = applyCommittedEntry(m, baseLedger.committed[m.id]!);
+            replayedCount++;
+        } else {
+            out[i] = m;
+        }
+    }
+
+    // 2. Scan new pending candidates on the post-replay view.
+    const candidates = scanBatchPruneCandidates(out, {
+        config: cfg,
+        committedIds,
+        recoverableRefs: opts.recoverableRefs,
+        refByRawId: opts.refByRawId,
+        countTokens,
+        estimateImageTokens,
+    });
+    const pendingSavingsTokens = candidates.reduce((sum, c) => sum + c.savedTokens, 0);
+
+    const turnsSinceLastCommit =
+        baseLedger.commits === 0 && baseLedger.lastCommitTurn < 0
+            ? Number.POSITIVE_INFINITY
+            : Math.max(0, nextTurn - baseLedger.lastCommitTurn);
+
+    const cachedPrefixTokens =
+        typeof opts.cachedPrefixTokens === "number" && Number.isFinite(opts.cachedPrefixTokens)
+            ? Math.max(0, opts.cachedPrefixTokens)
+            : estimatePrefixTokens(out, countTokens, estimateImageTokens);
+
+    // 3. Evaluate batch commit gate.
+    const gate = evaluateBatchCommitGate({
+        foldJustCommitted: opts.foldJustCommitted === true,
+        pendingSavingsTokens,
+        cachedPrefixTokens,
+        turnsSinceLastCommit,
+        config: cfg,
+        priceProfile: opts.priceProfile,
+    });
+
+    const nextCommitted: Record<string, CommittedPruneEntry> = { ...baseLedger.committed };
+    if (!gate.allow) {
+        return {
+            messages: out,
+            ledger: {
+                turnCounter: nextTurn,
+                lastCommitTurn: baseLedger.lastCommitTurn,
+                commits: baseLedger.commits,
+                totalSavedTokens: baseLedger.totalSavedTokens,
+                committed: nextCommitted,
+            },
+            committedNow: 0,
+            committedSavingsTokens: 0,
+            replayedCount,
+            pendingCount: candidates.length,
+            pendingSavingsTokens,
+            gateReason: gate.reason,
+        };
+    }
+
+    // 4. Atomically commit and apply all pending candidates.
+    for (const c of candidates) {
+        const committedEntry: CommittedPruneEntry = {
+            ...c.entry,
+            committedAtTurn: nextTurn,
+        };
+        nextCommitted[c.messageId] = committedEntry;
+        out[c.messageIndex] = applyCommittedEntry(out[c.messageIndex]!, committedEntry);
+    }
+    boundCommittedEntries(nextCommitted);
+
+    return {
+        messages: out,
+        ledger: {
+            turnCounter: nextTurn,
+            lastCommitTurn: nextTurn,
+            commits: baseLedger.commits + 1,
+            totalSavedTokens: baseLedger.totalSavedTokens + pendingSavingsTokens,
+            committed: nextCommitted,
+        },
+        committedNow: candidates.length,
+        committedSavingsTokens: pendingSavingsTokens,
+        replayedCount,
+        pendingCount: 0,
+        pendingSavingsTokens: 0,
+        gateReason: gate.reason,
+    };
+}

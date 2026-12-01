@@ -1,0 +1,314 @@
+﻿param(
+    [switch]$Restart,
+    [switch]$ProxyOnly,
+    [switch]$RestartProxy,
+    [switch]$Gui,
+    [int]$Port = 8787
+)
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+function Show-GuiMessage {
+    param(
+        [string]$Message,
+        [string]$Title = 'Antigravity (压缩代理)',
+        [int]$Buttons = 0  # 0=OK+Info, 16=Error, 36=YesNo+Question
+    )
+    $ws = New-Object -ComObject WScript.Shell
+    return $ws.Popup($Message, 0, $Title, $Buttons)
+}
+
+function Fail-Exit {
+    param([string]$Message)
+    Write-Host "[ERROR] $Message" -ForegroundColor Red
+    if ($Gui) {
+        $null = Show-GuiMessage -Message $Message -Buttons 16
+    }
+    exit 1
+}
+
+$LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoDir     = Join-Path $LauncherDir 'billion-context-patched'
+$EntryJs     = Join-Path $RepoDir 'dist\index.js'
+$ConfigFile  = Join-Path $LauncherDir 'bili-antigravity.json'
+$PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
+$StopScript  = Join-Path $LauncherDir 'stop-bili-proxy.ps1'
+$HealthUrl   = "http://127.0.0.1:$Port/__bili/health"
+$DashboardUrl = "http://127.0.0.1:$Port/__bili/"
+$CloudCodeUrl = "http://127.0.0.1:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
+$AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
+
+function Test-ProxyHealthy {
+    try {
+        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        return ($resp.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+function Get-PidFromFile {
+    if (-not (Test-Path $PidFile)) { return $null }
+    try {
+        $rawPid = Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $rawPid) { return $null }
+        $cleanPid = $rawPid.Trim().TrimStart([char]0xFEFF)
+        $parsedPid = 0
+        if ([int]::TryParse($cleanPid, [ref]$parsedPid) -and $parsedPid -gt 0) {
+            return $parsedPid
+        }
+    } catch {}
+    return $null
+}
+
+function Get-PortListenerNodeProcess {
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        foreach ($conn in $listeners) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 0) { continue }
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
+                return $ownerProc
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Get-ActiveProxyProcess {
+    $listenerProc = Get-PortListenerNodeProcess
+    if ($listenerProc) {
+        return $listenerProc
+    }
+    $filePid = Get-PidFromFile
+    if ($null -ne $filePid) {
+        $fileProc = Get-Process -Id $filePid -ErrorAction SilentlyContinue
+        if ($fileProc -and $fileProc.ProcessName -eq 'node') {
+            return $fileProc
+        }
+    }
+    return $null
+}
+
+function Get-ProxyStaleReasons {
+    param([System.Diagnostics.Process]$ProxyProcess)
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $ProxyProcess) {
+        return $reasons.ToArray()
+    }
+    try {
+        $startUtc = $ProxyProcess.StartTime.ToUniversalTime()
+        if ((Test-Path $EntryJs) -and ((Get-Item $EntryJs).LastWriteTimeUtc -gt $startUtc)) {
+            $reasons.Add('dist\index.js')
+        }
+        if ((Test-Path $ConfigFile) -and ((Get-Item $ConfigFile).LastWriteTimeUtc -gt $startUtc)) {
+            $reasons.Add('bili-antigravity.json')
+        }
+    } catch {}
+    return $reasons.ToArray()
+}
+
+function Test-HasResidualProxy {
+    $filePid = Get-PidFromFile
+    if ($null -ne $filePid) {
+        $fileProc = Get-Process -Id $filePid -ErrorAction SilentlyContinue
+        if ($fileProc -and $fileProc.ProcessName -eq 'node') {
+            return $true
+        }
+    }
+    try {
+        $lingering = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -like '*billion-context-patched*dist*index.js*' })
+        if ($lingering.Count -gt 0) {
+            return $true
+        }
+    } catch {}
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+        foreach ($conn in $listeners) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 0) { continue }
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+            $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+            if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Stop-ProxyClean {
+    if (-not (Test-Path $StopScript)) {
+        Fail-Exit "未找到停止脚本: $StopScript"
+    }
+    & $StopScript -Port $Port
+    if ((Test-ProxyHealthy) -or (Test-HasResidualProxy)) {
+        Fail-Exit "旧的 billion-context 代理进程未能彻底停止，已中止启动以避免 split-brain。请手动检查后重试。"
+    }
+}
+
+function Start-BiliProxy {
+    Write-Host "[1/2] 正在后台启动打补丁版 billion-context 代理 (127.0.0.1:$Port)..." -ForegroundColor Cyan
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = 'node'
+    $psi.Arguments = "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update"
+    $psi.WorkingDirectory = $RepoDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $false
+    $psi.Environment['ACP_AUTO_UPDATE'] = '0'
+    $psi.Environment['BILI_AUTO_UPDATE'] = '0'
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if (-not $proc) {
+        Fail-Exit "启动 node 代理进程失败。"
+    }
+    [System.IO.File]::WriteAllText($PidFile, "$($proc.Id)`n", [System.Text.UTF8Encoding]::new($false))
+
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        if ($proc.HasExited) {
+            Fail-Exit "代理进程提前退出 (ExitCode=$($proc.ExitCode))，请检查日志: $LauncherDir\bili.log"
+        }
+        if (Test-ProxyHealthy) {
+            $ready = $true
+            break
+        }
+    }
+
+    if (-not $ready) {
+        Fail-Exit "等待代理就绪超时 (15s)，请检查日志: $LauncherDir\bili.log"
+    }
+    Write-Host "[OK] 代理已就绪 (PID=$($proc.Id))，控制台: $DashboardUrl" -ForegroundColor Green
+}
+
+if (-not (Test-Path $EntryJs)) {
+    Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build。"
+}
+
+if (-not $ProxyOnly -and -not (Test-Path $AntigravityExe)) {
+    Fail-Exit "未找到 Antigravity.exe: $AntigravityExe"
+}
+
+# 1. Confirm Antigravity restart BEFORE touching any running proxy
+$runningAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+$runningLs  = @(Get-Process -Name 'language_server' -ErrorAction SilentlyContinue)
+$agyRunning = ($runningAgy.Count -gt 0 -or $runningLs.Count -gt 0)
+$userApprovedAgyRestart = $false
+
+if (-not $ProxyOnly -and $agyRunning) {
+    Write-Host ""
+    Write-Host "[WARN] 检测到 Antigravity 已在运行 (Antigravity=$($runningAgy.Count), language_server=$($runningLs.Count))。" -ForegroundColor Yellow
+    Write-Host "       Electron 单实例机制会导致新窗口复用旧进程，从而吃不到 CLOUD_CODE_URL 代理变量！" -ForegroundColor Yellow
+
+    $doClose = $Restart.IsPresent
+    if (-not $doClose) {
+        if ($Gui) {
+            $res = Show-GuiMessage -Message "检测到 Antigravity 已在运行。`n`n由于单实例机制，必须先关闭现有窗口才能以压缩代理模式启动。`n`n是否立即关闭当前 Antigravity 并重启？" -Buttons 36
+            if ($res -eq 6) {
+                $doClose = $true
+            }
+        } else {
+            $ans = Read-Host "是否现在关闭现有 Antigravity 并以压缩代理模式重新启动？[y/N]"
+            if ($ans -match '^(y|yes)$') {
+                $doClose = $true
+            }
+        }
+    }
+
+    if (-not $doClose) {
+        if (Test-ProxyHealthy) {
+            $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess))
+            if ($staleReasons.Count -gt 0) {
+                Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但 Antigravity 仍在运行且未重启，当前代理保持运行。" -ForegroundColor Yellow
+                Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+            }
+            if (-not $Gui) {
+                Write-Host "[CANCEL] 已取消。请手动完全退出 Antigravity 后，再双击本脚本启动。" -ForegroundColor Cyan
+                Write-Host "         （本地代理已在后台保持运行，如需关闭可运行 stop-bili-proxy.cmd）" -ForegroundColor DarkGray
+            }
+        } elseif (-not $Gui) {
+            Write-Host "[CANCEL] 已取消。请手动完全退出 Antigravity 后，再双击本脚本启动。" -ForegroundColor Cyan
+        }
+        exit 0
+    }
+
+    $userApprovedAgyRestart = $true
+    Write-Host "[INFO] 正在退出已有 Antigravity 进程..." -ForegroundColor Cyan
+    $runningAgy | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
+    Start-Sleep -Seconds 2
+    Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+    for ($w = 0; $w -lt 10; $w++) {
+        $left = @(Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue)
+        if ($left.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $agyRunning = (@(Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue).Count -gt 0)
+}
+
+# 2. Start, reuse, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
+if (Test-ProxyHealthy) {
+    $proxyStale = $false
+    $staleReasons = @()
+    if (-not $RestartProxy) {
+        $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess))
+        $proxyStale = ($staleReasons.Count -gt 0)
+    }
+
+    $shouldRestartProxy = $RestartProxy.IsPresent -or ($proxyStale -and ((-not $agyRunning) -or $userApprovedAgyRestart))
+    if ($shouldRestartProxy) {
+        if ($RestartProxy) {
+            Write-Host "[INFO] 已指定 -RestartProxy，正在重启本地 billion-context 代理..." -ForegroundColor Cyan
+        } else {
+            Write-Host "[INFO] 检测到 $($staleReasons -join '、') 较当前代理启动时间更新，正在重启代理..." -ForegroundColor Cyan
+        }
+        Stop-ProxyClean
+        Start-BiliProxy
+    } else {
+        Write-Host "[OK] 本地 billion-context 代理已在端口 $Port 运行。" -ForegroundColor Green
+        if ($proxyStale) {
+            Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但当前仍有 Antigravity 在运行，未强杀正在服役的代理。" -ForegroundColor Yellow
+            Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+        }
+    }
+} else {
+    if (Test-HasResidualProxy) {
+        Write-Host "[WARN] 检测到残留或异常的 billion-context 代理进程，先执行清理以防 split-brain..." -ForegroundColor Yellow
+        Stop-ProxyClean
+    }
+    Start-BiliProxy
+}
+
+if ($ProxyOnly) {
+    Write-Host "[DONE] 仅启动代理模式完成。" -ForegroundColor Green
+    exit 0
+}
+
+# 3. Launch Antigravity desktop with isolated CLOUD_CODE_URL
+Write-Host "[2/2] 正在以隔离环境变量启动 Antigravity 桌面版..." -ForegroundColor Cyan
+Write-Host "      CLOUD_CODE_URL=$CloudCodeUrl" -ForegroundColor DarkGray
+
+$agyPsi = [System.Diagnostics.ProcessStartInfo]::new()
+$agyPsi.FileName = $AntigravityExe
+$agyPsi.Arguments = '--remote-debugging-port=0'
+$agyPsi.WorkingDirectory = Split-Path -Parent $AntigravityExe
+$agyPsi.UseShellExecute = $false
+$agyPsi.Environment['CLOUD_CODE_URL'] = $CloudCodeUrl
+
+$agyProc = [System.Diagnostics.Process]::Start($agyPsi)
+if (-not $agyProc) {
+    Fail-Exit "启动 Antigravity 失败。"
+}
+
+Write-Host ""
+Write-Host "[OK] Antigravity 已通过 billion-context 压缩代理启动！" -ForegroundColor Green
+Write-Host "     实时监控面板 : $DashboardUrl" -ForegroundColor White
+Write-Host "     代理日志文件 : $LauncherDir\bili.log" -ForegroundColor White
+Write-Host "     切回官方直连 : 退出 Antigravity 后直接点原来的图标打开即可。" -ForegroundColor DarkGray

@@ -1,0 +1,92 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "autoUpdate": false,
+  "log": true,
+  "logFile": "../bili.log",
+  "compress": {
+    "maxContextLimit": "75%",
+    "emergencyThresholdPercent": "95%",
+    "messageTimestamps": false,
+    "anchoredSummary": true,
+    "selfCompactRubric": true,
+    "absorb": {
+      "enabled": true,
+      "mediaOnly": true
+    },
+    "ccr": {
+      "enabled": true,
+      "minToolTokens": 4000,
+      "excludeTools": [
+        "read_file",
+        "view_file",
+        "edit_file",
+        "write_file",
+        "grep_search",
+        "find_by_name"
+      ]
+    },
+    "outputSteering": {
+      "enabled": true,
+      "verbosityLevel": 0,
+      "effortRouting": true
+    },
+    "ingestClean": {
+      "enabled": true
+    },
+    "batchPrune": {
+      "enabled": true,
+      "dedupReads": true,
+      "purgeErrorInputs": true,
+      "shedOldMedia": true,
+      "minSavingsTokens": 8000,
+      "horizonTurns": 6,
+      "minCooldownTurns": 8
+    }
+  },
+  "guardrails": {
+    "textRunThreshold": 500
+  },
+  "providers": {
+    "https://daily-cloudcode-pa.googleapis.com": {
+      "compress": {
+        "maxContextLimit": "40%",
+        "emergencyThresholdPercent": "46%",
+        "nudgeGrowthTokens": 120000,
+        "tierNudgeTokens": { "t1": 150000 },
+        "priceProfile": { "w": 1, "r": 0.1, "q": 5 }
+      },
+      "models": {
+        "gemini-4-neon-xhigh": { "output": 262144 },
+        "gemini-4-neon-high": { "output": 262144 },
+        "gemini-4-neon-medium": { "output": 262144 },
+        "gemini-4-neon-low": { "output": 262144 },
+        "gemini-4-neon": { "output": 262144 },
+        "gemini-4-hydrogen-xhigh": { "output": 262144 },
+        "gemini-4-hydrogen-high": { "output": 262144 },
+        "gemini-4-hydrogen-tiered-xhigh": { "output": 262144 },
+        "gemini-4-hydrogen-tiered-high": { "output": 262144 },
+        "claude-opus-5-5-high": {
+          "context": 1000000,
+          "output": 128000,
+          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+        },
+        "claude-opus-5-5": {
+          "context": 1000000,
+          "output": 128000,
+          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+        },
+        "claude-opus-4-6": {
+          "context": 1000000,
+          "output": 128000,
+          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+        },
+        "claude-sonnet-4-6": {
+          "context": 1000000,
+          "output": 64000,
+          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+        }
+      }
+    }
+  }
+}

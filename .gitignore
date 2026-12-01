@@ -1,0 +1,36 @@
+# Runtime artifacts (proxy logs, PID, local caches)
+bili.log
+bili.log.*
+*.log
+bili-proxy.pid
+*.pid
+
+# Dependencies & build outputs
+node_modules/
+dist/
+billion-context-patched/node_modules/
+billion-context-patched/kernel/node_modules/
+billion-context-patched/pi-subagents/node_modules/
+billion-context-patched/dist/
+billion-context-patched/kernel/dist/
+billion-context-patched/pi-subagents/dist/
+
+# Local env, scratch, and test state
+.env
+.env.*
+*.tgz
+.bili-coop-build-stamp
+tmp/
+.tmp/
+.esbuild-tmp/
+plugin-lanes/
+billion-context-patched/tests/.pp-stamp-state-*/
+billion-context-patched/tests/.billing-state-*/
+billion-context-patched/tests/.billing-web-state-*/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo

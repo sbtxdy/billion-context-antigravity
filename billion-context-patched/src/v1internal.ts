@@ -1,0 +1,482 @@
+// #3129: CloudCode / Antigravity `v1internal` wire dialect adapter (host-side).
+//
+// Antigravity's language_server + agy CLI do NOT talk plain Gemini. They POST to
+// `/v1internal:{streamGenerateContent|generateContent|countTokens}` with a
+// CloudCode OUTER ENVELOPE around the standard GenerateContentRequest, and they
+// receive the response wrapped back in an envelope. Pure string/object shuffling
+// here — no kernel involvement, no state. The kernel only ever sees the
+// UNWRAPPED standard shape; this module is the dialect boundary.
+//
+//   request  { project, requestId, model, userAgent, requestType,
+//              request: { contents, systemInstruction, tools, generationConfig,
+//                        sessionId } }
+//   response { response: <GenerateContentResponse>, traceId, metadata }
+//
+// The inner request.sessionId is constant across ALL windows/sessions (signed
+// int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
+// be used as conversation identity; extractConversationId does that instead.
+
+import { defaultCountTokens } from "acp-kernel";
+import { signLeadingFunctionCall, type GooglePart } from "acp-kernel/wire";
+import { REMOTE_IMAGE_TOKENS } from "./image-tokens.js";
+import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+
+const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
+
+// The proxy sees these as `/bili/<origin>/v1internal:<ep>` (or bare
+// `/v1internal:<ep>` in tests), so match the endpoint by suffix rather than by
+// exact whole-path equality.
+function isV1InternalPath(urlPath: string): boolean {
+    const p = urlPath.split("?", 2)[0];
+    return V1_MODEL_ENDPOINTS.some((e) => p.endsWith("/v1internal:" + e));
+}
+
+// The `/v1internal:*` path is Antigravity-exclusive (a standard Gemini call
+// never lands there), so within it any object `request` field unambiguously
+// marks a CloudCode envelope — no need to inspect the inner shape (which keeps
+// countTokens variants whose inner may lack `contents` covered).
+export function isV1InternalRequest(urlPath: string, parsed: unknown): boolean {
+    if (!isV1InternalPath(urlPath)) return false;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const req = (parsed as Record<string, unknown>).request;
+    return !!req && typeof req === "object" && !Array.isArray(req);
+}
+
+export function unwrapV1Internal(
+    parsed: Record<string, unknown>,
+): { inner: Record<string, unknown>; meta: Record<string, unknown>; model?: string } {
+    const meta: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+        if (k === "request") continue;
+        meta[k] = v;
+    }
+    const innerReq = parsed.request;
+    const inner: Record<string, unknown> = innerReq && typeof innerReq === "object" && !Array.isArray(innerReq)
+        ? { ...(innerReq as Record<string, unknown>) }
+        : { contents: [] };
+    const model = typeof meta.model === "string" ? meta.model : undefined;
+    return { inner, meta, model };
+}
+
+export function wrapV1Internal(inner: Record<string, unknown>, meta: Record<string, unknown>): Record<string, unknown> {
+    return { ...meta, request: inner };
+}
+
+const CONVERSATION_ID_RE = /Conversation ID:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/;
+
+function systemInstructionText(inner: Record<string, unknown>): string {
+    const si = inner.systemInstruction;
+    if (typeof si === "string") return si;
+    if (si && typeof si === "object" && !Array.isArray(si)) {
+        const parts = (si as { parts?: unknown }).parts;
+        if (Array.isArray(parts)) {
+            return parts.map((p) => {
+                if (typeof p === "string") return p;
+                if (p && typeof p === "object") {
+                    const t = (p as { text?: unknown }).text;
+                    return typeof t === "string" ? t : "";
+                }
+                return "";
+            }).join("\n");
+        }
+    }
+    return "";
+}
+
+// Stable per-conversation UUID from the `<user_information>` block; null when
+// absent (pure-CLI sessions) so the caller falls back to content-prefix affinity.
+export function extractConversationId(inner: Record<string, unknown>): string | null {
+    const m = CONVERSATION_ID_RE.exec(systemInstructionText(inner));
+    return m ? m[1] : null;
+}
+
+// Background utility call → verbatim passthrough, never enters the ACP state
+// machine (#3129): explicit non-agent requestType (except custom_agent carrying
+// Conversation ID or tools), OR (no Conversation ID AND no tools AND a
+// flash-lite micro-model).
+export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: Record<string, unknown>): boolean {
+    const requestType = typeof meta.requestType === "string" ? meta.requestType : undefined;
+    const hasConvId = extractConversationId(inner) !== null;
+    const tools = inner.tools;
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+    if (requestType === "custom_agent") return !hasConvId && !hasTools;
+    if (requestType !== undefined && requestType !== "agent") return true;
+    if (hasConvId) return false;
+    if (hasTools) return false;
+    const model = typeof meta.model === "string" ? meta.model : "";
+    return model.includes("flash-lite");
+}
+
+// #6963: a MAX_TOKENS-cut turn is continued by resending the SAME input plus a
+// `continuationToken` — upstream binds the token to the exact bytes it saw on
+// the minting leg and 400s any deviation ("pass the exact same input and
+// conversation history as the initial request"). The token may ride the
+// envelope meta, the inner request root, or inner.generationConfig, in
+// camelCase or snake_case.
+type V1Continuation = { location: "meta" | "inner" | "generationConfig"; key: string; value: string };
+
+const CONTINUATION_TOKEN_KEYS = ["continuationToken", "continuation_token"] as const;
+
+function readContinuationToken(obj: Record<string, unknown>): { key: string; value: string } | undefined {
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        const v = obj[key];
+        if (typeof v === "string" && v.length > 0) return { key, value: v };
+    }
+    return undefined;
+}
+
+export function findV1Continuation(meta: Record<string, unknown>, inner: Record<string, unknown>): V1Continuation | undefined {
+    const atMeta = readContinuationToken(meta);
+    if (atMeta !== undefined) return { location: "meta", ...atMeta };
+    const atInner = readContinuationToken(inner);
+    if (atInner !== undefined) return { location: "inner", ...atInner };
+    const gc = inner.generationConfig;
+    if (gc && typeof gc === "object" && !Array.isArray(gc)) {
+        const atGc = readContinuationToken(gc as Record<string, unknown>);
+        if (atGc !== undefined) return { location: "generationConfig", ...atGc };
+    }
+    return undefined;
+}
+
+// Rebuild the continuation leg's inner from the cached minting-leg egress inner:
+// contents / systemInstruction / tools / sessionId / the rest of
+// generationConfig stay byte-identical to what upstream minted the token for;
+// only the client's fresh maxOutputTokens (accumulated across legs — upstream
+// tells the client to pass a HIGHER value) and the token itself are spliced
+// back. A token located in the envelope meta is not spliced here: the relay
+// re-wraps with the incoming leg's own meta, which already carries it.
+export function spliceV1ContinuationInner(
+    cachedInner: Record<string, unknown>,
+    incomingInner: Record<string, unknown>,
+    cont: V1Continuation,
+): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...cachedInner };
+    const incomingGc = incomingInner.generationConfig;
+    const incomingGen = incomingGc && typeof incomingGc === "object" && !Array.isArray(incomingGc)
+        ? (incomingGc as Record<string, unknown>)
+        : {};
+    const cachedGc = out.generationConfig;
+    const hasCachedGen = cachedGc !== undefined && typeof cachedGc === "object" && !Array.isArray(cachedGc);
+    const mergedGen: Record<string, unknown> = hasCachedGen ? { ...(cachedGc as Record<string, unknown>) } : {};
+    // A stale token from a previous leg may sit at ANY location in the cached
+    // inner — strip every spelling at both spots before splicing the fresh one
+    // back, so the replayed inner carries exactly one token (or none, when it
+    // rides the envelope meta). A leftover token at another location is itself
+    // a deviation upstream would 400.
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        delete out[key];
+        delete mergedGen[key];
+    }
+    for (const key of ["maxOutputTokens", "max_output_tokens"] as const) {
+        const v = incomingGen[key];
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) mergedGen[key] = v;
+    }
+    if (cont.location === "generationConfig") mergedGen[cont.key] = cont.value;
+    if (hasCachedGen || Object.keys(mergedGen).length > 0) out.generationConfig = mergedGen;
+    if (cont.location === "inner") out[cont.key] = cont.value;
+    return out;
+}
+
+// #6457: a CloudCode/Antigravity `requestType=checkpoint` background side
+// request packs the FULL uncompressed local history into inner.contents.
+// Forwarding it verbatim past the upstream window is a guaranteed 400 ("input
+// token count exceeds the maximum number of tokens") that Antigravity treats as
+// fatal — it terminates the whole agent loop. Shrink the contents to fit a token
+// budget: keep the first user instruction (the anchor — the original task) plus
+// the most recent contiguous tail that fits, role-alternation-safe at the join
+// (two consecutive same-role entries are rejected by Gemini). A pathological
+// single giant anchor that alone exceeds the budget is returned alone with
+// fits=false so the caller blocks it (413) instead of forwarding a guaranteed 400.
+interface V1TruncateResult {
+    contents: Array<Record<string, unknown>>;
+    truncated: boolean;
+    fits: boolean;
+}
+
+const HANDLED_PART_KEYS = new Set([
+    "text",
+    "thought",
+    "thoughtSignature",
+    "thought_signature",
+    "signature",
+    "inlineData",
+    "inline_data",
+    "fileData",
+    "file_data",
+    "functionCall",
+    "functionResponse",
+]);
+
+function v1InlineDataTokens(val: unknown): number {
+    if (!val || typeof val !== "object" || Array.isArray(val)) return 0;
+    const obj = val as Record<string, unknown>;
+    const data = typeof obj.data === "string" ? obj.data : undefined;
+    const mime = typeof obj.mimeType === "string" ? obj.mimeType : typeof obj.mime_type === "string" ? obj.mime_type : undefined;
+    if (data !== undefined) {
+        // Align with sideRequestGuard's Google bytes-mode image billing
+        // (ceil(base64.length / 4)) plus mime text and a small structural
+        // cushion covering snake_case inline_data opaquePartCost, without
+        // stringifying multi-MB base64 blobs.
+        return Math.ceil(data.length / 4) + (mime ? defaultCountTokens(mime) * 2 : 0) + 16;
+    }
+    return defaultCountTokens(JSON.stringify(obj));
+}
+
+function v1FileDataTokens(val: unknown): number {
+    if (!val || typeof val !== "object" || Array.isArray(val)) return 0;
+    const obj = val as Record<string, unknown>;
+    const uri = typeof obj.fileUri === "string" ? obj.fileUri : typeof obj.file_uri === "string" ? obj.file_uri : undefined;
+    const mime = typeof obj.mimeType === "string" ? obj.mimeType : typeof obj.mime_type === "string" ? obj.mime_type : undefined;
+    if (uri !== undefined) {
+        let mediaTokens: number;
+        if (uri.startsWith("data:")) {
+            const i = uri.indexOf("base64,");
+            mediaTokens = i >= 0 ? Math.ceil(uri.slice(i + "base64,".length).length / 4) : REMOTE_IMAGE_TOKENS;
+        } else {
+            mediaTokens = REMOTE_IMAGE_TOKENS;
+        }
+        return mediaTokens + defaultCountTokens(uri) + (mime ? defaultCountTokens(mime) : 0) + 16;
+    }
+    return defaultCountTokens(JSON.stringify(obj));
+}
+
+function v1PartTokens(part: unknown, allowNestedFr: boolean): number {
+    if (typeof part === "string") return defaultCountTokens(part);
+    if (!part || typeof part !== "object") return 0;
+    const p = part as Record<string, unknown>;
+    let tokens = 0;
+    if (typeof p.text === "string") tokens += defaultCountTokens(p.text);
+    if (p.inlineData !== undefined) tokens += v1InlineDataTokens(p.inlineData);
+    if (p.inline_data !== undefined) tokens += v1InlineDataTokens(p.inline_data);
+    if (p.fileData !== undefined) tokens += v1FileDataTokens(p.fileData);
+    if (p.file_data !== undefined) tokens += v1FileDataTokens(p.file_data);
+    if (p.functionCall !== undefined) tokens += defaultCountTokens(JSON.stringify(p.functionCall) ?? "");
+    if (p.functionResponse !== undefined) {
+        const fr = p.functionResponse;
+        if (allowNestedFr && fr && typeof fr === "object" && !Array.isArray(fr)) {
+            const frObj = fr as Record<string, unknown>;
+            if (Array.isArray(frObj.parts)) {
+                for (const nested of frObj.parts) tokens += v1PartTokens(nested, false);
+                const { parts: _parts, ...rest } = frObj;
+                tokens += defaultCountTokens(JSON.stringify(rest));
+            } else {
+                tokens += defaultCountTokens(JSON.stringify(frObj));
+            }
+        } else {
+            tokens += defaultCountTokens(JSON.stringify(fr) ?? "");
+        }
+    }
+    for (const [k, v] of Object.entries(p)) {
+        if (HANDLED_PART_KEYS.has(k) || v === undefined) continue;
+        tokens += defaultCountTokens(JSON.stringify(v) ?? "");
+    }
+    return tokens;
+}
+
+function v1ContentTokens(entry: Record<string, unknown>): number {
+    const roleTokens = typeof entry.role === "string" ? defaultCountTokens(entry.role) : 0;
+    const parts = entry.parts;
+    if (typeof parts === "string") return roleTokens + defaultCountTokens(parts);
+    if (!Array.isArray(parts)) return roleTokens;
+    let tokens = roleTokens;
+    for (const p of parts) tokens += v1PartTokens(p, true);
+    return tokens;
+}
+
+function hasFunctionResponse(entry: Record<string, unknown>): boolean {
+    const parts = entry.parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some(
+        (p) => p !== null && typeof p === "object" && (
+            (p as Record<string, unknown>).functionResponse !== undefined
+            || (p as Record<string, unknown>).function_response !== undefined
+        ),
+    );
+}
+
+function contentHasThoughtSignature(entry: Record<string, unknown>): boolean {
+    const parts = entry.parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some((p) => {
+        if (!p || typeof p !== "object") return false;
+        const sig = (p as Record<string, unknown>).thoughtSignature;
+        return typeof sig === "string" && sig.length > 0;
+    });
+}
+
+export function truncateV1ContentsForBudget(
+    contents: unknown,
+    budget: number,
+    opts?: { model?: string },
+): V1TruncateResult {
+    if (!Array.isArray(contents) || contents.length === 0) {
+        const empty = Array.isArray(contents) ? (contents as Array<Record<string, unknown>>) : [];
+        return { contents: empty, truncated: false, fits: true };
+    }
+    const all = contents as Array<Record<string, unknown>>;
+    const total = all.reduce((s, c) => s + v1ContentTokens(c), 0);
+    if (total <= budget) return { contents: all, truncated: false, fits: true };
+    // First non-functionResponse user instruction = the anchor (the original task to preserve).
+    let anchorIdx = -1;
+    for (let i = 0; i < all.length; i++) {
+        if ((all[i] as { role?: unknown }).role === "user" && !hasFunctionResponse(all[i])) {
+            anchorIdx = i;
+            break;
+        }
+    }
+    const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
+    const anchorTokens = anchor ? v1ContentTokens(anchor) : 0;
+    if (anchor && anchorTokens > budget) {
+        // Pathological: the anchor alone exceeds the budget — nothing to shrink.
+        return { contents: [anchor], truncated: true, fits: false };
+    }
+    const tailBudget = budget - anchorTokens;
+    // Most recent contiguous tail that fits: walk backwards from the end, stop
+    // at the first entry that would push the running total over the budget.
+    const tail: Array<Record<string, unknown>> = [];
+    let tailTokens = 0;
+    const start = anchorIdx >= 0 ? anchorIdx + 1 : 0;
+    for (let i = all.length - 1; i >= start; i--) {
+        const t = v1ContentTokens(all[i]);
+        if (tailTokens + t > tailBudget) break;
+        tail.unshift(all[i]);
+        tailTokens += t;
+    }
+    // Splice-safe at the join: never leave an orphaned functionResponse whose
+    // matching functionCall was trimmed away, and never leave two consecutive
+    // same-role entries against the anchor (Gemini rejects both with 400).
+    while (tail.length > 0 && (hasFunctionResponse(tail[0]) || (anchor !== undefined && (tail[0] as { role?: unknown }).role === anchor.role))) {
+        tail.shift();
+    }
+    const result = anchor ? [anchor, ...tail] : tail;
+    // Gemini 3+/4+ (or signed conversations) require a thoughtSignature on a
+    // model content's leading functionCall. Stamp the documented bypass value
+    // on the first retained model entry with an unsigned functionCall; leaves
+    // existing signatures and Claude models untouched.
+    const signing = all.some(contentHasThoughtSignature);
+    for (let i = 0; i < result.length; i++) {
+        const entry = result[i];
+        if (entry.role !== "model" || !Array.isArray(entry.parts)) continue;
+        const signedParts = signLeadingFunctionCall(entry.parts as GooglePart[], { model: opts?.model, signing });
+        if (signedParts !== entry.parts) {
+            result[i] = { ...entry, parts: signedParts };
+            break;
+        }
+    }
+    const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);
+    return { contents: result, truncated: true, fits: result.length > 0 && resultTokens <= budget };
+}
+
+// Inbound unwrap: pull the GenerateContentResponse out of `response`. No-op when
+// not enveloped, so repeated application and non-v1 traffic pass through intact.
+export function unwrapV1ResponseJson(json: string): string {
+    try {
+        const obj = JSON.parse(json) as unknown;
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            const resp = (obj as Record<string, unknown>).response;
+            if (resp && typeof resp === "object" && !Array.isArray(resp)) {
+                return JSON.stringify(resp);
+            }
+        }
+    } catch { /* not JSON */ }
+    return json;
+}
+
+function isV1ResponseEnvelope(json: string): boolean {
+    try {
+        const obj = JSON.parse(json) as unknown;
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            const resp = (obj as Record<string, unknown>).response;
+            return resp !== undefined && typeof resp === "object" && !Array.isArray(resp);
+        }
+    } catch { /* not JSON */ }
+    return false;
+}
+
+// Outbound wrap: bare GenerateContentResponse → envelope. Idempotent and
+// pass-through for already-enveloped / non-JSON frames.
+export function wrapV1ResponseJson(json: string): string {
+    if (isV1ResponseEnvelope(json)) return json;
+    try {
+        const obj = JSON.parse(json) as unknown;
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            const o = obj as Record<string, unknown>;
+            // #6964: a top-level `error` frame is a gRPC-gateway stream error, NOT a
+            // GenerateContentResponse — wrapping it in `response` hides the error from
+            // the client (no top-level `error`, no `candidates`) and the whole turn dies
+            // silently as a blank message. Pass it through in its native top-level shape.
+            if ("error" in o && !("candidates" in o) && !("usageMetadata" in o)) return json;
+            return JSON.stringify({ response: obj, traceId: "", metadata: {} });
+        }
+    } catch { /* not JSON */ }
+    return json;
+}
+
+// Rewrite a single SSE frame's complete data payload: SSE joins multiple
+// `data:` fields with newlines before dispatch. Only JSON objects needing an
+// envelope change are touched; other payloads and non-data fields stay intact.
+function mapDataPayload(frame: string, fn: (payload: string) => string): string {
+    const lines = frame.split("\n");
+    const data: string[] = [];
+    let firstData = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith("data:")) {
+            if (firstData < 0) firstData = i;
+            data.push(lines[i].charAt(5) === " " ? lines[i].slice(6) : lines[i].slice(5));
+        }
+    }
+    if (firstData < 0) return frame;
+    const payload = data.join("\n").trim();
+    if (payload === "" || payload === "[DONE]") return frame;
+    const mapped = fn(payload);
+    if (mapped === payload) return frame;
+    lines[firstData] = "data: " + mapped;
+    return lines.filter((line, index) => index === firstData || !line.startsWith("data:")).join("\n");
+}
+
+export function unwrapV1SseFrame(frame: string): string {
+    return mapDataPayload(frame, unwrapV1ResponseJson);
+}
+
+export function wrapV1SseFrame(frame: string): string {
+    return mapDataPayload(frame, wrapV1ResponseJson);
+}
+
+// Inbound stream transform: unwrap each upstream v1internal frame (SSE) or the
+// whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
+// JSON document, otherwise SSE framed by blank lines), mirroring the google
+// adapter's own heuristic. Pass-through when nothing is enveloped.
+export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let buf = "";
+    let mode: "unknown" | "sse" | "json" = "unknown";
+    const flushSse = (controller: TransformStreamDefaultController<Uint8Array>) => {
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+        }
+    };
+    return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+            buf += decoder.decode(chunk, { stream: true });
+            // #3331: CRLF-emitting upstreams would otherwise never produce a
+            // `\n\n` boundary and every frame would hang in the buffer.
+            buf = normalizeSseLineEndings(buf);
+            if (mode === "unknown") {
+                const lead = buf.replace(/^[\uFEFF\s]+/, "");
+                if (lead.length > 0) mode = lead.startsWith("{") ? "json" : "sse";
+            }
+            if (mode === "sse") flushSse(controller);
+        },
+        flush(controller) {
+            buf += decoder.decode();
+            buf = finalizeSseLineEndings(buf);
+            if (buf.trim().length === 0) return;
+            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
+            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+        },
+    }));
+}
