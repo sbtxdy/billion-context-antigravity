@@ -1,0 +1,54 @@
+# 模块规格：核心压缩内核与大内容存取（compression-kernel-ccr）
+
+- **状态**：现状基准（Baseline）
+- **管辖范围**：`billion-context-patched/kernel/src/`（`compress.ts`、`decompress.ts`、`ccr.ts`、`ccr-preview.ts`、`content-store.ts`、`absorb.ts`、`compression-rules.ts`、`prompts.ts`、`rules.ts` 等）、`billion-context-patched/src/absorb.ts`、`billion-context-patched/src/acp-status.ts`、`billion-context-patched/src/image-rescale.ts`、`billion-context-patched/src/image-restore.ts`。
+
+## 1. 解决什么问题（Problem）
+
+在有限的模型上下文窗口内支撑超长单会话持续运行：通过三层模型驱动压缩/解压控制上下文膨胀，把超大工具结果无损存入内容仓库并仅在对话中留短小结构化预览，同时豁免报错日志以保护排错现场、支持按行号或正则精准切片回读，并压缩大图片体积且保留随时恢复原图的能力。
+
+## 2. 可量化达标标准（Quantifiable Metrics）
+
+- **无损归档还原率 100%**：存入 CCR 内容仓库的原始工具输出经 `retrieveByRef` 还原后与原件 SHA-256 100% 一致；同一 `ref` 遵循 append-only 先写先得，相同文本按内容哈希去重存储。
+- **报错现场零吞没**：开启 `exemptErrors: true` 时，构建/测试/非零退出/JSON 报错输出 100% 豁免替换，保留原文在上下文中；正常代码读取与通过日志不误判为报错。
+- **结构化预览边界确定**：开启 `previewMode: "structured"` 时，预览严格控制在 `maxPreviewChars`（默认 `600`）与 `maxPreviewLines`（默认 `12`）内，确定性归类为 `json` / `diff` / `code` / `log` / `prose` 5 类。
+- **切片回读可用性 100%**：`acp_retrieve` 在传入 `lineStart`/`lineEnd` 或 `pattern` 时，即使原文总长度超过 `inlineTokenLimit` 仍可直接内联返回命中切片。
+- **图片缩放收益与稳定度**：单图重编码节省体积 `< 20%` 时保留原图；同图经内容哈希缓存仅编码一次，相同历史下多轮出站图片字节 100% 一致。
+
+## 3. 使用场景（Scenarios）
+
+1. **三层压缩与按需解压**：模型调用 `compress` 将已消费的消息范围折叠为 T1/T2 摘要块，后续需要精确细节时调用 `decompress` 逐层恢复、全量恢复或仅恢复指定区间。
+2. **大工具输出归档与切片回读**：超大日志/JSON/代码查询结果触发 CCR 入库并在对话里替换为结构化预览占位符；模型随后通过 `acp_retrieve(ref, lineStart, lineEnd, pattern)` 仅拉回所需片段。
+3. **排错日志自动豁免**：构建报错、单测失败或非零退出码输出即使很大，在 `exemptErrors: true` 下也直接保留完整报错现场，不藏进占位符。
+4. **即时吸收（Absorb）与图片缩放/原图恢复**：大工具输出或媒体消息附带吸收指引，吸收后净收益只记账一次；大图片自动降采样省 Token，需要像素级细节时通过 `acp_read_original_image` 或 `decompress(imageRef)` 按 `mNNNNN` 找回原图。
+
+## 4. 验收条件（Acceptance Criteria）
+
+- **AC-1 压缩成块、范围裁剪与不可变解压**：压缩按解析边界创建 T1 块并注入摘要，倒序范围自动归一化并记录说明；解压以不可变状态停用目标块并级联处理嵌套血缘。
+  - 校验：`billion-context-patched/kernel/tests/compress.test.ts` → `applyCompression creates a T1 block covering the resolved range`、`prune after applyCompression removes covered messages and injects summary`、`resolveBoundaries normalizes reversed refs and records a transparency note`；`billion-context-patched/kernel/tests/decompress-report.test.ts` → `deactivateBlock returns new state with target inactive (immutable)`、`deactivateBlock deep cascades through nested lineage`
+- **AC-2 CCR 内容仓库去重、先写先得与折叠期无损入库**：原件往返一致、相同内容去重、同 `ref` 先写先得；折叠时自动将覆盖原文归档并支持区间临时注入解压。
+  - 校验：`billion-context-patched/kernel/tests/ccr.test.ts` → `storeOriginal + retrieveByRef round-trip`、`store dedups identical content across refs (content-addressed)`、`store is append-only per ref: first write wins`；`billion-context-patched/tests/ccr-v2.test.ts` → `CCR v2 fold-time storing: folded originals land in the content store`、`CCR v2 range decompress: restores only the span via ephemeral injection`
+- **AC-3 报错豁免、5 类结构化预览与切片拉取**：报错检测准确捕获构建/测试/JSON 失败且不误伤正常代码与通过日志；5 类预览确定性分类；切片拉取不受 `inlineTokenLimit` 整文上限阻断。
+  - 校验：`billion-context-patched/kernel/tests/ccr-preview.test.ts` → `detectErrorToolResult catches shell/build/test/JSON failures`、`detectErrorToolResult avoids false positives on source reads and passing logs`、`buildStructuredPreview classifies json, diff, code, log, prose deterministically`、`storeLargeResults honors exemptErrors and structured preview round-trip`、`applyRetrieve supports inline lineStart/lineEnd and pattern slicing even above inlineTokenLimit`
+- **AC-4 即时吸收（Absorb）幂等提示与防重记账**：吸收提示跳过受保护/排除工具且不重复追加；执行吸收成功后净省量仅记账一次，非法输入显式失败。
+  - 校验：`billion-context-patched/kernel/tests/absorb.test.ts` → `appendAbsorbPrompts: skips ACP tools, protected tools, and excluded tools`、`appendAbsorbPrompts: never double-appends (idempotent marker check)`；`billion-context-patched/tests/absorb.test.ts` → `executeAbsorb: success records absorption, credits net exactly once`
+- **AC-5 图片重缩放收益门槛、字节稳定与原图恢复**：收益 `< 20%` 保持原图、多轮出站字节一致；入站图片跨四协议按 `mNNNNN` 建索引，指定 `imageRef` 路由至原图恢复模式。
+  - 校验：`billion-context-patched/tests/issue3400-image-rescale.test.ts` → `low-benefit image kept (re-encode saves <20% → keep-smaller)`、`byte-stable: same history → identical outbound bytes across cache states`；`billion-context-patched/tests/image-restore.test.ts` → `buildIncomingImageIndex: indexes carried images by mNNNNN ref (all protocols)`；`billion-context-patched/tests/decompress-image-ref-dispatch.test.ts` → `#2626: a concrete mNNNNN imageRef still routes to image mode (no index → image failure, not text)`
+- **AC-6 基础提示词与规则注册契约**：默认规则常量一致、语言保留默认关闭按需开启；`acp_rule` 去重且强制条目数与长度上限。
+  - 校验：`billion-context-patched/kernel/tests/prompts.test.ts` → `defaultPrompts mirrors the verbatim rule constants`、`languagePreservation: true appends the rule to all canonical rules (#493)`；`billion-context-patched/kernel/tests/rules.test.ts` → `addRule deduplicates identical content and points at the existing id`、`addRule enforces the count cap`
+- **AC-7 锚点槽位增量摘要与自压缩触发准绳开关**：`anchoredSummary` 与 `selfCompactRubric` 启用/关闭时分别按配置注入或省略对应压缩指导段。
+  - 校验：`[待补测试]`（`kernel/src/compression-rules.ts` 与 `kernel/src/prompts.ts` 中这两个新增开关尚无专门单元测试）
+
+## 5. 明确不做什么（Non-Goals）
+
+- `acp-kernel` 保持纯内核形态，不直接依赖具体宿主进程、文件系统 I/O、数据库驱动或网络请求。
+- 不对受保护工具（`acp_rule` 等）和显式 `excludeTools`（如 `bili-antigravity.json` 中的 `read_file`/`edit_file` 等）执行默认入站 CCR 替换。
+- 不在无 `imageRef` 或非法参数时静默降级为列出全部图片。
+- 不在没有压缩收益的情况下强行重编码破坏清晰度。
+
+## 6. 技术约束（Constraints）
+
+- `billion-context-patched/kernel` 是独立子包（`sideEffects: false`），任何内核源码改动后必须先构建 `kernel`（`npm --prefix kernel run build` 或主目录 `npm run build`），否则主代理 `typecheck` 与打包将引用旧产物。
+- 内容仓库操作必须保持幂等与不可变语义，不得在已有 `ref` 上静默覆盖较早写入的原文。
+- 压缩块状态变更必须保持消息配对完整（tool_use/tool_result 与 reasoning/thinking 配对不拆散）并尊重最近保护窗口。
+- 面向图片缩放依赖可选包 `jimp` 时，缺包或解码失败必须安全退回原图而不得中断对话请求。

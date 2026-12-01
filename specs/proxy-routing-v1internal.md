@@ -1,0 +1,54 @@
+# 模块规格：代理转发与模型协议适配（proxy-routing-v1internal）
+
+- **状态**：现状基准（Baseline）
+- **管辖范围**：`billion-context-patched/src/v1internal.ts`、`billion-context-patched/src/server/`、`billion-context-patched/src/loop/`、`billion-context-patched/src/stream.ts`、`billion-context-patched/src/stream-google.ts`、`billion-context-patched/src/registry.ts`、`billion-context-patched/src/config.ts`、`billion-context-patched/src/runaway-guard.ts`、`billion-context-patched/kernel/src/wire/`。
+
+## 1. 解决什么问题（Problem）
+
+在 Antigravity 桌面端与 Google `v1internal`（Gemini / Vertex Claude）及其他多协议上游之间透明中转请求与流式响应，确保封包解包、上下文窗口识别、签名与思考分片兼容、续写回放、鉴权失败透传及防刷屏失控保护全部稳定可靠，不因协议细节触发上游 400 或中断长对话主循环。
+
+## 2. 可量化达标标准（Quantifiable Metrics）
+
+- **超窗后台请求拦截率 100%**：`v1internal` 后台辅助请求（如 checkpoint）超出窗口时按预算截断（保留锚点与最近尾部并维持角色交替），单条巨型消息无法截断时直接本地返回 `413`，向错误上游转发次数为 `0`。
+- **续写回放字节一致率 100%**：携带 `continuation` token 的续写请求复用同会话上次出站主请求体，除 token 与上调后的 `maxOutputTokens` 外其余字节 100% 一致；`countTokens` 请求不得覆盖续写缓存。
+- **鉴权错误零误重试**：上游返回 `401` 时 100% 直接透传给客户端，不触发仅限 `400` 的降级剥离重试。
+- **签名分片零破坏**：带 `thoughtSignature` 的普通文本与 `thought: true` 分片 100% 保留原始签名与分片边界；签名对话中首条模型输出绝不以无签名 `functionCall` 开头。
+- **模型窗口与流式误拦控制**：支持 Gemini 4 及 `-xhigh`/`-thinking` 等档位后缀归一化匹配基础窗口；`guardrails.textRunThreshold` 默认 `500`，既能拦截高频失控枚举，又不对正常短回复误拦。
+
+## 3. 使用场景（Scenarios）
+
+1. **Antigravity 主对话往返**：代理识别 `v1internal` 封包、解包执行上下文管线并把流式 SSE（含跨块拆分 CRLF）或 JSON 响应重新封包返回客户端。
+2. **后台辅助请求防护**：Antigravity 发起 checkpoint 等后台侧请求时，未超窗则原样字节透传且不注入压缩工具；超窗则安全截断保活主循环。
+3. **长输出续写与多模型切换**：响应触达输出上限进入 continuation 续写时，精确回放上次出站主体；切换 Gemini 4 或 Vertex Claude 模型时准确解析窗口与思考签名格式。
+4. **上游异常与输出失控保护**：遇到 `401` 原样返回客户端刷新登录态；遇到中途 Google 错误帧保留已产出文本与用量并终止；遇到异常高频重复标记流由 `runaway-guard` 熔断。
+
+## 4. 验收条件（Acceptance Criteria）
+
+- **AC-1 `v1internal` 封包端到端往返与 CRLF 分帧稳健**：主对话封包正常往返、后台侧请求未超窗原样透传、跨块拆分 CRLF 的 SSE 正确解包。
+  - 校验：`billion-context-patched/tests/issue3129-v1internal.test.ts` → `#3129 A: an enveloped Antigravity turn round-trips the envelope end-to-end`、`#3129 C: background side requests bypass the pipeline and pass through verbatim`、`#3331 v1UnwrapStream: CRLF-framed SSE is unwrapped, incl. a CRLF split across chunks`
+- **AC-2 后台侧请求超窗截断与病理载荷本地 413**：超窗时保留 `requestType` 与锚点+尾部且不注入工具；单条超大消息本地返回 `413` 不发往上游。
+  - 校验：`billion-context-patched/tests/issue6457-v1internal-checkpoint.test.ts` → `#6457 B: over-window checkpoint → truncated (requestType preserved, anchor + most-recent tail kept, fits window, no tool injection)`、`#6457 C: pathological checkpoint (single giant message) → local 413, nothing forwarded upstream`
+- **AC-3 带签名普通文本与思考分片保真**：SSE 转发与重请求重建中按字节保留签名普通文本及相邻分片边界；思考分片携签名直达推理通道。
+  - 校验：`billion-context-patched/tests/issue6842-google-signed-ordinary-text.test.ts` → `#6842 a: signed ordinary text with marker-like text is forwarded byte-exact (SSE)`、`#6842 f: the issue's repro — two adjacent signed text parts keep both signatures AND their part boundary on the re-request`；`billion-context-patched/tests/adapter-google.test.ts` → `google parseStream: thought parts reach reasoning with their signature`
+- **AC-4 续写请求精确字节回放**：续写轮次按字节一致回放铸币轮次出站内容，且 `countTokens` 不污染续写缓存。
+  - 校验：`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 A: a continuation leg replays the minting leg's egress inner byte-identical`、`#6963 C: countTokens egress does not clobber the continuation cache`
+- **AC-5 401 直接透传与 400 限定降级重试**：重请求遇 `401` 直接返回不降级剥离；中性 `400` 保持降级重试能力。
+  - 校验：`billion-context-patched/tests/issue6964-401-strip-retry.test.ts` → `#6964 a: a 401 on the re-request propagates — no doomed strip-retry`、`#6964 b: a neutral 400 on the re-request still gets the degraded strip-retry (gate scoped to 400)`
+- **AC-6 无签名同级函数调用与 Google 线协议契约**：签名与无签名并行工具调用及结果作为原子轮次折叠；用户侧分片顺序与签名首帧满足线协议契约。
+  - 校验：`billion-context-patched/kernel/tests/issue7913-gemini-unsigned-sibling.test.ts` → `groups signed + unsigned parallel calls with their results as one atomic turn`、`withdraws the whole turn when the signed half folds and the unsigned sibling stays visible`；`billion-context-patched/tests/wire-contract.test.ts` → `WC-018 validates user-side part order on the Google wire (plain text before functionResponse)`、`WC-027 validates that a signing conversation never leads a model content with an unsigned functionCall`
+- **AC-7 路由配置解析、后缀窗口归一化与流式异常/失控保护**：路由表按 `{ url: { models } }` 解析；推理后缀剥离回退基础窗口；中途 Google 报错不丢已生成内容；失控枚举被拦截且正常短文不误判。
+  - 校验：`billion-context-patched/tests/routing.test.ts` → `providers map is parsed as { url: { models } }`；`billion-context-patched/tests/issue-393-registry-window.test.ts` → `#393: modelVariants strips inference suffixes (original first)`、`#393: bundledSnapshotLookup resolves the -thinking variant to the base model's window`；`billion-context-patched/tests/google-stream-errors.test.ts` → `#6629: text and reported usage survive a later Google error`；`billion-context-patched/tests/runaway-guard.test.ts` → `instance-A shape (265 monotonic tokens=0 tags) trips as acp-enumeration`、`legit short message (<=11 scattered tags, varied tokens) does NOT trip`
+
+## 5. 明确不做什么（Non-Goals）
+
+- 不代管或缓存用户的 Google/Anthropic 登录凭据与 OAuth 刷新流程（认证失败交还客户端处理）。
+- 不为后台 side-request 注入压缩工具或篡改其 `requestType`。
+- 不在代理层替模型伪造缺失的 `thoughtSignature`。
+- 不修改或跳过上游安全策略响应（Google safety feedback 保持为终止策略响应）。
+
+## 6. 技术约束（Constraints）
+
+- 必须保持 Google、Anthropic、OpenAI、Responses 四类线协议适配互不回归，所有出站消息结构必须通过 `wire-contract` 约束检查。
+- 透传 `v1internal` 响应顶层错误帧时禁止二次封包嵌套；对带 `thoughtSignature` 的文本分片严禁运行会破坏字节一致性的标记剥离。
+- 流式 SSE 解码必须正确处理多字节 UTF-8 与跨 TCP 分片截断的 `\r\n` 边界。
+- 未注册控制面路径不得污染未识别路径告警统计，同时严格保留客户端传入的原始路由上下文。

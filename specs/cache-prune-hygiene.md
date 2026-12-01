@@ -1,0 +1,55 @@
+# 模块规格：省费裁剪、脱敏与摘要质检（cache-prune-hygiene）
+
+- **状态**：现状基准（Baseline）
+- **管辖范围**：`billion-context-patched/src/batch-prune.ts`、`billion-context-patched/src/ingest-clean.ts`、`billion-context-patched/src/secret-redact.ts`、`billion-context-patched/src/compress-audit.ts`、`billion-context-patched/src/output-steering.ts`、`billion-context-patched/kernel/src/output-steering.ts`。
+
+## 1. 解决什么问题（Problem）
+
+在不增加任何额外 LLM 调用成本的前提下，通过批量边界裁剪、入站噪声清洗、敏感凭证脱敏、提交前摘要质检、相对日期锚定与输出精简引导，最大限度降低长会话 Token 消耗、守住上游 Prompt Cache 命中率，并防止密钥泄露或劣质压缩摘要污染后续对话。
+
+## 2. 可量化达标标准（Quantifiable Metrics）
+
+- **零额外模型成本**：所有清洗、脱敏、批量裁剪、日期锚定与 4 维摘要审计均在本地确定性完成，额外 LLM API 调用次数为 `0`。
+- **Prompt Cache 前缀一致率 100%**：经 `ingestClean` 与 `batchPrune` 处理后的历史消息在后续轮次通过冻结账本（replay freeze / committed ledger）重放时，与首次出站字节 100% 一致，不反复抖动打断前缀缓存。
+- **高水位无损救急精准触发**：Antigravity 通道在达到 `44%` 水位触发无损 Emergency Snip 并归档旧大工具输出降至 `36%`（抢在 `46%` 有损硬截断前），归档原件 100% 存入 CCR 可无损取回；通用空闲冷缓存裁剪必须满足 `minSavingsTokens` 门槛且 Antigravity 默认 `idleColdMinutes: 0`（禁用空窗触发）。
+- **敏感凭证脱敏零漏零误伤**：对 8 类主流凭证家族（Anthropic/OpenAI/Google API Key、GitHub Token、AWS Key、Bearer JWT、URL 密码、PEM 私钥）检出率 `100%`，对占位符/普通变量名/损坏 PEM 头误报数为 `0`，且重复执行严格幂等。
+- **摘要审计高精度与日期锚定幂等**：4 维审计（路径锚点缺失、报错信号吞没、幻觉 `mNNNNN` ref、退化占位文本）对基准缺陷样本检出率 `100%`、对合格摘要误报率 `0%`；中英文相对日期锚定跳过行内代码且二次执行无变更。
+
+## 3. 使用场景（Scenarios）
+
+1. **实时入站清洗与短 `.env` 脱敏**：工具返回大量 ANSI 进度条、重复行或包含密钥的短 `read_file`/`.env` 输出时，实时折叠噪声并替换明文密钥，同时冻结结果供后续轮次字节一致重放。
+2. **高水位无损 Emergency Snip**：Antigravity 会话膨胀逼近 `46%` 硬截断线前，到达 `44%` 自动把较旧的大工具输出无损转存进 CCR 并保留思考分片、工具调用和尾部近期消息，拉回到 `36%`。
+3. **空闲冷缓存批量清理**：在启用 `idleColdMinutes > 0` 的通道中，缓存自然冷却后一次性归档可省量超过 `minSavingsTokens` 的旧大工具输出，零缓存损失完成瘦身。
+4. **压缩提交前质检与日期锚定**：模型提交 `compress` 摘要前，自动脱敏残余凭证、把“昨天/上周/yesterday”等锚定为显式 ISO 日期，并运行 4 维审计（`warn` 模式附带非阻塞提示，`strict` 模式拦截严重缺陷）。
+5. **输出精简引导（Output Steering）**：按配置的 `verbosityLevel` 与 `effortRouting` 在各协议安全位置追加精简输出指令，不破坏 Anthropic `cache_control` 断点。
+
+## 4. 验收条件（Acceptance Criteria）
+
+- **AC-1 空闲冷缓存门槛与字节稳定重放**：`idle-cold-cache` 强制遵守 `minSavingsTokens` 门槛（达标后绕过冷却/CADOC）；归档后原件无损可取且后续重放字节一致。
+  - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `evaluateBatchCommitGate enforces minSavingsTokens on idle-cold-cache and bypasses cooldown/CADOC once met`、`idle cold-cache pass archives old tool results losslessly and replays byte-stably`
+- **AC-2 高水位无损 Emergency Snip 与核心防线**：达阈值触发、降至目标水位停止、原件无损归档并保留思考/调用/近期尾部；`ingestClean` 不破坏 CCR 占位符、重放扣减 Snip 基线、尊重 `allowCcrArchive` 与 ACP 工具保护。
+  - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `emergency snip triggers at 60%, stops at 48%, archives losslessly, preserves thoughts/calls/tail`、`P0/P1 guards: ingestClean preserves CCR placeholders, replay deducts snip baseline, ACP tools & allowCcrArchive gated`
+- **AC-3 敏感凭证脱敏精度、幂等性与入站冻结**：主流凭证 100% 脱敏且幂等；占位符、代码标识符与畸形 PEM 头不被误改；短 `read_file`/`.env` Google 响应脱敏并冻结重放。
+  - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `redactSecretsInText scrubs major credential families deterministically and is idempotent`、`redactSecretsInText does not corrupt placeholders, code identifiers, or malformed PEM headers`、`applyLiveZoneIngestClean redacts short read_file/.env Google functionResponse and freezes replay`
+- **AC-4 相对日期锚定与 4 维摘要审计闭环**：跨年中英文相对日期正确锚定并跳过行内代码；4 维审计准确识别 4 类缺陷；`billion-context-patched/src/stream.ts` 压缩提交链路串联脱敏、`warn` 回执和 `strict` 拦截，且配置校验严格。
+  - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `groundRelativeDates anchors ZH/EN relative dates across year boundary, skips code, and is idempotent`、`auditCompressedBlock detects missing paths, swallowed errors, hallucinated refs, and degenerate text`、`stream.ts applyRanges runs pre-commit sanitization, warn-mode audit receipts, and strict-mode blocking`、`parseCompressSettings validates ingestClean.redactSecrets and compressAudit strictly`
+- **AC-5 输出引导协议安全追加与轮次分类**：L0 为空、L1–L4 哨兵隔离；Anthropic 阵列系统提示在 `cache_control` 断点后追加；内核正确区分新用户提问与机械工具回传。
+  - 校验：`billion-context-patched/tests/output-steering.test.ts` → `steeringText: L0 is none, L1-L4 are sentinel-wrapped and distinct`、`anthropic: appends AFTER an array system, preserving cache_control breakpoints`；`billion-context-patched/kernel/tests/output-steering.test.ts` → `classifyTurn: any user-signal block short-circuits to new_user_ask`
+- **AC-6 端到端离线确定性压测门禁**：`debug-crash-loop`、`security-and-time-hygiene` 与 `compress-audit-adversarial` 三个场景全绿达标。
+  - 校验：在 `billion-context-patched/` 运行 `npm run bench -- --assert`
+- **AC-7 常规去重策略独立边界单测**：`dedupReads`、`purgeErrorInputs`、`shedOldMedia` 在混合历史与边界长度下的专项单测。
+  - 校验：`[待补测试]`（当前主要随压测场景与主链路间接地验证，尚缺三项子开关的独立单元测试）
+
+## 5. 明确不做什么（Non-Goals）
+
+- 不在裁剪、脱敏或摘要质检中调用任何外部 LLM 或网络服务。
+- 不在 `warn` 模式下强行拒绝用户的 `compress` 请求（仅附加诊断提醒；拦截仅在显式配置 `mode: "strict"` 时生效）。
+- 不篡改已经被 CCR 替换的占位符文本，也不修改行内代码（反引号包裹内容）中的日期字面量。
+- 不裁剪仍在近期保护窗口内的最新工具输出、思考分片或未闭合的工具调用对。
+
+## 6. 技术约束（Constraints）
+
+- 脱敏正则必须保持线性时间复杂度（避免回溯 ReDoS）且严格幂等，防止对大型工具输出造成事件循环阻塞。
+- 凡是对活区历史文本做任何改写（清洗、脱敏、Snip 归档），必须绑定持久化/会话级冻结账本，严禁在相同历史前缀上逐轮产生不同字节。
+- `batchPrune` 执行无损 Snip 前必须校验 `allowCcrArchive` 与内容仓库可用性；不可归档时不得静默丢弃原文。
+- `compressAudit` 与 `ingestClean.redactSecrets` 配置项必须经过严格类型校验，非法配置值不得静默生效。
