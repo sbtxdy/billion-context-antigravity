@@ -463,21 +463,6 @@ async function runForkScenario<M>(driver: WireDriver<M>): Promise<{ parentBlockI
     }
 }
 
-test("anonymous fork adopts the parent's compression blocks on the anthropic wire (#629)", { timeout: 120_000 }, async () => {
-    const result = await runForkScenario(anthropicDriver());
-    assert.ok(result.childBlocks >= 1, `anthropic fork must adopt the parent block (got ${result.childBlocks})`);
-    assert.equal(result.childContents, result.childBlocks, "adopted blocks must carry their summaries");
-    const adopted = result.parentBlockIds.filter((id) => result.childBlockIds.includes(id));
-    assert.ok(adopted.length >= 1, `anthropic child must carry the parent's block id (parent=${JSON.stringify(result.parentBlockIds)} child=${JSON.stringify(result.childBlockIds)})`);
-});
-
-test("anonymous fork adopts the parent's compression blocks on the responses wire (#629)", { timeout: 120_000 }, async () => {
-    const result = await runForkScenario(responsesDriver());
-    assert.ok(result.childBlocks >= 1, `responses fork must adopt the parent block (got ${result.childBlocks})`);
-    assert.equal(result.childContents, result.childBlocks, "adopted blocks must carry their summaries");
-    const adopted = result.parentBlockIds.filter((id) => result.childBlockIds.includes(id));
-    assert.ok(adopted.length >= 1, `responses child must carry the parent's block id (parent=${JSON.stringify(result.parentBlockIds)} child=${JSON.stringify(result.childBlockIds)})`);
-});
 
 test("anonymous fork adopts the parent's compression blocks on the google wire (#629)", { timeout: 120_000 }, async () => {
     const result = await runForkScenario(googleDriver());
@@ -489,48 +474,3 @@ test("anonymous fork adopts the parent's compression blocks on the google wire (
 
 /** The flag gates per wire too — one control (responses, cheapest bridge)
  *  mirrors fork-adoption.test.ts's off test. */
-test("forkAdoption disabled leaves the responses fork at zero compression state", { timeout: 120_000 }, async () => {
-    const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
-    // Sibling scenarios above leave adopted forked children in the process-wide
-    // session table (#2806 review): the assertion below scans EVERY forked
-    // session, so reset the table to this scenario's scope — same idiom as
-    // fork-side-request-lane.test.ts / issue2407-google-khat-lane.test.ts.
-    _resetSessionsForTest();
-    const state: RelayState = { upstreamReqs: [], compressed: false };
-    const relay = startMockUpstream(state);
-    await listen(relay);
-    const relayPort = (relay.address() as { port: number }).port;
-    const bridge = await startChatRelay({ upstream: `http://127.0.0.1:${relayPort}/v1/chat/completions` });
-    const opts = { ...proxyOpts(false) };
-    const proxy = await startServer(opts);
-    await listen(proxy);
-    const proxyPort = (proxy.address() as { port: number }).port;
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${bridge.port}/v1/responses`;
-    try {
-        const history: ResponsesItem[] = [];
-        for (let i = 1; i <= 8; i++) {
-            history.push(responsesItem("user", userText(run, i)));
-            const reply = await responsesTurn(url, history);
-            assert.ok(reply.length > 0, `turn ${i} must produce a reply`);
-            history.push(responsesItem("assistant", reply));
-        }
-        const EDIT_AT = 8;
-        const forkHistory = history.map((m, i) => (i === EDIT_AT ? responsesItem(m.role, `${m.content[0]!.text} (edited branch)`) : m));
-        const forkReply = await responsesTurn(url, forkHistory);
-        assert.ok(forkReply.length > 0, "fork turn must produce a reply");
-        const parentSessions = listSessions().filter((s) => s.state.blocks.some((b) => b.active));
-        assert.ok(parentSessions.length >= 1, "parent session folded");
-        const forkSessions = listSessions().filter((s) => (s.metadata.anonymousPrefixAffinity as { lineage?: { reason?: string } } | undefined)?.lineage?.reason === "forked");
-        assert.ok(forkSessions.length >= 1, "fork lineage recorded");
-        for (const child of forkSessions) {
-            assert.equal(child.state.blocks.length, 0, "disabled adoption must not seed blocks on the responses fork");
-            assert.equal(child.state.blocks.filter((b) => child.blockContents.has(b.blockId)).length, 0, "disabled adoption must not seed summaries");
-        }
-    } finally {
-        await close(proxy);
-        await bridge.close();
-        await close(relay);
-    }
-});

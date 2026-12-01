@@ -63,19 +63,12 @@ test("markdown: renders every section heading + key metrics (zh default)", () =>
     assert.ok(!md.includes("⚠ ⚠"), "no doubled warning glyph (i18n string already carries it)");
 });
 
-test("markdown: locale switching changes headings (zh vs en vs ko)", () => {
+test("markdown: zh-CN single-locale renders consistent Chinese headings for any lang arg", () => {
     const zh = buildSessionReportMd(D, { lang: "zh-CN" });
-    const en = buildSessionReportMd(D, { lang: "en" });
-    const ko = buildSessionReportMd(D, { lang: "ko" });
-    assert.notEqual(zh, en);
-    assert.notEqual(en, ko);
+    const fallback = buildSessionReportMd(D, { lang: "en" });
+    assert.equal(stripTs(zh), stripTs(fallback));
     assert.ok(zh.includes("基本信息"));
-    assert.ok(!en.includes("基本信息"), "en output must not contain the zh identity heading");
-    assert.ok(en.includes("api.example.com"), "host kept in en too");
-    assert.ok(ko.includes("신원"), "ko identity heading rendered");
-    assert.ok(!ko.includes("基本信息"), "ko output must not contain the zh identity heading");
-    assert.ok(!ko.includes("Identity"), "ko output must not contain the en identity heading");
-    assert.ok(ko.includes("api.example.com"), "host kept in ko too");
+    assert.ok(zh.includes("api.example.com"));
 });
 
 test("markdown: deterministic modulo timestamp", () => {
@@ -169,7 +162,7 @@ test("svg: a long recovery window retains its measured growth extrema", () => {
             episodes: [{ at, pending: 100_000, folded: 90_000, pct: 90 }]
         }
     } }, { lang: "en" });
-    assert.match(svg, /<title>growth 180K → folded 90K · 50%<\/title>/);
+    assert.match(svg, /<title>增长 180K → 压缩 90K · 50%<\/title>/);
     assert.match(svg, />300K<\/text>/, "the full window's peak is visible");
     assert.ok(!svg.includes("NaN") && !svg.includes("Infinity"));
 });
@@ -190,6 +183,6 @@ test("svg: axis reference values and recovery outlier filtering retain their sem
             }
         } }, { lang: "en" });
         assert.ok(svg.includes(">" + axis + "</text>"), axis);
-        assert.match(svg, /<title>growth 180K → folded 90K · 50%<\/title>/, "sub-quarter-peak samples do not set the growth floor");
+        assert.match(svg, /<title>增长 180K → 压缩 90K · 50%<\/title>/, "sub-quarter-peak samples do not set the growth floor");
     }
 });

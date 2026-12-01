@@ -48,6 +48,8 @@ function headerString(headers: Record<string, string | string[] | undefined>, na
 export function clientFamilyOf(headers: Record<string, string | string[] | undefined>): string {
     const agent = headerString(headers, BILI_PLUGIN_MARKER);
     if (agent && agent !== "mcp") return agent;
+    if (headerString(headers, "x-claude-code-session-id")) return "claude";
+    if (headerString(headers, "x-opencode-session")) return "opencode";
     return OTHER_FAMILY;
 }
 

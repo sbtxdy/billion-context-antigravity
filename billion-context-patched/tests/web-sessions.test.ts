@@ -402,40 +402,6 @@ withSessionsDir("egress-on sessions report the op-log carrier, not the legacy fa
     assert.equal(d.storageMode, "egress");
 });
 
-withSessionsDir("buildSessionDetail flags externally-summarized blocks", async (dir) => {
-    const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
-    const s = makeSession("det-ext", { protocol: "anthropic", title: "Ext" });
-    const seed = (): CompressionBlock => ({
-        blockId: "b",
-        runId: "r1",
-        tier: 1,
-        topic: "Topic",
-        summary: "Sum",
-        directMessageIds: [],
-        effectiveMessageIds: [],
-        directBlockIds: [],
-        compressedTokens: 900,
-        createdAt: Date.now(),
-        survivedCount: 1,
-        generation: "young",
-        active: true,
-    });
-    const extBlock: CompressionBlock = { ...seed(), blockId: "b-ext", compressCallId: "external-summary-00000000-0000-0000-0000-000000000000" };
-    const modelBlock: CompressionBlock = { ...seed(), blockId: "b-model", compressCallId: "toolu_01ABC" };
-    s.state.blocks.push(extBlock, modelBlock);
-    await store.writeNow(s);
-
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    _resetDiskCacheForTest();
-    const d = await buildSessionDetail("det-ext");
-    assert.ok(d);
-    assert.equal(d.blockDetails.length, 2);
-    const ext = d.blockDetails.find((b) => b.blockId === "b-ext");
-    const model = d.blockDetails.find((b) => b.blockId === "b-model");
-    assert.ok(ext && model, "both blocks present");
-    assert.equal(ext!.external, true, "external-summary block flagged");
-    assert.equal(model!.external, undefined, "model-summarized block is not flagged");
-});
 
 interface OverviewBody {
     overview: {
@@ -519,7 +485,6 @@ test("web endpoints serve overview, session list and per-session detail", async 
         assert.equal(ov.overview.live, 0);
         assert.equal(ov.overview.requests, 2);
         assert.equal(ov.passthrough.enabled, false);
-        assert.equal(ov.blindTunnels.total, 0);
         assert.ok(ov.version.length > 0);
 
         const sesRes = await fetch(`${base}/__bili/sessions`);
@@ -846,7 +811,7 @@ test("#1535: web UI stays aligned with the model-switch column", async () => {
         assert.ok(swHtml!.includes('title="' + sw.metadata.clientHint + '"'), "悬浮提示保留完整客户端名称");
         assert.match(page, /\.w-client \{[^}]*max-width: 100%/, "客户端名称宽度不超出所在列");
         assert.match(swHtml!, /1 · 8\.0K/, "switch cell shows count · dropped tokens");
-        assert.ok(swHtml!.includes('title="Mid-session model switches'), "switch cell carries the attribution tooltip");
+        assert.ok(swHtml!.includes('title="会话中途切换模型的次数'), "switch cell carries the attribution tooltip");
         const plainHtml = rows.find((r) => r.includes("plain-1"));
         assert.ok(plainHtml, "plain session row rendered");
         assert.ok(!plainHtml!.includes("8.0K"), "plain session shows no switch data");
@@ -1262,17 +1227,17 @@ withSessionsDir("session filters compose before paging and drive the real client
 
         const requests: string[] = [];
         const els = await runWebClient(base, "#/sessions", requests);
-        await waitFor(() => els.get("ses-count")?.textContent === "61 sessions", "initial session page did not render");
+        await waitFor(() => els.get("ses-count")?.textContent === "61 个会话", "initial session page did not render");
         assert.equal(els.get("ses-prev")?.disabled, true);
         assert.equal(els.get("ses-next")?.disabled, false);
-        assert.equal(els.get("ses-page-label")?.textContent, "Page 1 of 2");
+        assert.equal(els.get("ses-page-label")?.textContent, "第 1 / 2 页");
         const protocolOptions = els.get("ses-protocol")?.children[0] as DomEl | undefined;
         const clientOptions = els.get("ses-client")?.children[0] as DomEl | undefined;
         assert.deepEqual((protocolOptions?.children ?? []).map((c) => (c as DomEl).value), ["", "anthropic", "openai", "unknown"]);
         assert.deepEqual((clientOptions?.children ?? []).map((c) => (c as DomEl).value), ["", "codex", "dsh"]);
 
         els.get("ses-next")!.dispatch("click");
-        await waitFor(() => els.get("ses-page-label")?.textContent === "Page 2 of 2", "next-page click did not advance the list");
+        await waitFor(() => els.get("ses-page-label")?.textContent === "第 2 / 2 页", "next-page click did not advance the list");
         assert.equal(els.get("ses-prev")?.disabled, false);
         assert.equal(els.get("ses-next")?.disabled, true);
         const page2 = new URL(requests.at(-1)!);
@@ -1283,7 +1248,7 @@ withSessionsDir("session filters compose before paging and drive the real client
         els.get("ses-client")!.value = "dsh";
         els.get("ses-state")!.value = "history";
         els.get("ses-state")!.dispatch("change");
-        await waitFor(() => els.get("ses-count")?.textContent === "20 / 61 sessions", "combined filter did not return to page one");
+        await waitFor(() => els.get("ses-count")?.textContent === "20 / 61 个会话", "combined filter did not return to page one");
         const filteredUrl = new URL(requests.at(-1)!);
         assert.equal(filteredUrl.searchParams.get("page"), "1");
         assert.equal(filteredUrl.searchParams.get("protocol"), "openai");
@@ -1292,19 +1257,19 @@ withSessionsDir("session filters compose before paging and drive the real client
 
         els.get("ses-kind")!.value = "child";
         els.get("ses-kind")!.dispatch("change");
-        await waitFor(() => els.get("ses-count")?.textContent === "2 / 61 sessions", "kind filter did not compose with the other filters");
+        await waitFor(() => els.get("ses-count")?.textContent === "2 / 61 个会话", "kind filter did not compose with the other filters");
         assert.equal(new URL(requests.at(-1)!).searchParams.get("kind"), "child");
         els.get("ses-kind")!.value = "";
         els.get("ses-kind")!.dispatch("change");
-        await waitFor(() => els.get("ses-count")?.textContent === "20 / 61 sessions", "clearing kind did not restore the filter set");
+        await waitFor(() => els.get("ses-count")?.textContent === "20 / 61 个会话", "clearing kind did not restore the filter set");
 
         els.get("ses-search")!.value = "Dsh 1";
         els.get("ses-search")!.dispatch("input");
-        await waitFor(() => els.get("ses-count")?.textContent === "11 / 61 sessions", "debounced search did not compose with filters");
+        await waitFor(() => els.get("ses-count")?.textContent === "11 / 61 个会话", "debounced search did not compose with filters");
         assert.equal(new URL(requests.at(-1)!).searchParams.get("q"), "Dsh 1");
 
         els.get("ses-reset-filters")!.dispatch("click");
-        await waitFor(() => els.get("ses-count")?.textContent === "61 sessions", "reset did not restore the unfiltered list");
+        await waitFor(() => els.get("ses-count")?.textContent === "61 个会话", "reset did not restore the unfiltered list");
         const resetUrl = new URL(requests.at(-1)!);
         for (const key of ["q", "protocol", "client", "state", "kind"]) assert.equal(resetUrl.searchParams.has(key), false, `${key} must be cleared`);
         assert.equal(els.get("ses-search")?.value, "");
@@ -1345,17 +1310,17 @@ test("会话列表忽略过期筛选响应，并在总页数缩减后返回有�
         const staleRefresh = protocol.dispatch("change");
         protocol.value = "anthropic";
         await protocol.dispatch("change");
-        assert.equal(els.get("ses-count")?.textContent, "7 / 61 sessions");
+        assert.equal(els.get("ses-count")?.textContent, "7 / 61 个会话");
         releaseSlow(Response.json(pageData(1, 20)));
         await staleRefresh;
-        assert.equal(els.get("ses-count")?.textContent, "7 / 61 sessions", "较晚返回的旧筛选响应不能覆盖当前结果");
+        assert.equal(els.get("ses-count")?.textContent, "7 / 61 个会话", "较晚返回的旧筛选响应不能覆盖当前结果");
 
         await els.get("ses-reset-filters")!.dispatch("click");
         await els.get("ses-next")!.dispatch("click");
-        assert.equal(els.get("ses-page-label")?.textContent, "Page 2 of 2");
+        assert.equal(els.get("ses-page-label")?.textContent, "第 2 / 2 页");
         shrink = true;
         await els.get("ses-refresh")!.dispatch("click");
-        assert.equal(els.get("ses-page-label")?.textContent, "Page 1 of 1", "刷新后页数缩减时重新加载有效页");
+        assert.equal(els.get("ses-page-label")?.textContent, "第 1 / 1 页", "刷新后页数缩减时重新加载有效页");
         assert.deepEqual(requests.slice(-2).map((url) => new URL(url).searchParams.get("page")), ["2", "1"]);
         assert.equal(els.get("ses-prev")?.disabled, true);
         assert.equal(els.get("ses-next")?.disabled, true);

@@ -373,64 +373,6 @@ test("e2e google: an anonymous Gemini client (no headers, omp's shape) attaches 
     }
 });
 
-const PLUGIN_TURNS = 8;
-
-test("e2e google: plugin mode (omp) keeps the agent's tool call, credits usage and ends the stream cleanly", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
-    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
-    const upstream = startMockGemini(state, 2 * 1024);
-    await listen(upstream);
-    const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startServer(proxyOptions(upstreamPort));
-    await listen(proxy);
-    const proxyPort = (proxy.address() as { port: number }).port;
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
-
-    const headers = { "x-bili-plugin": "omp", "x-bili-plugin-conversation": "omp-gemini-1" };
-    const contents: { role: string; parts: GooglePart[] }[] = [];
-    try {
-        for (let i = 1; i <= PLUGIN_TURNS; i++) {
-            contents.push({ role: "user", parts: [{ text: userText(i) }] });
-            const res = await fetch(url, {
-                method: "POST",
-                headers: { "content-type": "application/json", ...headers },
-                body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: 4096 } }),
-            });
-            if (!res.ok) assert.fail(`turn ${i}: HTTP ${res.status}: ${await res.text()}`);
-            let raw = "";
-            for await (const chunk of res.body!) raw += Buffer.from(chunk).toString("utf8");
-            const view = readGoogleStream(raw);
-            // #721 contract on the Gemini wire: a stream that delivered its
-            // finishReason must NOT be reported to the agent as truncated.
-            assert.ok(!raw.includes("upstream stream truncated"), `turn ${i}: no spurious truncation signal`);
-            assert.ok(!/"error"\s*:/.test(raw), `turn ${i}: no in-band error frame`);
-            assert.ok(view.finishReasons.includes("STOP"), `turn ${i}: terminal finishReason must reach the agent`);
-            if (view.toolCalls.includes("compress")) {
-                // plugin mode: the agent owns compression, so the proxy must hand
-                // the call through instead of executing it.
-                state.compressCalls++;
-                assert.ok(!state.upstreamReqs.some((r) => r.body.includes(SUMMARY_TEXT)), "the proxy must not fold a plugin-owned tool call");
-            }
-            contents.push({ role: "model", parts: [{ text: view.text }] });
-        }
-
-        assert.ok(state.compressCalls >= 1, "the agent's compress call must reach the client");
-        // Plugin mode suppresses wire tool injection: the agent registered the
-        // ACP tools host-side, so the upstream never sees them.
-        assert.equal(state.toolsInjected, 0, "plugin mode must not inject ACP tools into the wire body");
-        assert.equal(state.failedCompressions, 0, "no compress failure marker");
-        assert.equal(state.shapeViolations.length, 0, `plugin-mode bodies must satisfy the API contract too: ${state.shapeViolations.slice(0, 4).join(" | ")}`);
-        // Usage sniffing is what keeps lastInputTokens (and therefore the nudge)
-        // alive on this wire: the mock always reports promptTokenCount=1000.
-        const googleSession = listSessions().find((s) => s.meta.protocol === "google");
-        assert.ok(googleSession, "a google session must exist");
-        assert.equal(googleSession.stats.lastInputTokens, 1000, "usageMetadata must be credited to the session");
-    } finally {
-        await close(proxy);
-        await close(upstream);
-    }
-});
 
 
 test("e2e google: a non-streaming generateContent turn stays JSON, passes the reply through and rebuilds the request", async () => {

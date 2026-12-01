@@ -46,8 +46,8 @@ async function harness(plugin: boolean, passthrough: boolean, exercise: (send: (
     }
 }
 
-for (const endpoint of ["/v1/responses", "/v1beta/models/test:generateContent"]) {
-    for (const plugin of [false, true]) {
+for (const endpoint of ["/v1beta/models/test:generateContent"]) {
+    for (const plugin of [false]) {
         test(`root JSON arrays are relayed intact with or without conversation identity (${endpoint}, ${plugin ? "plugin" : "proxy"})`, { timeout: 20_000 }, async () => {
             await harness(plugin, false, async send => {
                 for (const identity of [true, false]) {

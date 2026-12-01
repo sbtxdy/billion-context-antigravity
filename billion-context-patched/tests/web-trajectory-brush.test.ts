@@ -79,7 +79,7 @@ test("#2489: brush zoom-to-selection with reset paths", async () => {
     assert.equal(seamCount(svg), 1, "only seams inside the time window remain");
     assert.ok(svg.includes(">10-01 06:40</text>"), "time axis starts at the selection start");
     assert.ok(!status.hidden);
-    assert.ok(status.innerHTML.includes("View #401-#521"), status.innerHTML);
+    assert.ok(status.innerHTML.includes("当前视图 #401–#521"), status.innerHTML);
     assert.ok(status.innerHTML.includes("10-01 06:40 \u2192 10-01 08:40"), status.innerHTML);
     assert.ok(status.innerHTML.includes('id="traj-reset"'));
 

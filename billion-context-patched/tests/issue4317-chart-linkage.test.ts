@@ -57,7 +57,7 @@ test("#4317: brushing either detail chart zooms BOTH over the same sample range"
     assert.equal(hoverCount(hit.innerHTML), 121, "hit-rate chart re-rendered over the same slice");
     assert.equal(hit.innerHTML, hitSvg(hv.lines, hv.folds, hv.seams), "hit-rate view equals the renderer on its own visible slice");
     assert.ok(!hitStatus.hidden);
-    assert.ok(hitStatus.innerHTML.includes("View #401-#521"), hitStatus.innerHTML);
+    assert.ok(hitStatus.innerHTML.includes("当前视图 #401–#521"), hitStatus.innerHTML);
     assert.ok(!trajStatus.hidden, "trajectory status row stays in sync");
 
     // Selection on the hit-rate chart → the trajectory chart follows (nested zoom maps to absolute indices).

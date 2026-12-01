@@ -86,7 +86,7 @@ test("#3484: hit-rate chart binds, zooms, and resets like the trajectory chart",
     assert.notEqual(svg, fullSvg, "zoom re-rendered the chart");
     assert.equal(hoverCount(svg), 121, "only the selected samples remain");
     assert.ok(!status.hidden);
-    assert.ok(status.innerHTML.includes("View #401-#521"), status.innerHTML);
+    assert.ok(status.innerHTML.includes("当前视图 #401–#521"), status.innerHTML);
     assert.ok(status.innerHTML.includes('id="hit-reset"'));
 
     // Reset — button.

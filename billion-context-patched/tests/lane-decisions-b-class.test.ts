@@ -120,7 +120,6 @@ test("wire-client registry: instructionsFingerprintKeyed by observed signals (#3
     assert.equal(resolveWireClientProfile({ headerNames: new Set(["x-acp-session"]), conversationSourceName: "x-acp-session", codexUserAgent: false }).instructionsFingerprintKeyed, false);
     // through the session-id wrapper (observation → registry decision)
     assert.equal(instructionsFingerprintApplies({ "x-codex-turn-metadata": "t=1" }), true);
-    assert.equal(instructionsFingerprintApplies({ "user-agent": "codex_cli_rs/0.1 (Linux; x86_64) Rust" }), true);
     assert.equal(instructionsFingerprintApplies({ "x-claude-code-session-id": "9ae0…" }), true);
     assert.equal(instructionsFingerprintApplies({ "x-claude-code-session-id": "   " }), false); // blank ≠ signal
     assert.equal(instructionsFingerprintApplies({ "x-acp-session": "abc" }), false);

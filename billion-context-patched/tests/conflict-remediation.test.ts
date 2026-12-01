@@ -47,13 +47,9 @@ test("conflictClientOf: pluginAgent wins; mcp is not a client name and falls thr
     assert.equal(conflictClientOf(makeSession("d")), undefined);
 });
 
-test("conflictClientOf: codex UA truncations normalize to codex, look-alikes do not (#2219)", () => {
-    assert.equal(conflictClientOf(makeSession("a", { clientHint: "codex_cli_rs/0.54.0 (x86_64)" })), "codex");
-    assert.equal(conflictClientOf(makeSession("b", { clientHint: "Codex Desktop/1.2.3" })), "codex");
-    // token-level detection (#1641): a UA that merely mentions codex mid-token is NOT codex
+test("conflictClientOf: clean single tokens pass through as-is (#2219)", () => {
     assert.equal(conflictClientOf(makeSession("c", { clientHint: "vendor/codex-wrapper/1.0" })), undefined);
     assert.equal(conflictClientOf(makeSession("d", { clientHint: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" })), undefined);
-    // clean single tokens pass through as-is — unknown clients simply get the generic hint
     assert.equal(conflictClientOf(makeSession("e", { clientHint: "gemini-cli" })), "gemini-cli");
     assert.equal(conflictClientOf(makeSession("f", { clientHint: "claude" })), "claude");
 });
@@ -106,7 +102,7 @@ test("summarizeConflicts: distinct resolved clients of sessions carrying events,
     a.metadata.conflictEvents = [{ at: now - 60000, kind: "third-party-plugin", detail: "pi: npm:x (settings.json)" }];
     const b = makeSession("b", { clientHint: "claude" });
     b.metadata.conflictEvents = [{ at: now - 120000, kind: "unannounced-rewrite", detail: "rewrite" }];
-    const c = makeSession("c", { clientHint: "codex_cli_rs/0.54.0" });
+    const c = makeSession("c", { clientHint: "codex" });
     c.metadata.conflictEvents = [{ at: now - 180000, kind: "native-compaction", detail: "compaction_trigger item" }];
     const d = makeSession("d");
     d.metadata.conflictEvents = [{ at: now - 240000, kind: "orphan-reap", detail: "reaped" }];
@@ -159,21 +155,21 @@ function loadHintBlock(lang: "zh-CN" | "en"): (clients: unknown) => string {
 }
 
 test("web hint block: one line per client, unknown → generic, capped at 3, docs pointer last (#2219)", () => {
-    const f = loadHintBlock("en");
+    const f = loadHintBlock("zh-CN");
     const out = f(["opencode", "dsh"]);
-    assert.ok(out.includes("What to do (per client):"), out);
-    assert.ok(out.includes("which set it for you"), "opencode-specific line");
-    assert.ok(out.includes("the ledger is per-session"), "unknown client dsh → generic line");
-    assert.ok(out.includes("Detecting other compression plugins (#1206)"), "docs pointer present");
+    assert.ok(out.includes("处置方法（按客户端）："), out);
+    assert.ok(out.includes("opencode："), "opencode-specific line");
+    assert.ok(out.includes("台账按会话隔离"), "unknown client dsh → generic line");
+    assert.ok(out.includes("#1206"), "docs pointer present");
 
     const many = f(["opencode", "claude", "codex", "pi"]);
-    assert.ok(many.includes("aligns CLAUDE_CODE_AUTO_COMPACT_WINDOW automatically"), many);
-    assert.ok(many.includes("remove the override to stop"), many);
-    assert.ok(!many.includes("carriage evidence or an old version"), "4th client capped out of the banner");
-    assert.ok(many.includes("1 more client(s)"), "overflow note names the hidden count");
+    assert.ok(many.includes("自动对齐 CLAUDE_CODE_AUTO_COMPACT_WINDOW"), many);
+    assert.ok(many.includes("去掉该覆盖即可"), many);
+    assert.ok(!many.includes("缺少接管证据"), "4th client capped out of the banner");
+    assert.ok(many.includes("另有 1 个客户端"), "overflow note names the hidden count");
 
     const empty = f(undefined);
-    assert.ok(empty.includes("the ledger is per-session"), "no clients resolved → generic only");
+    assert.ok(empty.includes("台账按会话隔离"), "no clients resolved → generic only");
     assert.equal((empty.match(/mono small/g) || []).length, 1, "generic case renders exactly one hint line");
 });
 

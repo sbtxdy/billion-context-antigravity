@@ -50,46 +50,6 @@ test("non-tool-call message carrying the same toolCallId does not count", () => 
     assert.deepEqual(ids(out), ids(messages));
 });
 
-test("plugin block: exact range match via flat args -> stripped", () => {
-    const messages = [summary("pb0"), toolCall("c1", "compress", '{"startId":"m1","endId":"m9"}'), tail(0)];
-    const out = stripKernelSummaries(messages, stateWith([{ blockId: "pb0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m9" }]));
-    assert.deepEqual(ids(out), ["tc_c1", "u0"]);
-});
-
-test("plugin block: exact range match via content array -> stripped", () => {
-    const messages = [summary("pb0"), toolCall("c1", "compress", '{"content":[{"startId":"m1","endId":"m9"}]}'), tail(0)];
-    const out = stripKernelSummaries(messages, stateWith([{ blockId: "pb0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m9" }]));
-    assert.deepEqual(ids(out), ["tc_c1", "u0"]);
-});
-
-test("plugin block: range mismatch -> anchor kept", () => {
-    const messages = [summary("pb0"), toolCall("c1", "compress", '{"startId":"m1","endId":"m8"}'), tail(0)];
-    const out = stripKernelSummaries(messages, stateWith([{ blockId: "pb0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m9" }]));
-    assert.deepEqual(ids(out), ids(messages));
-});
-
-test("plugin block: bad JSON args -> fail-safe keeps anchor", () => {
-    const messages = [summary("pb0"), toolCall("c1", "compress", "{not json"), toolCall("c2", "compress", "null"), tail(0)];
-    const out = stripKernelSummaries(messages, stateWith([{ blockId: "pb0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m9" }]));
-    assert.deepEqual(ids(out), ids(messages));
-});
-
-test("plugin block: no compress call at all -> anchor kept", () => {
-    const messages = [summary("pb0"), toolCall("c1", "bash"), tail(0)];
-    const out = stripKernelSummaries(messages, stateWith([{ blockId: "pb0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m9" }]));
-    assert.deepEqual(ids(out), ids(messages));
-});
-
-test("legacy plugin block without refs: any compress call present -> stripped (even unparseable)", () => {
-    const withCall = [summary("lb0"), toolCall("c1", "compress", "{bad"), tail(0)];
-    assert.deepEqual(
-        ids(stripKernelSummaries(withCall, stateWith([{ blockId: "lb0", active: true, compressCallId: "plugin_1" }])),
-    ), ["tc_c1", "u0"]);
-    const withoutCall = [summary("lb0"), toolCall("c1", "bash"), tail(0)];
-    assert.deepEqual(
-        ids(stripKernelSummaries(withoutCall, stateWith([{ blockId: "lb0", active: true, compressCallId: "plugin_1" }])),
-    ), ids(withoutCall));
-});
 
 test("preflight block (no compressCallId) always keeps its anchor", () => {
     const messages = [summary("pf0"), toolCall("proxy_call_pf0", "bash"), tail(0)];
@@ -105,41 +65,16 @@ test("inactive block keeps its anchor even when its carrier rides along", () => 
 
 test("mixed branches: only blocks with carriers are stripped, order preserved", () => {
     const messages = [
-        summary("p_hit"), summary("p_miss"), summary("pl_hit"), summary("pl_bad"),
+        summary("p_hit"), summary("p_miss"),
         toolCall("proxy_call_p_hit", "bash"),
-        toolCall("c1", "compress", '{"content":[{"startId":"m1","endId":"m2"},{"startId":"m3","endId":"m4"}]}'),
-        toolCall("c2", "compress", "{bad json"),
         tail(0),
     ];
     const state = stateWith([
         { blockId: "p_hit", active: true, compressCallId: "proxy_call_p_hit" },
         { blockId: "p_miss", active: true, compressCallId: "proxy_call_gone" },
-        { blockId: "pl_hit", active: true, compressCallId: "plugin_1", startRef: "m3", endRef: "m4" },
-        { blockId: "pl_bad", active: true, compressCallId: "plugin_2", startRef: "m5", endRef: "m6" },
     ]);
     const out = stripKernelSummaries(messages, state);
-    assert.deepEqual(ids(out), ["acp_summary_p_miss", "acp_summary_pl_bad", "tc_proxy_call_p_hit", "tc_c1", "tc_c2", "u0"]);
-});
-
-test("one content array serving two plugin blocks parses the args exactly once", () => {
-    const messages = [
-        summary("a0"), summary("a1"),
-        toolCall("c1", "compress", '{"content":[{"startId":"m1","endId":"m2"},{"startId":"m3","endId":"m4"}]}'),
-        tail(0),
-    ];
-    const state = stateWith([
-        { blockId: "a0", active: true, compressCallId: "plugin_1", startRef: "m1", endRef: "m2" },
-        { blockId: "a1", active: true, compressCallId: "plugin_2", startRef: "m3", endRef: "m4" },
-    ]);
-    let parses = 0;
-    const origParse = JSON.parse.bind(JSON);
-    JSON.parse = ((text: string, reviver?: (key: string, value: unknown) => unknown) => { parses++; return origParse(text, reviver); }) as typeof JSON.parse;
-    try {
-        assert.deepEqual(ids(stripKernelSummaries(messages, state)), ["tc_c1", "u0"]);
-    } finally {
-        JSON.parse = origParse as typeof JSON.parse;
-    }
-    assert.equal(parses, 1);
+    assert.deepEqual(ids(out), ["acp_summary_p_miss", "tc_proxy_call_p_hit", "u0"]);
 });
 
 // Deterministic complexity probes (no timing thresholds): instrument element

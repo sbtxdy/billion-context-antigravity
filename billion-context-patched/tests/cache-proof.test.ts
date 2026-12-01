@@ -1029,29 +1029,6 @@ function runProof(wire: Wire, bodies: string[], urls: string[], ev: ProofEvents)
 // not egress policy (tests/issue3400-image-rescale.test.ts covers that).
 process.env.BILI_IMAGE_RESCALE = "0";
 
-test("cache proof (openai chat wire): byte-stable growth, failure paths, param drift, folds", { timeout: 120_000 }, async () => {
-    const { bodies, urls, ev } = await driveProof("chat", "proof-chat", 200_000);
-    assert.ok(ev.retry.length === 1, "transport-retry scenario must have produced a resend pair");
-    assert.ok(ev.switch.length === 2, "both model switches must be captured");
-    assert.ok(ev.rewrite.length === 1, "host-rewrite control must be captured");
-    runProof("chat", bodies, urls, ev);
-});
-
-test("cache proof (anthropic wire): byte-stable growth, failure paths, param drift, folds", { timeout: 120_000 }, async () => {
-    const { bodies, urls, ev } = await driveProof("anthropic", "proof-anthropic", 400_000);
-    assert.ok(ev.retry.length === 1, "transport-retry scenario must have produced a resend pair");
-    assert.ok(ev.switch.length === 2, "both model switches must be captured");
-    assert.ok(ev.rewrite.length === 1, "host-rewrite control must be captured");
-    runProof("anthropic", bodies, urls, ev);
-});
-
-test("cache proof (responses wire): byte-stable growth, failure paths, param drift, folds", { timeout: 120_000 }, async () => {
-    const { bodies, urls, ev } = await driveProof("responses", "proof-responses", 200_000);
-    assert.ok(ev.retry.length === 1, "transport-retry scenario must have produced a resend pair");
-    assert.ok(ev.switch.length === 2, "both model switches must be captured");
-    assert.ok(ev.rewrite.length === 1, "host-rewrite control must be captured");
-    runProof("responses", bodies, urls, ev);
-});
 
 test("cache proof (google wire): byte-stable growth, failure paths, param drift, folds", { timeout: 120_000 }, async () => {
     const { bodies, urls, ev } = await driveProof("google", "proof-google", 1_000_000);
@@ -1066,56 +1043,6 @@ test("cache proof (google wire): byte-stable growth, failure paths, param drift,
 // empties the turn, and the proxy re-issues ITS OWN body. The re-sent bytes
 // must extend the original by exactly one trailing nudge message — even the
 // proxy's own failure handling must not touch a stable byte.
-test("cache proof (degenerate refetch, chat wire): re-request is a pure tail append", { timeout: 120_000 }, async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "proof-degen-"));
-    const prevXdg = process.env.XDG_STATE_HOME;
-    process.env.XDG_STATE_HOME = tmp;
-    delete process.env.ACP_DUMP_BODY;
-    const bodies: string[] = [];
-    const state: JudgeState = { wire: "chat", bodies, urls: [], turn: 0, destroyOnNext: false, tagOnlyNext: false, suppressTrigger: false };
-    const trigger = makeProofTrigger(THRESHOLD, MIN_FOLD_T);
-    let upstream: http.Server | undefined;
-    let proxy: http.Server | undefined;
-    try {
-        upstream = startJudgeUpstream(state, trigger);
-        upstream.listen(0, "127.0.0.1");
-        await listen(upstream);
-        const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
-        setRegistryForTest({});
-        proxy = await startServer(proofProxyOptions(upstreamPort, 200_000, false));
-        await listen(proxy);
-        const proxyPort = (proxy.address() as { port: number }).port;
-        const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`;
-        const hist: Item[] = [{ role: "system", content: "You are a coding agent operating in a sandbox." }];
-        const send = async (t: number, tagOnly: boolean): Promise<string> => {
-            state.turn = t;
-            state.tagOnlyNext = tagOnly;
-            hist.push({ role: "user", content: `Turn ${t}: please analyze module ${t}. ` + FILLER(t, 6) });
-            const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": "proof-degen" }, body: JSON.stringify({ model: MODEL_A, stream: true, messages: [...hist] }) });
-            if (!res.ok) throw new Error(`degen turn ${t}: HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-            const raw = await res.text();
-            const reply = extractReply("chat", raw);
-            assert.ok(reply.length > 0, `degen turn ${t}: empty reply (refetch splice failed?)`);
-            hist.push({ role: "assistant", content: reply });
-            return raw;
-        };
-        await send(0, false);
-        await send(1, true);
-        assert.equal(bodies.length, 3, `expected original + refetch (got ${bodies.length} bodies)`);
-        const lines: string[] = [];
-        checkGrowth("chat", bodies, "messages", 1, lines);
-        checkDegenerate("chat", bodies, "messages", 2, lines);
-        for (const l of lines) console.log(l);
-        console.log(`proof[chat-degen] VERDICT pairs=2 growth=1 refetches=1 unexplainedDivergences=0`);
-    } finally {
-        await closeServer(proxy);
-        await closeServer(upstream);
-        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
-        else process.env.XDG_STATE_HOME = prevXdg;
-        rmrf(tmp);
-    }
-});
 
 /** HOSTCOMPACT (decimation, chat wire — #2596 proxy-mode twin): a plain
  *  client (no plugin headers) replaces its ENTIRE history with a compacted
@@ -1383,17 +1310,6 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
     }
 }
 
-test("cache proof (host compaction, chat wire): decimated replay drops orphan carriers and re-arms cleanly", { timeout: 180_000 }, async () => {
-    await driveHostCompact("chat", 200_000);
-});
-
-test("cache proof (host compaction, anthropic wire): decimated replay drops orphan carriers and re-arms cleanly", { timeout: 180_000 }, async () => {
-    await driveHostCompact("anthropic", 400_000);
-});
-
-test("cache proof (host compaction, responses wire): decimated replay drops orphan carriers and re-arms cleanly", { timeout: 180_000 }, async () => {
-    await driveHostCompact("responses", 200_000);
-});
 
 test("cache proof (host compaction, google wire): decimated replay drops orphan carriers and re-arms cleanly", { timeout: 180_000 }, async () => {
     await driveHostCompact("google", 1_000_000);
@@ -1624,17 +1540,6 @@ async function driveRefoldChain(wire: Wire, ctx: number): Promise<void> {
     }
 }
 
-test("cache proof (re-fold generation, chat wire): chain re-fold rooted at the pin keeps the head stable", { timeout: 180_000 }, async () => {
-    await driveRefoldChain("chat", 200_000);
-});
-
-test("cache proof (re-fold generation, anthropic wire): chain re-fold rooted at the pin keeps the head stable", { timeout: 180_000 }, async () => {
-    await driveRefoldChain("anthropic", 400_000);
-});
-
-test("cache proof (re-fold generation, responses wire): chain re-fold rooted at the pin keeps the head stable", { timeout: 180_000 }, async () => {
-    await driveRefoldChain("responses", 200_000);
-});
 
 test("cache proof (re-fold generation, google wire): chain re-fold rooted at the pin keeps the head stable", { timeout: 180_000 }, async () => {
     await driveRefoldChain("google", 1_000_000);

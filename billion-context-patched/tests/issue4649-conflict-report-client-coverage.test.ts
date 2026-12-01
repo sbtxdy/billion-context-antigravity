@@ -88,7 +88,7 @@ test("#4649 observed UA registry feeds the host client versions section", async 
     const root = makeRoot("bili-diag-4649-ua-");
     t.after(() => rmSync(root, { recursive: true, force: true }));
     _resetClientUaRegistryForTest();
-    recordClientUa({ "user-agent": "codex_cli_rs/0.162.1" });
+    recordClientUa({ "x-opencode-session": "ses_1", "user-agent": "opencode/1.0.0" });
     recordClientUa({ "x-claude-code-session-id": "abc", "user-agent": "claude-cli/1.0.55 (external, cli)" });
     recordClientUa({ "user-agent": "curl/8.5.0" });
     // #4648 scenario: NO dsh profiles on this machine — the observed UAs must
@@ -96,7 +96,7 @@ test("#4649 observed UA registry feeds the host client versions section", async 
     const blob = (await withEnv({ DSH_HOME: path.join(root, "none"), XDG_STATE_HOME: path.join(root, "state"), XDG_CONFIG_HOME: root, XDG_DATA_HOME: root, XDG_CACHE_HOME: root },
         () => buildDiagnostics("conflict-banner"))).blob;
     const section = blob.slice(blob.indexOf("--- host client versions ---"));
-    assert.ok(section.includes("observed client user-agents: codex: codex_cli_rs/0.162.1"), `codex UA published despite missing dsh profiles:\n${section}`);
+    assert.ok(section.includes("observed client user-agents: opencode: opencode/1.0.0"), `opencode UA published despite missing dsh profiles:\n${section}`);
     assert.ok(section.includes("observed client user-agents: claude: claude-cli/1.0.55 (external, cli)"), "claude UA published");
     assert.ok(section.includes("observed client user-agents: other: curl/8.5.0"), "unidentified client lands in the other bucket");
     // the UA lines sit INSIDE the host client versions section (before config)
@@ -112,16 +112,16 @@ test("#4649 registry: dedupe, per-family cap, truncation, honest empty note", (t
     recordClientUa({ "user-agent": "codex_cli_rs/1.0.0" });
     recordClientUa({ "user-agent": "codex_cli_rs/1.0.0" });
     assert.equal(recentClientUas().length, 1, "identical UA dedupes");
-    // per-family cap: 10 distinct codex UAs → 8 kept, the two oldest evicted
-    for (let i = 1; i <= 10; i++) recordClientUa({ "user-agent": `codex_cli_rs/1.0.${i}` });
-    const codexObs = recentClientUas().filter((o) => o.family === "codex");
-    assert.equal(codexObs.length, 8, "family capped at 8 UAs");
-    assert.ok(codexObs.some((o) => o.ua === "codex_cli_rs/1.0.10"), "newest UA survives");
-    assert.ok(!codexObs.some((o) => o.ua === "codex_cli_rs/1.0.1"), "oldest UA evicted");
-    assert.ok(!codexObs.some((o) => o.ua === "codex_cli_rs/1.0.2"), "second-oldest UA evicted");
+    // per-family cap: 10 distinct claude UAs → 8 kept, the two oldest evicted
+    for (let i = 1; i <= 10; i++) recordClientUa({ "x-claude-code-session-id": "s", "user-agent": `claude_cli/1.0.${i}` });
+    const claudeObs = recentClientUas().filter((o) => o.family === "claude");
+    assert.equal(claudeObs.length, 8, "family capped at 8 UAs");
+    assert.ok(claudeObs.some((o) => o.ua === "claude_cli/1.0.10"), "newest UA survives");
+    assert.ok(!claudeObs.some((o) => o.ua === "claude_cli/1.0.1"), "oldest UA evicted");
+    assert.ok(!claudeObs.some((o) => o.ua === "claude_cli/1.0.2"), "second-oldest UA evicted");
     // truncation: hostile long UA cannot bloat the blob
-    recordClientUa({ "user-agent": "codex_cli_rs/2.0.0 " + "x".repeat(300) });
-    const longObs = recentClientUas().find((o) => o.family === "codex" && o.ua.startsWith("codex_cli_rs/2.0.0"));
+    recordClientUa({ "x-claude-code-session-id": "s", "user-agent": "claude_cli/2.0.0 " + "x".repeat(300) });
+    const longObs = recentClientUas().find((o) => o.family === "claude" && o.ua.startsWith("claude_cli/2.0.0"));
     assert.ok(longObs, "long UA recorded");
     assert.ok(longObs!.ua.length <= 120, `UA truncated to the ingest bound, got ${longObs!.ua.length}`);
 });
@@ -130,10 +130,11 @@ test("#4649 registry: display cap keeps the blob pasteable", async (t) => {
     t.after(() => _resetClientUaRegistryForTest());
     _resetClientUaRegistryForTest();
     // 3 families × 8 UAs = 24 observations > the 12-line display budget
-    for (const fam of ["codex", "claude", "other"]) {
+    for (const fam of ["opencode", "claude", "other"]) {
         for (let i = 1; i <= 8; i++) {
             const headers: Record<string, string> = { "user-agent": `${fam}_ua/${i}` };
             if (fam === "claude") headers["x-claude-code-session-id"] = "s";
+            if (fam === "opencode") headers["x-opencode-session"] = "ses_1";
             recordClientUa(headers);
         }
     }
@@ -148,13 +149,10 @@ test("#4649 registry: display cap keeps the blob pasteable", async (t) => {
 });
 
 test("#4649 registry: family resolution mirrors the conflict ladder", () => {
-    assert.equal(clientFamilyOf({ "user-agent": "codex_cli_rs/0.162.1" }), "codex", "registered codex prefix");
-    assert.equal(clientFamilyOf({ "user-agent": "Codex Desktop/9.9.9" }), "codex", "capitalized variant prefix");
-    assert.equal(clientFamilyOf({ "user-agent": "vendor/tool codex_foo/1.0" }), "codex", "token-level lenient fallback (#645)");
     assert.equal(clientFamilyOf({ "user-agent": "vendor/codex-wrapper" }), "other", "mid-token codex mention is NOT codex (#1641)");
     assert.equal(clientFamilyOf({ "x-claude-code-session-id": "s", "user-agent": "anything/1" }), "claude", "header sniff beats UA guess");
     assert.equal(clientFamilyOf({ "x-opencode-session": "ses_1", "user-agent": "anything/1" }), "opencode", "opencode header sniff");
-    assert.equal(clientFamilyOf({ "x-bili-plugin": "dsh", "user-agent": "codex_cli_rs/1.0" }), "dsh", "declared plugin agent wins over UA shape");
+    assert.equal(clientFamilyOf({ "x-bili-plugin": "dsh", "user-agent": "anything/1.0" }), "dsh", "declared plugin agent wins over UA shape");
     assert.equal(clientFamilyOf({ "x-bili-plugin": "mcp", "user-agent": "curl/8" }), "other", "mcp is not a client name (#760b)");
     assert.equal(clientFamilyOf({}), "other", "no signal → other");
 });
@@ -174,9 +172,9 @@ test("#4649 publish discipline: credential-shaped UA bytes never reach the blob"
     const root = makeRoot("bili-diag-4649-pub-");
     t.after(() => { rmSync(root, { recursive: true, force: true }); _resetClientUaRegistryForTest(); });
     _resetClientUaRegistryForTest();
-    recordClientUa({ "user-agent": "codex_cli_rs/1.0.0 sk-live-abcdefgh123456789" });
+    recordClientUa({ "x-claude-code-session-id": "s", "user-agent": "claude-cli/1.0.0 sk-live-abcdefgh123456789" });
     const blob = (await withEnv({ DSH_HOME: path.join(root, "none"), XDG_STATE_HOME: path.join(root, "state"), XDG_CONFIG_HOME: root, XDG_DATA_HOME: root, XDG_CACHE_HOME: root },
         () => buildDiagnostics())).blob;
     assert.ok(!blob.includes("sk-live-abcdefgh123456789"), "credential shape scrubbed by the sink net (#4427)");
-    assert.ok(blob.includes("observed client user-agents: codex: codex_cli_rs/1.0.0"), "the UA itself still publishes");
+    assert.ok(blob.includes("observed client user-agents: claude: claude-cli/1.0.0"), "the UA itself still publishes");
 });

@@ -153,47 +153,42 @@ test("#7146 original-image tool results retain their byte-heavy originals", asyn
     assert.equal(output[1], result);
 });
 
-for (const plugin of [false, true]) {
-    test(`#7146 real ${plugin ? "plugin" : "proxy"} request sends compressed bytes and keeps originals`, { timeout: 20_000 }, async () => {
-        const fake = await startFakeUpstream("anthropic");
-        _setStoreForTest(new SessionStore({ enabled: false }));
-        setRegistryForTest({});
-        const sessionId = `byte-trigger-relay-${plugin}`;
-        const opts: ProxyOptions = {
-            port: 0, host: "127.0.0.1", upstream: fake.url,
-            routes: { [fake.url]: { models: { "claude-test": { context: 100_000 } } } },
-            modelContextLimit: 100_000, kernelConfig: defaultConfig(100_000),
-            compress: { injectTool: true, injectNudge: true }, promptCache: { routing: "auto" },
-            log: false, sessionHeader: "x-acp-session", debug: false, passthrough: false, autoUpdate: false,
-            compat: { roles: {} }, passthroughSource: null, autoRestartOnUpdate: false, updateTag: "latest",
-            streamErrorShape: "protocol", advisoryCheck: false, releaseNotesCheck: false, mitm: { enabled: false, domains: [] },
-        };
-        const proxy = await startServer(opts);
-        try {
-            await once(proxy, "listening");
-            const port = (proxy.address() as { port: number }).port;
-            const response = await fetch(`http://127.0.0.1:${port}/bili/${fake.url}/v1/messages`, {
-                method: "POST", headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": sessionId,
-                    ...(plugin ? { "x-bili-plugin": "pi" } : {}) },
-                body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true,
-                    messages: [{ role: "user", content: [{ type: "text", text: "Describe this picture." },
-                        { type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } }] }] }),
-            });
-            assert.equal(response.status, 200);
-            await response.text();
-            const body = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
-            const forwarded = body?.messages?.flatMap(m => Array.isArray(m.content) ? m.content : []).find(c => c.type === "image");
-            assert.equal(forwarded?.source?.data, pngExpectedBase64);
-            const remembered = peekSession(sessionId)?.transient?.pluginMessages;
-            assert.ok(remembered);
-            assert.ok(remembered.processed.some(m => {
-                const block = (m as BiliMessage).rawAnthropicBlock as { source?: { data?: string } } | undefined;
-                return block?.source?.data === pngBase64;
-            }));
-            assert.ok(!remembered.processed.some(m => String(m.id).startsWith("acp_imgnote_")));
-        } finally {
-            await new Promise<void>((resolve, reject) => proxy.close(error => error ? reject(error) : resolve()));
-            await fake.close();
-        }
-    });
-}
+test("#7146 real proxy request sends compressed bytes and keeps originals (google)", { timeout: 20_000 }, async () => {
+    const fake = await startFakeUpstream("google");
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const sessionId = "byte-trigger-relay-google";
+    const opts: ProxyOptions = {
+        port: 0, host: "127.0.0.1", upstream: fake.url,
+        routes: { [fake.url]: { models: { "gemini-test": { context: 100_000 } } } },
+        modelContextLimit: 100_000, kernelConfig: defaultConfig(100_000),
+        compress: { injectTool: true, injectNudge: true }, promptCache: { routing: "auto" },
+        log: false, sessionHeader: "x-acp-session", debug: false, passthrough: false, autoUpdate: false,
+        compat: { roles: {} }, passthroughSource: null, autoRestartOnUpdate: false, updateTag: "latest",
+        streamErrorShape: "protocol", advisoryCheck: false, releaseNotesCheck: false, mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions;
+    const proxy = await startServer(opts);
+    try {
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+        const response = await fetch(`http://127.0.0.1:${port}/bili/${fake.url}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`, {
+            method: "POST", headers: { "content-type": "application/json", "x-acp-session": sessionId },
+            body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: "Describe this picture." }, { inlineData: { mimeType: "image/png", data: pngBase64 } }] }],
+            }),
+        });
+        assert.equal(response.status, 200);
+        await response.text();
+        const body = fake.requests[0]?.body as { contents?: Array<{ parts?: Array<{ inlineData?: { data?: string } }> }> } | undefined;
+        const forwarded = body?.contents?.flatMap(m => m.parts ?? []).find(p => p.inlineData);
+        assert.equal(forwarded?.inlineData?.data, pngExpectedBase64);
+        const sess = peekSession(sessionId);
+        assert.ok(sess);
+        const origImgs = sess.incomingImageIndex;
+        assert.ok(origImgs && origImgs.size > 0);
+        assert.ok([...origImgs.values()].some((imgs) => imgs.some((img) => img.bytes === png.length && img.mediaType === "image/png")));
+    } finally {
+        await new Promise<void>((resolve, reject) => proxy.close(error => error ? reject(error) : resolve()));
+        await fake.close();
+    }
+});

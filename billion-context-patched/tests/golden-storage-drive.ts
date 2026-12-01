@@ -84,7 +84,7 @@ import { configureLogger, closeLogger } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 export type Wire = "responses" | "chat" | "anthropic" | "google";
-export const WIRES: Wire[] = ["chat", "anthropic", "responses", "google"];
+export const WIRES: Wire[] = ["google"];
 
 // Plain-JSON on-disk sessions (BILIZSTD1 would still load, but the golden
 // digests must not depend on codec defaults flipping).

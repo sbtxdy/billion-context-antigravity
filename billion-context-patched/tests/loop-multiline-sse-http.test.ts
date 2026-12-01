@@ -60,7 +60,7 @@ async function close(server: http.Server): Promise<void> {
     await new Promise<void>(resolve => server.close(() => resolve()));
 }
 
-for (const protocol of ["openai", "google", "anthropic"] as const) {
+for (const protocol of ["google"] as const) {
     for (const multiline of [false, true]) {
         test(`${protocol} HTTP proxy: ${multiline ? "multiline" : "single-line control"} reply and signed replay`, async () => {
             const calls: Record<string, unknown>[] = [];

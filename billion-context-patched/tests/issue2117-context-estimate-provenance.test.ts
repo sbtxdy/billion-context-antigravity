@@ -100,9 +100,9 @@ test("outboundContextEstimates: upperBound ≡ legacy outboundContextEstimate, a
 });
 
 test("outboundContextEstimates: ASCII-heavy payload — bound over-counts the billing caliber", () => {
-    const ascii = { model: "m", max_tokens: 100, system: "", messages: [{ role: "user", content: "f".repeat(4000) }] };
+    const ascii = { model: "m", contents: [{ role: "user", parts: [{ text: "f".repeat(4000) }] }] };
     const s = JSON.stringify(ascii);
-    const e = outboundContextEstimates(makePrepared("openai"), s, OPTS, UPSTREAM, ascii);
+    const e = outboundContextEstimates(makePrepared("google"), s, OPTS, UPSTREAM, ascii);
     // Every character counts as one token in the bound (~4000+) while the
     // billing caliber counts ~chars/4 — the repro's 2.1x gap, made sharp.
     assert.ok(e.upperBound - e.textOverhead > 2000, `expected a wide gap, got ${e.upperBound} vs ${e.textOverhead}`);
@@ -288,10 +288,20 @@ function makeUpstream(factor: number): http.Server {
     });
 }
 
-test("e2e: forward() publishes both calibers; usage wins the display after settle", async () => {
+test("e2e: forward() publishes both calibers; usage wins the display after settle (google)", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    const upstream = makeUpstream(0.5);
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { contents?: Array<{ parts?: Array<{ text?: string }> }> };
+            const chars = (parsed.contents ?? []).reduce((n, m) => n + (m.parts ?? []).reduce((pn, p) => pn + (typeof p.text === "string" ? p.text.length : 0), 0), 0);
+            const billed = Math.round((chars / 4) * 0.5);
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "forwarded answer" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: billed, candidatesTokenCount: 3 } })}\n\n`);
+        });
+    });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
@@ -299,7 +309,7 @@ test("e2e: forward() publishes both calibers; usage wins the display after settl
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-test": { context: WINDOW } } } } as ProxyOptions["routes"],
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: WINDOW } } } } as ProxyOptions["routes"],
         modelContextLimit: WINDOW,
         kernelConfig: defaultConfig(WINDOW, { preserveRecentMessages: 2, preserveRecentTokens: 2000, compress: { minCompressRange: 1000, maxSummaryLength: 20000, minSummaryLength: 50 } }),
         compress: { injectTool: true, injectNudge: true },
@@ -317,41 +327,37 @@ test("e2e: forward() publishes both calibers; usage wins the display after settl
         releaseNotesCheck: false,
         promptCache: { routing: "auto" },
         mitm: { enabled: false, domains: [] },
-    } as ProxyOptions);
+    } as unknown as ProxyOptions);
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
-    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/chat/completions`;
-    const post = (messages: Array<{ role: string; content: string }>) =>
-        fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": "i2117-e2e" }, body: JSON.stringify({ model: "gpt-test", stream: true, messages }) });
-
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
+    const post = (msgs: Array<{ role: string; content: string }>) =>
+        fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "i2117-e2e" },
+            body: JSON.stringify({ contents: msgs.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })) }),
+        });
     try {
         const r1 = await post(longMessages(4, 4000));
         assert.equal(r1.status, 200, `turn 1 must forward: HTTP ${r1.status}`);
         await r1.text();
         let s = listSessions().find((x) => x.id === "i2117-e2e");
         assert.ok(s, "session must exist");
-        // Post-settle: the measured usage owns the context value...
         assert.equal(s!.stats.contextTokensSource, "usage");
         assert.ok((s!.stats.lastInputTokens ?? 0) > 0);
         assert.equal(s!.stats.contextTokens, s!.stats.lastInputTokens);
-        // ...while the per-send estimates survive alongside it. The billing
-        // caliber of THIS send was written pre-forward and must sit well
-        // BELOW the char-count bound for this ASCII-heavy payload.
         assert.ok(typeof s!.stats.contextEstimateTokens === "number" && s!.stats.contextEstimateTokens > 0, "billing-caliber estimate must be published");
         assert.ok((s!.stats.localInputEstimate ?? 0) > s!.stats.contextEstimateTokens!, `bound (${s!.stats.localInputEstimate}) must exceed the billing caliber (${s!.stats.contextEstimateTokens})`);
         assert.equal(s!.stats.contextEstimateCalibrated, false, "no k̂ after one sample");
-        // Display: usage wins with its kind.
         assert.deepEqual({ tokens: displayContextBest(s!)!.tokens, kind: displayContextBest(s!)!.kind }, { tokens: s!.stats.lastInputTokens, kind: "usage" });
 
-        // Turn 2 teaches the second sample → k̂ publishes (route+model gpt-test).
         const r2 = await post([...longMessages(4, 4000), ...longMessages(4, 4000)]);
         assert.equal(r2.status, 200);
         await r2.text();
         s = listSessions().find((x) => x.id === "i2117-e2e");
         assert.ok(s!.stats.calibratedEstimate !== undefined && s!.stats.calibratedEstimate! < 1, `two consistent 0.5-ratio samples must publish k̂<1, got ${s!.stats.calibratedEstimate}`);
-        assert.equal(s!.stats.calibratedEstimateModel, "gpt-test");
+        assert.equal(s!.stats.calibratedEstimateModel, "gemini-test");
 
-        // Turn 3: the forward-time estimate is scaled by the matching factor.
         const r3 = await post([...longMessages(8, 4000), ...longMessages(4, 4000)]);
         assert.equal(r3.status, 200);
         await r3.text();
