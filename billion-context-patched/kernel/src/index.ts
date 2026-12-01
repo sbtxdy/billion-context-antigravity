@@ -228,6 +228,26 @@ export type {
   CcrEffect,
 } from "./ccr.js";
 export {
+  detectErrorToolResult,
+  buildStructuredPreview,
+  sliceStoredText,
+  countLinesFast,
+  MAX_PREVIEW_SCAN_CHARS,
+  MAX_PREVIEW_SCAN_LINES,
+  DEFAULT_MAX_PREVIEW_CHARS,
+  DEFAULT_MAX_PREVIEW_LINES,
+  DEFAULT_SLICE_MAX_LINES,
+  HARD_SLICE_MAX_LINES,
+} from "./ccr-preview.js";
+export type {
+  CcrPreviewTier,
+  ErrorDetectionResult,
+  StructuredPreviewOptions,
+  StructuredPreviewResult,
+  SliceStoredTextOptions,
+  SliceStoredTextResult,
+} from "./ccr-preview.js";
+export {
   ABSORB_PROMPT_MARKER,
   DEFAULT_ABSORB_CONFIG,
   resolveAbsorbConfig,

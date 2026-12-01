@@ -919,7 +919,7 @@ export const ABSORB_TOOL_GOOGLE = {
 export const RETRIEVE_TOOL_NAME = "acp_retrieve";
 
 export const RETRIEVE_TOOL_DESCRIPTION =
-  "Retrieve the full original text of a stored tool result. REQUIRED when you need details from a placeholder that starts with 📦 [acp-stored #mNNNNN: pass its ref. Returns the exact original text inline — very large originals are exported to a file instead, and the result then carries the exported file's path. The placeholder stays in context. Unknown refs return not-found.";
+  "Retrieve the full original text (or a targeted slice) of a stored tool result. REQUIRED when you need details from a placeholder that starts with 📦 [acp-stored #mNNNNN: pass its ref. Optionally pass lineStart/lineEnd (1-based) and/or a regex pattern (with optional maxLines, default 200) to read only matching lines inline without exporting the whole payload. Without slice parameters, returns the exact original text inline — very large originals are exported to a file instead. Unknown refs return not-found.";
 
 const RETRIEVE_PARAMETERS = {
   type: "object" as const,
@@ -927,6 +927,25 @@ const RETRIEVE_PARAMETERS = {
     ref: {
       type: "string",
       description: "mNNNNN ref shown in the 📦 [acp-stored …] placeholder",
+    },
+    lineStart: {
+      type: "integer",
+      description:
+        "Optional 1-based starting line to slice from (returns numbered lines inline)",
+    },
+    lineEnd: {
+      type: "integer",
+      description: "Optional 1-based inclusive ending line to slice to",
+    },
+    pattern: {
+      type: "string",
+      description:
+        "Optional regex pattern to filter matching lines (±1 line context, smart-case)",
+    },
+    maxLines: {
+      type: "integer",
+      description:
+        "Optional max lines to return in a slice (default 200, max 500)",
     },
   },
   required: ["ref"],

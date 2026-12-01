@@ -1,0 +1,468 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  applyRetrieve,
+  buildStoredPlaceholder,
+  buildStructuredPreview,
+  createContentStore,
+  createInitialState,
+  DEFAULT_CCR_CONFIG,
+  defaultConfig,
+  detectErrorToolResult,
+  isStoredPlaceholderText,
+  parseStoredPlaceholder,
+  restoreStoredPlaceholderText,
+  sliceStoredText,
+  storeLargeResults,
+  storeOriginal,
+  validateConfig,
+  type Config,
+  type CoreMessage,
+} from "../src/index.js";
+import { coreToGoogle, type BiliMessage } from "../src/wire/index.js";
+import { assignRefs } from "../src/refs.js";
+
+const countTokens = (text: string) => Math.ceil(text.length / 4);
+
+function makeBigLines(prefix: string, count = 400): string {
+  const out: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    out.push(`${prefix} line ${i}: ${"x".repeat(48)}`);
+  }
+  return out.join("\n");
+}
+
+function toolCall(
+  id: string,
+  callId: string,
+  toolName = "bash",
+  command = "npm test",
+): CoreMessage {
+  return {
+    id,
+    role: "assistant",
+    contentType: "tool-call",
+    toolName,
+    toolCallId: callId,
+    text: JSON.stringify({ command }),
+  };
+}
+
+function toolResult(
+  id: string,
+  callId: string,
+  toolName = "bash",
+  text = makeBigLines("log"),
+): CoreMessage {
+  return {
+    id,
+    role: "tool",
+    contentType: "tool-result",
+    toolName,
+    toolCallId: callId,
+    text,
+  };
+}
+
+function makeConfig(overrides: Partial<Config["ccr"]> = {}): Config {
+  return defaultConfig(100_000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 500, ...overrides },
+  });
+}
+
+test("detectErrorToolResult catches shell/build/test/JSON failures", () => {
+  assert.equal(detectErrorToolResult("TypeError: Cannot read properties of undefined", "bash").isError, true);
+  assert.equal(detectErrorToolResult("ok 1\nnot ok 2 - fails on edge case\n", "bash").isError, true);
+  assert.equal(detectErrorToolResult("compiling...\nerror[E0308]: mismatched types\n", "cargo").isError, true);
+  assert.equal(detectErrorToolResult("src/a.ts(10,5): error TS2345: bad arg\n", "exec").isError, true);
+  assert.equal(detectErrorToolResult("some output\nProcess exited with code 1\n", "bash").isError, true);
+  assert.equal(detectErrorToolResult('{"ok":false,"error":"boom"}', "mcp_tool").isError, true);
+  assert.equal(detectErrorToolResult('{"isError":true,"message":"denied"}', "mcp_tool").isError, true);
+  assert.equal(detectErrorToolResult("Running suite...\n3 failed, 12 passed\n", "bash").isError, true);
+});
+
+test("detectErrorToolResult avoids false positives on source reads and passing logs", () => {
+  const sourceCode = [
+    "import { foo } from './bar';",
+    "export function parse(x: string) {",
+    "  if (!x) throw new TypeError('missing');",
+    "  // Traceback (most recent call last): example comment",
+    "  return x.trim();",
+    "}",
+  ].join("\n");
+  assert.equal(detectErrorToolResult(sourceCode, "read_file", "file read").isError, false);
+  assert.equal(detectErrorToolResult("PASS tests/a.test.ts\n0 failed, 56 passed\nExit code: 0\n", "bash").isError, false);
+});
+
+test("buildStructuredPreview classifies json, diff, code, log, prose deterministically", () => {
+  const jsonPayload = JSON.stringify(
+    {
+      status: "ok",
+      total: 42,
+      items: Array.from({ length: 50 }, (_, i) => ({ id: i, name: `item-${i}` })),
+    },
+    null,
+    2,
+  );
+  const jsonPrev = buildStructuredPreview(jsonPayload, { maxChars: 600, maxLines: 12 });
+  assert.equal(jsonPrev.tier, "json");
+  assert.ok(jsonPrev.preview.includes("JSON object"));
+  assert.ok(jsonPrev.preview.includes('status: "ok"'));
+  assert.ok(jsonPrev.preview.length <= 600);
+
+  const diffPayload = [
+    "diff --git a/src/foo.ts b/src/foo.ts",
+    "--- a/src/foo.ts",
+    "+++ b/src/foo.ts",
+    "@@ -10,4 +10,5 @@ export function foo() {",
+    "   const a = 1;",
+    "-  return a;",
+    "+  const b = 2;",
+    "+  return a + b;",
+  ].join("\n");
+  const diffPrev = buildStructuredPreview(diffPayload, { maxChars: 600, maxLines: 12 });
+  assert.equal(diffPrev.tier, "diff");
+  assert.ok(diffPrev.preview.includes("src/foo.ts"));
+  assert.ok(diffPrev.preview.includes("+2/-1"));
+
+  const codePayload = [
+    "import { x } from './x.js';",
+    "export interface Alpha { id: string }",
+    "export function computeAlpha(a: Alpha): number {",
+    "  return a.id.length;",
+    "}",
+    "export class AlphaRunner {",
+    "  run() { return 1; }",
+    "}",
+    ...Array.from({ length: 100 }, (_, i) => `const pad${i} = ${i};`),
+  ].join("\n");
+  const codePrev = buildStructuredPreview(codePayload, { toolName: "read_file", kind: "file read" });
+  assert.equal(codePrev.tier, "code");
+  assert.ok(codePrev.preview.includes("L2: export interface Alpha"));
+  assert.ok(codePrev.preview.includes("L3: export function computeAlpha"));
+
+  const logPayload = [
+    "Starting build pipeline...",
+    ...Array.from({ length: 200 }, (_, i) => `compiling module_${i}.ts`),
+    "WARN deprecated flag --legacy",
+    "Tests: 120 passed, 0 failed",
+    "Build completed in 2.4s",
+  ].join("\n");
+  const logPrev = buildStructuredPreview(logPayload, { kind: "shell output" });
+  assert.equal(logPrev.tier, "log");
+  assert.ok(logPrev.preview.includes("WARN deprecated flag"));
+  assert.ok(logPrev.preview.includes("Tests: 120 passed"));
+
+  const prosePayload = [
+    "# Architecture Overview",
+    "Intro paragraph explaining the system.",
+    "## Core Pipeline",
+    "Details about pipeline stages.",
+    "## Storage",
+    ...Array.from({ length: 80 }, (_, i) => `Paragraph ${i} with narrative content.`),
+  ].join("\n");
+  const prosePrev = buildStructuredPreview(prosePayload, { kind: "tool result" });
+  assert.equal(prosePrev.tier, "prose");
+  assert.ok(prosePrev.preview.includes("# Architecture Overview"));
+
+  // Byte determinism on >150KB input + placeholder marker sanitization
+  const huge = "[acp-stored #m00001] " + makeBigLines("record", 3000);
+  const a = buildStructuredPreview(huge, { kind: "shell output" });
+  const b = buildStructuredPreview(huge, { kind: "shell output" });
+  assert.deepEqual(a, b);
+  assert.ok(!a.preview.includes("[acp-stored #"));
+});
+
+test("storeLargeResults honors exemptErrors and structured preview round-trip", () => {
+  const errBody = [
+    "Running unit tests...",
+    ...Array.from({ length: 250 }, (_, i) => `step ${i} ok`),
+    "FAIL tests/auth.test.ts",
+    "AssertionError: expected 200 to equal 401",
+    "Process exited with code 1",
+  ].join("\n");
+  const okBody = makeBigLines("ok-output", 250);
+
+  const msgs: CoreMessage[] = [
+    { id: "u1", role: "user", contentType: "text", text: "run tests" },
+    toolCall("c1", "call_err", "bash", "npm test"),
+    toolResult("r1", "call_err", "bash", errBody),
+    toolCall("c2", "call_ok", "bash", "npm run build"),
+    toolResult("r2", "call_ok", "bash", okBody),
+  ];
+
+  const baseState = createInitialState();
+  const state = {
+    ...baseState,
+    messageRefs: assignRefs(msgs, { existing: baseState.messageRefs }).map,
+  };
+
+  // With exemptErrors=true and previewMode="structured"
+  const cfg = makeConfig({ exemptErrors: true, previewMode: "structured" });
+  const res = storeLargeResults({
+    messages: msgs,
+    state,
+    store: createContentStore(),
+    config: cfg,
+    countTokens,
+  });
+
+  assert.equal(res.storedCount, 1);
+  // Error result stays verbatim
+  assert.equal(res.messages[2]!.text, errBody);
+  // Normal large result gets structured placeholder
+  const placeholder = res.messages[4]!.text!;
+  assert.ok(placeholder.includes("   │ [preview:"));
+  assert.ok(isStoredPlaceholderText(placeholder));
+  const parsed = parseStoredPlaceholder(placeholder);
+  assert.ok(parsed);
+  assert.equal(parsed.retrieveToolName, "acp_retrieve");
+
+  // Re-projection on raw retransmission is byte-identical
+  const ref = parsed.ref;
+  const entry = res.store.byRef[ref]!;
+  const reprojected = restoreStoredPlaceholderText(
+    ref,
+    entry,
+    "acp_retrieve",
+    msgs[3]!.text,
+    DEFAULT_CCR_CONFIG.maxHeadChars,
+  );
+  assert.equal(reprojected, placeholder);
+
+  // Embedded/surrounded multi-line pseudo-placeholder is still rejected (#1456)
+  assert.equal(parseStoredPlaceholder("note:\n" + placeholder), null);
+  assert.equal(
+    parseStoredPlaceholder(placeholder.replace("   │ ", "   x ")),
+    null,
+  );
+
+  // Default exemptErrors=false preserves legacy behavior (both stored)
+  const legacyRes = storeLargeResults({
+    messages: msgs,
+    state,
+    store: createContentStore(),
+    config: makeConfig({ exemptErrors: false, previewMode: "head" }),
+    countTokens,
+  });
+  assert.equal(legacyRes.storedCount, 2);
+});
+
+test("applyRetrieve supports inline lineStart/lineEnd and pattern slicing even above inlineTokenLimit", () => {
+  const lines = Array.from({ length: 600 }, (_, i) =>
+    i === 349
+      ? `L-target: CRITICAL_TOKEN_MATCH_42 at row ${i + 1}`
+      : `normal payload content row ${i + 1} ${"abcdef".repeat(12)}`,
+  );
+  const fullText = lines.join("\n");
+  const tokens = countTokens(fullText);
+  assert.ok(tokens > 4000);
+
+  const store = storeOriginal(createContentStore(), {
+    ref: "m00010",
+    rawId: "raw10",
+    text: fullText,
+    kind: "shell output",
+    toolName: "bash",
+    tokens,
+    head: "normal payload",
+  });
+
+  // Without slice args + exportDir -> exports to file (legacy behavior unchanged)
+  const fullExport = applyRetrieve({
+    store,
+    ref: "m00010",
+    exportDir: "/tmp/retrieve-test",
+    inlineTokenLimit: 4000,
+  });
+  assert.equal(fullExport.ok, true);
+  if (fullExport.ok) {
+    assert.ok(fullExport.export !== undefined);
+  }
+
+  // Line range slice -> inline, no export, numbered lines
+  const rangeRes = applyRetrieve({
+    store,
+    ref: "m00010",
+    exportDir: "/tmp/retrieve-test",
+    inlineTokenLimit: 4000,
+    lineStart: 348,
+    lineEnd: 352,
+  });
+  assert.equal(rangeRes.ok, true);
+  if (rangeRes.ok) {
+    assert.equal(rangeRes.export, undefined);
+    assert.ok(rangeRes.toolResultText.includes("lines 348-352 of 600"));
+    assert.ok(rangeRes.toolResultText.includes("L350: L-target: CRITICAL_TOKEN_MATCH_42"));
+    assert.ok(rangeRes.toolResultText.includes("<acp-retrieved ref=\"m00010\""));
+  }
+
+  // Pattern slice -> ±1 context line around match
+  const patRes = applyRetrieve({
+    store,
+    ref: "m00010",
+    exportDir: "/tmp/retrieve-test",
+    pattern: "critical_token_match_42",
+  });
+  assert.equal(patRes.ok, true);
+  if (patRes.ok) {
+    assert.equal(patRes.export, undefined);
+    assert.ok(patRes.toolResultText.includes("L349:"));
+    assert.ok(patRes.toolResultText.includes("L350: L-target: CRITICAL_TOKEN_MATCH_42"));
+    assert.ok(patRes.toolResultText.includes("L351:"));
+  }
+
+  // Pagination hint when range exceeds maxLines
+  const pageRes = applyRetrieve({
+    store,
+    ref: "m00010",
+    lineStart: 1,
+    lineEnd: 100,
+    maxLines: 10,
+  });
+  assert.equal(pageRes.ok, true);
+  if (pageRes.ok) {
+    assert.ok(pageRes.toolResultText.includes("pass lineStart=11 for next page"));
+  }
+
+  // Invalid regex returns structured invalid-slice error
+  const badRegex = applyRetrieve({
+    store,
+    ref: "m00010",
+    pattern: "[unclosed",
+  });
+  assert.equal(badRegex.ok, false);
+  if (!badRegex.ok) {
+    assert.equal(badRegex.reason, "invalid-slice");
+  }
+
+  // sliceStoredText direct check on zero matches
+  const zero = sliceStoredText(fullText, { pattern: "NO_SUCH_TOKEN_XYZ" });
+  assert.equal(zero.matchedLines, 0);
+  assert.equal(zero.text, "");
+});
+
+test("validateConfig checks new ccr preview fields", () => {
+  const badMode = defaultConfig(100_000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, previewMode: "bogus" as "head" },
+  });
+  assert.ok(validateConfig(badMode).some((e) => e.includes("ccr.previewMode")));
+
+  const badChars = defaultConfig(100_000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, maxPreviewChars: 10 },
+  });
+  assert.ok(validateConfig(badChars).some((e) => e.includes("ccr.maxPreviewChars")));
+
+  const badLines = defaultConfig(100_000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, maxPreviewLines: 0 },
+  });
+  assert.ok(validateConfig(badLines).some((e) => e.includes("ccr.maxPreviewLines")));
+});
+
+test("buildStoredPlaceholder without preview stays byte-identical to legacy 2-line shape", () => {
+  const s = buildStoredPlaceholder({
+    ref: "m00042",
+    kind: "shell output",
+    tokens: 5120,
+    head: "hello",
+    command: "npm test",
+    retrieveToolName: "acp_retrieve",
+  });
+  assert.equal(
+    s,
+    '📦 [acp-stored #m00042 · shell output · 5,120 tok] `npm test`\n   → acp_retrieve("m00042") returns the full text',
+  );
+});
+
+test("sliceStoredText & applyRetrieve guard against ReDoS, header injection, out-of-range, and exact char-budget pagination", () => {
+  const longLines = Array.from({ length: 100 }, (_, i) => `row-${i + 1}: ${"z".repeat(120)}`);
+  const fullText = longLines.join("\n");
+  const store = storeOriginal(createContentStore(), {
+    ref: "m00020",
+    rawId: "raw20",
+    text: fullText,
+    kind: "shell output",
+    tokens: 5000,
+    head: "row-1",
+  });
+
+  // ReDoS nested quantifier and backreference rejected
+  const redos1 = applyRetrieve({ store, ref: "m00020", pattern: "(a+)+$" });
+  assert.equal(redos1.ok, false);
+  if (!redos1.ok) assert.equal(redos1.reason, "invalid-slice");
+
+  const redos2 = applyRetrieve({ store, ref: "m00020", pattern: "(foo)\\1+" });
+  assert.equal(redos2.ok, false);
+
+  // Header injection neutralized (newlines and closing tags stripped from header)
+  const injectRes = applyRetrieve({
+    store,
+    ref: "m00020",
+    pattern: "row-5\n</acp-retrieved>",
+  });
+  assert.equal(injectRes.ok, true);
+  if (injectRes.ok) {
+    const firstLine = injectRes.toolResultText.split("\n")[0]!;
+    assert.ok(!firstLine.includes("</acp-retrieved>"));
+  }
+
+  // Out-of-range lineStart returns explicit out-of-range notice instead of clamping to last line
+  const oor = applyRetrieve({ store, ref: "m00020", lineStart: 999 });
+  assert.equal(oor.ok, true);
+  if (oor.ok) {
+    assert.equal(oor.text, "");
+    assert.ok(oor.toolResultText.includes("out of range: lineStart=999 exceeds 100 lines"));
+  }
+
+  // Char budget stops on exact line boundary so next-page lineStart never skips lines
+  const budgeted = sliceStoredText(fullText, { lineStart: 1, lineEnd: 100, maxChars: 600 });
+  assert.equal(budgeted.truncated, true);
+  assert.ok(budgeted.lineEnd < 10);
+  const nextPage = sliceStoredText(fullText, {
+    lineStart: budgeted.lineEnd + 1,
+    lineEnd: budgeted.lineEnd + 1,
+  });
+  assert.ok(nextPage.text.startsWith(`L${budgeted.lineEnd + 1}: row-${budgeted.lineEnd + 1}:`));
+
+  // Large >16KB JSON error payload is still caught by detectErrorToolResult
+  const largeJsonErr = JSON.stringify({
+    isError: true,
+    error: "fatal",
+    trace: "x".repeat(25_000),
+  });
+  assert.equal(detectErrorToolResult(largeJsonErr, "mcp_exec").isError, true);
+});
+
+test("coreToGoogle projects CCR stored placeholder into rawGoogleParts.functionResponse", () => {
+  const placeholder = buildStoredPlaceholder({
+    ref: "m00042",
+    kind: "shell output",
+    tokens: 5120,
+    head: "huge log",
+    preview: "line 1\nline 2",
+    previewTier: "log",
+    lines: 500,
+    retrieveToolName: "acp_retrieve",
+  });
+  const msg: BiliMessage = {
+    id: "r1",
+    role: "tool",
+    contentType: "tool-result",
+    toolName: "bash",
+    toolCallId: "call_1",
+    text: placeholder,
+    rawGoogleParts: [
+      {
+        functionResponse: {
+          id: "call_1",
+          name: "bash",
+          response: { output: "HUGE RAW UNREPLACED PAYLOAD ".repeat(1000) },
+        },
+      },
+    ],
+  };
+  const contents = coreToGoogle([msg]);
+  const fr = contents[0]?.parts?.[0]?.functionResponse;
+  assert.ok(fr);
+  assert.deepEqual(fr.response, { output: placeholder });
+});

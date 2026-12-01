@@ -7,6 +7,7 @@ import {
   imageMediaFingerprint,
 } from "./identity.js";
 import type { BiliMessage } from "./bili-message.js";
+import { isStoredPlaceholderText } from "../ccr.js";
 
 // Gemini native wire (`generativelanguage.googleapis.com`, /v1beta/models/<m>:
 // generateContent|streamGenerateContent|countTokens). Two properties of this
@@ -545,7 +546,38 @@ function toolCallPart(m: BiliMessage): GooglePart {
 
 function toolResultParts(m: BiliMessage): GooglePart[] {
   const raw = rawParts(m);
-  if (raw.length > 0 && raw.every((p) => p.functionResponse)) return raw;
+  if (raw.length > 0 && raw.every((p) => p.functionResponse)) {
+    // When CCR (or batch-prune) replaced m.text with a canonical stored
+    // placeholder, project that placeholder into functionResponse.response so
+    // rawGoogleParts never bypasses the kernel replacement with the raw payload.
+    if (typeof m.text === "string" && isStoredPlaceholderText(m.text)) {
+      const placeholder = m.text;
+      let changed = false;
+      const projected = raw.map((p) => {
+        const fr = p.functionResponse!;
+        const resp = fr.response;
+        if (
+          resp &&
+          typeof resp === "object" &&
+          !Array.isArray(resp) &&
+          Object.keys(resp as Record<string, unknown>).length === 1 &&
+          (resp as Record<string, unknown>).output === placeholder
+        ) {
+          return p;
+        }
+        changed = true;
+        return {
+          ...p,
+          functionResponse: {
+            ...fr,
+            response: { output: placeholder },
+          },
+        };
+      });
+      return changed ? projected : raw;
+    }
+    return raw;
+  }
   return [
     {
       functionResponse: {

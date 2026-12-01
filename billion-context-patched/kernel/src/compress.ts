@@ -100,8 +100,19 @@ export interface Ports {
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
-   *  original plus the wire-safe injection pair (see ccr.ts). */
-  retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
+   *  original (or bounded slice) plus the wire-safe injection pair (see ccr.ts). */
+  retrieve(
+    store: MessageContentStore,
+    ref: string,
+    opts?: {
+      exportDir?: string;
+      inlineTokenLimit?: number;
+      lineStart?: number;
+      lineEnd?: number;
+      pattern?: string;
+      maxLines?: number;
+    },
+  ): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
   defaultNodes(): PipelineNode[];
   decompress(
@@ -1109,7 +1120,14 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function retrieve(
     store: MessageContentStore,
     ref: string,
-    opts?: { exportDir?: string; inlineTokenLimit?: number },
+    opts?: {
+      exportDir?: string;
+      inlineTokenLimit?: number;
+      lineStart?: number;
+      lineEnd?: number;
+      pattern?: string;
+      maxLines?: number;
+    },
   ): ApplyRetrieveResult {
     return applyRetrieve({ store, ref, ...opts });
   }

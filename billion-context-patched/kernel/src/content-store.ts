@@ -44,6 +44,12 @@ export interface StoredEntry {
   /** Call subject (command/path/query) frozen at arrival, if extractable —
    *  needed to re-project a byte-identical placeholder on raw retransmission. */
   command?: string;
+  /** Total line count of the original, frozen at arrival. */
+  lines?: number;
+  /** Deterministic structured preview body frozen at arrival (when previewMode="structured"). */
+  preview?: string;
+  /** Tier that produced the structured preview ("json"|"diff"|"code"|"log"|"prose"). */
+  previewTier?: "json" | "diff" | "code" | "log" | "prose";
 }
 
 export interface MessageContentStore {
@@ -63,6 +69,9 @@ export interface StoreSpec {
   tokens: number;
   head: string;
   command?: string;
+  lines?: number;
+  preview?: string;
+  previewTier?: "json" | "diff" | "code" | "log" | "prose";
 }
 
 export function createContentStore(): MessageContentStore {
@@ -92,6 +101,9 @@ export function storeOriginal(
   };
   if (spec.toolName !== undefined) entry.toolName = spec.toolName;
   if (spec.command !== undefined) entry.command = spec.command;
+  if (spec.lines !== undefined) entry.lines = spec.lines;
+  if (spec.preview !== undefined) entry.preview = spec.preview;
+  if (spec.previewTier !== undefined) entry.previewTier = spec.previewTier;
   const byHash =
     store.byHash[hash] === undefined
       ? { ...store.byHash, [hash]: spec.text }

@@ -288,6 +288,17 @@ export interface CcrConfig {
    *  the host-provided export dir (pointer rides the tool result). Default
    *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
   retrieveInlineTokens?: number;
+  /** Exempt error/failed tool results (non-zero exit, stack traces, test
+   *  failures, structured error JSON) from CCR placeholder replacement so
+   *  diagnostics remain immediately visible. Default false (opt-in). */
+  exemptErrors?: boolean;
+  /** Placeholder preview format: "head" (legacy single line) or "structured"
+   *  (deterministic tiered preview: json/diff/code/log/prose). Default "head". */
+  previewMode?: "head" | "structured";
+  /** Maximum characters for structured preview body. Default 600. */
+  maxPreviewChars?: number;
+  /** Maximum lines for structured preview body. Default 12. */
+  maxPreviewLines?: number;
 }
 
 export interface CompressionState {

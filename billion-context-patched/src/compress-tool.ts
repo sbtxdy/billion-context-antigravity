@@ -482,11 +482,15 @@ export const READ_ORIGINAL_IMAGE_TOOL_GOOGLE = { name: READ_ORIGINAL_IMAGE_TOOL_
 // serves one definition. Takes a single `ref` (the mNNNNN id printed in the
 // [acp-stored] placeholder). Read-only with respect to context: the fetched content
 // rides the ephemeral tool-result channel and consumes no message ref.
-const RETRIEVE_TOOL_DESCRIPTION = "Retrieve the full original text of a stored message by its id. Large tool results are replaced on the wire with a placeholder shaped like \"📦 [acp-stored #m00423 · shell output · 4,213 tok] `npm run build`\n   → acp_retrieve(\"m00423\") returns the full text\". Call this with that ref to read the complete original back into context. Very large originals are exported to a file instead of inline text — the result then carries the exported file's path; read that file with your file-read tool. Leaving the placeholder costs nothing; retrieving costs one call — fetch only when the detail matters to the current step.";
+const RETRIEVE_TOOL_DESCRIPTION = "Retrieve the full original text (or a targeted slice) of a stored message by its id. Large tool results are replaced on the wire with a placeholder shaped like \"📦 [acp-stored #m00423 · shell output · 4,213 tok] `npm run build`\n   → acp_retrieve(\"m00423\") returns the full text\". Call this with that ref to inspect the stored original. Optionally pass lineStart/lineEnd (1-based) and/or a regex pattern (with optional maxLines, default 200) to read only the needed lines inline without exporting the whole payload. Without slice parameters, very large originals are exported to a file instead — read that file with your file-read tool. Leaving the placeholder costs nothing; retrieving costs one call — fetch only when the detail matters to the current step.";
 const RETRIEVE_PARAM_SCHEMA = {
     type: "object" as const,
     properties: {
         ref: { type: "string", description: "The stored message id to retrieve (an mNNNNN ref from an [acp-stored] placeholder)." },
+        lineStart: { type: "integer", description: "Optional 1-based starting line for sliced inline retrieval." },
+        lineEnd: { type: "integer", description: "Optional 1-based inclusive ending line for sliced inline retrieval." },
+        pattern: { type: "string", description: "Optional regex pattern to filter matching lines (±1 line context, smart-case)." },
+        maxLines: { type: "integer", description: "Optional max lines to return in a sliced retrieval (default 200, max 500)." },
     },
     required: ["ref"],
 };

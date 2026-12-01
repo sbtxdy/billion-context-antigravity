@@ -19,6 +19,15 @@ import type {
   StoredEntry,
 } from "./content-store.js";
 import type { NodeIO, PipelineContext, PipelineNode } from "./pipeline.js";
+import {
+  buildStructuredPreview,
+  countLinesFast,
+  DEFAULT_MAX_PREVIEW_CHARS,
+  DEFAULT_MAX_PREVIEW_LINES,
+  detectErrorToolResult,
+  sliceStoredText,
+  type CcrPreviewTier,
+} from "./ccr-preview.js";
 import { join } from "node:path";
 
 /**
@@ -153,16 +162,44 @@ export interface StoredPlaceholderInput {
   head: string;
   command?: string;
   retrieveToolName: string;
+  lines?: number;
+  preview?: string;
+  previewTier?: CcrPreviewTier;
 }
 
-/** Deterministic two-line placeholder. No timestamps, no randomness — the
- *  same inputs always produce identical bytes (prefix-cache friendly). */
+const PREVIEW_LINE_PREFIX = "   │ ";
+
+/** Deterministic placeholder (2-line head shape by default, or multi-line
+ *  structured preview when `preview` is supplied). No timestamps, no
+ *  randomness — identical inputs always produce identical bytes. */
 export function buildStoredPlaceholder(input: StoredPlaceholderInput): string {
   const title = input.command ?? input.head;
   const titlePart = title ? ` \`${title}\`` : "";
-  return (
+  const header =
     `📦 ${STORED_PLACEHOLDER_MARKER} #${input.ref} · ${input.kind} · ` +
-    `${groupThousands(input.tokens)} tok]${titlePart}` +
+    `${groupThousands(input.tokens)} tok]${titlePart}`;
+  if (input.preview && input.preview.length > 0) {
+    const bodyLines: string[] = [];
+    if (input.previewTier || (input.lines !== undefined && input.lines > 0)) {
+      const meta: string[] = [];
+      if (input.previewTier) meta.push(`preview:${input.previewTier}`);
+      if (input.lines !== undefined && input.lines > 0) {
+        meta.push(`${groupThousands(input.lines)} lines`);
+      }
+      bodyLines.push(`${PREVIEW_LINE_PREFIX}[${meta.join(", ")}]`);
+    }
+    for (const line of input.preview.split("\n")) {
+      bodyLines.push(`${PREVIEW_LINE_PREFIX}${line}`);
+    }
+    return (
+      header +
+      "\n" +
+      bodyLines.join("\n") +
+      `\n   → ${input.retrieveToolName}("${input.ref}") returns the full text (or pass lineStart/lineEnd/pattern)`
+    );
+  }
+  return (
+    header +
     `\n   → ${input.retrieveToolName}("${input.ref}") returns the full text`
   );
 }
@@ -200,34 +237,42 @@ const PLACEHOLDER_LINE1_RE = new RegExp(
     ") · (.+?) · (0|[1-9]\\d{0,2}(?:,\\d{3})*) tok\\](?: `(.+)`)?$",
 );
 const PLACEHOLDER_LINE2_RE = new RegExp(
-  "^   → (.+?)\\(" + '"(' + CANONICAL_REF + ')"' + "\\) returns the full text$",
+  "^   → (.+?)\\(" +
+    '"(' +
+    CANONICAL_REF +
+    ')"' +
+    "\\) returns the full text(?: \\(or pass lineStart\\/lineEnd\\/pattern\\))?$",
 );
 
 /** Parse a WHOLE-BODY canonical CCR placeholder; null otherwise.
  *
- *  Accepts exactly the two-line structure emitted by buildStoredPlaceholder,
+ *  Accepts both the classic two-line structure and the structured-preview
+ *  multi-line structure (where every middle line starts with `"   │ "`),
  *  modulo one trusted leading render tag (hosts round-trip rendered output)
  *  and one optional trailing newline. Ordinary source, docs or logs that
  *  merely MENTION the marker — including embedded full placeholder examples
- *  with surrounding text — parse to null. The residual ambiguity is only user
- *  content byte-equal to a canonical placeholder, which no pure-text protocol
- *  can disambiguate (structured provenance is the long-term fix; deliberately
- *  out of scope here). Callers that know the message's own ref MUST compare
- *  `parsed.ref === ownRef` before trusting the result as an internal
- *  placeholder. */
+ *  with surrounding text — parse to null. Callers that know the message's
+ *  own ref MUST compare `parsed.ref === ownRef` before trusting the result
+ *  as an internal placeholder. */
 export function parseStoredPlaceholder(
   text: string,
 ): ParsedStoredPlaceholder | null {
   const body = stripLeadingTag(text);
   const trimmed = body.endsWith("\n") ? body.slice(0, -1) : body;
-  const nl = trimmed.indexOf("\n");
-  if (nl <= 0) return null;
-  const line1 = trimmed.slice(0, nl);
-  const line2 = trimmed.slice(nl + 1);
-  if (line2.includes("\n")) return null;
+  const lines = trimmed.split("\n");
+  if (lines.length < 2) return null;
+  const line1 = lines[0];
+  const lastLine = lines[lines.length - 1];
+  if (line1 === undefined || lastLine === undefined) return null;
+  if (lines.length > 2) {
+    for (let i = 1; i < lines.length - 1; i += 1) {
+      const mid = lines[i];
+      if (mid === undefined || !mid.startsWith(PREVIEW_LINE_PREFIX)) return null;
+    }
+  }
   const head = PLACEHOLDER_LINE1_RE.exec(line1);
   if (!head) return null;
-  const hint = PLACEHOLDER_LINE2_RE.exec(line2);
+  const hint = PLACEHOLDER_LINE2_RE.exec(lastLine);
   if (!hint) return null;
   const ref = head[1];
   const kind = head[2];
@@ -358,6 +403,9 @@ export function restoreStoredPlaceholderText(
     head: entry.head,
     command: entry.command ?? extractCommand(callArgsText, maxHeadChars),
     retrieveToolName,
+    lines: entry.lines,
+    preview: entry.preview,
+    previewTier: entry.previewTier,
   });
 }
 
@@ -374,14 +422,23 @@ export interface ApplyRetrieveInput {
    *  resolveCcrConfig(config).retrieveInlineTokens; defaults to
    *  RETRIEVE_INLINE_TOKENS_DEFAULT (4000). */
   inlineTokenLimit?: number;
+  /** Optional 1-based starting line for sliced retrieval. */
+  lineStart?: number;
+  /** Optional 1-based inclusive ending line for sliced retrieval. */
+  lineEnd?: number;
+  /** Optional regex pattern to filter matching lines (±1 line context). */
+  pattern?: string;
+  /** Maximum lines returned in a sliced retrieval (default 200, max 500). */
+  maxLines?: number;
 }
 
 export type ApplyRetrieveResult =
   | {
       ok: true;
-      /** The original bytes (identical to export.text when exported). */
+      /** The original bytes (identical to export.text when exported), or the
+       *  sliced lines when lineStart/lineEnd/pattern was requested. */
       text: string;
-      /** The complete acp_retrieve tool result: the framed original
+      /** The complete acp_retrieve tool result: the framed original/slice
        *  (inline) or a pointer to the exported file. Untrusted-data framing
        *  either way. */
       toolResultText: string;
@@ -390,7 +447,43 @@ export type ApplyRetrieveResult =
        *  write this file before sending the tool result. */
       export?: RetrievalExport;
     }
-  | { ok: false; reason: "not-found"; toolResultText: string };
+  | {
+      ok: false;
+      reason: "not-found" | "invalid-slice";
+      toolResultText: string;
+    };
+
+function sanitizePatternForHeader(pattern: string): string {
+  const cleaned = pattern
+    .replace(/[\r\n\x00-\x1f\x7f]/g, " ")
+    .replace(/[<>]/g, "_")
+    .trim();
+  return cleaned.length > 80 ? cleaned.slice(0, 79) + "…" : cleaned;
+}
+
+function frameRetrievedSlice(
+  ref: string,
+  entry: StoredEntry,
+  slice: ReturnType<typeof sliceStoredText>,
+  pattern: string | undefined,
+): string {
+  const safePat = pattern ? sanitizePatternForHeader(pattern) : undefined;
+  if (slice.outOfRange) {
+    return `[acp-retrieved #${ref} · ${entry.kind} · out of range: lineStart=${slice.lineStart} exceeds ${groupThousands(slice.totalLines)} lines] ${RETRIEVED_DATA_NOTICE}`;
+  }
+  if (safePat && slice.matchedLines === 0) {
+    return `[acp-retrieved #${ref} · ${entry.kind} · 0 matches for /${safePat}/ in lines ${slice.lineStart}-${slice.lineEnd} of ${groupThousands(slice.totalLines)}] ${RETRIEVED_DATA_NOTICE}`;
+  }
+  const safeBody = slice.text.replace(RETRIEVED_CLOSE_TAG_RE, "\\/acp-retrieved>");
+  const patternNote = safePat
+    ? ` · ${groupThousands(slice.matchedLines)} match(es) for /${safePat}/`
+    : "";
+  const truncNote = slice.truncated
+    ? ` · truncated (pass lineStart=${slice.lineEnd + 1} for next page)`
+    : "";
+  const header = `[acp-retrieved #${ref} · ${entry.kind} · lines ${slice.lineStart}-${slice.lineEnd} of ${groupThousands(slice.totalLines)}${patternNote}${truncNote}] ${RETRIEVED_DATA_NOTICE}`;
+  return `${header}\n<acp-retrieved ref="${ref}" lines="${slice.lineStart}-${slice.lineEnd}">\n${safeBody}\n</acp-retrieved>`;
+}
 
 /** Kernel primitive behind acp_retrieve: resolve a ref to the tool result
  *  that returns its stored original. Retrieval is a plain tool call — the
@@ -398,8 +491,8 @@ export type ApplyRetrieveResult =
  *  exactly where the content came from), never as a host-synthesized system
  *  or user message. Originals at or above the inline threshold are exported
  *  to a file and pointed to, so retrieval never re-inflates the conversation
- *  by more than the pointer. Hallucinated refs → not-found (cost: one tool
- *  call, by design). */
+ *  by more than the pointer. When lineStart/lineEnd/pattern are passed,
+ *  returns a bounded inline slice without exporting the entire payload. */
 export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
   const ref = input.ref.trim();
   const found: RetrieveResult = retrieveByRef(input.store, ref);
@@ -411,6 +504,33 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
     };
   }
   const limit = input.inlineTokenLimit ?? RETRIEVE_INLINE_TOKENS_DEFAULT;
+  const hasSlice =
+    input.lineStart !== undefined ||
+    input.lineEnd !== undefined ||
+    (input.pattern !== undefined && input.pattern.length > 0);
+  if (hasSlice) {
+    const maxSliceChars = Math.max(8_000, limit * 4);
+    const sliced = sliceStoredText(found.text, {
+      lineStart: input.lineStart,
+      lineEnd: input.lineEnd,
+      pattern: input.pattern,
+      maxLines: input.maxLines,
+      maxChars: maxSliceChars,
+    });
+    if (sliced.error) {
+      return {
+        ok: false,
+        reason: "invalid-slice",
+        toolResultText: `retrieve ${ref}: ${sliced.error}`,
+      };
+    }
+    return {
+      ok: true,
+      text: sliced.text,
+      toolResultText: frameRetrievedSlice(ref, found.entry, sliced, input.pattern),
+      entry: found.entry,
+    };
+  }
   if (input.exportDir !== undefined && found.entry.tokens >= limit) {
     const path = join(input.exportDir, `${ref}.txt`);
     return {
@@ -530,11 +650,27 @@ export function storeLargeResults(
     const tokens = input.countTokens(text);
     if (tokens < cfg.minToolTokens) return message;
     const kind = classifyKind(toolName);
+    if (
+      cfg.exemptErrors === true &&
+      detectErrorToolResult(text, toolName, kind).isError
+    ) {
+      return message;
+    }
     const head = normalizeHead(text, cfg.maxHeadChars);
     const command = extractCommand(
       callById.get(message.toolCallId)?.text,
       cfg.maxHeadChars,
     );
+    const useStructured = cfg.previewMode === "structured";
+    const structured = useStructured
+      ? buildStructuredPreview(text, {
+          toolName,
+          kind,
+          maxChars: cfg.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS,
+          maxLines: cfg.maxPreviewLines ?? DEFAULT_MAX_PREVIEW_LINES,
+        })
+      : undefined;
+    const lines = structured ? structured.totalLines : countLinesFast(text);
     current = storeOriginal(current, {
       ref,
       rawId: message.id,
@@ -544,6 +680,10 @@ export function storeLargeResults(
       tokens,
       head,
       command,
+      lines,
+      ...(structured
+        ? { preview: structured.preview, previewTier: structured.tier }
+        : {}),
     });
     storedCount += 1;
     return {
@@ -555,6 +695,13 @@ export function storeLargeResults(
         head,
         command,
         retrieveToolName: cfg.toolName,
+        ...(structured
+          ? {
+              lines: structured.totalLines,
+              preview: structured.preview,
+              previewTier: structured.tier,
+            }
+          : {}),
       }),
     };
   });

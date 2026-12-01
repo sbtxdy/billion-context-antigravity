@@ -185,6 +185,27 @@ export function validateConfig(config: Config): string[] {
     ) {
       errors.push("ccr.maxHeadChars must be >= 0");
     }
+    if (
+      config.ccr.previewMode !== undefined &&
+      config.ccr.previewMode !== "head" &&
+      config.ccr.previewMode !== "structured"
+    ) {
+      errors.push('ccr.previewMode must be "head" or "structured"');
+    }
+    if (
+      config.ccr.maxPreviewChars !== undefined &&
+      (!Number.isFinite(config.ccr.maxPreviewChars) ||
+        config.ccr.maxPreviewChars < 40)
+    ) {
+      errors.push("ccr.maxPreviewChars must be >= 40");
+    }
+    if (
+      config.ccr.maxPreviewLines !== undefined &&
+      (!Number.isFinite(config.ccr.maxPreviewLines) ||
+        config.ccr.maxPreviewLines < 1)
+    ) {
+      errors.push("ccr.maxPreviewLines must be >= 1");
+    }
   }
   return errors;
 }

@@ -161,6 +161,10 @@ export function adoptContentStore(session: Session, store: MessageContentStore):
             kind: entry.kind,
             tokens: entry.tokens,
             head: entry.head,
+            command: entry.command,
+            lines: entry.lines,
+            preview: entry.preview,
+            previewTier: entry.previewTier,
             retrieveToolName: retrieveToolName(session),
         });
         saved += Math.max(0, entry.chars - Buffer.byteLength(placeholder, "utf8"));
@@ -189,13 +193,32 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : null;
 }
 
+export function parseRetrieveSliceArgs(args: Record<string, unknown>): {
+    lineStart?: number;
+    lineEnd?: number;
+    pattern?: string;
+    maxLines?: number;
+} {
+    const lineStart = typeof args.lineStart === "number" && Number.isFinite(args.lineStart) ? args.lineStart : undefined;
+    const lineEnd = typeof args.lineEnd === "number" && Number.isFinite(args.lineEnd) ? args.lineEnd : undefined;
+    const pattern = typeof args.pattern === "string" && args.pattern.length > 0 ? args.pattern : undefined;
+    const maxLines = typeof args.maxLines === "number" && Number.isFinite(args.maxLines) ? args.maxLines : undefined;
+    return {
+        ...(lineStart !== undefined ? { lineStart } : {}),
+        ...(lineEnd !== undefined ? { lineEnd } : {}),
+        ...(pattern !== undefined ? { pattern } : {}),
+        ...(maxLines !== undefined ? { maxLines } : {}),
+    };
+}
+
 /** Execute a retrieve-tool call against the kernel store: resolve the ref,
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
  *  never as a host-synthesized system message). Originals at or above the
  *  inline threshold are exported to <stateDir>/retrieve/<ref>.txt and the
  *  tool result carries a file pointer the model reads with its file tool.
- *  A hallucinated ref costs one tool call by design. */
+ *  When slice parameters (lineStart/lineEnd/pattern) are given, returns a
+ *  bounded inline slice directly. A hallucinated ref costs one tool call. */
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const rawRef = args.ref;
@@ -204,7 +227,13 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir() });
+    const sliceArgs = parseRetrieveSliceArgs(args);
+    const result = applyRetrieve({
+        store: contentStoreOf(session),
+        ref,
+        exportDir: retrievalExportDir(),
+        ...sliceArgs,
+    });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);

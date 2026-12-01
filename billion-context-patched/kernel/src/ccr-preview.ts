@@ -1,0 +1,922 @@
+/**
+ * Deterministic structured previews, error-result exemption detection, and
+ * bounded line/pattern slicing for CCR (Content-Addressed Compression &
+ * Retrieval).
+ *
+ * Strictly byte-deterministic: never reads wall-clock time or randomness so
+ * Prompt Cache prefixes remain stable across turns and replays.
+ */
+
+export type CcrPreviewTier = "json" | "diff" | "code" | "log" | "prose";
+
+export interface ErrorDetectionResult {
+  isError: boolean;
+  reason?: string;
+}
+
+export interface StructuredPreviewOptions {
+  toolName?: string;
+  kind?: string;
+  maxChars?: number;
+  maxLines?: number;
+}
+
+export interface StructuredPreviewResult {
+  preview: string;
+  tier: CcrPreviewTier;
+  totalLines: number;
+  truncated: boolean;
+}
+
+export interface SliceStoredTextOptions {
+  lineStart?: number;
+  lineEnd?: number;
+  pattern?: string;
+  maxLines?: number;
+  /** Optional character budget enforced while assembling lines so lineEnd
+   *  always reflects the last emitted line (exact pagination without skips). */
+  maxChars?: number;
+}
+
+export interface SliceStoredTextResult {
+  text: string;
+  totalLines: number;
+  matchedLines: number;
+  lineStart: number;
+  lineEnd: number;
+  truncated: boolean;
+  /** True when requested lineStart exceeds totalLines. */
+  outOfRange?: boolean;
+  error?: string;
+}
+
+/** Fixed scan caps to guarantee O(1) bounded work with byte determinism. */
+export const MAX_PREVIEW_SCAN_CHARS = 131_072;
+export const MAX_PREVIEW_SCAN_LINES = 4_000;
+export const DEFAULT_MAX_PREVIEW_CHARS = 600;
+export const DEFAULT_MAX_PREVIEW_LINES = 12;
+export const DEFAULT_SLICE_MAX_LINES = 200;
+export const HARD_SLICE_MAX_LINES = 500;
+const MAX_PATTERN_LENGTH = 256;
+
+const FILE_READ_TOOL_RE =
+  /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file)$/i;
+
+const LEADING_ERROR_RE =
+  /^(?:Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError|FAIL|FAILED|FATAL|PANIC|Exception|Traceback \(most recent call last\)|error\[E\d+\]|npm ERR!|ERR!|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ECONNREFUSED|ETIMEDOUT|Command failed|exit status [1-9]\d*|Exit code:?\s*[1-9]\d*)(?:\b|:|\s)/i;
+
+const NONZERO_EXIT_RE =
+  /(?:^|\n)\s*(?:exit(?:ed with)?\s+(?:code|status)|process exited with code|command exited with non-zero status|return\s*code)\s*[:=]?\s*[1-9]\d*\b/i;
+
+const BODY_ERROR_LINE_RE =
+  /(?:^|\n)(?:\s*(?:FAIL\s+|✖\s+|not ok \d+\b|error\[E\d+\]:|test result: FAILED\.|thread '[^']+' panicked at |Traceback \(most recent call last\):|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|UnhandledPromiseRejection|AssertionError\b|npm ERR!)|[^\n]*(?:\berror TS\d+:|:\s*error\[E\d+\]:|\b[1-9]\d*\s+failed\b))/;
+
+const HIGH_SIGNAL_LOG_LINE_RE =
+  /(?:\b(?:ERROR|WARN(?:ING)?|FAIL(?:ED)?|FATAL|PANIC|PASS(?:ED)?|SUMMARY|TOTAL|TESTS?|PASSED|SKIPPED|EXIT(?:ED)?\s+(?:CODE|STATUS))\b|error(?:\[E\d+\]|\s+TS\d+):|^\s*(?:not ok \d+|ok \d+|✓|✔|✗|✖|--- (?:FAIL|PASS):))/i;
+
+const CODE_SYMBOL_LINE_RE =
+  /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+\w+|class\s+\w+|interface\s+\w+|type\s+\w+\s*=|enum\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\(|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+\w+|(?:async\s+)?def\s+\w+|func\s+(?:\([^)]+\)\s*)?\w+|module\.exports\b)/;
+
+const LINE_NUMBER_PREFIX_RE = /^\s*\d+[:|\t]/;
+const LARGE_JSON_HEAD_ERROR_RE =
+  /"(?:isError|is_error)"\s*:\s*true\b|"ok"\s*:\s*false\b|"(?:exitCode|exit_code)"\s*:\s*[1-9]\d*\b/;
+
+/** UTF-16 surrogate-safe string slice: never splits a high/low surrogate pair. */
+function safeSlice(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Static linear-time check rejecting regex constructs prone to catastrophic
+ * backtracking (nested quantifiers on groups, backreferences).
+ */
+function isUnsafeRegexPattern(pattern: string): boolean {
+  let inClass = false;
+  let escaped = false;
+  // Stack tracks whether each open group '(' contains an inner quantifier or alternation.
+  const groupHasQuantifier: boolean[] = [];
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      // Backreferences (\1..\9) can force exponential backtracking.
+      if (!inClass && ch >= "1" && ch <= "9") return true;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupHasQuantifier.push(false);
+      continue;
+    }
+    if (ch === ")") {
+      const innerHadQuant = groupHasQuantifier.pop() ?? false;
+      const next = pattern[i + 1];
+      const followedByQuant =
+        next === "+" || next === "*" || next === "?" || next === "{";
+      if (followedByQuant && innerHadQuant) return true;
+      if (followedByQuant && groupHasQuantifier.length > 0) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      if (groupHasQuantifier.length > 0) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+      // Reject adjacent stacked quantifiers like a++ / a** (except lazy *?, +?, {n}?)
+      const next = pattern[i + 1];
+      if ((ch === "+" || ch === "*") && (next === "+" || next === "*" || next === "{")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function testLineSafe(re: RegExp, line: string): boolean {
+  if (line.length <= 8_192) return re.test(line);
+  // Windowed scan for huge single lines (e.g. minified JSON) to bound CPU.
+  const step = 4_096;
+  const overlap = 256;
+  for (let offset = 0; offset < line.length; offset += step) {
+    if (re.test(line.slice(offset, offset + step + overlap))) return true;
+  }
+  return false;
+}
+
+export function countLinesFast(text: string): number {
+  if (text.length === 0) return 0;
+  let lines = 1;
+  let idx = text.indexOf("\n");
+  while (idx !== -1) {
+    lines++;
+    idx = text.indexOf("\n", idx + 1);
+  }
+  return lines;
+}
+
+function isFileReadTool(toolName?: string, kind?: string): boolean {
+  if (kind === "file read") return true;
+  if (!toolName) return false;
+  const bare = toolName.split(/[./:]/).pop() ?? toolName;
+  return FILE_READ_TOOL_RE.test(bare);
+}
+
+function detectJsonErrorObject(trimmed: string): string | undefined {
+  if (!trimmed.startsWith("{")) return undefined;
+  if (trimmed.length > MAX_PREVIEW_SCAN_CHARS) {
+    // Fallback head scan for very large single-line error JSON payloads (>128KB)
+    const head = trimmed.slice(0, 4096);
+    return LARGE_JSON_HEAD_ERROR_RE.test(head) ? "json-head-error" : undefined;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const rec = parsed as Record<string, unknown>;
+    if (rec.isError === true || rec.is_error === true) return "json-isError";
+    if (rec.ok === false) return "json-ok-false";
+    if (
+      rec.ok !== true &&
+      typeof rec.error === "string" &&
+      rec.error.trim().length > 0
+    ) {
+      return "json-error-string";
+    }
+    if (
+      rec.ok !== true &&
+      rec.error !== null &&
+      typeof rec.error === "object"
+    ) {
+      return "json-error-object";
+    }
+    if (
+      typeof rec.exitCode === "number" &&
+      Number.isFinite(rec.exitCode) &&
+      rec.exitCode !== 0
+    ) {
+      return "json-nonzero-exit";
+    }
+    if (
+      typeof rec.exit_code === "number" &&
+      Number.isFinite(rec.exit_code) &&
+      rec.exit_code !== 0
+    ) {
+      return "json-nonzero-exit";
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Determine whether a tool result carries failure/error diagnostics that
+ * should remain verbatim in context rather than being folded into a CCR
+ * placeholder. Guards against false positives on source-file reads whose
+ * contents merely reference error classes or error strings.
+ */
+export function detectErrorToolResult(
+  text: string,
+  toolName?: string,
+  kind?: string,
+): ErrorDetectionResult {
+  const trimmedHead = text.slice(0, 4096).trimStart();
+  if (trimmedHead.length === 0) return { isError: false };
+
+  const jsonReason = detectJsonErrorObject(text.trim());
+  if (jsonReason) return { isError: true, reason: jsonReason };
+
+  const head400 = trimmedHead.slice(0, 400);
+  if (LEADING_ERROR_RE.test(head400)) {
+    return { isError: true, reason: "leading-error" };
+  }
+
+  // Pure file-read tools often read source code containing "TypeError",
+  // "Traceback", or test assertions; only exempt them on leading errors or
+  // structured error payloads above.
+  if (isFileReadTool(toolName, kind)) {
+    return { isError: false };
+  }
+
+  const headSlice = text.slice(0, 16_384);
+  const tailSlice =
+    text.length > 16_384 ? text.slice(Math.max(16_384, text.length - 16_384)) : "";
+
+  if (NONZERO_EXIT_RE.test(headSlice) || (tailSlice && NONZERO_EXIT_RE.test(tailSlice))) {
+    return { isError: true, reason: "nonzero-exit" };
+  }
+  if (
+    BODY_ERROR_LINE_RE.test(headSlice) ||
+    (tailSlice && BODY_ERROR_LINE_RE.test(tailSlice))
+  ) {
+    return { isError: true, reason: "body-error-signal" };
+  }
+
+  return { isError: false };
+}
+
+function sanitizePreviewLine(line: string, maxLineChars = 140): string {
+  // Strip control characters except tab, collapse placeholder marker if present.
+  let cleaned = line
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
+    .replace(/\t/g, "  ")
+    .trimEnd();
+  if (cleaned.includes("[acp-stored #")) {
+    cleaned = cleaned.replace(/\[acp-stored #/g, "[stored #");
+  }
+  if (cleaned.length > maxLineChars) {
+    return safeSlice(cleaned, Math.max(1, maxLineChars - 1)).trimEnd() + "…";
+  }
+  return cleaned;
+}
+
+function finalizePreview(
+  rawLines: string[],
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } {
+  const out: string[] = [];
+  let chars = 0;
+  let truncated = false;
+  const effectiveMaxLines = Math.max(1, maxLines);
+  const effectiveMaxChars = Math.max(40, maxChars);
+
+  for (const raw of rawLines) {
+    if (out.length >= effectiveMaxLines) {
+      truncated = true;
+      break;
+    }
+    const line = sanitizePreviewLine(raw);
+    if (line.length === 0 && out.length === 0) continue;
+    const sep = out.length > 0 ? 1 : 0;
+    const remaining = effectiveMaxChars - chars - sep;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    if (line.length <= remaining) {
+      out.push(line);
+      chars += sep + line.length;
+    } else {
+      if (remaining >= 8) {
+        out.push(safeSlice(line, remaining - 1).trimEnd() + "…");
+        chars += sep + remaining;
+      }
+      truncated = true;
+      break;
+    }
+  }
+
+  return { preview: out.join("\n"), truncated };
+}
+
+function summarizeJsonValue(val: unknown): string {
+  if (val === null) return "null";
+  if (Array.isArray(val)) return `array[${val.length}]`;
+  switch (typeof val) {
+    case "string": {
+      const compact = val.replace(/\s+/g, " ").trim();
+      return compact.length > 48
+        ? JSON.stringify(safeSlice(compact, 47) + "…")
+        : JSON.stringify(compact);
+    }
+    case "number":
+    case "boolean":
+      return String(val);
+    case "object": {
+      const keys = Object.keys(val as Record<string, unknown>);
+      const sample = keys.slice(0, 4).join(", ");
+      return `{${sample}${keys.length > 4 ? `, +${keys.length - 4}` : ""}}`;
+    }
+    default:
+      return typeof val;
+  }
+}
+
+function tryBuildJsonPreview(
+  text: string,
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } | undefined {
+  const trimmed = text.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_PREVIEW_SCAN_CHARS ||
+    (trimmed[0] !== "{" && trimmed[0] !== "[")
+  ) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+
+  const lines: string[] = [];
+  if (Array.isArray(parsed)) {
+    lines.push(`JSON array (${parsed.length} items)`);
+    const sampleCount = Math.min(parsed.length, Math.max(1, maxLines - 2));
+    for (let i = 0; i < sampleCount; i++) {
+      lines.push(`[${i}]: ${summarizeJsonValue(parsed[i])}`);
+    }
+    if (parsed.length > sampleCount) {
+      lines.push(`... (+${parsed.length - sampleCount} more items)`);
+    }
+  } else if (parsed && typeof parsed === "object") {
+    const rec = parsed as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    const listed = keys.slice(0, 12).join(", ");
+    lines.push(
+      `JSON object (${keys.length} keys): ${listed}${keys.length > 12 ? `, +${keys.length - 12} more` : ""}`,
+    );
+    const priorityKeys = [
+      "status",
+      "ok",
+      "error",
+      "message",
+      "count",
+      "total",
+      "name",
+      "id",
+      "type",
+      "items",
+      "results",
+      "data",
+      "files",
+    ];
+    const orderedKeys = [
+      ...priorityKeys.filter((k) => k in rec),
+      ...keys.filter((k) => !priorityKeys.includes(k)),
+    ];
+    for (const k of orderedKeys.slice(0, Math.max(1, maxLines - 1))) {
+      lines.push(`${k}: ${summarizeJsonValue(rec[k])}`);
+    }
+  } else {
+    lines.push(`JSON ${typeof parsed}: ${summarizeJsonValue(parsed)}`);
+  }
+
+  return finalizePreview(lines, maxLines, maxChars);
+}
+
+function splitBoundedLines(text: string): {
+  lines: string[];
+  scanTruncated: boolean;
+} {
+  const slice =
+    text.length > MAX_PREVIEW_SCAN_CHARS
+      ? text.slice(0, MAX_PREVIEW_SCAN_CHARS)
+      : text;
+  const split = slice.split(/\r?\n/);
+  if (split.length > MAX_PREVIEW_SCAN_LINES) {
+    return {
+      lines: split.slice(0, MAX_PREVIEW_SCAN_LINES),
+      scanTruncated: true,
+    };
+  }
+  return {
+    lines: split,
+    scanTruncated: text.length > MAX_PREVIEW_SCAN_CHARS,
+  };
+}
+
+function tryBuildDiffPreview(
+  lines: string[],
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } | undefined {
+  let hasDiffGit = false;
+  let hasMinusHeader = false;
+  let hasPlusHeader = false;
+  let hasHunk = false;
+  const files: string[] = [];
+  const hunks: string[] = [];
+  let added = 0;
+  let removed = 0;
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      hasDiffGit = true;
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (m && m[2] && files.length < 10) files.push(m[2]);
+    } else if (line.startsWith("--- ")) {
+      hasMinusHeader = true;
+    } else if (line.startsWith("+++ ")) {
+      hasPlusHeader = true;
+      if (!hasDiffGit && files.length < 10) {
+        files.push(line.slice(4).replace(/^b\//, "").trim());
+      }
+    } else if (line.startsWith("@@ ")) {
+      hasHunk = true;
+      if (hunks.length < 4) hunks.push(line);
+    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+      added++;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      removed++;
+    }
+  }
+
+  if (!hasDiffGit && !(hasMinusHeader && hasPlusHeader && hasHunk)) {
+    return undefined;
+  }
+
+  const out: string[] = [
+    `Diff: ${files.length > 0 ? `${files.length} file(s)` : "patch"}, +${added}/-${removed} lines`,
+  ];
+  for (const f of files.slice(0, Math.max(1, maxLines - 3))) {
+    out.push(`file: ${f}`);
+  }
+  for (const h of hunks) {
+    if (out.length >= maxLines) break;
+    out.push(h);
+  }
+  return finalizePreview(out, maxLines, maxChars);
+}
+
+function looksLikeCode(lines: string[], toolName?: string, kind?: string): boolean {
+  if (isFileReadTool(toolName, kind)) return true;
+  const sample = lines.slice(0, 40);
+  if (sample.length === 0) return false;
+  let codeSignals = 0;
+  for (const l of sample) {
+    if (
+      LINE_NUMBER_PREFIX_RE.test(l) ||
+      CODE_SYMBOL_LINE_RE.test(l) ||
+      /^\s*(?:import |from .+ import |package |#include |use |using )/.test(l)
+    ) {
+      codeSignals++;
+    }
+  }
+  return codeSignals >= 3;
+}
+
+function buildCodePreview(
+  lines: string[],
+  totalLines: number,
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } {
+  const symbols: string[] = [];
+  for (let i = 0; i < lines.length && symbols.length < 8; i++) {
+    const raw = lines[i] ?? "";
+    const stripped = raw.replace(LINE_NUMBER_PREFIX_RE, "");
+    if (CODE_SYMBOL_LINE_RE.test(stripped)) {
+      symbols.push(`L${i + 1}: ${stripped.trim()}`);
+    }
+  }
+
+  const out: string[] = [];
+  const firstSym = symbols[0];
+  if (firstSym !== undefined) {
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0);
+    if (firstNonEmpty && !firstSym.includes(firstNonEmpty.trim().slice(0, 24))) {
+      out.push(`head: ${firstNonEmpty.trim()}`);
+    }
+    out.push(`symbols (${symbols.length}+ in ${totalLines} lines):`);
+    out.push(...symbols);
+  } else {
+    const headCount = Math.max(2, Math.floor((maxLines - 1) * 0.6));
+    const tailCount = Math.max(1, maxLines - headCount - 1);
+    const nonEmptyHead = lines.slice(0, headCount);
+    out.push(...nonEmptyHead);
+    if (lines.length > headCount + tailCount) {
+      out.push(`... (${totalLines - headCount - tailCount} lines omitted) ...`);
+      out.push(...lines.slice(lines.length - tailCount));
+    } else if (lines.length > headCount) {
+      out.push(...lines.slice(headCount));
+    }
+  }
+
+  return finalizePreview(out, maxLines, maxChars);
+}
+
+function looksLikeLog(lines: string[], kind?: string): boolean {
+  if (kind === "shell output" || kind === "search results") return true;
+  let hits = 0;
+  const sample = lines.slice(0, 60);
+  for (const l of sample) {
+    if (
+      HIGH_SIGNAL_LOG_LINE_RE.test(l) ||
+      /^\s*(?:\[\d|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}|[\w./\\-]+:\d+:)/.test(l)
+    ) {
+      hits++;
+    }
+  }
+  return hits >= 2;
+}
+
+function buildLogPreview(
+  text: string,
+  headLines: string[],
+  totalLines: number,
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } {
+  const tailText =
+    text.length > MAX_PREVIEW_SCAN_CHARS
+      ? text.slice(text.length - 16_384)
+      : "";
+  const tailLines = tailText
+    ? tailText.split(/\r?\n/).filter((l) => l.trim().length > 0)
+    : headLines.filter((l) => l.trim().length > 0);
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (line: string) => {
+    const norm = line.trim();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(line);
+  };
+
+  // Keep up to 2 leading lines
+  for (const l of headLines) {
+    if (out.length >= 2) break;
+    if (l.trim().length > 0) pushUnique(l);
+  }
+
+  // Keep high-signal lines from head and tail
+  const signalCap = Math.max(2, Math.floor(maxLines / 2));
+  let signals = 0;
+  for (const l of headLines) {
+    if (signals >= signalCap) break;
+    if (HIGH_SIGNAL_LOG_LINE_RE.test(l)) {
+      const before = out.length;
+      pushUnique(l);
+      if (out.length > before) signals++;
+    }
+  }
+
+  // Keep final 3 non-empty tail lines (often test summary / final status)
+  const tailBudget = Math.max(2, maxLines - out.length - 1);
+  const tailSlice = tailLines.slice(-tailBudget);
+  const freshTail = tailSlice.filter((l) => !seen.has(l.trim()));
+  if (freshTail.length > 0 && totalLines > out.length + freshTail.length) {
+    out.push(`... (${totalLines} lines total) ...`);
+  }
+  for (const l of freshTail) {
+    pushUnique(l);
+  }
+
+  return finalizePreview(out, maxLines, maxChars);
+}
+
+function buildProsePreview(
+  lines: string[],
+  totalLines: number,
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } {
+  const headings: string[] = [];
+  for (const l of lines) {
+    if (/^#{1,3}\s+\S/.test(l)) {
+      headings.push(l.trim());
+      if (headings.length >= 5) break;
+    }
+  }
+
+  const out: string[] = [];
+  if (headings.length >= 2) {
+    out.push(...headings);
+    const firstBody = lines.find(
+      (l) => l.trim().length > 0 && !/^#{1,6}\s/.test(l),
+    );
+    if (firstBody) out.push(firstBody.trim());
+  } else {
+    const nonEmpty = lines.filter((l) => l.trim().length > 0);
+    const headCount = Math.max(2, Math.ceil((maxLines - 1) / 2));
+    const tailCount = Math.max(1, maxLines - headCount - 1);
+    if (nonEmpty.length <= maxLines) {
+      out.push(...nonEmpty);
+    } else {
+      out.push(...nonEmpty.slice(0, headCount));
+      out.push(`... (${totalLines} lines total) ...`);
+      out.push(...nonEmpty.slice(-tailCount));
+    }
+  }
+
+  return finalizePreview(out, maxLines, maxChars);
+}
+
+/**
+ * Build a deterministic, tiered structured preview for a stored tool result.
+ * Priority: json → diff → code → log → prose.
+ */
+export function buildStructuredPreview(
+  text: string,
+  options: StructuredPreviewOptions = {},
+): StructuredPreviewResult {
+  const maxChars = options.maxChars ?? DEFAULT_MAX_PREVIEW_CHARS;
+  const maxLines = options.maxLines ?? DEFAULT_MAX_PREVIEW_LINES;
+  const totalLines = countLinesFast(text);
+
+  const jsonRes = tryBuildJsonPreview(text, maxLines, maxChars);
+  if (jsonRes) {
+    return {
+      preview: jsonRes.preview,
+      tier: "json",
+      totalLines,
+      truncated: jsonRes.truncated,
+    };
+  }
+
+  const { lines, scanTruncated } = splitBoundedLines(text);
+
+  const diffRes = tryBuildDiffPreview(lines, maxLines, maxChars);
+  if (diffRes) {
+    return {
+      preview: diffRes.preview,
+      tier: "diff",
+      totalLines,
+      truncated: diffRes.truncated || scanTruncated,
+    };
+  }
+
+  if (looksLikeCode(lines, options.toolName, options.kind)) {
+    const codeRes = buildCodePreview(lines, totalLines, maxLines, maxChars);
+    return {
+      preview: codeRes.preview,
+      tier: "code",
+      totalLines,
+      truncated: codeRes.truncated || scanTruncated || totalLines > maxLines,
+    };
+  }
+
+  if (looksLikeLog(lines, options.kind)) {
+    const logRes = buildLogPreview(text, lines, totalLines, maxLines, maxChars);
+    return {
+      preview: logRes.preview,
+      tier: "log",
+      totalLines,
+      truncated: logRes.truncated || scanTruncated || totalLines > maxLines,
+    };
+  }
+
+  const proseRes = buildProsePreview(lines, totalLines, maxLines, maxChars);
+  return {
+    preview: proseRes.preview,
+    tier: "prose",
+    totalLines,
+    truncated: proseRes.truncated || scanTruncated || totalLines > maxLines,
+  };
+}
+
+/**
+ * Slice a stored text by 1-based line range and/or regex pattern without
+ * returning the entire payload into model context.
+ */
+export function sliceStoredText(
+  text: string,
+  options: SliceStoredTextOptions,
+): SliceStoredTextResult {
+  const allLines = text.length === 0 ? [] : text.split(/\r?\n/);
+  const totalLines = allLines.length;
+  const rawMax =
+    typeof options.maxLines === "number" && Number.isFinite(options.maxLines)
+      ? Math.floor(options.maxLines)
+      : DEFAULT_SLICE_MAX_LINES;
+  const maxLines = Math.min(HARD_SLICE_MAX_LINES, Math.max(1, rawMax));
+
+  if (totalLines === 0) {
+    return {
+      text: "",
+      totalLines: 0,
+      matchedLines: 0,
+      lineStart: 1,
+      lineEnd: 0,
+      truncated: false,
+    };
+  }
+
+  const rawStart =
+    typeof options.lineStart === "number" && Number.isFinite(options.lineStart)
+      ? Math.max(1, Math.floor(options.lineStart))
+      : 1;
+  if (rawStart > totalLines) {
+    return {
+      text: "",
+      totalLines,
+      matchedLines: 0,
+      lineStart: rawStart,
+      lineEnd: totalLines,
+      truncated: false,
+      outOfRange: true,
+    };
+  }
+  const start = rawStart;
+  const requestedEnd =
+    typeof options.lineEnd === "number" && Number.isFinite(options.lineEnd)
+      ? Math.min(totalLines, Math.max(start, Math.floor(options.lineEnd)))
+      : totalLines;
+  const maxChars =
+    typeof options.maxChars === "number" &&
+    Number.isFinite(options.maxChars) &&
+    options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : Number.POSITIVE_INFINITY;
+
+  if (options.pattern !== undefined && options.pattern.length > 0) {
+    if (options.pattern.length > MAX_PATTERN_LENGTH) {
+      return {
+        text: "",
+        totalLines,
+        matchedLines: 0,
+        lineStart: start,
+        lineEnd: requestedEnd,
+        truncated: false,
+        error: `pattern exceeds ${MAX_PATTERN_LENGTH} characters`,
+      };
+    }
+    if (isUnsafeRegexPattern(options.pattern)) {
+      return {
+        text: "",
+        totalLines,
+        matchedLines: 0,
+        lineStart: start,
+        lineEnd: requestedEnd,
+        truncated: false,
+        error:
+          "unsafe regex pattern (nested quantifiers or backreferences are not allowed)",
+      };
+    }
+    const flags = /[A-Z]/.test(options.pattern) ? "" : "i";
+    let re: RegExp;
+    try {
+      re = new RegExp(options.pattern, flags);
+    } catch (err) {
+      return {
+        text: "",
+        totalLines,
+        matchedLines: 0,
+        lineStart: start,
+        lineEnd: requestedEnd,
+        truncated: false,
+        error: `invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const matchIndices: number[] = [];
+    for (let i = start - 1; i < requestedEnd; i++) {
+      if (testLineSafe(re, allLines[i] ?? "")) matchIndices.push(i);
+    }
+
+    if (matchIndices.length === 0) {
+      return {
+        text: "",
+        totalLines,
+        matchedLines: 0,
+        lineStart: start,
+        lineEnd: requestedEnd,
+        truncated: false,
+      };
+    }
+
+    // Expand each match by ±1 line of context and merge overlapping spans.
+    const included: number[] = [];
+    let lastAdded = -1;
+    let truncated = false;
+    for (const idx of matchIndices) {
+      const lo = Math.max(start - 1, idx - 1);
+      const hi = Math.min(requestedEnd - 1, idx + 1);
+      for (let j = lo; j <= hi; j++) {
+        if (j <= lastAdded) continue;
+        if (included.length >= maxLines) {
+          truncated = true;
+          break;
+        }
+        included.push(j);
+        lastAdded = j;
+      }
+      if (truncated) break;
+    }
+
+    const rendered: string[] = [];
+    const emittedIndices: number[] = [];
+    let chars = 0;
+    for (let k = 0; k < included.length; k++) {
+      const idx = included[k];
+      if (idx === undefined) continue;
+      const prev = emittedIndices.length > 0 ? emittedIndices[emittedIndices.length - 1] : undefined;
+      const needSep = prev !== undefined && idx > prev + 1;
+      const entry = `L${idx + 1}: ${allLines[idx] ?? ""}`;
+      const extraChars =
+        (rendered.length > 0 ? 1 : 0) +
+        (needSep ? 4 : 0) +
+        entry.length;
+      if (chars + extraChars > maxChars) {
+        if (rendered.length === 0) {
+          rendered.push(safeSlice(entry, Math.max(40, maxChars - 1)) + "…");
+          emittedIndices.push(idx);
+        }
+        truncated = true;
+        break;
+      }
+      if (needSep) rendered.push("---");
+      rendered.push(entry);
+      emittedIndices.push(idx);
+      chars += extraChars;
+    }
+
+    const firstIncluded = emittedIndices[0] ?? start - 1;
+    const lastIncluded = emittedIndices[emittedIndices.length - 1] ?? firstIncluded;
+    return {
+      text: rendered.join("\n"),
+      totalLines,
+      matchedLines: matchIndices.length,
+      lineStart: firstIncluded + 1,
+      lineEnd: lastIncluded + 1,
+      truncated,
+    };
+  }
+
+  // Pure line-range slice with exact char-budget tracking so lineEnd never skips lines
+  const cappedEnd = Math.min(requestedEnd, start + maxLines - 1);
+  let truncated = cappedEnd < requestedEnd;
+  const rendered: string[] = [];
+  let lastEmittedLine = start - 1;
+  let chars = 0;
+  for (let i = start - 1; i < cappedEnd; i++) {
+    const entry = `L${i + 1}: ${allLines[i] ?? ""}`;
+    const extraChars = (rendered.length > 0 ? 1 : 0) + entry.length;
+    if (chars + extraChars > maxChars) {
+      if (rendered.length === 0) {
+        rendered.push(safeSlice(entry, Math.max(40, maxChars - 1)) + "…");
+        lastEmittedLine = i + 1;
+      }
+      truncated = true;
+      break;
+    }
+    rendered.push(entry);
+    lastEmittedLine = i + 1;
+    chars += extraChars;
+  }
+  return {
+    text: rendered.join("\n"),
+    totalLines,
+    matchedLines: rendered.length,
+    lineStart: start,
+    lineEnd: Math.max(start, lastEmittedLine),
+    truncated,
+  };
+}
