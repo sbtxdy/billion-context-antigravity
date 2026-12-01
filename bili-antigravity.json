@@ -75,6 +75,7 @@
         "tierNudgeTokens": { "t1": 150000 },
         "priceProfile": { "w": 1, "r": 0.1, "q": 5 },
         "batchPrune": {
+          "idleColdMinutes": 0,
           "snipTriggerRatio": 0.44,
           "snipTargetRatio": 0.36
         }

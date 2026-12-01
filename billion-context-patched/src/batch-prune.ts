@@ -600,6 +600,9 @@ export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommi
     }
 
     if (input.idleColdCache === true) {
+        if (pendingSavings < minSavings) {
+            return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits: 0 };
+        }
         return { allow: true, reason: "idle-cold-cache", expectedSavingsUnits, rewriteCostUnits: 0 };
     }
 

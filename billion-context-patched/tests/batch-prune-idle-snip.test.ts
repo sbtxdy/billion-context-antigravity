@@ -89,11 +89,11 @@ function makeUserMsg(id: string, text: string): BiliMessage {
     return { id, role: "user", contentType: "text", text };
 }
 
-test("evaluateBatchCommitGate allows idle-cold-cache even during cooldown and below minSavings", () => {
+test("evaluateBatchCommitGate enforces minSavingsTokens on idle-cold-cache and bypasses cooldown/CADOC once met", () => {
     const hot = evaluateBatchCommitGate({
         foldJustCommitted: false,
         idleColdCache: false,
-        pendingSavingsTokens: 2000,
+        pendingSavingsTokens: 12_000,
         cachedPrefixTokens: 80_000,
         turnsSinceLastCommit: 1,
         config: { minCooldownTurns: 8, minSavingsTokens: 12_000, horizonTurns: 6 },
@@ -101,7 +101,8 @@ test("evaluateBatchCommitGate allows idle-cold-cache even during cooldown and be
     assert.equal(hot.allow, false);
     assert.equal(hot.reason, "cooldown");
 
-    const cold = evaluateBatchCommitGate({
+    // Tiny savings must NOT rewrite prefix even on idle cold-cache (protects against underestimated provider TTL)
+    const coldTooSmall = evaluateBatchCommitGate({
         foldJustCommitted: false,
         idleColdCache: true,
         pendingSavingsTokens: 2000,
@@ -109,9 +110,21 @@ test("evaluateBatchCommitGate allows idle-cold-cache even during cooldown and be
         turnsSinceLastCommit: 1,
         config: { minCooldownTurns: 8, minSavingsTokens: 12_000, horizonTurns: 6 },
     });
-    assert.equal(cold.allow, true);
-    assert.equal(cold.reason, "idle-cold-cache");
-    assert.equal(cold.rewriteCostUnits, 0);
+    assert.equal(coldTooSmall.allow, false);
+    assert.equal(coldTooSmall.reason, "below-min-savings");
+
+    // Once savings meet minSavingsTokens, idle-cold-cache bypasses cooldown and CADOC breakeven
+    const coldEnough = evaluateBatchCommitGate({
+        foldJustCommitted: false,
+        idleColdCache: true,
+        pendingSavingsTokens: 12_000,
+        cachedPrefixTokens: 200_000,
+        turnsSinceLastCommit: 1,
+        config: { minCooldownTurns: 8, minSavingsTokens: 12_000, horizonTurns: 6 },
+    });
+    assert.equal(coldEnough.allow, true);
+    assert.equal(coldEnough.reason, "idle-cold-cache");
+    assert.equal(coldEnough.rewriteCostUnits, 0);
 });
 
 test("idle cold-cache pass archives old tool results losslessly and replays byte-stably", () => {
@@ -144,7 +157,7 @@ test("idle cold-cache pass archives old tool results losslessly and replays byte
         idleColdMinutes: 10,
         idleMinToolTokens: 500,
         idleKeepRecentTools: 1,
-        minSavingsTokens: 50_000, // high threshold to prove idle-cold bypasses CADOC
+        minSavingsTokens: 500, // meets savings floor while still bypassing CADOC breakeven & cooldown
         minCooldownTurns: 10,
     };
 
@@ -174,7 +187,20 @@ test("idle cold-cache pass archives old tool results losslessly and replays byte
     assert.equal(pass2.committedNow, 0);
     assert.equal(pass2.idleColdTriggered, false);
 
-    // Pass 3 at t0 + 16 min (11 min idle >= 10 min): idle cold-cache fires!
+    // Pass 2b at t0 + 16 min with a high minSavingsTokens floor: blocked (never gamble cache for tiny savings)
+    const blockedSmall = applyBatchPrunePass(messages, {
+        config: { ...config, minSavingsTokens: 50_000 },
+        ledger: pass2.ledger,
+        nowMs: t0 + 16 * 60_000,
+        contentStore: pass2.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(blockedSmall.committedNow, 0);
+    assert.equal(blockedSmall.gateReason, "below-min-savings");
+    assert.equal(blockedSmall.idleColdTriggered, false);
+
+    // Pass 3 at t0 + 16 min (11 min idle >= 10 min) with minSavingsTokens met: idle cold-cache fires!
     const pass3 = applyBatchPrunePass(messages, {
         config,
         ledger: pass2.ledger,
@@ -347,7 +373,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip o
     assert.ok(providerParsed, "Antigravity provider compress settings must validate");
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
-    assert.equal(merged.batchPrune?.idleColdMinutes, 10);
+    assert.equal(merged.batchPrune?.idleColdMinutes, 0);
     assert.equal(merged.batchPrune?.snipEnabled, true);
     assert.equal(merged.batchPrune?.snipTriggerRatio, 0.44);
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.36);
@@ -357,6 +383,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip o
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
+    assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 0);
     assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.44);
     assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.36);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
