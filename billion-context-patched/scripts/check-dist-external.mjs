@@ -48,12 +48,6 @@ const ALLOWED_EXTERNALS = [
         reason: "#3516 optional image-rescale dependency — loaded at first use (src/image-rescale.ts) and degrades to pass-through when absent; a static form would crash thin installs at module load",
     },
     {
-        spec: "react",
-        kinds: ["static"],
-        files: ["agent/dsh-native-client.js"],
-        reason: "#1590 browser CJS bundle for the dsh web profile — react resolves through dsh's own module system at runtime (classic-script wrapper); nothing else may reference it",
-    },
-    {
         spec: "mysql2/promise",
         kinds: ["dynamic"],
         reason: "#4008 storage driver — loaded at openBackend(\"mysql\") time only (src/storage/backend.ts); a static form crashes thin installs at module load even when sqlite is selected",

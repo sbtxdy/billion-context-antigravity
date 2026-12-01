@@ -34,31 +34,11 @@ const root = process.cwd();
 // scripts/check-unused-exports.mjs.
 const ENTRY_FILES = new Set([
     "src/index.ts",
-    "src/mcp.ts",
-    "src/claude-mcp-entry.ts",
-    "src/claude-native-bootstrap.ts",
-    "src/claude-subagent-hook.ts",
-    "src/agent/pi.ts",
-    "src/agent/pi-native.ts",
-    "src/agent/omp.ts",
-    "src/agent/omp-native.ts",
-    "src/agent/opencode.ts",
-    "src/agent/opencode-native.ts",
-    "src/agent/dsh-acp.ts",
-    "src/agent/dsh-native.ts",
-    "src/agent/dsh-compaction-gate.ts",
-    "src/kimi/native-mcp.ts",
-    "src/kimi/bootstrap-hook.ts",
-    "src/zcode/mcp-entry.ts",
-    "src/zcode/bootstrap-hook.ts",
-    "src/agent/dsh-native-client.ts",
 ]);
 
 // Intentionally-unreachable modules a test MAY import without a marker.
 const WHITELIST = new Map([
     ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
-    ["src/exit-matrix.ts", "test-only registry: wire exit-code truth table (tests/wire-exit-matrix.test.ts); header says 'registry only: no runtime behavior is routed through it'"],
-    ["src/agent/pi-host-stub.ts", "build-time-only: esbuild alias target for @earendil-works/pi-coding-agent (tsup.config.ts), unreachable by static imports; pinned by tests/pi-host-stub.test.ts (#3936)"],
 ]);
 
 function trackedFiles(dir) {

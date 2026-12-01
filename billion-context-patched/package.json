@@ -5,23 +5,18 @@
   "type": "module",
   "main": "dist/index.js",
   "exports": {
-    ".": "./dist/agent/dsh-native.js",
-    "./server": "./dist/agent/opencode-native.js",
-    "./dsh": "./dist/agent/dsh-native.js",
-    "./dsh-compaction-gate": "./dist/agent/dsh-compaction-gate.js",
-    "./package.json": "./package.json",
-    "./dsh/package.json": "./package.json",
-    "./client": "./dist/agent/dsh-native-client.js"
+    ".": "./dist/index.js",
+    "./package.json": "./package.json"
   },
   "bin": {
     "bili": "./dist/index.js",
     "bili-proxy": "./dist/index.js"
   },
   "scripts": {
-    "build": "npm --prefix kernel run build && npm --prefix pi-subagents run build && tsup && node scripts/write-build-info.mjs && node scripts/check-dist-import-annotations.mjs && node scripts/check-dist-external.mjs",
+    "build": "npm --prefix kernel run build && tsup && node scripts/write-build-info.mjs && node scripts/check-dist-import-annotations.mjs && node scripts/check-dist-external.mjs",
     "prepare": "node scripts/check-dist-ready.mjs",
     "registry:snapshot": "node scripts/update-registry-snapshot.mjs",
-    "pretypecheck": "npm --prefix kernel run build && npm --prefix pi-subagents run build",
+    "pretypecheck": "npm --prefix kernel run build",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "check:unused-exports": "node scripts/check-unused-exports.mjs",
     "check:test-import-graph": "node scripts/check-test-import-graph.mjs",
@@ -56,22 +51,17 @@
     "url": "https://github.com/ranxianglei/billion-context/issues"
   },
   "dependencies": {
-    "mysql2": "^3.15.3",
-    "zod": "4.6.7"
+    "mysql2": "^3.15.3"
   },
   "optionalDependencies": {
     "jimp": "1.6.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@earendil-works/pi-coding-agent": "0.83.0",
-    "@earendil-works/pi-tui": "0.83.0",
     "@types/node": "^22.0.0",
     "@types/node-forge": "^1.3.14",
     "@types/semver": "^7.7.1",
     "@types/ws": "8.18.2",
     "acp-kernel": "file:./kernel",
-    "billion-context-pi-subagents": "file:./pi-subagents",
     "esbuild": "^0.27.0",
     "fzstd": "0.1.1",
     "jsonc-parser": "^3.3.1",
@@ -81,7 +71,6 @@
     "tar": "^7.5.22",
     "tsup": "^8.0.0",
     "tsx": "^4.0.0",
-    "typebox": "^1.3.34",
     "typescript": "^5.5.0",
     "undici": "^7.29.0",
     "ws": "8.22.0"
@@ -92,32 +81,6 @@
   "files": [
     "LICENSE",
     "README.md",
-    "docs/configuration.md",
-    "docs/configuration.zh-CN.md",
-    "dist",
-    "dsh.bundle.patch.yml",
-    "hermes-plugin",
-    "paper/*.md",
-    "paper/figures/*.png",
-    "website/articles.json",
-    "website/blog/posts"
-  ],
-  "pi": {
-    "image": "https://raw.githubusercontent.com/ranxianglei/billion-context/master/docs/logo.png",
-    "extensions": [
-      "./dist/agent/billion-context.js"
-    ]
-  },
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://registry.npmjs.org"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./dsh.bundle.patch.yml"
-    },
-    "client": {
-      "platform": "web"
-    }
-  }
+    "dist"
+  ]
 }

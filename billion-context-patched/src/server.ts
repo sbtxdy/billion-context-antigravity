@@ -550,7 +550,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // host TUI; this lane's stderr legs are the logger's business).
     const core = createCore({
         ...(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : {}),
-        ...kernelWarnSink(opts.inlineLane === true ? "inline" : "server"),
+        ...kernelWarnSink("server"),
     });
     const config: Config = opts.kernelConfig;
     const log = (level: string, msg: string) => logMsg(opts, level, msg);

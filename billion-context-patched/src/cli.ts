@@ -48,21 +48,16 @@ import { startAdvisoryWatcher, getAdvisoryState, advisoryDeferring, advisoryBloc
 import { startReleaseNotesWatcher } from "./update-notes.js";
 import { startRemoteNoticesWatcher } from "./remote-notices.js";
 import { hydrateNoticeReceipts } from "./notice-store.js";
-import { hydrateHostPluginDismissals } from "./host-plugin-notice.js";
 import { hydrateResignPending } from "./apig-resign.js";
 import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
-import { runMcpStdio } from "./mcp.js";
-import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type PluginAgent } from "./plugin-install.js";
-import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
 import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
 import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
-import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
 import { VERSION, PACKAGE_NAME, BUILD_COMMIT } from "./version.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy
@@ -242,10 +237,7 @@ Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "sessions" | "storage" | "pack";
-    client?: ClientName;
-    clientArgs: string[];
-    mitmDomains: string[];
+    command: "start" | "update" | "pin" | "unpin" | "install" | "help" | "version" | "export" | "acp-cache" | "sessions" | "storage" | "pack";
     overrides: Record<string, string | undefined>;
     updateVersion?: string;
     /** --force on `update`: reinstall even when the exact version is already on disk. */
@@ -261,10 +253,6 @@ type Parsed = {
     exportOutput?: string;
     exportFull?: boolean;
     exportJsonl?: boolean;
-    registerConversationId?: string;
-    pluginAction?: "install" | "remove" | "update" | "list";
-    pluginAgent?: PluginAgent;
-    pluginWithMcp?: boolean;
     packAction?: "install" | "remove" | "list";
     packSpec?: string;
     packProject?: boolean;
@@ -285,26 +273,16 @@ type Parsed = {
     storageKeep?: number;
     storageFrom?: string;
     jsonOutput?: boolean;
-    doctorJson?: boolean;
-    doctorFix?: boolean;
 };
 
 export function parseArgs(argv: string[]): Parsed {
     const overrides: Record<string, string | undefined> = {};
     let command: Parsed["command"] = "start";
     const positional: string[] = [];
-    let client: ClientName | undefined;
-    let clientArgs: string[] = [];
-    let posture: "inline" | "server" | undefined;
-    const mitmDomains: string[] = [];
     let exportSelector: string | undefined;
-    let registerConversationId: string | undefined;
     let exportOutput: string | undefined;
     let exportFull = false;
     let exportJsonl = false;
-    let pluginAction: Parsed["pluginAction"];
-    let pluginAgent: Parsed["pluginAgent"];
-    let pluginWithMcp = false;
     let packAction: Parsed["packAction"];
     let packSpec: string | undefined;
     let packProject = false;
@@ -325,7 +303,6 @@ export function parseArgs(argv: string[]): Parsed {
     let storageKeep: number | undefined;
     let storageFrom: string | undefined;
     let jsonOutput = false;
-    let doctorJson = false;
     let updateVersion: string | undefined;
     let updateForce = false;
     let installForce = false;
@@ -335,19 +312,9 @@ export function parseArgs(argv: string[]): Parsed {
     let installRef: string | undefined;
     let installDuration: string | undefined;
     let installStatusCmd = false;
-    let doctorFix = false;
 
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i]!;
-        if (!client && positional.length === 0 && isLaunchClient(a)) {
-            client = a;
-            const rest = argv.slice(i + 1);
-            // Consume a leading "--" separator (documented form: `bili <client> [opts --] [args]`)
-            // so it is never forwarded to the client (clap-style parsers treat everything
-            // after "--" as positionals).
-            clientArgs = rest[0] === "--" ? rest.slice(1) : rest;
-            break;
-        }
         switch (a) {
             case "--help":
             case "-h":
@@ -356,22 +323,6 @@ export function parseArgs(argv: string[]): Parsed {
             case "--version":
             case "-V":
                 command = "version";
-                break;
-            case "-i":
-            case "--inline":
-                if (posture === "server") {
-                    console.error("bili: -i/--inline and -s/--server are mutually exclusive — pick one");
-                    process.exit(2);
-                }
-                posture = "inline";
-                break;
-            case "-s":
-            case "--server":
-                if (posture === "inline") {
-                    console.error("bili: -i/--inline and -s/--server are mutually exclusive — pick one");
-                    process.exit(2);
-                }
-                posture = "server";
                 break;
             case "--debug":
                 overrides.ACP_DEBUG = "1";
@@ -383,9 +334,6 @@ export function parseArgs(argv: string[]): Parsed {
                 pinClear = true;
                 break;
             case "--force":
-                // Sets BOTH consumers — a second `case "--force"` here would
-                // be dead code (first match wins) and silently break
-                // `bili pack install --force` (#6805 review).
                 commandForce = true;
                 packForce = true;
                 break;
@@ -398,15 +346,6 @@ export function parseArgs(argv: string[]): Parsed {
             case "--no-passthrough":
                 overrides.ACP_PASSTHROUGH = "0";
                 break;
-            case "--mitm-domain": {
-                const val = argv[++i];
-                if (val === undefined) {
-                    console.error(`bili: ${a} requires a value`);
-                    process.exit(2);
-                }
-                mitmDomains.push(val);
-                break;
-            }
             case "--full":
                 exportFull = true;
                 break;
@@ -422,18 +361,11 @@ export function parseArgs(argv: string[]): Parsed {
                 exportOutput = val;
                 break;
             }
-            case "--with-mcp":
-                pluginWithMcp = true;
-                break;
             case "--project":
                 packProject = true;
                 break;
             case "--json":
                 jsonOutput = true;
-                doctorJson = true;
-                break;
-            case "--fix":
-                doctorFix = true;
                 break;
             case "--no-vacuum":
                 sessionsNoVacuum = true;
@@ -528,10 +460,7 @@ export function parseArgs(argv: string[]): Parsed {
             case "-c":
             case "--port":
             case "--host":
-            case "--config":
-            case "--origin":
-            case "--agent":
-            case "--bin": {
+            case "--config": {
                 const val = argv[++i];
                 if (val === undefined || val.length === 0) {
                     console.error(`bili: ${a} requires a non-empty value`);
@@ -540,15 +469,11 @@ export function parseArgs(argv: string[]): Parsed {
                 if (a === "--port") overrides.ACP_PORT = val;
                 else if (a === "--host") overrides.ACP_HOST = val;
                 else if (a === "--config" || a === "-c") overrides.BILI_CONFIG_FILE = val;
-                else if (a === "--origin") overrides.BILI_MCP_PROXY = val;
-                else if (a === "--bin") process.env.BILI_CLIENT_BIN = val;
                 else if (a === "-F") overrides.BILI_UPSTREAM_PROXY = val;
-                else overrides.BILI_PLUGIN_AGENT = val;
                 break;
             }
             default:
                 if (a.startsWith("--")) {
-                    // Allow --port=9000 form.
                     const eq = a.indexOf("=");
                     if (eq > 0) {
                         argv.splice(i, 1, a.slice(0, eq), a.slice(eq + 1));
@@ -562,12 +487,8 @@ export function parseArgs(argv: string[]): Parsed {
         }
     }
 
-    // First positional (if any) is the command. "start" | "update" | "test"
-    // are recognized; an unknown command is an error.
     const informational = command === "help" || command === "version";
-    if (!informational && client) {
-        command = "launch";
-    } else if (!informational && positional.length > 0) {
+    if (!informational && positional.length > 0) {
         const cmd = positional[0]!;
         if (cmd === "start") {
             command = "start";
@@ -594,46 +515,9 @@ export function parseArgs(argv: string[]): Parsed {
                 if (installDuration === undefined) { installDuration = p; continue; }
                 console.error("bili: install takes at most a ref and a duration"); process.exit(2);
             }
-        } else if (cmd === "doctor") {
-            command = "doctor";
         } else if (cmd === "export") {
             command = "export";
             exportSelector = positional[1];
-        } else if (cmd === "plugin-register") {
-            command = "plugin-register";
-            registerConversationId = positional[1];
-        } else if (cmd === "mcp") {
-            command = "mcp";
-        } else if (cmd === "plugin") {
-            command = "plugin";
-            const action = positional[1];
-            if (action === "install" || action === "remove" || action === "update" || action === "list") {
-                pluginAction = action;
-            } else {
-                console.error(`bili plugin: unknown action "${action ?? ""}" (try "bili plugin install|remove|update|list <agent>")`);
-                process.exit(2);
-            }
-            const agent = positional[2];
-            if (agent !== undefined) {
-                if (!isPluginAgent(agent)) {
-                    console.error(`bili plugin: unknown agent "${agent}" (try one of: ${PLUGIN_AGENTS.join(", ")})`);
-                    process.exit(2);
-                }
-                pluginAgent = agent;
-            }
-            if (pluginAction !== "list" && pluginAction !== "update" && pluginAgent === undefined) {
-                console.error(`bili plugin ${pluginAction}: agent is required (try one of: ${PLUGIN_AGENTS.join(", ")})`);
-                process.exit(2);
-            }
-        } else if (cmd === "test") {
-            const target = positional[1];
-            if (target && isLaunchClient(target)) {
-                command = "test";
-                client = target;
-            } else {
-                console.error(`bili test: unknown client "${target ?? ""}" (try "bili test pi")`);
-                process.exit(2);
-            }
         } else if (cmd === "acp-cache") {
             command = "acp-cache";
             const action = positional[1];
@@ -679,9 +563,6 @@ export function parseArgs(argv: string[]): Parsed {
         } else if (cmd === "storage") {
             command = "storage";
             const sub = positional[1];
-            // A bare `bili storage` stays an error (the existing contract,
-            // pinned by cli-parseargs): gc archives real sessions, so no
-            // action may be the silent default.
             if (sub !== "gc" && sub !== "backup" && sub !== "repair") {
                 console.error(`bili storage: unknown action "${sub ?? ""}" (try "bili storage gc|backup|repair")`);
                 process.exit(2);
@@ -697,37 +578,11 @@ export function parseArgs(argv: string[]): Parsed {
         process.exit(2);
     }
 
-    // -i/-s posture flags (#5428): translate onto the existing lanes so the
-    // launcher needs no new plumbing — `-i pi` IS `bili pi-inline` (env scrub
-    // + extension preflight + BILI_PI_INLINE=1, no proxy spawned), and
-    // `-s pi` pins BILI_PI_INLINE=0 on the child so an inherited/ambient
-    // inline env can't flip it while the launcher proxy runs.
-    if (posture !== undefined) {
-        if (!client) {
-            console.error(`bili: ${posture === "inline" ? "-i/--inline" : "-s/--server"} needs a client lane — e.g. \`bili -${posture === "inline" ? "i" : "s"} pi\``);
-            process.exit(2);
-        }
-        const inlineVariant = client === "pi" || client === "pi-inline" ? "pi-inline" : client === "opencode" || client === "opencode-inline" ? "opencode-inline" : undefined;
-        if (inlineVariant === undefined) {
-            console.error(`bili: -i/-s only apply to the pi and opencode lanes (got "${client}")`);
-            process.exit(2);
-        }
-        if (posture === "inline") {
-            client = inlineVariant;
-        } else if (client === inlineVariant) {
-            console.error(`bili: ${client} IS the inline lane — use \`bili -s ${inlineVariant === "pi-inline" ? "pi" : "opencode"}\``);
-            process.exit(2);
-        } else {
-            if (inlineVariant === "pi-inline") overrides.BILI_PI_INLINE = "0";
-            else overrides.BILI_OPENCODE_INLINE = "0";
-        }
-    }
-
-    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
+    return { command, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, packAction, packSpec, packProject, packForce };
 }
 
 export async function main(): Promise<void> {
-    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    const { command, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -758,98 +613,6 @@ export async function main(): Promise<void> {
             process.exit(1);
         }
         return;
-    }
-    if (command === "plugin-register") {
-        const conversationId = registerConversationId?.trim();
-        if (!conversationId) {
-            console.error('bili plugin-register: conversation id is required (e.g. bili plugin-register "$CLAUDE_SESSION_ID" --origin http://127.0.0.1:8787 --agent claude)');
-            process.exit(2);
-        }
-        const agent = (overrides.BILI_PLUGIN_AGENT ?? process.env.BILI_PLUGIN_AGENT ?? "claude").trim() || "claude";
-        const origin = (overrides.BILI_MCP_PROXY ?? process.env.BILI_MCP_PROXY ?? "http://127.0.0.1:8787").replace(/\/$/, "");
-        try {
-            const res = await fetch(`${origin}/__bili/plugin/register`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ conversationId, agent, identity: true }),
-                signal: AbortSignal.timeout(5000),
-            });
-            const data = (await res.json()) as { ok?: boolean; error?: string };
-            if (!res.ok || !data.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-        } catch (error) {
-            console.error(`bili plugin-register: ${error instanceof Error ? error.message : String(error)}`);
-            process.exit(1);
-        }
-        return;
-    }
-    if (command === "mcp") {
-        runMcpStdio();
-        return;
-    }
-    if (command === "plugin") {
-        // Installers read resolveProxyOrigin() (env first) at dispatch time.
-        // Apply --origin BEFORE handling the subcommand: the generic env
-        // merge further down runs only on the server path, which this
-        // branch returns ahead of — without this, a stale ~/.bili/
-        // proxy-origin discovery file would silently win over the flag.
-        if (overrides.BILI_MCP_PROXY !== undefined) process.env.BILI_MCP_PROXY = overrides.BILI_MCP_PROXY;
-        if (pluginAction === "list") {
-            process.stdout.write(renderPluginList(pluginStatusAll()));
-            return;
-        }
-        if (pluginAction === "update") {
-            // Same updater egress/channel wiring as `bili update` (#609): the
-            // dsh lane resolves the latest registry version and the global
-            // check downloads through the same proxy decision as model
-            // traffic.
-            for (const [k, v] of Object.entries(overrides)) {
-                if (v !== undefined) process.env[k] = v;
-            }
-            let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
-            let updateTag: string | undefined;
-            try {
-                const o = loadOptions();
-                updaterResolveProxy = (url) => resolveProxy(o.routes, o.proxy, url, o.proxyFallback);
-                updateTag = o.updateTag;
-            } catch {
-                // config unloadable — updater egress goes direct
-            }
-            try {
-                const lines = await pluginUpdate(pluginAgent ? [pluginAgent] : undefined, {
-                    packageName: PACKAGE_NAME,
-                    resolveProxy: updaterResolveProxy,
-                    updateTag,
-                    globalCheck: async () => { await checkForUpdate({ packageName: PACKAGE_NAME, currentVersion: VERSION, autoUpdate: true, resolveProxy: updaterResolveProxy, updateTag }, true); },
-                    log: (_level, msg) => console.log(msg),
-                });
-                for (const line of lines) console.log(line);
-            } catch (error) {
-                console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
-                process.exit(1);
-            }
-            return;
-        }
-        if (pluginAction === "install") {
-            try {
-                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp }));
-            } catch (error) {
-                console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
-                process.exit(1);
-            }
-            return;
-        }
-        if (pluginAction === "remove") {
-            try {
-                // #2155: best-effort note about still-open client windows.
-                const removed = pluginRemove(pluginAgent!);
-                const warn = await warnActivePluginSessions(pluginAgent!);
-                console.log(warn === "" ? removed : removed + "\n" + warn);
-            } catch (error) {
-                console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
-                process.exit(1);
-            }
-            return;
-        }
     }
     if (command === "pack") {
         try {
@@ -915,42 +678,6 @@ export async function main(): Promise<void> {
             if (r.code !== 0) process.exit(r.code);
         } catch (error) {
             console.error(`bili ${command}: ${error instanceof Error ? error.message : String(error)}`);
-            process.exit(1);
-        }
-        return;
-    }
-    if (command === "doctor") {
-        // Read-only lane audit (#1235). Same egress/channel wiring as `bili
-        // update` so the registry freshness check honors -F and updateTag.
-        for (const [k, v] of Object.entries(overrides)) {
-            if (v !== undefined) process.env[k] = v;
-        }
-        let updaterResolveProxy: ((url: string) => string | undefined) | undefined;
-        let updateTag: string | undefined;
-        let advisoryUrl: string | undefined;
-        try {
-            const o = loadOptions();
-            updaterResolveProxy = (url) => resolveProxy(o.routes, o.proxy, url, o.proxyFallback);
-            updateTag = o.updateTag;
-            advisoryUrl = o.advisoryUrl;
-        } catch {
-            // config unloadable — registry egress goes direct
-        }
-        try {
-            const report = await runDoctor({ packageName: PACKAGE_NAME, runningVersion: VERSION, resolveProxy: updaterResolveProxy, updateTag, advisoryUrl });
-            if (doctorFix) {
-                // #3496: explicit repair pass — the read-only audit above stays
-                // read-only; --fix is the only thing that writes dsh-profile
-                // ledgers, and it prints every change it makes.
-                const fixes = fixDshLedgers();
-                report.ledgerFixes = fixes;
-                process.stdout.write(doctorJson ? JSON.stringify(report, null, 2) + "\n" : renderDoctorReport(report) + "\n" + renderLedgerFixReport(fixes));
-                if (fixes.some((f) => f.error !== undefined || f.residualFindings.length > 0)) process.exitCode = 1;
-            } else {
-                process.stdout.write(doctorJson ? JSON.stringify(report, null, 2) + "\n" : renderDoctorReport(report));
-            }
-        } catch (error) {
-            console.error(`bili doctor: ${error instanceof Error ? error.message : String(error)}`);
             process.exit(1);
         }
         return;
@@ -1082,19 +809,6 @@ export async function main(): Promise<void> {
         }
         return;
     }
-    if (command === "test") {
-        if (client === "pi") {
-            await runTestPi({ overrides, mitmDomains });
-            return;
-        }
-        console.error("bili test: only 'pi' supported for now");
-        process.exit(2);
-    }
-    if (command === "launch") {
-        await runLaunch({ client: client!, clientArgs, mitmDomains, overrides });
-        return;
-    }
-
     for (const [k, v] of Object.entries(overrides)) {
         if (v !== undefined) process.env[k] = v;
     }
@@ -1218,11 +932,6 @@ export async function main(): Promise<void> {
     // #5548: notice dismissal receipts ride the unified storage — hydrate the
     // in-memory view once at boot (and migrate any legacy JSON file one time).
     void hydrateNoticeReceipts();
-    // #5753: the same carrier rules now cover host-plugin dismissals, the
-    // apig-resign pending queue, the rollout install id, and the
-    // prefix-affinity snapshot. All no-op on legacy-only instances and
-    // before anything created the storage singleton.
-    void hydrateHostPluginDismissals();
     void hydrateResignPending();
     void hydrateRolloutIdentity();
     void hydrateAffinityUnified();

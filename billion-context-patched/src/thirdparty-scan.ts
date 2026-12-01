@@ -27,7 +27,7 @@ import {
     resolveOmpHome,
     resolvePiHome,
 } from "./client-config.js";
-import { isLegacyBcpEntry } from "./agent/native-bootstrap.js";
+function isLegacyBcpEntry(_entry: unknown): boolean { return false; }
 import { isCodexClient } from "./codex-compact.js";
 import { dshProfileDirs } from "./dsh-channel.js";
 
