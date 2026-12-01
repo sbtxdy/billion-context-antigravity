@@ -1,4 +1,25 @@
-import { defaultCountTokens, type PriceProfile, type TokenCountFn } from "acp-kernel";
+import {
+    ACP_TOOL_NAMES,
+    BLOCK_OP_TOOL_NAMES,
+    BLOCKED_REF,
+    buildStoredPlaceholder,
+    buildStructuredPreview,
+    classifyKind,
+    countLinesFast,
+    defaultCountTokens,
+    extractCommand,
+    isStoredPlaceholderText,
+    matchToolPattern,
+    normalizeHead,
+    parseStoredPlaceholder,
+    restoreStoredPlaceholderText,
+    RETRIEVE_TOOL_NAME,
+    storeOriginal,
+    type MessageContentStore,
+    type PriceProfile,
+    type StoreSpec,
+    type TokenCountFn,
+} from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 
 export interface BatchPruneConfig {
@@ -13,6 +34,22 @@ export interface BatchPruneConfig {
     minSavingsTokens: number;
     horizonTurns: number;
     minCooldownTurns: number;
+    /** Idle minutes after which upstream Prompt Cache is presumed cold (0 = disabled). */
+    idleColdMinutes: number;
+    /** Minimum tokens for an aged tool result to be archived on idle cold-cache passes. */
+    idleMinToolTokens: number;
+    /** Number of most recent tool results preserved verbatim during idle cold-cache folding. */
+    idleKeepRecentTools: number;
+    /** Enable lossless 0-LLM emergency snip when context exceeds snipTriggerRatio. */
+    snipEnabled: boolean;
+    /** Context ratio (0..1] that triggers emergency snip (default 0.85). */
+    snipTriggerRatio: number;
+    /** Target context ratio (0..1] emergency snip aims to shed down to (default 0.72). */
+    snipTargetRatio: number;
+    /** Trailing messages strictly protected during emergency snip (default 6). */
+    snipKeepRecentMessages: number;
+    /** Minimum tokens for a tool result to be archived during emergency snip (default 250). */
+    snipMinToolTokens: number;
 }
 
 export const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
@@ -27,6 +64,14 @@ export const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.fre
     minSavingsTokens: 12000,
     horizonTurns: 6,
     minCooldownTurns: 8,
+    idleColdMinutes: 0,
+    idleMinToolTokens: 500,
+    idleKeepRecentTools: 5,
+    snipEnabled: false,
+    snipTriggerRatio: 0.85,
+    snipTargetRatio: 0.72,
+    snipKeepRecentMessages: 6,
+    snipMinToolTokens: 250,
 });
 
 export const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
@@ -35,7 +80,12 @@ export const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>>
     q: 4,
 });
 
-export type PruneStrategyKind = "dedup-read" | "purge-error-input" | "shed-old-media";
+export type PruneStrategyKind =
+    | "dedup-read"
+    | "purge-error-input"
+    | "shed-old-media"
+    | "idle-tool-fold"
+    | "emergency-snip";
 
 export interface CommittedPruneEntry {
     kind: PruneStrategyKind;
@@ -54,6 +104,9 @@ export interface BatchPruneLedger {
     commits: number;
     totalSavedTokens: number;
     committed: Record<string, CommittedPruneEntry>;
+    /** Epoch ms of the last batch-prune pass (persisted so idle detection is
+     *  unaffected by session.lastSeen refresh at request arrival). */
+    lastPassAtMs?: number;
 }
 
 export interface BatchPruneCandidate {
@@ -63,12 +116,16 @@ export interface BatchPruneCandidate {
     turnAge: number;
     savedTokens: number;
     entry: Omit<CommittedPruneEntry, "committedAtTurn">;
+    /** Optional lossless archive spec committed to MessageContentStore only if applied. */
+    storeSpec?: StoreSpec;
 }
 
 export type BatchCommitGateReason =
     | "disabled"
     | "no-pending"
     | "fold-piggyback"
+    | "idle-cold-cache"
+    | "emergency-snip"
     | "cooldown"
     | "below-min-savings"
     | "cadoc-unprofitable"
@@ -76,6 +133,7 @@ export type BatchCommitGateReason =
 
 export interface BatchCommitGateInput {
     foldJustCommitted: boolean;
+    idleColdCache?: boolean;
     pendingSavingsTokens: number;
     cachedPrefixTokens: number;
     turnsSinceLastCommit: number;
@@ -96,6 +154,12 @@ export interface ImageTokenEstimateInfo {
     bytes: number;
 }
 
+export interface CcrPreviewHints {
+    maxHeadChars?: number;
+    maxPreviewChars?: number;
+    maxPreviewLines?: number;
+}
+
 export interface ScanBatchPruneOptions {
     config?: Partial<BatchPruneConfig>;
     committedIds?: ReadonlySet<string>;
@@ -103,6 +167,18 @@ export interface ScanBatchPruneOptions {
     recoverableRefs?: ReadonlySet<string>;
     /** Map from raw message id to assigned `mNNNNN` ref. */
     refByRawId?: Readonly<Record<string, string>>;
+    /** Include idle-window aged tool-result archiving candidates. */
+    includeIdleToolFold?: boolean;
+    /** Gate allowing lossless CCR placeholder archiving (should match ccrEnabled). */
+    allowCcrArchive?: boolean;
+    /** Tool-name patterns excluded from lossless CCR archiving (mirrors ccr.excludeTools). */
+    excludeTools?: readonly string[];
+    /** Per-session CCR preview sizing overrides. */
+    ccrPreview?: CcrPreviewHints;
+    /** Per-session content store (required for lossless idle/snip tool-result archiving). */
+    contentStore?: MessageContentStore;
+    /** Model-facing retrieve tool name (default acp_retrieve). */
+    retrieveToolName?: string;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
@@ -115,6 +191,27 @@ export interface ApplyBatchPruneOptions {
     priceProfile?: PriceProfile;
     recoverableRefs?: ReadonlySet<string>;
     refByRawId?: Readonly<Record<string, string>>;
+    /** Current wall-clock timestamp in epoch ms for idle cold-cache detection. */
+    nowMs?: number;
+    /** Per-session content store for lossless archiving during idle fold / emergency snip. */
+    contentStore?: MessageContentStore;
+    /** Model-facing retrieve tool name (default acp_retrieve). */
+    retrieveToolName?: string;
+    /** Gate allowing lossless CCR placeholder archiving (defaults to true when contentStore is given;
+     *  hosts pass `ccrEnabled(session)` so placeholders are never emitted when retrieve is unarmed). */
+    allowCcrArchive?: boolean;
+    /** Tool-name patterns excluded from lossless CCR archiving (mirrors ccr.excludeTools). */
+    excludeTools?: readonly string[];
+    /** Per-session CCR preview sizing overrides. */
+    ccrPreview?: CcrPreviewHints;
+    /** Effective model context window limit (required for emergency snip trigger). */
+    modelContextLimit?: number;
+    /** Current request token estimate/baseline (required for emergency snip trigger). */
+    currentTokens?: number;
+    /** True when `currentTokens` already reflects previously replayed batch-prune savings
+     *  (e.g. upstream usage from the last pruned turn). When false/omitted, replayed
+     *  savings are deducted before checking emergency-snip thresholds. */
+    currentTokensReflectsReplay?: boolean;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
@@ -125,9 +222,16 @@ export interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     committedNow: number;
     committedSavingsTokens: number;
     replayedCount: number;
+    replayedSavingsTokens: number;
     pendingCount: number;
     pendingSavingsTokens: number;
     gateReason: BatchCommitGateReason;
+    /** Updated content store when lossless archiving wrote new entries. */
+    contentStore?: MessageContentStore;
+    contentStoreChanged: boolean;
+    idleColdTriggered: boolean;
+    snipCommittedCount: number;
+    snipSavingsTokens: number;
 }
 
 type PlainRecord = Record<string, unknown>;
@@ -175,10 +279,16 @@ function finiteNonNegative(v: unknown, fallback: number): number {
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback;
 }
 
+function finiteRatioInUnit(v: unknown, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
+}
+
 export function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
     if (!raw || typeof raw !== "object") {
         return { ...DEFAULT_BATCH_PRUNE_CONFIG };
     }
+    const snipTriggerRatio = finiteRatioInUnit(raw.snipTriggerRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTriggerRatio);
+    const snipTargetRaw = finiteRatioInUnit(raw.snipTargetRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTargetRatio);
     return {
         enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_BATCH_PRUNE_CONFIG.enabled,
         dedupReads: typeof raw.dedupReads === "boolean" ? raw.dedupReads : DEFAULT_BATCH_PRUNE_CONFIG.dedupReads,
@@ -221,6 +331,30 @@ export function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchP
             0,
             DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
         ),
+        idleColdMinutes: finiteNonNegative(raw.idleColdMinutes, DEFAULT_BATCH_PRUNE_CONFIG.idleColdMinutes),
+        idleMinToolTokens: finiteIntAtLeast(
+            raw.idleMinToolTokens,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.idleMinToolTokens,
+        ),
+        idleKeepRecentTools: finiteIntAtLeast(
+            raw.idleKeepRecentTools,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.idleKeepRecentTools,
+        ),
+        snipEnabled: typeof raw.snipEnabled === "boolean" ? raw.snipEnabled : DEFAULT_BATCH_PRUNE_CONFIG.snipEnabled,
+        snipTriggerRatio,
+        snipTargetRatio: Math.min(snipTargetRaw, snipTriggerRatio),
+        snipKeepRecentMessages: finiteIntAtLeast(
+            raw.snipKeepRecentMessages,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.snipKeepRecentMessages,
+        ),
+        snipMinToolTokens: finiteIntAtLeast(
+            raw.snipMinToolTokens,
+            0,
+            DEFAULT_BATCH_PRUNE_CONFIG.snipMinToolTokens,
+        ),
     };
 }
 
@@ -241,7 +375,15 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         for (const [id, entry] of Object.entries(raw.committed)) {
             if (!id || !isPlainRecord(entry)) continue;
             const kind = entry.kind;
-            if (kind !== "dedup-read" && kind !== "purge-error-input" && kind !== "shed-old-media") continue;
+            if (
+                kind !== "dedup-read" &&
+                kind !== "purge-error-input" &&
+                kind !== "shed-old-media" &&
+                kind !== "idle-tool-fold" &&
+                kind !== "emergency-snip"
+            ) {
+                continue;
+            }
             committed[id] = {
                 kind,
                 ...(typeof entry.stubText === "string" ? { stubText: entry.stubText } : {}),
@@ -267,12 +409,17 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         typeof lastCommitTurnRaw === "number" && Number.isFinite(lastCommitTurnRaw)
             ? Math.floor(lastCommitTurnRaw)
             : -1;
+    const lastPassAtMs =
+        typeof raw.lastPassAtMs === "number" && Number.isFinite(raw.lastPassAtMs) && raw.lastPassAtMs > 0
+            ? Math.floor(raw.lastPassAtMs)
+            : undefined;
     return {
         turnCounter: finiteIntAtLeast(raw.turnCounter, 0, 0),
         lastCommitTurn,
         commits: finiteIntAtLeast(raw.commits, 0, 0),
         totalSavedTokens: finiteNonNegative(raw.totalSavedTokens, 0),
         committed,
+        ...(lastPassAtMs !== undefined ? { lastPassAtMs } : {}),
     };
 }
 
@@ -450,6 +597,10 @@ export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommi
 
     if (input.foldJustCommitted) {
         return { allow: true, reason: "fold-piggyback", expectedSavingsUnits, rewriteCostUnits };
+    }
+
+    if (input.idleColdCache === true) {
+        return { allow: true, reason: "idle-cold-cache", expectedSavingsUnits, rewriteCostUnits: 0 };
     }
 
     const elapsed = Number.isFinite(input.turnsSinceLastCommit)
@@ -838,11 +989,123 @@ function collectMediaInfos(m: BiliMessage): Array<{ mimeType: string; base64: st
     return out;
 }
 
+function buildArchivedToolFoldCandidate(params: {
+    msg: BiliMessage;
+    messageIndex: number;
+    turnAge: number;
+    text: string;
+    toolName?: string;
+    callArgsText?: string;
+    ref: string;
+    strategyKind: "idle-tool-fold" | "emergency-snip";
+    retrieveToolName: string;
+    ccrPreview?: CcrPreviewHints;
+    countTokens: TokenCountFn;
+}): BatchPruneCandidate | undefined {
+    const tokens = params.countTokens(params.text);
+    const kind = classifyKind(params.toolName);
+    const maxHeadChars = params.ccrPreview?.maxHeadChars ?? 96;
+    const head = normalizeHead(params.text, maxHeadChars);
+    const command = extractCommand(params.callArgsText, maxHeadChars);
+    const structured = buildStructuredPreview(params.text, {
+        toolName: params.toolName,
+        kind,
+        maxChars: params.ccrPreview?.maxPreviewChars,
+        maxLines: params.ccrPreview?.maxPreviewLines,
+    });
+    const stubText = buildStoredPlaceholder({
+        ref: params.ref,
+        kind,
+        tokens,
+        head,
+        command,
+        lines: structured.totalLines,
+        preview: structured.preview,
+        previewTier: structured.tier,
+        retrieveToolName: params.retrieveToolName,
+    });
+    const stubTokens = params.countTokens(stubText);
+    const savedTokens = Math.max(0, tokens - stubTokens);
+    if (savedTokens <= 0) return undefined;
+    const storeSpec: StoreSpec = {
+        ref: params.ref,
+        rawId: params.msg.id,
+        text: params.text,
+        kind,
+        toolName: params.toolName,
+        tokens,
+        head,
+        command,
+        lines: structured.totalLines || countLinesFast(params.text),
+        preview: structured.preview,
+        previewTier: structured.tier,
+    };
+    return {
+        messageId: params.msg.id,
+        messageIndex: params.messageIndex,
+        kind: params.strategyKind,
+        turnAge: params.turnAge,
+        savedTokens,
+        entry: {
+            kind: params.strategyKind,
+            stubText,
+            savedTokens,
+        },
+        storeSpec,
+    };
+}
+
+function isArchivableToolResultText(text: string): boolean {
+    if (text.length === 0) return false;
+    if (text.startsWith("[acp-pruned:")) return false;
+    if (isStoredPlaceholderText(text)) return false;
+    return true;
+}
+
+function isValidArchiveRef(ref: string | undefined): ref is string {
+    return typeof ref === "string" && ref.length > 0 && ref !== BLOCKED_REF;
+}
+
+function isExcludedFromCcrArchive(
+    toolName: string | undefined,
+    retrieveToolName: string,
+    excludeTools?: readonly string[],
+): boolean {
+    if (!toolName) return false;
+    if (
+        ACP_TOOL_NAMES.has(toolName) ||
+        BLOCK_OP_TOOL_NAMES.has(toolName) ||
+        toolName === retrieveToolName
+    ) {
+        return true;
+    }
+    if (excludeTools && excludeTools.length > 0) {
+        for (const pattern of excludeTools) {
+            if (matchToolPattern(toolName, pattern)) return true;
+        }
+    }
+    return false;
+}
+
+function buildCallArgsByCallId(calls: readonly ExtractedCall[]): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const call of calls) {
+        if (!call.callId) continue;
+        try {
+            map.set(call.callId, JSON.stringify(call.args));
+        } catch {
+            // ignore non-serializable args
+        }
+    }
+    return map;
+}
+
 /**
- * Zero-LLM candidate scanner across all 3 deterministic pruning strategies:
+ * Zero-LLM candidate scanner across deterministic pruning strategies:
  * 1. `dedup-read`: superseded file reads
  * 2. `purge-error-input`: oversized input fields of stale failed tool calls
  * 3. `shed-old-media`: aged inline images with verified `recoverableRefs` handles
+ * 4. `idle-tool-fold` (when `includeIdleToolFold` is true): lossless CCR archive of aged tool results
  */
 export function scanBatchPruneCandidates(
     messages: readonly BiliMessage[],
@@ -1054,6 +1317,61 @@ export function scanBatchPruneCandidates(
                     savedTokens,
                 },
             });
+        }
+    }
+
+    // Strategy 4: idle-tool-fold (lossless CCR archiving during cold-cache idle window)
+    if (
+        opts.includeIdleToolFold === true &&
+        opts.allowCcrArchive !== false &&
+        opts.contentStore &&
+        opts.refByRawId
+    ) {
+        const toolResultIndices: number[] = [];
+        for (let i = 0; i < messages.length; i++) {
+            const m = messages[i]!;
+            if (m.role === "tool" || m.contentType === "tool-result") {
+                toolResultIndices.push(i);
+            }
+        }
+        const protectedToolResultIdx = new Set<number>(
+            cfg.idleKeepRecentTools > 0 ? toolResultIndices.slice(-cfg.idleKeepRecentTools) : [],
+        );
+        const callArgsById = buildCallArgsByCallId(calls);
+        const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
+
+        for (const i of toolResultIndices) {
+            if (protectedToolResultIdx.has(i)) continue;
+            const msg = messages[i]!;
+            if (!isEligibleTarget(i, msg)) continue;
+            if (messageCarriesInlineImage(msg)) continue;
+            const toolName = effectiveToolResultName(msg);
+            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+            const text = readMessageText(msg);
+            if (!isArchivableToolResultText(text)) continue;
+            if (isToolResultError(msg, text)) continue;
+            const tokens = countTokens(text);
+            if (tokens < cfg.idleMinToolTokens) continue;
+            const ref = opts.refByRawId[msg.id];
+            if (!isValidArchiveRef(ref)) continue;
+
+            const callId = effectiveToolResultCallId(msg);
+            const candidate = buildArchivedToolFoldCandidate({
+                msg,
+                messageIndex: i,
+                turnAge: turnAges[i]!,
+                text,
+                toolName,
+                callArgsText: callId ? callArgsById.get(callId) : undefined,
+                ref,
+                strategyKind: "idle-tool-fold",
+                retrieveToolName: toolNameForRetrieve,
+                ccrPreview: opts.ccrPreview,
+                countTokens,
+            });
+            if (!candidate) continue;
+            claimedMessageIds.add(msg.id);
+            candidates.push(candidate);
         }
     }
 
@@ -1282,7 +1600,12 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
 }
 
 function applyCommittedEntry<T extends BiliMessage>(m: T, entry: CommittedPruneEntry): T {
-    if (entry.kind === "dedup-read" && typeof entry.stubText === "string") {
+    if (
+        (entry.kind === "dedup-read" ||
+            entry.kind === "idle-tool-fold" ||
+            entry.kind === "emergency-snip") &&
+        typeof entry.stubText === "string"
+    ) {
         return applyDedupReadEntry(m, entry.stubText);
     }
     if (entry.kind === "purge-error-input") {
@@ -1321,10 +1644,80 @@ function boundCommittedEntries(committed: Record<string, CommittedPruneEntry>): 
 /**
  * Batch-commit pruning pass with Prompt Cache safety:
  * 1. Deterministically replays all previously committed prune stubs (0% prefix drift).
- * 2. Scans uncommitted history candidates across `dedup-read`, `purge-error-input`, and `shed-old-media`.
- * 3. Atomically commits candidates ONLY when a fold just committed (`fold-piggyback`) or the
- *    CADOC economic + cooldown gate approves (`cadoc-profitable`).
+ * 2. Detects idle cold-cache window (`idleColdMinutes`) from persisted `lastPassAtMs`.
+ * 3. Scans uncommitted history candidates across `dedup-read`, `purge-error-input`,
+ *    `shed-old-media`, and (when idle cold) lossless `idle-tool-fold`.
+ * 4. Atomically commits candidates on `fold-piggyback`, `idle-cold-cache`, or
+ *    `cadoc-profitable`.
+ * 5. When `snipEnabled` and context exceeds `snipTriggerRatio * modelContextLimit`,
+ *    performs lossless 0-LLM emergency snip down to `snipTargetRatio` (archiving
+ *    every replaced tool result to `contentStore` first; never touches user turns,
+ *    tool calls, thoughts, or `thoughtSignature`).
  */
+/**
+ * Pure deterministic replay of previously committed batch-prune entries (no
+ * turnCounter increment, no new pruning). Used both as step 1 of
+ * `applyBatchPrunePass` and by in-loop `refreshFolded` so Round 2+ re-requests
+ * preserve the exact pruned prefix without cache collapse.
+ *
+ * Also reconciles CCR-archived placeholder refs if `restampContentStore`
+ * renumbered `refByRawId[m.id]` after commit.
+ */
+export function replayBatchPruneCommitted<T extends BiliMessage>(
+    messages: readonly T[],
+    ledger: BatchPruneLedger,
+    opts?: {
+        refByRawId?: Readonly<Record<string, string>>;
+        contentStore?: MessageContentStore;
+        retrieveToolName?: string;
+        maxHeadChars?: number;
+    },
+): { messages: T[]; replayedCount: number; replayedSavingsTokens: number } {
+    const out: T[] = new Array(messages.length);
+    let replayedCount = 0;
+    let replayedSavingsTokens = 0;
+    const toolNameForRetrieve = opts?.retrieveToolName ?? RETRIEVE_TOOL_NAME;
+    const maxHeadChars = opts?.maxHeadChars ?? 96;
+
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.id && hasOwn(ledger.committed, m.id)) {
+            let entry = ledger.committed[m.id]!;
+            if (
+                (entry.kind === "idle-tool-fold" || entry.kind === "emergency-snip") &&
+                typeof entry.stubText === "string" &&
+                opts?.refByRawId &&
+                opts?.contentStore
+            ) {
+                const liveRef = opts.refByRawId[m.id];
+                const parsed = parseStoredPlaceholder(entry.stubText);
+                if (
+                    isValidArchiveRef(liveRef) &&
+                    parsed &&
+                    parsed.ref !== liveRef &&
+                    opts.contentStore.byRef[liveRef]
+                ) {
+                    const updatedStub = restoreStoredPlaceholderText(
+                        liveRef,
+                        opts.contentStore.byRef[liveRef]!,
+                        toolNameForRetrieve,
+                        undefined,
+                        maxHeadChars,
+                    );
+                    entry = { ...entry, stubText: updatedStub };
+                }
+            }
+            out[i] = applyCommittedEntry(m, entry);
+            replayedCount++;
+            replayedSavingsTokens += entry.savedTokens;
+        } else {
+            out[i] = m;
+        }
+    }
+
+    return { messages: out, replayedCount, replayedSavingsTokens };
+}
+
 export function applyBatchPrunePass<T extends BiliMessage>(
     messages: readonly T[],
     opts: ApplyBatchPruneOptions = {},
@@ -1339,29 +1732,47 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             committedNow: 0,
             committedSavingsTokens: 0,
             replayedCount: 0,
+            replayedSavingsTokens: 0,
             pendingCount: 0,
             pendingSavingsTokens: 0,
             gateReason: "disabled",
+            contentStore: opts.contentStore,
+            contentStoreChanged: false,
+            idleColdTriggered: false,
+            snipCommittedCount: 0,
+            snipSavingsTokens: 0,
         };
     }
 
     const countTokens = opts.countTokens ?? defaultCountTokens;
     const estimateImageTokens = opts.estimateImageTokens ?? defaultEstimateImageTokens;
     const nextTurn = baseLedger.turnCounter + 1;
+    const nowMs =
+        typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) && opts.nowMs > 0
+            ? Math.floor(opts.nowMs)
+            : undefined;
+    const nextPassAtMs = nowMs ?? baseLedger.lastPassAtMs;
+
+    const idleThresholdMs = cfg.idleColdMinutes > 0 ? cfg.idleColdMinutes * 60_000 : Number.POSITIVE_INFINITY;
+    const elapsedIdleMs =
+        nowMs !== undefined && typeof baseLedger.lastPassAtMs === "number" && Number.isFinite(baseLedger.lastPassAtMs)
+            ? Math.max(0, nowMs - baseLedger.lastPassAtMs)
+            : 0;
+    const isIdleColdCache = cfg.idleColdMinutes > 0 && elapsedIdleMs >= idleThresholdMs;
+    const allowCcrArchive = opts.allowCcrArchive !== false;
+    const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
 
     // 1. Deterministic replay of all previously committed entries.
-    const out: T[] = new Array(messages.length);
+    const replayed = replayBatchPruneCommitted(messages, baseLedger, {
+        refByRawId: opts.refByRawId,
+        contentStore: opts.contentStore,
+        retrieveToolName: toolNameForRetrieve,
+        maxHeadChars: opts.ccrPreview?.maxHeadChars,
+    });
+    const out = replayed.messages;
+    const replayedCount = replayed.replayedCount;
+    const replayedSavingsTokens = replayed.replayedSavingsTokens;
     const committedIds = new Set<string>(Object.keys(baseLedger.committed));
-    let replayedCount = 0;
-    for (let i = 0; i < messages.length; i++) {
-        const m = messages[i]!;
-        if (m.id && hasOwn(baseLedger.committed, m.id)) {
-            out[i] = applyCommittedEntry(m, baseLedger.committed[m.id]!);
-            replayedCount++;
-        } else {
-            out[i] = m;
-        }
-    }
 
     // 2. Scan new pending candidates on the post-replay view.
     const candidates = scanBatchPruneCandidates(out, {
@@ -1369,6 +1780,12 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         committedIds,
         recoverableRefs: opts.recoverableRefs,
         refByRawId: opts.refByRawId,
+        includeIdleToolFold: isIdleColdCache,
+        allowCcrArchive,
+        excludeTools: opts.excludeTools,
+        ccrPreview: opts.ccrPreview,
+        contentStore: opts.contentStore,
+        retrieveToolName: toolNameForRetrieve,
         countTokens,
         estimateImageTokens,
     });
@@ -1387,6 +1804,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     // 3. Evaluate batch commit gate.
     const gate = evaluateBatchCommitGate({
         foldJustCommitted: opts.foldJustCommitted === true,
+        idleColdCache: isIdleColdCache,
         pendingSavingsTokens,
         cachedPrefixTokens,
         turnsSinceLastCommit,
@@ -1395,50 +1813,154 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     });
 
     const nextCommitted: Record<string, CommittedPruneEntry> = { ...baseLedger.committed };
-    if (!gate.allow) {
-        return {
-            messages: out,
-            ledger: {
-                turnCounter: nextTurn,
-                lastCommitTurn: baseLedger.lastCommitTurn,
-                commits: baseLedger.commits,
-                totalSavedTokens: baseLedger.totalSavedTokens,
-                committed: nextCommitted,
-            },
-            committedNow: 0,
-            committedSavingsTokens: 0,
-            replayedCount,
-            pendingCount: candidates.length,
-            pendingSavingsTokens,
-            gateReason: gate.reason,
-        };
-    }
+    let nextStore = opts.contentStore;
+    let committedNow = 0;
+    let committedSavingsTokens = 0;
+    let gateReason: BatchCommitGateReason = gate.reason;
+    let pendingCount = candidates.length;
+    let remainingPendingSavings = pendingSavingsTokens;
+    let snipCommittedCount = 0;
+    let snipSavingsTokens = 0;
 
-    // 4. Atomically commit and apply all pending candidates.
-    for (const c of candidates) {
+    const commitCandidate = (c: BatchPruneCandidate) => {
+        if (c.storeSpec && nextStore) {
+            nextStore = storeOriginal(nextStore, c.storeSpec);
+        }
         const committedEntry: CommittedPruneEntry = {
             ...c.entry,
             committedAtTurn: nextTurn,
         };
         nextCommitted[c.messageId] = committedEntry;
+        committedIds.add(c.messageId);
         out[c.messageIndex] = applyCommittedEntry(out[c.messageIndex]!, committedEntry);
+        committedNow += 1;
+        committedSavingsTokens += c.savedTokens;
+    };
+
+    if (gate.allow) {
+        for (const c of candidates) {
+            commitCandidate(c);
+        }
+        pendingCount = 0;
+        remainingPendingSavings = 0;
     }
-    boundCommittedEntries(nextCommitted);
+
+    // 4. Lossless 0-LLM emergency snip when context exceeds snipTriggerRatio.
+    const modelContextLimit =
+        typeof opts.modelContextLimit === "number" && Number.isFinite(opts.modelContextLimit) && opts.modelContextLimit > 0
+            ? opts.modelContextLimit
+            : 0;
+    if (cfg.snipEnabled && modelContextLimit > 0) {
+        let baselineTokens: number;
+        if (typeof opts.currentTokens === "number" && Number.isFinite(opts.currentTokens) && opts.currentTokens >= 0) {
+            baselineTokens =
+                opts.currentTokensReflectsReplay === true
+                    ? opts.currentTokens
+                    : Math.max(0, opts.currentTokens - replayedSavingsTokens);
+        } else {
+            baselineTokens = estimatePrefixTokens(out, countTokens, estimateImageTokens);
+        }
+        let effectiveTokens = Math.max(0, baselineTokens - committedSavingsTokens);
+        const triggerTokens = modelContextLimit * cfg.snipTriggerRatio;
+        const targetTokens = modelContextLimit * Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
+
+        if (effectiveTokens >= triggerTokens) {
+            // 4a. Flush any deferred normal candidates first (dedup/error-input/media).
+            if (!gate.allow && candidates.length > 0) {
+                for (const c of candidates) {
+                    if (committedIds.has(c.messageId)) continue;
+                    commitCandidate(c);
+                    snipCommittedCount += 1;
+                    snipSavingsTokens += c.savedTokens;
+                    effectiveTokens = Math.max(0, effectiveTokens - c.savedTokens);
+                }
+                pendingCount = 0;
+                remainingPendingSavings = 0;
+            }
+
+            // 4b. Archive oldest tool results into contentStore and replace with
+            // structured placeholders until reaching targetTokens.
+            if (effectiveTokens > targetTokens && allowCcrArchive && nextStore && opts.refByRawId) {
+                const snipProtectedStart = Math.max(0, out.length - cfg.snipKeepRecentMessages);
+                const turnAges = computeMessageTurnAges(out);
+                const { calls } = pairToolCallsAndResults(out);
+                const callArgsById = buildCallArgsByCallId(calls);
+
+                const passA: number[] = [];
+                const passB: number[] = [];
+                for (let i = 0; i < snipProtectedStart; i++) {
+                    const m = out[i]!;
+                    if (!m.id || isSyntheticAcpMessage(m) || committedIds.has(m.id)) continue;
+                    if (m.role !== "tool" && m.contentType !== "tool-result") continue;
+                    if (messageCarriesInlineImage(m)) continue;
+                    const toolName = effectiveToolResultName(m);
+                    if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+                    const text = readMessageText(m);
+                    if (!isArchivableToolResultText(text)) continue;
+                    if (countTokens(text) < cfg.snipMinToolTokens) continue;
+                    if (!isValidArchiveRef(opts.refByRawId[m.id])) continue;
+                    if (isToolResultError(m, text)) passB.push(i);
+                    else passA.push(i);
+                }
+
+                for (const idx of [...passA, ...passB]) {
+                    if (effectiveTokens <= targetTokens) break;
+                    const msg = out[idx]!;
+                    const text = readMessageText(msg);
+                    const ref = opts.refByRawId[msg.id]!;
+                    const callId = effectiveToolResultCallId(msg);
+                    const candidate = buildArchivedToolFoldCandidate({
+                        msg,
+                        messageIndex: idx,
+                        turnAge: turnAges[idx]!,
+                        text,
+                        toolName: effectiveToolResultName(msg),
+                        callArgsText: callId ? callArgsById.get(callId) : undefined,
+                        ref,
+                        strategyKind: "emergency-snip",
+                        retrieveToolName: toolNameForRetrieve,
+                        ccrPreview: opts.ccrPreview,
+                        countTokens,
+                    });
+                    if (!candidate) continue;
+                    commitCandidate(candidate);
+                    snipCommittedCount += 1;
+                    snipSavingsTokens += candidate.savedTokens;
+                    effectiveTokens = Math.max(0, effectiveTokens - candidate.savedTokens);
+                }
+            }
+
+            if (snipCommittedCount > 0) {
+                gateReason = "emergency-snip";
+            }
+        }
+    }
+
+    if (committedNow > 0) {
+        boundCommittedEntries(nextCommitted);
+    }
 
     return {
         messages: out,
         ledger: {
             turnCounter: nextTurn,
-            lastCommitTurn: nextTurn,
-            commits: baseLedger.commits + 1,
-            totalSavedTokens: baseLedger.totalSavedTokens + pendingSavingsTokens,
+            lastCommitTurn: committedNow > 0 ? nextTurn : baseLedger.lastCommitTurn,
+            commits: committedNow > 0 ? baseLedger.commits + 1 : baseLedger.commits,
+            totalSavedTokens: baseLedger.totalSavedTokens + committedSavingsTokens,
             committed: nextCommitted,
+            ...(nextPassAtMs !== undefined ? { lastPassAtMs: nextPassAtMs } : {}),
         },
-        committedNow: candidates.length,
-        committedSavingsTokens: pendingSavingsTokens,
+        committedNow,
+        committedSavingsTokens,
         replayedCount,
-        pendingCount: 0,
-        pendingSavingsTokens: 0,
-        gateReason: gate.reason,
+        replayedSavingsTokens,
+        pendingCount,
+        pendingSavingsTokens: remainingPendingSavings,
+        gateReason,
+        contentStore: nextStore,
+        contentStoreChanged: nextStore !== opts.contentStore,
+        idleColdTriggered: isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache",
+        snipCommittedCount,
+        snipSavingsTokens,
     };
 }

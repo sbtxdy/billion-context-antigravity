@@ -17,6 +17,10 @@
     "ccr": {
       "enabled": true,
       "minToolTokens": 4000,
+      "exemptErrors": true,
+      "previewMode": "structured",
+      "maxPreviewChars": 600,
+      "maxPreviewLines": 12,
       "excludeTools": [
         "read_file",
         "view_file",
@@ -32,7 +36,14 @@
       "effortRouting": true
     },
     "ingestClean": {
-      "enabled": true
+      "enabled": true,
+      "redactSecrets": true
+    },
+    "compressAudit": {
+      "enabled": true,
+      "mode": "warn",
+      "dateGrounding": true,
+      "redactSecrets": true
     },
     "batchPrune": {
       "enabled": true,
@@ -41,7 +52,15 @@
       "shedOldMedia": true,
       "minSavingsTokens": 8000,
       "horizonTurns": 6,
-      "minCooldownTurns": 8
+      "minCooldownTurns": 8,
+      "idleColdMinutes": 10,
+      "idleMinToolTokens": 500,
+      "idleKeepRecentTools": 5,
+      "snipEnabled": true,
+      "snipTriggerRatio": 0.85,
+      "snipTargetRatio": 0.72,
+      "snipKeepRecentMessages": 6,
+      "snipMinToolTokens": 250
     }
   },
   "guardrails": {
@@ -54,7 +73,11 @@
         "emergencyThresholdPercent": "46%",
         "nudgeGrowthTokens": 120000,
         "tierNudgeTokens": { "t1": 150000 },
-        "priceProfile": { "w": 1, "r": 0.1, "q": 5 }
+        "priceProfile": { "w": 1, "r": 0.1, "q": 5 },
+        "batchPrune": {
+          "snipTriggerRatio": 0.44,
+          "snipTargetRatio": 0.36
+        }
       },
       "models": {
         "gemini-4-neon-xhigh": { "output": 262144 },

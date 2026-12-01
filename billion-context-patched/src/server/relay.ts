@@ -24,7 +24,9 @@ import { applyCompatRoles, applyCompatRolesJson, detectRoleRejection, detectSyst
 import { builtinCompatRoles, builtinRoleRestorePoints, withRestoredRoles } from "../kiro.js";
 import { compressLoopAnthropicJson } from "../compress-loop-anthropic.js";
 import { compressLoopResponsesJson } from "../compress-loop-responses.js";
-import { resolveCompress } from "../compress-settings.js";
+import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
+import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
+import { normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
@@ -54,7 +56,7 @@ import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessa
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
-import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
+import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals, retrieveToolName } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
@@ -2765,7 +2767,31 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     // against them drops the only cross-turn summary carrier and breaks the byte-prefix
                     // at the fold anchor (post-fold cache floor reset to the stable head).
                     const outBase = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
-                    const out = outBase;
+                    let out = outBase;
+                    if (prepared.protocol === "google") {
+                        const resolvedLoopCfg = loopConfig as ResolvedKernelConfig;
+                        if (resolvedLoopCfg.ingestClean?.enabled === true && prepared.session.metadata.ingestClean) {
+                            const cleanLedger = normalizeIngestCleanLedger(prepared.session.metadata.ingestClean);
+                            if (Object.keys(cleanLedger.cleanedById).length > 0) {
+                                out = applyLiveZoneIngestClean(out, {
+                                    config: resolvedLoopCfg.ingestClean,
+                                    ledger: cleanLedger,
+                                    alreadySentIds: new Set(out.map((m) => m.id)),
+                                }).messages;
+                            }
+                        }
+                        if (resolvedLoopCfg.batchPrune?.enabled === true && prepared.session.metadata.batchPrune) {
+                            const bpLedger = normalizeBatchPruneLedger(prepared.session.metadata.batchPrune);
+                            if (Object.keys(bpLedger.committed).length > 0) {
+                                out = replayBatchPruneCommitted(out, bpLedger, {
+                                    refByRawId: prepared.session.state.messageRefs.byRaw,
+                                    contentStore: contentStoreOf(prepared.session),
+                                    retrieveToolName: retrieveToolName(prepared.session),
+                                    maxHeadChars: loopConfig.ccr?.maxHeadChars,
+                                }).messages;
+                            }
+                        }
+                    }
                     // [#1592] Mirror the steady path's per-wire post-processing EXACTLY:
                     // the reasoning drop each prepare* applied, and — only on the
                     // Responses wire — the run-ordering repair (#564). Applying the

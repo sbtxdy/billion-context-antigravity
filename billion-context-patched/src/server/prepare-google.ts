@@ -409,11 +409,13 @@ export async function prepareGoogle(
                 markDirty(session);
             }
             if (cleanRes.cleanedCount > 0) {
-                log("info", `[${sessionId}] [ingest-clean] cleaned ${cleanRes.cleanedCount} live tool result(s), saved ${cleanRes.savedChars} chars (replayed ${cleanRes.replayedCount})`);
+                const redactNote = (cleanRes.redactedCount ?? 0) > 0 ? `, redacted ${cleanRes.redactedCount} secret(s)` : "";
+                log("info", `[${sessionId}] [ingest-clean] cleaned ${cleanRes.cleanedCount} live tool result(s), saved ${cleanRes.savedChars} chars${redactNote} (replayed ${cleanRes.replayedCount})`);
             }
         }
         // Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs,
-        // recoverable old images) gated by fold piggyback or CADOC economic breakeven.
+        // recoverable old images, idle cold-cache archiving, and lossless emergency snip)
+        // gated by fold piggyback, idle cold-cache window, or CADOC economic breakeven.
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
@@ -425,12 +427,33 @@ export async function prepareGoogle(
                 priceProfile: session.metadata.cachePriceProfile as PriceProfile | undefined,
                 recoverableRefs,
                 refByRawId: session.state.messageRefs.byRaw,
+                nowMs: Date.now(),
+                contentStore: contentStoreOf(session),
+                retrieveToolName: retrieveToolName(session),
+                allowCcrArchive: ccrEnabled(session),
+                excludeTools: resolvedCfg.ccr?.excludeTools,
+                ccrPreview: resolvedCfg.ccr
+                    ? {
+                        maxHeadChars: resolvedCfg.ccr.maxHeadChars,
+                        maxPreviewChars: resolvedCfg.ccr.maxPreviewChars,
+                        maxPreviewLines: resolvedCfg.ccr.maxPreviewLines,
+                    }
+                    : undefined,
+                modelContextLimit: config.modelContextLimit,
+                currentTokens: tokenCount,
+                currentTokensReflectsReplay: tokenCountSource === "usage",
             });
             egressMessages = bpRes.messages;
             session.metadata.batchPrune = bpRes.ledger;
-            if (bpRes.committedNow > 0) {
+            if (bpRes.contentStoreChanged && bpRes.contentStore) {
+                adoptContentStore(session, bpRes.contentStore);
+            }
+            if (bpRes.committedNow > 0 || bpRes.contentStoreChanged) {
                 markDirty(session);
-                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
+            }
+            if (bpRes.committedNow > 0) {
+                const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok` : "";
+                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}), replayed ${bpRes.replayedCount}`);
             } else if (bpRes.pendingCount > 0) {
                 log("debug", `[${sessionId}] [batch-prune] deferred ${bpRes.pendingCount} candidate(s) (~${bpRes.pendingSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
             }
@@ -438,6 +461,7 @@ export async function prepareGoogle(
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
         egressMessages = await applyImageRescalePass(egressMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        processedMessages = egressMessages;
         // #7398 all-lanes (ruling 7439-4): the pre-injection core is captured
         // here; the egress authority seam (egress-lane-io) runs after the
         // system is assembled below, so the recorded system row is the

@@ -22,6 +22,16 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import type { ResolvedKernelConfig } from "./compress-settings.js";
+import {
+    auditCompressedBlock,
+    formatAuditLogSummary,
+    formatAuditReceipt,
+    resolveCompressAuditConfig,
+    resolveReferenceDateForMessages,
+    sanitizeBlockSummary,
+    type BlockAuditReport,
+} from "./compress-audit.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -1534,6 +1544,77 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 return compressResult(receipt, "refused", 0, "gate:coverage-regression");
             }
         }
+        // Pre-commit summary sanitization (credential redaction + relative date
+        // grounding) and lightweight zero-LLM audit. Runs BEFORE image-note footer
+        // and the #2748 net-benefit gate so size accounting reflects final stored
+        // summaries and strict-mode critical refusals leave prefix cache untouched.
+        const auditCfg = resolveCompressAuditConfig((ctx.config as ResolvedKernelConfig).compressAudit);
+        const auditReports: BlockAuditReport[] = [];
+        let totalSummaryRedacted = 0;
+        let totalSummaryGrounded = 0;
+        if (auditCfg.enabled || auditCfg.redactSecrets || auditCfg.dateGrounding) {
+            const view = ctx.compressMessages ?? ctx.messages;
+            const auditMsgById = new Map<string, CoreMessage>();
+            for (const m of view) {
+                if (!auditMsgById.has(m.id)) auditMsgById.set(m.id, m);
+            }
+            const knownRefs = new Set<string>(Object.values(res.state.messageRefs?.byRaw ?? {}));
+            for (const b of res.state.blocks) {
+                if (b.startRef) knownRefs.add(b.startRef);
+                if (b.endRef) knownRefs.add(b.endRef);
+            }
+            const nowMs = Date.now();
+            for (const b of res.state.blocks) {
+                const prev = beforeSummaries.get(b.blockId);
+                if (prev !== undefined && prev === b.summary) continue;
+                const coveredMsgs: CoreMessage[] = [];
+                for (const id of b.effectiveMessageIds) {
+                    const m = auditMsgById.get(id);
+                    if (m) coveredMsgs.push(m);
+                }
+                if (auditCfg.redactSecrets || auditCfg.dateGrounding) {
+                    const cov = blockCoverageTimes(b, res.state);
+                    let refDate = cov?.endTs;
+                    if (refDate === undefined && res.state.tsStamps) {
+                        for (const id of b.effectiveMessageIds) {
+                            const ts = res.state.tsStamps[id];
+                            if (typeof ts === "number" && Number.isFinite(ts) && ts > 946_684_800_000 && (refDate === undefined || ts > refDate)) {
+                                refDate = ts;
+                            }
+                        }
+                    }
+                    const sanitized = sanitizeBlockSummary(b.summary, auditCfg, refDate ?? resolveReferenceDateForMessages(coveredMsgs, nowMs));
+                    if (sanitized.changed) {
+                        b.summary = sanitized.summary;
+                        totalSummaryRedacted += sanitized.redactedCount;
+                        totalSummaryGrounded += sanitized.groundedCount;
+                    }
+                }
+                if (auditCfg.enabled) {
+                    auditReports.push(
+                        auditCompressedBlock(b.blockId, b.summary, coveredMsgs, {
+                            config: auditCfg,
+                            knownRefs,
+                            sourceTokens: b.compressedTokens,
+                        }),
+                    );
+                }
+            }
+            if (auditCfg.enabled && auditCfg.mode === "strict") {
+                const criticalReports = auditReports.filter((rep) => rep.criticalCount > 0);
+                if (criticalReports.length > 0) {
+                    const detail = ranges.map((rg) => `${rg.startRef}–${rg.endRef}`).join(", ");
+                    const specKey = normalizedSpecKey(ranges);
+                    const repeatGuard = recordCompressFailure(ctx.session, specKey);
+                    ctx.log(`[acp-proxy: compress REFUSED ${detail} — strict audit failed (${formatAuditLogSummary(criticalReports)}); state left uncommitted, prefix cache untouched]`);
+                    const reasons = criticalReports
+                        .map((rep) => `${rep.blockId}: ${rep.findings.filter((f) => f.severity === "critical").map((f) => `${f.code} (${f.message})`).join(", ")}`)
+                        .join("; ");
+                    const receipt = `[Compression refused: strict summary audit failed — ${reasons}. Nothing was folded and the prefix cache was left untouched. Supply a substantive summary referencing only verified refs from the current context.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
+                    return compressResult(receipt, "refused", 0, "gate:compress-audit");
+                }
+            }
+        }
         // #2748: host-side image notes append a ref-carrying footer to a new
         // block's summary AFTER the kernel's length validation — count that
         // wrapped mass in the net-benefit decision too. Moved above the commit
@@ -1947,6 +2028,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // design (#1718), so it keeps neither the fingerprints nor this note.
         if (changedBlocks.length > 0) {
             msg += "\nEvery summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
+        }
+        if (totalSummaryRedacted > 0 || totalSummaryGrounded > 0) {
+            ctx.log(`[acp-proxy: compress-sanitize redactedSecrets=${totalSummaryRedacted} groundedDates=${totalSummaryGrounded}]`);
+        }
+        const auditReceipt = formatAuditReceipt(auditReports);
+        if (auditReceipt !== "") {
+            msg += auditReceipt;
+            logMsg += `\n[compress-audit] ${formatAuditLogSummary(auditReports)}`;
         }
         // #189 staged compression (gated): a rewrite above the configured max
         // shrink is the shape that trips provider risk-control; steer the model

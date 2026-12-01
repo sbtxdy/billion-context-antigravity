@@ -18,6 +18,7 @@ import type { ReasoningGuardConfig } from "./reasoning-guard.js";
 import type { OutputSteeringConfig } from "./output-steering.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
+import type { CompressAuditConfig } from "./compress-audit.js";
 import { parseExternalSummaryChain, type ExternalSummaryChain, validSummaryCredentialName } from "./external-summary-settings.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
 import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
@@ -619,6 +620,15 @@ export type CompressSettings = {
         /** Max characters for the placeholder head/command preview (kernel
          *  default 96). */
         maxHeadChars?: number;
+        /** Exempt error/failed tool results from placeholder replacement
+         *  (kernel default false). */
+        exemptErrors?: boolean;
+        /** Placeholder preview format: "head" or "structured" (kernel default "head"). */
+        previewMode?: "head" | "structured";
+        /** Max characters for structured preview body (kernel default 600). */
+        maxPreviewChars?: number;
+        /** Max lines for structured preview body (kernel default 12). */
+        maxPreviewLines?: number;
     };
     /** [#1336] Planning-aware retrieval: when `planAware` is true,
      *  search_context re-ranks its candidate blocks against the session's
@@ -747,6 +757,8 @@ export type CompressSettings = {
     ingestClean?: Partial<IngestCleanConfig>;
     /** Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs, recoverable old images) gated by fold piggyback or CADOC breakeven. */
     batchPrune?: Partial<BatchPruneConfig>;
+    /** Lightweight zero-LLM compress-side quality audit, relative date grounding, and summary credential redaction. */
+    compressAudit?: Partial<CompressAuditConfig>;
     /** Optional same-origin lighter model name for in-channel preflight summaries (auto-falls back to the main model on 400/403/404). */
     summaryModel?: string;
 };
@@ -1670,12 +1682,38 @@ function warnAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: Compre
 interface CcrOverrideDivergence {
     /** Where the override lives, e.g. "provider https://api.x.com" or "provider https://api.x.com model gpt-4". */
     level: string;
-    field: "enabled" | "toolName" | "minToolTokens" | "excludeTools" | "maxHeadChars";
+    field:
+        | "enabled"
+        | "toolName"
+        | "minToolTokens"
+        | "excludeTools"
+        | "maxHeadChars"
+        | "exemptErrors"
+        | "previewMode"
+        | "maxPreviewChars"
+        | "maxPreviewLines";
     value: unknown;
     effective: unknown;
 }
 
-const CCR_FIELDS = ["enabled", "toolName", "minToolTokens", "excludeTools", "maxHeadChars"] as const;
+const CCR_FIELDS = [
+    "enabled",
+    "toolName",
+    "minToolTokens",
+    "excludeTools",
+    "maxHeadChars",
+    "exemptErrors",
+    "previewMode",
+    "maxPreviewChars",
+    "maxPreviewLines",
+] as const;
+
+const CCR_OPTIONAL_DEFAULTS = {
+    exemptErrors: false,
+    previewMode: "head" as const,
+    maxPreviewChars: 600,
+    maxPreviewLines: 12,
+};
 
 /** Pure: list every provider/model ccr field that would be ignored in plugin
  *  sessions (base config governs there). Empty when base ccr is not enabled —
@@ -1690,7 +1728,10 @@ export function findCcrPluginDivergences(routes: ProviderRoutes, globalCompress?
         for (const f of CCR_FIELDS) {
             if (!(f in ccr)) continue;
             const value = ccr[f];
-            const effective = base[f] ?? DEFAULT_CCR_CONFIG[f];
+            const fallback = f in DEFAULT_CCR_CONFIG
+                ? (DEFAULT_CCR_CONFIG as unknown as Record<string, unknown>)[f]
+                : (CCR_OPTIONAL_DEFAULTS as Record<string, unknown>)[f];
+            const effective = base[f] ?? fallback;
             const differs = Array.isArray(value) && Array.isArray(effective)
                 ? JSON.stringify(value) !== JSON.stringify(effective)
                 : value !== effective;
@@ -2699,7 +2740,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "maxSummaryLength", "minSummaryLength",
     // #7666: degenerate-terminal retry budget + nudge wording.
     "degenerateRetry",
-    "anchoredSummary", "selfCompactRubric", "ingestClean", "batchPrune", "summaryModel",
+    "anchoredSummary", "selfCompactRubric", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
 ]);
 
 // Deduped per unique key set per process (same pattern as
@@ -3680,15 +3721,36 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const co = c as Record<string, unknown>;
             const cleaned: NonNullable<CompressSettings["ccr"]> = {};
-            for (const key of ["enabled", "minToolTokens", "excludeTools", "toolName", "maxHeadChars"] as const) {
-                if (!(key in co)) continue;
+            const allowedCcrKeys = new Set([
+                "enabled",
+                "minToolTokens",
+                "excludeTools",
+                "toolName",
+                "maxHeadChars",
+                "exemptErrors",
+                "previewMode",
+                "maxPreviewChars",
+                "maxPreviewLines",
+            ]);
+            for (const key of Object.keys(co)) {
+                if (!allowedCcrKeys.has(key)) { ok = false; continue; }
                 const v = co[key];
-                if (key === "enabled") {
+                if (v === undefined) continue;
+                if (key === "enabled" || key === "exemptErrors") {
                     if (typeof v !== "boolean") { ok = false; continue; }
-                    cleaned.enabled = v;
-                } else if (key === "minToolTokens" || key === "maxHeadChars") {
-                    if (typeof v !== "number" || !Number.isFinite(v)) { ok = false; continue; }
                     cleaned[key] = v;
+                } else if (key === "minToolTokens" || key === "maxHeadChars") {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }
+                    cleaned[key] = v;
+                } else if (key === "maxPreviewChars") {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < 40) { ok = false; continue; }
+                    cleaned.maxPreviewChars = Math.floor(v);
+                } else if (key === "maxPreviewLines") {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < 1) { ok = false; continue; }
+                    cleaned.maxPreviewLines = Math.floor(v);
+                } else if (key === "previewMode") {
+                    if (v !== "head" && v !== "structured") { ok = false; continue; }
+                    cleaned.previewMode = v;
                 } else if (key === "excludeTools") {
                     if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) { ok = false; continue; }
                     cleaned.excludeTools = [...v] as string[];
@@ -3810,14 +3872,14 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const ico = ic as Record<string, unknown>;
             const cleaned: Partial<IngestCleanConfig> = {};
-            const allowedKeys = new Set(["enabled", "minChars", "maxConsecutiveBlankLines", "repeatLineThreshold", "minSavedChars", "minSavedRatio", "excludeTools", "maxLedgerEntries"]);
+            const allowedKeys = new Set(["enabled", "minChars", "maxConsecutiveBlankLines", "repeatLineThreshold", "minSavedChars", "minSavedRatio", "excludeTools", "maxLedgerEntries", "redactSecrets"]);
             for (const key of Object.keys(ico)) {
                 if (!allowedKeys.has(key)) { ok = false; continue; }
                 const v = ico[key];
                 if (v === undefined) continue;
-                if (key === "enabled") {
+                if (key === "enabled" || key === "redactSecrets") {
                     if (typeof v !== "boolean") { ok = false; continue; }
-                    cleaned.enabled = v;
+                    (cleaned as Record<string, unknown>)[key] = v;
                 } else if (key === "excludeTools") {
                     if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) { ok = false; continue; }
                     cleaned.excludeTools = [...v] as string[];
@@ -3839,22 +3901,79 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const bpo = bp as Record<string, unknown>;
             const cleaned: Partial<BatchPruneConfig> = {};
-            const boolKeys = new Set(["enabled", "dedupReads", "purgeErrorInputs", "shedOldMedia"]);
-            const numKeys = new Set(["preserveRecentMessages", "errorMinAgeTurns", "errorInputMinChars", "keepRecentMediaTurns", "minSavingsTokens", "horizonTurns", "minCooldownTurns"]);
+            const boolKeys = new Set(["enabled", "dedupReads", "purgeErrorInputs", "shedOldMedia", "snipEnabled"]);
+            const intKeys = new Set([
+                "preserveRecentMessages",
+                "errorMinAgeTurns",
+                "errorInputMinChars",
+                "keepRecentMediaTurns",
+                "minSavingsTokens",
+                "horizonTurns",
+                "minCooldownTurns",
+                "idleMinToolTokens",
+                "idleKeepRecentTools",
+                "snipKeepRecentMessages",
+                "snipMinToolTokens",
+            ]);
+            const floatNonNegKeys = new Set(["idleColdMinutes"]);
+            const ratioKeys = new Set(["snipTriggerRatio", "snipTargetRatio"]);
             for (const key of Object.keys(bpo)) {
                 const v = bpo[key];
                 if (v === undefined) continue;
                 if (boolKeys.has(key)) {
                     if (typeof v !== "boolean") { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = v;
-                } else if (numKeys.has(key)) {
+                } else if (intKeys.has(key)) {
+                    const minVal = key === "horizonTurns" || key === "errorInputMinChars" ? 1 : 0;
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < minVal) { ok = false; continue; }
+                    (cleaned as Record<string, unknown>)[key] = Math.floor(v);
+                } else if (floatNonNegKeys.has(key)) {
                     if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }
+                    (cleaned as Record<string, unknown>)[key] = v;
+                } else if (ratioKeys.has(key)) {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > 1) { ok = false; continue; }
+                    (cleaned as Record<string, unknown>)[key] = v;
+                } else {
+                    ok = false;
+                }
+            }
+            if (
+                cleaned.snipTriggerRatio !== undefined &&
+                cleaned.snipTargetRatio !== undefined &&
+                cleaned.snipTargetRatio > cleaned.snipTriggerRatio
+            ) {
+                ok = false;
+            }
+            if (ok) out.batchPrune = cleaned;
+        }
+    }
+    if ("compressAudit" in obj && obj.compressAudit !== undefined) {
+        const ca = obj.compressAudit;
+        if (!ca || typeof ca !== "object" || Array.isArray(ca)) {
+            ok = false;
+        } else {
+            const cao = ca as Record<string, unknown>;
+            const cleaned: Partial<CompressAuditConfig> = {};
+            const boolKeys = new Set(["enabled", "dateGrounding", "redactSecrets"]);
+            const intKeys = new Set(["minSourceTokens", "maxReportedPaths"]);
+            for (const key of Object.keys(cao)) {
+                const v = cao[key];
+                if (v === undefined) continue;
+                if (boolKeys.has(key)) {
+                    if (typeof v !== "boolean") { ok = false; continue; }
+                    (cleaned as Record<string, unknown>)[key] = v;
+                } else if (key === "mode") {
+                    if (v !== "warn" && v !== "strict") { ok = false; continue; }
+                    cleaned.mode = v;
+                } else if (intKeys.has(key)) {
+                    const minVal = key === "maxReportedPaths" ? 1 : 0;
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < minVal) { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = Math.floor(v);
                 } else {
                     ok = false;
                 }
             }
-            if (ok) out.batchPrune = cleaned;
+            if (ok) out.compressAudit = cleaned;
         }
     }
     if (!ok) return undefined;

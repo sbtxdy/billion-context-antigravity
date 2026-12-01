@@ -7,6 +7,7 @@ import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from
 import { shippedPacksSource } from "./chat-pack.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
+import type { CompressAuditConfig } from "./compress-audit.js";
 
 export type { CompressSettings } from "./config.js";
 
@@ -74,6 +75,7 @@ export function mergeCompress(
     const degenerateRetryLevels = [global?.degenerateRetry, provider?.degenerateRetry, model?.degenerateRetry].filter(Boolean) as NonNullable<CompressSettings["degenerateRetry"]>[];
     const ingestCleanLevels = [global?.ingestClean, provider?.ingestClean, model?.ingestClean].filter(Boolean) as NonNullable<CompressSettings["ingestClean"]>[];
     const batchPruneLevels = [global?.batchPrune, provider?.batchPrune, model?.batchPrune].filter(Boolean) as NonNullable<CompressSettings["batchPrune"]>[];
+    const compressAuditLevels = [global?.compressAudit, provider?.compressAudit, model?.compressAudit].filter(Boolean) as NonNullable<CompressSettings["compressAudit"]>[];
     return {
         modelContextLimit: pick("modelContextLimit"),
         outputHeadroomMaxPct: pick("outputHeadroomMaxPct"),
@@ -132,6 +134,7 @@ export function mergeCompress(
         selfCompactRubric: pick("selfCompactRubric"),
         ingestClean: ingestCleanLevels.length > 0 ? Object.assign({}, ...ingestCleanLevels) : undefined,
         batchPrune: batchPruneLevels.length > 0 ? Object.assign({}, ...batchPruneLevels) : undefined,
+        compressAudit: compressAuditLevels.length > 0 ? Object.assign({}, ...compressAuditLevels) : undefined,
         summaryModel: pick("summaryModel"),
     };
 }
@@ -328,6 +331,7 @@ export type ResolvedKernelConfig = Config & {
     protectedUserPatterns?: string[];
     ingestClean?: Partial<IngestCleanConfig>;
     batchPrune?: Partial<BatchPruneConfig>;
+    compressAudit?: Partial<CompressAuditConfig>;
     summaryModel?: string;
 };
 
@@ -433,6 +437,10 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             minToolTokens: s.ccr.minToolTokens ?? d.minToolTokens,
             excludeTools: s.ccr.excludeTools ?? [...d.excludeTools],
             maxHeadChars: s.ccr.maxHeadChars ?? d.maxHeadChars,
+            ...(s.ccr.exemptErrors !== undefined ? { exemptErrors: s.ccr.exemptErrors } : {}),
+            ...(s.ccr.previewMode !== undefined ? { previewMode: s.ccr.previewMode } : {}),
+            ...(s.ccr.maxPreviewChars !== undefined ? { maxPreviewChars: s.ccr.maxPreviewChars } : {}),
+            ...(s.ccr.maxPreviewLines !== undefined ? { maxPreviewLines: s.ccr.maxPreviewLines } : {}),
         };
     }
     // Host-marked current-task prompts: the kernel already hard-excludes any
@@ -485,6 +493,7 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
         ...(s.ingestClean !== undefined ? { ingestClean: s.ingestClean } : ((base as ResolvedKernelConfig).ingestClean !== undefined ? { ingestClean: (base as ResolvedKernelConfig).ingestClean } : {})),
         ...(s.batchPrune !== undefined ? { batchPrune: s.batchPrune } : ((base as ResolvedKernelConfig).batchPrune !== undefined ? { batchPrune: (base as ResolvedKernelConfig).batchPrune } : {})),
+        ...(s.compressAudit !== undefined ? { compressAudit: s.compressAudit } : ((base as ResolvedKernelConfig).compressAudit !== undefined ? { compressAudit: (base as ResolvedKernelConfig).compressAudit } : {})),
         ...(s.summaryModel !== undefined ? { summaryModel: s.summaryModel } : ((base as ResolvedKernelConfig).summaryModel !== undefined ? { summaryModel: (base as ResolvedKernelConfig).summaryModel } : {})),
     };
     return resolved;

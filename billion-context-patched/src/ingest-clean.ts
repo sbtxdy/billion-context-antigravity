@@ -1,4 +1,6 @@
+import { isStoredPlaceholderText } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
+import { redactSecretsInText } from "./secret-redact.js";
 
 export interface IngestCleanConfig {
     enabled: boolean;
@@ -9,6 +11,8 @@ export interface IngestCleanConfig {
     minSavedRatio: number;
     excludeTools: string[];
     maxLedgerEntries?: number;
+    /** Deterministically redact high-confidence credentials on brand-new live tool outputs (independent of minChars/excludeTools). Default false (opt-in). */
+    redactSecrets?: boolean;
 }
 
 export const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> = Object.freeze({
@@ -31,6 +35,7 @@ export const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> 
         "apply_edits",
     ],
     maxLedgerEntries: 4000,
+    redactSecrets: false,
 });
 
 export interface IngestCleanLedger {
@@ -44,6 +49,7 @@ export interface CleanTextResult {
     text: string;
     changed: boolean;
     savedChars: number;
+    redactedCount?: number;
 }
 
 export interface ApplyIngestCleanOptions {
@@ -60,6 +66,7 @@ export interface ApplyIngestCleanResult<T extends BiliMessage = BiliMessage> {
     replayedCount: number;
     skippedAlreadySentCount: number;
     savedChars: number;
+    redactedCount?: number;
 }
 
 type PlainRecord = Record<string, unknown>;
@@ -125,6 +132,10 @@ export function resolveIngestCleanConfig(raw?: Partial<IngestCleanConfig>): Requ
             1,
             DEFAULT_INGEST_CLEAN_CONFIG.maxLedgerEntries,
         ),
+        redactSecrets:
+            typeof raw.redactSecrets === "boolean"
+                ? raw.redactSecrets
+                : DEFAULT_INGEST_CLEAN_CONFIG.redactSecrets,
     };
 }
 
@@ -201,91 +212,118 @@ export function isToolExcludedFromIngestClean(
     return false;
 }
 
-/** Deterministic, lossless-semantics cleaner for noisy tool outputs. */
+/** Deterministic, lossless-semantics cleaner + optional credential redactor for tool outputs. */
 export function cleanToolOutputText(
     text: string,
     cfg: Partial<IngestCleanConfig> = DEFAULT_INGEST_CLEAN_CONFIG,
+    opts?: { noiseClean?: boolean },
 ): CleanTextResult {
     const resolved = resolveIngestCleanConfig(cfg);
-    if (typeof text !== "string" || text.length < resolved.minChars) {
-        return { text, changed: false, savedChars: 0 };
+    if (typeof text !== "string") {
+        return { text, changed: false, savedChars: 0, redactedCount: 0 };
     }
 
-    // 1. Strip ANSI CSI, OSC, charset and single-char ESC control sequences.
-    let s = text.replace(ANSI_ESCAPE_RE, "");
+    const runNoiseClean = opts?.noiseClean !== false && text.length >= resolved.minChars;
+    let working = text;
+    let noiseChanged = false;
 
-    // 2. Normalize CRLF and fold residual CR progress-bar overwrite frames.
-    s = s.replace(/\r\n/g, "\n");
-    const rawLines = s.split("\n");
-    const crFoldedLines: string[] = new Array(rawLines.length);
-    for (let i = 0; i < rawLines.length; i++) {
-        const line = rawLines[i]!;
-        if (!line.includes("\r")) {
-            crFoldedLines[i] = line;
-            continue;
-        }
-        const segments = line.split("\r");
-        let chosen = "";
-        for (let j = segments.length - 1; j >= 0; j--) {
-            if (segments[j]!.length > 0) {
-                chosen = segments[j]!;
-                break;
+    if (runNoiseClean) {
+        // 1. Strip ANSI CSI, OSC, charset and single-char ESC control sequences.
+        let s = text.replace(ANSI_ESCAPE_RE, "");
+
+        // 2. Normalize CRLF and fold residual CR progress-bar overwrite frames.
+        s = s.replace(/\r\n/g, "\n");
+        const rawLines = s.split("\n");
+        const crFoldedLines: string[] = new Array(rawLines.length);
+        for (let i = 0; i < rawLines.length; i++) {
+            const line = rawLines[i]!;
+            if (!line.includes("\r")) {
+                crFoldedLines[i] = line;
+                continue;
             }
+            const segments = line.split("\r");
+            let chosen = "";
+            for (let j = segments.length - 1; j >= 0; j--) {
+                if (segments[j]!.length > 0) {
+                    chosen = segments[j]!;
+                    break;
+                }
+            }
+            crFoldedLines[i] = chosen;
         }
-        crFoldedLines[i] = chosen;
-    }
 
-    // 3. Fold consecutive identical non-blank lines (>= repeatLineThreshold).
-    const dedupedLines: string[] = [];
-    for (let i = 0; i < crFoldedLines.length; ) {
-        const line = crFoldedLines[i]!;
-        if (line.trim().length === 0) {
-            dedupedLines.push(line);
-            i++;
-            continue;
+        // 3. Fold consecutive identical non-blank lines (>= repeatLineThreshold).
+        const dedupedLines: string[] = [];
+        for (let i = 0; i < crFoldedLines.length; ) {
+            const line = crFoldedLines[i]!;
+            if (line.trim().length === 0) {
+                dedupedLines.push(line);
+                i++;
+                continue;
+            }
+            let j = i + 1;
+            while (j < crFoldedLines.length && crFoldedLines[j] === line) {
+                j++;
+            }
+            const count = j - i;
+            if (count >= resolved.repeatLineThreshold) {
+                dedupedLines.push(line);
+                dedupedLines.push(`... [repeated ${count - 1} more times]`);
+            } else {
+                for (let k = 0; k < count; k++) dedupedLines.push(line);
+            }
+            i = j;
         }
-        let j = i + 1;
-        while (j < crFoldedLines.length && crFoldedLines[j] === line) {
-            j++;
-        }
-        const count = j - i;
-        if (count >= resolved.repeatLineThreshold) {
-            dedupedLines.push(line);
-            dedupedLines.push(`... [repeated ${count - 1} more times]`);
-        } else {
-            for (let k = 0; k < count; k++) dedupedLines.push(line);
-        }
-        i = j;
-    }
 
-    // 4. Compress excessive consecutive blank lines.
-    const finalLines: string[] = [];
-    let blankRun = 0;
-    for (const line of dedupedLines) {
-        if (line.trim().length === 0) {
-            blankRun++;
-            if (blankRun <= resolved.maxConsecutiveBlankLines) {
+        // 4. Compress excessive consecutive blank lines.
+        const finalLines: string[] = [];
+        let blankRun = 0;
+        for (const line of dedupedLines) {
+            if (line.trim().length === 0) {
+                blankRun++;
+                if (blankRun <= resolved.maxConsecutiveBlankLines) {
+                    finalLines.push(line);
+                }
+            } else {
+                blankRun = 0;
                 finalLines.push(line);
             }
-        } else {
-            blankRun = 0;
-            finalLines.push(line);
+        }
+
+        const cleaned = finalLines.join("\n");
+        const noiseSaved = text.length - cleaned.length;
+
+        // 5. Enforce minimum absolute and relative savings gates on noise cleaning.
+        if (
+            noiseSaved > 0 &&
+            noiseSaved >= resolved.minSavedChars &&
+            (text.length === 0 || noiseSaved / text.length >= resolved.minSavedRatio)
+        ) {
+            working = cleaned;
+            noiseChanged = true;
         }
     }
 
-    const cleaned = finalLines.join("\n");
-    const savedChars = text.length - cleaned.length;
-
-    // 5. Enforce minimum absolute and relative savings gates.
-    if (
-        savedChars <= 0 ||
-        savedChars < resolved.minSavedChars ||
-        (text.length > 0 && savedChars / text.length < resolved.minSavedRatio)
-    ) {
-        return { text, changed: false, savedChars: 0 };
+    // 6. Optional deterministic credential redaction (independent of minChars/savings gates).
+    let redactedCount = 0;
+    if (resolved.redactSecrets) {
+        const red = redactSecretsInText(working);
+        if (red.changed) {
+            working = red.text;
+            redactedCount = red.redactedCount;
+        }
     }
 
-    return { text: cleaned, changed: true, savedChars };
+    if (!noiseChanged && redactedCount === 0) {
+        return { text, changed: false, savedChars: 0, redactedCount: 0 };
+    }
+
+    return {
+        text: working,
+        changed: true,
+        savedChars: Math.max(0, text.length - working.length),
+        redactedCount,
+    };
 }
 
 function isSyntheticAcpMessage(m: BiliMessage): boolean {
@@ -439,10 +477,12 @@ function applyGooglePatchToMessage<T extends BiliMessage>(m: T, patch: GoogleRes
 function cleanGoogleToolMessage<T extends BiliMessage>(
     m: T,
     cfg: Required<IngestCleanConfig>,
-): { message: T; storedValue: string; savedChars: number } | undefined {
+    noiseClean: boolean,
+): { message: T; storedValue: string; savedChars: number; redactedCount: number } | undefined {
     if (!Array.isArray(m.rawGoogleParts)) return undefined;
     const partPatches: Record<string, Record<string, string>> = {};
     let totalSaved = 0;
+    let totalRedacted = 0;
     let changedFieldCount = 0;
     let singleOrig: string | undefined;
     let singleCleaned: string | undefined;
@@ -464,12 +504,13 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
         for (const key of keys) {
             const val = resp[key];
             if (typeof val !== "string") continue;
-            const res = cleanToolOutputText(val, cfg);
+            const res = cleanToolOutputText(val, cfg, { noiseClean });
             if (!res.changed) continue;
             if (!nextResp) nextResp = { ...resp };
             nextResp[key] = res.text;
             fieldMap[key] = res.text;
             totalSaved += res.savedChars;
+            totalRedacted += res.redactedCount ?? 0;
             changedFieldCount++;
             singleOrig = val;
             singleCleaned = res.text;
@@ -487,7 +528,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
         };
     });
 
-    if (totalSaved <= 0) return undefined;
+    if (changedFieldCount === 0) return undefined;
 
     const nextText = projectGoogleResponseText(
         nextParts,
@@ -504,6 +545,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
         message: withUpdatedText(m, nextText, { rawGoogleParts: nextParts }),
         storedValue: JSON.stringify(patch),
         savedChars: totalSaved,
+        redactedCount: totalRedacted,
     };
 }
 
@@ -559,6 +601,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             replayedCount: 0,
             skippedAlreadySentCount: 0,
             savedChars: 0,
+            redactedCount: 0,
         };
     }
 
@@ -574,10 +617,22 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
     let replayedCount = 0;
     let skippedAlreadySentCount = 0;
     let savedChars = 0;
+    let redactedCount = 0;
 
     for (let i = 0; i < messages.length; i++) {
         const m = messages[i]!;
         const id = m.id;
+
+        // 0. Never overwrite a CCR stored placeholder with raw or cleaned bytes
+        // (googleToCore keeps rawGoogleParts carrying the original response).
+        if (typeof m.text === "string" && isStoredPlaceholderText(m.text)) {
+            if (typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
+                seenSet.add(id);
+                nextLedger.seenIds.push(id);
+            }
+            out[i] = m;
+            continue;
+        }
 
         // 1. Deterministic replay for messages cleaned on first arrival.
         if (typeof id === "string" && id.length > 0 && hasOwn(nextLedger.cleanedById, id)) {
@@ -617,13 +672,14 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         }
 
         const toolName = effectiveToolName(m);
-        if (isToolExcludedFromIngestClean(toolName, cfg.excludeTools)) {
+        const noiseClean = !isToolExcludedFromIngestClean(toolName, cfg.excludeTools);
+        if (!noiseClean && !cfg.redactSecrets) {
             out[i] = m;
             continue;
         }
 
         if (hasGoogleFunctionResponse(m)) {
-            const cleaned = cleanGoogleToolMessage(m, cfg);
+            const cleaned = cleanGoogleToolMessage(m, cfg, noiseClean);
             if (cleaned) {
                 if (typeof id === "string" && id.length > 0) {
                     nextLedger.cleanedById[id] = cleaned.storedValue;
@@ -631,6 +687,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                 out[i] = cleaned.message;
                 cleanedCount++;
                 savedChars += cleaned.savedChars;
+                redactedCount += cleaned.redactedCount;
                 continue;
             }
             out[i] = m;
@@ -639,7 +696,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
 
         const rawText = readMessageText(m);
         if (typeof rawText === "string") {
-            const res = cleanToolOutputText(rawText, cfg);
+            const res = cleanToolOutputText(rawText, cfg, { noiseClean });
             if (res.changed) {
                 if (typeof id === "string" && id.length > 0) {
                     nextLedger.cleanedById[id] = res.text;
@@ -647,6 +704,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                 out[i] = applyPlainStringToMessage(m, res.text);
                 cleanedCount++;
                 savedChars += res.savedChars;
+                redactedCount += res.redactedCount ?? 0;
                 continue;
             }
         }
@@ -663,5 +721,6 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         replayedCount,
         skippedAlreadySentCount,
         savedChars,
+        redactedCount,
     };
 }

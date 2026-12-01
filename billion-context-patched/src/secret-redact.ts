@@ -1,0 +1,239 @@
+/**
+ * Deterministic, linear-time credential redaction for live tool outputs and
+ * committed compression summaries.
+ *
+ * Design invariants:
+ * - Zero randomness or wall-clock output (Prompt Cache byte-identical replay).
+ * - Strictly idempotent: running twice produces identical output with changed=false.
+ * - Linear time without catastrophic backtracking (PEM blocks scanned with indexOf).
+ * - High-confidence patterns only to avoid corrupting normal code identifiers or docs.
+ */
+
+export interface SecretRedactResult {
+    text: string;
+    changed: boolean;
+    redactedCount: number;
+    kinds: string[];
+}
+
+interface SecretRule {
+    kind: string;
+    re: RegExp;
+    format: (...args: string[]) => string | null;
+}
+
+const PLACEHOLDER_SECRETS = new Set([
+    "password",
+    "passwd",
+    "secret",
+    "changeme",
+    "your_password",
+    "your-password",
+    "your_secret",
+    "your-secret",
+    "placeholder",
+    "example",
+    "dummy",
+    "testpass",
+    "testpassword",
+    "postgres",
+    "root",
+    "admin",
+    "123456",
+    "12345678",
+]);
+
+function tailHint(secret: string): string {
+    if (secret.length < 12) return "";
+    return `:…${secret.slice(-4)}`;
+}
+
+function tokenTag(kind: string, secret: string): string {
+    return `[REDACTED:${kind}${tailHint(secret)}]`;
+}
+
+function isPlaceholderValue(value: string): boolean {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return true;
+    if (trimmed.startsWith("[REDACTED:")) return true;
+    if (trimmed.startsWith("<") && trimmed.endsWith(">")) return true;
+    if (trimmed.startsWith("${") && trimmed.endsWith("}")) return true;
+    if (trimmed.startsWith("$") && /^[A-Z0-9_]+$/.test(trimmed.slice(1))) return true;
+    if (/^[*xX.#_-]+$/.test(trimmed)) return true;
+    const lower = trimmed.toLowerCase();
+    if (PLACEHOLDER_SECRETS.has(lower)) return true;
+    if (/^(?:your|my|example|sample|dummy|fake|test)[_-]/.test(lower)) return true;
+    return false;
+}
+
+/** Replace PEM private key blocks using linear indexOf scanning (immune to ReDoS). */
+function redactPemPrivateKeys(input: string): { text: string; count: number } {
+    const BEGIN_PREFIX = "-----BEGIN ";
+    const BEGIN_SUFFIX = "PRIVATE KEY-----";
+    const END_PREFIX = "-----END ";
+    const END_SUFFIX = "PRIVATE KEY-----";
+
+    if (!input.includes(BEGIN_SUFFIX)) return { text: input, count: 0 };
+
+    let cursor = 0;
+    let count = 0;
+    let out = "";
+
+    while (cursor < input.length) {
+        const beginIdx = input.indexOf(BEGIN_PREFIX, cursor);
+        if (beginIdx === -1) break;
+        const headerEnd = input.indexOf("-----", beginIdx + BEGIN_PREFIX.length);
+        if (headerEnd === -1) break;
+        const header = input.slice(beginIdx, headerEnd + 5);
+        if (!header.endsWith(BEGIN_SUFFIX) || header.length > 64 || header.includes("\n")) {
+            out += input.slice(cursor, beginIdx + BEGIN_PREFIX.length);
+            cursor = beginIdx + BEGIN_PREFIX.length;
+            continue;
+        }
+
+        const endSearchStart = headerEnd + 5;
+        const endMarkerIdx = input.indexOf(END_PREFIX, endSearchStart);
+        if (endMarkerIdx === -1) {
+            out += input.slice(cursor, endSearchStart);
+            cursor = endSearchStart;
+            continue;
+        }
+        const footerEnd = input.indexOf("-----", endMarkerIdx + END_PREFIX.length);
+        if (footerEnd === -1) {
+            out += input.slice(cursor, endSearchStart);
+            cursor = endSearchStart;
+            continue;
+        }
+        const footer = input.slice(endMarkerIdx, footerEnd + 5);
+        if (!footer.endsWith(END_SUFFIX) || footer.length > 64 || footer.includes("\n")) {
+            out += input.slice(cursor, endSearchStart);
+            cursor = endSearchStart;
+            continue;
+        }
+
+        out += input.slice(cursor, beginIdx);
+        out += "[REDACTED:private_key_pem]";
+        cursor = footerEnd + 5;
+        count++;
+    }
+
+    if (count === 0) return { text: input, count: 0 };
+    out += input.slice(cursor);
+    return { text: out, count };
+}
+
+const SECRET_RULES: readonly SecretRule[] = [
+    // Anthropic API keys (sk-ant-api03-... or sk-ant-...)
+    {
+        kind: "anthropic_key",
+        re: /\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b/g,
+        format: (match) => tokenTag("anthropic_key", match),
+    },
+    // OpenAI scoped keys (sk-proj-..., sk-svcacct-..., sk-admin-...) and legacy T3BlbkFJ keys
+    {
+        kind: "openai_key",
+        re: /\bsk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{16,}T3BlbkFJ[A-Za-z0-9]{16,})\b/g,
+        format: (match) => tokenTag("openai_key", match),
+    },
+    // Google / Gemini API keys (AIza + 35 base64url chars)
+    {
+        kind: "google_api_key",
+        re: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+        format: (match) => tokenTag("google_api_key", match),
+    },
+    // GitHub classic & fine-grained PATs
+    {
+        kind: "github_token",
+        re: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,})\b/g,
+        format: (match) => tokenTag("github_token", match),
+    },
+    // GitLab PATs
+    {
+        kind: "gitlab_token",
+        re: /\bglpat-[A-Za-z0-9_-]{20,}\b/g,
+        format: (match) => tokenTag("gitlab_token", match),
+    },
+    // AWS access key IDs (AKIA / ASIA + 16 uppercase alnum)
+    {
+        kind: "aws_access_key",
+        re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+        format: (match) => tokenTag("aws_access_key", match),
+    },
+    // Slack tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-)
+    {
+        kind: "slack_token",
+        re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+        format: (match) => tokenTag("slack_token", match),
+    },
+    // Stripe live / test secret & restricted keys
+    {
+        kind: "stripe_key",
+        re: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}\b/g,
+        format: (match) => tokenTag("stripe_key", match),
+    },
+    // Bearer JWT tokens (three base64url segments starting with eyJ)
+    {
+        kind: "bearer_jwt",
+        re: /\b(Bearer[ \t]+)(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gi,
+        format: (_match, prefix, jwt) => `${prefix}${tokenTag("bearer_jwt", jwt)}`,
+    },
+    // Database / proxy / HTTP URL inline credentials (scheme://user:PASS@host)
+    {
+        kind: "url_password",
+        re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|socks5h?|https?):\/\/[^:\s/@"'<>]{1,64}:)([^@\s"'<>]{6,128})(@)/gi,
+        format: (_match, head, pass, at) => {
+            if (isPlaceholderValue(pass)) return null;
+            return `${head}[REDACTED:url_password]${at}`;
+        },
+    },
+];
+
+/**
+ * Deterministically redact high-confidence credentials in arbitrary text.
+ * Returns `{ text, changed, redactedCount, kinds }`.
+ */
+export function redactSecretsInText(input: string): SecretRedactResult {
+    if (typeof input !== "string" || input.length < 16) {
+        return { text: input, changed: false, redactedCount: 0, kinds: [] };
+    }
+
+    let current = input;
+    let totalCount = 0;
+    const kindsSet = new Set<string>();
+
+    const pem = redactPemPrivateKeys(current);
+    if (pem.count > 0) {
+        current = pem.text;
+        totalCount += pem.count;
+        kindsSet.add("private_key_pem");
+    }
+
+    for (const rule of SECRET_RULES) {
+        rule.re.lastIndex = 0;
+        let ruleHits = 0;
+        const next = current.replace(rule.re, (...args: unknown[]) => {
+            const match = args[0] as string;
+            // Capture groups precede offset & full string in String.prototype.replace callback.
+            const captures = args.slice(1, -2).filter((v): v is string => typeof v === "string");
+            const replacement = rule.format(match, ...captures);
+            if (replacement === null || replacement === match) return match;
+            ruleHits++;
+            return replacement;
+        });
+        if (ruleHits > 0) {
+            current = next;
+            totalCount += ruleHits;
+            kindsSet.add(rule.kind);
+        }
+    }
+
+    if (totalCount === 0 || current === input) {
+        return { text: input, changed: false, redactedCount: 0, kinds: [] };
+    }
+    return {
+        text: current,
+        changed: true,
+        redactedCount: totalCount,
+        kinds: [...kindsSet],
+    };
+}
