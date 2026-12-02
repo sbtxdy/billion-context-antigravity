@@ -643,3 +643,233 @@ function Stop-Process {
         rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test("AC-W1: stale bili-proxy.pid reused by unrelated node process is never force-killed or mistaken for proxy", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-pid-reuse-"));
+    const killedLog = path.join(tmpDir, "killed.log");
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+    writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99301\n", "utf8");
+
+    const srv = await startMockLoopbackServer((_req, res) => {
+        res.writeHead(500);
+        res.end("down");
+    });
+
+    try {
+        // 1. stop-bili-proxy.ps1 must NOT kill PID 99301 because its CommandLine is an unrelated Vite dev server
+        const stopWrapper = `
+$global:MockKilledLog = ${psQuote(killedLog)}
+function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) }
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Id -contains 99301) {
+        return @([PSCustomObject]@{ Id = 99301; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node C:\\projects\\my-web-app\\node_modules\\vite\\bin\\vite.js' })
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @()
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockKilledLog -Value ($Id -join ',')
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${srv.port}
+`;
+        const stopRes = await runPsInlineAsync(exe, stopWrapper, { cwd: tmpDir });
+        assert.equal(stopRes.status, 0, stopRes.stderr || stopRes.stdout);
+        assert.equal(existsSync(killedLog), false, "Reused PID belonging to unrelated node process MUST NEVER be killed");
+        assert.equal(existsSync(path.join(tmpDir, "bili-proxy.pid")), false, "Stale PID file must still be cleaned up");
+
+        // 2. launch-antigravity.ps1 helpers must NOT treat reused PID 99301 as active or residual bili proxy
+        writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99301\n", "utf8");
+        const launchHelperCheck = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
+$fnAsts = $ast.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Get-PidFromFile','Test-IsBiliNodeProcess','Get-PortListenerNodeProcess','Get-ActiveProxyProcess','Test-HasResidualProxy')
+}, $true)
+foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
+
+$PidFile = ${psQuote(path.join(tmpDir, "bili-proxy.pid"))}
+$Port = ${srv.port}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Id -contains 99301) { return [PSCustomObject]@{ Id = 99301; ProcessName = 'node' } }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node C:\\projects\\my-web-app\\vite.js' })
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @([PSCustomObject]@{ OwningProcess = 99301 })
+}
+
+$active = Get-ActiveProxyProcess
+$residual = Test-HasResidualProxy
+[PSCustomObject]@{
+    activeIsNull = ($null -eq $active)
+    residual = [bool]$residual
+} | ConvertTo-Json -Compress
+`;
+        const helperRes = await runPsInlineAsync(exe, launchHelperCheck, { cwd: tmpDir });
+        assert.equal(helperRes.status, 0, helperRes.stderr || helperRes.stdout);
+        const parsed = JSON.parse(helperRes.stdout.trim());
+        assert.equal(parsed.activeIsNull, true, "Get-ActiveProxyProcess must ignore unrelated node on reused PID");
+        assert.equal(parsed.residual, false, "Test-HasResidualProxy must ignore unrelated node on reused PID");
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("AC-W1: stop-bili-proxy.ps1 real timing — waits through slow graceful drain and force-kills only after timeout", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-stop-timing-"));
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+
+    // Part A: slow graceful drain (~350ms with real Start-Sleep) must finish cleanly without Stop-Process
+    const aliveSlow = path.join(tmpDir, "alive-slow.flag");
+    const killedSlow = path.join(tmpDir, "killed-slow.log");
+    writeFileSync(aliveSlow, "1", "utf8");
+    writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99401\n", "utf8");
+
+    const slowSrv = await startMockLoopbackServer((req, res) => {
+        if (req.method === "POST" && req.url === "/__bili/shutdown") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            setTimeout(() => { try { writeFileSync(aliveSlow, "0", "utf8"); } catch { /* cleaned up */ } }, 350);
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    // Part B: hung shutdown past GracefulTimeoutMs=600ms must escalate to force-stop matching PID
+    const killedHung = path.join(tmpDir, "killed-hung.log");
+    const hungSrv = await startMockLoopbackServer((req, res) => {
+        if (req.method === "POST" && req.url === "/__bili/shutdown") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    try {
+        const slowScript = `
+$global:SlowAlive = ${psQuote(aliveSlow)}
+$global:SlowKilled = ${psQuote(killedSlow)}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ((Get-Content $global:SlowAlive -Raw).Trim() -eq '1' -and ($Id -contains 99401)) {
+        return @([PSCustomObject]@{ Id = 99401; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    if ((Get-Content $global:SlowAlive -Raw).Trim() -eq '1') {
+        return @([PSCustomObject]@{ ProcessId = 99401; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @()
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:SlowKilled -Value ($Id -join ',')
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${slowSrv.port} -GracefulTimeoutMs 3000
+`;
+        const tSlowStart = Date.now();
+        const slowRes = await runPsInlineAsync(exe, slowScript, { cwd: tmpDir });
+        const slowElapsed = Date.now() - tSlowStart;
+        assert.equal(slowRes.status, 0, slowRes.stderr || slowRes.stdout);
+        assert.equal(existsSync(killedSlow), false, "Slow graceful exit within budget must NEVER trigger Stop-Process");
+        assert.ok(slowElapsed >= 300, `expected real wait for slow drain, elapsed=${slowElapsed}ms`);
+
+        writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99402\n", "utf8");
+        const hungScript = `
+$global:HungAlive = $true
+$global:HungKilled = ${psQuote(killedHung)}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($global:HungAlive -and ($Id -contains 99402)) {
+        return @([PSCustomObject]@{ Id = 99402; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    if ($global:HungAlive) {
+        return @([PSCustomObject]@{ ProcessId = 99402; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @()
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    $global:HungAlive = $false
+    Add-Content -Path $global:HungKilled -Value ($Id -join ',')
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${hungSrv.port} -GracefulTimeoutMs 600
+`;
+        const tHungStart = Date.now();
+        const hungRes = await runPsInlineAsync(exe, hungScript, { cwd: tmpDir });
+        const hungElapsed = Date.now() - tHungStart;
+        assert.equal(hungRes.status, 0, hungRes.stderr || hungRes.stdout);
+        assert.ok(existsSync(killedHung), "Hung process past GracefulTimeoutMs must escalate to Stop-Process");
+        assert.equal(readFileSync(killedHung, "utf8").trim(), "99402");
+        assert.ok(hungElapsed >= 500, `expected script to wait full timeout before force-kill, elapsed=${hungElapsed}ms`);
+    } finally {
+        await slowSrv.close();
+        await hungSrv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

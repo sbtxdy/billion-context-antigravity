@@ -1,4 +1,4 @@
-import { readdir, rm, rmdir, stat } from "node:fs/promises";
+import { readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import path from "node:path";
 import { log as loggerLog } from "./logger.js";
@@ -264,12 +264,41 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             continue;
         }
         if (!st.isFile() || now - st.mtimeMs < cfg.maxAgeMs) {
+            // Protect this file-backed session from being deleted by the unified
+            // SQLite sweep even when its basename stem differs from session.id.
+            if (st.isFile()) {
+                const freshParsed = await store.readRawFile(file);
+                const freshRec = asRecord(freshParsed);
+                const freshPayload = freshRec ? asRecord(freshRec.payload) : null;
+                const freshId =
+                    (typeof freshRec?.id === "string" && freshRec.id.trim()) ||
+                    (typeof freshPayload?.id === "string" && freshPayload.id.trim()) ||
+                    "";
+                if (freshId) fileBackedSessionIds.add(freshId);
+            }
             result.kept++;
             continue;
         }
         const parsed = await store.readRawFile(file);
         const view = parsed === null ? null : viewFromParsed(parsed);
         if (!view) {
+            // Even when a legacy .json file is corrupt/unreadable, try to
+            // extract its session id so the SQLite sweep never deletes the
+            // session behind Loop 1's back.
+            const rawRec = asRecord(parsed);
+            const rawPayload = rawRec ? asRecord(rawRec.payload) : null;
+            let recoveredId =
+                (typeof rawRec?.id === "string" && rawRec.id.trim()) ||
+                (typeof rawPayload?.id === "string" && rawPayload.id.trim()) ||
+                "";
+            if (!recoveredId) {
+                try {
+                    const headText = (await readFile(file, "utf8")).slice(0, 4096);
+                    const idMatch = /"id"\s*:\s*"([^"\\]+)"/.exec(headText);
+                    if (idMatch?.[1]) recoveredId = idMatch[1];
+                } catch { /* unreadable file */ }
+            }
+            if (recoveredId) fileBackedSessionIds.add(recoveredId);
             result.unreadable++;
             continue;
         }

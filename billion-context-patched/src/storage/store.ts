@@ -3627,7 +3627,13 @@ export class UnifiedStore {
             `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
                     (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
                     (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
-                    (SELECT COALESCE(SUM(c.byte_len), 0) FROM ccr_entries e JOIN content c ON c.hash = e.content_hash WHERE e.session_id = s.session_id) AS ccr_bytes
+                    (SELECT COALESCE(SUM(c.byte_len), 0)
+                     FROM (
+                         SELECT content_hash AS hash FROM ccr_entries WHERE session_id = s.session_id
+                         UNION
+                         SELECT orig_hash AS hash FROM ccr_entries WHERE session_id = s.session_id AND orig_hash IS NOT NULL
+                     ) h
+                     JOIN content c ON c.hash = h.hash) AS ccr_bytes
              FROM sessions s
              WHERE s.status = 'active' AND s.updated_at < ?
              ORDER BY s.updated_at ASC`,
@@ -3686,6 +3692,157 @@ export class UnifiedStore {
         };
     }
 
+    private measureCompactTotalBytes(): number {
+        const dbBytes = Math.max(0, this.dbFileSize());
+        let walBytes = 0;
+        try { walBytes = statSync(`${this.dbPath}-wal`).size; } catch { /* no WAL */ }
+        return dbBytes + walBytes;
+    }
+
+    private compactContentBatch(
+        selectContent: ReturnType<SqliteDatabase["prepare"]>,
+        updateContent: ReturnType<SqliteDatabase["prepare"]>,
+        contentCursor: string,
+        batchSize: number,
+    ): { done: boolean; nextCursor: string; compressed: number; savedBytes: number } {
+        const rows = selectContent.all(contentCursor, CONTENT_ALGO_DEFLATE, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
+            hash: string;
+            algo: string;
+            bytes: Buffer | Uint8Array | string;
+        }>;
+        if (rows.length === 0) return { done: true, nextCursor: contentCursor, compressed: 0, savedBytes: 0 };
+        const nextCursor = rows[rows.length - 1]!.hash;
+        const updates: Array<{ hash: string; oldAlgo: string; stored: Buffer; saved: number }> = [];
+        for (const row of rows) {
+            const rawBuf = typeof row.bytes === "string"
+                ? Buffer.from(row.bytes, "utf8")
+                : Buffer.isBuffer(row.bytes)
+                    ? row.bytes
+                    : Buffer.from(row.bytes);
+            if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES) continue;
+            const encoded = encodeContentBytes(rawBuf);
+            if (encoded.algo !== CONTENT_ALGO_DEFLATE) continue;
+            // Round-trip proof: never overwrite unless inflated bytes match original byte-for-byte.
+            const roundTrip = inflateRawSync(encoded.stored);
+            if (roundTrip.byteLength !== rawBuf.byteLength || Buffer.compare(roundTrip, rawBuf) !== 0) {
+                continue;
+            }
+            updates.push({
+                hash: row.hash,
+                oldAlgo: row.algo,
+                stored: encoded.stored,
+                saved: rawBuf.byteLength - encoded.stored.byteLength,
+            });
+        }
+        let compressed = 0;
+        let savedBytes = 0;
+        if (updates.length > 0) {
+            this.db.transaction(() => {
+                for (const u of updates) {
+                    const res = updateContent.run(CONTENT_ALGO_DEFLATE, u.stored, u.hash, u.oldAlgo);
+                    if (res.changes > 0) {
+                        compressed++;
+                        savedBytes += u.saved;
+                    }
+                }
+            });
+        }
+        return { done: false, nextCursor, compressed, savedBytes };
+    }
+
+    private compactBlocksBatch(
+        selectBlocks: ReturnType<SqliteDatabase["prepare"]>,
+        updateBlock: ReturnType<SqliteDatabase["prepare"]>,
+        blkSessCursor: string,
+        blkIdCursor: string,
+        batchSize: number,
+    ): { done: boolean; nextSessCursor: string; nextIdCursor: string; compressed: number; savedBytes: number } {
+        const rows = selectBlocks.all(blkSessCursor, blkSessCursor, blkIdCursor, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
+            session_id: string;
+            block_id: string;
+            summary_hash: string;
+            summary_bytes: Buffer | Uint8Array | string;
+        }>;
+        if (rows.length === 0) return { done: true, nextSessCursor: blkSessCursor, nextIdCursor: blkIdCursor, compressed: 0, savedBytes: 0 };
+        const last = rows[rows.length - 1]!;
+        const updates: Array<{ sessionId: string; blockId: string; summaryHash: string; stored: Buffer; saved: number }> = [];
+        for (const row of rows) {
+            const rawBuf = typeof row.summary_bytes === "string"
+                ? Buffer.from(row.summary_bytes, "utf8")
+                : Buffer.isBuffer(row.summary_bytes)
+                    ? row.summary_bytes
+                    : Buffer.from(row.summary_bytes);
+            if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES || hasInlineBlockMagic(rawBuf)) continue;
+            const text = rawBuf.toString("utf8");
+            const encoded = encodeInlineBlockBytes(text);
+            if (!hasInlineBlockMagic(encoded) || encoded.byteLength >= rawBuf.byteLength) continue;
+            // Byte-exact round-trip proof (catches non-UTF-8 or malformed bytes too).
+            if (Buffer.compare(Buffer.from(decodeInlineBlockBytes(encoded), "utf8"), rawBuf) !== 0) continue;
+            updates.push({
+                sessionId: row.session_id,
+                blockId: row.block_id,
+                summaryHash: row.summary_hash,
+                stored: encoded,
+                saved: rawBuf.byteLength - encoded.byteLength,
+            });
+        }
+        let compressed = 0;
+        let savedBytes = 0;
+        if (updates.length > 0) {
+            this.db.transaction(() => {
+                for (const u of updates) {
+                    const res = updateBlock.run(u.stored, u.sessionId, u.blockId, u.summaryHash);
+                    if (res.changes > 0) {
+                        compressed++;
+                        savedBytes += u.saved;
+                    }
+                }
+            });
+        }
+        return { done: false, nextSessCursor: last.session_id, nextIdCursor: last.block_id, compressed, savedBytes };
+    }
+
+    private finalizeCompactStorage(
+        requestedVacuum: "full" | "incremental" | "none",
+        contentCompressed: number,
+        contentSavedBytes: number,
+        blocksCompressed: number,
+        blocksSavedBytes: number,
+        bytesBefore: number,
+        startedAt: number,
+    ): StorageCompactResult {
+        // 3. Sweep zero-ref orphan content rows
+        const zeroRefDeleted = this.db.transaction(() => {
+            const res = this.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
+            return Number(res.changes ?? 0);
+        });
+
+        // 4. Reclaim physical pages when compaction or existing free pages warrant it
+        let freelistCount = 0;
+        try {
+            const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
+            freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
+        } catch { /* ignore */ }
+        let vacuumed: "full" | "incremental" | "none" = "none";
+        if (requestedVacuum !== "none" && (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256)) {
+            this.vacuum(requestedVacuum);
+            vacuumed = requestedVacuum;
+        }
+
+        const bytesAfter = this.measureCompactTotalBytes();
+        return {
+            contentCompressed,
+            contentSavedBytes,
+            blocksCompressed,
+            blocksSavedBytes,
+            zeroRefDeleted,
+            vacuumed,
+            bytesBefore,
+            bytesAfter,
+            durationMs: Date.now() - startedAt,
+        };
+    }
+
     /** Losslessly re-compress legacy uncompressed CAS content rows and inline
      *  blocks.summary_bytes blobs in small bounded transactions, verifying byte-exact
      *  round-trip inflation before each write, then collect zero-ref orphans and
@@ -3701,13 +3858,7 @@ export class UnifiedStore {
                 throw new Error(`[#4612] compact full VACUUM refused: another process (pid ${writer}) is actively writing this database — stop the other process first or use vacuum="incremental"`);
             }
         }
-        const measureTotalBytes = (): number => {
-            const dbBytes = Math.max(0, this.dbFileSize());
-            let walBytes = 0;
-            try { walBytes = statSync(`${this.dbPath}-wal`).size; } catch { /* no WAL */ }
-            return dbBytes + walBytes;
-        };
-        const bytesBefore = measureTotalBytes();
+        const bytesBefore = this.measureCompactTotalBytes();
         if (!this.legacyTablesPresent) {
             return {
                 contentCompressed: 0,
@@ -3727,7 +3878,6 @@ export class UnifiedStore {
         let blocksCompressed = 0;
         let blocksSavedBytes = 0;
 
-        // 1. Batched cursor pass over legacy uncompressed content rows
         const selectContent = this.db.prepare(
             `SELECT hash, algo, bytes FROM content
              WHERE hash > ? AND algo != ? AND byte_len >= ?
@@ -3738,51 +3888,13 @@ export class UnifiedStore {
         );
         let contentCursor = "";
         while (true) {
-            const rows = selectContent.all(contentCursor, CONTENT_ALGO_DEFLATE, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
-                hash: string;
-                algo: string;
-                bytes: Buffer | Uint8Array | string;
-            }>;
-            if (rows.length === 0) break;
-            contentCursor = rows[rows.length - 1]!.hash;
-
-            const updates: Array<{ hash: string; oldAlgo: string; stored: Buffer; saved: number }> = [];
-            for (const row of rows) {
-                const rawBuf = typeof row.bytes === "string"
-                    ? Buffer.from(row.bytes, "utf8")
-                    : Buffer.isBuffer(row.bytes)
-                        ? row.bytes
-                        : Buffer.from(row.bytes);
-                if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES) continue;
-                const encoded = encodeContentBytes(rawBuf);
-                if (encoded.algo !== CONTENT_ALGO_DEFLATE) continue;
-                // Round-trip proof: never overwrite unless inflated bytes match original byte-for-byte.
-                const roundTrip = inflateRawSync(encoded.stored);
-                if (roundTrip.byteLength !== rawBuf.byteLength || Buffer.compare(roundTrip, rawBuf) !== 0) {
-                    continue;
-                }
-                updates.push({
-                    hash: row.hash,
-                    oldAlgo: row.algo,
-                    stored: encoded.stored,
-                    saved: rawBuf.byteLength - encoded.stored.byteLength,
-                });
-            }
-            if (updates.length > 0) {
-                this.db.transaction(() => {
-                    for (const u of updates) {
-                        const res = updateContent.run(CONTENT_ALGO_DEFLATE, u.stored, u.hash, u.oldAlgo);
-                        if (res.changes > 0) {
-                            contentCompressed++;
-                            contentSavedBytes += u.saved;
-                        }
-                    }
-                });
-            }
+            const step = this.compactContentBatch(selectContent, updateContent, contentCursor, batchSize);
+            if (step.done) break;
+            contentCursor = step.nextCursor;
+            contentCompressed += step.compressed;
+            contentSavedBytes += step.savedBytes;
         }
 
-        // 2. Batched cursor pass over uncompressed inline blocks.summary_bytes
-        // Use CAST(... AS BLOB) so legacy TEXT-affinity multi-byte UTF-8 rows are measured in bytes, not codepoints.
         const selectBlocks = this.db.prepare(
             `SELECT session_id, block_id, summary_hash, summary_bytes FROM blocks
              WHERE (session_id > ? OR (session_id = ? AND block_id > ?))
@@ -3796,81 +3908,94 @@ export class UnifiedStore {
         let blkSessCursor = "";
         let blkIdCursor = "";
         while (true) {
-            const rows = selectBlocks.all(blkSessCursor, blkSessCursor, blkIdCursor, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
-                session_id: string;
-                block_id: string;
-                summary_hash: string;
-                summary_bytes: Buffer | Uint8Array | string;
-            }>;
-            if (rows.length === 0) break;
-            const last = rows[rows.length - 1]!;
-            blkSessCursor = last.session_id;
-            blkIdCursor = last.block_id;
-
-            const updates: Array<{ sessionId: string; blockId: string; summaryHash: string; stored: Buffer; saved: number }> = [];
-            for (const row of rows) {
-                const rawBuf = typeof row.summary_bytes === "string"
-                    ? Buffer.from(row.summary_bytes, "utf8")
-                    : Buffer.isBuffer(row.summary_bytes)
-                        ? row.summary_bytes
-                        : Buffer.from(row.summary_bytes);
-                if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES || hasInlineBlockMagic(rawBuf)) continue;
-                const text = rawBuf.toString("utf8");
-                const encoded = encodeInlineBlockBytes(text);
-                if (!hasInlineBlockMagic(encoded) || encoded.byteLength >= rawBuf.byteLength) continue;
-                // Byte-exact round-trip proof (catches non-UTF-8 or malformed bytes too).
-                if (Buffer.compare(Buffer.from(decodeInlineBlockBytes(encoded), "utf8"), rawBuf) !== 0) continue;
-                updates.push({
-                    sessionId: row.session_id,
-                    blockId: row.block_id,
-                    summaryHash: row.summary_hash,
-                    stored: encoded,
-                    saved: rawBuf.byteLength - encoded.byteLength,
-                });
-            }
-            if (updates.length > 0) {
-                this.db.transaction(() => {
-                    for (const u of updates) {
-                        const res = updateBlock.run(u.stored, u.sessionId, u.blockId, u.summaryHash);
-                        if (res.changes > 0) {
-                            blocksCompressed++;
-                            blocksSavedBytes += u.saved;
-                        }
-                    }
-                });
-            }
+            const step = this.compactBlocksBatch(selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
+            if (step.done) break;
+            blkSessCursor = step.nextSessCursor;
+            blkIdCursor = step.nextIdCursor;
+            blocksCompressed += step.compressed;
+            blocksSavedBytes += step.savedBytes;
         }
 
-        // 3. Sweep zero-ref orphan content rows
-        const zeroRefDeleted = this.db.transaction(() => {
-            const res = this.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
-            return Number(res.changes ?? 0);
-        });
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, bytesBefore, startedAt);
+    }
 
-        // 4. Reclaim physical pages when compaction or existing free pages warrant it
-        let freelistCount = 0;
-        try {
-            const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
-            freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
-        } catch { /* ignore */ }
-        let vacuumed: "full" | "incremental" | "none" = "none";
-        if (requestedVacuum !== "none" && (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256)) {
-            this.vacuum(requestedVacuum);
-            vacuumed = requestedVacuum;
+    /** Event-loop-cooperative async variant of compactStorage for online HTTP
+     *  management calls: yields to the event loop between bounded batches so
+     *  in-flight proxy streams and heartbeats are never starved on large DBs. */
+    async compactStorageAsync(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none" } = {}): Promise<StorageCompactResult> {
+        const startedAt = Date.now();
+        const rawBatchSize = typeof opts.batchSize === "number" && Number.isFinite(opts.batchSize) ? opts.batchSize : 200;
+        const batchSize = Math.max(10, Math.min(500, Math.floor(rawBatchSize)));
+        const requestedVacuum = opts.vacuum ?? "full";
+        if (requestedVacuum === "full") {
+            const writer = this.activeForeignWriter();
+            if (writer !== null) {
+                throw new Error(`[#4612] compact full VACUUM refused: another process (pid ${writer}) is actively writing this database — stop the other process first or use vacuum="incremental"`);
+            }
+        }
+        const bytesBefore = this.measureCompactTotalBytes();
+        if (!this.legacyTablesPresent) {
+            return {
+                contentCompressed: 0,
+                contentSavedBytes: 0,
+                blocksCompressed: 0,
+                blocksSavedBytes: 0,
+                zeroRefDeleted: 0,
+                vacuumed: "none",
+                bytesBefore,
+                bytesAfter: bytesBefore,
+                durationMs: Date.now() - startedAt,
+            };
         }
 
-        const bytesAfter = measureTotalBytes();
-        return {
-            contentCompressed,
-            contentSavedBytes,
-            blocksCompressed,
-            blocksSavedBytes,
-            zeroRefDeleted,
-            vacuumed,
-            bytesBefore,
-            bytesAfter,
-            durationMs: Date.now() - startedAt,
-        };
+        const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+        let contentCompressed = 0;
+        let contentSavedBytes = 0;
+        let blocksCompressed = 0;
+        let blocksSavedBytes = 0;
+
+        const selectContent = this.db.prepare(
+            `SELECT hash, algo, bytes FROM content
+             WHERE hash > ? AND algo != ? AND byte_len >= ?
+             ORDER BY hash LIMIT ?`,
+        );
+        const updateContent = this.db.prepare(
+            `UPDATE content SET algo = ?, bytes = ? WHERE hash = ? AND algo = ?`,
+        );
+        let contentCursor = "";
+        while (true) {
+            const step = this.compactContentBatch(selectContent, updateContent, contentCursor, batchSize);
+            if (step.done) break;
+            contentCursor = step.nextCursor;
+            contentCompressed += step.compressed;
+            contentSavedBytes += step.savedBytes;
+            await yieldLoop();
+        }
+
+        const selectBlocks = this.db.prepare(
+            `SELECT session_id, block_id, summary_hash, summary_bytes FROM blocks
+             WHERE (session_id > ? OR (session_id = ? AND block_id > ?))
+               AND summary_bytes IS NOT NULL
+               AND LENGTH(CAST(summary_bytes AS BLOB)) >= ?
+             ORDER BY session_id, block_id LIMIT ?`,
+        );
+        const updateBlock = this.db.prepare(
+            `UPDATE blocks SET summary_bytes = ? WHERE session_id = ? AND block_id = ? AND summary_hash = ?`,
+        );
+        let blkSessCursor = "";
+        let blkIdCursor = "";
+        while (true) {
+            const step = this.compactBlocksBatch(selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
+            if (step.done) break;
+            blkSessCursor = step.nextSessCursor;
+            blkIdCursor = step.nextIdCursor;
+            blocksCompressed += step.compressed;
+            blocksSavedBytes += step.savedBytes;
+            await yieldLoop();
+        }
+
+        await yieldLoop();
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, bytesBefore, startedAt);
     }
 
     /** Freezes one session record as a checkpoint row + CAS blob. The row

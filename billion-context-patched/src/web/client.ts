@@ -3915,15 +3915,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const pt = cfg.passthrough;
             // #1426: passthrough shows where it came from; env-driven cannot be cleared from here
             if (pt && pt.enabled) {
-                ptState.className = "badge ok";
-                ptState.textContent = t("cfg.pt_on");
-                ptSource.textContent = pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file");
-                clearPt.hidden = pt.source !== "env";
+                if (ptState) {
+                    ptState.className = "badge ok";
+                    ptState.textContent = t("cfg.pt_on");
+                }
+                if (ptSource) ptSource.textContent = pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file");
+                if (clearPt) clearPt.hidden = pt.source === "env";
             } else {
-                ptState.className = "badge disk";
-                ptState.textContent = t("cfg.pt_off");
-                ptSource.textContent = pt && pt.source ? (pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file")) : "";
-                clearPt.hidden = true;
+                if (ptState) {
+                    ptState.className = "badge disk";
+                    ptState.textContent = t("cfg.pt_off");
+                }
+                if (ptSource) ptSource.textContent = pt && pt.source ? (pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file")) : "";
+                if (clearPt) clearPt.hidden = true;
             }
             loadUpstream(cfg);
             void loadPricing();
@@ -4199,9 +4203,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 d.compress.absorb.enabled = true;
             } else {
                 const c = compressOf(d);
-                if (c) {
-                    delete c.absorb;
-                    if (Object.keys(c).length === 0) delete d.compress;
+                if (c && c.absorb && typeof c.absorb === "object" && !Array.isArray(c.absorb)) {
+                    const otherKeys = Object.keys(c.absorb).filter((k) => k !== "enabled");
+                    if (otherKeys.length > 0) {
+                        c.absorb.enabled = false;
+                    } else {
+                        delete c.absorb;
+                        if (Object.keys(c).length === 0) delete d.compress;
+                    }
                 }
             }
         }));

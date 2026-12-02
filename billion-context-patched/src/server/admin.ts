@@ -406,6 +406,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                     `[passthrough] ${fresh.passthrough ? "compression turned OFF via web config — forwarding verbatim" : "compression re-enabled via web config"}`,
                 );
             }
+            opts.debug = fresh.debug;
             opts.passthrough = fresh.passthrough;
             opts.passthroughSource = fresh.passthroughSource;
             opts.proxy = fresh.proxy;
@@ -641,12 +642,12 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 vacuum = vRaw;
             }
             const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
-            const out = store.unifiedCompact({ vacuum, batchSize });
+            const out = await store.unifiedCompactAsync({ vacuum, batchSize });
             cachedStorageDiskSummary(store, true);
             if (!out.ok) {
-                const status = out.conflictPid !== undefined ? 409 : 500;
+                const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
                 res.writeHead(status, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: out.error ?? "compact failed", writerPid: out.conflictPid, backupPath: out.backupPath }));
+                res.end(JSON.stringify({ ok: false, error: out.error ?? "compact failed", writerPid: out.conflictPid, inProgress: out.inProgress === true ? true : undefined, backupPath: out.backupPath }));
                 return;
             }
             const r = out.result!;
@@ -872,6 +873,9 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
     for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
     Object.assign(opts.namedProviders, loadNamedProviders());
     const reloaded = loadOptions();
+    opts.debug = reloaded.debug;
+    opts.passthrough = reloaded.passthrough;
+    opts.passthroughSource = reloaded.passthroughSource;
     opts.compress = reloaded.compress;
     opts.compat = reloaded.compat;
     opts.imageBilling = reloaded.imageBilling;

@@ -111,10 +111,13 @@ test("AC-1: bili-antigravity.json disables effortRouting, enables 7d session GC,
     assert.equal(cfg.sessions?.gc?.maxAgeDays, 7, "safe session GC retains 7 days");
 
     const stopPs1 = readFileSync(path.join(repoRoot, "stop-bili-proxy.ps1"), "utf8");
+    const timeoutParamMatch = /\$GracefulTimeoutMs\s*=\s*(\d+)/.exec(stopPs1);
     const loopMatch = /\$i\s*-lt\s*(\d+)/.exec(stopPs1);
     const sleepMatch = /Start-Sleep\s+-Milliseconds\s+(\d+)/.exec(stopPs1);
-    assert.ok(loopMatch && sleepMatch, "stop-bili-proxy.ps1 has bounded graceful drain polling");
-    const totalWaitMs = Number(loopMatch![1]) * Number(sleepMatch![1]);
+    assert.ok(sleepMatch && (timeoutParamMatch || loopMatch), "stop-bili-proxy.ps1 has bounded graceful drain polling");
+    const totalWaitMs = timeoutParamMatch
+        ? Number(timeoutParamMatch[1])
+        : Number(loopMatch![1]) * Number(sleepMatch![1]);
     assert.ok(totalWaitMs >= 15_000, `graceful stop wait (${totalWaitMs}ms) must exceed server 10s drain window`);
 });
 

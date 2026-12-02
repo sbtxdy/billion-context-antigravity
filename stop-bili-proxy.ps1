@@ -1,5 +1,6 @@
 ﻿param(
-    [int]$Port = 8787
+    [int]$Port = 8787,
+    [int]$GracefulTimeoutMs = 15000
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -9,10 +10,32 @@ $LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
 $ShutdownUrl = "http://127.0.0.1:$Port/__bili/shutdown"
 
+function Test-IsBiliCommandLine {
+    param([string]$CommandLine)
+    return ($CommandLine -and ($CommandLine -like '*billion-context*' -or $CommandLine -like '*bili*'))
+}
+
 function Get-BiliProxyPids {
     $pidSet = [System.Collections.Generic.HashSet[int]]::new()
 
-    # 1. PID recorded in pid file (only if process exists and ProcessName is node)
+    # Build a node.exe CIM table first so all three discovery branches verify CommandLine
+    # and never force-kill an unrelated node.exe process on stale PID reuse.
+    $nodeCimByPid = @{}
+    try {
+        $nodeCimProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
+        foreach ($p in $nodeCimProcs) {
+            $procId = [int]$p.ProcessId
+            if ($procId -gt 0) {
+                $nodeCimByPid[$procId] = $p
+                # 2. node.exe processes whose command line matches *billion-context-patched*dist*index.js*
+                if ($p.CommandLine -and $p.CommandLine -like '*billion-context-patched*dist*index.js*') {
+                    $null = $pidSet.Add($procId)
+                }
+            }
+        }
+    } catch {}
+
+    # 1. PID recorded in pid file (node only AND command line must belong to billion-context/bili)
     if (Test-Path $PidFile) {
         $rawPid = Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -ne $rawPid) {
@@ -21,26 +44,22 @@ function Get-BiliProxyPids {
             if ([int]::TryParse($cleanPid, [ref]$parsedPid) -and $parsedPid -gt 0) {
                 $pidProc = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
                 if ($pidProc -and $pidProc.ProcessName -eq 'node') {
-                    $null = $pidSet.Add($parsedPid)
+                    $cmdLine = $null
+                    if ($nodeCimByPid.ContainsKey($parsedPid)) {
+                        $cmdLine = $nodeCimByPid[$parsedPid].CommandLine
+                    } else {
+                        try {
+                            $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$parsedPid" -ErrorAction SilentlyContinue
+                            if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+                        } catch {}
+                    }
+                    if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
+                        $null = $pidSet.Add($parsedPid)
+                    }
                 }
             }
         }
     }
-
-    # 2. node.exe processes whose command line matches *billion-context-patched*dist*index.js*
-    $nodeCimByPid = @{}
-    try {
-        $nodeCimProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
-        foreach ($p in $nodeCimProcs) {
-            $procId = [int]$p.ProcessId
-            if ($procId -gt 0) {
-                $nodeCimByPid[$procId] = $p
-                if ($p.CommandLine -and $p.CommandLine -like '*billion-context-patched*dist*index.js*') {
-                    $null = $pidSet.Add($procId)
-                }
-            }
-        }
-    } catch {}
 
     # 3. Processes listening on 127.0.0.1:$Port (node only, command line must contain billion-context or bili)
     try {
@@ -59,7 +78,7 @@ function Get-BiliProxyPids {
                 if ($cimOne) { $cmdLine = $cimOne.CommandLine }
             }
 
-            if ($cmdLine -and ($cmdLine -like '*billion-context*' -or $cmdLine -like '*bili*')) {
+            if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
                 $null = $pidSet.Add($ownerPid)
             }
         }
@@ -95,9 +114,10 @@ try {
     }
 } catch {}
 
-# 2. Wait up to 15s (50 x 300ms) for graceful drain (> server 10s drain window) and SQLite lock release
+# 2. Wait up to $GracefulTimeoutMs (default 15s = 50 x 300ms > server 10s drain window) and SQLite lock release
+$waitSteps = [Math]::Max(1, [int][Math]::Ceiling($GracefulTimeoutMs / 300.0))
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
-    for ($i = 0; $i -lt 50; $i++) {
+    for ($i = 0; $i -lt $waitSteps; $i++) {
         $remaining = @(Get-BiliProxyPids)
         $portBusy = Test-PortListening -ListenPort $Port
         if ($remaining.Count -eq 0 -and -not $portBusy) {

@@ -2349,14 +2349,41 @@ export class SessionStore {
 
     /** #4175: online consistent snapshot of the unified store (VACUUM INTO,
      *  sqlite only). Default destination lives beside the archive dir so a
-     *  backups/ tree grows in one place: sessionsDir/backups/index-<ts>.db. */
-    unifiedBackup(dst?: string): { ok: boolean; path?: string; bytes?: number; error?: string } {
+     *  backups/ tree grows in one place: sessionsDir/backups/index-<ts>.db.
+     *  When using the default backups/ dir, rotates oldest snapshots beyond
+     *  `keep` (default 3) while never deleting the freshly created snapshot. */
+    unifiedBackup(dst?: string, opts: { keep?: number } = {}): { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string } {
         if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
         try {
-            const target = dst ?? join(this.sessionsDir, "backups", `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
+            const backupsDir = join(this.sessionsDir, "backups");
+            const defaultTarget = dst === undefined;
+            const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
             const bytes = this.shadow.backupInto(target);
-            this.log("info", `[persist] unified backup written: ${target} (${bytes} bytes)`);
-            return { ok: true, path: target, bytes };
+            let pruned = 0;
+            if (defaultTarget) {
+                const keep = Math.max(1, typeof opts.keep === "number" && Number.isFinite(opts.keep) ? Math.floor(opts.keep) : 3);
+                try {
+                    const targetResolved = path.resolve(target);
+                    const snapshots = readdirSync(backupsDir)
+                        .filter((f) => /^index-.*\.db$/.test(f))
+                        .map((f) => {
+                            const full = join(backupsDir, f);
+                            let mtimeMs = 0;
+                            try { mtimeMs = statSync(full).mtimeMs; } catch { /* skip race */ }
+                            return { full, name: f, mtimeMs };
+                        })
+                        .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+                    for (const item of snapshots.slice(keep)) {
+                        if (path.resolve(item.full) === targetResolved) continue;
+                        try {
+                            unlinkSync(item.full);
+                            pruned++;
+                        } catch { /* best-effort rotation */ }
+                    }
+                } catch { /* best-effort rotation */ }
+            }
+            this.log("info", `[persist] unified backup written: ${target} (${bytes} bytes${pruned > 0 ? `, rotated ${pruned} old backup(s)` : ""})`);
+            return { ok: true, path: target, bytes, pruned };
         } catch (err) {
             const error = String(err);
             this.log("warn", `[persist] unified backup failed: ${error}`);
@@ -2396,18 +2423,25 @@ export class SessionStore {
         }
     }
 
+    private compactInProgress = false;
+
     /** Losslessly compact legacy uncompressed content + inline block summary blobs,
-     *  ALWAYS taking a consistent online backup first. Refuses if backup fails or
-     *  another live process holds the DB write lock during a full VACUUM. */
-    unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number } = {}): {
+     *  ALWAYS taking a consistent online backup first. Refuses if another compact
+     *  is already running in-process, if backup fails, or if another live process
+     *  holds the DB write lock during a full VACUUM. */
+    unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): {
         ok: boolean;
         backupPath?: string;
         backupBytes?: number;
         result?: import("./storage/store.js").StorageCompactResult;
         conflictPid?: number;
+        inProgress?: boolean;
         error?: string;
     } {
         if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+        if (this.compactInProgress) {
+            return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
+        }
         const vacuum = opts.vacuum ?? "full";
         if (vacuum === "full") {
             const writer = this.unifiedActiveWriter();
@@ -2419,29 +2453,93 @@ export class SessionStore {
                 };
             }
         }
-        const backup = this.unifiedBackup();
-        if (!backup.ok) {
-            return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
-        }
+        this.compactInProgress = true;
         try {
-            const result = this.shadow.compactStorage({ vacuum, batchSize: opts.batchSize });
-            if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
-            this.log(
-                "info",
-                `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
-            );
-            return {
-                ok: true,
-                backupPath: backup.path,
-                backupBytes: backup.bytes,
-                result,
-            };
-        } catch (err) {
-            const error = String(err);
-            this.log("warn", `[persist] unified compact failed: ${error}`);
-            const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
-            const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
-            return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+            const backup = this.unifiedBackup(undefined, { keep: opts.keepBackups });
+            if (!backup.ok) {
+                return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
+            }
+            try {
+                const result = this.shadow.compactStorage({ vacuum, batchSize: opts.batchSize });
+                if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
+                this.log(
+                    "info",
+                    `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+                );
+                return {
+                    ok: true,
+                    backupPath: backup.path,
+                    backupBytes: backup.bytes,
+                    result,
+                };
+            } catch (err) {
+                const error = String(err);
+                this.log("warn", `[persist] unified compact failed: ${error}`);
+                const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
+                const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
+                return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+            }
+        } finally {
+            this.compactInProgress = false;
+        }
+    }
+
+    /** Event-loop-cooperative async variant of unifiedCompact with in-process
+     *  reentrancy lock and automatic backup rotation (used by POST /__bili/storage/compact). */
+    async unifiedCompactAsync(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): Promise<{
+        ok: boolean;
+        backupPath?: string;
+        backupBytes?: number;
+        result?: import("./storage/store.js").StorageCompactResult;
+        conflictPid?: number;
+        inProgress?: boolean;
+        error?: string;
+    }> {
+        if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+        if (this.compactInProgress) {
+            return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
+        }
+        const vacuum = opts.vacuum ?? "full";
+        if (vacuum === "full") {
+            const writer = this.unifiedActiveWriter();
+            if (writer !== null) {
+                return {
+                    ok: false,
+                    conflictPid: writer,
+                    error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock; stop the other process first or use vacuum="incremental"`,
+                };
+            }
+        }
+        this.compactInProgress = true;
+        try {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const backup = this.unifiedBackup(undefined, { keep: opts.keepBackups });
+            if (!backup.ok) {
+                return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
+            }
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            try {
+                const result = await this.shadow.compactStorageAsync({ vacuum, batchSize: opts.batchSize });
+                if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
+                this.log(
+                    "info",
+                    `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+                );
+                return {
+                    ok: true,
+                    backupPath: backup.path,
+                    backupBytes: backup.bytes,
+                    result,
+                };
+            } catch (err) {
+                const error = String(err);
+                this.log("warn", `[persist] unified compact failed: ${error}`);
+                const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
+                const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
+                return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+            }
+        } finally {
+            this.compactInProgress = false;
         }
     }
 

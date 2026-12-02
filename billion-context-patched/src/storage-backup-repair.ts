@@ -178,6 +178,8 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
         // --vacuum full`, which #4612 correctly keeps offline-only).
         const { db } = openSqliteDatabase(dbPath);
         try {
+            // Wait up to 5s if the live proxy holds a short WAL write transaction.
+            db.exec("PRAGMA busy_timeout = 5000;");
             db.prepare("VACUUM INTO ?").run(outPath);
         } finally {
             db.close();

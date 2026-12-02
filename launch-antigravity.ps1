@@ -62,6 +62,19 @@ function Get-PidFromFile {
     return $null
 }
 
+function Test-IsBiliNodeProcess {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return $false }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if (-not $proc -or $proc.ProcessName -ne 'node') { return $false }
+        $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
+        return ($null -ne $cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*'))
+    } catch {
+        return $false
+    }
+}
+
 function Get-PortListenerNodeProcess {
     try {
         $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
@@ -70,6 +83,13 @@ function Get-PortListenerNodeProcess {
             if ($ownerPid -le 0) { continue }
             $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
             if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
+                # When CIM CommandLine is readable, reject unrelated node servers on this port.
+                # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
+                # still allow returning the listener process.
+                $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
+                    continue
+                }
                 return $ownerProc
             }
         }
@@ -83,9 +103,9 @@ function Get-ActiveProxyProcess {
         return $listenerProc
     }
     $filePid = Get-PidFromFile
-    if ($null -ne $filePid) {
+    if ($null -ne $filePid -and (Test-IsBiliNodeProcess -ProcessId $filePid)) {
         $fileProc = Get-Process -Id $filePid -ErrorAction SilentlyContinue
-        if ($fileProc -and $fileProc.ProcessName -eq 'node') {
+        if ($fileProc) {
             return $fileProc
         }
     }
@@ -112,11 +132,8 @@ function Get-ProxyStaleReasons {
 
 function Test-HasResidualProxy {
     $filePid = Get-PidFromFile
-    if ($null -ne $filePid) {
-        $fileProc = Get-Process -Id $filePid -ErrorAction SilentlyContinue
-        if ($fileProc -and $fileProc.ProcessName -eq 'node') {
-            return $true
-        }
+    if ($null -ne $filePid -and (Test-IsBiliNodeProcess -ProcessId $filePid)) {
+        return $true
     }
     try {
         $lingering = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
