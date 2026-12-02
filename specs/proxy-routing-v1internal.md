@@ -26,14 +26,14 @@
 
 - **AC-1 `v1internal` 封包端到端往返与 CRLF 分帧稳健**：主对话封包正常往返、后台侧请求未超窗原样透传、跨块拆分 CRLF 的 SSE 正确解包。
   - 校验：`billion-context-patched/tests/issue3129-v1internal.test.ts` → `#3129 A: an enveloped Antigravity turn round-trips the envelope end-to-end`、`#3129 C: background side requests bypass the pipeline and pass through verbatim`、`#3331 v1UnwrapStream: CRLF-framed SSE is unwrapped, incl. a CRLF split across chunks`
-- **AC-2 后台侧请求超窗截断与病理载荷本地 413**：超窗时保留 `requestType` 与锚点+尾部且不注入工具；单条超大消息本地返回 `413` 不发往上游。
-  - 校验：`billion-context-patched/tests/issue6457-v1internal-checkpoint.test.ts` → `#6457 B: over-window checkpoint → truncated (requestType preserved, anchor + most-recent tail kept, fits window, no tool injection)`、`#6457 C: pathological checkpoint (single giant message) → local 413, nothing forwarded upstream`
+- **AC-2 后台侧请求超窗截断与病理载荷本地 413**：超窗时保留 `requestType` 与锚点+尾部、不注入工具，并对保留尾部中全部缺失签名的前置模型 `functionCall` 完成补签（仅限 Gemini 3+，不波及 Claude）；单条超大消息本地返回 `413` 不发往上游。
+  - 校验：`billion-context-patched/tests/issue6457-v1internal-checkpoint.test.ts` → `#6457 B: over-window checkpoint → truncated (requestType preserved, anchor + most-recent tail kept, fits window, no tool injection)`、`#6457 C: pathological checkpoint (single giant message) → local 413, nothing forwarded upstream`、`#6457 D: multi-turn truncation signs every retained model entry with unsigned functionCall on Gemini 3+, never on Claude`
 - **AC-3 带签名普通文本与思考分片保真**：SSE 转发与重请求重建中按字节保留签名普通文本及相邻分片边界；思考分片携签名直达推理通道。
   - 校验：`billion-context-patched/tests/issue6842-google-signed-ordinary-text.test.ts` → `#6842 a: signed ordinary text with marker-like text is forwarded byte-exact (SSE)`、`#6842 f: the issue's repro — two adjacent signed text parts keep both signatures AND their part boundary on the re-request`；`billion-context-patched/tests/adapter-google.test.ts` → `google parseStream: thought parts reach reasoning with their signature`
-- **AC-4 续写请求精确字节回放与回显标签剥离**：续写轮次按字节一致回放铸币轮次出站内容且 `countTokens` 不污染续写缓存；非改写分支（续写轮次/旁路/`injectTool=false`）响应剥离模型回显的 `<acp>` 渲染标签，同时原样保留 `thoughtSignature`。
-  - 校验：`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 A: a continuation leg replays the minting leg's egress inner byte-identical`、`#6963 C: countTokens egress does not clobber the continuation cache`、`#6963 F: continuation leg strips echoed <acp> tags while preserving thoughtSignature`
-- **AC-5 401 直接透传与 400 限定降级重试**：重请求遇 `401` 直接返回不降级剥离；中性 `400` 保持降级重试能力。
-  - 校验：`billion-context-patched/tests/issue6964-401-strip-retry.test.ts` → `#6964 a: a 401 on the re-request propagates — no doomed strip-retry`、`#6964 b: a neutral 400 on the re-request still gets the degraded strip-retry (gate scoped to 400)`
+- **AC-4 续写请求精确字节回放、代理工具拦截与回显标签剥离**：续写轮次按字节一致回放铸币轮次出站内容且 `countTokens` 不污染续写缓存；续写轮次保持代理工具拦截开启（模型在续写中调用代理工具由代理内部完成并在 Round 2 剥离 `continuationToken`），正常记账且不以空历史覆盖缓存抓拍；非改写分支响应剥离模型回显的 `<acp>` 渲染标签，同时原样保留 `thoughtSignature`。
+  - 校验：`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 A: a continuation leg replays the minting leg's egress inner byte-identical`、`#6963 C: countTokens egress does not clobber the continuation cache`、`#6963 F: continuation leg strips echoed <acp> tags while preserving thoughtSignature`、`#6963 G (AC-P2): continuation leg intercepts proxy tool calls, strips continuationToken on Round 2, and preserves billing`
+- **AC-5 非中性错误直接透传与 400 单次限定降级重试**：重请求遇 `401`/`403`/`429`/`5xx` 及超窗 `400` 均不触发思考块剥离重试；中性 `400` 保持至多一次的降级重试能力。
+  - 校验：`billion-context-patched/tests/issue6964-401-strip-retry.test.ts` → `#6964 a: a 401 on the re-request propagates — no doomed strip-retry`、`#6964 b: a neutral 400 on the re-request still gets the degraded strip-retry (gate scoped to 400)`、`#6964 c (AC-P4): status-code matrix (401/403/429/500/503/overflow-400) never strip-retries, and double-400 degrades at most once`
 - **AC-6 无签名同级函数调用与 Google 线协议契约**：签名与无签名并行工具调用及结果作为原子轮次折叠；用户侧分片顺序与签名首帧满足线协议契约。
   - 校验：`billion-context-patched/kernel/tests/issue7913-gemini-unsigned-sibling.test.ts` → `groups signed + unsigned parallel calls with their results as one atomic turn`、`withdraws the whole turn when the signed half folds and the unsigned sibling stays visible`；`billion-context-patched/tests/wire-contract.test.ts` → `WC-018 validates user-side part order on the Google wire (plain text before functionResponse)`、`WC-027 validates that a signing conversation never leads a model content with an unsigned functionCall`
 - **AC-7 路由配置解析、后缀窗口归一化与流式异常/失控保护**：路由表按 `{ url: { models } }` 解析；推理后缀（含 `-tiered`、`-xhigh`、`-thinking`）剥离回退基础窗口与定价；中途 Google 报错不丢已生成内容；失控枚举被拦截且正常短文不误判。
@@ -42,6 +42,8 @@
   - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-1: v1internal Round 2 re-request keeps systemInstruction byte-identical to Round 1 and records unwrapped forensics`
 - **AC-9 Cloud Code 官方定价归属、默认上游、客户端识别与回显降噪**：`daily-cloudcode-pa.googleapis.com` 与 `cloudcode-pa.googleapis.com` 按模型族路由官方 `google`/`anthropic` 定价行（避免落入第三方中转价），`VARIANT_SUFFIXES` 覆盖 `-tiered` 后缀（全新纯离线环境如本地未拉取 `models-dev.json` 仍按快照或 `billing.prices` 回退）；默认兜底上游为 `https://daily-cloudcode-pa.googleapis.com`；`antigravity/*` UA 识别为 `"antigravity"`；常规 `[tag-echo]` 剥离记录为 `info`（防护功能与残余/伪造标记告警不变）。
   - 校验：`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-2: Cloud Code host maps Gemini->google and Claude->anthropic with -tiered suffix stripping`、`AC-5 & AC-6: title cleaning, Antigravity UA detection, default upstream, health/maintenance APIs, and removed pack routes`
+- **AC-10 并发代理工具单轮聚合、客户端主动中断保护与 `v1internal` 超窗模型学习**：同轮并发多个代理工具聚合成单次 `model` 轮次与单次 `user` 结果轮次（纯无 `id` Gemini 调用保持原样字节不伪造 wire `id`，重复或混合缺省 `callId` 自动唯一配对，失败变更帧按同一 `idSuffix` 精准剥离）；客户端主动断连/取消生成不触发 `armFailureShrink`、不扣熔断、不丢弃待投递检索（服务端空闲 watchdog `504` 仍记上游熔断且不双写）；`v1internal` 超窗 `400` 准确读取解包后真实模型名记录超窗墙，且保持既有 `40%/46%` 触发水位不变。
+  - 校验：`billion-context-patched/tests/issue6964-401-strip-retry.test.ts` → `AC-P1: concurrent proxy tool calls in one round aggregate into a single model turn + single user turn with unique callIds`、`AC-P1: failed-only id-less mutating compress call strips ephemeral noid_0 frames on Round 2 retry`；`billion-context-patched/tests/adapter-google.test.ts` → `runCompressLoop Google re-request: parallel proxy-only calls [compress (signed), acp_status (unsigned)] keep thoughtSignature on every rebuilt model functionCall turn`；`billion-context-patched/tests/issue6963-v1internal-continuation.test.ts` → `#6963 H (AC-P3): client abort mid-request does NOT arm failure shrink or drop pending retrievals`、`#6963 I (AC-P4): v1internal overflow 400 learns unwrapped model ceiling without changing normal trigger ratio`
 
 ## 5. 明确不做什么（Non-Goals）
 
@@ -50,6 +52,9 @@
 - 不为后台 side-request 注入压缩工具或篡改其 `requestType`。
 - 不在代理层替模型伪造缺失的 `thoughtSignature`。
 - 不修改或跳过上游安全策略响应（Google safety feedback 保持为终止策略响应）。
+- 不在 `v1internal` 上默认启用 25% 输出余量预留（Headroom），保持 Antigravity `1M` 窗口下既有 `40%/46%` 触发节奏不变（仅学习真实超窗 400 墙体）。
+- 不兼容官方 `v1internal` 线上不存在的 `snake_case` 响应字段（如 `thought_signature`/`function_response`）。
+- 不改动并行「真实工具 + 代理工具」流尾 `STOP` 帧与可见性标记帧的发送时序。
 
 ## 6. 技术约束（Constraints）
 
