@@ -95,9 +95,9 @@ try {
     }
 } catch {}
 
-# 2. Wait up to 6s (20 x 300ms) for graceful drain and SQLite lock release
+# 2. Wait up to 15s (50 x 300ms) for graceful drain (> server 10s drain window) and SQLite lock release
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
-    for ($i = 0; $i -lt 20; $i++) {
+    for ($i = 0; $i -lt 50; $i++) {
         $remaining = @(Get-BiliProxyPids)
         $portBusy = Test-PortListening -ListenPort $Port
         if ($remaining.Count -eq 0 -and -not $portBusy) {

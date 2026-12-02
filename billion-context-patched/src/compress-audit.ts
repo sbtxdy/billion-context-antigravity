@@ -374,20 +374,27 @@ function normalizeExtractedPath(raw: string): string | null {
     const withoutLine = raw.replace(/:\d+(?:-\d+)?$/, "");
     // Normalize separators and strip leading ./ or drive prefix for matching
     let norm = withoutLine.replace(/\\/g, "/").replace(/^\.\//, "");
+    const fullLower = norm.toLowerCase();
+    if (
+        fullLower.includes("node_modules/") ||
+        fullLower.startsWith("http://") ||
+        fullLower.startsWith("https://") ||
+        fullLower.startsWith("/tmp/") ||
+        fullLower.startsWith("tmp/") ||
+        fullLower.includes(".gemini/") ||
+        fullLower.includes(".system_generated/") ||
+        fullLower.includes("agent-transcripts/") ||
+        fullLower.includes("browser_sandbox/") ||
+        fullLower.endsWith("/skill.md") ||
+        fullLower === "skill.md" ||
+        ((fullLower.includes("/brain/") || fullLower.startsWith("brain/")) && (fullLower.includes("/scratch/") || fullLower.includes("/steps/")))
+    ) {
+        return null;
+    }
     if (/^[A-Za-z]:\//.test(norm)) {
         // Keep the trailing 3 segments for absolute host paths to avoid matching machine prefixes
         const parts = norm.slice(3).split("/").filter(Boolean);
         norm = parts.length > 3 ? parts.slice(-3).join("/") : parts.join("/");
-    }
-    const lower = norm.toLowerCase();
-    if (
-        lower.includes("node_modules/") ||
-        lower.startsWith("http://") ||
-        lower.startsWith("https://") ||
-        lower.startsWith("/tmp/") ||
-        lower.startsWith("tmp/")
-    ) {
-        return null;
     }
     if (!norm.includes("/") || norm.length < 4 || norm.length > 180) return null;
     return norm;
@@ -618,14 +625,20 @@ export function resolveReferenceDateForMessages(
 }
 
 /** Model-facing receipt note for advisory audit warnings (never emitted when all clean). */
-export function formatAuditReceipt(reports: readonly BlockAuditReport[]): string {
+export function formatAuditReceipt(
+    reports: readonly BlockAuditReport[],
+    opts?: { blockOpsEnabled?: boolean },
+): string {
     const flagged = reports.filter((r) => r.findings.length > 0);
     if (flagged.length === 0) return "";
     const lines = flagged.map((r) => {
         const summary = r.findings.map((f) => `${f.code}: ${f.message}`).join("; ");
         return `[compress-audit] ${r.blockId}: ${summary}`;
     });
-    return `\n${lines.join("\n")}\n(Audit is advisory — use search_context/decompress or acp_rewrite if any omitted detail is still needed.)`;
+    const tools = opts?.blockOpsEnabled === true
+        ? "search_context/decompress or acp_rewrite"
+        : "search_context/decompress";
+    return `\n${lines.join("\n")}\n(Audit is advisory — use ${tools} if any omitted detail is still needed.)`;
 }
 
 /** Log-safe summary (codes and counts only — never echoes business text or paths, #1718). */

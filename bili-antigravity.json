@@ -31,9 +31,9 @@
       ]
     },
     "outputSteering": {
-      "enabled": true,
+      "enabled": false,
       "verbosityLevel": 0,
-      "effortRouting": true
+      "effortRouting": false
     },
     "ingestClean": {
       "enabled": true,
@@ -65,6 +65,12 @@
   },
   "guardrails": {
     "textRunThreshold": 500
+  },
+  "sessions": {
+    "gc": {
+      "enabled": true,
+      "maxAgeDays": 7
+    }
   },
   "providers": {
     "https://daily-cloudcode-pa.googleapis.com": {

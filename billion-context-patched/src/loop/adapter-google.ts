@@ -542,7 +542,7 @@ export function createGoogleAdapter(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
                         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
-                        loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                        loggerLog("info", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }, (snippet) => {
                         // #2190: residue audit — log-only, see plugin.ts twins.
                         loggerLog("warn", `[tag-echo] filter released echo-residue-shaped bytes (#2190): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
@@ -609,7 +609,7 @@ export function createGoogleAdapter(
                 if (stripSummarized) return;
                 stripSummarized = true;
                 const total = tagFilter.stats().dropCount;
-                if (total > 1) loggerLog("warn", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
+                if (total > 1) loggerLog("info", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
             const usageEvent = (): ParsedStreamEvent => ({ kind: "usage", ...(lastUsage ?? {}) }) as ParsedStreamEvent;
             const flushPendingAsStructured = function* (): Generator<ParsedStreamEvent> {

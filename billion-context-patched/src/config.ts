@@ -1792,7 +1792,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     }
     const rawHost = env.ACP_HOST ?? fileConfig.host ?? "127.0.0.1";
     const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
-    const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://api.anthropic.com").replace(/\/$/, "");
+    const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://daily-cloudcode-pa.googleapis.com").replace(/\/$/, "");
     const routes = loadRoutes(env);
     const namedProviders = loadNamedProviders(env);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);

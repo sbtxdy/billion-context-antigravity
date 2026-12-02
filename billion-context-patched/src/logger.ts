@@ -410,8 +410,22 @@ export function logTimestamp(d: Date = new Date()): string {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 }
 
+let logWarnCount = 0;
+let logErrorCount = 0;
+let logLastErrorAt: number | null = null;
+
+/** Lightweight in-process warn/error counters for the dashboard health card. */
+export function logLevelStats(): { warnCount: number; errorCount: number; lastErrorAt: number | null } {
+    return { warnCount: logWarnCount, errorCount: logErrorCount, lastErrorAt: logLastErrorAt };
+}
+
 /** Log a line to file + stderr. */
 export const log: Logger = (level, msg) => {
+    if (level === "warn") logWarnCount++;
+    else if (level === "error") {
+        logErrorCount++;
+        logLastErrorAt = Date.now();
+    }
     if (capture) {
         try {
             capture(level, msg);

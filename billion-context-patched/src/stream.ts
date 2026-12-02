@@ -17,6 +17,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
+import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import {
     auditCompressedBlock,
     formatAuditLogSummary,
@@ -1938,7 +1939,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         if (totalSummaryRedacted > 0 || totalSummaryGrounded > 0) {
             ctx.log(`[acp-proxy: compress-sanitize redactedSecrets=${totalSummaryRedacted} groundedDates=${totalSummaryGrounded}]`);
         }
-        const auditReceipt = formatAuditReceipt(auditReports);
+        const auditReceipt = formatAuditReceipt(auditReports, {
+            blockOpsEnabled: effectiveBlockOpsConfig(ctx.session, ctx.config)?.enabled === true,
+        });
         if (auditReceipt !== "") {
             msg += auditReceipt;
             logMsg += `\n[compress-audit] ${formatAuditLogSummary(auditReports)}`;

@@ -353,8 +353,22 @@ const HOST_TO_PROVIDER: Record<string, string> = {
  *  classified instead of falling through to the cross-provider guess. */
 const VERTEX_REGIONAL_HOST_RE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*)-aiplatform\.googleapis\.com$|^aiplatform\.[a-z0-9]+(?:-[a-z0-9]+)*\.rep\.googleapis\.com$/;
 
-export function providerFromHost(host: string): string | undefined {
+/** Google Cloud Code / Antigravity hosts (e.g. daily-cloudcode-pa.googleapis.com)
+ *  serve both first-party Gemini models and Anthropic Claude models under one
+ *  endpoint. Resolving by model family avoids relay-scan price conflicts while
+ *  keeping each family anchored to its official provider namespace. */
+const CLOUDCODE_HOST_RE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?cloudcode-pa\.googleapis\.com$/;
+
+export function providerFromHost(host: string, model?: string): string | undefined {
     const lower = host.toLowerCase();
+    if (CLOUDCODE_HOST_RE.test(lower)) {
+        if (model) {
+            const slash = model.lastIndexOf("/");
+            const base = (slash >= 0 ? model.slice(slash + 1) : model).toLowerCase();
+            if (base.startsWith("claude")) return "anthropic";
+        }
+        return "google";
+    }
     if (HOST_TO_PROVIDER[lower]) return HOST_TO_PROVIDER[lower];
     if (VERTEX_REGIONAL_HOST_RE.test(lower)) return "anthropic";
     for (const [h, p] of Object.entries(HOST_TO_PROVIDER)) {
@@ -448,7 +462,7 @@ export function scanRegistryCostRow(
     opts?: { conflictHint?: string },
 ): { row: CostRow; key: string; profile: PriceProfile } | undefined {
     if (!costs || !model) return undefined;
-    const provider = host ? providerFromHost(host) : undefined;
+    const provider = host ? providerFromHost(host, model) : undefined;
     const roots = [model];
     const slash = model.lastIndexOf("/");
     if (slash > 0 && slash < model.length - 1) roots.push(model.slice(slash + 1));
@@ -537,6 +551,7 @@ const VARIANT_SUFFIXES = [
     "-thinking",
     "-reasoning",
     "-extended",
+    "-tiered",
     "-fast",
     "-xhigh",
     "-high",
@@ -636,7 +651,7 @@ function registryLookup(reg: RegistryShape | null, model: string, host: string |
 function registryLookup(reg: RegistryShape | null, model: string, host?: string): number | undefined;
 function registryLookup(reg: RegistryShape | null, model: string, host?: string, field: "context" | "output" = "context"): number | undefined {
     if (!reg || !model) return undefined;
-    const provider = host ? providerFromHost(host) : undefined;
+    const provider = host ? providerFromHost(host, model) : undefined;
     // Relay/vLLM deployments serve models under arbitrary "prefix/name" ids
     // ("qwen/qwen3.8-27b") that match no models.dev provider key (the registry
     // stores "alibaba/qwen3.8-27b"): the exact key misses and the suffix scan
