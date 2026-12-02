@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -51,7 +52,8 @@ function fill(store: UnifiedStore): string[] {
         const id = `sess-${s}`;
         const msgs: CoreMsg[] = [];
         for (let m = 0; m < 4; m++) {
-            msgs.push({ id: `m-${s}-${m}`, role: "user", contentType: "text", text: `body ${s}/${m} `.repeat(2_000) });
+            // Incompressible bytes so CAS deflate does not shrink the test corpus below SQLite page thresholds.
+            msgs.push({ id: `m-${s}-${m}`, role: "user", contentType: "text", text: `body ${s}/${m} ` + randomBytes(15_000).toString("base64") });
         }
         store.ingestSession(planIngest(mkSession(id, msgs)));
         ids.push(id);

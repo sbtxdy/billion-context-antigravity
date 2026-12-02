@@ -17,6 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
@@ -375,6 +376,34 @@ interface GcPlanCandidate {
     updatedAt: number;
 }
 
+const CONTENT_ALGO_RAW = "sha256";
+const CONTENT_ALGO_DEFLATE = "sha256+deflate";
+const CONTENT_COMPRESS_MIN_BYTES = 256;
+
+function encodeContentBytes(bytes: Buffer): { algo: string; stored: Buffer } {
+    if (bytes.byteLength >= CONTENT_COMPRESS_MIN_BYTES) {
+        const compressed = deflateRawSync(bytes, { level: 3 });
+        if (compressed.byteLength * 10 < bytes.byteLength * 9) {
+            return { algo: CONTENT_ALGO_DEFLATE, stored: compressed };
+        }
+    }
+    return { algo: CONTENT_ALGO_RAW, stored: bytes };
+}
+
+/** Transparently decode a CAS blob back to its original UTF-8 byte sequence.
+ *  Legacy 'sha256' rows return verbatim; 'sha256+deflate' rows inflate via node:zlib. */
+function decodeContentBytes(bytes: Buffer | Uint8Array, algo?: string | null): Buffer {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    if (algo !== CONTENT_ALGO_DEFLATE) return buf;
+    try {
+        return inflateRawSync(buf);
+    } catch {
+        // Fallback to raw bytes if a row was externally tampered or corrupted
+        // without updating algo, allowing downstream integrity/drift checks to catch it.
+        return buf;
+    }
+}
+
 /** #3928: read-only gc prediction (see UnifiedStore.gcPlan). */
 export interface GcPlan {
     /** Age cutoff in ms; null when days <= 0 (no age-sweep planned). */
@@ -383,6 +412,31 @@ export interface GcPlan {
     zeroRefRows: number;
     zeroRefBytes: number;
     pageSize: number;
+}
+
+/** Candidate row evaluated by pure-SQLite safe uncompressed-session GC. */
+export interface UnifiedGcCandidate {
+    sessionId: string;
+    updatedAt: number;
+    statsJson: string;
+    metadataJson: string;
+    blockCount: number;
+    orphanCount: number;
+    ccrBytes: number;
+}
+
+/** Disk footprint and CAS compression summary for the dashboard health card. */
+export interface StorageDiskSummary {
+    dbPath: string;
+    dbBytes: number;
+    walBytes: number;
+    totalBytes: number;
+    contentRows: number;
+    compressedRows: number;
+    uncompressedBytes: number;
+    storedBlobBytes: number;
+    activeSessions: number;
+    archivedSessions: number;
 }
 
 export interface IngestSessionInput {
@@ -1081,9 +1135,10 @@ export class UnifiedStore {
         if (existing) {
             this.db.prepare("UPDATE content SET refcount = refcount + 1 WHERE hash = ?").run(hash);
         } else {
+            const { algo, stored } = encodeContentBytes(bytes);
             this.db
-                .prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)")
-                .run(hash, bytes.byteLength, bytes);
+                .prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, ?, ?)")
+                .run(hash, bytes.byteLength, algo, stored);
         }
         return hash;
     }
@@ -3039,8 +3094,8 @@ export class UnifiedStore {
         for (const cp of checkpoints) if (cp.pinned === 0) wanted.add(cp.state_hash as string);
         const content: Record<string, string> = {};
         for (const hash of wanted) {
-            const c = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as { bytes: Buffer | Uint8Array } | undefined;
-            if (c) content[hash as string] = Buffer.from(c.bytes).toString("utf8");
+            const c = this.db.prepare("SELECT bytes, algo FROM content WHERE hash = ?").get(hash) as { bytes: Buffer | Uint8Array; algo?: string } | undefined;
+            if (c) content[hash as string] = decodeContentBytes(c.bytes, c.algo).toString("utf8");
         }
         mkdirSync(opts.archiveDir, { recursive: true });
         // One JSONL line per archived session: append-only (cheap, crash =
@@ -3264,8 +3319,8 @@ export class UnifiedStore {
         if (row.one_hash !== null && row.one_hash !== undefined) wanted.push(row.one_hash as string);
         const content: Record<string, string> = {};
         for (const hash of wanted) {
-            const c = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as { bytes: Buffer | Uint8Array } | undefined;
-            if (c) content[hash] = Buffer.from(c.bytes).toString("utf8");
+            const c = this.db.prepare("SELECT bytes, algo FROM content WHERE hash = ?").get(hash) as { bytes: Buffer | Uint8Array; algo?: string } | undefined;
+            if (c) content[hash] = decodeContentBytes(c.bytes, c.algo).toString("utf8");
         }
         mkdirSync(opts.archiveDir, { recursive: true });
         const archiveLine = JSON.stringify({ version: 1, sessionId, blockId, archivedAt: Date.now(), block: row, content }) + "\n";
@@ -3484,8 +3539,101 @@ export class UnifiedStore {
      *  contains `needle` (archive-gc tests use unique body texts; the CAS
      *  body is the full message JSON, so prefix matching would miss). */
     contentRefCountOfBody(needle: string): number {
-        const row = this.db.prepare("SELECT refcount FROM content WHERE CAST(bytes AS TEXT) LIKE '%' || ? || '%'").get(needle) as { refcount: number } | undefined;
-        return row ? row.refcount : 0;
+        const rows = this.db.prepare("SELECT refcount, algo, bytes FROM content").all() as { refcount: number; algo?: string; bytes: Buffer | Uint8Array }[];
+        for (const row of rows) {
+            if (decodeContentBytes(row.bytes, row.algo).toString("utf8").includes(needle)) {
+                return row.refcount;
+            }
+        }
+        return 0;
+    }
+
+    /** Active sessions older than `cutoffMs` with block/orphan/CCR counts for
+     *  pure-SQLite safe GC (only never-compressed sessions qualify). */
+    listGcCandidates(cutoffMs: number): UnifiedGcCandidate[] {
+        if (!this.legacyTablesPresent) {
+            const rows = this.db.prepare(
+                `SELECT session_id, updated_at, stats_json, metadata_json
+                 FROM sessions
+                 WHERE status = 'active' AND updated_at < ?
+                 ORDER BY updated_at ASC`,
+            ).all(cutoffMs) as Array<{
+                session_id: string;
+                updated_at: number;
+                stats_json: string;
+                metadata_json: string;
+            }>;
+            return rows.map((r) => ({
+                sessionId: r.session_id,
+                updatedAt: r.updated_at,
+                statsJson: r.stats_json,
+                metadataJson: r.metadata_json,
+                blockCount: 0,
+                orphanCount: 0,
+                ccrBytes: 0,
+            }));
+        }
+        const rows = this.db.prepare(
+            `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
+                    (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
+                    (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
+                    (SELECT COALESCE(SUM(c.byte_len), 0) FROM ccr_entries e JOIN content c ON c.hash = e.content_hash WHERE e.session_id = s.session_id) AS ccr_bytes
+             FROM sessions s
+             WHERE s.status = 'active' AND s.updated_at < ?
+             ORDER BY s.updated_at ASC`,
+        ).all(cutoffMs) as Array<{
+            session_id: string;
+            updated_at: number;
+            stats_json: string;
+            metadata_json: string;
+            block_count: number;
+            orphan_count: number;
+            ccr_bytes: number;
+        }>;
+        return rows.map((r) => ({
+            sessionId: r.session_id,
+            updatedAt: r.updated_at,
+            statsJson: r.stats_json,
+            metadataJson: r.metadata_json,
+            blockCount: r.block_count,
+            orphanCount: r.orphan_count,
+            ccrBytes: r.ccr_bytes,
+        }));
+    }
+
+    /** Disk footprint + CAS compression statistics for the dashboard health card. */
+    storageDiskSummary(): StorageDiskSummary {
+        const dbBytes = Math.max(0, this.dbFileSize());
+        let walBytes = 0;
+        try {
+            walBytes = statSync(`${this.dbPath}-wal`).size;
+        } catch { /* no WAL */ }
+        const cas = this.legacyTablesPresent
+            ? (this.db.prepare(
+                `SELECT COUNT(*) AS n,
+                        COALESCE(SUM(CASE WHEN algo = '${CONTENT_ALGO_DEFLATE}' THEN 1 ELSE 0 END), 0) AS comp,
+                        COALESCE(SUM(byte_len), 0) AS uncomp,
+                        COALESCE(SUM(LENGTH(bytes)), 0) AS stored
+                 FROM content`,
+            ).get() as { n: number; comp: number; uncomp: number; stored: number })
+            : { n: 0, comp: 0, uncomp: 0, stored: 0 };
+        const sess = this.db.prepare(
+            `SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_n,
+                    COALESCE(SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END), 0) AS archived_n
+             FROM sessions`,
+        ).get() as { active_n: number; archived_n: number };
+        return {
+            dbPath: this.dbPath,
+            dbBytes,
+            walBytes,
+            totalBytes: dbBytes + walBytes,
+            contentRows: cas.n,
+            compressedRows: cas.comp,
+            uncompressedBytes: cas.uncomp,
+            storedBlobBytes: cas.stored,
+            activeSessions: sess.active_n,
+            archivedSessions: sess.archived_n,
+        };
     }
 
     /** Freezes one session record as a checkpoint row + CAS blob. The row
@@ -3665,11 +3813,11 @@ export class UnifiedStore {
             | { state_hash: string }
             | undefined;
         if (!row) throw new Error(`checkpoint not found: ${cpId}`);
-        const blob = this.db.prepare("SELECT bytes, byte_len FROM content WHERE hash = ?").get(row.state_hash) as
-            | { bytes: Uint8Array; byte_len: number }
+        const blob = this.db.prepare("SELECT bytes, algo, byte_len FROM content WHERE hash = ?").get(row.state_hash) as
+            | { bytes: Uint8Array; algo?: string; byte_len: number }
             | undefined;
         if (!blob) throw new Error(`checkpoint blob missing (CAS leak): ${cpId}`);
-        return { stateJson: Buffer.from(blob.bytes).toString("utf8"), byteLen: blob.byte_len };
+        return { stateJson: decodeContentBytes(blob.bytes, blob.algo).toString("utf8"), byteLen: blob.byte_len };
     }
 
     /** Drops a checkpoint row and releases its CAS refcount. Explicit delete
@@ -3984,11 +4132,11 @@ export class UnifiedStore {
     }
 
     private getContent(hash: string): string | null {
-        const row = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as
-            | { bytes: Buffer }
+        const row = this.db.prepare("SELECT bytes, algo FROM content WHERE hash = ?").get(hash) as
+            | { bytes: Buffer | Uint8Array; algo?: string }
             | undefined;
         if (!row) return null;
-        return Buffer.from(row.bytes).toString("utf8");
+        return decodeContentBytes(row.bytes, row.algo).toString("utf8");
     }
 
     /** Scalar drift arbitration without reading or decoding block CAS views.
@@ -4039,17 +4187,31 @@ export class UnifiedStore {
      *  decoding (storage-bounded-load / issue4739-storage-read-snapshot pin
      *  this shape). */
     getBlockContents(sessionId: string, opts: { limit: number; offset?: number }): Pick<BlockRow, "blockId" | "summary" | "one">[] {
-        const rows = this.db.prepare(`SELECT b.block_id, b.one_hash, COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
+        const rows = this.db.prepare(`SELECT b.block_id, b.one_hash,
+                b.summary_bytes AS inline_summary_bytes, s.bytes AS cas_summary_bytes, s.algo AS cas_summary_algo,
+                o.bytes AS one_bytes, o.algo AS one_algo
             FROM (SELECT block_id, ord, summary_hash, one_hash, summary_bytes FROM blocks
                 WHERE session_id = ? ORDER BY ord, block_id LIMIT ? OFFSET ?) b
             LEFT JOIN content s ON s.hash = b.summary_hash
             LEFT JOIN content o ON o.hash = b.one_hash
             ORDER BY b.ord, b.block_id`)
-            .all(sessionId, opts.limit, opts.offset ?? 0) as { block_id: string; one_hash: string | null; summary_bytes: Buffer | null; one_bytes: Buffer | null }[];
+            .all(sessionId, opts.limit, opts.offset ?? 0) as {
+                block_id: string;
+                one_hash: string | null;
+                inline_summary_bytes: Buffer | Uint8Array | null;
+                cas_summary_bytes: Buffer | Uint8Array | null;
+                cas_summary_algo: string | null;
+                one_bytes: Buffer | Uint8Array | null;
+                one_algo: string | null;
+            }[];
         return rows.map((row) => ({
             blockId: row.block_id,
-            summary: row.summary_bytes === null ? "" : Buffer.from(row.summary_bytes).toString("utf8"),
-            one: row.one_hash && row.one_bytes !== null ? Buffer.from(row.one_bytes).toString("utf8") : null,
+            summary: row.inline_summary_bytes !== null
+                ? Buffer.from(row.inline_summary_bytes).toString("utf8")
+                : row.cas_summary_bytes !== null
+                    ? decodeContentBytes(row.cas_summary_bytes, row.cas_summary_algo).toString("utf8")
+                    : "",
+            one: row.one_hash && row.one_bytes !== null ? decodeContentBytes(row.one_bytes, row.one_algo).toString("utf8") : null,
         }));
     }
     getSessionRow(sessionId: string): SessionRow | null {
@@ -4290,12 +4452,12 @@ export class UnifiedStore {
         for (let i = 0; i < rows.length; i += CHUNK) {
             const chunk = rows.slice(i, i + CHUNK);
             const hashes = [...new Set(chunk.map((row) => row.content_hash as string))];
-            const contents = this.db.prepare(`SELECT hash, bytes FROM content WHERE hash IN (${hashes.map(() => "?").join(",")})`)
-                .all(...hashes) as { hash: string; bytes: Uint8Array }[];
-            const byHash = new Map(contents.map((row) => [row.hash, row.bytes]));
+            const contents = this.db.prepare(`SELECT hash, bytes, algo FROM content WHERE hash IN (${hashes.map(() => "?").join(",")})`)
+                .all(...hashes) as { hash: string; bytes: Uint8Array; algo?: string }[];
+            const byHash = new Map(contents.map((row) => [row.hash, row]));
             for (const row of chunk) {
-                const bytes = byHash.get(row.content_hash as string);
-                yield [row, bytes === undefined ? "" : Buffer.from(bytes).toString("utf8")];
+                const entry = byHash.get(row.content_hash as string);
+                yield [row, entry === undefined ? "" : decodeContentBytes(entry.bytes, entry.algo).toString("utf8")];
             }
         }
     }
@@ -4374,8 +4536,14 @@ export class UnifiedStore {
     /** #3762 test/ops helper: refcount of the content row holding exactly
      *  these media bytes. */
     mediaRefCount(bytes: string): number {
-        const row = this.db.prepare("SELECT refcount FROM content WHERE CAST(bytes AS TEXT) = ?").get(bytes) as { refcount: number } | undefined;
-        return row ? row.refcount : 0;
+        const hash = sha256Hex(Buffer.from(bytes, "utf8"));
+        const byHash = this.db.prepare("SELECT refcount FROM content WHERE hash = ?").get(hash) as { refcount: number } | undefined;
+        if (byHash) return byHash.refcount;
+        const rows = this.db.prepare("SELECT refcount, algo, bytes FROM content").all() as { refcount: number; algo?: string; bytes: Buffer | Uint8Array }[];
+        for (const r of rows) {
+            if (decodeContentBytes(r.bytes, r.algo).toString("utf8") === bytes) return r.refcount;
+        }
+        return 0;
     }
 
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): (BlockRow & { summaryHash: string; oneHash: string | null })[] {
@@ -4384,7 +4552,8 @@ export class UnifiedStore {
             .prepare(
                 `SELECT b.block_id, b.ord, b.start_seq, b.end_seq, b.start_ref, b.end_ref, b.tier, b.summary_hash, b.one_hash,
                         b.supersedes_block_id, b.active, b.created_at, b.covered_hash, b.payload_json,
-                        COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
+                        b.summary_bytes AS inline_summary_bytes, s.bytes AS cas_summary_bytes, s.algo AS cas_summary_algo,
+                        o.bytes AS one_bytes, o.algo AS one_algo
                  FROM (SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash,
                               supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes
                        FROM blocks WHERE session_id = ? ORDER BY ord, block_id${opts ? " LIMIT ? OFFSET ?" : ""}) b
@@ -4403,8 +4572,12 @@ export class UnifiedStore {
             tier: r.tier as number,
             summaryHash: r.summary_hash as string,
             oneHash: (r.one_hash as string | null) ?? null,
-            summary: r.summary_bytes === null ? "" : Buffer.from(r.summary_bytes as Buffer).toString("utf8"),
-            one: r.one_hash && r.one_bytes !== null ? Buffer.from(r.one_bytes as Buffer).toString("utf8") : null,
+            summary: r.inline_summary_bytes !== null
+                ? Buffer.from(r.inline_summary_bytes as Buffer).toString("utf8")
+                : r.cas_summary_bytes !== null
+                    ? decodeContentBytes(r.cas_summary_bytes as Buffer, r.cas_summary_algo as string | null).toString("utf8")
+                    : "",
+            one: r.one_hash && r.one_bytes !== null ? decodeContentBytes(r.one_bytes as Buffer, r.one_algo as string | null).toString("utf8") : null,
             supersedesBlockId: (r.supersedes_block_id as string | null) ?? null,
             active: (r.active as number) === 1,
             createdAt: r.created_at as number,

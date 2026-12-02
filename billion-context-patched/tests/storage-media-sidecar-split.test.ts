@@ -6,6 +6,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { inflateRawSync } from "node:zlib";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,8 +53,9 @@ test("#4069: raw-sidecar data URLs ride the media CAS and hydrate byte-identical
         rawOpenaiContent: { type: "image_url", image_url: { url: URL } },
     });
     const dir = mkdtempSync(join(tmpdir(), "msp-"));
+    let store: UnifiedStore | null = null;
     try {
-        const store = UnifiedStore.open(join(dir, "index.db"));
+        store = UnifiedStore.open(join(dir, "index.db"));
         const plan = planIngest(sessionOf("media-split-1", [JSON.parse(original)]));
 
         // 1. the plan's stored content no longer embeds the payload
@@ -68,10 +70,14 @@ test("#4069: raw-sidecar data URLs ride the media CAS and hydrate byte-identical
 
         // 2. ingest: payload lands in the CAS exactly once
         store.ingestSession(plan);
+        const decodeRow = (r: { algo?: string; bytes?: Uint8Array }): string => {
+            const buf = Buffer.from(r.bytes as Uint8Array);
+            return (r.algo === "sha256+deflate" ? inflateRawSync(buf) : buf).toString("utf8");
+        };
         const raw = (
-            store as unknown as { db: { prepare: (q: string) => { all: () => { bytes?: string; refcount?: number }[] } } }
-        ).db.prepare("SELECT bytes, refcount FROM content").all();
-        assert.equal(raw.filter((r) => Buffer.from(r.bytes as unknown as Uint8Array).toString() === BIG).length, 1, "payload CAS row exists exactly once");
+            store as unknown as { db: { prepare: (q: string) => { all: () => { algo?: string; bytes?: Uint8Array; refcount?: number }[] } } }
+        ).db.prepare("SELECT algo, bytes, refcount FROM content").all();
+        assert.equal(raw.filter((r) => decodeRow(r) === BIG).length, 1, "payload CAS row exists exactly once");
 
         // 3. hydrate: round-trip is byte-identical
         const msgs = store.getMessages("media-split-1");
@@ -89,15 +95,14 @@ test("#4069: raw-sidecar data URLs ride the media CAS and hydrate byte-identical
         });
         store.ingestSession(planIngest(sessionOf("media-split-2", [JSON.parse(second)])));
         const after = (
-            store as unknown as { db: { prepare: (q: string) => { all: () => { bytes?: string; refcount?: number }[] } } }
-        ).db.prepare("SELECT bytes, refcount FROM content").all();
-        const payloadRows = after.filter((r) => Buffer.from(r.bytes as unknown as Uint8Array).toString() === BIG);
+            store as unknown as { db: { prepare: (q: string) => { all: () => { algo?: string; bytes?: Uint8Array; refcount?: number }[] } } }
+        ).db.prepare("SELECT algo, bytes, refcount FROM content").all();
+        const payloadRows = after.filter((r) => decodeRow(r) === BIG);
         assert.equal(payloadRows.length, 1, "shared payload stays one CAS row");
         assert.equal(payloadRows[0].refcount, 2, "refcount covers both messages");
-
-        store.close();
     } finally {
-        rmSync(dir, { recursive: true, force: true });
+        store?.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
 });
 

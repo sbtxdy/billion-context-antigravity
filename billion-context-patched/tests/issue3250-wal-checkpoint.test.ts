@@ -38,6 +38,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -94,7 +95,11 @@ function mkMsg(text: string): CoreMessage {
 
 function mkLegacy(id: string, totalBytes: number, msgsPerSession: number): LegacySessionLike {
     const pad = Math.max(1, Math.floor(totalBytes / msgsPerSession));
-    const lastMessages = Array.from({ length: msgsPerSession }, (_, k) => mkMsg(`${id}-${k}-`.padEnd(pad, "x")));
+    // Incompressible payload so CAS deflate does not collapse synthetic WAL burst sizes.
+    const rawLen = Math.max(1, Math.ceil((pad * 3) / 4));
+    const lastMessages = Array.from({ length: msgsPerSession }, (_, k) =>
+        mkMsg(`${id}-${k}-${randomBytes(rawLen).toString("base64")}`.slice(0, pad)),
+    );
     return {
         id,
         createdAt: 1_000,

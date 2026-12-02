@@ -1598,6 +1598,21 @@ export class SessionStore {
      *  design), then the legacy files. Safe to call from a process where no
      *  proxy runs and nothing is resident in memory — that is exactly the
      *  point. */
+    /** True when the unified SQLite store is authoritative (sqlite/full mode), not shadow-only. */
+    isUnifiedAuthoritative(): boolean {
+        return this.replicasAvailable() && this.storageMode === "full";
+    }
+
+    /** Synchronously remove ONLY the SQLite rows for a session without touching legacy disk files. */
+    unifiedRemoveOnly(id: string): boolean {
+        if (!this.replicasAvailable()) return false;
+        const had = this.liveShadow().sessionUpdatedAt(id) !== null;
+        if (!had) return false;
+        this.durabilityArms.delete(id);
+        this.liveShadow().remove(id);
+        return true;
+    }
+
     async removeSession(id: string): Promise<{ envelopeFound: boolean; unifiedHadRows: boolean }> {
         this.durabilityArms.delete(id); // #6780 P0 (review F5): no arm for a dead session
         // Resolve identity from whichever side knows it: the unified row
@@ -1794,7 +1809,11 @@ export class SessionStore {
         const ageMin = savedAt ? Math.round(Math.max(0, Date.now() - savedAt) / 60000) : undefined;
         this.log("info", `[persist] cold-loaded ${id} from ${source}: ${refs} ref(s), ${blocks} block(s) (${active} active), baseline ${session.stats.lastInputTokens} tok, compressions ${compressions}${ageMin !== undefined ? `, savedAt ~${ageMin} min ago` : ""}`);
         if (refs > 0 && blocks === 0) {
-            this.log("warn", `[persist] ${id} loaded with ${refs} mapped ref(s) but NO persisted blocks (compressions=${compressions}) — the folded history will replay raw and preflight must rebuild from scratch (#3573)`);
+            if (compressions > 0) {
+                this.log("warn", `[persist] ${id} loaded with ${refs} mapped ref(s) but NO persisted blocks (compressions=${compressions}) — the folded history will replay raw and preflight must rebuild from scratch (#3573)`);
+            } else {
+                this.log("info", `[persist] ${id} loaded with ${refs} mapped ref(s) and 0 blocks (compressions=0, never folded)`);
+            }
         }
         // #5408: a STALE view on a session that DID compress is the incident
         // signature — its fold state predates turns that happened while the
@@ -2354,6 +2373,24 @@ export class SessionStore {
         try {
             const days = archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
             return this.shadow.gcPlan(days, now);
+        } catch {
+            return null;
+        }
+    }
+
+    unifiedListGcCandidates(cutoffMs: number): import("./storage/store.js").UnifiedGcCandidate[] {
+        if (!this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            return this.shadow.listGcCandidates(cutoffMs);
+        } catch {
+            return [];
+        }
+    }
+
+    unifiedStorageDiskSummary(): import("./storage/store.js").StorageDiskSummary | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.storageDiskSummary();
         } catch {
             return null;
         }

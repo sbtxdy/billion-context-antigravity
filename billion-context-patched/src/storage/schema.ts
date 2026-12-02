@@ -1,3 +1,4 @@
+import { inflateRawSync } from "node:zlib";
 import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 
 /**
@@ -1093,7 +1094,7 @@ function migrateV8Identities(db: {
     const total = sessions.length;
     let done = 0;
     const page = db.prepare(
-        "SELECT m.seq AS seq, m.msg_id AS msg_id, m.content_hash AS content_hash, c.bytes AS content " +
+        "SELECT m.seq AS seq, m.msg_id AS msg_id, m.content_hash AS content_hash, c.bytes AS content, c.algo AS algo " +
             "FROM messages m LEFT JOIN content c ON c.hash = m.content_hash " +
             "WHERE m.session_id = ? AND m.identity = '' AND m.seq > ? ORDER BY m.seq LIMIT ?",
     );
@@ -1114,6 +1115,7 @@ function migrateV8Identities(db: {
                     msg_id: string;
                     content_hash: string;
                     content: string | Uint8Array | null;
+                    algo?: string | null;
                 }[];
                 if (rows.length === 0) break;
                 for (const r of rows) {
@@ -1121,12 +1123,20 @@ function migrateV8Identities(db: {
                     // node:sqlite returns BLOB as Uint8Array — normalize to utf8
                     // before hashing (JSON.parse would coerce it to a comma list
                     // and silently hash the wrong input).
-                    const identity =
+                    const decodedText =
                         r.content == null
+                            ? null
+                            : typeof r.content === "string"
+                              ? r.content
+                              : (() => {
+                                    const buf = Buffer.from(r.content);
+                                    if (r.algo !== "sha256+deflate") return buf.toString("utf8");
+                                    try { return inflateRawSync(buf).toString("utf8"); } catch { return buf.toString("utf8"); }
+                                })();
+                    const identity =
+                        decodedText === null
                             ? ABSENT_IDENTITY
-                            : identityOfStoredContent(
-                                  typeof r.content === "string" ? r.content : Buffer.from(r.content).toString("utf8"),
-                              );
+                            : identityOfStoredContent(decodedText);
                     const key = `${r.msg_id}\u0000${identity}`;
                     if (keep.has(key)) drops.push({ seq: r.seq, content_hash: r.content_hash });
                     else {

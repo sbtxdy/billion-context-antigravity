@@ -1244,6 +1244,16 @@ export class UnifiedShadow {
         return this.sync.gcPlan(archiveAfterDays, now);
     }
 
+    listGcCandidates(cutoffMs: number): import("./store.ts").UnifiedGcCandidate[] {
+        if (this.sync === null) return [];
+        return this.sync.listGcCandidates(cutoffMs);
+    }
+
+    storageDiskSummary(): import("./store.ts").StorageDiskSummary | null {
+        if (this.sync === null) return null;
+        return this.sync.storageDiskSummary();
+    }
+
     /** #4612: live foreign writer on the unified db (#4175 lock discipline) —
      *  the gc full-vacuum preflight signal. Null when unavailable or nobody
      *  else is provably writing. */

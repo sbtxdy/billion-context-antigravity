@@ -214,21 +214,32 @@ interface GcResult {
     companionsRemoved: number;
     /** #1995: image-spill directories removed (co-deletions + stale-mtime sweep) */
     imgDirsRemoved: number;
+    /** Pure-SQLite expired never-compressed sessions removed. */
+    unifiedRemoved: number;
+    /** Orphan zero-ref CAS rows swept during unified maintenance. */
+    zeroRefDeleted: number;
 }
 
-export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore; now?: number; imgRoot?: string }): Promise<GcResult> {
-    const result: GcResult = { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0 };
-    const cfg = gcConfigFromEnv();
+export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore; now?: number; imgRoot?: string; forceEnabled?: boolean; maxAgeDays?: number }): Promise<GcResult> {
+    const result: GcResult = { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
+    const envCfg = gcConfigFromEnv();
+    const cfg: GcConfig = {
+        ...envCfg,
+        enabled: opts?.forceEnabled === true ? true : envCfg.enabled,
+        maxAgeMs: typeof opts?.maxAgeDays === "number" && Number.isFinite(opts.maxAgeDays) && opts.maxAgeDays > 0
+            ? Math.floor(opts.maxAgeDays) * DAY_MS
+            : envCfg.maxAgeMs,
+    };
     if (!cfg.enabled) return result;
     const store = opts?.store ?? getStore();
     if (!store.enabled) return result;
     const dir = opts?.dir ?? sessionsDir();
     const now = opts?.now ?? Date.now();
-    let files: string[];
+    let files: string[] = [];
     try {
         files = await walkSessionFiles(dir);
     } catch {
-        return result;
+        // Legacy directory may be absent in pure-SQLite deployments; continue to unified sweep below.
     }
     // #1180: split sessions from CCR companions (#1097); companion path is the
     // deterministic sibling per contentStoreRelPathFor — no decode to pair them.
@@ -242,7 +253,10 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
     const matchingSessions = sessionSuffixLookup(sessionFiles);
     const deletedSessions = new Set<string>();
     const coDeleted = new Set<string>();
+    const fileBackedSessionIds = new Set<string>();
+    const fileBackedStems = new Set<string>();
     for (const file of sessionFiles) {
+        fileBackedStems.add(path.basename(file, ".json"));
         let st;
         try {
             st = await stat(file);
@@ -259,6 +273,7 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             result.unreadable++;
             continue;
         }
+        if (view.id !== null) fileBackedSessionIds.add(view.id);
         // #1180: measure the companion BEFORE judging "small enough" — its
         // lossless originals die with this file, so they are part of what a
         // deletion loses.
@@ -320,6 +335,9 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
         result.removed++;
         result.bytesFreed += st.size;
         deletedSessions.add(file);
+        if (view.id !== null && store.replicasAvailable()) {
+            store.unifiedRemoveOnly(view.id);
+        }
         // #1995 review ②: the image-restore spill tree
         // (<state>/retrieve/img/<sessionId>/) shares this session's lifecycle —
         // refs are per-session, so once its last file is gone the spills are
@@ -456,9 +474,68 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             result.imgDirsRemoved++;
         }
     } catch { /* no spill tree yet — nothing to sweep */ }
-    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0) {
+    // Pure-SQLite safe sweep: runs ONLY when SQLite is authoritative (full/sqlite mode,
+    // never shadow-only) and skips any session backed by a legacy .json file on disk so
+    // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
+    if (store.isUnifiedAuthoritative()) {
+        const cutoffMs = now - cfg.maxAgeMs;
+        const candidates = store.unifiedListGcCandidates(cutoffMs);
+        for (const c of candidates) {
+            if (fileBackedSessionIds.has(c.sessionId) || fileBackedStems.has(c.sessionId)) {
+                continue;
+            }
+            if (c.blockCount > 0 || c.orphanCount > 0) {
+                result.kept++;
+                continue;
+            }
+            let statsObj: Record<string, unknown> | null = null;
+            let metaObj: Record<string, unknown> | null = null;
+            try {
+                statsObj = asRecord(JSON.parse(c.statsJson));
+                metaObj = asRecord(JSON.parse(c.metadataJson));
+            } catch {
+                result.unreadable++;
+                continue;
+            }
+            if (!statsObj || !metaObj) {
+                result.unreadable++;
+                continue;
+            }
+            const contextTokens = num(statsObj.contextTokens) ?? 0;
+            const rawInputTokens = num(metaObj.rawInputTokens);
+            const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
+            const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
+            if (baseTokens + ccrTokens > cfg.maxTokens) {
+                result.kept++;
+                continue;
+            }
+            const resident = peekSession(c.sessionId);
+            if (resident) {
+                if (resident.inFlight > 0 || store.hasPending(c.sessionId) || resident.lastSeen > c.updatedAt + 1000) {
+                    result.kept++;
+                    continue;
+                }
+                dropSessionForGc(c.sessionId);
+            }
+            const beforeStats = store.unifiedSessionStorageStats(c.sessionId);
+            if (store.unifiedRemoveOnly(c.sessionId)) {
+                const freed = beforeStats ? beforeStats.inlineBytes + beforeStats.casExclusiveBytes : 0;
+                result.removed++;
+                result.unifiedRemoved++;
+                result.bytesFreed += freed;
+                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${Math.round((now - c.updatedAt) / DAY_MS)}d, blocks=0)`);
+            }
+        }
+        if (result.unifiedRemoved > 0 || opts?.forceEnabled === true) {
+            const swept = store.unifiedGc({ archiveAfterDays: 0, vacuum: "incremental" });
+            if (swept && swept.contentRowsDeleted > 0) {
+                result.zeroRefDeleted += swept.contentRowsDeleted;
+            }
+        }
+    }
+    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.zeroRefDeleted > 0) {
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session file(s)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable file(s) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }
