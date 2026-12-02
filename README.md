@@ -11,7 +11,7 @@
 ### 1. Windows 一键隔离启动与进程治理
 - **隔离环境变量启动**：通过进程级 `CLOUD_CODE_URL=http://127.0.0.1:8787/bili/https://daily-cloudcode-pa.googleapis.com` 启动 Antigravity，不修改系统环境变量；退出后点击原版图标即可无缝切回官方直连。
 - **防 split-brain 与陈旧产物检测**：启动脚本自动检测 Electron 单实例冲突、清理残留代理进程，并在 `dist/index.js` 或 `bili-antigravity.json` 更新后按需安全重启代理。
-- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（最长等待 15 秒，覆盖服务端 10 秒排空窗口）与 SQLite 锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页直接展示存储占用、Antigravity 关键开关实态、模型定价状态以及一键安全备份/清理入口。
+- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（最长等待 15 秒，覆盖服务端 10 秒排空窗口，先落盘 `prefix-affinity` 衔接映射再关闭 SQLite）与锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页直接展示存储占用、Antigravity 关键开关实态、模型定价状态以及一键在线备份、存量无损瘦身压缩与安全清理入口。
 
 ### 2. 已集成的上游 Antigravity / `v1internal` 修复
 基于 `ranxianglei/billion-context` 基线 `bc0d6e99` 合入以下关键修复与测试：
@@ -34,7 +34,7 @@
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
   - 支持 `outputSteering`（Antigravity 默认关闭 `effortRouting` 避免工具轮误降思考档位，需要时可在看板快捷配置随时开启），以及更稳健的 `v1internal` SSE UTF-8 分帧解码与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀）。
-  - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩（向下兼容历史未压缩记录）与 7 天超龄未压缩会话自动安全清理（绝不触碰已压缩会话）。
+  - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及 7 天超龄未压缩会话自动安全清理（绝不触碰已压缩会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
 
 ---
 
@@ -140,6 +140,7 @@ npm run bench -- --assert
 
 # 运行 v2.0.0 增强模块与 Antigravity / v1internal 核心补丁单测
 node --import ./tests/preload-test-env.mjs --import tsx --test `
+  tests/runtime-polish-and-compact.test.ts `
   tests/antigravity-polish.test.ts `
   tests/lossless-cache-integrity.test.ts `
   tests/batch-prune-idle-snip.test.ts `
