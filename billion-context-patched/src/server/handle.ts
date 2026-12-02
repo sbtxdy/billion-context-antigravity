@@ -12,7 +12,7 @@ import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContext
 import { resolveProxyDecision } from "../upstream-proxy.js";
 import { contextFromRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
-import { recordClientUa } from "../client-ua-registry.js";
+import { clientFamilyOf, recordClientUa } from "../client-ua-registry.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
@@ -1005,9 +1005,14 @@ async function handleRequest(
         // for the first request that creates a new session.
         recordClientUa(req.headers);
         if (!session.metadata.clientHint) {
-            const uaRaw = req.headers["user-agent"];
-            const ua = typeof uaRaw === "string" ? uaRaw : Array.isArray(uaRaw) ? String(uaRaw[0] ?? "") : "";
-            if (ua) session.metadata.clientHint = ua.slice(0, 120);
+            const fam = clientFamilyOf(req.headers);
+            if (fam === "antigravity") {
+                session.metadata.clientHint = "antigravity";
+            } else {
+                const uaRaw = req.headers["user-agent"];
+                const ua = typeof uaRaw === "string" ? uaRaw : Array.isArray(uaRaw) ? String(uaRaw[0] ?? "") : "";
+                if (ua) session.metadata.clientHint = ua.slice(0, 120);
+            }
         }
         if (session.metadata.engineLane === undefined) {
             session.metadata.engineLane = "server";

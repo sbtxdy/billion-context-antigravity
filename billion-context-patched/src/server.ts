@@ -18,7 +18,7 @@ import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
-import { subagentPromptTask } from "./session-title.js";
+import { stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
 // "acp-kernel/wire" (kernel #215).
@@ -509,8 +509,12 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // against the disk tree, not the in-memory map: evicted/capped sessions
     // leave files behind that only a disk walk sees.
     const gcCfg = gcConfigFromEnv();
-    if (gcCfg.enabled && getStore().enabled) {
-        void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
+    if (getStore().enabled) {
+        if (gcCfg.enabled) {
+            void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
+        }
+        // Keep the periodic tick armed so hot-enabling sessions.gc in the dashboard
+        // takes effect without restarting the proxy (gcSessionFiles exits immediately when disabled).
         const gcTimer = setInterval(() => {
             void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
         }, gcCfg.intervalMs);
@@ -4289,6 +4293,8 @@ const AUTO_INJECTED_NOTIFICATION_PREFIXES: ReadonlyArray<string> = [
     "Current runtime context",
     "Time sampled while preparing turn",
     "\x3csystem-reminder\x3e",
+    "The following is a <SYSTEM_MESSAGE>",
+    "<SYSTEM_MESSAGE>",
 ];
 
 export function isAutoInjectedNotification(text: string): boolean {
@@ -4315,7 +4321,8 @@ export function deriveTitle(messages: CoreMessage[]): string | undefined {
         if (isContextualUserFragment(raw)) continue;
         if (isAutoInjectedNotification(raw)) continue;
         const task = subagentPromptTask(raw);
-        const clean = (task === undefined ? raw : task).replace(/\s+/g, " ").trim();
+        const unwrapped = stripAntigravityTitleEnvelope(task === undefined ? raw : task);
+        const clean = unwrapped.replace(/\s+/g, " ").trim();
         if (!clean) continue;
         return clean.length > 60 ? clean.slice(0, 57) + "\u2026" : clean;
     }

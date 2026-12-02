@@ -13,7 +13,7 @@
 // Zero dependencies — runs as plain `node`, no install step in CI.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const root = process.cwd();
@@ -33,7 +33,7 @@ const ENTRY_FILES = new Set([
 const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "src/", "tests/", "scripts/", "*.ts", "*.mjs", "*.cjs"], {
     cwd: root,
     encoding: "utf8",
-}).split("\n").filter(f => f && !f.startsWith("kernel/") && !f.startsWith("pi-subagents/") && f !== "scripts/check-unused-exports.mjs");
+}).split("\n").filter(f => f && !f.startsWith("kernel/") && f !== "scripts/check-unused-exports.mjs" && existsSync(path.join(root, f)));
 
 // One token-frequency pass per file (word-boundary counting == identifier
 // token counting here — both split on non-[\w$]).

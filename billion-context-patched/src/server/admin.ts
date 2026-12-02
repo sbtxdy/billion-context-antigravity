@@ -4,15 +4,16 @@ import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadNamedProviders, loadOptions, loadRoutes } from "../config.js";
+import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes } from "../config.js";
+import { resolveBillingPrice } from "../billing.js";
+import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
-import { listResolvedPacks } from "../compress-settings.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
-import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
+import { log as loggerLog, getLogPath, logLevelStats, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
-import { configDir, defaultLogFile } from "../paths.js";
+import { configFile, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
@@ -23,7 +24,7 @@ import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
-import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
+import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
@@ -149,6 +150,19 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
     }
 }
 
+let diskSummaryCache: { store: unknown; at: number; value: ReturnType<ReturnType<typeof getStore>["unifiedStorageDiskSummary"]> } | null = null;
+const DISK_SUMMARY_CACHE_MS = 15_000;
+
+function cachedStorageDiskSummary(store: ReturnType<typeof getStore>, forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && diskSummaryCache && diskSummaryCache.store === store && now - diskSummaryCache.at < DISK_SUMMARY_CACHE_MS) {
+        return diskSummaryCache.value;
+    }
+    const value = store.unifiedStorageDiskSummary();
+    diskSummaryCache = { store, at: now, value };
+    return value;
+}
+
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
     const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
@@ -263,6 +277,83 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
+    if (req.method === "GET" && req.url === "/__bili/dashboard-health") {
+        const store = getStore();
+        const storageDisk = cachedStorageDiskSummary(store);
+        const storageWire = storageStatusWire();
+        const fileCfg = loadConfigFile();
+        const agOrigin = "https://daily-cloudcode-pa.googleapis.com";
+        const agProvEntry = fileCfg.providers?.[agOrigin] as { compress?: typeof fileCfg.compress } | undefined;
+        const agProvCompress = agProvEntry?.compress;
+        const topCompress = fileCfg.compress;
+        const mergedOs = {
+            ...(topCompress?.outputSteering ?? {}),
+            ...(agProvCompress?.outputSteering ?? {}),
+        };
+        const effEffortRouting = mergedOs.enabled !== false && mergedOs.effortRouting === true;
+        const effSnip = agProvCompress?.batchPrune?.snipEnabled ?? topCompress?.batchPrune?.snipEnabled ?? false;
+        const effRedact = agProvCompress?.ingestClean?.redactSecrets ?? topCompress?.ingestClean?.redactSecrets ?? false;
+        const effAudit = agProvCompress?.compressAudit?.enabled ?? topCompress?.compressAudit?.enabled ?? false;
+        const effCcrExemptErrors = agProvCompress?.ccr?.exemptErrors ?? topCompress?.ccr?.exemptErrors ?? false;
+        const effMaxContext = agProvCompress?.maxContextLimit ?? topCompress?.maxContextLimit ?? "75%";
+        const effNudgeGrowth = agProvCompress?.nudgeGrowthTokens ?? topCompress?.nudgeGrowthTokens ?? null;
+        const gcCfg = gcConfigFromEnv();
+        const overview = await buildOverview();
+        const seenModels = new Map<string, string | undefined>();
+        for (const s of overview.recent) {
+            if (!s.model || seenModels.has(s.model)) continue;
+            let host: string | undefined;
+            if (s.upstreamOrigin) {
+                try { host = new URL(s.upstreamOrigin).host; } catch { host = undefined; }
+            }
+            seenModels.set(s.model, host);
+        }
+        const unpricedModels: string[] = [];
+        for (const [m, h] of seenModels) {
+            if (!resolveBillingPrice(m, h)) unpricedModels.push(m);
+        }
+        const conflicts = summarizeConflicts(listSessions());
+        const logStats = logLevelStats();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+            ok: true,
+            version: VERSION,
+            commit: BUILD_COMMIT,
+            pid: process.pid,
+            startedAt: instanceStartedAt,
+            uptimeSec: Math.max(0, Math.floor((Date.now() - instanceStartedAt) / 1000)),
+            upstream: opts.upstream,
+            configPath: configFile(),
+            storage: storageDisk,
+            pricing: {
+                totalModels: seenModels.size,
+                unpricedCount: unpricedModels.length,
+                unpricedModels,
+            },
+            antigravity: {
+                providerOrigin: agOrigin,
+                effortRouting: effEffortRouting,
+                snipEnabled: effSnip,
+                redactSecrets: effRedact,
+                compressAuditEnabled: effAudit,
+                ccrExemptErrors: effCcrExemptErrors,
+                maxContextLimit: effMaxContext,
+                nudgeGrowthTokens: effNudgeGrowth,
+                sessionGcEnabled: gcCfg.enabled,
+                sessionGcMaxAgeDays: Math.round(gcCfg.maxAgeMs / 86_400_000),
+            },
+            diagnostics: {
+                warnCount: logStats.warnCount,
+                errorCount: logStats.errorCount,
+                lastErrorAt: logStats.lastErrorAt,
+                activeConflicts: conflicts.active,
+                splitBrainCount: storageWire.splitBrain !== null ? 1 : 0,
+                lastBackupPath: storageWire.backup?.lastPath ?? null,
+                lastBackupBytes: storageWire.backup?.lastBytes ?? null,
+            },
+        }));
+        return;
+    }
     // Web config UI (served as HTML, separate from the JSON health check above).
     // #2321: the bare path also tolerates a query (?embed=1&lang=…) — the dsh
     // settings panel frames exactly this route. Every /__bili/ URL already
@@ -306,29 +397,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // #4899: pricing editor data — resolved per-model prices (user overrides >
     // models.dev snapshot) for the panel's billing settings card. Read-only.
     if (req.method === "GET" && req.url === "/__bili/pricing") return handlePricingGet(res);
-    // #5319 (web half): resolved prompt-pack inventory for the panel picker —
-    // the project > user > shipped > builtin chain, first-wins per name.
-    // Read-only; every /__bili/ URL already passed the loopback/origin gates.
-    if (req.method === "GET" && req.url === "/__bili/packs") {
-        const packs = listResolvedPacks()
-            .map((p) => ({ name: p.name, version: p.version ?? null, description: p.description ?? null, source: p.source }));
-        // #5328: the panel needs the user-pack dir to decide which listed
-        // entries it may edit/delete; the server is the authority on it.
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ packs, userDir: path.join(configDir(), "packs") }));
-        return;
-    }
-    // #5344: base texts for the guided pack-editor form (tri-state resolved
-    // exactly like buildCompressSystemPrompt). Read-only; same gates.
-    if (req.method === "GET" && req.url === "/__bili/packs/templates") return handlePackTemplatesGet(res);
-    // #5328: user-dir pack management — GET/PUT/DELETE <configDir>/packs/
-    // <name>.json. The route regex shapes the name to the pack-name charset
-    // ([A-Za-z0-9][A-Za-z0-9._-]*) before dispatch; the handlers re-validate
-    // with isValidPackName. Everything else under /__bili/ is untouched.
-    const mUserPack = /^\/__bili\/packs\/user\/([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(req.url ?? "");
-    if (mUserPack !== null && req.method === "GET") return handleUserPackGet(res, mUserPack[1]);
-    if (mUserPack !== null && req.method === "PUT") return handleUserPackPut(req, res, mUserPack[1]);
-    if (mUserPack !== null && req.method === "DELETE") return handleUserPackDelete(res, mUserPack[1]);
     if (req.method === "PUT" && req.url === "/__bili/config") {
         return handleConfigPut(req, res, () => {
             const fresh = loadOptions();
@@ -467,11 +535,32 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // both, query wins over body.
     if (req.method === "POST" && (req.url === "/__bili/storage/gc" || req.url?.startsWith("/__bili/storage/gc?"))) {
         try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { archiveAfterDays?: unknown; vacuum?: unknown };
+            const rawBody = (await readBody(req)).toString("utf8").trim();
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { archiveAfterDays?: unknown; vacuum?: unknown; mode?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "storage gc requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
+                return;
+            }
+            if (parsed.mode === "safe") {
+                const before = cachedStorageDiskSummary(store, true);
+                const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0
+                    ? parsed.archiveAfterDays
+                    : undefined;
+                const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays });
+                const after = cachedStorageDiskSummary(store, true);
+                log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                    ok: true,
+                    mode: "safe",
+                    removedSessions: gcRes.removed,
+                    unifiedRemoved: gcRes.unifiedRemoved,
+                    zeroRefDeleted: gcRes.zeroRefDeleted,
+                    bytesBefore: before?.totalBytes ?? null,
+                    bytesAfter: after?.totalBytes ?? null,
+                }));
                 return;
             }
             const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
@@ -510,7 +599,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // #4175: online consistent snapshot of the unified store (VACUUM
         // INTO — sqlite only, never blocks WAL writers).
         try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { dst?: unknown };
+            const rawBody = (await readBody(req)).toString("utf8").trim();
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { dst?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });

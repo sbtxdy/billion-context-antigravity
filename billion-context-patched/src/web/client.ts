@@ -159,32 +159,14 @@ export const WEB_CLIENT = `(function () {
             if (m && m[1] !== undefined) API_ROOT = m[1] + "__bili";
         }
     } catch (e) {}
-    // #5319 (web half): resolved pack names from GET /__bili/packs — filled by
-    // loadConfig(); empty until then and the picker falls back to default+lean.
-    // #5328: per-name provenance + the user-pack dir (server authority) so the
-    // panel knows which entries 新建/编辑/删除 may touch.
-    let packNames = [];
-    let packSources = {};
-    let packUserDir = "";
-    // #5328: indirections so the inventory refresher lives at panel scope
-    // (loadConfig can call it before/after the quick-config block is built)
-    // while DOM and selection handling stay where the elements exist.
-    let packSelEl = null;
-    let rerenderQuick = null;
-    async function refreshPackInventory() {
-        try {
-            const p = await json(API_ROOT + "/packs");
-            if (!p || !Array.isArray(p.packs)) return;
-            packNames = p.packs.map((x) => String(x.name));
-            packSources = {};
-            for (const x of p.packs) packSources[String(x.name)] = String(x.source || "");
-            if (p.userDir) packUserDir = String(p.userDir) + "/";
-        } catch (e) { }
-        const prev = packSelEl ? packSelEl.value : "";
-        // Option reconstruction never fires the change listener — restore a
-        // still-present custom selection manually.
-        if (packSelEl && prev && packNames.includes(prev)) packSelEl.value = prev;
-        if (rerenderQuick) rerenderQuick();
+    const AG_PROVIDER_KEY = 'https://daily-cloudcode-pa.googleapis.com';
+    function fmtBytes(n) {
+        const v = Number(n || 0);
+        if (!isFinite(v) || v <= 0) return '0 B';
+        if (v >= 1073741824) return (v / 1073741824).toFixed(2) + ' GB';
+        if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
+        if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+        return Math.round(v) + ' B';
     }
     function t(key, vars) {
         let text = MESSAGES["zh-CN"][key];
@@ -794,14 +776,63 @@ export const WEB_CLIENT = `(function () {
         return tr;
     }
 
-    // #3719: changelog section (overview page, collapsed card) — one fetch per
-    // page load; the server caches with a 10-minute throttle, so this costs at
-    // most one GitHub API hit per 10 minutes fleet-wide.
-    let chlogLoaded = false;
     // Escaped-plain-text → anchor tags. Function-form replacer on purpose:
     // URL characters ($, &) would corrupt "string" replacement patterns.
     function linkifyText(escaped) {
         return escaped.replace(/(https?:\\/\\/[^\\s<>]+)/g, (u) => '<a href="' + u + '" target="_blank" rel="noopener noreferrer">' + u + "</a>");
+    }
+
+    async function loadDashboardHealth() {
+        const stEl = $("ag-health-storage");
+        if (!stEl) return;
+        try {
+            const h = await json(API_ROOT + '/dashboard-health');
+            if (!h || !h.ok) return;
+            const sg = h.storage;
+            if (sg) {
+                const compText = sg.compressedRows > 0 && sg.uncompressedBytes > 0
+                    ? t("ov.ag_comp_ratio", { pct: String(Math.max(0, Math.round((1 - sg.storedBlobBytes / sg.uncompressedBytes) * 100))), rows: String(sg.compressedRows), all: String(sg.contentRows) })
+                    : t("ov.ag_comp_pending", { all: String(sg.contentRows || 0) });
+                stEl.textContent = t("ov.ag_storage_line", {
+                    total: fmtBytes(sg.totalBytes),
+                    db: fmtBytes(sg.dbBytes),
+                    wal: fmtBytes(sg.walBytes),
+                    sessions: String(sg.activeSessions || 0),
+                    comp: compText,
+                });
+            }
+            const swEl = $("ag-health-switches");
+            const ag = h.antigravity;
+            if (swEl && ag) {
+                const chip = (label, on) => '<span class="ag-sw-chip' + (on ? ' on' : '') + '">' + escapeHtml(label) + ': ' + escapeHtml(on ? t("ov.ag_sw_on") : t("ov.ag_sw_off")) + '</span>';
+                swEl.innerHTML = [
+                    chip(t("ov.ag_sw_effort"), Boolean(ag.effortRouting)),
+                    chip(t("ov.ag_sw_snip"), Boolean(ag.snipEnabled)),
+                    chip(t("ov.ag_sw_redact"), Boolean(ag.redactSecrets)),
+                    chip(t("ov.ag_sw_audit"), Boolean(ag.compressAuditEnabled)),
+                    chip(t("ov.ag_sw_gc") + (ag.sessionGcEnabled ? ' (' + String(ag.sessionGcMaxAgeDays || 7) + 'd)' : ''), Boolean(ag.sessionGcEnabled)),
+                ].join('');
+            }
+            const prEl = $("ag-health-pricing");
+            const pr = h.pricing;
+            if (prEl && pr) {
+                if (!pr.totalModels) {
+                    prEl.innerHTML = '<span class="dim">' + escapeHtml(t("ov.ag_no_models")) + '</span>';
+                } else if (pr.unpricedCount > 0) {
+                    prEl.innerHTML = '<span class="badge warn">' + escapeHtml(t("ov.ag_unpriced", { n: String(pr.unpricedCount), total: String(pr.totalModels), models: (pr.unpricedModels || []).slice(0, 4).join(', ') })) + '</span>';
+                } else {
+                    prEl.innerHTML = '<span class="badge ok">' + escapeHtml(t("ov.ag_all_priced", { total: String(pr.totalModels) })) + '</span>';
+                }
+            }
+            const dgEl = $("ag-health-diag");
+            const dg = h.diagnostics;
+            if (dgEl && dg) {
+                const hasIssue = (dg.errorCount || 0) > 0 || (dg.activeConflicts || 0) > 0 || (dg.splitBrainCount || 0) > 0;
+                dgEl.innerHTML = hasIssue
+                    ? '<span class="badge warn">' + escapeHtml(t("ov.ag_diag_warn", { w: String(dg.warnCount || 0), e: String(dg.errorCount || 0), c: String(dg.activeConflicts || 0), s: String(dg.splitBrainCount || 0) })) + '</span>'
+                    : '<span class="badge ok">' + escapeHtml(t("ov.ag_diag_ok", { w: String(dg.warnCount || 0), e: String(dg.errorCount || 0) })) + '</span>';
+            }
+        } catch (e) { /* best-effort health card */ }
     }
 
     async function loadOverview(silent) {
@@ -907,6 +938,7 @@ export const WEB_CLIENT = `(function () {
             if (!recent.length) rb.innerHTML = '<tr><td colspan="13" class="dim">' + t("common.empty") + "</td></tr>";
             recent.forEach((s) => rb.appendChild(sessionRow(s, false)));
             renderBanners(d);
+            void loadDashboardHealth();
             return true;
         } catch (e) {
             lastErrMsg = friendlyMsg(e);
@@ -1180,6 +1212,7 @@ export const WEB_CLIENT = `(function () {
                 kb.innerHTML = "";
             }
         }
+        // #2861: host-side metering plugin notice
         // #1682: global upstream-connection alert banner — visible on every view,
         // one row per active alert (no stacking), dismiss per alert instance.
         latestAlerts = Array.isArray(d.alerts) ? d.alerts : [];
@@ -3840,11 +3873,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
 
     async function loadConfig() {
         try {
-                        const cfg = await json(API_ROOT + "/config");
-            // #5319/#5328: refresh the resolved pack inventory (+ per-name
-            // source + user-pack dir) so the picker and the editor stay in
-            // sync with what is actually on disk.
-            refreshPackInventory();
+            const cfg = await json(API_ROOT + "/config");
             const cfgPathEl = $("cfg-path");
             if (cfgPathEl) cfgPathEl.textContent = cfg.path || t("common.empty");
             const fileBtn = $("copy-cfg-file");
@@ -3952,9 +3981,38 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         let draft = {};
         try { const p = parseConfigDraft(fe && fe.value ? fe.value : "{}"); draft = p && typeof p === "object" && !Array.isArray(p) ? p : {}; } catch (e) { return; }
         function compressOf(d) { return (d.compress && typeof d.compress === "object" && !Array.isArray(d.compress)) ? d.compress : null; }
+        function agProviderOf(d) {
+            const p = d.providers && typeof d.providers === "object" && !Array.isArray(d.providers) ? d.providers[AG_PROVIDER_KEY] : null;
+            return p && typeof p === "object" && !Array.isArray(p) ? p : null;
+        }
+        function agCompressOf(d) {
+            const p = agProviderOf(d);
+            if (p && p.compress && typeof p.compress === "object" && !Array.isArray(p.compress)) return p.compress;
+            return compressOf(d);
+        }
+        function ensureAgCompress(d) {
+            const p = agProviderOf(d);
+            if (p) {
+                if (!p.compress || typeof p.compress !== "object" || Array.isArray(p.compress)) p.compress = {};
+                return p.compress;
+            }
+            if (!compressOf(d)) d.compress = {};
+            return d.compress;
+        }
+        function sessionsGcOf(d) {
+            const s = d.sessions && typeof d.sessions === "object" && !Array.isArray(d.sessions) ? d.sessions : null;
+            return s && s.gc && typeof s.gc === "object" && !Array.isArray(s.gc) ? s.gc : null;
+        }
         const NUDGE_DEFAULT = 50000, NUDGE_STEP = 5000, NUDGE_LOW = 20000, NUDGE_HIGH = 100000;
         const PRM_KERNEL_DEFAULT = 3;
         const SUMFLOOR_DEFAULT = 50;
+        const scopeNote = document.createElement("div");
+        scopeNote.id = "quick-ag-scope";
+        scopeNote.className = "banner info";
+        scopeNote.style.cssText = "margin:0;padding:8px 12px;font-size:12px";
+        scopeNote.hidden = true;
+        scopeNote.textContent = t("cfg.q_ag_scope");
+        box.appendChild(scopeNote);
         const brokenNote = document.createElement("div");
         brokenNote.style.cssText = "min-height:16px;font-size:12px;color:#cf222e";
         box.appendChild(brokenNote);
@@ -3972,10 +4030,21 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         }
         function syncAll() {
             const cp = compressOf(draft);
+            const agCp = agCompressOf(draft);
+            const hasAgProv = Boolean(agProviderOf(draft));
+            scopeNote.hidden = !hasAgProv;
+            scopeNote.classList.toggle("show", hasAgProv);
             dbg.inp.checked = draft.debug === true;
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
             tsRow.inp.checked = cp ? cp.messageTimestamps !== false : true;
+            const topOs = (cp && cp.outputSteering && typeof cp.outputSteering === "object" && !Array.isArray(cp.outputSteering)) ? cp.outputSteering : {};
+            const provOs = (agCp && agCp.outputSteering && typeof agCp.outputSteering === "object" && !Array.isArray(agCp.outputSteering)) ? agCp.outputSteering : {};
+            const mergedOs = Object.assign({}, topOs, provOs);
+            effortRow.inp.checked = Boolean(mergedOs.enabled !== false && mergedOs.effortRouting === true);
+            const gcObj = sessionsGcOf(draft);
+            gcRow.inp.checked = Boolean(gcObj && gcObj.enabled === true);
+            gcDaysInp.value = String(gcObj && typeof gcObj.maxAgeDays === "number" && gcObj.maxAgeDays > 0 ? gcObj.maxAgeDays : 7);
             const ab = (cp && cp.absorb && typeof cp.absorb === "object" && !Array.isArray(cp.absorb)) ? cp.absorb : null;
             abRow.inp.checked = ab ? ab.enabled === true : false;
             // #7666: degenerate-retry budget + nudge sentences.
@@ -3984,9 +4053,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             degenNudges.value = dr && Array.isArray(dr.nudges) ? dr.nudges.join("\\n") : "";
             rnRow.inp.checked = cp ? cp.requireNudge === true : false;
             rrRow.inp.checked = cp ? cp.requireRecommendation === true : false;
-            const pv = (cp && typeof cp.promptPack === "string") ? cp.promptPack : "default";
+            const pv = (agCp && typeof agCp.promptPack === "string") ? agCp.promptPack : (cp && typeof cp.promptPack === "string" ? cp.promptPack : "default");
             while (packSel.options.length > 0) packSel.removeChild(packSel.lastChild);
-            (packNames.length ? packNames : ["default", "lean"]).forEach((name) => {
+            ["default", "lean"].forEach((name) => {
                 const o = document.createElement("option");
                 o.value = name;
                 o.textContent = name;
@@ -4000,42 +4069,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             }
             packSel.value = pv;
             updatePackNote();
-            const pcv = (draft.promptCache && typeof draft.promptCache === "object" && !Array.isArray(draft.promptCache) && typeof draft.promptCache.routing === "string") ? draft.promptCache.routing : "disabled";
-            while (pckSel.options.length > 0) pckSel.removeChild(pckSel.lastChild);
-            PCK_VALUES.forEach((name) => {
-                const o = document.createElement("option");
-                o.value = name;
-                o.textContent = name;
-                pckSel.appendChild(o);
-            });
-            if (!PCK_VALUES.includes(pcv)) {
-                const o = document.createElement("option");
-                o.value = pcv;
-                o.textContent = pcv + " *";
-                pckSel.appendChild(o);
-            }
-            pckSel.value = pcv;
-            updatePckNote();
-            const wf = draft.rollout && typeof draft.rollout === "object" && !Array.isArray(draft.rollout) && draft.rollout.features && typeof draft.rollout.features === "object" && !Array.isArray(draft.rollout.features) ? draft.rollout.features.pluginFullResendWatermark : undefined;
-            let wmv = "default";
-            if (wf === true) wmv = "on"; else if (wf === false) wmv = "off";
-            while (wmSel.options.length > 0) wmSel.removeChild(wmSel.lastChild);
-            WM_VALUES.forEach((name) => {
-                const o = document.createElement("option");
-                o.value = name;
-                o.textContent = name;
-                wmSel.appendChild(o);
-            });
-            if (wf !== undefined && !WM_VALUES.includes(wmv)) {
-                const o = document.createElement("option");
-                o.value = String(wf);
-                o.textContent = String(wf) + " *";
-                wmSel.appendChild(o);
-                wmv = String(wf);
-            }
-            wmSel.value = wmv;
-            updateWmNote();
-            nudge.value = String(cp && typeof cp.nudgeGrowthTokens === "number" ? cp.nudgeGrowthTokens : NUDGE_DEFAULT);
+            const effNudge = (agCp && typeof agCp.nudgeGrowthTokens === "number")
+                ? agCp.nudgeGrowthTokens
+                : (cp && typeof cp.nudgeGrowthTokens === "number" ? cp.nudgeGrowthTokens : NUDGE_DEFAULT);
+            nudge.value = String(effNudge);
             updateNudgeNote();
             refreshTierInputs();
             prm.value = String(cp && typeof cp.preserveRecentMessages === "number" ? cp.preserveRecentMessages : PRM_KERNEL_DEFAULT);
@@ -4093,6 +4130,51 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const dbg = row("quick-debug", t("cfg.q_debug"));
         qCtrls.push(dbg.inp);
         dbg.inp.addEventListener("change", () => commit((d) => { if (dbg.inp.checked) d.debug = true; else delete d.debug; }));
+        const effortRow = row("quick-effort-routing", t("cfg.q_effort_routing"));
+        qCtrls.push(effortRow.inp);
+        effortRow.inp.addEventListener("change", () => commit((d) => {
+            const target = ensureAgCompress(d);
+            const cur = target.outputSteering && typeof target.outputSteering === "object" && !Array.isArray(target.outputSteering) ? target.outputSteering : {};
+            if (effortRow.inp.checked) {
+                target.outputSteering = { ...cur, enabled: true, effortRouting: true };
+            } else {
+                target.outputSteering = { ...cur, enabled: false, effortRouting: false };
+                const topC = compressOf(d);
+                if (topC && topC !== target && topC.outputSteering && typeof topC.outputSteering === "object" && !Array.isArray(topC.outputSteering)) {
+                    topC.outputSteering = { ...topC.outputSteering, enabled: false, effortRouting: false };
+                }
+            }
+        }));
+        const effortHint = document.createElement("span");
+        effortHint.className = "dim small";
+        effortHint.textContent = t("cfg.q_effort_routing_hint");
+        effortRow.ctl.appendChild(effortHint);
+        const gcRow = row("quick-session-gc", t("cfg.q_session_gc"));
+        qCtrls.push(gcRow.inp);
+        const gcDaysInp = document.createElement("input");
+        gcDaysInp.type = "number";
+        gcDaysInp.id = "quick-session-gc-days";
+        gcDaysInp.className = "field-input mono";
+        gcDaysInp.min = "1";
+        gcDaysInp.max = "365";
+        gcDaysInp.style.width = "74px";
+        gcDaysInp.title = t("cfg.q_session_gc_days");
+        qCtrls.push(gcDaysInp);
+        const gcHint = document.createElement("span");
+        gcHint.className = "dim small";
+        gcHint.textContent = t("cfg.q_session_gc_hint");
+        gcRow.ctl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
+        gcRow.ctl.append(gcDaysInp, gcHint);
+        function syncSessionGc() {
+            commit((d) => {
+                const days = Math.max(1, parseInt(gcDaysInp.value, 10) || 7);
+                if (!d.sessions || typeof d.sessions !== "object" || Array.isArray(d.sessions)) d.sessions = {};
+                const cur = d.sessions.gc && typeof d.sessions.gc === "object" && !Array.isArray(d.sessions.gc) ? d.sessions.gc : {};
+                d.sessions.gc = { ...cur, enabled: gcRow.inp.checked, maxAgeDays: days };
+            });
+        }
+        gcRow.inp.addEventListener("change", syncSessionGc);
+        gcDaysInp.addEventListener("change", syncSessionGc);
         const ptRow = row("quick-pt", t("cfg.q_passthrough"));
         qCtrls.push(ptRow.inp);
         ptRow.inp.addEventListener("change", () => commit((d) => { if (ptRow.inp.checked) d.passthrough = true; else delete d.passthrough; }));
@@ -4250,443 +4332,21 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         plab.htmlFor = "quick-pack";
         plab.style.cssText = "flex:0 1 auto;max-width:520px";
         plab.textContent = t("cfg.q_pack");
+        packSel.id = "quick-pack";
         pw.appendChild(plab);
         pw.appendChild(packSel);
-        packSelEl = packSel;
-        rerenderQuick = () => syncAll();
         box.appendChild(pw);
         const packNote = document.createElement("div");
         packNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
         function updatePackNote() {
             if (packSel.value === "lean") packNote.textContent = t("cfg.q_pack_lean_desc");
             else if (packSel.value === "default") packNote.textContent = t("cfg.q_pack_default_desc");
-            else if (packSel.value === "chat") packNote.textContent = t("cfg.q_pack_chat_desc");
             else packNote.textContent = t("cfg.q_pack_custom");
         }
         box.appendChild(packNote);
-        // #5328: user-dir pack management — 新建/编辑/删除 under the dir the
-        // server reported via GET /__bili/packs (userDir). Builtin/shipped
-        // packs are read-only here; guidance says "override with a same-named
-        // file" instead of pretending they can be edited in place.
-        const pmRow = document.createElement("div");
-        pmRow.style.cssText = "margin:4px 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap";
-        const pmName = document.createElement("input");
-        pmName.type = "text";
-        pmName.className = "field-input mono";
-        pmName.placeholder = t("cfg.q_pack_name_ph");
-        pmName.style.cssText = "width:200px";
-        const pmNew = document.createElement("button");
-        pmNew.className = "btn sm";
-        pmNew.textContent = t("cfg.q_pack_new");
-        const pmEdit = document.createElement("button");
-        pmEdit.className = "btn sm";
-        pmEdit.textContent = t("cfg.q_pack_edit");
-        const pmDel = document.createElement("button");
-        pmDel.className = "btn sm";
-        pmDel.textContent = t("cfg.q_pack_del");
-        const pmStatus = document.createElement("span");
-        pmStatus.style.cssText = "flex-basis:100%;font-size:12px;color:#57606a";
-        pmRow.append(pmName, pmNew, pmEdit, pmDel, pmStatus);
-        const peBox = document.createElement("div");
-        peBox.hidden = true;
-        peBox.style.cssText = "margin:4px 0";
-        // #5344: the editor is a three-tab panel (guided form / AI assist /
-        // raw JSON); the bare-JSON box below becomes the third tab.
-        // WEB_CLIENT embedding rules: no backtick literals; runtime \n
-        // escapes are written \\n in this source file.
-        const peTabs = document.createElement("div");
-        peTabs.style.cssText = "display:flex;gap:8px;margin-bottom:6px";
-        const PE_TAB_DEFS = [
-            { key: "form", label: t("cfg.q_pack_tab_form") },
-            { key: "ai", label: t("cfg.q_pack_tab_ai") },
-            { key: "json", label: t("cfg.q_pack_tab_json") },
-        ];
-        const peTabBtns = {};
-        for (const def of PE_TAB_DEFS) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "btn sm";
-            btn.textContent = def.label;
-            btn.style.borderBottom = "2px solid transparent";
-            (function (key) { btn.addEventListener("click", () => showPeTab(key)); })(def.key);
-            peTabBtns[def.key] = btn;
-            peTabs.appendChild(btn);
-        }
-        function showPeTab(key) {
-            for (const def of PE_TAB_DEFS) {
-                const btn = peTabBtns[def.key];
-                btn.style.fontWeight = def.key === key ? "700" : "400";
-                btn.style.borderBottom = def.key === key ? "2px solid #0969da" : "2px solid transparent";
-            }
-            peFormPane.hidden = key !== "form";
-            peAiPane.hidden = key !== "ai";
-            peJsonPane.hidden = key !== "json";
-        }
-        const peTa = document.createElement("textarea");
-        peTa.className = "editor mono codebox";
-        peTa.spellcheck = false;
-        peTa.rows = 10;
-        peTa.placeholder = '{\\n  "promptSections": {\\n    "philosophy": "…"\\n  }\\n}';
-        const peBtns = document.createElement("div");
-        peBtns.style.cssText = "margin-top:6px;display:flex;gap:8px";
-        const peSave = document.createElement("button");
-        peSave.className = "btn sm";
-        peSave.textContent = t("cfg.q_pack_save");
-        const peCancel = document.createElement("button");
-        peCancel.className = "btn sm";
-        peCancel.textContent = t("cfg.q_pack_cancel");
-        peBtns.append(peSave, peCancel);
-        // #5344 tab 1: guided form — start from a base text, tweak, save.
-        const peFormPane = document.createElement("div");
-        const peAiPane = document.createElement("div");
-        const peJsonPane = document.createElement("div");
-        peFormPane.hidden = false;
-        peAiPane.hidden = true;
-        peJsonPane.hidden = true;
-        peJsonPane.append(peTa, peBtns);
-        const baseRow = document.createElement("div");
-        baseRow.style.cssText = "display:flex;gap:8px;align-items:center;margin:2px 0 8px;flex-wrap:wrap";
-        const baseLab = document.createElement("label");
-        baseLab.htmlFor = "pack-base-sel";
-        baseLab.textContent = t("cfg.q_pack_base_label");
-        baseLab.style.cssText = "font-size:12px;color:#57606a";
-        const baseSel = document.createElement("select");
-        baseSel.id = "pack-base-sel";
-        baseSel.className = "field-input";
-        // #5345 follow-up: keep labels as literal t("…") calls — the #1024
-        // dead-key guard only counts string-literal arguments, so the old
-        // array + variable-lookup shape hid all four keys (CI red on master).
-        [["", t("cfg.q_pack_base_blank")], ["default", t("cfg.q_pack_base_default")], ["chat", t("cfg.q_pack_base_chat")], ["lean", t("cfg.q_pack_base_lean")]].forEach(([value, label]) => {
-            const opt = document.createElement("option");
-            opt.value = value;
-            opt.textContent = label;
-            baseSel.appendChild(opt);
-        });
-        const btnBaseLoad = document.createElement("button");
-        btnBaseLoad.type = "button";
-        btnBaseLoad.className = "btn sm";
-        btnBaseLoad.textContent = t("cfg.q_pack_base_load");
-        baseRow.append(baseLab, baseSel, btnBaseLoad);
-        const descWrap = document.createElement("div");
-        descWrap.style.cssText = "margin:8px 0";
-        const descLab = document.createElement("div");
-        descLab.textContent = t("cfg.q_pack_desc");
-        descLab.style.cssText = "font-size:13px;font-weight:600;margin-bottom:2px";
-        const descIn = document.createElement("input");
-        descIn.type = "text";
-        descIn.className = "field-input";
-        descIn.placeholder = t("cfg.q_pack_desc_ph");
-        descIn.style.cssText = "width:100%;box-sizing:border-box";
-        descWrap.append(descLab, descIn);
-        function packSectionField(label, helpText, rows) {
-            const wrap = document.createElement("div");
-            wrap.style.cssText = "margin:8px 0";
-            const lab = document.createElement("div");
-            lab.textContent = label;
-            lab.style.cssText = "font-size:13px;font-weight:600;margin-bottom:2px";
-            const help = document.createElement("div");
-            help.textContent = helpText;
-            help.style.cssText = "font-size:12px;color:#57606a;margin-bottom:4px";
-            const ta = document.createElement("textarea");
-            ta.className = "field-input mono";
-            ta.spellcheck = false;
-            ta.rows = rows;
-            ta.style.cssText = "width:100%;box-sizing:border-box";
-            wrap.append(lab, help, ta);
-            return { wrap, ta };
-        }
-        const phF = packSectionField(t("cfg.q_pack_phil"), t("cfg.q_pack_phil_help"), 5);
-        const hcF = packSectionField(t("cfg.q_pack_hc"), t("cfg.q_pack_hc_help"), 8);
-        const taPh = phF.ta;
-        const taHc = hcF.ta;
-        const formHint = document.createElement("div");
-        formHint.textContent = t("cfg.q_pack_form_hint");
-        formHint.style.cssText = "font-size:12px;color:#57606a;margin:8px 0";
-        const btnFormSave = document.createElement("button");
-        btnFormSave.type = "button";
-        btnFormSave.className = "btn sm";
-        btnFormSave.textContent = t("cfg.q_pack_form_save");
-        peFormPane.append(baseRow, descWrap, phF.wrap, hcF.wrap, formHint, btnFormSave);
-        // #5344 tab 2: AI assist — plain-language need -> self-contained
-        // prompt -> copy to any LLM -> paste its JSON back -> fills the form.
-        const aiNeedLab = document.createElement("div");
-        aiNeedLab.textContent = t("cfg.q_pack_ai_need");
-        aiNeedLab.style.cssText = "font-size:13px;font-weight:600;margin:2px 0";
-        const aiNeed = document.createElement("textarea");
-        aiNeed.className = "field-input";
-        aiNeed.rows = 3;
-        aiNeed.placeholder = t("cfg.q_pack_ai_need_ph");
-        aiNeed.style.cssText = "width:100%;box-sizing:border-box";
-        const aiBtnRow = document.createElement("div");
-        aiBtnRow.style.cssText = "display:flex;gap:8px;margin:6px 0";
-        const btnAiGen = document.createElement("button");
-        btnAiGen.type = "button";
-        btnAiGen.className = "btn sm";
-        btnAiGen.textContent = t("cfg.q_pack_ai_gen");
-        const btnAiCopy = document.createElement("button");
-        btnAiCopy.type = "button";
-        btnAiCopy.className = "btn sm";
-        btnAiCopy.textContent = t("cfg.q_pack_ai_copy");
-        aiBtnRow.append(btnAiGen, btnAiCopy);
-        const aiOut = document.createElement("textarea");
-        aiOut.className = "editor mono codebox";
-        aiOut.readOnly = true;
-        aiOut.rows = 8;
-        aiOut.spellcheck = false;
-        aiOut.style.cssText = "width:100%;box-sizing:border-box";
-        const aiHint = document.createElement("div");
-        aiHint.textContent = t("cfg.q_pack_ai_hint");
-        aiHint.style.cssText = "font-size:12px;color:#57606a;margin:8px 0 2px";
-        const aiIn = document.createElement("textarea");
-        aiIn.className = "editor mono codebox";
-        aiIn.rows = 8;
-        aiIn.spellcheck = false;
-        aiIn.placeholder = '{"promptSections": {"philosophy": "..."}}';
-        aiIn.style.cssText = "width:100%;box-sizing:border-box";
-        const btnAiApply = document.createElement("button");
-        btnAiApply.type = "button";
-        btnAiApply.className = "btn sm";
-        btnAiApply.textContent = t("cfg.q_pack_ai_apply");
-        const aiApplyRow = document.createElement("div");
-        aiApplyRow.style.cssText = "display:flex;gap:8px;margin-top:6px";
-        aiApplyRow.append(btnAiApply);
-        peAiPane.append(aiNeedLab, aiNeed, aiBtnRow, aiOut, aiHint, aiIn, aiApplyRow);
-        async function loadBaseText() {
-            const baseName = baseSel.value;
-            if (!baseName) { descIn.value = ""; taPh.value = ""; taHc.value = ""; return; }
-            try {
-                const r = await json(API_ROOT + "/packs/templates");
-                const pk = r && r.packs ? r.packs[baseName] : null;
-                if (!pk) { pmSet(t("cfg.q_pack_json_obj"), true); return; }
-                descIn.value = typeof pk.description === "string" ? pk.description : "";
-                taPh.value = typeof pk.philosophy === "string" ? pk.philosophy : "";
-                taHc.value = typeof pk.howToCompress === "string" ? pk.howToCompress : "";
-                pmSet("");
-            } catch (e) { pmSet(String(e), true); }
-        }
-        btnBaseLoad.addEventListener("click", () => loadBaseText());
-        // Shared pack-name normalizer (WEB_CLIENT rule: charCode, no regex
-        // with backslashes) for both save paths.
-        function packNameForSave() {
-            const rawName = (editingNew ? pmName.value.trim() : editingPack);
-            const first = rawName.charCodeAt(0);
-            return (first === 47 || first === 92 ? rawName.slice(1) : rawName).trim();
-        }
-        btnFormSave.addEventListener("click", async () => {
-            const name = packNameForSave();
-            if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.indexOf("..") !== -1) { pmSet(t("cfg.q_pack_bad_name"), true); return; }
-            const phil = taPh.value.trim();
-            const hc = taHc.value.trim();
-            if (!phil && !hc) { pmSet(t("cfg.q_pack_form_empty"), true); return; }
-            const obj = { promptSections: {} };
-            if (phil) obj.promptSections.philosophy = phil;
-            if (hc) obj.promptSections.howToCompress = hc;
-            const desc = descIn.value.trim();
-            if (desc) obj.description = desc;
-            try {
-                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), {
-                    method: "PUT",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ json: JSON.stringify(obj, null, 2) }),
-                });
-                pmSet(t("cfg.q_pack_saved", { name }));
-                peBox.hidden = true;
-                editingPack = "";
-                editingNew = false;
-                refreshPackInventory();
-                commit((d) => { if (!compressOf(d)) d.compress = {}; d.compress.promptPack = name; });
-            } catch (e) { pmSet(String(e), true); }
-        });
-        btnAiGen.addEventListener("click", () => {
-            const need = aiNeed.value.trim();
-            if (!need) { pmSet(t("cfg.q_pack_ai_need_empty"), true); return; }
-            aiOut.value = [t("cfg.q_pack_ai_p1", { need }), t("cfg.q_pack_ai_p2"), t("cfg.q_pack_ai_p3")].join("\\n\\n");
-            pmSet(t("cfg.q_pack_ai_gen_ok"));
-        });
-        btnAiCopy.addEventListener("click", async () => {
-            try { await navigator.clipboard.writeText(aiOut.value); pmSet(t("cfg.q_pack_ai_copied")); }
-            catch (e) { pmSet(String(e), true); }
-        });
-        btnAiApply.addEventListener("click", () => {
-            // Tolerate markdown fences around the model's reply (build the
-            // fence from charCodes — no backtick literals here).
-            const FENCE = String.fromCharCode(96) + String.fromCharCode(96) + String.fromCharCode(96);
-            let text = (aiIn.value || "").trim();
-            const lines = text.split("\\n");
-            if (lines.length > 0 && lines[0].trim().indexOf(FENCE) === 0) lines.shift();
-            if (lines.length > 0 && lines[lines.length - 1].trim() === FENCE) lines.pop();
-            text = lines.join("\\n").trim();
-            let obj = null;
-            try { obj = JSON.parse(text); } catch (e) { pmSet(t("cfg.q_pack_bad_json", { err: String(e) }), true); return; }
-            if (!obj || typeof obj !== "object" || Array.isArray(obj)) { pmSet(t("cfg.q_pack_json_obj"), true); return; }
-            const ps = (obj.promptSections && typeof obj.promptSections === "object") ? obj.promptSections : {};
-            descIn.value = typeof obj.description === "string" ? obj.description : "";
-            taPh.value = typeof ps.philosophy === "string" ? ps.philosophy : "";
-            taHc.value = typeof ps.howToCompress === "string" ? ps.howToCompress : "";
-            const extra = Object.keys(obj).filter((k) => k !== "name" && k !== "version" && k !== "description" && k !== "promptSections");
-            Object.keys(ps).forEach((k) => { if (k !== "philosophy" && k !== "howToCompress") extra.push("promptSections." + k); });
-            peTa.value = JSON.stringify(obj, null, 2);
-            showPeTab("form");
-            pmSet(extra.length ? t("cfg.q_pack_ai_extra", { names: extra.join(", ") }) : t("cfg.q_pack_ai_apply_ok"));
-        });
-        peBox.append(peTabs, peFormPane, peAiPane, peJsonPane);
-        box.append(pmRow, peBox);
-        showPeTab("form");
-        let editingPack = "";   // "" = closed; otherwise the name being edited
-        let editingNew = false;
-        function pmSet(text, isError) {
-            pmStatus.textContent = text || "";
-            pmStatus.style.color = isError ? "#cf222e" : "#57606a";
-        }
-        function selectedIsUserPack(name) {
-            return packUserDir !== "" && String(packSources[name] || "").startsWith(packUserDir);
-        }
-        pmNew.addEventListener("click", () => {
-            editingPack = "";
-            editingNew = true;
-            pmName.value = "";
-            peTa.value = '{\\n  "promptSections": {\\n    "philosophy": ""\\n  }\\n}\\n';
-            baseSel.value = "";
-            descIn.value = "";
-            taPh.value = "";
-            taHc.value = "";
-            aiNeed.value = "";
-            aiOut.value = "";
-            aiIn.value = "";
-            peBox.hidden = false;
-            pmSet("");
-            showPeTab("form");
-        });
-        pmEdit.addEventListener("click", async () => {
-            const name = packSel.value;
-            if (!name || name === "default") { pmSet(t("cfg.q_pack_ro_default"), true); return; }
-            if (!selectedIsUserPack(name)) {
-                const src = String(packSources[name] || "");
-                pmSet(src.startsWith("file:") ? t("cfg.q_pack_ro_project") : t("cfg.q_pack_ro_builtin"), true);
-                return;
-            }
-            try {
-                const r = await json(API_ROOT + "/packs/user/" + encodeURIComponent(name));
-                peTa.value = r && typeof r.json === "string" && r.json ? r.json : "{}\\n";
-                let loadedObj = null;
-                try { loadedObj = peTa.value ? JSON.parse(peTa.value) : null; } catch (e) { loadedObj = null; }
-                const loadedPs = (loadedObj && loadedObj.promptSections && typeof loadedObj.promptSections === "object") ? loadedObj.promptSections : {};
-                descIn.value = (loadedObj && typeof loadedObj.description === "string") ? loadedObj.description : "";
-                taPh.value = (typeof loadedPs.philosophy === "string") ? loadedPs.philosophy : "";
-                taHc.value = (typeof loadedPs.howToCompress === "string") ? loadedPs.howToCompress : "";
-                editingPack = name;
-                editingNew = false;
-                pmName.value = name;
-                peBox.hidden = false;
-                pmSet("");
-                showPeTab("form");
-            } catch (e) { pmSet(String(e), true); }
-        });
-        pmDel.addEventListener("click", async () => {
-            const name = packSel.value;
-            if (!selectedIsUserPack(name)) { pmSet(t("cfg.q_pack_ro_del"), true); return; }
-            if (typeof confirm === "function" && !confirm(t("cfg.q_pack_confirm_del", { name }))) return;
-            try {
-                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), { method: "DELETE" });
-                pmSet(t("cfg.q_pack_deleted"));
-                refreshPackInventory();
-            } catch (e) { pmSet(String(e), true); }
-        });
-        peCancel.addEventListener("click", () => {
-            peBox.hidden = true;
-            editingPack = "";
-            editingNew = false;
-            pmSet("");
-        });
-        peSave.addEventListener("click", async () => {
-            const name = packNameForSave();
-            if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..")) { pmSet(t("cfg.q_pack_bad_name"), true); return; }
-            let parsed;
-            try { parsed = JSON.parse(peTa.value); } catch (e) { pmSet(t("cfg.q_pack_bad_json", { err: String(e) }), true); return; }
-            try {
-                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), {
-                    method: "PUT",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ json: JSON.stringify(parsed, null, 2) }),
-                });
-                pmSet(t("cfg.q_pack_saved", { name }));
-                peBox.hidden = true;
-                editingPack = "";
-                editingNew = false;
-                refreshPackInventory();
-                commit((d) => { if (!compressOf(d)) d.compress = {}; d.compress.promptPack = name; });
-            } catch (e) { pmSet(String(e), true); }
-        });
         packSel.addEventListener("change", () => commit((d) => {
-            if (!compressOf(d)) d.compress = {};
-            if (packSel.value === "default") delete d.compress.promptPack; else d.compress.promptPack = packSel.value;
-        }));
-        // #5079: prompt_cache_key self-stamping switch — the single knob that
-        // decides whether bili writes its own prompt_cache_key on egress.
-        // Values map 1:1 onto the config file (promptCache.routing), so this
-        // control and the raw JSON editor below stay in sync through commit().
-        const PCK_VALUES = ["disabled", "auto", "enabled"];
-        const pckSel = document.createElement("select");
-        pckSel.className = "field-input mono";
-        qCtrls.push(pckSel);
-        const pkw = document.createElement("div");
-        pkw.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
-        const pklab = document.createElement("label");
-        pklab.htmlFor = "quick-pck";
-        pklab.style.cssText = "flex:0 1 auto;max-width:520px";
-        pklab.textContent = t("cfg.q_pck");
-        pckSel.id = "quick-pck";
-        pkw.appendChild(pklab);
-        pkw.appendChild(pckSel);
-        box.appendChild(pkw);
-        const pckNote = document.createElement("div");
-        pckNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
-        function updatePckNote() {
-            if (pckSel.value === "disabled") pckNote.textContent = t("cfg.q_pck_disabled_desc");
-            else if (pckSel.value === "auto") pckNote.textContent = t("cfg.q_pck_auto_desc");
-            else if (pckSel.value === "enabled") pckNote.textContent = t("cfg.q_pck_enabled_desc");
-            else pckNote.textContent = t("cfg.q_pck_custom");
-        }
-        box.appendChild(pckNote);
-        pckSel.addEventListener("change", () => commit((d) => {
-            const pc = (d.promptCache && typeof d.promptCache === "object" && !Array.isArray(d.promptCache)) ? d.promptCache : {};
-            if (PCK_VALUES.includes(pckSel.value)) pc.routing = pckSel.value; else delete pc.routing;
-            if (Object.keys(pc).length === 0) delete d.promptCache; else d.promptCache = pc;
-        }));
-        // #5403: watermark fastpath grey-rollout switch — maps 1:1 onto
-        // rollout.features.pluginFullResendWatermark (default follows the
-        // baked percent; on/off pin it per install). salt/base untouched.
-        const WM_VALUES = ["default", "on", "off"];
-        const wmSel = document.createElement("select");
-        wmSel.className = "field-input mono";
-        qCtrls.push(wmSel);
-        const ww = document.createElement("div");
-        ww.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
-        const wlab = document.createElement("label");
-        wlab.htmlFor = "quick-wm";
-        wlab.style.cssText = "flex:0 1 auto;max-width:520px";
-        wlab.textContent = t("cfg.q_wm");
-        wmSel.id = "quick-wm";
-        ww.appendChild(wlab);
-        ww.appendChild(wmSel);
-        box.appendChild(ww);
-        const wmNote = document.createElement("div");
-        wmNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
-        function updateWmNote() {
-            if (wmSel.value === "on") wmNote.textContent = t("cfg.q_wm_on_desc");
-            else if (wmSel.value === "off") wmNote.textContent = t("cfg.q_wm_off_desc");
-            else if (wmSel.value !== "default") wmNote.textContent = t("cfg.q_wm_custom");
-            else wmNote.textContent = t("cfg.q_wm_default_desc");
-        }
-        box.appendChild(wmNote);
-        wmSel.addEventListener("change", () => commit((d) => {
-            let roll = (d.rollout && typeof d.rollout === "object" && !Array.isArray(d.rollout)) ? d.rollout : {};
-            const feats = (roll.features && typeof roll.features === "object" && !Array.isArray(roll.features)) ? roll.features : {};
-            if (wmSel.value === "on") feats.pluginFullResendWatermark = true;
-            else if (wmSel.value === "off") feats.pluginFullResendWatermark = false;
-            else delete feats.pluginFullResendWatermark;
-            if (Object.keys(feats).length === 0) delete roll.features; else roll.features = feats;
-            if (Object.keys(roll).length === 0) delete d.rollout; else d.rollout = roll;
+            const target = ensureAgCompress(d);
+            if (packSel.value === "default") delete target.promptPack; else target.promptPack = packSel.value;
         }));
         const nudge = document.createElement("input");
         nudge.type = "number";
@@ -4711,9 +4371,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         function syncNudge() {
             updateNudgeNote();
             commit((d) => {
-                if (!compressOf(d)) d.compress = {};
+                const target = ensureAgCompress(d);
+                const topCp = compressOf(d);
+                const topHasNudge = Boolean(topCp && target !== topCp && typeof topCp.nudgeGrowthTokens === "number");
                 const v = parseInt(nudge.value, 10);
-                if (!isNaN(v) && v > 0 && v !== NUDGE_DEFAULT) d.compress.nudgeGrowthTokens = v; else delete d.compress.nudgeGrowthTokens;
+                if (!isNaN(v) && v > 0 && (v !== NUDGE_DEFAULT || topHasNudge)) target.nudgeGrowthTokens = v; else delete target.nudgeGrowthTokens;
             });
             refreshTierInputs();
         }
@@ -4751,7 +4413,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             return { t1: base, t2: m, t3: m };
         }
         function refreshTierInputs() {
-            const cp = compressOf(draft);
+            const cp = agCompressOf(draft);
             const tt = (cp && cp.tierNudgeTokens && typeof cp.tierNudgeTokens === "object" && !Array.isArray(cp.tierNudgeTokens)) ? cp.tierNudgeTokens : null;
             const dv = tierDerivedOf(cp);
             ["t1", "t2", "t3"].forEach((k) => { tierInps[k].value = String((tt && typeof tt[k] === "number") ? tt[k] : dv[k]); });
@@ -4775,15 +4437,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         tierInps.t3.title = t("cfg.q_tiers_tip_t3");
         function syncTiers() {
             commit((d) => {
-                if (!compressOf(d)) d.compress = {};
-                const dv = tierDerivedOf(compressOf(d));
+                const target = ensureAgCompress(d);
+                const topCp = compressOf(d);
+                const topTiers = (topCp && target !== topCp && topCp.tierNudgeTokens && typeof topCp.tierNudgeTokens === "object" && !Array.isArray(topCp.tierNudgeTokens))
+                    ? topCp.tierNudgeTokens
+                    : null;
+                const dv = tierDerivedOf(target);
                 const next = {};
                 ["t1", "t2", "t3"].forEach((k) => {
                     const v = parseInt(tierInps[k].value, 10);
                     if (isNaN(v) || v < 1) { tierInps[k].value = String(dv[k]); return; }
-                    if (v !== dv[k]) next[k] = v;
+                    if (v !== dv[k] || (topTiers && typeof topTiers[k] === "number")) next[k] = v;
                 });
-                if (Object.keys(next).length === 0) delete d.compress.tierNudgeTokens; else d.compress.tierNudgeTokens = next;
+                if (Object.keys(next).length === 0) delete target.tierNudgeTokens; else target.tierNudgeTokens = next;
             });
         }
         function tierBtn(k, delta) {
@@ -4792,7 +4458,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             b.className = "btn sm";
             b.textContent = delta > 0 ? "+" : "\u2212";
             b.title = t("cfg.q_tiers_step");
-            b.addEventListener("click", () => { const cur = parseInt(tierInps[k].value, 10); const base = isNaN(cur) ? tierDerivedOf(compressOf(draft))[k] : cur; tierInps[k].value = String(Math.max(1, base + delta)); syncTiers(); });
+            b.addEventListener("click", () => { const cur = parseInt(tierInps[k].value, 10); const base = isNaN(cur) ? tierDerivedOf(agCompressOf(draft))[k] : cur; tierInps[k].value = String(Math.max(1, base + delta)); syncTiers(); });
             return b;
         }
         const trow = document.createElement("div");
@@ -4937,33 +4603,22 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         } catch (e) { /* the log endpoint is best-effort; stay quiet */ lastErrMsg = friendlyMsg(e); return false; }
     }
 
-    function bindLauncherNotes() {
-        // Per-client launch notes (from the README launcher table) as hover tooltips.
-        const N = { pi: t("con.note_pi"), codex: t("con.note_codex"), claude: t("con.note_claude"), omp: t("con.note_omp"), opencode: t("con.note_opencode"), hermes: t("con.note_hermes"), dsh: t("con.note_dsh"), codebuddy: t("con.note_codebuddy"), qoder: t("con.note_qoder"), trae: t("con.note_trae"), jcode: t("con.note_jcode"), kimi: t("con.note_kimi"), gemini: t("con.note_gemini"), iflow: t("con.note_iflow"), qwen: t("con.note_qwen"), antigravity: t("con.note_antigravity"), mcode: t("con.note_mcode"), aider: t("con.note_aider"), copilot: t("con.note_copilot"), amp: t("con.note_amp"), goose: t("con.note_goose") };
-        document.querySelectorAll(".chip[data-launcher]").forEach((el) => { const n = N[el.getAttribute("data-launcher")]; if (n) el.title = n; });
-    }
-
     function route() {
-        bindLauncherNotes();
         const hash = location.hash || "#/overview";
         const qi = hash.indexOf("?");
         const hbase = qi < 0 ? hash : hash.slice(0, qi);
         const hq = qi < 0 ? "" : hash.slice(qi + 1);
         let name = "overview";
         let detailId = null;
-        const top = hbase.match(new RegExp("^#/(overview|config|updates|connect|logs|blog)$"));
+        const top = hbase.match(new RegExp("^#/(overview|config|connect|logs)$"));
         if (top) {
             name = top[1];
             if (name === "logs" && hq) applyLogFilter(hq);
         } else {
             const ses = hash.match(new RegExp("^#/sessions(?:/(.+))?$")) || hash.match(new RegExp("^#/session/(.+)$"));
-            const blg = hash.match(new RegExp("^#/blog/(.+)$"));
             if (ses) {
                 name = "sessions";
                 if (ses[1]) detailId = decodeURIComponent(ses[1]);
-            } else if (blg) {
-                name = "blog";
-                detailId = decodeURIComponent(blg[1]);
             }
         }
         PAGES.forEach((p) => {
@@ -4982,6 +4637,38 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") chartZooms.forEach((z) => { if (z.range) z.setRange(null); }); });
 
     function initStaticHandlers() {
+        const agBackupBtn = $("ag-backup-btn");
+        if (agBackupBtn) agBackupBtn.addEventListener("click", async () => {
+            busy(agBackupBtn, true);
+            try {
+                const r = await json(API_ROOT + '/storage/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+                toast(t("ov.ag_backup_ok", { size: fmtBytes(r && r.bytes), path: (r && r.path) || '' }), 'ok');
+                await loadDashboardHealth();
+            } catch (e) {
+                toast(t("toast.failed", { msg: e.message }), 'err');
+            } finally {
+                busy(agBackupBtn, false);
+            }
+        });
+        const agGcBtn = $("ag-gc-btn");
+        if (agGcBtn) agGcBtn.addEventListener("click", async () => {
+            if (typeof confirm === 'function' && !confirm(t("ov.ag_gc_confirm"))) return;
+            busy(agGcBtn, true);
+            try {
+                const r = await json(API_ROOT + '/storage/gc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'safe' }) });
+                toast(t("ov.ag_gc_ok", {
+                    n: String((r && r.removedSessions) || 0),
+                    z: String((r && r.zeroRefDeleted) || 0),
+                    before: fmtBytes(r && r.bytesBefore),
+                    after: fmtBytes(r && r.bytesAfter),
+                }), 'ok');
+                await loadOverview(true);
+            } catch (e) {
+                toast(t("toast.failed", { msg: e.message }), 'err');
+            } finally {
+                busy(agGcBtn, false);
+            }
+        });
         // #1937: search is server-side (?q=) — debounced re-query, not a local filter.
         const search = $("ses-search");
         if (search) {

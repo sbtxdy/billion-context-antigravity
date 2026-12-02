@@ -23,7 +23,7 @@
 // Zero dependencies — runs as plain `node`, no install step in CI.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const root = process.cwd();
@@ -45,7 +45,7 @@ function trackedFiles(dir) {
     const out = [];
     const walk = (d) => {
         for (const name of execFileSync("git", ["ls-files", "--", d], { encoding: "utf8" }).split("\n")) {
-            if (!name) continue;
+            if (!name || !existsSync(name)) continue;
             if (name.startsWith(d.endsWith("/") ? d : d + "/") && name.endsWith(".ts") && !name.endsWith(".d.ts")) out.push(name);
         }
     };

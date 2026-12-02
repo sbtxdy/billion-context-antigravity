@@ -977,9 +977,12 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         && typeof (amfRaw as Record<string, unknown>)["lastAt"] === "number"
         ? { count: (amfRaw as Record<string, unknown>)["count"] as number, lastAt: (amfRaw as Record<string, unknown>)["lastAt"] as number, ...(typeof (amfRaw as Record<string, unknown>)["lastVariant"] === "string" ? { lastVariant: (amfRaw as Record<string, unknown>)["lastVariant"] as string } : {}) }
         : undefined;
-    const clientHint = typeof metaRec["pluginAgent"] === "string" && metaRec["pluginAgent"]
+    const rawClientHint = typeof metaRec["pluginAgent"] === "string" && metaRec["pluginAgent"]
         ? metaRec["pluginAgent"] as string
         : typeof metaRec["clientHint"] === "string" && metaRec["clientHint"] ? metaRec["clientHint"] as string : "";
+    const clientHint = /^antigravity\b/i.test(rawClientHint.trim())
+        ? "antigravity"
+        : rawClientHint || (s.meta.upstreamOrigin && /cloudcode-pa\.googleapis\.com/i.test(s.meta.upstreamOrigin) ? "antigravity" : "");
     // #4571: engine-lane stamp (handle.ts); only the two known values pass —
     // anything else in a hand-edited file renders as "not stamped".
     const engineLane = metaRec["engineLane"] === "inline" || metaRec["engineLane"] === "server" ? metaRec["engineLane"] : undefined;
@@ -1432,7 +1435,10 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     // Plugin agents are stamped as metadata.pluginAgent at request time; non-plugin
     // clients carry a header-sniffed or User-Agent hint (metadata.clientHint).
     const pluginAgent = typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
-    const clientHint = pluginAgent ?? (typeof session.metadata["clientHint"] === "string" ? session.metadata["clientHint"] : undefined);
+    const rawDetailClient = pluginAgent ?? (typeof session.metadata["clientHint"] === "string" ? session.metadata["clientHint"] : undefined);
+    const clientHint = rawDetailClient && /^antigravity\b/i.test(rawDetailClient.trim())
+        ? "antigravity"
+        : rawDetailClient || (session.meta.upstreamOrigin && /cloudcode-pa\.googleapis\.com/i.test(session.meta.upstreamOrigin) ? "antigravity" : undefined);
     // #4571 engine-lane badge (handle.ts stamp) — same shape as summaryOf's.
     const engineLane = session.metadata["engineLane"] === "inline" || session.metadata["engineLane"] === "server" ? session.metadata["engineLane"] : undefined;
     const sysPrompt = typeof session.metadata["systemPromptTokens"] === "number" ? session.metadata["systemPromptTokens"] : 0;

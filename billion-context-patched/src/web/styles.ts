@@ -317,29 +317,9 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-fam
 .cl-card[open] summary::before { transform: rotate(90deg); }
 .cl-card summary:hover { background: var(--bg-muted); }
 .cl-item { border-bottom: 1px solid var(--border-soft); }
-.cl-item:last-of-type { border-bottom: none; }
-.cl-item summary { list-style: none; cursor: pointer; padding: 8px 16px; font-family: var(--mono); font-size: 12px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; }
-.cl-item summary::-webkit-details-marker { display: none; }
-/* #3719 phase 2: 更新/Updates tab — pushed-notice rows + tier badges */
-.ntc-item { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 7px 0; border-bottom: 1px solid var(--border-soft); }
-.ntc-item:last-child { border-bottom: none; padding-bottom: 0; }
-.badge.ntc-critical { background: var(--red-soft); color: var(--red); border-color: var(--red); }
-.badge.ntc-recommended { background: var(--amber-soft); color: var(--amber); border-color: var(--amber); }
-.cl-item summary:hover { background: var(--bg-muted); }
-.cl-item > div { white-space: normal; overflow-wrap: anywhere; }
-.cl-item .cl-tag { font-weight: 700; }
-.badge.cl-latest { background: var(--green-soft); color: var(--green); border-color: var(--green); }
-.cl-body { padding: 12px 16px 4px 32px; font-size: 12.5px; line-height: 1.65; color: var(--text-soft, var(--text-muted)); }
-.cl-body .cl-h { font-size: 13px; font-weight: 700; color: var(--text); margin: 12px 0 4px; padding-bottom: 3px; border-bottom: 1px solid var(--border-soft); }
-.cl-body .cl-p { margin: 5px 0; }
-.cl-body .cl-li { margin: 3px 0; padding-left: 15px; position: relative; }
-.cl-body .cl-li::before { content: "\2022"; position: absolute; left: 3px; color: var(--text-muted); font-weight: 700; }
-.cl-foot { margin: 10px 0 2px; }
-.cl-cat { display: flex; gap: 8px; align-items: baseline; margin: 12px 0 3px; padding-top: 8px; border-top: 1px solid var(--border-soft); font-weight: 700; font-size: 12.5px; color: var(--text); }
-.cl-body .cl-cat:first-child { margin-top: 0; padding-top: 0; border-top: none; }
-.cl-cat .dim { font-weight: 400; font-size: 11.5px; }
-.cl-actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-details.cl-item.cl-flash { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--accent-soft); transition: background .4s ease-out; }
+.ag-sw-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ag-sw-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-muted); color: var(--text-muted); }
+.ag-sw-chip.on { background: var(--green-soft); color: var(--green); border-color: var(--green); }
 .block-item .body.md h2, .bd-panel .body.md h2, .block-item .body.md h3, .bd-panel .body.md h3, .block-item .body.md h4, .bd-panel .body.md h4 { margin: 12px 0 6px; line-height: 1.35; color: var(--text); }
 .block-item .body.md h2, .bd-panel .body.md h2 { font-size: 13.5px; } .block-item .body.md h3, .bd-panel .body.md h3 { font-size: 13px; } .block-item .body.md h4, .bd-panel .body.md h4 { font-size: 12.5px; }
 .block-item .body.md ul, .bd-panel .body.md ul, .block-item .body.md ol, .bd-panel .body.md ol { margin: 6px 0; padding-left: 22px; }
@@ -694,26 +674,6 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
    embed face a little breathing room instead of zero gutter. */
 .embed main { max-width: none; padding: 8px 10px 16px; }
 .embed .banner { margin: 8px 0 0; }
-
-
-/* #4587: panel-embedded blog & article view (#/blog index + #/blog/<slug> pages) */
-.bl-row { display: flex; align-items: baseline; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--border-soft); text-decoration: none; color: inherit; }
-.bl-row:last-child { border-bottom: none; }
-.bl-row:hover .bl-title { color: var(--accent); }
-.bl-date { color: var(--text-faint); font-size: 12px; }
-.bl-title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bl-title-alt { color: var(--text-faint); font-weight: 400; }
-.bl-arrow { color: var(--text-faint); font-size: 12px; }
-.bl-back { color: var(--accent); text-decoration: none; font-size: 12px; }
-.bl-back:hover { text-decoration: underline; }
-.bl-h { margin: 10px 0 0; font-size: 20px; line-height: 1.35; }
-.post-body p { line-height: 1.7; }
-.post-body pre { background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: 8px; padding: 12px; overflow-x: auto; }
-.post-body code { font-family: var(--mono); font-size: 0.92em; background: var(--bg-elev); padding: 1px 5px; border-radius: 4px; }
-.post-body pre code { background: none; padding: 0; }
-.post-body blockquote { border-left: 3px solid var(--accent); margin: 12px 0; padding: 4px 14px; color: var(--text-muted); background: var(--bg-elev); border-radius: 0 8px 8px 0; }
-.post-body h2 { margin-top: 22px; }
-.post-body .md-img { max-width: 100%; border-radius: 8px; border: 1px solid var(--border-soft); }
 
 /* #4608: classic folded-block list — the #3917 rows came back next to
    the tree reading (owner decision: keep the master-folded list, drop

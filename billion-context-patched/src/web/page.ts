@@ -19,6 +19,7 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <div id="storage-second-process-banner" class="banner warn" hidden></div>
 <div id="split-brain-banner" class="banner err" hidden></div>
 <div id="resolver-wedge-banner" class="banner warn" hidden></div>
+<div id="conflicts-banner" class="banner warn" hidden></div>
 <div id="alerts-banner" class="banner err" hidden></div>
 <main>
 <section id="page-overview" class="page">
@@ -38,6 +39,12 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <div class="dim small" style="margin-top:8px" data-i18n="common.price_est_note">${zh("common.price_est_note")}</div>
 <div style="margin-top:16px">
 <div class="card"><div class="card-h"><span data-i18n="ov.by_protocol">${zh("ov.by_protocol")}</span></div><div class="card-b flush"><div class="twrap tproc"><table class="data"><thead><tr><th data-i18n="common.protocol">${zh("common.protocol")}</th><th class="num" data-i18n="common.sessions">${zh("common.sessions")}</th><th class="num" data-i18n="ses.th_reqs">${zh("ses.th_reqs")}</th><th class="num" data-i18n="ov.input_tokens">${zh("ov.input_tokens")}</th><th class="num" data-i18n="ov.cached_tokens">${zh("ov.cached_tokens")}</th><th class="num" data-i18n="ses.th_hit">${zh("ses.th_hit")}</th><th class="num" data-i18n="ses.th_saved">${zh("ses.th_saved")}</th><th class="num" data-i18n="ses.th_folds">${zh("ses.th_folds")}</th></tr></thead><tbody id="protocol-body"></tbody></table></div></div></div>
+<div class="card" style="margin-top:16px"><div class="card-h"><span data-i18n="ov.ag_health">${zh("ov.ag_health")}</span><div style="display:flex;gap:8px;align-items:center"><button id="ag-backup-btn" class="btn sm" data-i18n="ov.ag_backup_btn">${zh("ov.ag_backup_btn")}</button><button id="ag-gc-btn" class="btn sm" data-i18n="ov.ag_gc_btn">${zh("ov.ag_gc_btn")}</button></div></div><div class="card-b"><dl class="kv">
+<div class="k" data-i18n="ov.ag_storage">${zh("ov.ag_storage")}</div><div class="v mono" id="ag-health-storage">—</div>
+<div class="k" data-i18n="ov.ag_switches">${zh("ov.ag_switches")}</div><div class="v ag-sw-list" id="ag-health-switches">—</div>
+<div class="k" data-i18n="ov.ag_pricing">${zh("ov.ag_pricing")}</div><div class="v" id="ag-health-pricing">—</div>
+<div class="k" data-i18n="ov.ag_diag">${zh("ov.ag_diag")}</div><div class="v" id="ag-health-diag">—</div>
+</dl></div></div>
 <div class="card" style="margin-top:16px"><div class="card-h"><span data-i18n="sys.title">${zh("sys.title")}</span></div><div class="card-b"><dl class="kv">
 <div class="k" data-i18n="sys.version">${zh("sys.version")}</div><div class="v mono" id="sys-version"></div>
 <div class="k" data-i18n="sys.lane">${zh("sys.lane")}</div><div class="v mono" id="sys-lane"></div>

@@ -37,6 +37,45 @@ export function subagentPromptTask(text: string | undefined): string | undefined
     return t.slice(SUBAGENT_PROMPT_PREFIX.length).trim();
 }
 
+const AG_SYSTEM_NOTICE_PREFIXES: ReadonlyArray<string> = [
+    "the following is a <system_message>",
+    "<system_message>",
+];
+
+/** True when a user-role message is an Antigravity-injected system notice
+ *  (SessionStart snapshot, background-task notice, etc.) rather than a user prompt. */
+function isAntigravitySystemNotice(text: string | undefined): boolean {
+    const t = (text ?? "").trim();
+    if (!t) return false;
+    const lower = t.toLowerCase();
+    return AG_SYSTEM_NOTICE_PREFIXES.some((p) => lower.startsWith(p));
+}
+
+/** Strip Antigravity XML request envelopes (<USER_REQUEST>, <ADDITIONAL_METADATA>,
+ *  <USER_SETTINGS_CHANGE>) and leading markdown heading markers so dashboard titles
+ *  show the user's actual request instead of XML boilerplate. Plain text passes through. */
+export function stripAntigravityTitleEnvelope(text: string): string {
+    let s = text.trim();
+    if (!s) return "";
+    if (isAntigravitySystemNotice(s)) return "";
+    const hasAgEnvelope = /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b/i.test(s);
+    if (hasAgEnvelope) {
+        const reqOpen = /<USER_REQUEST\b[^>]*>/i.exec(s);
+        if (reqOpen) {
+            const afterOpen = s.slice(reqOpen.index + reqOpen[0].length);
+            const reqClose = /<\/USER_REQUEST>/i.exec(afterOpen);
+            s = reqClose ? afterOpen.slice(0, reqClose.index) : afterOpen;
+        }
+        s = s
+            .replace(/<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, "")
+            .replace(/<USER_SETTINGS_CHANGE\b[^>]*>[\s\S]*?(?:<\/USER_SETTINGS_CHANGE>|$)/gi, "")
+            .replace(/<\/?USER_REQUEST\b[^>]*>/gi, "")
+            .trim();
+        s = s.replace(/^#{1,6}\s+/, "");
+    }
+    return s.replace(/\s+/g, " ").trim();
+}
+
 /**
  * The display title for a session row, shared by every surface that shows a
  * session's name (web list, web detail handoff, `bili export` list + handoff).
@@ -61,7 +100,10 @@ export function displaySessionTitle(
     if (!stored) return undefined;
     if (hostTitle) return stored;
     if (firstBlockTopic && isSubagentPrompt(stored)) return firstBlockTopic;
-    return stored;
+    if (isAntigravitySystemNotice(stored)) return firstBlockTopic || undefined;
+    const cleaned = stripAntigravityTitleEnvelope(stored);
+    if (!cleaned) return firstBlockTopic || undefined;
+    return cleaned;
 }
 
 /**
