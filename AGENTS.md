@@ -25,7 +25,7 @@
 ## 2. 全局红线（不可破坏）
 
 ### 目录边界与许可证卫生
-- 根目录只存放 Windows 启动/停机/面板脚本、`bili-antigravity.json`、`README.md`、`LICENSE`、`AGENTS.md`、`CLAUDE.md`、`specs/` 与归档目录 `体检报告/`；代理业务源码、子包与测试必须留在 `billion-context-patched/` 内。
+- 根目录只存放 Windows 启动/停机/面板脚本、`bili-antigravity.json`、`README.md`、`LICENSE`、`AGENTS.md`、`specs/` 与归档目录 `体检报告/`；代理业务源码、子包与测试必须留在 `billion-context-patched/` 内。
 - 严禁将运行时产物与构建缓存纳入版本管理（`bili.log`、`bili-proxy.pid`、`dist/`、`node_modules/`、`.env*`、`*.tgz`）。
 - 必须完整保留根目录 `LICENSE` 与 `billion-context-patched/LICENSE` 中的 MIT 协议及上游 `billion-context` / `acp-kernel` 产品出处标注附加条款。
 
