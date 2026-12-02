@@ -278,3 +278,41 @@ test("#6457 C: pathological checkpoint (single giant message) → local 413, not
         proxy.close(); upstream.close();
     }
 });
+
+test("#6457 D (AC-P4): truncateV1ContentsForBudget signs ALL surviving unsigned functionCall model turns on Gemini 3+", () => {
+    const pad = "z".repeat(1200);
+    const contents = [
+        { role: "user", parts: [{ text: "ANCHOR: refactor everything " + pad }] },
+        { role: "model", parts: [{ thought: true, text: "thinking", thoughtSignature: "REAL-SIG-1" }, { functionCall: { id: "c1", name: "read_file", args: { p: "a.ts" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c1", name: "read_file", response: { output: "dropped-1 " + pad } } }] },
+        { role: "model", parts: [{ functionCall: { id: "c2", name: "read_file", args: { p: "b.ts" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c2", name: "read_file", response: { output: "dropped-2 " + pad } } }] },
+        { role: "model", parts: [{ functionCall: { id: "c3", name: "edit_file", args: { p: "c.ts" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c3", name: "edit_file", response: { output: "kept-3 " + pad } } }] },
+        { role: "model", parts: [{ functionCall: { id: "c4", name: "run_command", args: { cmd: "npm test" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c4", name: "run_command", response: { output: "kept-4 " + pad } } }] },
+    ];
+    // Budget keeps anchor + last 2 pairs (c3/kept-3 and c4/kept-4), dropping REAL-SIG-1 turn
+    const geminiRes = truncateV1ContentsForBudget(contents, 1100, { model: "gemini-4-argon-high" });
+    assert.equal(geminiRes.truncated, true);
+    assert.equal(geminiRes.fits, true);
+    const modelTurns = geminiRes.contents.filter((c) => c.role === "model");
+    assert.ok(modelTurns.length >= 2, `expected >=2 surviving model turns, got ${modelTurns.length}`);
+    for (const [idx, mt] of modelTurns.entries()) {
+        const fcPart = (mt.parts as Array<Record<string, unknown>>).find((p) => p.functionCall !== undefined);
+        assert.ok(fcPart, `model turn ${idx} must retain functionCall`);
+        assert.equal(
+            fcPart.thoughtSignature,
+            "skip_thought_signature_validator",
+            `surviving unsigned model turn ${idx} must receive Gemini bypass signature`,
+        );
+    }
+
+    // Claude target on Vertex must NOT receive Gemini's thoughtSignature bypass
+    const claudeRes = truncateV1ContentsForBudget(contents, 1100, { model: "claude-opus-4-6-thinking" });
+    assert.equal(claudeRes.truncated, true);
+    for (const mt of claudeRes.contents.filter((c) => c.role === "model")) {
+        const fcPart = (mt.parts as Array<Record<string, unknown>>).find((p) => p.functionCall !== undefined);
+        assert.equal(fcPart?.thoughtSignature, undefined, "Claude model must not be stamped with Gemini thoughtSignature");
+    }
+});

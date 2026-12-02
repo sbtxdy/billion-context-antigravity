@@ -1,9 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import type http from "node:http";
+import { createCore, defaultConfig, resolvePrompts, type Config } from "acp-kernel";
+import { loadOptions } from "../src/config.js";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
+import { prepareGoogle } from "../src/server/prepare-google.js";
+import { _resetSessionsForTest, getSession } from "../src/session.js";
+import { renderRetrievalNotes } from "../src/store.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { anthropicToCore, googleToCore, openaiToCore, responsesToCore } from "acp-kernel/wire";
+import { anthropicToCore, googleToCore, openaiToCore, responsesToCore, type BiliMessage } from "acp-kernel/wire";
 import { createInitialState } from "acp-kernel";
 import {
     buildIncomingImageIndex,
@@ -402,5 +409,72 @@ test("Responses unsplit carriers keep all images, including tool-result carriers
         const index = buildIndex("responses", { model: "gpt", input: [item] }, false, `responses-unsplit-${label}`);
         assert.equal(index.size, 1, label);
         assert.deepEqual([...index.values()][0].map(image => readFileSync(image.path).toString("base64")), [RED_PNG, BLUE_PNG], label);
+    }
+});
+
+test("AC-C3: deferred original image preserves toolName on attachedTailMessages and renderRetrievalNotes separates synthetic refs", async () => {
+    const synthOnly = renderRetrievalNotes([{
+        id: "n1",
+        refs: ["acp_img_orig_1_1700000000"],
+        reason: "upstream HTTP 400",
+        createdAt: 1,
+    }]);
+    assert.ok(synthOnly, "synthetic drop note must still render");
+    assert.ok(!synthOnly!.includes("acp_img_orig_1_1700000000"), `must not tell model to pass synthetic ref to acp_retrieve: ${synthOnly}`);
+    assert.match(synthOnly!, /deferred proxy tool result\(s\)/i);
+
+    const mixed = renderRetrievalNotes([{
+        id: "n2",
+        refs: ["m00042", "acp_deferred_99"],
+        reason: "TTL expired",
+        createdAt: 2,
+    }]);
+    assert.ok(mixed && mixed.includes("m00042") && mixed.includes("Re-issue acp_retrieve"));
+    assert.ok(!mixed!.includes("acp_deferred_99"));
+    assert.match(mixed!, /deferred proxy tool result\(s\)/i);
+
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const cfg: Config = defaultConfig(100_000);
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const opts = {
+            ...loadOptions({}),
+            modelContextLimit: 100_000,
+            kernelConfig: cfg,
+            compress: { injectTool: true, injectNudge: true, ccr: { enabled: true } },
+        };
+        const session = getSession("ac-c3-deferred-img");
+        const body = {
+            contents: [{ role: "user", parts: [{ text: "inspect screenshot" }] }],
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read", parameters: { type: "object" } }] }],
+        };
+        const fakeReq = { headers: { "x-acp-session": "ac-c3-deferred-img" }, url: "/v1beta/models/gemini-2.5-pro:generateContent" } as unknown as http.IncomingMessage;
+        await prepareGoogle(body, opts, core, cfg, prompts, {}, () => {}, session, false, 100_000, "gemini-2.5-pro", false, false, "http://127.0.0.1", fakeReq);
+        session.pendingRetrievals = [{
+            ref: "acp_img_orig_test_1",
+            injection: {
+                id: "acp_img_orig_test_1",
+                role: "user",
+                contentType: "text",
+                text: "Original full-res image",
+                toolName: "acp_read_original_image",
+                rawGoogleParts: [
+                    { text: "Original full-res image" },
+                    { inlineData: { mimeType: "image/png", data: RED_PNG } },
+                ],
+            } as BiliMessage,
+            queuedAt: Date.now(),
+            tokens: 100,
+            chars: 23,
+            deferredProxy: true,
+        }];
+        const second = await prepareGoogle(body, opts, core, cfg, prompts, {}, () => {}, session, false, 100_000, "gemini-2.5-pro", false, false, "http://127.0.0.1", fakeReq);
+        assert.ok(second.attachedTailMessages && second.attachedTailMessages.length === 1, "deferred original image must attach onto tail messages");
+        assert.equal(second.attachedTailMessages![0]!.toolName, "acp_read_original_image", "toolName must survive so Round 2 rescale never re-shrinks restored originals");
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
     }
 });

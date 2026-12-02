@@ -177,6 +177,35 @@ export function spliceV1ContinuationInner(
     return out;
 }
 
+/** Remove any continuationToken / continuation_token from both envelope meta
+ *  and inner request (root + generationConfig). Used when a continuation leg
+ *  triggers an internal proxy-tool round-2 re-send whose contents diverge from
+ *  the token's bound input. */
+export function stripV1ContinuationTokens(
+    inner: Record<string, unknown>,
+    meta: Record<string, unknown>,
+): { inner: Record<string, unknown>; meta: Record<string, unknown> } {
+    const cleanMeta: Record<string, unknown> = { ...meta };
+    const cleanInner: Record<string, unknown> = { ...inner };
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        delete cleanMeta[key];
+        delete cleanInner[key];
+    }
+    const gc = cleanInner.generationConfig;
+    if (gc && typeof gc === "object" && !Array.isArray(gc)) {
+        const nextGc: Record<string, unknown> = { ...(gc as Record<string, unknown>) };
+        let removed = false;
+        for (const key of CONTINUATION_TOKEN_KEYS) {
+            if (key in nextGc) {
+                delete nextGc[key];
+                removed = true;
+            }
+        }
+        if (removed) cleanInner.generationConfig = nextGc;
+    }
+    return { inner: cleanInner, meta: cleanMeta };
+}
+
 // #6457: a CloudCode/Antigravity `requestType=checkpoint` background side
 // request packs the FULL uncompressed local history into inner.contents.
 // Forwarding it verbatim past the upstream window is a guaranteed 400 ("input
@@ -349,9 +378,9 @@ export function truncateV1ContentsForBudget(
         tail.shift();
     }
     const result = anchor ? [anchor, ...tail] : tail;
-    // Gemini 3+/4+ (or signed conversations) require a thoughtSignature on a
-    // model content's leading functionCall. Stamp the documented bypass value
-    // on the first retained model entry with an unsigned functionCall; leaves
+    // Gemini 3+/4+ (or signed conversations) require a thoughtSignature on every
+    // retained model content's leading functionCall. Stamp the documented bypass
+    // value across all retained model entries with unsigned functionCalls; leaves
     // existing signatures and Claude models untouched.
     const signing = all.some(contentHasThoughtSignature);
     for (let i = 0; i < result.length; i++) {
@@ -360,7 +389,6 @@ export function truncateV1ContentsForBudget(
         const signedParts = signLeadingFunctionCall(entry.parts as GooglePart[], { model: opts?.model, signing });
         if (signedParts !== entry.parts) {
             result[i] = { ...entry, parts: signedParts };
-            break;
         }
     }
     const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);

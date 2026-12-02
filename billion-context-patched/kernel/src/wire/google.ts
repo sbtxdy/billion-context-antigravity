@@ -116,15 +116,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       // aligns google results with the other dialects (identical logical
       // result ⇒ identical core text ⇒ identical id). Structured responses
       // keep their compact-JSON text.
-      const response = fr.response ?? {};
-      const text =
-        response &&
-        typeof response === "object" &&
-        !Array.isArray(response) &&
-        Object.keys(response).length === 1 &&
-        typeof (response as { output?: unknown }).output === "string"
-          ? ((response as { output: string }).output)
-          : jsonText(response);
+      const text = functionResponseCanonicalText(fr);
       const wireId = typeof fr.id === "string" ? fr.id : undefined;
       const queue = unmatchedCalls.get(fr.name);
       let paired: string | undefined;
@@ -544,37 +536,170 @@ function toolCallPart(m: BiliMessage): GooglePart {
   };
 }
 
+const EMERGENCY_TRUNCATE_MARKER_RE =
+  /\n\n\.\.\.\[truncated for context space\] — original ~\d+ tokens\]\.\.\.\n\n/;
+const ABSORB_APPEND_ANCHOR = "\n\n[ACP absorb] This tool result (";
+
+function functionResponseCanonicalText(
+  fr: NonNullable<GooglePart["functionResponse"]>,
+): string {
+  const response = fr.response ?? {};
+  return response &&
+    typeof response === "object" &&
+    !Array.isArray(response) &&
+    Object.keys(response).length === 1 &&
+    typeof (response as { output?: unknown }).output === "string"
+    ? (response as { output: string }).output
+    : jsonText(response);
+}
+
+function projectTruncatedIntoResponse(
+  response: unknown,
+  truncated: string,
+): Record<string, unknown> {
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    return { output: truncated };
+  }
+  const rec = response as Record<string, unknown>;
+  let largestKey: string | undefined;
+  let largestLen = -1;
+  for (const [k, v] of Object.entries(rec)) {
+    if (typeof v === "string" && v.length > largestLen) {
+      largestLen = v.length;
+      largestKey = k;
+    }
+  }
+  if (!largestKey) {
+    return { output: truncated };
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === largestKey) {
+      out[k] = truncated;
+    } else if (typeof v === "string" && v.length > 1024) {
+      out[k] = `${v.slice(0, 256)}... [truncated for context space]`;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function projectAbsorbIntoResponse(
+  response: unknown,
+  fullText: string,
+  absorbSuffix: string,
+): Record<string, unknown> {
+  if (
+    !response ||
+    typeof response !== "object" ||
+    Array.isArray(response)
+  ) {
+    return { output: fullText };
+  }
+  const rec = response as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (
+    keys.length === 0 ||
+    (keys.length === 1 && typeof rec.output === "string")
+  ) {
+    return { output: fullText };
+  }
+  if (typeof rec.output === "string") {
+    return { ...rec, output: `${rec.output}\n\n${absorbSuffix}` };
+  }
+  if (typeof rec.result === "string") {
+    return { ...rec, result: `${rec.result}\n\n${absorbSuffix}` };
+  }
+  return { ...rec, acp_absorb: absorbSuffix };
+}
+
 function toolResultParts(m: BiliMessage): GooglePart[] {
   const raw = rawParts(m);
   if (raw.length > 0 && raw.every((p) => p.functionResponse)) {
-    // When CCR (or batch-prune) replaced m.text with a canonical stored
-    // placeholder, project that placeholder into functionResponse.response so
-    // rawGoogleParts never bypasses the kernel replacement with the raw payload.
-    if (typeof m.text === "string" && isStoredPlaceholderText(m.text)) {
-      const placeholder = m.text;
-      let changed = false;
-      const projected = raw.map((p) => {
-        const fr = p.functionResponse!;
-        const resp = fr.response;
-        if (
-          resp &&
-          typeof resp === "object" &&
-          !Array.isArray(resp) &&
-          Object.keys(resp as Record<string, unknown>).length === 1 &&
-          (resp as Record<string, unknown>).output === placeholder
-        ) {
-          return p;
-        }
-        changed = true;
-        return {
-          ...p,
-          functionResponse: {
-            ...fr,
-            response: { output: placeholder },
-          },
-        };
-      });
-      return changed ? projected : raw;
+    if (typeof m.text === "string") {
+      // 1. CCR (or batch-prune) stored placeholder: project into response.output
+      //    so rawGoogleParts never bypasses the kernel replacement with the raw payload.
+      if (isStoredPlaceholderText(m.text)) {
+        const placeholder = m.text;
+        let changed = false;
+        const projected = raw.map((p) => {
+          const fr = p.functionResponse!;
+          const resp = fr.response;
+          if (
+            resp &&
+            typeof resp === "object" &&
+            !Array.isArray(resp) &&
+            Object.keys(resp as Record<string, unknown>).length === 1 &&
+            (resp as Record<string, unknown>).output === placeholder
+          ) {
+            return p;
+          }
+          changed = true;
+          return {
+            ...p,
+            functionResponse: {
+              ...fr,
+              response: { output: placeholder },
+            },
+          };
+        });
+        return changed ? projected : raw;
+      }
+
+      // 2. Emergency truncation: when emergencyTruncateNode clipped m.text,
+      //    project the truncated text onto functionResponse.response while
+      //    preserving name/id/parts so Google egress actually sheds the bytes.
+      if (EMERGENCY_TRUNCATE_MARKER_RE.test(m.text)) {
+        const truncated = m.text;
+        let changed = false;
+        const projected = raw.map((p) => {
+          const fr = p.functionResponse!;
+          const rawText = functionResponseCanonicalText(fr);
+          if (rawText === truncated || EMERGENCY_TRUNCATE_MARKER_RE.test(rawText)) {
+            return p;
+          }
+          changed = true;
+          return {
+            ...p,
+            functionResponse: {
+              ...fr,
+              response: projectTruncatedIntoResponse(fr.response, truncated),
+            },
+          };
+        });
+        if (changed) return projected;
+      }
+
+      // 3. Instant absorb prompt: appendAbsorbPrompts appends the forced
+      //    [ACP absorb] directive to m.text; project it onto functionResponse.response
+      //    while keeping structured fields and nested media parts intact.
+      const absorbIdx = m.text.lastIndexOf(ABSORB_APPEND_ANCHOR);
+      if (absorbIdx !== -1) {
+        const fullText = m.text;
+        const absorbSuffix = fullText.slice(absorbIdx).trim();
+        let changed = false;
+        const projected = raw.map((p) => {
+          const fr = p.functionResponse!;
+          const rawText = functionResponseCanonicalText(fr);
+          if (rawText === fullText || rawText.includes(ABSORB_APPEND_ANCHOR)) {
+            return p;
+          }
+          changed = true;
+          return {
+            ...p,
+            functionResponse: {
+              ...fr,
+              response: projectAbsorbIntoResponse(
+                fr.response,
+                fullText,
+                absorbSuffix,
+              ),
+            },
+          };
+        });
+        if (changed) return projected;
+      }
     }
     return raw;
   }

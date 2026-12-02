@@ -614,3 +614,98 @@ test("signLeadingFunctionCall: only an unsigned model content on a signing targe
   );
   assert.deepEqual(signLeadingFunctionCall([text], { signing: true }), [text]);
 });
+
+test("coreToGoogle: projects emergencyTruncate and appended [ACP absorb] prompts into functionResponse.response", async () => {
+  const { truncateLargeToolOutputs } = await import("../src/truncate-tools.ts");
+  const { appendAbsorbPrompts } = await import("../src/absorb.ts");
+  const { createInitialState, defaultConfig } = await import("../src/index.ts");
+
+  // 1. truncateLargeToolOutputs projection across output / result / multi-field response shapes
+  const hugeA = "alpha-line-".repeat(1200);
+  const hugeB = "beta-line-".repeat(1200);
+  const body: GoogleRequestBody = {
+    contents: [
+      { role: "user", parts: [{ text: "inspect logs" }] },
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "c_a", name: "read_file", args: { path: "a.ts" } } },
+          { functionCall: { id: "c_b", name: "bash", args: { cmd: "test" } } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "c_a", name: "read_file", response: { output: hugeA, exitCode: 0 } } },
+          { functionResponse: { id: "c_b", name: "bash", response: { result: hugeB } } },
+        ],
+      },
+      { role: "model", parts: [{ text: "tail reply" }] },
+    ],
+  };
+  const { msgs } = googleToCore(body);
+  const cfg = defaultConfig(10_000);
+  const trunc = truncateLargeToolOutputs(
+    msgs,
+    13_000,
+    cfg,
+    (t) => Math.ceil(t.length / 4),
+    { protectRecentMessages: 1, minOutputTokens: 200, keepPrefixChars: 400, keepSuffixChars: 400 },
+  );
+  assert.equal(trunc.truncatedCount, 2, "truncateLargeToolOutputs must clip both oversized tool results");
+  const rebuilt = coreToGoogle(trunc.messages as typeof msgs);
+  const frParts = rebuilt[2]!.parts;
+  const respA = frParts[0]!.functionResponse!.response as Record<string, unknown>;
+  const respB = frParts[1]!.functionResponse!.response as Record<string, unknown>;
+  assert.ok(typeof respA.output === "string" && respA.output.includes("[truncated for context space]"), "output field must reflect emergency truncation");
+  assert.ok((respA.output as string).length < hugeA.length / 2, "outbound Google payload must actually shrink");
+  assert.equal(respA.exitCode, 0, "sibling non-text response metadata must stay intact");
+  assert.equal(frParts[0]!.functionResponse!.id, "c_a");
+  assert.ok(typeof respB.result === "string" && respB.result.includes("[truncated for context space]"), "result field must reflect emergency truncation");
+
+  // 2. [ACP absorb] prompt projection onto text + media functionResponse (preserving inlineData parts)
+  const mediaBody: GoogleRequestBody = {
+    contents: [
+      { role: "user", parts: [{ text: "take screenshot" }] },
+      { role: "model", parts: [{ functionCall: { id: "c_img", name: "screenshot", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "c_img",
+              name: "screenshot",
+              response: { output: "captured screenshot ok" },
+              parts: [{ inlineData: { mimeType: "image/png", data: IMG } }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const mediaMsgs = googleToCore(mediaBody).msgs;
+  const state = createInitialState();
+  state.messageRefs = {
+    next: 4,
+    byRaw: { [mediaMsgs[2]!.id]: "m00003" },
+    byRef: { m00003: mediaMsgs[2]!.id },
+  };
+  const absorbCfg = {
+    ...defaultConfig(100_000),
+    absorb: { enabled: true, mediaOnly: true, toolName: "absorb", minToolTokens: 1, contextThresholdPct: 0, excludeTools: [] },
+  };
+  const absorbed = appendAbsorbPrompts(
+    mediaMsgs,
+    state,
+    absorbCfg,
+    50_000,
+    (t) => Math.ceil(t.length / 4),
+  );
+  assert.equal(absorbed.promptedCount, 1, "appendAbsorbPrompts must append to media tool result");
+  const rebuiltMedia = coreToGoogle(absorbed.messages as typeof mediaMsgs);
+  const mediaFr = rebuiltMedia[2]!.parts[0]!.functionResponse!;
+  const mediaOut = (mediaFr.response as Record<string, unknown>).output as string;
+  assert.ok(mediaOut.includes("[ACP absorb]"), `outbound functionResponse must carry [ACP absorb], got: ${mediaOut}`);
+  assert.ok(mediaOut.includes("m00003"), "outbound [ACP absorb] must cite canonical ref");
+  assert.deepEqual(mediaFr.parts, [{ inlineData: { mimeType: "image/png", data: IMG } }], "inline media part must stay intact");
+});

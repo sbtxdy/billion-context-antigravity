@@ -527,3 +527,196 @@ test("parseRetrieveSliceArgs extracts valid numeric/string slice arguments safel
         {},
     );
 });
+
+test("AC-H1 dedupReads matrix: ByteOffset paging never supersedes prior chunks; range subsumption & path norm hold", () => {
+    const t0 = 1_700_000_000_000;
+    const chunk0 = makeText("chunk-byte-0", 8000);
+    const chunk1 = makeText("chunk-byte-46080", 8000);
+    const chunk2 = makeText("chunk-byte-92160", 8000);
+    const narrowRead = makeText("narrow-lines", 8000);
+    const wideRead = makeText("wide-lines", 8000);
+    const disjointRead = makeText("disjoint-lines", 8000);
+
+    const messages: BiliMessage[] = [
+        makeUserMsg("u0", "read large file in byte chunks"),
+        makeGoogleAssistantCall("c_b0", "call_b0", "read_file", { Path: "D:\\repo\\src\\store.ts", StartLine: 1, EndLine: 800 }),
+        makeGoogleToolResult("r_b0", "call_b0", "read_file", chunk0),
+        makeGoogleAssistantCall("c_b1", "call_b1", "read_file", { Path: "D:\\repo\\src\\store.ts", StartLine: 1, EndLine: 800, ByteOffset: 46080 }),
+        makeGoogleToolResult("r_b1", "call_b1", "read_file", chunk1),
+        makeGoogleAssistantCall("c_b2", "call_b2", "read_file", { Path: "D:\\repo\\src\\store.ts", StartLine: 1, EndLine: 800, byte_offset: 92160 }),
+        makeGoogleToolResult("r_b2", "call_b2", "read_file", chunk2),
+        // Line-range subsumption (same default ByteOffset=0, Windows slash/drive-letter normalization)
+        makeGoogleAssistantCall("c_narrow", "call_narrow", "read_file", { Path: "D:\\repo\\src\\utils.ts", StartLine: 10, EndLine: 50 }),
+        makeGoogleToolResult("r_narrow", "call_narrow", "read_file", narrowRead),
+        makeGoogleAssistantCall("c_disjoint", "call_disjoint", "read_file", { Path: "d:/repo/src/utils.ts", StartLine: 100, EndLine: 150 }),
+        makeGoogleToolResult("r_disjoint", "call_disjoint", "read_file", disjointRead),
+        makeGoogleAssistantCall("c_wide", "call_wide", "read_file", { Path: "d:/repo/src/utils.ts", StartLine: 1, EndLine: 80 }),
+        makeGoogleToolResult("r_wide", "call_wide", "read_file", wideRead),
+        makeUserMsg("u_tail", "analyze"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: true,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        countTokens,
+    });
+
+    // All three byte-offset chunks of store.ts MUST survive verbatim
+    assert.equal(res.messages[2]!.text, chunk0, "ByteOffset=0 chunk must NOT be overwritten by ByteOffset=46080");
+    assert.equal(res.messages[4]!.text, chunk1, "ByteOffset=46080 chunk must NOT be overwritten by byte_offset=92160");
+    assert.equal(res.messages[6]!.text, chunk2, "byte_offset=92160 chunk must stay intact");
+    // utils.ts L10-L50 IS subsumed by L1-L80 (same default ByteOffset), while L100-L150 is disjoint and preserved
+    assert.ok(res.messages[8]!.text!.includes("[acp-pruned: superseded read"), "narrow read subsumed by wider read must be pruned");
+    assert.equal(res.messages[10]!.text, disjointRead, "disjoint line range must stay intact");
+    assert.equal(res.messages[12]!.text, wideRead, "superseding wider read must stay intact");
+});
+
+test("AC-H1 purgeErrorInputs matrix: 0-failed logs & Error identifiers never falsely purged; real failed write inputs purged after minAgeTurns", () => {
+    const t0 = 1_700_000_000_000;
+    const bigContent = "export const payload = '" + "x".repeat(4000) + "';\n";
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "run tests and edit"),
+        // 1. Successful write whose result mentions Error class name (must NOT be treated as error)
+        makeGoogleAssistantCall("c_ok_edit", "call_ok_edit", "edit_file", { Path: "src/errors.ts", Replacement: bigContent }),
+        makeGoogleToolResult("r_ok_edit", "call_ok_edit", "edit_file", "Updated AuthError and ValidationError successfully."),
+        // 2. Successful test run mentioning "0 failed" and "Error handling tests" (must NOT be treated as error)
+        makeGoogleAssistantCall("c_ok_test", "call_ok_test", "run_command", { CommandLine: "npm test -- " + "a".repeat(3000) }),
+        makeGoogleToolResult("r_ok_test", "call_ok_test", "run_command", "tests 42\npass 42\n0 failed\nAll Error recovery suites passed."),
+        // 3. Genuine failed edit_file (no match found) -> old enough to purge large args
+        makeGoogleAssistantCall("c_bad_edit", "call_bad_edit", "edit_file", { Path: "src/app.ts", Target: bigContent, Replacement: bigContent }),
+        makeGoogleToolResult("r_bad_edit", "call_bad_edit", "edit_file", "Error: target not found in src/app.ts"),
+        // 4. Genuine toolIsError=true write_file -> old enough to purge
+        makeGoogleAssistantCall("c_bad_write", "call_bad_write", "write_file", { Path: "src/out.ts", Content: bigContent }),
+        makeGoogleToolResult("r_bad_write", "call_bad_write", "write_file", "EACCES: permission denied", true),
+        // Add turns so calls above exceed errorMinAgeTurns=2
+        makeUserMsg("u2", "turn 2"),
+        makeUserMsg("u3", "turn 3"),
+        // 5. Recent failed edit_file within errorMinAgeTurns -> MUST NOT be purged yet
+        makeGoogleAssistantCall("c_recent_bad", "call_recent_bad", "edit_file", { Path: "src/recent.ts", Target: bigContent, Replacement: bigContent }),
+        makeGoogleToolResult("r_recent_bad", "call_recent_bad", "edit_file", "target not found", true),
+        makeUserMsg("u4", "current turn"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: false,
+            purgeErrorInputs: true,
+            shedOldMedia: false,
+            errorInputMinChars: 500,
+            errorMinAgeTurns: 2,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        countTokens,
+    });
+
+    assert.ok(res.messages[1]!.text!.includes("export const payload"), "successful edit mentioning Error class must keep input args");
+    assert.ok(res.messages[3]!.text!.includes("npm test --"), "0-failed test run must keep command args");
+    assert.ok(res.messages[5]!.text!.includes("[acp-pruned: oversized input field"), "old failed edit_file args must be purged");
+    assert.ok(res.messages[7]!.text!.includes("[acp-pruned: oversized input field"), "old toolIsError write_file args must be purged");
+    assert.ok(res.messages[11]!.text!.includes("export const payload"), "recent failed edit within errorMinAgeTurns must stay intact");
+});
+
+test("AC-H1 shedOldMedia matrix: unrecoverable images are strictly protected; recoverable old images shed cleanly", () => {
+    const t0 = 1_700_000_000_000;
+    const bigB64 = "A".repeat(20_000);
+    const makeImgMsg = (id: string): BiliMessage => ({
+        id,
+        role: "user",
+        contentType: "text",
+        text: "[image]",
+        imageBase64: bigB64,
+        imageMediaType: "image/png",
+        rawGoogleParts: [{ inlineData: { mimeType: "image/png", data: bigB64 } }],
+    });
+
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "turn 1"),
+        makeImgMsg("img_unrecoverable"),
+        makeUserMsg("u2", "turn 2"),
+        makeImgMsg("img_recoverable"),
+        makeUserMsg("u3", "turn 3"),
+        makeUserMsg("u4", "turn 4"),
+        makeUserMsg("u5", "turn 5"),
+        makeImgMsg("img_recent"),
+        makeUserMsg("u6", "turn 6"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: false,
+            purgeErrorInputs: false,
+            shedOldMedia: true,
+            keepRecentMediaTurns: 2,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        // Only img_recoverable and img_recent have canonical restore refs; img_unrecoverable does NOT.
+        refByRawId: { img_recoverable: "m00004", img_recent: "m00008" },
+        recoverableRefs: new Set(["m00004", "m00008"]),
+        countTokens,
+    });
+
+    // Unrecoverable old image MUST NOT be shed (hard redline)
+    assert.equal(res.messages[1]!.imageBase64, bigB64, "unrecoverable image must NEVER be shed");
+    // Recoverable old image IS shed
+    assert.equal(res.messages[3]!.imageBase64, undefined, "recoverable old image must shed inline bytes");
+    assert.ok(res.messages[3]!.text!.includes("[acp-pruned: aged image"), "shed image must carry recovery marker");
+    assert.ok(res.messages[3]!.text!.includes("m00004"), "shed image marker must cite canonical ref");
+    // Recent recoverable image stays intact
+    assert.equal(res.messages[7]!.imageBase64, bigB64, "recent image within keepRecentMediaTurns must stay intact");
+});
+
+test("AC-C2: anchoredSummary and selfCompactRubric config parsing, 3-level merge, and prompt injection switches", async () => {
+    const { resolveCompressPrompts } = await import("../src/compress-settings.js");
+
+    assert.equal(parseCompressSettings({ anchoredSummary: "yes" }), undefined);
+    assert.equal(parseCompressSettings({ selfCompactRubric: 1 }), undefined);
+
+    const g = parseCompressSettings({ anchoredSummary: true, selfCompactRubric: false })!;
+    const p = parseCompressSettings({ selfCompactRubric: true })!;
+    const m = parseCompressSettings({ anchoredSummary: false })!;
+    const merged = mergeCompress(g, p, m);
+    assert.equal(merged.anchoredSummary, false);
+    assert.equal(merged.selfCompactRubric, true);
+
+    const pNone = resolveCompressPrompts({
+        anchoredSummary: false,
+        selfCompactRubric: false,
+    });
+    assert.ok(!pNone.howToCompressRules.includes("ANCHORED SUMMARY STRUCTURE"));
+    assert.ok(!pNone.tier2DistillRules.includes("ANCHORED SUMMARY STRUCTURE"));
+    assert.ok(!pNone.compressPhilosophy.includes("Self-Compact Trigger Rubric"));
+
+    const pAnchored = resolveCompressPrompts({
+        anchoredSummary: true,
+        selfCompactRubric: false,
+    });
+    assert.ok(pAnchored.howToCompressRules.includes("ANCHORED SUMMARY STRUCTURE"));
+    assert.ok(pAnchored.tier2DistillRules.includes("ANCHORED SUMMARY STRUCTURE"));
+    assert.ok(!pAnchored.compressPhilosophy.includes("Self-Compact Trigger Rubric"));
+
+    const pBoth = resolveCompressPrompts({
+        anchoredSummary: true,
+        selfCompactRubric: true,
+    });
+    assert.ok(pBoth.howToCompressRules.includes("ANCHORED SUMMARY STRUCTURE"));
+    assert.ok(pBoth.compressPhilosophy.includes("Self-Compact Trigger Rubric"));
+});

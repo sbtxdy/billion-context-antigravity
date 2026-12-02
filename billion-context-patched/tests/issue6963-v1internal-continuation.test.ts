@@ -116,7 +116,7 @@ function makeUpstream(calls: Call[]): http.Server {
     });
 }
 
-function startProxy(upstreamPort: number): Promise<http.Server> {
+function startProxy(upstreamPort: number, extraCompress?: Record<string, unknown>): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     return startServer({
@@ -126,7 +126,7 @@ function startProxy(upstreamPort: number): Promise<http.Server> {
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { [MODEL]: { context: 10_000 } } } },
         modelContextLimit: 10_000,
         kernelConfig: defaultConfig(10_000),
-        compress: { injectTool: true, injectNudge: true },
+        compress: { injectTool: true, injectNudge: true, ...extraCompress },
         sessionHeader: "x-acp-session",
         log: false,
         debug: false,
@@ -473,6 +473,207 @@ test("#6963 F: continuation leg strips echoed <acp> tags while preserving though
         const visibleText = parts.filter((p) => p.thought !== true).map((p) => String(p.text ?? "")).join("");
         assert.ok(!visibleText.includes("<acp"), `echoed <acp> tag must be stripped, got: ${visibleText}`);
         assert.ok(visibleText.includes("verified!"), `visible prose preserved, got: ${visibleText}`);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 G (AC-P2): continuation leg intercepts proxy tool calls, strips continuationToken on Round 2, and preserves billing", async () => {
+    const { listSessions } = await import("../src/session.ts");
+    const calls: Call[] = [];
+    let reqIdx = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            calls.push({ path: req.url ?? "", raw });
+            reqIdx++;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (reqIdx === 1) {
+                // Leg 1: minting leg finishes with MAX_TOKENS
+                res.write(sse(envelope({
+                    candidates: [{ index: 0, content: { role: "model", parts: [{ text: "partial leg 1" }] }, finishReason: "MAX_TOKENS" }],
+                    usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 50, totalTokenCount: 170 },
+                })));
+                res.end();
+                return;
+            }
+            if (reqIdx === 2) {
+                // Leg 2 Round 1: model invokes proxy tool acp_status during continuation!
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{ functionCall: { id: "call_cont_status", name: "acp_status", args: {} } }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 130, candidatesTokenCount: 20, totalTokenCount: 150 },
+                })));
+                res.end();
+                return;
+            }
+            // Leg 2 Round 2: final prose answer after receiving acp_status tool result
+            res.write(sse(envelope({
+                candidates: [{
+                    index: 0,
+                    content: { role: "model", parts: [{ text: "continuation-tool-ok" }] },
+                    finishReason: "STOP",
+                }],
+                usageMetadata: { promptTokenCount: 180, candidatesTokenCount: 30, totalTokenCount: 210 },
+            })));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const convG = "7a1d8f40-6963-4000-8000-000000000007";
+    try {
+        // Leg 1
+        const leg1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convG, tools: true, requestId: `agent/${convG}/1` }));
+        assert.equal(leg1.status, 200);
+
+        // Leg 2 with continuationToken in generationConfig
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({
+                convId: convG,
+                tools: true,
+                maxOutputTokens: 8192,
+                requestId: `agent/${convG}/2`,
+                token: { location: "generationConfig", value: "tok-g-6963" },
+            }));
+        assert.equal(leg2.status, 200);
+        assert.equal(calls.length, 3, "Leg 1 + Leg 2 Round 1 (acp_status) + Leg 2 Round 2 (final answer)");
+        assert.ok(!leg2.text.includes("call_cont_status"), "proxy tool call must NOT leak to client on continuation leg");
+        assert.ok(leg2.text.includes("continuation-tool-ok"), "Round 2 final answer must reach client");
+
+        // Round 2 outbound request must have continuationToken STRIPPED and carry acp_status functionResponse
+        const envRound2 = JSON.parse(calls[2]!.raw) as Record<string, unknown>;
+        const innerRound2 = envRound2.request as Record<string, unknown>;
+        assert.equal(envRound2.continuationToken, undefined, "meta continuationToken must be stripped on Round 2");
+        assert.equal(innerRound2.continuationToken, undefined, "inner continuationToken must be stripped on Round 2");
+        assert.equal((innerRound2.generationConfig as Record<string, unknown>)?.continuationToken, undefined, "generationConfig continuationToken must be stripped on Round 2");
+        assert.ok(JSON.stringify(innerRound2.contents).includes("acp_status"), "Round 2 must include acp_status result");
+
+        // Session billing recorded on the real session
+        const sess = listSessions().find((s) => s.id.includes(convG));
+        assert.ok(sess, `expected session containing ${convG}`);
+        assert.ok(sess!.stats.inputTokens >= 180, `continuation leg must record usage billing, got ${sess!.stats.inputTokens}`);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 H (AC-P3): client abort mid-request does NOT arm failure shrink or drop pending retrievals", async () => {
+    const { listSessions } = await import("../src/session.ts");
+    const convH = "7a1d8f40-6963-4000-8000-000000000008";
+    let reqCount = 0;
+    const upstream = http.createServer((_req, res) => {
+        reqCount++;
+        if (reqCount === 1) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(sse(envelope(gcr("turn 1 ok"))));
+            res.end();
+            return;
+        }
+        // Turn 2: hold connection open long enough for client to abort before response headers
+        const timer = setTimeout(() => {
+            if (!res.writableEnded) {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(sse(envelope(gcr("late"))));
+                res.end();
+            }
+        }, 1200);
+        res.on("close", () => clearTimeout(timer));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort, { ccr: { enabled: true } });
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        // Turn 1 creates the real session
+        const t1 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convH, tools: true, requestId: `agent/${convH}/1` }),
+        );
+        assert.equal(t1.status, 200);
+        const sess = listSessions().find((s) => s.id.includes(convH));
+        assert.ok(sess, `expected real session for ${convH}`);
+        assert.equal(sess!.stats.lastInputTokensSource, "usage", "Turn 1 established real usage baseline");
+        const baselineTokens = sess!.stats.lastInputTokens;
+        sess!.pendingRetrievals.push({
+            ref: "m00001",
+            injection: { id: "ret_1", role: "user", contentType: "text", text: "important retrieved payload" },
+            queuedAt: Date.now(),
+            tokens: 10,
+            chars: 28,
+            ccr: true,
+        });
+
+        const ac = new AbortController();
+        setTimeout(() => ac.abort(), 80);
+        await assert.rejects(
+            fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1internal:streamGenerateContent?alt=sse`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(v1Request({ convId: convH, tools: true, requestId: `agent/${convH}/2` })),
+                signal: ac.signal,
+            }),
+        );
+        // Allow server close/catch handler to settle
+        await new Promise((r) => setTimeout(r, 150));
+
+        assert.equal(sess!.stats.lastInputTokensSource, "usage", "client abort must NEVER overwrite usage baseline with failure-arm");
+        assert.equal(sess!.stats.lastInputTokens, baselineTokens, "client abort must NEVER inflate lastInputTokens");
+        assert.equal(sess!.pendingRetrievals.length, 1, "client abort must NOT drop pending retrievals");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 I (AC-P4): v1internal overflow 400 learns unwrapped model ceiling without changing normal trigger ratio", async () => {
+    const { listSessions } = await import("../src/session.ts");
+    const convI = "7a1d8f40-6963-4000-8000-000000000009";
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+            error: {
+                code: 400,
+                message: "The input token count (12000) exceeds the maximum number of tokens allowed (10000).",
+                status: "INVALID_ARGUMENT",
+            },
+        }));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const res = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convI, tools: true, requestId: `agent/${convI}/1` }),
+        );
+        assert.equal(res.status, 400);
+        const sess = listSessions().find((s) => s.id.includes(convI));
+        assert.ok(sess, `expected real session for ${convI}`);
+        assert.equal(sess!.stats.lastInputTokensSource, "overflow-arm", "overflow 400 must arm overflow-arm");
+        assert.equal(sess!.stats.overflowArmTokens, 10_000, "overflow 400 must record upstream-stated window");
+        assert.equal(sess!.stats.lastInputTokensModel, MODEL, "overflow 400 must record unwrapped v1internal model");
     } finally {
         proxy.close(); upstream.close();
     }

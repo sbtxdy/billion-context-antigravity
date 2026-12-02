@@ -427,3 +427,136 @@ test("parseCompressSettings validates ingestClean.redactSecrets and compressAudi
     assert.equal(s.redactedCount, 1);
     assert.equal(s.summary, "Yesterday (2026-11-30) used [REDACTED:aws_access_key:…MPLE]");
 });
+
+test("AC-H2: url_password redaction stays inside authority and never corrupts port+@ path URLs", () => {
+    const safeUrls = [
+        "http://localhost:5173/src/@components/App.tsx",
+        "http://localhost:3000/api/users/alice@example.com",
+        "https://cdn.example.com:8443/assets/icon@2x.png",
+        "http://127.0.0.1:8787/__bili/sessions?user=alice@example.com#section@1",
+        "ws://localhost:9229/devtools/@inspector",
+    ].join("\n");
+    const safeRes = redactSecretsInText(safeUrls);
+    assert.equal(safeRes.changed, false, `must not redact normal port+@ URLs, got: ${safeRes.text}`);
+    assert.equal(safeRes.redactedCount, 0);
+    assert.equal(safeRes.text, safeUrls);
+
+    const secretUrls = [
+        "postgres://appuser:SuperSecret987@db.internal:5432/app",
+        "https://svc:RealToken123456@api.example.com:8443/v1/@me",
+        "redis://user:MyRedisPass999@127.0.0.1:6379/0",
+    ].join("\n");
+    const secRes = redactSecretsInText(secretUrls);
+    assert.equal(secRes.changed, true);
+    assert.equal(secRes.redactedCount, 3);
+    assert.ok(secRes.text.includes("postgres://appuser:[REDACTED:url_password]@db.internal:5432/app"));
+    assert.ok(secRes.text.includes("https://svc:[REDACTED:url_password]@api.example.com:8443/v1/@me"));
+    assert.ok(secRes.text.includes("redis://user:[REDACTED:url_password]@127.0.0.1:6379/0"));
+    assert.ok(!secRes.text.includes("SuperSecret987"));
+    assert.ok(!secRes.text.includes("RealToken123456"));
+    assert.ok(!secRes.text.includes("MyRedisPass999"));
+});
+
+test("AC-H3: Chinese relative date grounding guards compound technical words and multi-digit counts", () => {
+    const compounds = "检查版本周期、当前天数、线上周期、以上月份、107天前历史和3.5天前均值。";
+    const cRes = groundRelativeDates(compounds, "2026-12-02");
+    assert.equal(cRes.changed, false, `must not corrupt Chinese compounds, got: ${cRes.text}`);
+    assert.equal(cRes.groundedCount, 0);
+    assert.equal(cRes.text, compounds);
+
+    const genuine = "前天复现过，昨天修完，上周发布，本周完成，下周上线，上个月回滚，7天前部署，14天前提交。";
+    const gRes = groundRelativeDates(genuine, "2026-12-02");
+    assert.equal(gRes.changed, true);
+    assert.ok(gRes.text.includes("前天 (2026-11-30)"));
+    assert.ok(gRes.text.includes("昨天 (2026-12-01)"));
+    assert.ok(gRes.text.includes("上周 (2026-11-23..2026-11-29)"));
+    assert.ok(gRes.text.includes("本周 (2026-11-30..2026-12-06)"));
+    assert.ok(gRes.text.includes("下周 (2026-12-07..2026-12-13)"));
+    assert.ok(gRes.text.includes("上个月 (2026-11)"));
+    assert.ok(gRes.text.includes("7天前 (2026-11-25)"));
+    assert.ok(gRes.text.includes("14天前 (2026-11-18)"));
+    assert.equal(groundRelativeDates(gRes.text, "2026-12-02").changed, false);
+});
+
+test("AC-H4: enabling ingestClean mid-session protects already-sent history via knownRefsBefore", async () => {
+    const { prepareGoogle } = await import("../src/server/prepare-google.ts");
+    const { loadOptions } = await import("../src/config.ts");
+    const { resolvePrompts } = await import("acp-kernel");
+
+    const baseOpts = loadOptions({});
+    const core = createCore();
+    const prompts = resolvePrompts(undefined);
+    const surface = {};
+    const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+    const oldSecret = `OLD_AWS=${"AKIA" + "IOSFODNN7EXAMPLE"}`;
+    const newSecret = `NEW_AWS=${"AKIA" + "IOSFODNN7EXAMPL2"}`;
+    const req1 = {
+        contents: [
+            { role: "user", parts: [{ text: "turn 1" }] },
+            { role: "model", parts: [{ functionCall: { id: "c1", name: "bash", args: { cmd: "env" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c1", name: "bash", response: { output: oldSecret } } }] },
+        ],
+        tools: [{ functionDeclarations: [{ name: "bash", description: "run" }] }],
+    };
+    const sid = `mid-ingest-${Math.random().toString(36).slice(2)}`;
+    const session = getSession(sid);
+
+    // Turn 1: ingestClean disabled -> oldSecret enters session.state.messageRefs as already-sent
+    const cfgOff = applyCompressSettings(defaultConfig(200_000), 200_000, {
+        ingestClean: { enabled: false },
+        ccr: { enabled: false },
+    }) as Config;
+    const p1 = await prepareGoogle(
+        structuredClone(req1),
+        baseOpts,
+        core,
+        cfgOff,
+        prompts,
+        surface,
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-argon-high",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+    assert.ok(JSON.stringify(p1.body).includes(oldSecret), "turn 1 sends raw oldSecret");
+
+    // Turn 2: enable ingestClean + redactSecrets mid-session, append new tool output
+    const req2 = {
+        ...structuredClone(req1),
+        contents: [
+            ...structuredClone(req1.contents),
+            { role: "model", parts: [{ functionCall: { id: "c2", name: "bash", args: { cmd: "env2" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c2", name: "bash", response: { output: newSecret } } }] },
+        ],
+    };
+    const cfgOn = applyCompressSettings(defaultConfig(200_000), 200_000, {
+        ingestClean: { enabled: true, redactSecrets: true },
+        ccr: { enabled: false },
+    }) as Config;
+    const p2 = await prepareGoogle(
+        req2,
+        baseOpts,
+        core,
+        cfgOn,
+        prompts,
+        surface,
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-argon-high",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+    const sent2 = JSON.stringify(p2.body);
+    assert.ok(sent2.includes(oldSecret), "already-sent Turn 1 message must NOT be retroactively rewritten (preserves Prompt Cache)");
+    assert.ok(!sent2.includes("IOSFODNN7EXAMPL2"), "newly arrived Turn 2 tool result must be redacted");
+    assert.ok(sent2.includes("[REDACTED:aws_access_key:…MPL2]"), "Turn 2 redaction marker must be present");
+});

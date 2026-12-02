@@ -41,7 +41,7 @@ import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../k
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
-import { promptInputTotal, type WireProtocol } from "../util.js";
+import { inspectContextOverflow, promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
@@ -1502,6 +1502,7 @@ export async function* runCompressLoop(
             // philosophy systemPrompt is transient (passed fresh to buildRequest,
             // never in coreMessages), and hideConsumedCompressCalls runs each
             // round so consumed compress records cannot re-prime the model.
+            const idSuffixByResult = new Map<(typeof proxyResults)[number], string>();
             if (proxyResults.length > 0) {
                 // #539/#5495: whether a thinking block NEEDS a signature to be
                 // replayed is upstream evidence, not protocol. Real Claude signs
@@ -1608,58 +1609,96 @@ export async function* runCompressLoop(
                     ctx.protocol === "google"
                         ? proxyResults.find((p) => typeof p.signature === "string" && p.signature.length > 0)?.signature
                         : undefined;
-                for (const pr of proxyResults) {
-                    if (functionCallIds.has(pr.callId)) {
-                        const sig = pr.signature || roundProxySignature;
-                        coreMessages.push({
-                            id: `acp_loop_r${round}_asst_tc_${pr.callId}`,
-                            role: "assistant",
-                            contentType: "tool-call",
+                // Group all proxy tool calls of this round into one contiguous
+                // assistant run followed by one contiguous tool-result run so
+                // multi-tool rounds never split into separate model turns (which
+                // breaks Vertex Claude thinking / Google role alternation) and
+                // synthesize unique ids when callId is empty or duplicated.
+                const fnResults = proxyResults.filter((pr) => functionCallIds.has(pr.callId));
+                const markerResults = proxyResults.filter((pr) => !functionCallIds.has(pr.callId));
+                const usedSuffixes = new Set<string>();
+                const usedCallIds = new Set<string>();
+                const hasAnyNonEmptyId = fnResults.some((pr) => typeof pr.callId === "string" && pr.callId.length > 0);
+                const normalizedFnResults = fnResults.map((pr, idx) => {
+                    const rawId = typeof pr.callId === "string" ? pr.callId : "";
+                    let idSuffix = rawId || `noid_${idx}`;
+                    if (usedSuffixes.has(idSuffix)) idSuffix = `${idSuffix}_${idx}`;
+                    usedSuffixes.add(idSuffix);
+                    idSuffixByResult.set(pr, idSuffix);
+                    let effectiveCallId: string;
+                    if (ctx.protocol === "google" && !rawId && !hasAnyNonEmptyId) {
+                        // Preserve id-less Gemini functionCall parts byte-for-byte (never invent a wire id on signed id-less calls).
+                        effectiveCallId = "";
+                    } else if (rawId && !usedCallIds.has(rawId)) {
+                        effectiveCallId = rawId;
+                    } else {
+                        effectiveCallId = `acp_call_r${round}_${idx}`;
+                    }
+                    if (effectiveCallId) usedCallIds.add(effectiveCallId);
+                    return { pr, idSuffix, effectiveCallId };
+                });
+                for (let i = 0; i < normalizedFnResults.length; i++) {
+                    const { pr, idSuffix, effectiveCallId } = normalizedFnResults[i]!;
+                    const sig = i === 0 ? (pr.signature || roundProxySignature) : pr.signature;
+                    coreMessages.push({
+                        id: `acp_loop_r${round}_asst_tc_${idSuffix}`,
+                        role: "assistant",
+                        contentType: "tool-call",
+                        toolName: pr.name,
+                        toolCallId: effectiveCallId,
+                        // #3661: guaranteed-valid-JSON replay (see wireArguments); raw model bytes stay in pr.arguments for #156 signatures.
+                        text: pr.wireArguments,
+                        ...(ctx.protocol === "google" && sig ? { googleThoughtSignature: sig } : {}),
+                    });
+                }
+                const imageCarriers: BiliMessage[] = [];
+                for (const { pr, idSuffix, effectiveCallId } of normalizedFnResults) {
+                    const toolResultMsg: CoreMessage = {
+                        id: `acp_loop_r${round}_tool_${idSuffix}`,
+                        role: "tool",
+                        contentType: "tool-result",
+                        toolName: pr.name,
+                        toolCallId: effectiveCallId,
+                        text: pr.result,
+                    };
+                    coreMessages.push(toolResultMsg);
+                    // #2701: on a threads turn this tool_result is the ONLY
+                    // model-visible record of the proxy execution that must
+                    // ride the server-side thread (the assistant tool_use it
+                    // answers already lives there in r_k).
+                    if (threadContinue) threadDelta.push(toolResultMsg);
+                    // #3400: the original image rides an ephemeral user
+                    // message right after its ack. toolName marks it so the
+                    // egress rescale pass exempts it structurally (the loop
+                    // guard — without this, reading an original would just
+                    // get it shrunk again, #3266's cycle). Ephemeral like
+                    // every acp_loop_* record: never persisted, never seen
+                    // by the client (#1548).
+                    if (pr.image) {
+                        const dataUrl = `data:${pr.image.mediaType};base64,${pr.image.base64}`;
+                        const carrierMsg: BiliMessage = {
+                            id: `acp_loop_r${round}_img_${idSuffix}`,
+                            role: "user",
+                            contentType: "text",
+                            text: "[bili] 原图已读取,完整分辨率的原始图片如下。",
                             toolName: pr.name,
-                            toolCallId: pr.callId,
-                            // #3661: guaranteed-valid-JSON replay (see wireArguments); raw model bytes stay in pr.arguments for #156 signatures.
-                            text: pr.wireArguments,
-                            ...(ctx.protocol === "google" && sig ? { googleThoughtSignature: sig } : {}),
-                        });
-                        const toolResultMsg: CoreMessage = {
-                            id: `acp_loop_r${round}_tool_${pr.callId}`,
-                            role: "tool",
-                            contentType: "tool-result",
-                            toolName: pr.name,
-                            toolCallId: pr.callId,
-                            text: pr.result,
+                            imageBase64: pr.image.base64,
+                            imageMediaType: pr.image.mediaType,
+                            rawResponsesItem: { type: "message", role: "user", content: [{ type: "input_text", text: "[bili] 原图已读取,完整分辨率的原始图片如下。" }, { type: "input_image", image_url: dataUrl }] },
                         };
-                        coreMessages.push(toolResultMsg);
-                        // #2701: on a threads turn this tool_result is the ONLY
-                        // model-visible record of the proxy execution that must
-                        // ride the server-side thread (the assistant tool_use it
-                        // answers already lives there in r_k).
-                        if (threadContinue) threadDelta.push(toolResultMsg);
-                        // #3400: the original image rides an ephemeral user
-                        // message right after its ack. toolName marks it so the
-                        // egress rescale pass exempts it structurally (the loop
-                        // guard — without this, reading an original would just
-                        // get it shrunk again, #3266's cycle). Ephemeral like
-                        // every acp_loop_* record: never persisted, never seen
-                        // by the client (#1548).
-                        if (pr.image) {
-                            const dataUrl = `data:${pr.image.mediaType};base64,${pr.image.base64}`;
-                            const carrierMsg: BiliMessage = {
-                                id: `acp_loop_r${round}_img_${pr.callId}`,
-                                role: "user",
-                                contentType: "text",
-                                text: "[bili] 原图已读取,完整分辨率的原始图片如下。",
-                                toolName: pr.name,
-                                imageBase64: pr.image.base64,
-                                imageMediaType: pr.image.mediaType,
-                                rawResponsesItem: { type: "message", role: "user", content: [{ type: "input_text", text: "[bili] 原图已读取,完整分辨率的原始图片如下。" }, { type: "input_image", image_url: dataUrl }] },
-                            };
-                            coreMessages.push(carrierMsg);
-                            if (threadContinue) threadDelta.push(carrierMsg);
-                        }
-                    } else if (ctx.visibilityMarkers !== false) {
+                        imageCarriers.push(carrierMsg);
+                    }
+                }
+                for (const carrierMsg of imageCarriers) {
+                    coreMessages.push(carrierMsg);
+                    if (threadContinue) threadDelta.push(carrierMsg);
+                }
+                if (ctx.visibilityMarkers !== false) {
+                    for (let idx = 0; idx < markerResults.length; idx++) {
+                        const pr = markerResults[idx]!;
+                        const idSuffix = pr.callId || `noid_${idx}`;
                         coreMessages.push({
-                            id: `acp_loop_r${round}_marker_${pr.callId}`,
+                            id: `acp_loop_r${round}_marker_${idSuffix}`,
                             role: "system",
                             contentType: "text",
                             text: buildVisibilityMarker(pr.name, pr.result),
@@ -1897,8 +1936,9 @@ export async function* runCompressLoop(
                 // re-request path below.
                 const dropIds = new Set<string>();
                 for (const pr of failedMutating) {
-                    dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
-                    dropIds.add(`acp_loop_r${round}_tool_${pr.callId}`);
+                    const idSuffix = idSuffixByResult.get(pr) ?? pr.callId;
+                    dropIds.add(`acp_loop_r${round}_asst_tc_${idSuffix}`);
+                    dropIds.add(`acp_loop_r${round}_tool_${idSuffix}`);
                 }
                 let kept = 0;
                 coreMessages.forEach((message) => {
@@ -1962,6 +2002,7 @@ export async function* runCompressLoop(
                         degradedRetried ||
                         isThinkingModifiedError(e) ||
                         isReasoningRequiredError(e) ||
+                        inspectContextOverflow(e.status, e.body).isOverflow ||
                         (ctx.protocol !== "anthropic" && ctx.protocol !== "google") ||
                         !coreMessages.some(isLoopThinking)
                     ) {

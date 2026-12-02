@@ -354,7 +354,7 @@ export async function prepareGoogle(
             const cleanRes = applyLiveZoneIngestClean(egressMessages, {
                 config: resolvedCfg.ingestClean,
                 ledger: prevLedger,
-                alreadySentIds: new Set(prevLedger.seenIds),
+                alreadySentIds: knownRefsBefore,
             });
             egressMessages = cleanRes.messages;
             session.metadata.ingestClean = cleanRes.ledger;
@@ -512,6 +512,9 @@ export async function prepareGoogle(
                             role: "user",
                             contentType: "text",
                             text,
+                            ...(typeof inj.toolName === "string" && inj.toolName.length > 0
+                                ? { toolName: inj.toolName }
+                                : {}),
                             ...(imgData !== undefined
                                 ? {
                                       imageBase64: imgData,

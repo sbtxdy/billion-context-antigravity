@@ -7,6 +7,7 @@ import {
     classifyKind,
     countLinesFast,
     defaultCountTokens,
+    detectErrorToolResult,
     extractCommand,
     isStoredPlaceholderText,
     matchToolPattern,
@@ -264,13 +265,17 @@ const PROTECTED_PATH_KEYS_LOWER = new Set(PATH_ARG_KEYS.map((k) => k.toLowerCase
 const START_LINE_KEYS = ["startLine", "StartLine", "start_line", "offset", "fromLine", "line_start"] as const;
 const END_LINE_KEYS = ["endLine", "EndLine", "end_line", "toLine", "line_end"] as const;
 const LIMIT_LINE_KEYS = ["limit", "Limit", "numLines", "line_count"] as const;
+const BYTE_OFFSET_KEYS = ["byteOffset", "ByteOffset", "byte_offset"] as const;
 
 const DEDUP_READ_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
 const MAX_COMMITTED_ENTRIES = 4000;
 
-const ERROR_TEXT_RE =
-    /\b(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|ENOENT|EPERM|EACCES|EISDIR|ENOTDIR|EEXIST|ETIMEDOUT|ECONNREFUSED|Exception)\b|(?:\b(?:failed|failure)\b)|(?:"exit_code"\s*:\s*[1-9]\d*)|(?:"exitCode"\s*:\s*[1-9]\d*)|(?:exit\s+code[:\s]+[1-9]\d*)|(?:Target not found)|(?:not found in file)|(?:No match found)|(?:Permission denied)|(?:"is_?error"\s*:\s*true)/i;
+// Tightened fallback error patterns for edit/file-mutation tools whose failure
+// messages do not start with standard "Error:" prefixes (only scanned on
+// non-read tools to prevent false positives on source code or "0 failed" logs).
+const EDIT_TOOL_ERROR_RE =
+    /(?:^|\n)\s*(?:Target not found\b|No match found\b|Permission denied\b|[^\n]*\bnot found in file\b)/i;
 
 function hasOwn(obj: object, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(obj, key);
@@ -759,7 +764,7 @@ function extractCallsFromMessage(m: BiliMessage, messageIndex: number): Extracte
     return calls;
 }
 
-function isToolResultError(m: BiliMessage, text: string): boolean {
+function isToolResultError(m: BiliMessage, text: string, toolName?: string): boolean {
     if (m.toolIsError === true) return true;
     const rawIsError = (m as unknown as PlainRecord).isError;
     if (rawIsError === true) return true;
@@ -775,8 +780,12 @@ function isToolResultError(m: BiliMessage, text: string): boolean {
             }
         }
     }
+    if (detectErrorToolResult(text, toolName).isError) return true;
+    if (toolName && READ_FILE_TOOL_BASENAMES.has(toolBasename(toolName))) {
+        return false;
+    }
     const head = text.slice(0, ERROR_SCAN_HEAD_CHARS);
-    return ERROR_TEXT_RE.test(head);
+    return EDIT_TOOL_ERROR_RE.test(head);
 }
 
 function effectiveToolResultName(m: BiliMessage): string | undefined {
@@ -818,13 +827,14 @@ function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
             calls.push(...extractCallsFromMessage(m, i));
         } else if (m.role === "tool" || m.contentType === "tool-result") {
             const text = readMessageText(m);
+            const toolName = effectiveToolResultName(m);
             results.push({
                 messageIndex: i,
                 message: m,
-                toolName: effectiveToolResultName(m),
+                toolName,
                 toolCallId: effectiveToolResultCallId(m),
                 text,
-                isError: isToolResultError(m, text),
+                isError: isToolResultError(m, text, toolName),
             });
         }
     }
@@ -916,6 +926,7 @@ function extractFiniteInt(args: PlainRecord, keys: readonly string[]): number | 
 interface LineRange {
     start: number | null;
     end: number | null;
+    byteOffset: number | null;
     label: string;
 }
 
@@ -923,6 +934,8 @@ function extractLineRange(args: PlainRecord): LineRange {
     const startRaw = extractFiniteInt(args, START_LINE_KEYS);
     const endRaw = extractFiniteInt(args, END_LINE_KEYS);
     const limitRaw = extractFiniteInt(args, LIMIT_LINE_KEYS);
+    const byteOffsetRaw = extractFiniteInt(args, BYTE_OFFSET_KEYS);
+    const byteOffset = byteOffsetRaw !== undefined && byteOffsetRaw > 0 ? byteOffsetRaw : null;
 
     let start: number | null = startRaw !== undefined ? startRaw : null;
     let end: number | null = endRaw !== undefined ? endRaw : null;
@@ -945,10 +958,18 @@ function extractLineRange(args: PlainRecord): LineRange {
     } else if (end !== null) {
         label = ` (L1-L${end})`;
     }
-    return { start, end, label };
+    if (byteOffset !== null) {
+        label += ` @byte=${byteOffset}`;
+    }
+    return { start, end, byteOffset, label };
 }
 
 function rangeSubsumes(newer: LineRange, older: LineRange): boolean {
+    // Different ByteOffset pages cover disjoint byte slices of a large file and
+    // must never supersede one another (e.g. read_file L1-L800 + ByteOffset=46080).
+    if ((newer.byteOffset ?? 0) !== (older.byteOffset ?? 0)) {
+        return false;
+    }
     const newStart = newer.start ?? 0;
     const newEnd = newer.end ?? Number.POSITIVE_INFINITY;
     const oldStart = older.start ?? 0;
@@ -1373,7 +1394,7 @@ function scanBatchPruneCandidates(
             if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
             const text = readMessageText(msg);
             if (!isArchivableToolResultText(text)) continue;
-            if (isToolResultError(msg, text)) continue;
+            if (isToolResultError(msg, text, toolName)) continue;
             const tokens = countTokens(text);
             if (tokens < cfg.idleMinToolTokens) continue;
             const ref = opts.refByRawId[msg.id];
@@ -1929,7 +1950,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     if (!isArchivableToolResultText(text)) continue;
                     if (countTokens(text) < cfg.snipMinToolTokens) continue;
                     if (!isValidArchiveRef(opts.refByRawId[m.id])) continue;
-                    if (isToolResultError(m, text)) passB.push(i);
+                    if (isToolResultError(m, text, toolName)) passB.push(i);
                     else passA.push(i);
                 }
 

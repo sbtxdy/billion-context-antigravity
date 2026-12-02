@@ -394,7 +394,22 @@ export type Session = {
          *  pipeline would mutate the body and upstream 400s the leg ("does
          *  not match the continuation token"). Latest-wins, in-memory only —
          *  a restart lapses to the pre-fix pipeline behavior (cache miss). */
-        v1ContinuationReplay?: { body: string; at: number };
+        v1ContinuationReplay?: {
+            body: string;
+            at: number;
+            compressInjected?: boolean;
+            processedMessages?: CoreMessage[];
+            originalMessages?: CoreMessage[];
+            judgeBaseline?: readonly CoreMessage[];
+            google?: { system?: string; model?: string; systemParts?: string[] };
+            prompts?: unknown;
+            surface?: unknown;
+            mcpDialectNote?: boolean;
+            renderTags?: "text-only" | "none";
+            systemNotes?: string[];
+            dropReasoning?: (msgs: CoreMessage[]) => CoreMessage[];
+            attachedTailMessages?: CoreMessage[];
+        };
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */

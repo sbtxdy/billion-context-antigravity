@@ -39,7 +39,7 @@ import { adoptContentStore, ccrEnabled, ccrLoopConfig, commitRetrievalNotes, com
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
-import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { stripV1ContinuationTokens, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds } from "../upstream-alerts.js";
@@ -424,7 +424,24 @@ async function forwardCaptured(
         const s = prepared;
         if (s === null) return;
         const t = s.session.transient ??= {};
-        t.v1ContinuationReplay = { body: innerJson, at: Date.now() };
+        const prev = t.v1ContinuationReplay;
+        const hasMsgs = s.processedMessages.length > 0 || s.originalMessages.length > 0;
+        t.v1ContinuationReplay = {
+            body: innerJson,
+            at: Date.now(),
+            compressInjected: hasMsgs ? s.compressInjected : (s.compressInjected || prev?.compressInjected || false),
+            processedMessages: s.processedMessages.length > 0 ? s.processedMessages : prev?.processedMessages,
+            originalMessages: s.originalMessages.length > 0 ? s.originalMessages : prev?.originalMessages,
+            judgeBaseline: s.judgeBaseline ?? prev?.judgeBaseline,
+            google: s.google ?? prev?.google,
+            prompts: s.prompts ?? prev?.prompts,
+            surface: s.surface ?? prev?.surface,
+            mcpDialectNote: s.mcpDialectNote ?? prev?.mcpDialectNote,
+            renderTags: s.renderTags ?? prev?.renderTags,
+            systemNotes: s.systemNotes ?? prev?.systemNotes,
+            dropReasoning: s.dropReasoning ?? prev?.dropReasoning,
+            attachedTailMessages: s.attachedTailMessages ?? prev?.attachedTailMessages,
+        };
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
         if (!v1Active || typeof b !== "string") return b;
@@ -507,8 +524,14 @@ async function forwardCaptured(
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
             if (v1Active) {
-                noteV1EgressInner(JSON.stringify(out));
-                out = wrapV1Internal(out, v1Meta);
+                if (prepared?.continuationReplay) {
+                    const stripped = stripV1ContinuationTokens(out, v1Meta);
+                    noteV1EgressInner(JSON.stringify(stripped.inner));
+                    out = wrapV1Internal(stripped.inner, stripped.meta);
+                } else {
+                    noteV1EgressInner(JSON.stringify(out));
+                    out = wrapV1Internal(out, v1Meta);
+                }
             }
             return out;
         }
@@ -789,6 +812,7 @@ async function forwardCaptured(
     // keeps reading upstream and holds the per-session lock. Also passed to
     // the rewriter loop below so fetch and loop stop together.
     const clientAbort = new AbortController();
+    let clientDisconnected = false;
     registerRequestAbort(res, clientAbort);
     if (clientAbort.signal.aborted) return;
     res.on("close", () => {
@@ -799,6 +823,7 @@ async function forwardCaptured(
             const ageMs = Date.now() - forwardStartedAt;
             const clientBytes = res.socket?.bytesWritten ?? 0;
             log("info", `[${prepared?.session.id ?? "passthrough"}] client disconnected mid-stream after ${ageMs}ms (${clientBytes} bytes written to client)`);
+            clientDisconnected = true;
             clientAbort.abort();
             if (prepared?.session) noteClientAbort(prepared.session);
         }
@@ -861,44 +886,33 @@ async function forwardCaptured(
         // it is extracted from sentParsed (the complete object), never from the capped body head, so a
         // trailing-field flip is seen even when the body exceeds SEAM_BODY_CAP.
         noteForwardedBody(prepared.session, sentBody, Array.isArray(sentArr) ? (sentArr as unknown[]).length : null, credentialFingerprint(headers), generationParamFp(sentParsed), sentParsed);
-        // #3023: the client's own resent view — the protocol conversion of the
-        // inbound bytes BEFORE processTurn folded/replaced anything, captured
-        // with the exact same pairing semantics so detectSeam can attribute a
-        // mid-history break to the client (host plugin insert / paste hoisting)
-        // instead of blaming the rebuild.
-        noteInboundMessages(prepared.session, prepared.originalMessages);
-        // #3938 (PR-A): judge the exact outbound bytes at the universal main-lane
-        // send chokepoint — the same string just paired, AFTER compat-role /
-        // steering / chain-stamp / shed rewrites, so I1/I2 see the wire truth.
-        // Advisory; never blocks. Replaces the pre-send hook (handle.ts) which
-        // judged a pre-rewrite snapshot.
-        // #4241: on a snapshot-render turn the outbound prefix is server-rendered
-        // (transcript rows + summary carriers), not the raw inbound bytes — the
-        // judge must exempt that region and validate only the client tail. The
-        // boundary was recorded by prepare's maybeSnapshotView on the same session.
-        const renderTailStart = typeof prepared.session.metadata["snapshotRenderTailStart"] === "number"
-            ? (prepared.session.metadata["snapshotRenderTailStart"] as number)
-            : undefined;
-        // #564/#2627: keep the proven marker indexes with the body just noted, so a
-        // compress-loop round re-sending these markers judges them as bili's own.
-        const sanctionedRewrittenIds = activeSanctionedRewriteIds(prepared.session.metadata);
-        const sanctionedTailTexts =
-            prepared.sanctionedTailTexts && prepared.sanctionedTailTexts.length > 0
-                ? new Set(prepared.sanctionedTailTexts.map((t) => t.trim()).filter(Boolean))
+        // Continuation replays carry the byte-identical leg-1 input; skip
+        // overwriting inbound capture or re-running the invariant judge so we
+        // never clobber leg-1 forensics or trigger false cache-seam alerts.
+        if (!prepared.continuationReplay) {
+            noteInboundMessages(prepared.session, prepared.originalMessages);
+            const renderTailStart = typeof prepared.session.metadata["snapshotRenderTailStart"] === "number"
+                ? (prepared.session.metadata["snapshotRenderTailStart"] as number)
                 : undefined;
-        const ownedSeparatorCores = maybeRunInvariantJudge({
-            parsed: sentParsed,
-            originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
-            body: sentBody,
-            protocol: prepared.protocol,
-            sessionId: prepared.session.id,
-            ...(renderTailStart !== undefined ? { renderTailStart } : {}),
-            coveredIds: activeBlockCoveredIds(prepared.session.state),
-            ...(sanctionedRewrittenIds ? { sanctionedRewrittenIds } : {}),
-            ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
-        });
-        const sentSlot = lastForwardedBody(prepared.session);
-        if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
+            const sanctionedRewrittenIds = activeSanctionedRewriteIds(prepared.session.metadata);
+            const sanctionedTailTexts =
+                prepared.sanctionedTailTexts && prepared.sanctionedTailTexts.length > 0
+                    ? new Set(prepared.sanctionedTailTexts.map((t) => t.trim()).filter(Boolean))
+                    : undefined;
+            const ownedSeparatorCores = maybeRunInvariantJudge({
+                parsed: sentParsed,
+                originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
+                body: sentBody,
+                protocol: prepared.protocol,
+                sessionId: prepared.session.id,
+                ...(renderTailStart !== undefined ? { renderTailStart } : {}),
+                coveredIds: activeBlockCoveredIds(prepared.session.state),
+                ...(sanctionedRewrittenIds ? { sanctionedRewrittenIds } : {}),
+                ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
+            });
+            const sentSlot = lastForwardedBody(prepared.session);
+            if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
+        }
     }
     // #3148: round-level breaker — while the endpoint is provably dead, fail
     // fast WITHOUT contacting it instead of burning another full cold send +
@@ -948,6 +962,17 @@ async function forwardCaptured(
         clearUpstreamAlertsForHost(upstreamUrl);
         recordUpstreamCircuitSuccess(upstreamUrl);
     } catch (error) {
+        if (clientDisconnected) {
+            log("info", `[${prepared?.session.id ?? "passthrough"}] upstream request aborted by client disconnect — skipping failure shrink, circuit penalty, and retrieval drop`);
+            return;
+        }
+        if (clientAbort.signal.aborted) {
+            // Server-side idle watchdog already answered 504 and aborted fetch;
+            // record circuit failure without double-writing or mislabeling as user cancel.
+            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
+            recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
+            return;
+        }
         recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
         recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
         const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
@@ -969,9 +994,17 @@ async function forwardCaptured(
         try {
             rawBody = typeof prepared!.body === "string" ? prepared!.body : prepared!.body.toString("utf8");
             const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
-            reqModel = typeof parsedBody.model === "string" ? parsedBody.model : undefined;
+            reqModel = typeof parsedBody.model === "string" && parsedBody.model !== "" ? parsedBody.model : undefined;
         } catch {
             reqModel = undefined;
+        }
+        if (!reqModel) {
+            reqModel =
+                typeof prepared!.model === "string" && prepared!.model !== ""
+                    ? prepared!.model
+                    : typeof prepared!.google?.model === "string" && prepared!.google.model !== ""
+                      ? prepared!.google.model
+                      : undefined;
         }
         if (info.window) {
             // Arm the emergency shrink at EXACTLY the stated window: the

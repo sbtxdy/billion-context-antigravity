@@ -430,13 +430,33 @@ export function snapshotRetrievalNotes(session: Session): DropNote[] {
     return (v as DropNote[]).map((n) => ({ ...n, id: typeof n.id === "string" ? n.id : "" }));
 }
 
+const CANONICAL_CCR_REF_RE = /^m\d{5,}$/;
+
 /** Render buffered drop notes into ONE model-facing correction (pure — does
  *  not consume them). Returns null when nothing is pending. Rides as an
  *  ephemeral trailing user message (same channel as nudges). */
 export function renderRetrievalNotes(notes: DropNote[]): string | null {
     if (notes.length === 0) return null;
-    const lines = notes.map((n) => `${n.refs.join(", ")}: ${n.reason}`).join("; ");
-    return `[billion-context] Earlier acp_retrieve result(s) were NOT delivered, so their acks are stale and you do NOT have that content: ${lines}. Re-issue acp_retrieve for any ref above to fetch it.`;
+    const ccrParts: string[] = [];
+    const deferredParts: string[] = [];
+    for (const n of notes) {
+        const ccrRefs = n.refs.filter((r) => CANONICAL_CCR_REF_RE.test(r));
+        const synthRefs = n.refs.filter((r) => !CANONICAL_CCR_REF_RE.test(r));
+        if (ccrRefs.length > 0) ccrParts.push(`${ccrRefs.join(", ")}: ${n.reason}`);
+        if (synthRefs.length > 0) deferredParts.push(`${synthRefs.length} deferred proxy tool result(s) (${n.reason})`);
+    }
+    const sections: string[] = [];
+    if (ccrParts.length > 0) {
+        sections.push(
+            `[billion-context] Earlier acp_retrieve result(s) were NOT delivered, so their acks are stale and you do NOT have that content: ${ccrParts.join("; ")}. Re-issue acp_retrieve for any ref above to fetch it.`,
+        );
+    }
+    if (deferredParts.length > 0) {
+        sections.push(
+            `[billion-context] Earlier deferred proxy result(s) were NOT delivered (${deferredParts.join("; ")}). Re-run the needed context tool if you still require that output.`,
+        );
+    }
+    return sections.length > 0 ? sections.join("\n") : null;
 }
 
 /** Confirmed upstream success for the request that carried these notes: remove

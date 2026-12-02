@@ -130,3 +130,115 @@ test("#6964 b: a neutral 400 on the re-request still gets the degraded strip-ret
     assert.equal(calls, 2, "the neutral 400 still triggers the strip-retry (one re-request + one stripped retry)");
     assert.ok(out.includes("loop answer b"), "the stripped retry's answer reached the client");
 });
+
+test("#6964 c (AC-P4): status-code matrix (401/403/429/500/503/overflow-400) never strip-retries, and double-400 degrades at most once", async () => {
+    // Hard auth/permission errors: exactly 1 re-request (never strip-retry and never backoff-retry)
+    const hardNoRetryCases: Array<{ name: string; status: number; body: string }> = [
+        { name: "403", status: 403, body: JSON.stringify({ error: { code: 403, message: "PERMISSION_DENIED" } }) },
+    ];
+    for (const tc of hardNoRetryCases) {
+        const { calls } = await drainGoogleWithStatus(round1WithThinking, [{ status: tc.status, body: tc.body }], `i6964-${tc.name}`);
+        assert.equal(calls, 1, `${tc.name} must NOT trigger thinking-strip retry`);
+    }
+
+    // Transient 429/500/503 and overflow-400 have their own retry/shrink lanes,
+    // and MUST NEVER enter the thinking-strip retry lane (thinking stays intact).
+    const nonStripCases: Array<{ name: string; status: number; body: string }> = [
+        { name: "429", status: 429, body: JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }) },
+        { name: "500", status: 500, body: JSON.stringify({ error: { code: 500, message: "INTERNAL" } }) },
+        { name: "503", status: 503, body: JSON.stringify({ error: { code: 503, message: "UNAVAILABLE" } }) },
+        {
+            name: "overflow-400",
+            status: 400,
+            body: JSON.stringify({ error: { code: 400, message: "input token count exceeds the maximum number of tokens (200000)" } }),
+        },
+    ];
+    for (const tc of nonStripCases) {
+        const { bodies } = await drainGoogleWithStatus(
+            round1WithThinking,
+            [
+                { status: tc.status, body: tc.body },
+                { status: tc.status, body: tc.body },
+                { status: tc.status, body: tc.body },
+            ],
+            `i6964-${tc.name}`,
+        );
+        assert.ok(bodies.length >= 1);
+        for (const b of bodies) {
+            assert.ok(b.includes("loop reasoning"), `${tc.name} must NEVER strip thinking blocks`);
+        }
+    }
+
+    // Double neutral 400: degrades ONCE (calls === 2) and never loops further
+    const neutral400 = JSON.stringify({ error: { message: "thinking block rejected" } });
+    const dbl = await drainGoogleWithStatus(
+        round1WithThinking,
+        [{ status: 400, body: neutral400 }, { status: 400, body: neutral400 }, { status: 200, body: "" }],
+        "i6964-double-400",
+    );
+    assert.equal(dbl.calls, 2, "degraded strip-retry must run at most once");
+});
+
+test("AC-P1: concurrent proxy tool calls in one round aggregate into a single model turn + single user turn with unique callIds", async () => {
+    // Round 1 emits thought + THREE concurrent proxy tool calls (duplicate + omitted id to verify dedup/synthesis)
+    const round1Multi = [
+        sse(candidateFrame([{ thought: true, text: "check status thrice", thoughtSignature: "sig-multi-1" }])),
+        sse(candidateFrame([
+            { functionCall: { id: "call_same", name: "acp_status", args: {} } },
+            { functionCall: { id: "call_same", name: "acp_status", args: { scope: "compressed" } } },
+            { functionCall: { name: "acp_status", args: { scope: "uncompressed" } } },
+        ])),
+        sse(candidateFrame([], { finishReason: "STOP" })),
+    ].join("");
+    const round2Final = [
+        sse(candidateFrame([{ text: "all three statuses inspected" }])),
+        sse(candidateFrame([], { finishReason: "STOP" })),
+    ].join("");
+
+    const { out, calls, bodies } = await drainGoogleWithStatus(
+        round1Multi,
+        [{ status: 200, body: round2Final }],
+        "ac-p1-multi-proxy",
+    );
+    assert.equal(calls, 1, "single Round 2 follow-up after executing all 3 concurrent proxy tools");
+    assert.ok(out.includes("all three statuses inspected"));
+    const sent = JSON.parse(bodies[0]!) as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+    const modelTurns = sent.contents.filter((c) => c.role === "model");
+    const userTurns = sent.contents.filter((c) => c.role === "user");
+    assert.equal(modelTurns.length, 1, `all concurrent proxy calls must share ONE model turn, got ${modelTurns.length}`);
+    assert.equal(userTurns.length, 1, `all concurrent proxy results must share ONE user turn, got ${userTurns.length}`);
+    const fcParts = modelTurns[0]!.parts.filter((p) => p.functionCall !== undefined);
+    assert.equal(fcParts.length, 3, "all 3 proxy tool calls must sit in ONE model turn");
+    const callIds = fcParts.map((p) => (p.functionCall as { id?: string }).id);
+    assert.equal(new Set(callIds.filter(Boolean)).size, 3, `callIds must be non-empty and unique, got ${JSON.stringify(callIds)}`);
+
+    const frParts = userTurns[0]!.parts.filter((p) => p.functionResponse !== undefined);
+    assert.equal(frParts.length, 3, "all 3 proxy tool results must sit in ONE user turn");
+    const respIds = frParts.map((p) => (p.functionResponse as { id?: string }).id);
+    assert.deepEqual(respIds, callIds, "each functionResponse id must match its paired functionCall id");
+});
+
+test("AC-P1: failed-only id-less mutating compress call strips ephemeral noid_0 frames on Round 2 retry", async () => {
+    const round1FailedCompress = [
+        sse(candidateFrame([
+            { functionCall: { name: "compress", args: { content: "m99990-m99999 invalid\nbad range" } }, thoughtSignature: "sig-bad-1" },
+        ])),
+        sse(candidateFrame([], { finishReason: "STOP" })),
+    ].join("");
+    const round2Final = [
+        sse(candidateFrame([{ text: "recovered after failed compress" }])),
+        sse(candidateFrame([], { finishReason: "STOP" })),
+    ].join("");
+    const { out, calls, bodies } = await drainGoogleWithStatus(
+        round1FailedCompress,
+        [{ status: 200, body: round2Final }],
+        "ac-p1-failed-idless",
+    );
+    assert.equal(calls, 1, "should issue one Round 2 recovery request");
+    assert.ok(out.includes("recovered after failed compress"));
+    const sent = JSON.parse(bodies[0]!) as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+    const leakedFc = sent.contents.flatMap((c) => c.parts).filter((p) => p.functionCall !== undefined);
+    const leakedFr = sent.contents.flatMap((c) => c.parts).filter((p) => p.functionResponse !== undefined);
+    assert.equal(leakedFc.length, 0, "failed id-less compress functionCall must be stripped from Round 2");
+    assert.equal(leakedFr.length, 0, "failed id-less compress functionResponse must be stripped from Round 2");
+});

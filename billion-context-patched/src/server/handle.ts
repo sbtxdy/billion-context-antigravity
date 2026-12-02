@@ -1385,7 +1385,7 @@ async function handleRequest(
         const provenReserve = provenCompletionReserve(
             session.stats,
             headroomOrigin,
-            (parsed as { model?: string }).model,
+            requestModel ?? (parsed as { model?: string }).model,
         );
         // A codex live-table window already nets out codex's own output
         // headroom; reserving bili's default share on top double-counts it and
@@ -1457,7 +1457,7 @@ async function handleRequest(
                 // the upstream already counted into a rejection on this exact
                 // origin+model, so window − proven share is the input it accepts.
                 if (provenReserve > maxOutput) maxOutput = provenReserve;
-                const proofModel = (parsed as { model?: string }).model ?? "?";
+                const proofModel = requestModel ?? (parsed as { model?: string }).model ?? "?";
                 if (!headroomFallbackLogged.has(`${proofModel}|proven-completion`)) {
                     headroomFallbackLogged.add(`${proofModel}|proven-completion`);
                     log("info", `[headroom] model=${proofModel}: reserving the PROVEN completion share ${provenReserve} although ${skipForCodexWindow ? "the codex-aligned window already nets out codex's own output headroom" : `protocol ${protocol ?? "unknown"} is exempt`} (#3450) — this origin+model billed completion inside the wall in an earlier rejection; judging input against ${nativeWindow} - ${provenReserve}`);
@@ -1603,12 +1603,22 @@ async function handleRequest(
                             body: outbound,
                             parsedBody: replayInner,
                             session,
-                            processedMessages: [],
-                            originalMessages: [],
+                            processedMessages: v1Replay.processedMessages ?? [],
+                            originalMessages: v1Replay.originalMessages ?? [],
+                            ...(v1Replay.judgeBaseline ? { judgeBaseline: v1Replay.judgeBaseline } : {}),
                             protocol: "google",
                             stream: googlePathKind(urlPath) === "stream-generate",
-                            compressInjected: false,
+                            compressInjected: v1Replay.compressInjected ?? false,
+                            continuationReplay: true,
                             model: v1Model ?? googleModel,
+                            ...(v1Replay.google ? { google: v1Replay.google } : {}),
+                            ...(v1Replay.prompts !== undefined ? { prompts: v1Replay.prompts as Prepared["prompts"] } : {}),
+                            ...(v1Replay.surface !== undefined ? { surface: v1Replay.surface as Prepared["surface"] } : {}),
+                            ...(v1Replay.mcpDialectNote !== undefined ? { mcpDialectNote: v1Replay.mcpDialectNote } : {}),
+                            ...(v1Replay.renderTags !== undefined ? { renderTags: v1Replay.renderTags } : {}),
+                            ...(v1Replay.systemNotes ? { systemNotes: v1Replay.systemNotes } : {}),
+                            ...(v1Replay.dropReasoning ? { dropReasoning: v1Replay.dropReasoning } : {}),
+                            ...(v1Replay.attachedTailMessages ? { attachedTailMessages: v1Replay.attachedTailMessages as Prepared["attachedTailMessages"] } : {}),
                         };
                         return { body: outbound, prepared: replayPrepared };
                     }

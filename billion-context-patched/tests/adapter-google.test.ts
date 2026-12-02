@@ -756,14 +756,19 @@ test("runCompressLoop Google re-request: parallel proxy-only calls [compress (si
     const modelFcTurns = capturedRound2Body.contents.filter(
         (c) => c.role === "model" && (c.parts ?? []).some((p) => p.functionCall !== undefined),
     );
-    assert.ok(modelFcTurns.length >= 2, "both proxy tool calls are present in round 2 re-request");
-    for (const modelTurn of modelFcTurns) {
-        const firstFc = (modelTurn.parts ?? []).find((p) => p.functionCall !== undefined);
-        assert.ok(firstFc, "model turn has functionCall part");
-        assert.equal(
-            firstFc.thoughtSignature,
-            "sig-multi-proxy-round1",
-            `functionCall ${firstFc.functionCall?.name} carries round thoughtSignature`,
-        );
-    }
+    assert.equal(modelFcTurns.length, 1, "parallel proxy calls in one round stay grouped in ONE model turn");
+    const fcParts = (modelFcTurns[0]!.parts ?? []).filter((p) => p.functionCall !== undefined);
+    const fcNames = fcParts.map((p) => p.functionCall?.name);
+    assert.deepEqual(fcNames, ["compress", "acp_status"], "both proxy tool calls are present in round 2 re-request");
+    assert.equal(
+        fcParts[0]!.thoughtSignature,
+        "sig-multi-proxy-round1",
+        "first parallel functionCall carries round thoughtSignature",
+    );
+    const userFrTurns = capturedRound2Body.contents.filter(
+        (c) => c.role === "user" && (c.parts ?? []).some((p) => p.functionResponse !== undefined),
+    );
+    assert.equal(userFrTurns.length, 1, "paired functionResponses stay grouped in ONE user turn");
+    const frNames = (userFrTurns[0]!.parts ?? []).filter((p) => p.functionResponse !== undefined).map((p) => p.functionResponse?.name);
+    assert.deepEqual(frNames, ["compress", "acp_status"]);
 });

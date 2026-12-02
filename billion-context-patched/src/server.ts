@@ -1526,8 +1526,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             server.close();
             void (async () => {
                 await withExitDeadline("busy-port storage flushes", (async () => {
-                    await flushAllSessions();
+                    await flushAllSessions({ closeStorage: false });
+                    await flushPrefixAffinity();
                 })());
+                closeSessionStorage();
                 closeLogger();
                 process.exit(eaddrinuseExitCode(busyReason));
             })();
@@ -1539,8 +1541,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             server.close();
             void (async () => {
                 await withExitDeadline("crash-path storage flushes", (async () => {
-                    await flushAllSessions();
+                    await flushAllSessions({ closeStorage: false });
+                    await flushPrefixAffinity();
                 })());
+                closeSessionStorage();
                 closeLogger();
                 process.exit(1);
             })();
@@ -1839,6 +1843,11 @@ export type Prepared = {
     protocol: WireProtocol;
     stream: boolean;
     compressInjected: boolean;
+    /** #6963: true when this request is replaying a cached v1internal
+     *  continuation leg; preserves compress-loop interception and billing while
+     *  avoiding duplicate inbound capture/judge churn and stripping stale
+     *  continuationToken on any loop Round-2 re-send. */
+    continuationReplay?: boolean;
     /** True when the session is driven by a cooperative agent-side plugin
      *  (x-bili-plugin header, see src/plugin.ts): tools are native, the
      *  response must pass through verbatim, and usage is sniffed instead of

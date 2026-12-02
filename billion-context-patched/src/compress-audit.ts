@@ -208,8 +208,31 @@ function splitCodeSegments(input: string): TextSegment[] {
 }
 
 // Single-pass ordered matcher: longer phrases precede shorter ones so "大前天" wins over "前天".
+// Guard digits before `N天前` so `107天前` never partially matches `07天前`.
 const RELATIVE_DATE_RE =
-    /(大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上周|本周|下周|上个月|上月|下个月|下月|(\d{1,2})\s*天前|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b)/gi;
+    /(大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上周|本周|下周|上个月|上月|下个月|下月|(?<![\d.])(\d{1,2})\s*天前|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b)/gi;
+
+/** Compound-word boundary guards preventing Chinese technical/common phrases
+ *  (e.g. 版本周期, 当前天数, 线上周期, 以上月份) from being split mid-word. */
+const ZH_DATE_COMPOUND_GUARDS: Readonly<Record<string, { before?: RegExp; after?: RegExp }>> = {
+    本周: { before: /[版样脚基成文原副]/, after: /[期边围]/ },
+    上周: { before: /[线网以马赶跟加往向楼桌盘链云]/, after: /[期边围转密全详到]/ },
+    下周: { before: /[线网以留剩落写记按在底旗名屏手脚眼私]/, after: /[期边围转密全详到]/ },
+    上月: { before: /[线网以桌盘云链]/, after: /[份度薪刊台饼光亮球历租卡费结报均]/ },
+    下月: { before: /[线网以桌盘云链私眼]/, after: /[份度薪刊台饼光亮球历租卡费结报均]/ },
+    前天: { before: /[当之提目先以面眼早从空向]/, after: /[数线窗梯井堂平花空桥台棚然赋使才地下]/ },
+    后天: { before: /[最之以然随背身幕落延滞推往事今先]/, after: /[数性地空台堂门端]/ },
+    明天: { before: /[说表声证澄查注标指写列载光透文鲜精聪高开英黎清]/, after: /[数]/ },
+    今天: { before: /[古至迄]/, after: /[数]/ },
+};
+
+function isFalsePositiveZhDateMatch(phrase: string, beforeChar: string, afterChar: string): boolean {
+    const guard = ZH_DATE_COMPOUND_GUARDS[phrase];
+    if (!guard) return false;
+    if (guard.before && beforeChar && guard.before.test(beforeChar)) return true;
+    if (guard.after && afterChar && guard.after.test(afterChar)) return true;
+    return false;
+}
 
 function resolveRelativePhrase(raw: string, zhDaysAgo: string | undefined, enDaysAgo: string | undefined, base: Ymd): string | null {
     if (zhDaysAgo !== undefined) {
@@ -303,6 +326,9 @@ export function groundRelativeDates(
         return seg.text.replace(
             RELATIVE_DATE_RE,
             (match, _g1, zhDays: string | undefined, enDays: string | undefined, offset: number, full: string) => {
+                const beforeChar = offset > 0 ? full.slice(offset - 1, offset) : "";
+                const afterChar = full.slice(offset + match.length, offset + match.length + 1);
+                if (isFalsePositiveZhDateMatch(match, beforeChar, afterChar)) return match;
                 const after = full.slice(offset + match.length, offset + match.length + 28);
                 if (ALREADY_DATED_AHEAD_RE.test(after)) return match;
                 const resolved = resolveRelativePhrase(match, zhDays, enDays, base);
