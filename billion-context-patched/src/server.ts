@@ -18,7 +18,7 @@ import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
-import { stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
+import { extractAntigravityTaskMessage, stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
 // "acp-kernel/wire" (kernel #215).
@@ -26,7 +26,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
-import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
 
@@ -1593,6 +1593,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             await withExitDeadline("unified-store flushes (affinity)", (async () => {
                 await flushPrefixAffinity();
             })());
+            closeSessionStorage();
             servedWriter?.dispose();
             clearProxyInstanceFile(instanceId);
             unregisterInstance(instanceId);
@@ -1600,9 +1601,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             process.exit(0);
         })();
     };
+    let drainStarted = false;
     const finishDrain = (): void => {
+        if (drainStarted) return;
+        drainStarted = true;
         void (async () => {
-            await withExitDeadline("session flushes", flushAllSessions());
+            await withExitDeadline("session flushes", flushAllSessions({ closeStorage: false }));
             finishShutdown();
         })();
     };
@@ -4319,6 +4323,10 @@ export function deriveTitle(messages: CoreMessage[]): string | undefined {
         const raw = m.text ?? "";
         if (!raw.trim()) continue;
         if (isContextualUserFragment(raw)) continue;
+        const agTask = extractAntigravityTaskMessage(raw);
+        if (agTask) {
+            return agTask.length > 60 ? agTask.slice(0, 57) + "\u2026" : agTask;
+        }
         if (isAutoInjectedNotification(raw)) continue;
         const task = subagentPromptTask(raw);
         const unwrapped = stripAntigravityTitleEnvelope(task === undefined ? raw : task);

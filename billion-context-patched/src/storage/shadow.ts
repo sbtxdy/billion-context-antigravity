@@ -308,6 +308,7 @@ export class UnifiedShadow {
      *  the async twins route through `backend`. The sqlite path stays
      *  byte-identical to the pre-step-3 behavior. */
     private readonly sync: UnifiedStore | null;
+    private closed = false;
     /** Async contract backend (mysql when sync === null; SqliteBackend
      *  wrapper is NOT constructed on the sqlite path — record()/viewFor()
      *  keep calling the raw store synchronously). */
@@ -1254,6 +1255,11 @@ export class UnifiedShadow {
         return this.sync.storageDiskSummary();
     }
 
+    compactStorage(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none" }): import("./store.ts").StorageCompactResult | null {
+        if (this.sync === null) return null;
+        return this.sync.compactStorage(opts);
+    }
+
     /** #4612: live foreign writer on the unified db (#4175 lock discipline) —
      *  the gc full-vacuum preflight signal. Null when unavailable or nobody
      *  else is provably writing. */
@@ -1767,7 +1773,8 @@ export class UnifiedShadow {
     }
 
     close(): void {
-        if (this.sync === null) return;
+        if (this.sync === null || this.closed) return;
+        this.closed = true;
         try {
             this.sync.close();
         } catch (err) {

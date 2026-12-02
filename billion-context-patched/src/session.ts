@@ -2409,8 +2409,13 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
 }
 
 /** Graceful shutdown: flush all sessions with pending writes. */
-export async function flushAllSessions(): Promise<void> {
-    await getStore().flushAll(sessions.values());
+export async function flushAllSessions(opts?: { closeStorage?: boolean }): Promise<void> {
+    await getStore().flushAll(sessions.values(), opts);
+}
+
+/** Close the unified SQLite storage handle after all shutdown-time flushes complete. */
+export function closeSessionStorage(): void {
+    getStore().closeStorage();
 }
 
 export function _resetSessionsForTest(max?: number, maxBytes?: number): void {

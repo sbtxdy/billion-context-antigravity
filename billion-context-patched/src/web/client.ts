@@ -432,10 +432,13 @@ export const WEB_CLIENT = `(function () {
     // #1937: hard 20s cap — a wedged admin endpoint must fail visibly instead of
     // stacking unbounded in-flight requests while the UI keeps polling.
     async function json(url, opts) {
+        const timeoutMs = (opts && typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) ? opts.timeoutMs : 20000;
+        const fetchOpts = opts ? Object.assign({}, opts) : {};
+        delete fetchOpts.timeoutMs;
         const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const timer = ac ? setTimeout(() => ac.abort(), 20000) : null;
+        const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
         try {
-            const res = await fetch(url, Object.assign({}, opts, ac ? { signal: ac.signal } : {}));
+            const res = await fetch(url, Object.assign(fetchOpts, ac ? { signal: ac.signal } : {}));
             let body = null;
             try { body = await res.json(); } catch (e) {}
             // #3488: server errors may be objects ({type, message}); String() on
@@ -4641,13 +4644,32 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (agBackupBtn) agBackupBtn.addEventListener("click", async () => {
             busy(agBackupBtn, true);
             try {
-                const r = await json(API_ROOT + '/storage/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+                const r = await json(API_ROOT + '/storage/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', timeoutMs: 180000 });
                 toast(t("ov.ag_backup_ok", { size: fmtBytes(r && r.bytes), path: (r && r.path) || '' }), 'ok');
                 await loadDashboardHealth();
             } catch (e) {
                 toast(t("toast.failed", { msg: e.message }), 'err');
             } finally {
                 busy(agBackupBtn, false);
+            }
+        });
+        const agCompactBtn = $("ag-compact-btn");
+        if (agCompactBtn) agCompactBtn.addEventListener("click", async () => {
+            if (typeof confirm === 'function' && !confirm(t("ov.ag_compact_confirm"))) return;
+            busy(agCompactBtn, true);
+            try {
+                const r = await json(API_ROOT + '/storage/compact', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vacuum: 'full' }), timeoutMs: 180000 });
+                toast(t("ov.ag_compact_ok", {
+                    c: String((r && r.contentCompressed) || 0),
+                    b: String((r && r.blocksCompressed) || 0),
+                    before: fmtBytes(r && r.bytesBefore),
+                    after: fmtBytes(r && r.bytesAfter),
+                }), 'ok');
+                await Promise.all([loadOverview(true), loadDashboardHealth()]);
+            } catch (e) {
+                toast(t("toast.failed", { msg: e.message }), 'err');
+            } finally {
+                busy(agCompactBtn, false);
             }
         });
         const agGcBtn = $("ag-gc-btn");

@@ -2396,6 +2396,55 @@ export class SessionStore {
         }
     }
 
+    /** Losslessly compact legacy uncompressed content + inline block summary blobs,
+     *  ALWAYS taking a consistent online backup first. Refuses if backup fails or
+     *  another live process holds the DB write lock during a full VACUUM. */
+    unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number } = {}): {
+        ok: boolean;
+        backupPath?: string;
+        backupBytes?: number;
+        result?: import("./storage/store.js").StorageCompactResult;
+        conflictPid?: number;
+        error?: string;
+    } {
+        if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+        const vacuum = opts.vacuum ?? "full";
+        if (vacuum === "full") {
+            const writer = this.unifiedActiveWriter();
+            if (writer !== null) {
+                return {
+                    ok: false,
+                    conflictPid: writer,
+                    error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock; stop the other process first or use vacuum="incremental"`,
+                };
+            }
+        }
+        const backup = this.unifiedBackup();
+        if (!backup.ok) {
+            return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
+        }
+        try {
+            const result = this.shadow.compactStorage({ vacuum, batchSize: opts.batchSize });
+            if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
+            this.log(
+                "info",
+                `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+            );
+            return {
+                ok: true,
+                backupPath: backup.path,
+                backupBytes: backup.bytes,
+                result,
+            };
+        } catch (err) {
+            const error = String(err);
+            this.log("warn", `[persist] unified compact failed: ${error}`);
+            const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
+            const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
+            return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+        }
+    }
+
     /** #4612: live foreign writer on the unified db (#4175 lock discipline) —
      *  the gc full-vacuum preflight signal for the CLI/HTTP surfaces. Null when
      *  the unified store is unavailable or nobody else is provably writing. */
@@ -4119,14 +4168,24 @@ export class SessionStore {
      *  SIGTERM/SIGINT for graceful shutdown. Content stores live outside the
      *  kernel StateStore, so retry them from the resident session list before
      *  the kernel drains its pending writes and in-flight chains. */
-    async flushAll(sessions: Iterable<Session> = []): Promise<void> {
+    async flushAll(sessions: Iterable<Session> = [], opts?: { closeStorage?: boolean }): Promise<void> {
         // #3133: run armed writerOff builds BEFORE the sidecar closes below —
         // a stray microtask would build against a closed store and burn a
         // 3-strike disable for no reason.
-        this.drainWriterOffPending();
-        for (const session of sessions) this.saveContentStore(session);
-        await this.flushScheduledSaves();
-        await this.store.flushAll();
+        try {
+            this.drainWriterOffPending();
+            for (const session of sessions) this.saveContentStore(session);
+            await this.flushScheduledSaves();
+            await this.store.flushAll();
+        } finally {
+            if (opts?.closeStorage !== false) {
+                this.shadow?.close();
+            }
+        }
+    }
+
+    /** Close the unified SQLite handle after all shutdown-time kv flushes settle. */
+    closeStorage(): void {
         this.shadow?.close();
     }
 

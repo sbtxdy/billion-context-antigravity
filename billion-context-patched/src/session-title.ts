@@ -51,13 +51,40 @@ function isAntigravitySystemNotice(text: string | undefined): boolean {
     return AG_SYSTEM_NOTICE_PREFIXES.some((p) => lower.startsWith(p));
 }
 
+/** Extract the delegated task body from an Antigravity subagent / swarm dispatch
+ *  message wrapped in <SYSTEM_MESSAGE>\n[Message] ... content=<task>.
+ *  Returns undefined for plain SessionStart hooks or other non-task system notices. */
+export function extractAntigravityTaskMessage(text: string | undefined): string | undefined {
+    const s = (text ?? "").trim();
+    if (!isAntigravitySystemNotice(s)) return undefined;
+    // Match block-level <SYSTEM_MESSAGE> tags (not the literal tag mentioned inside the preamble prose),
+    // scanning each block in case a SessionStart block precedes a [Message] dispatch block.
+    const blockRe = /^<SYSTEM_MESSAGE\b[^>]*>\r?\n?([\s\S]*?)(?:\r?\n?<\/SYSTEM_MESSAGE>(?=\s*(?:\r?\n|$))|$)/gim;
+    let m: RegExpExecArray | null;
+    while ((m = blockRe.exec(s)) !== null) {
+        const inner = (m[1] ?? "").trim();
+        const msgMatch = /\[Message\][^\r\n]*?\bcontent=([\s\S]*)$/i.exec(inner);
+        if (!msgMatch) continue;
+        const body = msgMatch[1]
+            .replace(/<\/SYSTEM_MESSAGE>\s*$/i, "")
+            .trim()
+            .replace(/^#{1,6}\s+/, "")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (body) return body;
+    }
+    return undefined;
+}
+
 /** Strip Antigravity XML request envelopes (<USER_REQUEST>, <ADDITIONAL_METADATA>,
  *  <USER_SETTINGS_CHANGE>) and leading markdown heading markers so dashboard titles
  *  show the user's actual request instead of XML boilerplate. Plain text passes through. */
 export function stripAntigravityTitleEnvelope(text: string): string {
     let s = text.trim();
     if (!s) return "";
-    if (isAntigravitySystemNotice(s)) return "";
+    if (isAntigravitySystemNotice(s)) {
+        return extractAntigravityTaskMessage(s) ?? "";
+    }
     const hasAgEnvelope = /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b/i.test(s);
     if (hasAgEnvelope) {
         const reqOpen = /<USER_REQUEST\b[^>]*>/i.exec(s);
@@ -100,7 +127,11 @@ export function displaySessionTitle(
     if (!stored) return undefined;
     if (hostTitle) return stored;
     if (firstBlockTopic && isSubagentPrompt(stored)) return firstBlockTopic;
-    if (isAntigravitySystemNotice(stored)) return firstBlockTopic || undefined;
+    if (isAntigravitySystemNotice(stored)) {
+        const delegated = extractAntigravityTaskMessage(stored);
+        if (delegated) return delegated;
+        return firstBlockTopic || undefined;
+    }
     const cleaned = stripAntigravityTitleEnvelope(stored);
     if (!cleaned) return firstBlockTopic || undefined;
     return cleaned;

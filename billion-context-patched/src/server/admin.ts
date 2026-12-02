@@ -619,6 +619,52 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
+    if (req.method === "POST" && (req.url === "/__bili/storage/compact" || req.url?.startsWith("/__bili/storage/compact?"))) {
+        try {
+            const rawBody = (await readBody(req)).toString("utf8").trim();
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { vacuum?: unknown; batchSize?: unknown };
+            const store = getStore();
+            if (!store.replicasAvailable()) {
+                res.writeHead(501, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "storage compact requires the unified store" }));
+                return;
+            }
+            const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
+            const vRaw = qVacuum ?? parsed.vacuum;
+            let vacuum: "full" | "incremental" | "none" = "full";
+            if (vRaw !== undefined && vRaw !== null && vRaw !== "") {
+                if (vRaw !== "full" && vRaw !== "incremental" && vRaw !== "none") {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: false, error: `invalid vacuum mode "${String(vRaw)}" (expected full|incremental|none)` }));
+                    return;
+                }
+                vacuum = vRaw;
+            }
+            const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
+            const out = store.unifiedCompact({ vacuum, batchSize });
+            cachedStorageDiskSummary(store, true);
+            if (!out.ok) {
+                const status = out.conflictPid !== undefined ? 409 : 500;
+                res.writeHead(status, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: out.error ?? "compact failed", writerPid: out.conflictPid, backupPath: out.backupPath }));
+                return;
+            }
+            const r = out.result!;
+            log("info", `[admin] POST /__bili/storage/compact — content=${r.contentCompressed} blocks=${r.blocksCompressed} zeroRef=${r.zeroRefDeleted} vacuum=${r.vacuumed} (${r.bytesBefore} -> ${r.bytesAfter})`);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                ok: true,
+                backupPath: out.backupPath ?? null,
+                backupBytes: out.backupBytes ?? null,
+                ...r,
+            }));
+            return;
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
     if (req.method === "POST" && req.url === "/__bili/storage/restore") {
         try {
             const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; archiveDir?: unknown };

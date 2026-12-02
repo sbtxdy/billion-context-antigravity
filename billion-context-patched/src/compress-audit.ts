@@ -87,7 +87,7 @@ const PATH_EXTENSIONS =
     "ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sql|json|jsonc|yaml|yml|toml|md|sh|bash|ps1|css|scss|html|vue|svelte|env|cfg|ini|xml";
 
 const FILE_PATH_RE = new RegExp(
-    `(?:(?:[A-Za-z]:\\\\|\\.{0,2}\\/)?(?:[A-Za-z0-9_@.-]+[\\\\/])+[A-Za-z0-9_.-]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?\\b`,
+    `(?<![A-Za-z0-9_@.-])(?:(?:[A-Za-z]:\\\\|\\.{0,2}\\/)?(?:[A-Za-z0-9_@.-]+[\\\\/])+[A-Za-z0-9_.-]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?\\b`,
     "gi",
 );
 
@@ -400,32 +400,98 @@ function normalizeExtractedPath(raw: string): string | null {
     return norm;
 }
 
+const FULL_URL_RE = /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]]+/gi;
+
+/** Preprocess raw message text before path extraction in strict O(N) linear time:
+ *  - Split standalone JSON escape tokens (`\n`, `\r`, `\t`, `\"`, `\'`) and boundary-escaped
+ *    `\n`/`\r`/`\t` before relative paths so escaped text like `modified:\nserver\\a.mjs`
+ *    or `line1\n\tserver/a.ts` never fuses into phantom `nserver/...`, while preserving
+ *    real Windows paths (`C:\node\app.ts`, `src\tests/app.ts`, `D:\\repo\\tests/app.ts`).
+ *  - Mask full URLs (GitHub links, file:// URIs) after splitting escapes so URL segments
+ *    aren't mistaken for local files and trailing `\npath` isn't swallowed.
+ *  - Unescape JSON double-backslashes (`d:\\repo\\a.ts` -> `d:\repo\a.ts`) for path matching. */
+function sanitizeTextForPathScan(text: string): string {
+    return text
+        // 1. Standalone JSON escapes (\n, \r, \t not followed by a path-word character) and escaped quotes
+        .replace(/(?<!\\)\\+[nrt](?![A-Za-z0-9_@.-])/g, " ")
+        .replace(/(?<!\\)\\+["']/g, " ")
+        // 2. Boundary escapes before paths (anchored at run start so strictly O(N), zero backtracking)
+        .replace(/(?<!\\)(\\+)([nrt])/g, (match, _slashes: string, _ch: string, offset: number, str: string) => {
+            // Preserve genuine directory separators after plain directory names (e.g. `src\tests/app.ts`,
+            // `D:\\repo\\tests/app.ts`), but split when the preceding token already contains `/` or a
+            // file extension (e.g. `server/a.mjs\nserver/b.mjs` or `https://.../a.ts\nserver/b.ts`).
+            if (offset > 0 && /[A-Za-z0-9_.-]/.test(str[offset - 1]!)) {
+                let start = offset - 1;
+                const floor = Math.max(0, offset - 64);
+                while (start > floor && !/[\s"'<>|()\[\]{},;]/.test(str[start - 1]!)) start--;
+                const prevToken = str.slice(start, offset);
+                if (!prevToken.includes("/") && !/\.[A-Za-z0-9]{1,8}$/.test(prevToken)) {
+                    return match;
+                }
+                return " ";
+            }
+            // Preserve standalone Windows drive roots (e.g. `C:\node\app.ts`, `C:\\node\\app.ts`),
+            // while rejecting words ending in `:` like `modified:\nserver/a.mjs`.
+            if (
+                offset >= 2
+                && str[offset - 1] === ":"
+                && /[A-Za-z]/.test(str[offset - 2]!)
+                && (offset === 2 || !/[A-Za-z0-9_]/.test(str[offset - 3]!))
+            ) {
+                return match;
+            }
+            return " ";
+        })
+        // 3. Mask complete URLs after escape splitting so `https://...\nserver/a.ts` keeps `server/a.ts`
+        .replace(FULL_URL_RE, " ")
+        // 4. Collapse JSON-escaped double backslashes inside Windows paths
+        .replace(/\\\\(?=[A-Za-z0-9_@.-])/g, "\\");
+}
+
 function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
     const counts = new Map<string, number>();
     let scanned = 0;
+    // Cap per-message scan budget on long histories so every turn from start to end
+    // gets scanned even on 100+ message conversations without starving later edits.
+    const perMessageCap = messages.length > 16
+        ? Math.max(512, Math.min(24_576, Math.floor(MAX_AUDIT_SCAN_CHARS / messages.length)))
+        : MAX_AUDIT_SCAN_CHARS;
 
     for (const m of messages) {
         if (scanned >= MAX_AUDIT_SCAN_CHARS) break;
         const text = typeof m.text === "string" ? m.text : "";
         if (text.length === 0) continue;
-        const slice = text.length > MAX_AUDIT_SCAN_CHARS - scanned ? text.slice(0, MAX_AUDIT_SCAN_CHARS - scanned) : text;
+        const budget = Math.min(perMessageCap, MAX_AUDIT_SCAN_CHARS - scanned);
+        const slice = text.length > budget ? text.slice(0, budget) : text;
         scanned += slice.length;
 
+        const cleanSlice = sanitizeTextForPathScan(slice);
         const weight = m.role === "assistant" || m.role === "tool" ? 2 : 1;
+        // Count each normalized path at most once per message so a single directory listing
+        // or git-status output cannot swamp files repeatedly touched across turns.
+        const seenInMessage = new Set<string>();
         FILE_PATH_RE.lastIndex = 0;
         let match: RegExpExecArray | null;
-        while ((match = FILE_PATH_RE.exec(slice)) !== null) {
+        while ((match = FILE_PATH_RE.exec(cleanSlice)) !== null) {
             // Skip paths immediately preceded by :// (URL paths)
             const prevIdx = match.index - 3;
-            if (prevIdx >= 0 && slice.slice(prevIdx, match.index) === "://") continue;
+            if (prevIdx >= 0 && cleanSlice.slice(prevIdx, match.index) === "://") continue;
             const norm = normalizeExtractedPath(match[0]);
-            if (!norm) continue;
+            if (!norm || seenInMessage.has(norm)) continue;
+            seenInMessage.add(norm);
             counts.set(norm, (counts.get(norm) ?? 0) + weight);
         }
     }
 
-    return [...counts.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    const sorted = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    if (sorted.length === 0) return [];
+    const topScore = sorted[0]![1];
+    // When core files dominate a multi-turn slice, drop low-frequency directory-listing
+    // noise (<25% of the top score) so peripheral files do not pad out Top-N slots.
+    const minScore = topScore >= 6 ? Math.max(2, Math.ceil(topScore * 0.25)) : 1;
+    return sorted
+        .filter(([, score]) => score >= minScore)
         .slice(0, MAX_TOP_PATHS)
         .map(([p]) => p);
 }

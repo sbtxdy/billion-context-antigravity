@@ -379,6 +379,10 @@ interface GcPlanCandidate {
 const CONTENT_ALGO_RAW = "sha256";
 const CONTENT_ALGO_DEFLATE = "sha256+deflate";
 const CONTENT_COMPRESS_MIN_BYTES = 256;
+/** 4-byte NUL-prefixed magic framing compressed inline blocks.summary_bytes BLOBs.
+ *  Leading NUL cannot occur at byte 0 of valid UTF-8 JSON/text, guaranteeing zero
+ *  collision with legacy uncompressed rows or external plaintext drift tampers. */
+const INLINE_BLOCK_DEFLATE_MAGIC = Buffer.from([0x00, 0x42, 0x43, 0x5a]); // "\0BCZ"
 
 function encodeContentBytes(bytes: Buffer): { algo: string; stored: Buffer } {
     if (bytes.byteLength >= CONTENT_COMPRESS_MIN_BYTES) {
@@ -401,6 +405,39 @@ function decodeContentBytes(bytes: Buffer | Uint8Array, algo?: string | null): B
         // Fallback to raw bytes if a row was externally tampered or corrupted
         // without updating algo, allowing downstream integrity/drift checks to catch it.
         return buf;
+    }
+}
+
+function hasInlineBlockMagic(buf: Buffer): boolean {
+    return buf.byteLength >= INLINE_BLOCK_DEFLATE_MAGIC.byteLength
+        && buf[0] === INLINE_BLOCK_DEFLATE_MAGIC[0]
+        && buf[1] === INLINE_BLOCK_DEFLATE_MAGIC[1]
+        && buf[2] === INLINE_BLOCK_DEFLATE_MAGIC[2]
+        && buf[3] === INLINE_BLOCK_DEFLATE_MAGIC[3];
+}
+
+function encodeInlineBlockBytes(text: string): Buffer {
+    const raw = Buffer.from(text, "utf8");
+    if (raw.byteLength >= CONTENT_COMPRESS_MIN_BYTES) {
+        const compressed = deflateRawSync(raw, { level: 3 });
+        if ((compressed.byteLength + INLINE_BLOCK_DEFLATE_MAGIC.byteLength) * 10 < raw.byteLength * 9) {
+            return Buffer.concat([INLINE_BLOCK_DEFLATE_MAGIC, compressed]);
+        }
+    }
+    return raw;
+}
+
+function decodeInlineBlockBytes(bytes: Buffer | Uint8Array | string): string {
+    const buf = typeof bytes === "string"
+        ? Buffer.from(bytes, "utf8")
+        : Buffer.isBuffer(bytes)
+            ? bytes
+            : Buffer.from(bytes);
+    if (!hasInlineBlockMagic(buf)) return buf.toString("utf8");
+    try {
+        return inflateRawSync(buf.subarray(INLINE_BLOCK_DEFLATE_MAGIC.byteLength)).toString("utf8");
+    } catch {
+        return buf.toString("utf8");
     }
 }
 
@@ -437,6 +474,19 @@ export interface StorageDiskSummary {
     storedBlobBytes: number;
     activeSessions: number;
     archivedSessions: number;
+}
+
+/** Summary returned by lossless in-place storage compaction. */
+export interface StorageCompactResult {
+    contentCompressed: number;
+    contentSavedBytes: number;
+    blocksCompressed: number;
+    blocksSavedBytes: number;
+    zeroRefDeleted: number;
+    vacuumed: "full" | "incremental" | "none";
+    bytesBefore: number;
+    bytesAfter: number;
+    durationMs: number;
 }
 
 export interface IngestSessionInput {
@@ -1966,7 +2016,7 @@ export class UnifiedStore {
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
                     ex.payload_json === b.payloadJson &&
-                    (ex.summary_bytes === null ? null : Buffer.from(ex.summary_bytes).toString("utf8")) === incomingSummaryBytes &&
+                    (ex.summary_bytes === null ? null : decodeInlineBlockBytes(ex.summary_bytes)) === incomingSummaryBytes &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
                     (ex.end_msgid ?? null) === bEndMsgid) {
                     continue;
@@ -2007,7 +2057,7 @@ export class UnifiedStore {
                     b.createdAt,
                     b.coveredHash,
                     b.payloadJson,
-                    incomingSummaryBytes,
+                    encodeInlineBlockBytes(incomingSummaryBytes),
                     bStartMsgid,
                     bEndMsgid,
                 );
@@ -3636,6 +3686,193 @@ export class UnifiedStore {
         };
     }
 
+    /** Losslessly re-compress legacy uncompressed CAS content rows and inline
+     *  blocks.summary_bytes blobs in small bounded transactions, verifying byte-exact
+     *  round-trip inflation before each write, then collect zero-ref orphans and
+     *  reclaim freed disk pages. Never deletes sessions, messages, or blocks. */
+    compactStorage(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none" } = {}): StorageCompactResult {
+        const startedAt = Date.now();
+        const rawBatchSize = typeof opts.batchSize === "number" && Number.isFinite(opts.batchSize) ? opts.batchSize : 200;
+        const batchSize = Math.max(10, Math.min(500, Math.floor(rawBatchSize)));
+        const requestedVacuum = opts.vacuum ?? "full";
+        if (requestedVacuum === "full") {
+            const writer = this.activeForeignWriter();
+            if (writer !== null) {
+                throw new Error(`[#4612] compact full VACUUM refused: another process (pid ${writer}) is actively writing this database — stop the other process first or use vacuum="incremental"`);
+            }
+        }
+        const measureTotalBytes = (): number => {
+            const dbBytes = Math.max(0, this.dbFileSize());
+            let walBytes = 0;
+            try { walBytes = statSync(`${this.dbPath}-wal`).size; } catch { /* no WAL */ }
+            return dbBytes + walBytes;
+        };
+        const bytesBefore = measureTotalBytes();
+        if (!this.legacyTablesPresent) {
+            return {
+                contentCompressed: 0,
+                contentSavedBytes: 0,
+                blocksCompressed: 0,
+                blocksSavedBytes: 0,
+                zeroRefDeleted: 0,
+                vacuumed: "none",
+                bytesBefore,
+                bytesAfter: bytesBefore,
+                durationMs: Date.now() - startedAt,
+            };
+        }
+
+        let contentCompressed = 0;
+        let contentSavedBytes = 0;
+        let blocksCompressed = 0;
+        let blocksSavedBytes = 0;
+
+        // 1. Batched cursor pass over legacy uncompressed content rows
+        const selectContent = this.db.prepare(
+            `SELECT hash, algo, bytes FROM content
+             WHERE hash > ? AND algo != ? AND byte_len >= ?
+             ORDER BY hash LIMIT ?`,
+        );
+        const updateContent = this.db.prepare(
+            `UPDATE content SET algo = ?, bytes = ? WHERE hash = ? AND algo = ?`,
+        );
+        let contentCursor = "";
+        while (true) {
+            const rows = selectContent.all(contentCursor, CONTENT_ALGO_DEFLATE, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
+                hash: string;
+                algo: string;
+                bytes: Buffer | Uint8Array | string;
+            }>;
+            if (rows.length === 0) break;
+            contentCursor = rows[rows.length - 1]!.hash;
+
+            const updates: Array<{ hash: string; oldAlgo: string; stored: Buffer; saved: number }> = [];
+            for (const row of rows) {
+                const rawBuf = typeof row.bytes === "string"
+                    ? Buffer.from(row.bytes, "utf8")
+                    : Buffer.isBuffer(row.bytes)
+                        ? row.bytes
+                        : Buffer.from(row.bytes);
+                if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES) continue;
+                const encoded = encodeContentBytes(rawBuf);
+                if (encoded.algo !== CONTENT_ALGO_DEFLATE) continue;
+                // Round-trip proof: never overwrite unless inflated bytes match original byte-for-byte.
+                const roundTrip = inflateRawSync(encoded.stored);
+                if (roundTrip.byteLength !== rawBuf.byteLength || Buffer.compare(roundTrip, rawBuf) !== 0) {
+                    continue;
+                }
+                updates.push({
+                    hash: row.hash,
+                    oldAlgo: row.algo,
+                    stored: encoded.stored,
+                    saved: rawBuf.byteLength - encoded.stored.byteLength,
+                });
+            }
+            if (updates.length > 0) {
+                this.db.transaction(() => {
+                    for (const u of updates) {
+                        const res = updateContent.run(CONTENT_ALGO_DEFLATE, u.stored, u.hash, u.oldAlgo);
+                        if (res.changes > 0) {
+                            contentCompressed++;
+                            contentSavedBytes += u.saved;
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2. Batched cursor pass over uncompressed inline blocks.summary_bytes
+        // Use CAST(... AS BLOB) so legacy TEXT-affinity multi-byte UTF-8 rows are measured in bytes, not codepoints.
+        const selectBlocks = this.db.prepare(
+            `SELECT session_id, block_id, summary_hash, summary_bytes FROM blocks
+             WHERE (session_id > ? OR (session_id = ? AND block_id > ?))
+               AND summary_bytes IS NOT NULL
+               AND LENGTH(CAST(summary_bytes AS BLOB)) >= ?
+             ORDER BY session_id, block_id LIMIT ?`,
+        );
+        const updateBlock = this.db.prepare(
+            `UPDATE blocks SET summary_bytes = ? WHERE session_id = ? AND block_id = ? AND summary_hash = ?`,
+        );
+        let blkSessCursor = "";
+        let blkIdCursor = "";
+        while (true) {
+            const rows = selectBlocks.all(blkSessCursor, blkSessCursor, blkIdCursor, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
+                session_id: string;
+                block_id: string;
+                summary_hash: string;
+                summary_bytes: Buffer | Uint8Array | string;
+            }>;
+            if (rows.length === 0) break;
+            const last = rows[rows.length - 1]!;
+            blkSessCursor = last.session_id;
+            blkIdCursor = last.block_id;
+
+            const updates: Array<{ sessionId: string; blockId: string; summaryHash: string; stored: Buffer; saved: number }> = [];
+            for (const row of rows) {
+                const rawBuf = typeof row.summary_bytes === "string"
+                    ? Buffer.from(row.summary_bytes, "utf8")
+                    : Buffer.isBuffer(row.summary_bytes)
+                        ? row.summary_bytes
+                        : Buffer.from(row.summary_bytes);
+                if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES || hasInlineBlockMagic(rawBuf)) continue;
+                const text = rawBuf.toString("utf8");
+                const encoded = encodeInlineBlockBytes(text);
+                if (!hasInlineBlockMagic(encoded) || encoded.byteLength >= rawBuf.byteLength) continue;
+                // Byte-exact round-trip proof (catches non-UTF-8 or malformed bytes too).
+                if (Buffer.compare(Buffer.from(decodeInlineBlockBytes(encoded), "utf8"), rawBuf) !== 0) continue;
+                updates.push({
+                    sessionId: row.session_id,
+                    blockId: row.block_id,
+                    summaryHash: row.summary_hash,
+                    stored: encoded,
+                    saved: rawBuf.byteLength - encoded.byteLength,
+                });
+            }
+            if (updates.length > 0) {
+                this.db.transaction(() => {
+                    for (const u of updates) {
+                        const res = updateBlock.run(u.stored, u.sessionId, u.blockId, u.summaryHash);
+                        if (res.changes > 0) {
+                            blocksCompressed++;
+                            blocksSavedBytes += u.saved;
+                        }
+                    }
+                });
+            }
+        }
+
+        // 3. Sweep zero-ref orphan content rows
+        const zeroRefDeleted = this.db.transaction(() => {
+            const res = this.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
+            return Number(res.changes ?? 0);
+        });
+
+        // 4. Reclaim physical pages when compaction or existing free pages warrant it
+        let freelistCount = 0;
+        try {
+            const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
+            freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
+        } catch { /* ignore */ }
+        let vacuumed: "full" | "incremental" | "none" = "none";
+        if (requestedVacuum !== "none" && (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256)) {
+            this.vacuum(requestedVacuum);
+            vacuumed = requestedVacuum;
+        }
+
+        const bytesAfter = measureTotalBytes();
+        return {
+            contentCompressed,
+            contentSavedBytes,
+            blocksCompressed,
+            blocksSavedBytes,
+            zeroRefDeleted,
+            vacuumed,
+            bytesBefore,
+            bytesAfter,
+            durationMs: Date.now() - startedAt,
+        };
+    }
+
     /** Freezes one session record as a checkpoint row + CAS blob. The row
      *  owns exactly one refcount on the blob; identical consecutive states
      *  dedup to a single CAS entry (the CoW behind cheap repeated
@@ -4207,7 +4444,7 @@ export class UnifiedStore {
         return rows.map((row) => ({
             blockId: row.block_id,
             summary: row.inline_summary_bytes !== null
-                ? Buffer.from(row.inline_summary_bytes).toString("utf8")
+                ? decodeInlineBlockBytes(row.inline_summary_bytes)
                 : row.cas_summary_bytes !== null
                     ? decodeContentBytes(row.cas_summary_bytes, row.cas_summary_algo).toString("utf8")
                     : "",
@@ -4573,7 +4810,7 @@ export class UnifiedStore {
             summaryHash: r.summary_hash as string,
             oneHash: (r.one_hash as string | null) ?? null,
             summary: r.inline_summary_bytes !== null
-                ? Buffer.from(r.inline_summary_bytes as Buffer).toString("utf8")
+                ? decodeInlineBlockBytes(r.inline_summary_bytes as Buffer | Uint8Array | string)
                 : r.cas_summary_bytes !== null
                     ? decodeContentBytes(r.cas_summary_bytes as Buffer, r.cas_summary_algo as string | null).toString("utf8")
                     : "",
