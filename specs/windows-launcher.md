@@ -11,7 +11,7 @@
 
 - **环境零污染**：修改 Windows 系统或用户全局环境变量的数量为 `0`；代理模式仅通过进程级 `CLOUD_CODE_URL` 生效，退出后点击原版图标 100% 直连官方。
 - **仅本机回环**：默认监听地址为 `127.0.0.1`、默认端口 `8787`，对外网暴露接口数为 `0`。
-- **启停时限确定**：启动后在 `15s`（30 × 500ms）内通过 `http://127.0.0.1:<Port>/__bili/health` 返回 HTTP `200` 判定就绪；停机时优先调用 `/__bili/shutdown` 并在 `6s`（20 × 300ms）内等待优雅排空与锁释放，残留强杀后在 `2s`（10 × 200ms）内确认端口与进程完全释放。
+- **启停时限确定**：启动后在 `15s`（30 × 500ms）内通过 `http://127.0.0.1:<Port>/__bili/health` 返回 HTTP `200` 判定就绪；停机时优先调用 `/__bili/shutdown` 并在 `15s`（50 × 300ms）内等待优雅排空与锁释放（覆盖服务端 `10s` 排空窗口），残留强杀后在 `2s`（10 × 200ms）内确认端口与进程完全释放。
 - **陈旧检测生效**：当 `billion-context-patched/dist/index.js` 或 `bili-antigravity.json` 修改时间晚于运行中代理启动时间时，在无运行中 Antigravity 或用户确认重启前提下 100% 触发先停后启。
 
 ## 3. 使用场景（Scenarios）
@@ -23,17 +23,17 @@
 
 ## 4. 验收条件（Acceptance Criteria）
 
-- **AC-1 默认配置合法且安全红线达标**：`bili-antigravity.json` 强制仅绑定 `127.0.0.1`、关闭自动更新、开启脱敏与报错豁免，并合并出 `44% → 36%` 无损 Snip 覆盖与 `idleColdMinutes: 0`。
-  - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip override`；`billion-context-patched/tests/windows-launcher.test.ts` → `bili-antigravity.json enforces loopback, redaction, error exemption, and safe snip watermarks`
+- **AC-1 默认配置合法且安全红线达标**：`bili-antigravity.json` 强制仅绑定 `127.0.0.1`、关闭自动更新、默认关闭 `outputSteering`/`effortRouting`（防工具回传轮误降思考档位）、开启 `sessions.gc`（7 天仅清未压缩旧会话）、开启脱敏与报错豁免，并合并出 `44% → 36%` 无损 Snip 覆盖与 `idleColdMinutes: 0`。
+  - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip override`；`billion-context-patched/tests/windows-launcher.test.ts` → `bili-antigravity.json enforces loopback, redaction, error exemption, and safe snip watermarks`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-1: bili-antigravity.json disables effortRouting, enables 7d session GC, and stop script drain exceeds 10s`
 - **AC-2 端口冲突与升级接管策略确定**：严格端口/手动启动冲突时快速失败，Windows 跨协议族端口冲突识别为忙碌且不误吞真实权限报错。
   - 校验：`billion-context-patched/tests/listen-policy.test.ts` → `decideEaddrinuse: strict-port and manual launches keep their fail-fast reasons`、`isPortBusyError: Windows cross-family collisions count as busy, real privilege errors do not`
 - **AC-3 端口归属探测准确识别外来进程**：健康接口返回 `pid` 与 `instanceId`，可识别真实外来进程监听而不误杀自身或无归属进程。
   - 校验：`billion-context-patched/tests/port-owner.test.ts` → `probeOwnerInfo: extracts pid + instanceId from a health body`、`findForeignOwner: real socket answering a foreign pid is detected`
 - **AC-4 一键启动、双引擎语法兼容、陈旧检测与不伤在役代理**：在可用 `pwsh` 与 Windows PowerShell 5.1 下均 0 语法错误；健康探针、BOM PID 解析与陈旧检测准确；缺产物/缺主程序快速失败，用户取消或运行中 `-ProxyOnly` 不强杀在役代理，严禁改全局环境变量。
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines`、`launch-antigravity.ps1 helper functions validate health probe, BOM PID parsing, and staleness detection`、`launch-antigravity.ps1 fails fast on missing artifacts and protects live proxy when user declines restart`
-- **AC-6 优雅停机与防误杀过滤**：先调用 `POST /__bili/shutdown` 优雅排空并删除 `bili-proxy.pid`（不触发强杀）；卡死兜底强杀仅针对匹配的 bili `node` 进程，绝不误杀无关 `node` 或 `Antigravity`。
-  - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `stop-bili-proxy.ps1 prefers graceful /__bili/shutdown and cleans PID without force-killing`、`stop-bili-proxy.ps1 fallback force-stop targets only matching bili node processes`
-- **AC-7 入口脚本与看板快捷入口契约**：批处理、静默 VBS 与 `open-bili-dashboard.cmd` 入口完备、UTF-8 输出、仅指向本机回环地址且无全局环境污染（GUI 弹窗交互与真桌面窗口拉起留待人工实测）。
+- **AC-5 优雅停机等待窗口与防误杀过滤**：先调用 `POST /__bili/shutdown` 优雅排空（最长等待 `15s`，大于服务端 `10s` 排空窗）并删除 `bili-proxy.pid`（不触发强杀）；卡死兜底强杀仅针对匹配的 bili `node` 进程，绝不误杀无关 `node` 或 `Antigravity`。
+  - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `stop-bili-proxy.ps1 prefers graceful /__bili/shutdown and cleans PID without force-killing`、`stop-bili-proxy.ps1 fallback force-stop targets only matching bili node processes`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-1: bili-antigravity.json disables effortRouting, enables 7d session GC, and stop script drain exceeds 10s`
+- **AC-6 入口脚本与看板快捷入口契约**：批处理、静默 VBS 与 `open-bili-dashboard.cmd` 入口完备、UTF-8 输出、仅指向本机回环地址且无全局环境污染（GUI 弹窗交互与真桌面窗口拉起留待人工实测）。
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `root Windows launcher entry scripts and isolation invariants hold`
 
 ## 5. 明确不做什么（Non-Goals）

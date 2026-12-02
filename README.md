@@ -11,7 +11,7 @@
 ### 1. Windows 一键隔离启动与进程治理
 - **隔离环境变量启动**：通过进程级 `CLOUD_CODE_URL=http://127.0.0.1:8787/bili/https://daily-cloudcode-pa.googleapis.com` 启动 Antigravity，不修改系统环境变量；退出后点击原版图标即可无缝切回官方直连。
 - **防 split-brain 与陈旧产物检测**：启动脚本自动检测 Electron 单实例冲突、清理残留代理进程，并在 `dist/index.js` 或 `bili-antigravity.json` 更新后按需安全重启代理。
-- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空与 SQLite 锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`）。
+- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（最长等待 15 秒，覆盖服务端 10 秒排空窗口）与 SQLite 锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页直接展示存储占用、Antigravity 关键开关实态、模型定价状态以及一键安全备份/清理入口。
 
 ### 2. 已集成的上游 Antigravity / `v1internal` 修复
 基于 `ranxianglei/billion-context` 基线 `bc0d6e99` 合入以下关键修复与测试：
@@ -33,7 +33,8 @@
   - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
-  - 支持 `outputSteering`（`verbosityLevel` / `effortRouting`）、可选轻模型 `summaryModel` 自动回退，以及更稳健的 `v1internal` SSE UTF-8 分帧解码。
+  - 支持 `outputSteering`（Antigravity 默认关闭 `effortRouting` 避免工具轮误降思考档位，需要时可在看板快捷配置随时开启），以及更稳健的 `v1internal` SSE UTF-8 分帧解码与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀）。
+  - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩（向下兼容历史未压缩记录）与 7 天超龄未压缩会话自动安全清理（绝不触碰已压缩会话）。
 
 ---
 
@@ -53,7 +54,6 @@
     ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
     ├── kernel/                    # acp-kernel 压缩内核源码与测试（含 ccr-preview）
     ├── benchmarks/                # Metrics v2 离线确定性评测套件
-    ├── pi-subagents/              # 内置子包源码与测试
     ├── scripts/                   # 构建与检查脚本
     └── tests/                     # 单元测试套件
 ```
@@ -73,12 +73,11 @@
 git clone https://github.com/sbtxdy/billion-context-antigravity.git
 cd billion-context-antigravity\billion-context-patched
 
-# 安装依赖（含 kernel 与 pi-subagents 子包）
+# 安装依赖（含 kernel 子包）
 npm install --ignore-scripts --no-fund --no-audit
 npm --prefix kernel install --ignore-scripts --no-fund --no-audit
-npm --prefix pi-subagents install --ignore-scripts --no-fund --no-audit
 
-# 构建 kernel、pi-subagents 与代理主产物 dist/index.js
+# 构建 kernel 与代理主产物 dist/index.js
 npm run build
 ```
 
@@ -119,7 +118,8 @@ npm run build
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`（含 `exemptErrors` + `structured` 预览）、`outputSteering`、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `idleColdMinutes` + 无损 `snipEnabled`）。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `idleColdMinutes` + 无损 `snipEnabled`）；`outputSteering` 默认关闭（避免在工具回传轮误将模型思考档位压至 `low`）。
+- `sessions.gc`：默认开启安全自动清理（`enabled: true`, `maxAgeDays: 7`），仅清理超过 7 天且从未产生压缩块的纯临时会话并增量回收空间，所有已压缩会话永久保留。
 - `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的压缩触发阈值（含 `44% → 36%` 无损 Snip 水位，抢在 `46%` 硬截断之前）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
 
 ---
@@ -140,6 +140,8 @@ npm run bench -- --assert
 
 # 运行 v2.0.0 增强模块与 Antigravity / v1internal 核心补丁单测
 node --import ./tests/preload-test-env.mjs --import tsx --test `
+  tests/antigravity-polish.test.ts `
+  tests/lossless-cache-integrity.test.ts `
   tests/batch-prune-idle-snip.test.ts `
   tests/compress-audit-and-redact.test.ts `
   tests/issue6457-v1internal-checkpoint.test.ts `
@@ -147,7 +149,7 @@ node --import ./tests/preload-test-env.mjs --import tsx --test `
   tests/issue6963-v1internal-continuation.test.ts `
   tests/issue6964-401-strip-retry.test.ts `
   tests/issue3129-v1internal.test.ts `
-  tests/issue-393-registry-window.test.ts `
+  tests/registry.test.ts `
   tests/routing.test.ts `
   tests/wire-contract.test.ts
 ```

@@ -31,8 +31,8 @@
   - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `emergency snip triggers at 60%, stops at 48%, archives losslessly, preserves thoughts/calls/tail`、`P0/P1 guards: ingestClean preserves CCR placeholders, replay deducts snip baseline, ACP tools & allowCcrArchive gated`
 - **AC-3 敏感凭证脱敏精度、幂等性与入站冻结**：主流凭证 100% 脱敏且幂等；占位符、代码标识符与畸形 PEM 头不被误改；短 `read_file`/`.env` Google 响应脱敏并冻结重放。
   - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `redactSecretsInText scrubs major credential families deterministically and is idempotent`、`redactSecretsInText does not corrupt placeholders, code identifiers, or malformed PEM headers`、`applyLiveZoneIngestClean redacts short read_file/.env Google functionResponse and freezes replay`
-- **AC-4 相对日期锚定与 4 维摘要审计闭环**：跨年中英文相对日期正确锚定并跳过行内代码；4 维审计准确识别 4 类缺陷；`billion-context-patched/src/stream.ts` 压缩提交链路串联脱敏、`warn` 回执和 `strict` 拦截，且配置校验严格。
-  - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `groundRelativeDates anchors ZH/EN relative dates across year boundary, skips code, and is idempotent`、`auditCompressedBlock detects missing paths, swallowed errors, hallucinated refs, and degenerate text`、`stream.ts applyRanges runs pre-commit sanitization, warn-mode audit receipts, and strict-mode blocking`、`parseCompressSettings validates ingestClean.redactSecrets and compressAudit strictly`
+- **AC-4 相对日期锚定、4 维摘要审计闭环与 Antigravity 路径降噪**：跨年中英文相对日期正确锚定并跳过行内代码；4 维审计准确识别 4 类缺陷并自动排除 Antigravity 内部路径（`.gemini/`、`.system_generated/`、`SKILL.md`、`brain/*/scratch|steps/`、`agent-transcripts/`、`browser_sandbox/`）避免误报 `missing_paths`；仅在 `blockOps` 开启时于审计回执提示 `acp_rewrite`；`billion-context-patched/src/stream.ts` 压缩提交链路串联脱敏、`warn` 回执和 `strict` 拦截，且配置校验严格。
+  - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `groundRelativeDates anchors ZH/EN relative dates across year boundary, skips code, and is idempotent`、`auditCompressedBlock detects missing paths, swallowed errors, hallucinated refs, and degenerate text`、`stream.ts applyRanges runs pre-commit sanitization, warn-mode audit receipts, and strict-mode blocking`、`parseCompressSettings validates ingestClean.redactSecrets and compressAudit strictly`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-3: compress-audit ignores Antigravity system paths and gates acp_rewrite receipt hint on blockOps`
 - **AC-5 输出引导协议安全追加与轮次分类**：L0 为空、L1–L4 哨兵隔离；Anthropic 阵列系统提示在 `cache_control` 断点后追加；内核正确区分新用户提问与机械工具回传。
   - 校验：`billion-context-patched/tests/output-steering.test.ts` → `steeringText: L0 is none, L1-L4 are sentinel-wrapped and distinct`、`anthropic: appends AFTER an array system, preserving cache_control breakpoints`；`billion-context-patched/kernel/tests/output-steering.test.ts` → `classifyTurn: any user-signal block short-circuits to new_user_ask`
 - **AC-6 端到端离线确定性压测门禁**：`debug-crash-loop`、`security-and-time-hygiene` 与 `compress-audit-adversarial` 三个场景全绿达标。
@@ -47,6 +47,8 @@
 - 不在裁剪、脱敏或摘要质检中调用任何外部 LLM 或网络服务。
 - 不在 `warn` 模式下强行拒绝用户的 `compress` 请求（仅附加诊断提醒；拦截仅在显式配置 `mode: "strict"` 时生效）。
 - 不篡改已经被 CCR 替换的占位符文本，也不修改行内代码（反引号包裹内容）中的日期字面量。
+- 不在 `blockOps` 未开启时在审计回执中向模型推荐不可用的 `acp_rewrite` 工具。
+- 不在 Antigravity 默认预设中开启 `outputSteering.effortRouting`（保留手动在看板开启的能力，但不默认强压工具轮思考档位）。
 - 不裁剪仍在近期保护窗口内的最新工具输出、思考分片或未闭合的工具调用对。
 
 ## 6. 技术约束（Constraints）

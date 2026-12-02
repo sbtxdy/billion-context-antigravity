@@ -10,10 +10,8 @@ node_modules/
 dist/
 billion-context-patched/node_modules/
 billion-context-patched/kernel/node_modules/
-billion-context-patched/pi-subagents/node_modules/
 billion-context-patched/dist/
 billion-context-patched/kernel/dist/
-billion-context-patched/pi-subagents/dist/
 
 # Local env, scratch, and test state
 .env
