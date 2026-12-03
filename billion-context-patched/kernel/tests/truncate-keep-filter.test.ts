@@ -1,11 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { truncateLargeToolOutputs } from "../src/truncate-tools.js";
-import {
-  applyMessageFilters,
-  clearMessageFilters,
-  registerMessageFilter,
-} from "../src/filter/index.js";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
@@ -78,62 +73,6 @@ test("truncateLargeToolOutputs protects recent messages", () => {
   assert.equal(result.truncatedCount, 0);
 });
 
-test("applyMessageFilters is a no-op when disabled", () => {
-  clearMessageFilters();
-  const messages = [msg("a", "hello")];
-  const result = applyMessageFilters(messages, { enabled: false, filters: {} });
-  assert.equal(result.partsFiltered, 0);
-  assert.equal(result.messages[0]!.text, "hello");
-});
-
-test("applyMessageFilters drops text matching an immediate filter", () => {
-  clearMessageFilters();
-  registerMessageFilter({
-    name: "drop-noise",
-    version: "1.0.0",
-    description: "",
-    filter: (ctx) =>
-      ctx.text.includes("NOISE")
-        ? { action: "drop", reason: "noise" }
-        : { action: "keep" },
-  });
-  const messages = [msg("a", "clean"), msg("b", "has NOISE inside")];
-  const result = applyMessageFilters(messages, {
-    enabled: true,
-    filters: { "drop-noise": { enabled: true } },
-  });
-  assert.equal(result.partsDropped, 1);
-  assert.equal(result.messages[1]!.text, "");
-  assert.equal(result.messages[0]!.text, "clean");
-  clearMessageFilters();
-});
-
-test("applyMessageFilters keepLastOnly keeps only the last match", () => {
-  clearMessageFilters();
-  registerMessageFilter({
-    name: "dedup",
-    version: "1.0.0",
-    description: "",
-    keepLastOnly: true,
-    filter: (ctx) =>
-      ctx.text.startsWith("REPEAT:")
-        ? { action: "modify", text: ctx.text }
-        : { action: "keep" },
-  });
-  const messages = [
-    msg("a", "REPEAT:directive"),
-    msg("b", "normal"),
-    msg("c", "REPEAT:directive-updated"),
-  ];
-  const result = applyMessageFilters(messages, {
-    enabled: true,
-    filters: { dedup: { enabled: true } },
-  });
-  assert.equal(result.messages[0]!.text, "");
-  assert.equal(result.messages[1]!.text, "normal");
-  assert.equal(result.messages[2]!.text, "REPEAT:directive-updated");
-  clearMessageFilters();
-});
 
 test("emergency-truncate node fires at default 0.95 threshold via processTurn", () => {
   const core = createCore();

@@ -665,7 +665,6 @@ export interface Config {
   rules?: RulesConfig;
   /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
   ccr?: CcrConfig;
-  messageFilters?: import("./filter/types.js").MessageFiltersConfig;
 }
 
 export type CompressMode = "range" | "message";

@@ -22,7 +22,6 @@ import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
 import type { EmergencyTruncateLatchEntry } from "./types.js";
 import { createContentStore } from "./content-store.js";
 import type { MessageContentStore } from "./content-store.js";
-import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
@@ -1198,7 +1197,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       ccrStoreNode,
       absorbHideNode,
       absorbPromptNode,
-      filterNode,
       hideCompressCallsNode,
       viewLatchNode,
       createRecommendNode(warn),
@@ -1443,16 +1441,6 @@ const absorbPromptNode: PipelineNode = {
       messages: applied.messages,
       effects: { ...io.effects, absorbPromptedCount: applied.promptedCount },
     };
-  },
-};
-
-const filterNode: PipelineNode = {
-  name: "filter",
-  enabled: (_io, ctx) =>
-    !!ctx.config.messageFilters?.enabled && listMessageFilters().length > 0,
-  run(io, ctx) {
-    const applied = applyMessageFilters(io.messages, ctx.config.messageFilters);
-    return { ...io, messages: applied.messages };
   },
 };
 

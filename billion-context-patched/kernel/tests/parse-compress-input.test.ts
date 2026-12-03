@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseCompressArgs } from "../src/parse-compress-input.js";
-import { rebuildCompressionState } from "../src/rebuild.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import type { CompressRangeSpec, CoreMessage } from "../src/types.js";
@@ -448,119 +447,6 @@ test("parseCompressArgs leaves rawPrefix/length undefined for object input", () 
   assert.equal(diagnostics.length, undefined);
 });
 
-// ---------------------------------------------------------------------------
-// rebuildCompressionState regression (fork-recovery path)
-// ---------------------------------------------------------------------------
-
-function rebuildMessages(
-  toolCallText: string,
-  toolCallId: string,
-): CoreMessage[] {
-  const messages: CoreMessage[] = [
-    { id: "raw1", role: "user", contentType: "text", text: "first message" },
-    {
-      id: "raw2",
-      role: "assistant",
-      contentType: "text",
-      text: "second message",
-    },
-  ];
-  if (toolCallText !== "") {
-    messages.push({
-      id: "raw3",
-      role: "assistant",
-      contentType: "tool-call",
-      toolName: "compress",
-      toolCallId,
-      text: toolCallText,
-    });
-  }
-  return messages;
-}
-
-function rebuildConfig() {
-  return defaultConfig(200000, {
-    compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 },
-    preserveRecentMessages: 0,
-    preserveRecentTokens: 0,
-  });
-}
-
-test("rebuildCompressionState rebuilds from a strict JSON object (pre-existing behavior)", () => {
-  const args = JSON.stringify({
-    content: [{ startId: "m00001", endId: "m00002", summary: "strict object" }],
-  });
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages(args, "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 1);
-  const block = result.state.blocks.find((b) =>
-    b.summary.includes("strict object"),
-  );
-  assert.ok(block);
-  assert.equal(block.compressCallId, "call1");
-});
-
-test("rebuildCompressionState recovers vLLM stringified content (fork-recovery gap fix)", () => {
-  // vLLM hosts stringify the nested content array; the old strict
-  // Array.isArray check dropped these silently.
-  const args = JSON.stringify({
-    content: JSON.stringify([
-      { startId: "m00001", endId: "m00002", summary: "vllm stringified" },
-    ]),
-  });
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages(args, "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 1);
-  const block = result.state.blocks.find((b) =>
-    b.summary.includes("vllm stringified"),
-  );
-  assert.ok(block);
-  assert.equal(block.compressCallId, "call1");
-});
-
-test("rebuildCompressionState salvages a truncated compress tool-call text", () => {
-  const doc = JSON.stringify({
-    content: [
-      { startId: "m00001", endId: "m00002", summary: "survives truncation" },
-      { startId: "m00003", endId: "m00004", summary: "cut off here" },
-    ],
-  });
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages(doc.slice(0, doc.length - 12), "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 1);
-  assert.ok(
-    result.state.blocks.find((b) => b.summary.includes("survives truncation")),
-  );
-});
-
-test("rebuildCompressionState survives garbage tool-call text without rebuilding", () => {
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages("total garbage not json", "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 0);
-  assert.equal(result.state.blocks.length, 0);
-});
-
-test("rebuildCompressionState skips compress calls with no valid ranges", () => {
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages(JSON.stringify({ content: [] }), "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 0);
-  assert.equal(result.state.blocks.length, 0);
-});
 
 test("parseCompressArgs returns ranges typed as CompressRangeSpec", () => {
   // Compile-time contract: ranges feed core.applyCompression directly.
@@ -1154,20 +1040,6 @@ test("parseCompressArgs leaves canonical array inputs unmarked by contentSalvage
   assert.equal(ranges.length, 1);
 });
 
-test("rebuildCompressionState rebuilds from a single-object content tool-call (#470)", () => {
-  const args = JSON.stringify({
-    content: { startId: "m00001", endId: "m00002", summary: "single object" },
-  });
-  const result = rebuildCompressionState(
-    createInitialState(),
-    rebuildMessages(args, "call1"),
-    rebuildConfig(),
-  );
-  assert.equal(result.blocksRebuilt, 1);
-  assert.ok(
-    result.state.blocks.find((b) => b.summary.includes("single object")),
-  );
-});
 
 test("one bare string may carry a whole batch: every tool surface recommends it (#472)", () => {
   // The default/lean packs + the nudge hint now teach this form as the

@@ -66,8 +66,8 @@ export function viewLatchConfigDigest(ctx: PipelineContext): string {
     // the latch and re-judges every message under the CURRENT config.
     ccr: resolveCcrConfig(ctx.config),
     filters: {
-      enabled: ctx.config.messageFilters?.enabled ?? false,
-      filters: ctx.config.messageFilters?.filters ?? null,
+      enabled: false,
+      filters: null,
     },
   });
 }

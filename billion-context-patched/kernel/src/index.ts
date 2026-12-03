@@ -134,7 +134,7 @@ export {
   rewriteBlockSummary,
 } from "./block-ops.js";
 export type { BlockOpOutcome } from "./block-ops.js";
-export { buildStatusReport, buildRecap } from "./report.js";
+export { buildStatusReport } from "./report.js";
 export type { StatusReportOptions, StatusReportMeta } from "./report.js";
 export { segmentGroups } from "./segment.js";
 export type { SegmentItem } from "./segment.js";
@@ -288,8 +288,6 @@ export type {
   RemoveRuleResult,
   ClearRulesResult,
 } from "./rules.js";
-export { rebuildCompressionState } from "./rebuild.js";
-export type { RebuildResult, RebuildPorts } from "./rebuild.js";
 export { parseCompressArgs } from "./parse-compress-input.js";
 export type {
   CompressParseDiagnostics,
@@ -303,26 +301,11 @@ export {
   formatTagTime,
 } from "./render-refs.js";
 export type { RenderStrategy } from "./render-refs.js";
-export { resolveTransformChannel } from "./transform-channel.js";
-export type { TransformChannel } from "./transform-channel.js";
-export {
-  searchBlocks,
-  searchBlocksAsync,
-  blockDocs,
-  messageDocs,
-} from "./search.js";
-export {
-  clearDocFeatures,
-  docCacheInfo,
-  docFeatures,
-  setDocCacheCap,
-} from "./search.js";
+export { searchBlocks, blockDocs, messageDocs } from "./search.js";
 export type {
   SearchResult,
   SearchOptions,
   SearchAlgorithm,
-  AsyncSearchAlgorithm,
-  AnySearchAlgorithm,
   SearchDoc,
   SearchDocKind,
   ScoredBlock,
@@ -359,8 +342,6 @@ export {
   type NodeIO,
   type NodeEffects,
 } from "./pipeline.js";
-export * from "./filter/index.js";
-
 export { VIABLE_RANGE_MIN_TOKENS, viableRanges } from "./viable.js";
 export {
   classifyTurn,

@@ -79,7 +79,7 @@ function runSearch(
   docs: SearchDoc[],
   query: string,
   options: SearchOptions,
-): SearchResult[] | Promise<SearchResult[]> {
+): SearchResult[] {
   const limit = options.limit ?? 10;
   const previewLength = options.previewLength ?? 200;
   const minScore = options.minScore ?? 0.01;
@@ -90,68 +90,36 @@ function runSearch(
   if (!algo) return [];
   if (docs.length === 0) return [];
 
-  const scoredOrPromise = algo.score(docs, query);
-
-  const buildResults = (weighted: ScoredBlock[]): SearchResult[] => {
-    const byRef = new Map(docs.map((d) => [d.ref, d]));
-    return weighted
-      .map((s): SearchResult | null => {
-        const doc = byRef.get(s.ref);
-        if (!doc) return null;
-        return {
-          kind: doc.kind,
-          ref: doc.ref,
-          blockId: doc.blockId,
-          tier: doc.tier ?? 1,
-          score: s.score,
-          title: doc.title,
-          preview: makePreview(doc.text, query, previewLength),
-          role: doc.role,
-          tokens: doc.tokens,
-        };
-      })
-      .filter((r): r is SearchResult => r !== null && r.score >= minScore)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  };
-
-  if (scoredOrPromise instanceof Promise) {
-    return scoredOrPromise.then((raw) =>
-      buildResults(applyRoleWeight(raw, docs, rw)),
-    );
-  }
-  return buildResults(applyRoleWeight(scoredOrPromise, docs, rw));
+  const weighted = applyRoleWeight(algo.score(docs, query), docs, rw);
+  const byRef = new Map(docs.map((d) => [d.ref, d]));
+  return weighted
+    .map((s): SearchResult | null => {
+      const doc = byRef.get(s.ref);
+      if (!doc) return null;
+      return {
+        kind: doc.kind,
+        ref: doc.ref,
+        blockId: doc.blockId,
+        tier: doc.tier ?? 1,
+        score: s.score,
+        title: doc.title,
+        preview: makePreview(doc.text, query, previewLength),
+        role: doc.role,
+        tokens: doc.tokens,
+      };
+    })
+    .filter((r): r is SearchResult => r !== null && r.score >= minScore)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
 }
 
-/** Sync entry — throws for async algorithms. Pass docs from blockDocs() + messageDocs(). */
+/** Sync entry. Pass docs from blockDocs() + messageDocs(). */
 export function searchBlocks(
   docs: SearchDoc[],
   query: string,
   options: SearchOptions = {},
 ): SearchResult[] {
-  const result = runSearch(docs, query, options);
-  if (result instanceof Promise) {
-    throw new Error(
-      `searchBlocks: algorithm "${options.algorithm ?? DEFAULT_ALGORITHM}" is async (e.g. semantic). Use searchBlocksAsync() instead.`,
-    );
-  }
-  return result;
-}
-
-export {
-  clearDocFeatures,
-  docCacheInfo,
-  docFeatures,
-  setDocCacheCap,
-} from "./doc-cache.js";
-export type { DocFeatures } from "./doc-cache.js";
-
-export async function searchBlocksAsync(
-  docs: SearchDoc[],
-  query: string,
-  options: SearchOptions = {},
-): Promise<SearchResult[]> {
-  return await runSearch(docs, query, options);
+  return runSearch(docs, query, options);
 }
 
 /**

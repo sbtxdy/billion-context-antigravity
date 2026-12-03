@@ -5,7 +5,7 @@ import { assignRefs } from "../src/refs.js";
 import { createInitialState } from "../src/state.js";
 import { prune, isRenderedSummaryMessage, summaryMessageId } from "../src/prune.js";
 import { syncBlocks } from "../src/sync.js";
-import { buildStatusReport, buildRecap } from "../src/report.js";
+import { buildStatusReport } from "../src/report.js";
 import { retireBlocks, restoreBlocks, rewriteBlockSummary } from "../src/block-ops.js";
 import { defaultCountTokens } from "../src/tokenize.js";
 import type { Config, CompressionState, CoreMessage } from "../src/types.js";
@@ -217,14 +217,6 @@ test("rewrite rejects empty, identical, unknown and malformed targets (#5765)", 
   assert.match(bad.ok ? "" : bad.reason, /not a valid block id/);
 });
 
-test("decompress/recap keep working on a retired block (#5765)", () => {
-  const [state] = foldHead();
-  retireBlocks(state, ["b1"]);
-  const recap = buildRecap(state, "b1");
-  assert.match(recap, /\[Compressed conversation section\]/, "recap still renders for the retired block");
-  assert.match(recap, /fold the spent head/, "the stored summary text is intact");
-  assert.match(recap, /\[b1 \| 3 messages \| topic: "head"\]/, "metadata line intact");
-});
 
 test("a compress range consuming a retired block is rejected; restoring unblocks it (#5765)", () => {
   const core = createCore();

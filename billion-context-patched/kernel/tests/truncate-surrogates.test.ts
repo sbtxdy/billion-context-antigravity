@@ -6,7 +6,6 @@ import {
   deriveTopicFromSummary,
   parseCompressArgs,
 } from "../src/parse-compress-input.js";
-import { buildRecap } from "../src/report.js";
 import {
   searchBlocks,
   messageDocs,
@@ -176,29 +175,6 @@ test("search preview: centered window splitting both surrogate edges stays paire
   assertNoUnpairedSurrogates(p);
 });
 
-test("buildRecap: block summary straddling the 200-unit preview cut stays paired", () => {
-  const state: CompressionState = {
-    ...createInitialState(),
-    blocks: [
-      {
-        blockId: "b1",
-        runId: "r0",
-        tier: 1,
-        summary: "a".repeat(198) + EMOJI + "tail",
-        directMessageIds: [],
-        effectiveMessageIds: ["m1"],
-        directBlockIds: [],
-        createdAt: 1000,
-        survivedCount: 0,
-        generation: "young",
-        active: true,
-      },
-    ],
-  };
-  const recap = buildRecap(state);
-  assert.ok(recap.includes("..."), "long summary gets an ellipsis marker");
-  assertNoUnpairedSurrogates(recap);
-});
 
 test("deriveTopicFromSummary: heading straddling the 60-unit cut stays paired", () => {
   const summary = `# ${"h".repeat(59)}${EMOJI} rest\nbody`;

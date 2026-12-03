@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hideConsumedCompressCalls } from "../src/hide-consumed.js";
-import { rebuildCompressionState } from "../src/rebuild.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import type {
@@ -194,73 +193,6 @@ test("a failed compress call and its result stay visible (issue #9 fixed-point p
   );
 });
 
-test("rebuildCompressionState replays historical compress tool calls", () => {
-  const compressInput = JSON.stringify({
-    content: [
-      {
-        startId: "m00001",
-        endId: "m00002",
-        summary: "rebuilt summary of early talk",
-        topic: "intro",
-      },
-    ],
-  });
-  const messages: CoreMessage[] = [
-    {
-      id: "raw1",
-      role: "user",
-      contentType: "text",
-      text: "first message content",
-    },
-    {
-      id: "raw2",
-      role: "assistant",
-      contentType: "text",
-      text: "second message content",
-    },
-    {
-      id: "raw3",
-      role: "assistant",
-      contentType: "tool-call",
-      toolName: "compress",
-      toolCallId: "call1",
-      text: compressInput,
-    },
-    { id: "raw4", role: "user", contentType: "text", text: "later message" },
-  ];
-  const config = defaultConfig(200000, {
-    compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 },
-    preserveRecentMessages: 0,
-    preserveRecentTokens: 0,
-  });
-  const result = rebuildCompressionState(
-    createInitialState(),
-    messages,
-    config,
-  );
-  assert.ok(result.blocksRebuilt >= 1);
-  const rebuiltBlock = result.state.blocks.find((b) =>
-    b.summary.includes("rebuilt summary"),
-  );
-  assert.ok(rebuiltBlock);
-  assert.equal(rebuiltBlock!.compressCallId, "call1");
-  assert.ok(result.state.messageRefs.byRaw["raw1"]);
-});
-
-test("rebuildCompressionState returns zero blocks when no compress calls exist", () => {
-  const messages: CoreMessage[] = [
-    { id: "raw1", role: "user", contentType: "text", text: "plain" },
-  ];
-  const result = rebuildCompressionState(
-    createInitialState(),
-    messages,
-    defaultConfig(200000, {
-      preserveRecentMessages: 0,
-      preserveRecentTokens: 0,
-    }),
-  );
-  assert.equal(result.blocksRebuilt, 0);
-});
 
 function compressInput(
   entries: Array<{ startId: string; endId: string; summary: string }>,

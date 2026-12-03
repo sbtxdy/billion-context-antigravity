@@ -1,5 +1,4 @@
 import type { SearchAlgorithm, SearchDoc, ScoredBlock } from "../types.js";
-import { docFeatures } from "../doc-cache.js";
 
 /**
  * Substring counting — the original baseline algorithm.
@@ -19,7 +18,7 @@ export const substringAlgorithm: SearchAlgorithm = {
       .filter((t) => t.length > 0);
     if (terms.length === 0) return docs.map((d) => ({ ref: d.ref, score: 0 }));
     return docs.map((d) => {
-      const haystack = docFeatures(d.text).lower; // memoized across calls
+      const haystack = d.text.toLowerCase();
       let score = 0;
       for (const term of terms) score += countOccurrences(haystack, term);
       return { ref: d.ref, score };

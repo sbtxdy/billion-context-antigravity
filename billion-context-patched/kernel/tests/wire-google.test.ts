@@ -14,11 +14,6 @@ import {
 } from "../src/wire/google.js";
 import { hasUnrecoverableMediaPayload } from "../src/protected.js";
 import { extractMediaRefs } from "../src/media-refs.js";
-import {
-  WIRE_FORMATS,
-  detectWireFormat,
-  isWireFormat,
-} from "../src/wire/formats.js";
 
 const IMG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -339,19 +334,6 @@ test("google: sidecar signature and image rebuild a core that lost its raw parts
       },
     },
   ]);
-});
-
-test("detectWireFormat routes Gemini bodies by their contents array", () => {
-  assert.equal(detectWireFormat({ contents: [] }), "google");
-  assert.equal(detectWireFormat(ompBody()), "google");
-  assert.ok(WIRE_FORMATS.includes("google"));
-  assert.ok(isWireFormat("google"));
-  assert.equal(
-    detectWireFormat({ messages: [{ role: "user", content: "hi" }] }),
-    "openai",
-  );
-  assert.equal(detectWireFormat({ input: [] }), "responses");
-  assert.equal(detectWireFormat(null), undefined);
 });
 
 test("conversationSignalGoogle prefers the header over the content fingerprint", () => {

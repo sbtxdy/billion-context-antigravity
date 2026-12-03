@@ -34,7 +34,6 @@ test("defaultNodes exposes the canonical ordered pipeline", () => {
     "ccr-store",
     "absorb-hide",
     "absorb-prompt",
-    "filter",
     "hide-compress-calls",
     "view-latch",
     "recommend",
@@ -51,14 +50,6 @@ test("emergency-truncate is the last token-reducing node; render-refs is final",
   const renderIdx = nodes.findIndex((n) => n.name === "render-refs");
   assert.ok(truncateIdx >= 0 && renderIdx === truncateIdx + 1);
   assert.equal(renderIdx, nodes.length - 1);
-});
-
-test("filter node runs AFTER prune (operates only on post-compression visible content)", () => {
-  const core = createCore();
-  const nodes = core.defaultNodes();
-  const pruneIdx = nodes.findIndex((n) => n.name === "prune");
-  const filterIdx = nodes.findIndex((n) => n.name === "filter");
-  assert.ok(filterIdx > pruneIdx);
 });
 
 test("renderVisibleRefs derives tags from the ref map (single source of truth)", () => {

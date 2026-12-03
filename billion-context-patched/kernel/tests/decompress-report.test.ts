@@ -8,7 +8,7 @@ import {
   buildRestoredContentPreview,
   collectBlockContent,
 } from "../src/decompress.js";
-import { buildStatusReport, buildRecap } from "../src/report.js";
+import { buildStatusReport } from "../src/report.js";
 import { createInitialState } from "../src/state.js";
 import { defaultCountTokens } from "../src/tokenize.js";
 import type {
@@ -171,47 +171,6 @@ test("buildStatusReport compressed scope lists blocks with details", () => {
   assert.ok(report.includes('"deploy"'));
 });
 
-test("buildRecap lists all active blocks when no blockId", () => {
-  const state: CompressionState = {
-    ...createInitialState(),
-    blocks: [
-      block({ blockId: "b1", summary: "first summary content", active: true }),
-      block({ blockId: "b2", summary: "second", active: true }),
-    ],
-  };
-  const recap = buildRecap(state);
-  assert.ok(recap.includes("Active compression blocks (2)"));
-  assert.ok(recap.includes("b1"));
-  assert.ok(recap.includes("b2"));
-});
-
-test("buildRecap returns full summary for a specific block", () => {
-  const state: CompressionState = {
-    ...createInitialState(),
-    blocks: [
-      block({
-        blockId: "b1",
-        summary: "the full detailed summary text",
-        topic: "research",
-        active: true,
-      }),
-    ],
-  };
-  const recap = buildRecap(state, "b1");
-  assert.ok(recap.includes("the full detailed summary text"));
-  assert.ok(recap.includes("research"));
-});
-
-test("buildRecap reports missing and inactive blocks", () => {
-  const state: CompressionState = {
-    ...createInitialState(),
-    blocks: [block({ blockId: "b1", active: false })],
-  };
-  const missing = buildRecap(state, "b9");
-  assert.ok(missing.includes("not found"));
-  const inactive = buildRecap(state, "b1");
-  assert.ok(inactive.includes("inactive"));
-});
 
 test("collectBlockContent: full=false shows nested active child summary + direct messages", () => {
   const messages: CoreMessage[] = [

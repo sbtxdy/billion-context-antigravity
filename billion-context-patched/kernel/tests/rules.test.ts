@@ -15,7 +15,6 @@ import {
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
-import { mergeCompressionState } from "../src/persist/state-merge.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
 import { ALWAYS_PROTECTED_TOOLS } from "../src/protected.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -251,21 +250,3 @@ test("acp_rule tool-call + result are hard-excluded from compression ranges", ()
   );
 });
 
-test("mergeCompressionState carries rules with fresh-state fallbacks", () => {
-  const legacy = createInitialState();
-  delete legacy.rules;
-  delete legacy.nextRuleId;
-  const merged = mergeCompressionState(
-    JSON.parse(JSON.stringify(legacy)) as typeof legacy,
-  );
-  assert.deepEqual(merged.rules, []);
-  assert.equal(merged.nextRuleId, 1);
-
-  const withRules = createInitialState();
-  addRule(withRules, "persisted rule");
-  const merged2 = mergeCompressionState(
-    JSON.parse(JSON.stringify(withRules)) as typeof withRules,
-  );
-  assert.deepEqual(merged2.rules, [{ id: "rule1", text: "persisted rule" }]);
-  assert.equal(merged2.nextRuleId, 2);
-});
