@@ -30,6 +30,50 @@ import {
 } from "./ccr-preview.js";
 import { join } from "node:path";
 
+function hasStructuredGoogleResponseError(message: CoreMessage): boolean {
+  const rawParts = (message as { rawGoogleParts?: unknown }).rawGoogleParts;
+  if (!Array.isArray(rawParts)) return false;
+  for (const part of rawParts) {
+    if (!part || typeof part !== "object") continue;
+    const fr = (part as { functionResponse?: unknown }).functionResponse;
+    if (!fr || typeof fr !== "object") continue;
+    const resp = (fr as { response?: unknown }).response;
+    if (!resp || typeof resp !== "object" || Array.isArray(resp)) continue;
+    const rec = resp as Record<string, unknown>;
+    if (rec.isError === true || rec.is_error === true) return true;
+    if (rec.ok === false) return true;
+    if (
+      rec.ok !== true &&
+      typeof rec.error === "string" &&
+      rec.error.trim().length > 0
+    ) {
+      return true;
+    }
+    if (
+      rec.ok !== true &&
+      rec.error !== null &&
+      typeof rec.error === "object"
+    ) {
+      return true;
+    }
+    if (
+      typeof rec.exitCode === "number" &&
+      Number.isFinite(rec.exitCode) &&
+      rec.exitCode !== 0
+    ) {
+      return true;
+    }
+    if (
+      typeof rec.exit_code === "number" &&
+      Number.isFinite(rec.exit_code) &&
+      rec.exit_code !== 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * CCR — content-cached retrieval (issue #352 / billion-context#1097).
  *
@@ -652,7 +696,8 @@ export function storeLargeResults(
     const kind = classifyKind(toolName);
     if (
       cfg.exemptErrors === true &&
-      detectErrorToolResult(text, toolName, kind).isError
+      (hasStructuredGoogleResponseError(message) ||
+        detectErrorToolResult(text, toolName, kind).isError)
     ) {
       return message;
     }

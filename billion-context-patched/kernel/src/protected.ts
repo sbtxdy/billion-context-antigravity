@@ -740,13 +740,24 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
     for (const p of m.rawGoogleParts) {
       const part = asObj(p);
       if (!part) continue;
-      if (part.fileData != null || part.videoMetadata != null)
+      if (
+        part.fileData != null ||
+        part.file_data != null ||
+        part.videoMetadata != null ||
+        part.video_metadata != null
+      )
         return !hasRefRecoverableMediaPayload(msg);
       const fr = asObj(part.functionResponse);
       if (fr && Array.isArray(fr.parts)) {
         for (const np of fr.parts) {
           const sub = asObj(np);
-          if (sub && (sub.fileData != null || sub.videoMetadata != null))
+          if (
+            sub &&
+            (sub.fileData != null ||
+              sub.file_data != null ||
+              sub.videoMetadata != null ||
+              sub.video_metadata != null)
+          )
             return !hasRefRecoverableMediaPayload(msg);
         }
       }

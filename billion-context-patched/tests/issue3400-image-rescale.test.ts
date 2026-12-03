@@ -499,3 +499,125 @@ test("PTC original receipt: Google-wire tool results protect only matching image
     const nout = await applyImageRescalePass([neg], ctx);
     assert.notEqual(nout[0], neg, "invalid receipt follows ordinary shrink on the Google wire");
 });
+
+test("AC-H4: multi-image Google functionResponse rescale annotates indexed refs and acp_read_original_image fetches each original", async () => {
+    const { session, ctx } = ctxFor("s-multi-google-rescale");
+    const BIG_B = await makePng(2000, 1500);
+    const BIG_C = await makePng(1900, 1400);
+
+    // Spill originals to disk in wire order: [SMALL (idx 0, NOT rescaled), BIG_B (idx 1), BIG_C (idx 2)]
+    const p0 = path.join(root, "multi-0-small.png");
+    const p1 = path.join(root, "multi-1-bigb.png");
+    const p2 = path.join(root, "multi-2-bigc.png");
+    writeFileSync(p0, Buffer.from(SMALL.b64, "base64"));
+    writeFileSync(p1, Buffer.from(BIG_B.b64, "base64"));
+    writeFileSync(p2, Buffer.from(BIG_C.b64, "base64"));
+    session.state.messageRefs.byRaw["g_fr_multi"] = "m00010";
+    session.incomingImageIndex = new Map([
+        [
+            "m00010",
+            [
+                { mediaType: "image/png", bytes: SMALL.bytes, width: 400, height: 300, path: p0 },
+                { mediaType: "image/png", bytes: BIG_B.bytes, width: 2000, height: 1500, path: p1 },
+                { mediaType: "image/png", bytes: BIG_C.bytes, width: 1900, height: 1400, path: p2 },
+            ],
+        ],
+    ]);
+
+    const msg: BiliMessage = {
+        id: "g_fr_multi",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "browser_capture",
+        text: "3 screenshots",
+        rawGoogleParts: [
+            {
+                functionResponse: {
+                    id: "call_3",
+                    name: "browser_capture",
+                    response: { output: "3 screenshots" },
+                    parts: [
+                        { inlineData: { mimeType: "image/png", data: SMALL.b64 } },
+                        { inlineData: { mimeType: "image/png", data: BIG_B.b64 } },
+                        { inline_data: { mime_type: "image/png", data: BIG_C.b64 } },
+                    ] as unknown as Array<{ inlineData?: { mimeType: string; data: string } }>,
+                },
+            },
+        ],
+    };
+
+    const out = await applyImageRescalePass([msg], ctx);
+    assert.equal(out.length, 2, "rescaled functionResponse emits [copy, noteMsg]");
+    const noteText = out[1]!.text ?? "";
+    assert.ok(!noteText.includes('acp_read_original_image("m00010")'), `un-rescaled image 0 must not shift indices: ${noteText}`);
+    assert.ok(noteText.includes('acp_read_original_image("m00010[-1]")'), `second image must quote m00010[-1]: ${noteText}`);
+    assert.ok(noteText.includes('acp_read_original_image("m00010[-2]")'), `third image must quote m00010[-2]: ${noteText}`);
+
+    // Round-trip every image via executeReadOriginalImage
+    const orig0 = await executeReadOriginalImage({ ref: "m00010" }, session, log);
+    const orig1 = await executeReadOriginalImage({ ref: "m00010[-1]" }, session, log);
+    const orig2 = await executeReadOriginalImage({ ref: "m00010[-2]" }, session, log);
+    assert.equal(orig0.outcome, "success");
+    assert.equal(orig1.outcome, "success");
+    assert.equal(orig2.outcome, "success");
+    assert.equal(orig0.image?.base64, SMALL.b64, "m00010 returns image 0");
+    assert.equal(orig1.image?.base64, BIG_B.b64, "m00010[-1] returns image 1");
+    assert.equal(orig2.image?.base64, BIG_C.b64, "m00010[-2] returns image 2");
+
+    // Out of bounds fails cleanly
+    const oob = await executeReadOriginalImage({ ref: "m00010[-3]" }, session, log);
+    assert.equal(oob.outcome, "failure");
+    assert.match(oob.text, /out of range/i);
+});
+
+test("AC-H4 (reviewer P1): Responses split multi-image user cores rescale own imagePart with bare ref and update rawResponseImagePart", async () => {
+    const BIG_R1 = await makePng(1950, 1400);
+    const BIG_R2 = await makePng(1850, 1300);
+    const url1 = `data:image/png;base64,${BIG_R1.b64}`;
+    const url2 = `data:image/png;base64,${BIG_R2.b64}`;
+    const sharedItem = {
+        type: "message",
+        role: "user",
+        content: [
+            { type: "input_text", text: "compare both" },
+            { type: "input_image", image_url: url1 },
+            { type: "input_image", image_url: url2 },
+        ],
+    };
+    const { session, ctx } = ctxFor("s-responses-split-multi", true);
+    session.state.messageRefs.byRaw["resp_img_1"] = "m00021";
+    session.state.messageRefs.byRaw["resp_img_2"] = "m00022";
+    const core1: BiliMessage = {
+        id: "resp_img_1",
+        role: "user",
+        contentType: "text",
+        text: "[image]",
+        imagePart: true,
+        imageMediaType: "image/png",
+        imageBase64: BIG_R1.b64,
+        rawResponseImagePart: { type: "input_image", image_url: url1 },
+        rawResponsesItem: sharedItem,
+    };
+    const core2: BiliMessage = {
+        id: "resp_img_2",
+        role: "user",
+        contentType: "text",
+        text: "[image]",
+        imagePart: true,
+        imageMediaType: "image/png",
+        imageBase64: BIG_R2.b64,
+        rawResponseImagePart: { type: "input_image", image_url: url2 },
+        rawResponsesItem: sharedItem,
+    };
+    const out = await applyImageRescalePass([core1, core2], ctx);
+    assert.equal(out.length, 4, "each split image core produces [rescaledCore, noteMsg]");
+    const [out1, note1, out2, note2] = out as [BiliMessage, BiliMessage, BiliMessage, BiliMessage];
+    assert.ok(String(note1.text).includes('acp_read_original_image("m00021")'), `core1 must quote bare m00021: ${note1.text}`);
+    assert.ok(!String(note1.text).includes("m00021[-1]"), `core1 must never emit bogus m00021[-1]: ${note1.text}`);
+    assert.ok(String(note2.text).includes('acp_read_original_image("m00022")'), `core2 must quote bare m00022: ${note2.text}`);
+    assert.ok(!String(note2.text).includes("m00022[-1]"), `core2 must never emit bogus m00022[-1]: ${note2.text}`);
+    assert.notEqual(out1.rawResponseImagePart?.image_url, url1, "core1 rawResponseImagePart must reflect rescaled bytes");
+    assert.notEqual(out2.rawResponseImagePart?.image_url, url2, "core2 rawResponseImagePart must reflect rescaled bytes");
+    assert.equal(out1.rawResponseImagePart?.image_url, `data:image/png;base64,${out1.imageBase64}`);
+    assert.equal(out2.rawResponseImagePart?.image_url, `data:image/png;base64,${out2.imageBase64}`);
+});

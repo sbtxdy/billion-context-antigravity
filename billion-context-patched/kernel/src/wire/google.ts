@@ -31,7 +31,9 @@ export type GooglePart = {
     parts?: GooglePart[];
   };
   inlineData?: { mimeType: string; data: string };
+  inline_data?: { mime_type?: string; mimeType?: string; data: string };
   fileData?: { fileUri: string; mimeType?: string };
+  file_data?: { file_uri?: string; fileUri?: string; mime_type?: string; mimeType?: string };
   [k: string]: unknown;
 };
 
@@ -200,19 +202,30 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
         msgs.push(lastTextCore);
         continue;
       }
-      const inline = part.inlineData;
-      if (
-        inline &&
-        typeof inline.mimeType === "string" &&
-        typeof inline.data === "string"
-      ) {
+      const inlineCamel = part.inlineData;
+      const inlineSnake = part.inline_data;
+      const inlineMime =
+        typeof inlineCamel?.mimeType === "string"
+          ? inlineCamel.mimeType
+          : typeof inlineSnake?.mime_type === "string"
+            ? inlineSnake.mime_type
+            : typeof inlineSnake?.mimeType === "string"
+              ? inlineSnake.mimeType
+              : undefined;
+      const inlineData =
+        typeof inlineCamel?.data === "string"
+          ? inlineCamel.data
+          : typeof inlineSnake?.data === "string"
+            ? inlineSnake.data
+            : undefined;
+      if (inlineMime !== undefined && inlineData !== undefined) {
         const base = deriveCanonicalMessageId(
           isModel ? "assistant" : "user",
           "text",
           CANONICAL_IMAGE_TEXT,
           {
-            // #3751: payload-addressed ids — inlineData hashes its base64 payload.
-            mediaFingerprint: imageMediaFingerprint(inline.data),
+            // #3751: payload-addressed ids — inlineData/inline_data hashes its base64 payload.
+            mediaFingerprint: imageMediaFingerprint(inlineData),
           },
         );
         msgs.push({
@@ -221,8 +234,8 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
           contentType: "text",
           text: CANONICAL_IMAGE_TEXT,
           imagePart: true,
-          imageMediaType: inline.mimeType,
-          imageBase64: inline.data,
+          imageMediaType: inlineMime,
+          imageBase64: inlineData,
           rawGoogleParts: [part],
         });
         continue;

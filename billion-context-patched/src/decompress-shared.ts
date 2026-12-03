@@ -28,7 +28,7 @@ import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
-import { describeRestorable } from "./image-restore.js";
+import { describeRestorable, parseImageRef, type IndexedImage } from "./image-restore.js";
 
 /** Bounded retention for large-decompress temp files. Each decompress with
  *  body > 10000 writes one file under tmpdir(); the reaper unlinks oldest past
@@ -302,15 +302,29 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     if (!index) {
         return toolFail(`[decompress FAILED: no image history is indexed for this request — cannot restore "${raw}".]`);
     }
-    const imgs = index.get(raw);
+    const parsedRef = parseImageRef(raw);
+    if (!parsedRef) {
+        return toolFail(`[decompress FAILED: invalid imageRef "${raw}" — pass an mNNNNN ref (or mNNNNN[-k] for multi-image messages) or "list".]`);
+    }
+    const imgs = index.get(parsedRef.baseRef);
     if (!imgs || imgs.length === 0) {
         return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" (it carries no image, is URL-sourced with no stored bytes, or is not in this request's history). Call decompress({ imageRef: "list" }) to see what is available.]`);
+    }
+    let selected: IndexedImage[];
+    if (parsedRef.index !== undefined) {
+        if (parsedRef.index < 0 || parsedRef.index >= imgs.length) {
+            const available = imgs.map((_, i) => (i === 0 ? parsedRef.baseRef : `${parsedRef.baseRef}[-${i}]`)).join(", ");
+            return toolFail(`[decompress FAILED: image index ${parsedRef.index} is out of range for "${parsedRef.baseRef}" (${imgs.length} restorable image(s): ${available}).]`);
+        }
+        selected = [imgs[parsedRef.index]!];
+    } else {
+        selected = imgs;
     }
     // Files were spilled at index-time, so restoring is a pure lookup: return the
     // stored paths (verifying presence), never re-decoding or re-writing bytes.
     const paths: string[] = [];
     let missing = 0;
-    for (const im of imgs) {
+    for (const im of selected) {
         if (existsSync(im.path)) paths.push(im.path);
         else missing++;
     }

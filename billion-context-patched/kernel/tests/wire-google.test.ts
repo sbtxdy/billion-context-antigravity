@@ -12,6 +12,8 @@ import {
   type GooglePart,
   type GoogleRequestBody,
 } from "../src/wire/google.js";
+import { hasUnrecoverableMediaPayload } from "../src/protected.js";
+import { extractMediaRefs } from "../src/media-refs.js";
 import {
   WIRE_FORMATS,
   detectWireFormat,
@@ -708,4 +710,62 @@ test("coreToGoogle: projects emergencyTruncate and appended [ACP absorb] prompts
   assert.ok(mediaOut.includes("[ACP absorb]"), `outbound functionResponse must carry [ACP absorb], got: ${mediaOut}`);
   assert.ok(mediaOut.includes("m00003"), "outbound [ACP absorb] must cite canonical ref");
   assert.deepEqual(mediaFr.parts, [{ inlineData: { mimeType: "image/png", data: IMG } }], "inline media part must stay intact");
+});
+
+test("AC-H4: google snake_case inline_data / file_data matches camelCase inlineData / fileData across wire, protection, and media-refs", () => {
+  const variants: Array<{
+    label: string;
+    inlinePart: GooglePart;
+    filePart: GooglePart;
+    ephemeralFilePart: GooglePart;
+  }> = [
+    {
+      label: "camelCase",
+      inlinePart: { inlineData: { mimeType: "image/png", data: IMG } },
+      filePart: { fileData: { fileUri: "https://files.example.com/report.pdf", mimeType: "application/pdf" } },
+      ephemeralFilePart: { fileData: { fileUri: "https://files.example.com/signed.pdf?X-Amz-Signature=deadbeef", mimeType: "application/pdf" } },
+    },
+    {
+      label: "snake_case",
+      inlinePart: { inline_data: { mime_type: "image/png", data: IMG } },
+      filePart: { file_data: { file_uri: "https://files.example.com/report.pdf", mime_type: "application/pdf" } },
+      ephemeralFilePart: { file_data: { file_uri: "https://files.example.com/signed.pdf?X-Amz-Signature=deadbeef", mime_type: "application/pdf" } },
+    },
+  ];
+
+  for (const v of variants) {
+    const flat = googleToCore({
+      contents: [
+        { role: "user", parts: [{ text: "check" }, v.inlinePart] },
+        { role: "model", parts: [{ text: "ok" }] },
+        { role: "user", parts: [v.filePart] },
+        { role: "model", parts: [{ text: "ok2" }] },
+        { role: "user", parts: [v.ephemeralFilePart] },
+      ],
+    });
+    const imgMsg = flat.msgs.find((m) => m.imagePart === true);
+    assert.ok(imgMsg, `${v.label}: inline image must decode as imagePart`);
+    assert.equal(imgMsg!.imageMediaType, "image/png");
+    assert.equal(imgMsg!.imageBase64, IMG);
+
+    const fileMsg = flat.msgs[3]!;
+    assert.deepEqual(
+      extractMediaRefs(fileMsg),
+      ["https://files.example.com/report.pdf"],
+      `${v.label}: extractMediaRefs must extract fileUri/file_uri`,
+    );
+    assert.equal(
+      hasUnrecoverableMediaPayload(fileMsg),
+      false,
+      `${v.label}: durable file ref is ref-recoverable`,
+    );
+
+    const ephemMsg = flat.msgs[5]!;
+    assert.deepEqual(extractMediaRefs(ephemMsg), [], `${v.label}: signed ephemeral URL is not a durable handle`);
+    assert.equal(
+      hasUnrecoverableMediaPayload(ephemMsg),
+      true,
+      `${v.label}: ephemeral fileData/file_data must be marked unrecoverable so it cannot be silently folded away`,
+    );
+  }
 });

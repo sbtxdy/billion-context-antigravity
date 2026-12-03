@@ -466,3 +466,97 @@ test("coreToGoogle projects CCR stored placeholder into rawGoogleParts.functionR
   assert.ok(fr);
   assert.deepEqual(fr.response, { output: placeholder });
 });
+
+test("AC-H2: >128KB structured JSON with trailing error flags is exempted by CCR exemptErrors", () => {
+  const bigCleanOutput = "line ok: normal build progress\n".repeat(4800); // >148KB, no error keywords
+  assert.ok(bigCleanOutput.length > 131_072, "payload must exceed MAX_PREVIEW_SCAN_CHARS");
+
+  const cases: Array<{ name: string; resp: Record<string, unknown> }> = [
+    { name: "isError tail", resp: { output: bigCleanOutput, isError: true } },
+    { name: "ok false tail", resp: { output: bigCleanOutput, ok: false } },
+    { name: "exitCode nonzero tail", resp: { output: bigCleanOutput, exitCode: 1 } },
+    { name: "exit_code negative tail", resp: { output: bigCleanOutput, exit_code: -1 } },
+  ];
+
+  for (const tc of cases) {
+    const serialized = JSON.stringify(tc.resp);
+    assert.ok(serialized.length > 131_072);
+    assert.equal(
+      detectErrorToolResult(serialized, "mcp_build").isError,
+      true,
+      `${tc.name}: detectErrorToolResult must catch >128KB trailing error flag`,
+    );
+
+    const callMsg = toolCall("c1", "call_1", "mcp_build", "build");
+    const resMsg: BiliMessage = {
+      id: "r1",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "mcp_build",
+      toolCallId: "call_1",
+      text: serialized,
+      rawGoogleParts: [
+        {
+          functionResponse: {
+            id: "call_1",
+            name: "mcp_build",
+            response: tc.resp,
+          },
+        },
+      ],
+    };
+    const messages = [callMsg, resMsg];
+    const baseState = createInitialState();
+    const state = {
+      ...baseState,
+      messageRefs: assignRefs(messages, { existing: baseState.messageRefs }).map,
+    };
+    const cfg: Config = {
+      ...defaultConfig(200_000),
+      ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 1000, exemptErrors: true },
+    };
+    const res = storeLargeResults({
+      messages,
+      state,
+      store: createContentStore(),
+      config: cfg,
+      countTokens,
+    });
+    assert.equal(res.storedCount, 0, `${tc.name}: storeLargeResults must exempt structured error`);
+    assert.equal(isStoredPlaceholderText(res.messages[1]!.text), false);
+  }
+
+  // Negative control: >128KB clean success JSON (exitCode: 0, ok: true) IS still archived
+  const okResp = { output: bigCleanOutput, exitCode: 0, ok: true };
+  const okStr = JSON.stringify(okResp);
+  assert.equal(detectErrorToolResult(okStr, "mcp_build").isError, false);
+  const okMsgs: BiliMessage[] = [
+    toolCall("c_ok", "call_ok", "mcp_build", "build"),
+    {
+      id: "r_ok",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "mcp_build",
+      toolCallId: "call_ok",
+      text: okStr,
+      rawGoogleParts: [{ functionResponse: { id: "call_ok", name: "mcp_build", response: okResp } }],
+    },
+  ];
+  const baseOk = createInitialState();
+  const okState = {
+    ...baseOk,
+    messageRefs: assignRefs(okMsgs, { existing: baseOk.messageRefs }).map,
+  };
+  const okRes = storeLargeResults({
+    messages: okMsgs,
+    state: okState,
+    store: createContentStore(),
+    config: {
+      ...defaultConfig(200_000),
+      ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 1000, exemptErrors: true },
+    },
+    countTokens,
+  });
+  assert.equal(okRes.storedCount, 1, "clean >128KB structured JSON must still archive normally");
+  assert.equal(isStoredPlaceholderText(okRes.messages[1]!.text), true);
+});

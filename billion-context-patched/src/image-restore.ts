@@ -394,6 +394,24 @@ export function pruneRetrieveImgExports(sessionId: string, ttlMs = 7 * 24 * 3600
     return removed;
 }
 
+const IMAGE_REF_PATTERN = /^(m\d{5,})(?:\[-(\d+)\])?$/;
+
+/** Parse a restorable image handle produced by `describeRestorable` or
+ *  `image-rescale`: supports both `"m00003"` (base message ref) and
+ *  `"m00003[-1]"` (0-based sub-index within a multi-image message).
+ *  Returns null for malformed handles or negative/non-integer indices. */
+export function parseImageRef(raw: string): { baseRef: string; index?: number } | null {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    const match = IMAGE_REF_PATTERN.exec(trimmed);
+    if (!match) return null;
+    const baseRef = match[1]!;
+    if (match[2] === undefined) return { baseRef };
+    const index = Number.parseInt(match[2], 10);
+    if (!Number.isSafeInteger(index) || index < 0) return null;
+    return { baseRef, index };
+}
+
 function refNum(ref: string): number {
     const m = /^m(\d+)$/i.exec(ref.trim());
     return m ? Number.parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;

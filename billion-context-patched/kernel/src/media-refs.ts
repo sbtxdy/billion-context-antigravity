@@ -160,7 +160,10 @@ export function extractMediaRefs(message: CoreMessage): string[] {
       for (const p of parts) {
         const part = asObj(p);
         if (!part) continue;
-        pushRef(refs, asObj(part.fileData)?.fileUri);
+        const fd = asObj(part.fileData);
+        const fdSnake = asObj(part.file_data);
+        pushRef(refs, fd?.fileUri ?? fd?.file_uri);
+        pushRef(refs, fdSnake?.file_uri ?? fdSnake?.fileUri);
         const fr = asObj(part.functionResponse);
         if (fr && Array.isArray(fr.parts)) walk(fr.parts);
       }

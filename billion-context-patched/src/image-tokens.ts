@@ -256,15 +256,16 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
         for (const c of contents) {
             if (!isObj(c) || !Array.isArray(c.parts)) continue;
             for (const part of googleMediaParts(c.parts)) {
-                const inline = part.inlineData;
-                if (isObj(inline) && typeof inline.data === "string") { total += base64ImageCost(inline.data, billing, configuredCap); continue; }
-                const file = part.fileData;
-                if (isObj(file) && typeof file.fileUri === "string") { total += costForUrl(file.fileUri, billing, configuredCap); continue; }
+                const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
+                if (inline && typeof inline.data === "string") { total += base64ImageCost(inline.data, billing, configuredCap); continue; }
+                const file = isObj(part.fileData) ? part.fileData : isObj(part.file_data) ? part.file_data : undefined;
+                const fileUri = file ? (typeof file.fileUri === "string" ? file.fileUri : typeof file.file_uri === "string" ? file.file_uri : undefined) : undefined;
+                if (fileUri !== undefined) { total += costForUrl(fileUri, billing, configuredCap); continue; }
                 // #3398: unknown-shape content parts ride rawGoogleParts verbatim
                 // (kernel google.ts: "Raw parts are preferred verbatim"). Text
                 // and function carriers are already priced on their own
                 // channels — skip them; everything else carrying bytes is charged.
-                if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata)) continue;
+                if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata) || isObj(part.video_metadata)) continue;
                 total += opaquePartCost(part, configuredCap);
             }
         }
@@ -377,7 +378,7 @@ function bodyHasImagesProbe(protocol: "anthropic" | "openai" | "responses" | "go
     // the array form itself is the gate; anthropic adds its two opaque block
     // types. Array-content bodies are the minority case on these wires, so the
     // extra parses stay rare (#2824's 170ms/32MiB worst case is unchanged).
-    return protocol === "google" ? s.includes("inlineData") || s.includes("fileData")
+    return protocol === "google" ? s.includes("inlineData") || s.includes("fileData") || s.includes("inline_data") || s.includes("file_data")
         : protocol === "responses" ? s.includes("input_image") || /"content"[ \t\r\n]*:[ \t\r\n]*\[/.test(s)
         : protocol === "openai" ? s.includes("image_url") || /"type"[ \t\r\n]*:[ \t\r\n]*"file"/.test(s) || /"content"[ \t\r\n]*:[ \t\r\n]*\[/.test(s)
         : /"type"[ \t\r\n]*:[ \t\r\n]*"(?:image|redacted_thinking|document)"/.test(s);
@@ -416,12 +417,13 @@ export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "resp
         for (const c of contents) {
             if (!isObj(c) || !Array.isArray(c.parts)) continue;
             for (const part of googleMediaParts(c.parts)) {
-                const inline = part.inlineData;
-                if (isObj(inline) && typeof inline.data === "string") { n += 1; continue; }
-                const file = part.fileData;
-                if (isObj(file) && typeof file.fileUri === "string") { n += 1; continue; }
+                const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
+                if (inline && typeof inline.data === "string") { n += 1; continue; }
+                const file = isObj(part.fileData) ? part.fileData : isObj(part.file_data) ? part.file_data : undefined;
+                const fileUri = file ? (typeof file.fileUri === "string" ? file.fileUri : typeof file.file_uri === "string" ? file.file_uri : undefined) : undefined;
+                if (fileUri !== undefined) { n += 1; continue; }
                 // #3398 lockstep: same opaque-part gate as the cost walker.
-                if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata)) continue;
+                if (typeof part.text === "string" || isObj(part.functionCall) || isObj(part.functionResponse) || isObj(part.videoMetadata) || isObj(part.video_metadata)) continue;
                 n += 1;
             }
         }

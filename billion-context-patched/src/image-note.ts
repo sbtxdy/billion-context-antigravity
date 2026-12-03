@@ -97,15 +97,33 @@ function messageImages(m: CoreMessage): ImageRef[] {
     if (Array.isArray(mm.rawGoogleParts)) {
         const refs: ImageRef[] = [];
         for (const part of googleMediaParts(mm.rawGoogleParts)) {
-            const inline = part.inlineData;
-            if (isObj(inline) && typeof inline.mimeType === "string" && inline.mimeType.startsWith("image/")
-                && typeof inline.data === "string") {
-                refs.push({ mediaType: inline.mimeType, b64: inline.data });
-                continue;
+            const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
+            if (inline) {
+                const mime = typeof inline.mimeType === "string"
+                    ? inline.mimeType
+                    : typeof inline.mime_type === "string"
+                        ? inline.mime_type
+                        : undefined;
+                if (mime && mime.toLowerCase().startsWith("image/") && typeof inline.data === "string") {
+                    refs.push({ mediaType: mime, b64: inline.data });
+                    continue;
+                }
             }
-            const file = part.fileData;
-            if (isObj(file) && typeof file.mimeType === "string" && file.mimeType.startsWith("image/")) {
-                refs.push(refFromDataUrl(file.fileUri) ?? { mediaType: file.mimeType });
+            const file = isObj(part.fileData) ? part.fileData : isObj(part.file_data) ? part.file_data : undefined;
+            if (file) {
+                const mime = typeof file.mimeType === "string"
+                    ? file.mimeType
+                    : typeof file.mime_type === "string"
+                        ? file.mime_type
+                        : undefined;
+                const uri = typeof file.fileUri === "string"
+                    ? file.fileUri
+                    : typeof file.file_uri === "string"
+                        ? file.file_uri
+                        : undefined;
+                if (mime && mime.toLowerCase().startsWith("image/")) {
+                    refs.push(refFromDataUrl(uri) ?? { mediaType: mime });
+                }
             }
         }
         if (refs.length > 0) return refs;

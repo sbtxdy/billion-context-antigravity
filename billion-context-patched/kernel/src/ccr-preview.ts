@@ -78,8 +78,8 @@ const CODE_SYMBOL_LINE_RE =
   /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+\w+|class\s+\w+|interface\s+\w+|type\s+\w+\s*=|enum\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\(|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+\w+|(?:async\s+)?def\s+\w+|func\s+(?:\([^)]+\)\s*)?\w+|module\.exports\b)/;
 
 const LINE_NUMBER_PREFIX_RE = /^\s*\d+[:|\t]/;
-const LARGE_JSON_HEAD_ERROR_RE =
-  /"(?:isError|is_error)"\s*:\s*true\b|"ok"\s*:\s*false\b|"(?:exitCode|exit_code)"\s*:\s*[1-9]\d*\b/;
+const LARGE_JSON_EDGE_ERROR_RE =
+  /"(?:isError|is_error)"\s*:\s*true\b|"ok"\s*:\s*false\b|"(?:exitCode|exit_code)"\s*:\s*-?[1-9]\d*\b/;
 
 /** UTF-16 surrogate-safe string slice: never splits a high/low surrogate pair. */
 function safeSlice(text: string, maxUnits: number): string {
@@ -184,9 +184,13 @@ function isFileReadTool(toolName?: string, kind?: string): boolean {
 function detectJsonErrorObject(trimmed: string): string | undefined {
   if (!trimmed.startsWith("{")) return undefined;
   if (trimmed.length > MAX_PREVIEW_SCAN_CHARS) {
-    // Fallback head scan for very large single-line error JSON payloads (>128KB)
+    // Fallback head+tail scan for very large JSON error payloads (>128KB):
+    // structured responses often place a large `output` field first and error
+    // flags (`isError`/`ok`/`exitCode`) near the tail.
     const head = trimmed.slice(0, 4096);
-    return LARGE_JSON_HEAD_ERROR_RE.test(head) ? "json-head-error" : undefined;
+    if (LARGE_JSON_EDGE_ERROR_RE.test(head)) return "json-head-error";
+    const tail = trimmed.slice(-4096);
+    return LARGE_JSON_EDGE_ERROR_RE.test(tail) ? "json-tail-error" : undefined;
   }
   try {
     const parsed = JSON.parse(trimmed) as unknown;

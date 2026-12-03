@@ -461,7 +461,7 @@ const READ_ORIGINAL_IMAGE_TOOL_DESCRIPTION = "Read the ORIGINAL full-resolution 
 const READ_ORIGINAL_IMAGE_PARAM_SCHEMA = {
     type: "object" as const,
     properties: {
-        ref: { type: "string", description: "The mNNNNN message ref quoted in the [bili] downsample note beside the shrunken image." },
+        ref: { type: "string", description: "The mNNNNN message ref (or mNNNNN[-1], mNNNNN[-2] for multi-image messages) quoted in the [bili] downsample note beside the shrunken image." },
     },
     required: ["ref"],
 };

@@ -16,12 +16,15 @@ import {
     buildIncomingImageIndex,
     describeRestorable,
     messageImageBytes,
+    parseImageRef,
     writeRestoredImage,
     type IndexedImage,
     type RestorableImage,
 } from "../src/image-restore.ts";
 import { resolveDecompress, type ProxyToolCtx } from "../src/decompress-shared.ts";
 import { imagePlaceholdersForSummary } from "../src/image-note.ts";
+import { countImagesInParsedBody, countImagesInRawBody, imageTokensInParsedBody, imageTokensInRawBody } from "../src/image-tokens.ts";
+import { executeReadOriginalImage } from "../src/image-rescale.ts";
 import type { WireProtocol } from "../src/util.js";
 
 // Isolate stateDir() (hence restoreExportDir()) under a throwaway dir before any
@@ -477,4 +480,175 @@ test("AC-C3: deferred original image preserves toolName on attachedTailMessages 
         _resetSessionsForTest();
         _resetStoreForTest();
     }
+});
+
+test("AC-H4: multi-image describeRestorable handles round-trip through decompress and acp_read_original_image", async () => {
+    // Pure parser matrix
+    assert.deepEqual(parseImageRef("m00003"), { baseRef: "m00003" });
+    assert.deepEqual(parseImageRef("m00003[-0]"), { baseRef: "m00003", index: 0 });
+    assert.deepEqual(parseImageRef("m00003[-1]"), { baseRef: "m00003", index: 1 });
+    assert.deepEqual(parseImageRef("m100005[-2]"), { baseRef: "m100005", index: 2 });
+    assert.equal(parseImageRef("m00003[-1.5]"), null);
+    assert.equal(parseImageRef("m00003[--1]"), null);
+    assert.equal(parseImageRef("m00003[-abc]"), null);
+    assert.equal(parseImageRef("m00003[1]"), null);
+    assert.equal(parseImageRef("not-a-ref"), null);
+
+    // 3 distinct images nested in one Google functionResponse.parts (mixing camelCase & snake_case)
+    const body = {
+        contents: [
+            {
+                role: "user",
+                parts: [
+                    {
+                        functionResponse: {
+                            id: "call_multi",
+                            name: "browser_capture",
+                            response: { output: "captured 3 screenshots" },
+                            parts: [
+                                { inlineData: { mimeType: "image/png", data: PNG } },
+                                { inlineData: { mimeType: "image/png", data: RED_PNG } },
+                                { inline_data: { mime_type: "image/png", data: BLUE_PNG } },
+                            ],
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+
+    const index = buildIndex("google", body, false, "ac-h4-multi-img-fr");
+    const lines = describeRestorable(index);
+    assert.equal(lines.length, 3);
+    const handles = lines.map((line) => line.split(" ")[0]!);
+    assert.deepEqual(handles, ["m00001", "m00001[-1]", "m00001[-2]"]);
+
+    const expectedB64 = [PNG, RED_PNG, BLUE_PNG];
+    const entries = index.get("m00001")!;
+    assert.equal(entries.length, 3);
+
+    // Every individual handle round-trips through resolveDecompress without cross-talk
+    for (let i = 0; i < handles.length; i++) {
+        const handle = i === 0 ? "m00001[-0]" : handles[i]!;
+        const dec = resolveDecompress({ imageRef: handle }, ctxWith(index));
+        assert.equal(dec.outcome, "success", `decompress(${handle}) must succeed: ${dec.text}`);
+        assert.match(dec.text, /Restored 1 image\(s\)/);
+        assert.ok(dec.text.includes(entries[i]!.path), `${handle} must return entries[${i}].path`);
+        for (let j = 0; j < entries.length; j++) {
+            if (j !== i) assert.ok(!dec.text.includes(entries[j]!.path), `${handle} must not return sibling entries[${j}]`);
+        }
+        assert.equal(readFileSync(entries[i]!.path).toString("base64"), expectedB64[i]);
+    }
+    // Base handle without index keeps returning all 3 images
+    const decAll = resolveDecompress({ imageRef: "m00001" }, ctxWith(index));
+    assert.equal(decAll.outcome, "success");
+    assert.match(decAll.text, /Restored 3 image\(s\)/);
+    // Out-of-range & malformed handles fail clearly
+    const decOob = resolveDecompress({ imageRef: "m00001[-3]" }, ctxWith(index));
+    assert.equal(decOob.outcome, "failure");
+    assert.match(decOob.text, /out of range/i);
+    assert.ok(decOob.text.includes("m00001[-2]"));
+    const decBad = resolveDecompress({ imageRef: "m00001[-bad]" }, ctxWith(index));
+    assert.equal(decBad.outcome, "failure");
+
+    // Every handle round-trips through executeReadOriginalImage with exact bytes
+    const session = { id: "ac-h4-multi-img-fr", incomingImageIndex: index, metadata: {} } as unknown as import("../src/session.js").Session;
+    for (let i = 0; i < handles.length; i++) {
+        const res = await executeReadOriginalImage({ ref: handles[i]! }, session, () => {});
+        assert.equal(res.outcome, "success", `executeReadOriginalImage(${handles[i]}) must succeed: ${res.text}`);
+        assert.equal(res.image?.base64, expectedB64[i], `${handles[i]} must return exact original pixels`);
+    }
+    const readOob = await executeReadOriginalImage({ ref: "m00001[-3]" }, session, () => {});
+    assert.equal(readOob.outcome, "failure");
+    assert.match(readOob.text, /out of range/i);
+});
+
+test("AC-H4: host Google snake_case media fields match camelCase in imageTokensInParsedBody and imagePlaceholdersForSummary", () => {
+    const camelBody = {
+        contents: [
+            {
+                role: "user",
+                parts: [
+                    { text: "inspect both" },
+                    { inlineData: { mimeType: "image/png", data: RED_PNG } },
+                    { fileData: { mimeType: "image/jpeg", fileUri: "https://example.invalid/photo.jpg" } },
+                    {
+                        functionResponse: {
+                            id: "call_1",
+                            name: "screenshot",
+                            response: { output: "ok" },
+                            parts: [
+                                { inlineData: { mimeType: "image/png", data: BLUE_PNG } },
+                                { fileData: { mimeType: "image/png", fileUri: `data:image/png;base64,${PNG}` } },
+                            ],
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+    const snakeBody = {
+        contents: [
+            {
+                role: "user",
+                parts: [
+                    { text: "inspect both" },
+                    { inline_data: { mime_type: "image/png", data: RED_PNG } },
+                    { file_data: { mime_type: "image/jpeg", file_uri: "https://example.invalid/photo.jpg" } },
+                    {
+                        functionResponse: {
+                            id: "call_1",
+                            name: "screenshot",
+                            response: { output: "ok" },
+                            parts: [
+                                { inline_data: { mime_type: "image/png", data: BLUE_PNG } },
+                                { file_data: { mime_type: "image/png", file_uri: `data:image/png;base64,${PNG}` } },
+                            ],
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+
+    assert.equal(
+        imageTokensInParsedBody("google", snakeBody, "pixels"),
+        imageTokensInParsedBody("google", camelBody, "pixels"),
+        "pixels token estimate must match between snake_case and camelCase",
+    );
+    assert.equal(
+        imageTokensInParsedBody("google", snakeBody, "bytes"),
+        imageTokensInParsedBody("google", camelBody, "bytes"),
+        "bytes token estimate must match between snake_case and camelCase",
+    );
+    assert.equal(
+        imageTokensInRawBody("google", JSON.stringify(snakeBody), "pixels"),
+        imageTokensInRawBody("google", JSON.stringify(camelBody), "pixels"),
+        "raw-body probe & estimate must recognize inline_data/file_data",
+    );
+    assert.equal(countImagesInParsedBody("google", snakeBody), countImagesInParsedBody("google", camelBody));
+    assert.equal(countImagesInRawBody("google", JSON.stringify(snakeBody)), countImagesInRawBody("google", JSON.stringify(camelBody)));
+    assert.equal(countImagesInParsedBody("google", snakeBody), 4);
+
+    // imagePlaceholdersForSummary parity on both top-level and functionResponse.parts
+    const camelMsg: BiliMessage = {
+        id: "m_camel",
+        role: "user",
+        contentType: "text",
+        text: "inspect both",
+        rawGoogleParts: camelBody.contents[0]!.parts as BiliMessage["rawGoogleParts"],
+    };
+    const snakeMsg: BiliMessage = {
+        id: "m_snake",
+        role: "user",
+        contentType: "text",
+        text: "inspect both",
+        rawGoogleParts: snakeBody.contents[0]!.parts as BiliMessage["rawGoogleParts"],
+    };
+    assert.deepEqual(
+        imagePlaceholdersForSummary(snakeMsg, "m00005"),
+        imagePlaceholdersForSummary(camelMsg, "m00005"),
+        "imagePlaceholdersForSummary must match between snake_case and camelCase Google media parts",
+    );
+    assert.equal(imagePlaceholdersForSummary(snakeMsg, "m00005").length, 4);
 });
