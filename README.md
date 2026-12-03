@@ -110,6 +110,23 @@ npm run build
 - **停止代理**：双击 `stop-bili-proxy.cmd` 或运行 `.\stop-bili-proxy.ps1`
 - **切回官方直连**：完全退出 Antigravity 后，直接点击系统原版 Antigravity 图标打开即可。
 
+### 4. 更新到最新版本
+
+本套件默认关闭自动更新（`autoUpdate: false`），升级到新版本请按以下 3 步操作：
+
+```powershell
+# 1. 在仓库根目录拉取最新代码（如从 Releases 压缩包下载，解压覆盖后进入对应目录）
+git pull
+
+# 2. 重新构建 kernel 与代理产物 dist/index.js（不可跳过）
+cd billion-context-patched
+npm run build
+
+# 3. 返回仓库根目录安全热重启本地代理（或重启 Antigravity）
+cd ..
+.\launch-antigravity.ps1 -ProxyOnly -RestartProxy
+```
+
 ---
 
 ## 配置说明
@@ -118,9 +135,9 @@ npm run build
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`absorb (mediaOnly)`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `idleColdMinutes` + 无损 `snipEnabled`）；`outputSteering` 默认关闭（避免在工具回传轮误将模型思考档位压至 `low`）。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`，`idleColdMinutes: 0`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；`outputSteering` 默认关闭（避免在工具回传轮误将模型思考档位压至 `low`）。
 - `sessions.gc`：默认开启安全自动清理（`enabled: true`, `maxAgeDays: 7`），仅清理超过 7 天且从未产生压缩块的纯临时会话并增量回收空间，所有已压缩会话永久保留。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的压缩触发阈值（含 `44% → 36%` 无损 Snip 水位，抢在 `46%` 硬截断之前）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的常规压缩提醒护栏（`nudgeMinUsage: "35%"`、`nudgeIgnoredBackoff: 2` 及忽略提醒前缀留存保缓存）、压缩触发阈值（`40%` 常规 / `44% → 36%` 无损 Snip / `46%` 硬截断）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
 
 ---
 
@@ -138,8 +155,12 @@ npm --prefix kernel test
 # 运行 Metrics v2 离线确定性评测（带断言门禁）
 npm run bench -- --assert
 
-# 运行 v2.0.0 增强模块与 Antigravity / v1internal 核心补丁单测
+# 运行增强模块与 Antigravity / v1internal 核心补丁单测
 node --import ./tests/preload-test-env.mjs --import tsx --test `
+  tests/absorb.test.ts `
+  tests/routine-nudge-guard.test.ts `
+  tests/cache-friendly-nudge-and-hygiene.test.ts `
+  tests/fix-estimate-shutdown-audit.test.ts `
   tests/runtime-polish-and-compact.test.ts `
   tests/antigravity-polish.test.ts `
   tests/lossless-cache-integrity.test.ts `
