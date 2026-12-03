@@ -90,7 +90,8 @@ $StopScript  = Join-Path $LauncherDir 'stop-bili-proxy.ps1'
 $ConfigEndpoint = Resolve-BiliConfigEndpoint -Path $ConfigFile
 $BindHost = $ConfigEndpoint.Host
 $UrlHost  = $ConfigEndpoint.UrlHost
-if (-not $PSBoundParameters.ContainsKey('Port')) {
+$ExplicitPort = $PSBoundParameters.ContainsKey('Port')
+if (-not $ExplicitPort) {
     $Port = $ConfigEndpoint.Port
 }
 
@@ -361,7 +362,11 @@ function Stop-ProxyClean {
     if (-not (Test-Path $StopScript)) {
         Fail-Exit "未找到停止脚本: $StopScript"
     }
-    & $StopScript -Port $Port
+    if ($ExplicitPort) {
+        & $StopScript -Port $Port
+    } else {
+        & $StopScript
+    }
     if ((Test-ProxyHealthy) -or (Test-HasResidualProxy)) {
         Fail-Exit "旧的 billion-context 代理进程未能彻底停止，已中止启动以避免 split-brain。请手动检查后重试。"
     }

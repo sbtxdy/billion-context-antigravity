@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
+import { createCore, createInitialState, defaultConfig, type Config } from "acp-kernel";
 import {
     createRunawayGuard,
     wrapStreamWithRunawayGuard,
@@ -7,6 +10,13 @@ import {
     TOOL_XML_THRESHOLD,
     type RunawayVerdict,
 } from "../src/runaway-guard.ts";
+import { createGoogleAdapter } from "../src/loop/adapter-google.ts";
+import { runCompressLoop, type LoopCtx } from "../src/loop/core.ts";
+import { startServer } from "../src/server.ts";
+import type { ProxyOptions } from "../src/config.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { setLogCapture } from "../src/logger.ts";
 
 // #2346 regression: intrinsic runaway-enumeration termination.
 // Samples mirror the real evidence: instance A = 265 contiguous acp render tags
@@ -194,4 +204,277 @@ test("wrapStreamWithRunawayGuard aborts on runaway: onTrip once, clean early EOF
     // Every forwarded byte up to the trip point is verbatim (the first N complete tag lines).
     const forwarded = out.toString("utf8");
     assert.match(forwarded, /^\x3cacp tokens="0" type="text">m02040\x3c\/acp$/m);
+});
+
+test("AC-R3-P4: Round 2+ runaway enumeration and text-run through runCompressLoop and proxy relay trip guard and abort cleanly", async () => {
+    const sse = (d: unknown) => `data: ${JSON.stringify(d)}\n\n`;
+
+    // Part A: direct runCompressLoop integration with wrapRunawayGuard on Round 2 text-run repetition flood
+    {
+        let reqCount = 0;
+        const upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+                reqCount += 1;
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                if (reqCount === 1) {
+                    res.write(sse({
+                        candidates: [{
+                            content: { role: "model", parts: [{ functionCall: { id: "c_r1", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    }));
+                    res.end();
+                    return;
+                }
+                // Round 2: repetitive single-character flood across SSE frames + trailing sentinel
+                for (let i = 0; i < 40; i++) {
+                    res.write(sse({ candidates: [{ content: { role: "model", parts: [{ text: "!".repeat(10) }] } }] }));
+                }
+                res.write(sse({ candidates: [{ content: { role: "model", parts: [{ text: "ROUND2_TEXTRUN_TAIL_MUST_NOT_PASS" }] }, finishReason: "STOP" }] }));
+                res.end();
+            });
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const port = (upstream.address() as { port: number }).port;
+        const url = `http://127.0.0.1:${port}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
+        const body = { contents: [{ role: "user", parts: [{ text: "status?" }] }] };
+        const headers = { "content-type": "application/json" };
+        const abort = new AbortController();
+        const verdicts: RunawayVerdict[] = [];
+        const wrapRunawayGuard = (s: ReadableStream<Uint8Array>) =>
+            wrapStreamWithRunawayGuard(s, (v) => {
+                verdicts.push(v);
+                abort.abort();
+            });
+        try {
+            const first = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: abort.signal });
+            assert.ok(first.body);
+            const ctx: LoopCtx = {
+                core: createCore(),
+                config: { modelContextLimit: 200_000 } as Config,
+                messages: [{ id: "u1", role: "user", contentType: "text", text: "status?" }],
+                protocol: "google",
+                session: {
+                    id: "ac-r3-p4-loop-textrun",
+                    meta: {},
+                    metadata: {},
+                    stats: {
+                        requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
+                        cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
+                        retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0,
+                        storeBytesSaved: 0, rangeRestores: 0,
+                    },
+                    state: createInitialState(),
+                    createdAt: Date.now(),
+                    lastSeen: Date.now(),
+                    blockContents: new Map(),
+                    inFlight: 0,
+                    persisted: false,
+                    pendingRetrievals: [],
+                },
+                log: () => {},
+            };
+            const out: Buffer[] = [];
+            for await (const chunk of runCompressLoop(
+                wrapRunawayGuard(first.body),
+                ctx,
+                body,
+                { url, headers, wrapRunawayGuard },
+                createGoogleAdapter(body, undefined, undefined, "gemini-test"),
+                "",
+                abort.signal,
+            )) {
+                out.push(chunk);
+            }
+            const joined = Buffer.concat(out).toString("utf8");
+            assert.equal(reqCount, 2, "must enter Round 2 after acp_status");
+            assert.equal(verdicts.length, 1, "Round 2 runaway text-run must trip guard once");
+            assert.equal(verdicts[0]?.reason, "text-run");
+            assert.ok(!joined.includes("ROUND2_TEXTRUN_TAIL_MUST_NOT_PASS"), "post-trip tail must be aborted before reaching client");
+        } finally {
+            upstream.closeAllConnections();
+            upstream.close();
+        }
+    }
+
+    // Part B: full proxy relay e2e with Round 2 acp-enumeration flood
+    {
+        let reqCount = 0;
+        const upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+                reqCount += 1;
+                res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+                if (reqCount === 1) {
+                    res.write(sse({
+                        candidates: [{
+                            content: { role: "model", parts: [{ functionCall: { id: "c_proxy_r1", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+                    }));
+                    res.end();
+                    return;
+                }
+                for (let i = 0; i < 265; i++) {
+                    res.write(sse({ candidates: [{ content: { role: "model", parts: [{ text: `${acpTag(2040 + i)}\n` }] } }] }));
+                }
+                res.write(sse({ candidates: [{ content: { role: "model", parts: [{ text: "ROUND2_ENUM_TAIL_MUST_NOT_PASS" }] }, finishReason: "STOP" }] }));
+                res.end();
+            });
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const upstreamPort = (upstream.address() as { port: number }).port;
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        setRegistryForTest({});
+        const logs: Array<{ level: string; msg: string }> = [];
+        setLogCapture((level, msg) => logs.push({ level, msg }));
+        const proxy = await startServer({
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upstreamPort}`,
+            routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 100_000 } } } },
+            modelContextLimit: 100_000,
+            kernelConfig: defaultConfig(100_000),
+            compress: { injectTool: true, injectNudge: false },
+            sessionHeader: "x-acp-session",
+            log: true,
+            debug: false,
+            passthrough: false,
+            autoUpdate: false,
+            compat: { roles: {} },
+            streamErrorShape: "protocol",
+            passthroughSource: null,
+            autoRestartOnUpdate: false,
+            updateTag: "latest",
+            advisoryCheck: false,
+            releaseNotesCheck: false,
+            mitm: { enabled: false, domains: [] },
+        } as unknown as ProxyOptions);
+        await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        try {
+            const resp = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-acp-session": "ac-r3-p4-relay-r2-enum" },
+                body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "check status" }] }] }),
+            });
+            const bodyText = await resp.text();
+            assert.equal(resp.status, 200);
+            assert.equal(reqCount, 2, "relay must perform Round 1 + Round 2");
+            assert.ok(!bodyText.includes("ROUND2_ENUM_TAIL_MUST_NOT_PASS"), "Round 2 runaway guard must stop stream before tail");
+            assert.ok(
+                logs.some((l) => l.level === "error" && l.msg.includes("output-side runaway guard tripped (acp-enumeration;")),
+                `expected runaway guard trip log on Round 2, got: ${JSON.stringify(logs)}`,
+            );
+        } finally {
+            setLogCapture(null);
+            proxy.close();
+            upstream.closeAllConnections();
+            upstream.close();
+        }
+    }
+});
+
+test("AC-R3-P4: client abort during Round 2 streaming compress loop logs info instead of error and skips emitStreamError", async () => {
+    const sse = (d: unknown) => `data: ${JSON.stringify(d)}\n\n`;
+    let reqCount = 0;
+    let resolveRound2Arrived!: () => void;
+    const round2Arrived = new Promise<void>((r) => { resolveRound2Arrived = r; });
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            reqCount += 1;
+            if (reqCount === 1) {
+                res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+                res.write(sse({
+                    candidates: [{
+                        content: { role: "model", parts: [{ functionCall: { id: "c_abort_r1", name: "acp_status", args: {} } }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+                }));
+                res.end();
+                return;
+            }
+            // Round 2: hold before writing response headers so client abort interrupts Round 2 fetchUpstream
+            resolveRound2Arrived();
+            const timer = setTimeout(() => {
+                if (!res.writableEnded) {
+                    res.writeHead(200, { "content-type": "text/event-stream" });
+                    res.write(sse({ candidates: [{ content: { role: "model", parts: [{ text: "late" }] }, finishReason: "STOP" }] }));
+                    res.end();
+                }
+            }, 2000);
+            res.on("close", () => clearTimeout(timer));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const logs: Array<{ level: string; msg: string }> = [];
+    setLogCapture((level, msg) => logs.push({ level, msg }));
+
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 100_000 } } } },
+        modelContextLimit: 100_000,
+        kernelConfig: defaultConfig(100_000),
+        compress: { injectTool: true, injectNudge: false },
+        sessionHeader: "x-acp-session",
+        log: true,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+        const ac = new AbortController();
+        const fetchPromise = fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "ac-r3-p4-client-abort-r2" },
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "check status" }] }] }),
+            signal: ac.signal,
+        }).then(async (r) => r.text());
+
+        await round2Arrived;
+        ac.abort();
+        await assert.rejects(fetchPromise);
+        await new Promise((r) => setTimeout(r, 150));
+
+        assert.equal(reqCount, 2, "must have reached Round 2 before client cancel");
+        const errorLogs = logs.filter((l) => l.level === "error");
+        assert.deepEqual(errorLogs, [], `Round 2 client cancel must NOT log [error] or call emitStreamError, got: ${JSON.stringify(errorLogs)}`);
+        assert.ok(
+            logs.some((l) => l.level === "info" && l.msg.includes("client disconnected during streaming compress loop")),
+            `expected clean info attribution on Round 2 client abort, got: ${JSON.stringify(logs)}`,
+        );
+    } finally {
+        setLogCapture(null);
+        proxy.close();
+        upstream.closeAllConnections();
+        upstream.close();
+    }
 });

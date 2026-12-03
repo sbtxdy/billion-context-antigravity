@@ -23,7 +23,7 @@ import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
-export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
+export type CcrSettings = NonNullable<CompressSettings["ccr"]> & { retrieveInlineTokens?: number };
 
 const EFFECTIVE_CCR_KEY = "effectiveCcr";
 
@@ -84,6 +84,12 @@ export function imageRescaleToolArmed(session: Session | undefined): boolean {
  *  override when set, else the kernel default. */
 export function retrieveToolName(session: Session | undefined): string {
     return effectiveCcr(session)?.toolName ?? RETRIEVE_TOOL_NAME;
+}
+
+function retrieveInlineTokenLimit(session: Session | undefined): number | undefined {
+    const raw = effectiveCcr(session)?.retrieveInlineTokens;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+    return Math.floor(raw);
 }
 
 /** [#1345] The loop config's ccr block must be exactly what the session stamp
@@ -231,10 +237,12 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     const store = contentStoreOf(session);
     const entryHash = store.byRef[ref]?.hash;
     const nextSliceCount = hasSlice ? getSliceRetrieveHitCount(session, ref, entryHash) + 1 : 0;
+    const inlineTokenLimit = retrieveInlineTokenLimit(session);
     const result = applyRetrieve({
         store,
         ref,
         exportDir: retrievalExportDir(session.id),
+        ...(inlineTokenLimit !== undefined ? { inlineTokenLimit } : {}),
         ...(hasSlice && nextSliceCount >= REPEAT_SLICE_EXPORT_THRESHOLD
             ? { exportAlongsideSlice: true, repeatCount: nextSliceCount }
             : {}),

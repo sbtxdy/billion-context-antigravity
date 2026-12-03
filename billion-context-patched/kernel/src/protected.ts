@@ -610,6 +610,21 @@ export function hasMediaPayload(msg: CoreMessage): boolean {
   return false;
 }
 
+function isUnrecoverableGoogleInlineData(
+  part: Record<string, unknown>,
+): boolean {
+  const inline = asObj(part.inlineData) ?? asObj(part.inline_data);
+  if (!inline || typeof inline.data !== "string") return false;
+  const rawMime =
+    typeof inline.mimeType === "string"
+      ? inline.mimeType
+      : typeof inline.mime_type === "string"
+        ? inline.mime_type
+        : undefined;
+  if (rawMime === undefined) return false;
+  return !rawMime.trim().toLowerCase().startsWith("image/");
+}
+
 function isGoogleMediaPart(part: Record<string, unknown>): boolean {
   return (
     part.inlineData != null ||
@@ -733,35 +748,44 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
     }
   }
 
-  // Google: inlineData carries bytes (archived); fileData URI refs and
-  // videoMetadata references do not. Unknown part types fold as today —
-  // pinning them would over-block future benign shapes.
+  // Google: image/* (or omitted-mime) inlineData carries archivable bytes;
+  // explicit non-image inlineData (PDF/audio/video) is NOT spilled to
+  // retrieve/img/ and carries no re-access handle, so pin it unconditionally
+  // (mirroring Anthropic document blocks above). fileData URI refs and
+  // videoMetadata references fold only when a durable handle is extractable,
+  // and must NOT short-circuit before scanning later unrecoverable parts.
   if (Array.isArray(m.rawGoogleParts)) {
+    let hasRefGated = false;
     for (const p of m.rawGoogleParts) {
       const part = asObj(p);
       if (!part) continue;
+      if (isUnrecoverableGoogleInlineData(part)) return true;
       if (
         part.fileData != null ||
         part.file_data != null ||
         part.videoMetadata != null ||
         part.video_metadata != null
-      )
-        return !hasRefRecoverableMediaPayload(msg);
-      const fr = asObj(part.functionResponse);
+      ) {
+        hasRefGated = true;
+      }
+      const fr = asObj(part.functionResponse) ?? asObj(part.function_response);
       if (fr && Array.isArray(fr.parts)) {
         for (const np of fr.parts) {
           const sub = asObj(np);
+          if (!sub) continue;
+          if (isUnrecoverableGoogleInlineData(sub)) return true;
           if (
-            sub &&
-            (sub.fileData != null ||
-              sub.file_data != null ||
-              sub.videoMetadata != null ||
-              sub.video_metadata != null)
-          )
-            return !hasRefRecoverableMediaPayload(msg);
+            sub.fileData != null ||
+            sub.file_data != null ||
+            sub.videoMetadata != null ||
+            sub.video_metadata != null
+          ) {
+            hasRefGated = true;
+          }
         }
       }
     }
+    if (hasRefGated) return !hasRefRecoverableMediaPayload(msg);
   }
 
   return false;

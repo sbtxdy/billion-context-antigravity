@@ -179,15 +179,59 @@ function publishHomeRoots(): string[] {
     return [...roots].sort((a, b) => b.length - a.length);
 }
 
+const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:[/\\]/;
+
+function encodePathSegmentsForFileUrl(forwardRoot: string): string {
+    return forwardRoot
+        .split("/")
+        .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+        .join("/");
+}
+
+function addJsonEscapedVariants(target: Set<string>, variant: string): void {
+    if (!variant) return;
+    target.add(variant);
+    target.add(JSON.stringify(variant).slice(1, -1));
+}
+
 export function maskPathsForPublish(text: string): string {
     if (!text) return text;
-    const roots = [...new Set(publishHomeRoots().flatMap((root) => [
-        root,
-        JSON.stringify(root).slice(1, -1),
-    ]))].sort((a, b) => b.length - a.length);
-    if (roots.length === 0) return text;
-    const re = new RegExp("(?<![/\\w.\\-])(" + roots.map(escapeRegExp).join("|") + ")(?=[/\\\\\"'\\s]|$)", "g");
-    return text.replace(re, "~");
+    const winVariantSet = new Set<string>();
+    const posixVariantSet = new Set<string>();
+    for (const root of publishHomeRoots()) {
+        if (WINDOWS_DRIVE_ROOT_RE.test(root)) {
+            const back = root.replace(/\//g, "\\");
+            const fwd = root.replace(/\\/g, "/");
+            const encodedFwd = encodePathSegmentsForFileUrl(fwd);
+            addJsonEscapedVariants(winVariantSet, back);
+            addJsonEscapedVariants(winVariantSet, fwd);
+            addJsonEscapedVariants(winVariantSet, encodedFwd);
+        } else {
+            addJsonEscapedVariants(posixVariantSet, root);
+            if (root.includes("\\")) {
+                addJsonEscapedVariants(posixVariantSet, root.replace(/\\/g, "/"));
+            }
+        }
+    }
+    let out = text;
+    if (winVariantSet.size > 0) {
+        const winVariants = [...winVariantSet].sort((a, b) => b.length - a.length);
+        // Allow file:/// and post-maskUrlsForPublish file://<private-host>/ prefixes
+        // before Windows drive letters without rewriting ordinary HTTP(S) URL pathnames.
+        const winRe = new RegExp(
+            "(?:(?<=file:///|file://<private-host>/)|(?<![/\\w.\\-]))(" +
+                winVariants.map(escapeRegExp).join("|") +
+                ")(?=[/\\\\\"'\\s]|$)",
+            "gi",
+        );
+        out = out.replace(winRe, "~");
+    }
+    if (posixVariantSet.size > 0) {
+        const posixVariants = [...posixVariantSet].sort((a, b) => b.length - a.length);
+        const posixRe = new RegExp("(?<![/\\w.\\-])(" + posixVariants.map(escapeRegExp).join("|") + ")(?=[/\\\\\"'\\s]|$)", "g");
+        out = out.replace(posixRe, "~");
+    }
+    return out;
 }
 
 /** #4427: the single publish-boundary redaction primitive for any byte that

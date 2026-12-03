@@ -338,6 +338,9 @@ export interface RequestOptions {
      *  even though egress went out dialect-wrapped (the v1internal envelope
      *  nests candidates under .response). undefined for non-dialect traffic. */
     responseStreamTransform?: (stream: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
+    /** Output-side runaway-enumeration guard applied to Round 2+ upstream streams
+     *  after dumpSse tee and responseStreamTransform (matching Round 1 order). */
+    wrapRunawayGuard?: (stream: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
     /** #1884: re-sign every re-sent body before it hits the wire (armed
      *  re-sign lane only; undefined on unsigned traffic). Each round rebuilds
      *  the body, so a signature computed for an earlier round is stale. */
@@ -567,6 +570,19 @@ export async function* runCompressLoop(
     let currentUpstream = upstream;
     let roundBody: Record<string, unknown> = requestBody;
     const coreMessages: CoreMessage[] = [...ctx.messages];
+    // Avoid colliding transient acp_loop_r<N>_* / acp_call_r<N>_* IDs with frames
+    // carried over from an earlier continuation leg (e.g. v1internal Leg 1 → Leg 2).
+    let roundIdOffset = 0;
+    for (const m of coreMessages) {
+        if (typeof m.id === "string") {
+            const match = /^acp_loop_r(\d+)_/.exec(m.id);
+            if (match) roundIdOffset = Math.max(roundIdOffset, Number(match[1]));
+        }
+        if (typeof m.toolCallId === "string") {
+            const match = /^acp_call_r(\d+)_/.exec(m.toolCallId);
+            if (match) roundIdOffset = Math.max(roundIdOffset, Number(match[1]));
+        }
+    }
     let degradedRetried = false;
     let truncationRetried = false;
     // Independent one-shot for the visible-text continuation retry (#413
@@ -736,6 +752,7 @@ export async function* runCompressLoop(
         // consumer parses — the dump twin above keeps RAW upstream bytes,
         // mirroring the outer request's pre-unwrap tee order in relay.ts.
         if (body && requestOptions.responseStreamTransform) body = requestOptions.responseStreamTransform(body);
+        if (body && requestOptions.wrapRunawayGuard) body = requestOptions.wrapRunawayGuard(body);
         return body;
     };
 
@@ -1470,7 +1487,10 @@ export async function* runCompressLoop(
             // philosophy systemPrompt is transient (passed fresh to buildRequest,
             // never in coreMessages), and hideConsumedCompressCalls runs each
             // round so consumed compress records cannot re-prime the model.
+            const frameRound = round + roundIdOffset;
             const idSuffixByResult = new Map<(typeof proxyResults)[number], string>();
+            const pushedFailureFrameIdsByResult = new Map<(typeof proxyResults)[number], Set<string>>();
+            const pushedFailureFramesByResult = new Map<(typeof proxyResults)[number], Set<CoreMessage>>();
             if (proxyResults.length > 0) {
                 // #539/#5495: whether a thinking block NEEDS a signature to be
                 // replayed is upstream evidence, not protocol. Real Claude signs
@@ -1498,7 +1518,7 @@ export async function* runCompressLoop(
                         if (part.text.length === 0 || (requiresThinkingSignature && part.signature.length === 0)) continue;
                         reasoningIdx += 1;
                         const reasoningMsg: BiliMessage = {
-                            id: reasoningIdx === 1 ? `acp_loop_r${round}_reasoning` : `acp_loop_r${round}_reasoning_${reasoningIdx}`,
+                            id: reasoningIdx === 1 ? `acp_loop_r${frameRound}_reasoning` : `acp_loop_r${frameRound}_reasoning_${reasoningIdx}`,
                             role: "assistant",
                             contentType: "reasoning",
                             text: part.text,
@@ -1534,7 +1554,7 @@ export async function* runCompressLoop(
                         if (part.text.length === 0) continue;
                         textIdx += 1;
                         coreMessages.push({
-                            id: textIdx === 1 ? `acp_loop_r${round}_asst` : `acp_loop_r${round}_asst_${textIdx}`,
+                            id: textIdx === 1 ? `acp_loop_r${frameRound}_asst` : `acp_loop_r${frameRound}_asst_${textIdx}`,
                             role: "assistant",
                             contentType: "text",
                             text: part.text,
@@ -1551,7 +1571,7 @@ export async function* runCompressLoop(
                         // no raw would serialize to zero parts — content vanishes.
                         sigIdx += 1;
                         const sigMsg: BiliMessage = {
-                            id: sigIdx === 1 ? `acp_loop_r${round}_asst_sig` : `acp_loop_r${round}_asst_sig_${sigIdx}`,
+                            id: sigIdx === 1 ? `acp_loop_r${frameRound}_asst_sig` : `acp_loop_r${frameRound}_asst_sig_${sigIdx}`,
                             role: "assistant",
                             contentType: "text",
                             text: "",
@@ -1564,7 +1584,7 @@ export async function* runCompressLoop(
                         // block; coreToAnthropic re-emits rawAnthropicBlock verbatim.
                         redactedIdx += 1;
                         const redactedMsg: BiliMessage = {
-                            id: redactedIdx === 1 ? `acp_loop_r${round}_redacted` : `acp_loop_r${round}_redacted_${redactedIdx}`,
+                            id: redactedIdx === 1 ? `acp_loop_r${frameRound}_redacted` : `acp_loop_r${frameRound}_redacted_${redactedIdx}`,
                             role: "assistant",
                             contentType: "text",
                             text: "[redacted_thinking]",
@@ -1600,16 +1620,30 @@ export async function* runCompressLoop(
                     } else if (rawId && !usedCallIds.has(rawId)) {
                         effectiveCallId = rawId;
                     } else {
-                        effectiveCallId = `acp_call_r${round}_${idx}`;
+                        effectiveCallId = `acp_call_r${frameRound}_${idx}`;
                     }
                     if (effectiveCallId) usedCallIds.add(effectiveCallId);
                     return { pr, idSuffix, effectiveCallId };
                 });
+                const recordFailureFrame = (pr: (typeof proxyResults)[number], msg: CoreMessage) => {
+                    let ids = pushedFailureFrameIdsByResult.get(pr);
+                    if (!ids) {
+                        ids = new Set<string>();
+                        pushedFailureFrameIdsByResult.set(pr, ids);
+                    }
+                    ids.add(msg.id);
+                    let refs = pushedFailureFramesByResult.get(pr);
+                    if (!refs) {
+                        refs = new Set<CoreMessage>();
+                        pushedFailureFramesByResult.set(pr, refs);
+                    }
+                    refs.add(msg);
+                };
                 for (let i = 0; i < normalizedFnResults.length; i++) {
                     const { pr, idSuffix, effectiveCallId } = normalizedFnResults[i]!;
                     const sig = i === 0 ? (pr.signature || roundProxySignature) : pr.signature;
-                    coreMessages.push({
-                        id: `acp_loop_r${round}_asst_tc_${idSuffix}`,
+                    const asstTcMsg: BiliMessage = {
+                        id: `acp_loop_r${frameRound}_asst_tc_${idSuffix}`,
                         role: "assistant",
                         contentType: "tool-call",
                         toolName: pr.name,
@@ -1617,12 +1651,14 @@ export async function* runCompressLoop(
                         // #3661: guaranteed-valid-JSON replay (see wireArguments); raw model bytes stay in pr.arguments for #156 signatures.
                         text: pr.wireArguments,
                         ...(ctx.protocol === "google" && sig ? { googleThoughtSignature: sig } : {}),
-                    });
+                    };
+                    coreMessages.push(asstTcMsg);
+                    recordFailureFrame(pr, asstTcMsg);
                 }
                 const imageCarriers: BiliMessage[] = [];
                 for (const { pr, idSuffix, effectiveCallId } of normalizedFnResults) {
                     const toolResultMsg: CoreMessage = {
-                        id: `acp_loop_r${round}_tool_${idSuffix}`,
+                        id: `acp_loop_r${frameRound}_tool_${idSuffix}`,
                         role: "tool",
                         contentType: "tool-result",
                         toolName: pr.name,
@@ -1630,6 +1666,7 @@ export async function* runCompressLoop(
                         text: pr.result,
                     };
                     coreMessages.push(toolResultMsg);
+                    recordFailureFrame(pr, toolResultMsg);
                     // #2701: on a threads turn this tool_result is the ONLY
                     // model-visible record of the proxy execution that must
                     // ride the server-side thread (the assistant tool_use it
@@ -1645,7 +1682,7 @@ export async function* runCompressLoop(
                     if (pr.image) {
                         const dataUrl = `data:${pr.image.mediaType};base64,${pr.image.base64}`;
                         const carrierMsg: BiliMessage = {
-                            id: `acp_loop_r${round}_img_${idSuffix}`,
+                            id: `acp_loop_r${frameRound}_img_${idSuffix}`,
                             role: "user",
                             contentType: "text",
                             text: "[bili] 原图已读取,完整分辨率的原始图片如下。",
@@ -1666,7 +1703,7 @@ export async function* runCompressLoop(
                         const pr = markerResults[idx]!;
                         const idSuffix = pr.callId || `noid_${idx}`;
                         coreMessages.push({
-                            id: `acp_loop_r${round}_marker_${idSuffix}`,
+                            id: `acp_loop_r${frameRound}_marker_${idSuffix}`,
                             role: "system",
                             contentType: "text",
                             text: buildVisibilityMarker(pr.name, pr.result),
@@ -1943,19 +1980,29 @@ export async function* runCompressLoop(
                 // exactly what went out). Falls through to the normal
                 // re-request path below.
                 const dropIds = new Set<string>();
+                const dropRefs = new Set<CoreMessage>();
                 for (const pr of failedMutating) {
-                    const idSuffix = idSuffixByResult.get(pr) ?? pr.callId;
-                    dropIds.add(`acp_loop_r${round}_asst_tc_${idSuffix}`);
-                    dropIds.add(`acp_loop_r${round}_tool_${idSuffix}`);
+                    const ids = pushedFailureFrameIdsByResult.get(pr);
+                    if (ids) {
+                        for (const id of ids) dropIds.add(id);
+                    } else {
+                        const idSuffix = idSuffixByResult.get(pr) ?? pr.callId;
+                        dropIds.add(`acp_loop_r${frameRound}_asst_tc_${idSuffix}`);
+                        dropIds.add(`acp_loop_r${frameRound}_tool_${idSuffix}`);
+                    }
+                    const refs = pushedFailureFramesByResult.get(pr);
+                    if (refs) {
+                        for (const ref of refs) dropRefs.add(ref);
+                    }
                 }
                 let kept = 0;
                 coreMessages.forEach((message) => {
-                    if (!dropIds.has(message.id)) coreMessages[kept++] = message;
+                    if (!dropRefs.has(message) && !dropIds.has(message.id)) coreMessages[kept++] = message;
                 });
                 coreMessages.length = kept;
                 if (streamedMarkers.length > 0) {
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
-                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
+                    coreMessages.push({ id: `acp_loop_r${frameRound}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
                 } else {
                     // Every failure marker of this round was deduped against an
                     // earlier round — the client saw nothing new, so a receipt
@@ -1967,7 +2014,7 @@ export async function* runCompressLoop(
                 }
                 if (ctx.protocol === "google" && coreMessages.length > 0 && coreMessages[coreMessages.length - 1]?.role === "assistant") {
                     coreMessages.push({
-                        id: `acp_loop_r${round}_rcpt_cont`,
+                        id: `acp_loop_r${frameRound}_rcpt_cont`,
                         role: "user",
                         contentType: "text",
                         text: "Continue your task without retrying the failed compression.",

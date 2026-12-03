@@ -977,8 +977,9 @@ interface ReadResultCoverage {
 }
 
 const READ_COVERAGE_RE = /(?:Showing\s+|Partial\s+read\s*\(\s*)?lines?\s+(\d+)\s*(?:-|–|to)\s*(\d+)(?:\s+of\s+(\d+))?/i;
+const READ_BYTE_COVERAGE_RE = /Showing\s+bytes?\s+(\d+)\s*(?:-|–|to)\s*(\d+)\s+of\s+(\d+)/i;
 const READ_TRUNCATION_META_RE =
-    /^\s*truncated\b|\bpartial\s+read\b|\btruncated\s+at\b|\b(?:output|file|content|read)\s+(?:was\s+)?truncated\b|[\[(….]\s*truncated\b|\bbyteoffset\s*=|\bbyte_offset\s*=|does\s+not\s+show\s+the\s+entire\s+file|more\s+lines?\s+(?:omitted|not\s+shown|remaining)/i;
+    /^\s*truncated\b|\bpartial\s+read\b|\btruncated\s+at\b|\b(?:output|file|content|read)\s+(?:was\s+)?truncated\b|[\[(….,]\s*truncated\b|\bbyteoffset\s*=|\bbyte_offset\s*=|does\s+not\s+show\s+the\s+entire\s+file|more\s+lines?\s+(?:omitted|not\s+shown|remaining)/i;
 
 function parseReadResultCoverage(rawText: string | undefined): ReadResultCoverage {
     if (typeof rawText !== "string" || rawText.length === 0) {
@@ -1040,6 +1041,14 @@ function parseReadResultCoverage(rawText: string | undefined): ReadResultCoverag
                 }
             }
         }
+        const byteMatch = READ_BYTE_COVERAGE_RE.exec(line);
+        if (byteMatch) {
+            const endByte = Number.parseInt(byteMatch[2]!, 10);
+            const totalBytes = Number.parseInt(byteMatch[3]!, 10);
+            if (Number.isFinite(endByte) && Number.isFinite(totalBytes) && endByte < totalBytes) {
+                hasTruncationNotice = true;
+            }
+        }
         if (READ_TRUNCATION_META_RE.test(line)) {
             hasTruncationNotice = true;
         }
@@ -1054,15 +1063,22 @@ function rangeSubsumes(newer: LineRange, older: LineRange, newerText?: string): 
     if ((newer.byteOffset ?? 0) !== (older.byteOffset ?? 0)) {
         return false;
     }
-    // Identical open-ended reads at the same ByteOffset (e.g. two bare read_file({ Path })
-    // calls) supersede one another.
-    if (newer.end === null && older.end === null && newer.start === older.start) {
-        return true;
-    }
 
     const cov = parseReadResultCoverage(newerText);
     if (cov.hasTruncationNotice) {
         return false;
+    }
+
+    // Identical open-ended reads at the same ByteOffset (e.g. two bare read_file({ Path })
+    // calls) supersede one another only when the newer read is not truncated or partial.
+    if (newer.end === null && older.end === null && newer.start === older.start) {
+        if (cov.shownEnd !== undefined && cov.totalLines !== undefined && cov.shownEnd < cov.totalLines) {
+            return false;
+        }
+        if (cov.shownStart !== undefined && cov.shownStart > (older.start ?? 1)) {
+            return false;
+        }
+        return true;
     }
 
     // When `newer` omitted EndLine, read tools may silently cap at 800 lines or 46KB.
@@ -1309,11 +1325,12 @@ function scanBatchPruneCandidates(
             if (!READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) continue;
             const result = resultByCall.get(call);
             if (!result || result.isError) continue;
-            // A previously pruned stub or absorbed summary carries no verbatim file content and must not supersede or be pruned as a duplicate read.
+            // A previously pruned stub, absorbed summary, or CCR stored placeholder carries no verbatim file content and must not supersede or be pruned as a duplicate read.
             if (
                 committedIds?.has(result.message.id) ||
                 result.text.startsWith("[acp-pruned:") ||
-                result.text.startsWith(ABSORBED_SUMMARY_PREFIX)
+                result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
+                isStoredPlaceholderText(result.text)
             ) continue;
             const pathInfo = extractPathArg(call.args);
             if (!pathInfo) continue;

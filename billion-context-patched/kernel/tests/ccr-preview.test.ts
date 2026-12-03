@@ -19,7 +19,7 @@ import {
   type Config,
   type CoreMessage,
 } from "../src/index.js";
-import { coreToGoogle, type BiliMessage } from "../src/wire/index.js";
+import { coreToGoogle, googleToCore, type BiliMessage } from "../src/wire/index.js";
 import { assignRefs } from "../src/refs.js";
 
 const countTokens = (text: string) => Math.ceil(text.length / 4);
@@ -652,4 +652,156 @@ test("applyRetrieve exportAlongsideSlice exports oversized originals while prese
   });
   assert.equal(badSlice.ok, false);
   if (!badSlice.ok) assert.equal(badSlice.reason, "invalid-slice");
+});
+
+test("AC-R3-K1: googleToCore keeps non-image top-level inlineData (PDF/audio) opaque and round-trips verbatim while splitting image/* cores", () => {
+  const pdfPart = { inlineData: { mimeType: "application/pdf", data: "JVBERi0xLjQK" } };
+  const audioPart = { inline_data: { mime_type: "audio/mpeg", data: "SUQzBAAAAA==" } };
+  const pngPart = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
+  const jpgPart = { inline_data: { mime_type: "IMAGE/JPEG", data: "/9j/4AAQSkZJRg==" } };
+
+  // Non-image inlineData beside text stays in rawGoogleParts and never becomes imagePart
+  const mixed = googleToCore({
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: "check attachments" }, pdfPart, pngPart, audioPart, jpgPart],
+      },
+    ],
+  });
+  const textCore = mixed.msgs.find((m) => m.text === "check attachments") as BiliMessage | undefined;
+  assert.ok(textCore, "text core must exist");
+  assert.equal(textCore.imagePart, undefined);
+  assert.equal(textCore.imageBase64, undefined);
+  assert.equal(textCore.imageMediaType, undefined);
+  assert.deepEqual(textCore.rawGoogleParts, [{ text: "check attachments" }, pdfPart, audioPart]);
+
+  const imgCores = mixed.msgs.filter((m) => (m as BiliMessage).imagePart === true) as BiliMessage[];
+  assert.equal(imgCores.length, 2, "only image/* top-level inlineData/inline_data split into image cores");
+  assert.deepEqual(
+    imgCores.map((m) => m.imageMediaType),
+    ["image/png", "IMAGE/JPEG"],
+  );
+
+  const rebuiltMixed = coreToGoogle(mixed.msgs);
+  assert.equal(rebuiltMixed.length, 1);
+  assert.deepEqual(rebuiltMixed[0]!.parts, [{ text: "check attachments" }, pdfPart, audioPart, pngPart, jpgPart]);
+
+  // Standalone non-image inlineData without text stays opaque in leftover and round-trips byte-exact
+  const pdfOnly = googleToCore({
+    contents: [{ role: "user", parts: [pdfPart, audioPart] }],
+  });
+  assert.equal(pdfOnly.msgs.length, 1);
+  const onlyCore = pdfOnly.msgs[0] as BiliMessage;
+  assert.equal(onlyCore.imagePart, undefined);
+  assert.equal(onlyCore.imageBase64, undefined);
+  assert.equal(onlyCore.imageMediaType, undefined);
+  assert.deepEqual(onlyCore.rawGoogleParts, [pdfPart, audioPart]);
+  assert.deepEqual(coreToGoogle(pdfOnly.msgs), [{ role: "user", parts: [pdfPart, audioPart] }]);
+});
+
+test("AC-R3-K2: detectErrorToolResult covers 6 JSON error keys across <128KB and >128KB head/tail with negative controls", () => {
+  const smallClean = "line ok ".repeat(120);
+  const hugeClean = "line ok ".repeat(20_000); // >160KB (>128KB)
+  assert.ok(smallClean.length < 128 * 1024);
+  assert.ok(hugeClean.length > 128 * 1024);
+
+  const errorSpecs: Array<{ name: string; fields: Record<string, unknown> }> = [
+    { name: "isError:true", fields: { isError: true } },
+    { name: "is_error:true", fields: { is_error: true } },
+    { name: "ok:false", fields: { ok: false } },
+    { name: "exitCode:2", fields: { exitCode: 2 } },
+    { name: "error:string", fields: { error: "connection refused" } },
+    { name: "error:object", fields: { error: { code: "E_TIMEOUT", message: "timed out" } } },
+  ];
+
+  for (const spec of errorSpecs) {
+    // <128KB
+    const smallJson = JSON.stringify({ ...spec.fields, output: smallClean });
+    assert.equal(
+      detectErrorToolResult(smallJson, "mcp_tool").isError,
+      true,
+      `<128KB ${spec.name} must be detected`,
+    );
+    // >128KB head
+    const hugeHead = JSON.stringify({ ...spec.fields, output: hugeClean });
+    assert.ok(hugeHead.length > 128 * 1024);
+    assert.equal(
+      detectErrorToolResult(hugeHead, "mcp_tool").isError,
+      true,
+      `>128KB head ${spec.name} must be detected`,
+    );
+    // >128KB tail
+    const hugeTail = JSON.stringify({ output: hugeClean, ...spec.fields });
+    assert.ok(hugeTail.length > 128 * 1024);
+    assert.equal(
+      detectErrorToolResult(hugeTail, "mcp_tool").isError,
+      true,
+      `>128KB tail ${spec.name} must be detected`,
+    );
+  }
+
+  // Parity check: ok:true + isError:true still triggers (hard error key beats ok:true)
+  assert.equal(
+    detectErrorToolResult(JSON.stringify({ ok: true, output: hugeClean, isError: true }), "mcp_tool").isError,
+    true,
+    ">128KB ok:true + isError:true must still flag error",
+  );
+
+  // Negative controls across <128KB and >128KB (head & tail)
+  const negativePayloads: Array<{ name: string; json: string }> = [
+    { name: "<128KB error empty string", json: JSON.stringify({ error: "", output: smallClean }) },
+    { name: "<128KB error whitespace", json: JSON.stringify({ error: "   \t\n ", output: smallClean }) },
+    { name: "<128KB error null", json: JSON.stringify({ error: null, output: smallClean }) },
+    { name: "<128KB error false", json: JSON.stringify({ error: false, output: smallClean }) },
+    { name: "<128KB ok:true + error string", json: JSON.stringify({ ok: true, error: "non-fatal", output: smallClean }) },
+    { name: "<128KB ok:true + error object", json: JSON.stringify({ ok: true, error: { note: "ok" }, output: smallClean }) },
+    { name: ">128KB head error empty string", json: JSON.stringify({ error: "", output: hugeClean }) },
+    { name: ">128KB tail error whitespace", json: JSON.stringify({ output: hugeClean, error: "  \t\n " }) },
+    { name: ">128KB tail error null", json: JSON.stringify({ output: hugeClean, error: null }) },
+    { name: ">128KB head error false", json: JSON.stringify({ error: false, output: hugeClean }) },
+    { name: ">128KB head ok:true + tail error string", json: JSON.stringify({ ok: true, output: hugeClean, error: "non-fatal" }) },
+    { name: ">128KB head error string + tail ok:true", json: JSON.stringify({ error: "non-fatal", output: hugeClean, ok: true }) },
+    { name: ">128KB head ok:true + tail error object", json: JSON.stringify({ ok: true, output: hugeClean, error: { code: 0 } }) },
+    { name: ">128KB escaped error mention inside output", json: JSON.stringify({ output: 'log says "error": "boom" ' + hugeClean }) },
+  ];
+  for (const neg of negativePayloads) {
+    assert.equal(
+      detectErrorToolResult(neg.json, "mcp_tool").isError,
+      false,
+      `negative control must NOT trigger: ${neg.name}`,
+    );
+  }
+
+  // End-to-end storeLargeResults check: >128KB error:string and error:object exempt, while ok:true+error archives
+  const runStore = (payload: Record<string, unknown>) => {
+    const text = JSON.stringify(payload);
+    const msgs: BiliMessage[] = [
+      toolCall("c_e", "call_e", "mcp_tool", "run"),
+      {
+        id: "r_e",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "mcp_tool",
+        toolCallId: "call_e",
+        text,
+      },
+    ];
+    const base = createInitialState();
+    const state = { ...base, messageRefs: assignRefs(msgs, { existing: base.messageRefs }).map };
+    return storeLargeResults({
+      messages: msgs,
+      state,
+      store: createContentStore(),
+      config: {
+        ...defaultConfig(200_000),
+        ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 1000, exemptErrors: true },
+      },
+      countTokens,
+    });
+  };
+  assert.equal(runStore({ output: hugeClean, error: "fatal crash" }).storedCount, 0);
+  assert.equal(runStore({ error: { code: 500, detail: "boom" }, output: hugeClean }).storedCount, 0);
+  assert.equal(runStore({ ok: true, output: hugeClean, error: "ignored warning" }).storedCount, 1);
+  assert.equal(runStore({ output: hugeClean, error: null }).storedCount, 1);
 });

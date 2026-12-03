@@ -474,3 +474,367 @@ test("e2e CCR v2 non-stream (Google wire): fold persists across turns; range res
         await close(upstream);
     }
 });
+
+test("AC-R3-P1: parallel compress + range decompress in same streaming round preserves restored span on Round 2 without duplicating Round-1 deferred injection", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const captured: string[] = [];
+    const sse = (d: unknown) => `data: ${JSON.stringify(d)}\n\n`;
+    let upstreamCall = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            captured.push(Buffer.concat(chunks).toString("utf8"));
+            upstreamCall += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (upstreamCall === 1) {
+                // Turn 1 Round 1: compress m00001-m00006 -> creates block b1
+                res.write(sse({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "tu_t1_cmp",
+                                    name: "compress",
+                                    args: { content: "m00001\u2013m00006 Early setup\nEarly setup summary covering initial bootstrap and configuration across messages 1 through 6." },
+                                },
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 600, candidatesTokenCount: 25 },
+                }));
+                res.end();
+                return;
+            }
+            if (upstreamCall === 2) {
+                // Turn 1 Round 2: finish Turn 1 cleanly
+                res.write(sse({
+                    candidates: [{ content: { role: "model", parts: [{ text: "Turn 1 folded." }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 10 },
+                }));
+                res.end();
+                return;
+            }
+            if (upstreamCall === 3) {
+                // Turn 2 Round 1: parallel compress (triggers refreshFolded) + range decompress b1
+                res.write(sse({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [
+                                {
+                                    functionCall: {
+                                        id: "tu_t2_cmp",
+                                        name: "compress",
+                                        args: { content: "m00007\u2013m00012 Mid phase\nMid phase summary covering intermediate diagnostics and state changes across messages 7 through 12." },
+                                    },
+                                },
+                                {
+                                    functionCall: {
+                                        id: "tu_t2_dec",
+                                        name: "decompress",
+                                        args: { blockId: "b1", startId: "m00002", endId: "m00004" },
+                                    },
+                                },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 550, candidatesTokenCount: 40 },
+                }));
+                res.end();
+                return;
+            }
+            // Turn 2 Round 2: final answer
+            res.write(sse({
+                candidates: [{ content: { role: "model", parts: [{ text: "Parallel compress+decompress succeeded." }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 420, candidatesTokenCount: 12 },
+            }));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await listen(upstream);
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 400_000 } } } },
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, ccr: { enabled: true } },
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    await listen(proxy);
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
+    const sid = "ac-r3-p1-parallel-compress-decompress";
+    const headers = { "content-type": "application/json", "x-acp-session": sid };
+
+    try {
+        const baseContents = Array.from({ length: 20 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `Historical detail ${i}. ${"y".repeat(2000)}` }],
+        }));
+        const res1 = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents: baseContents }),
+        });
+        assert.ok(res1.ok, `Turn 1 failed: HTTP ${res1.status}`);
+        await res1.text();
+
+        // Seed a Round-1 deferred retrieval on the session so Round 2 must not duplicate it.
+        const sess = getSession(sid);
+        sess.pendingRetrievals.push({
+            ref: "acp_retrieved_deferred_r1",
+            injection: {
+                id: "acp_retrieved_deferred_r1",
+                role: "user",
+                contentType: "text",
+                text: "DEFERRED_ROUND1_INJECTION_ONCE",
+            },
+            queuedAt: Date.now(),
+            tokens: 10,
+            chars: 30,
+            deferredProxy: true,
+        });
+
+        const res2 = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                systemInstruction: { parts: [{ text: "SYS ANCHOR" }] },
+                contents: [
+                    ...baseContents,
+                    { role: "model", parts: [{ text: "Turn 1 folded." }] },
+                    { role: "user", parts: [{ text: "Compress mid phase and restore m00002-m00004." }] },
+                ],
+            }),
+        });
+        assert.ok(res2.ok, `Turn 2 failed: HTTP ${res2.status}`);
+        const sse2 = await res2.text();
+        assert.match(sse2, /Parallel compress\+decompress succeeded\./);
+        assert.equal(captured.length, 4, "Turn 1 (2 rounds) + Turn 2 (2 rounds)");
+
+        const round2Body = captured[3]!;
+        assert.match(round2Body, /Mid phase summary covering intermediate diagnostics/, "refreshFolded must rebuild folded view with new compress summary");
+        assert.match(round2Body, /\[Block b1 content \u2014 m00002\u2013m00004 \u2014 3 item\(s\)\]/, "Round 2 must carry restored range decompress block after refreshFolded");
+        assert.match(round2Body, /Historical detail 1\./, "restored m00002 content must survive refreshFolded");
+        assert.match(round2Body, /Historical detail 3\./, "restored m00004 content must survive refreshFolded");
+
+        const deferredOccurrences = round2Body.split("DEFERRED_ROUND1_INJECTION_ONCE").length - 1;
+        assert.equal(deferredOccurrences, 1, `Round-1 deferred injection must appear exactly once on Round 2, got ${deferredOccurrences}`);
+
+        const toolRespIdx = round2Body.indexOf("tu_t2_dec");
+        const restoredIdx = round2Body.indexOf("[Block b1 content");
+        assert.ok(toolRespIdx >= 0 && restoredIdx > toolRespIdx, "restored range injection must stay ordered after the round's acp_loop tool acks");
+    } finally {
+        await close(proxy);
+        await close(upstream);
+    }
+});
+
+test("AC-R3-P1: parallel absorb + range decompress in same streaming round preserves restored span on Round 2", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const captured: string[] = [];
+    const sse = (d: unknown) => `data: ${JSON.stringify(d)}\n\n`;
+    let upstreamCall = 0;
+    let absorbTargetRef = "";
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            captured.push(raw);
+            upstreamCall += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (upstreamCall === 1) {
+                res.write(sse({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "tu_abs_t1_cmp",
+                                    name: "compress",
+                                    args: { content: "m00001\u2013m00006 Early setup\nEarly setup summary covering initial history and baseline state before the absorb test." },
+                                },
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 600, candidatesTokenCount: 25 },
+                }));
+                res.end();
+                return;
+            }
+            if (upstreamCall === 2) {
+                res.write(sse({
+                    candidates: [{ content: { role: "model", parts: [{ text: "Turn 1 done." }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 10 },
+                }));
+                res.end();
+                return;
+            }
+            if (upstreamCall === 3) {
+                // Locate the [ACP absorb] ref from the projected functionResponse (real_build_1)
+                const parsedBody = JSON.parse(raw) as {
+                    contents?: Array<{ parts?: Array<{ functionResponse?: { id?: string; response?: { output?: string } } }> }>;
+                };
+                let frOutput = "";
+                for (const c of parsedBody.contents ?? []) {
+                    for (const p of c.parts ?? []) {
+                        if (p.functionResponse?.id === "real_build_1") {
+                            frOutput = String(p.functionResponse.response?.output ?? "");
+                        }
+                    }
+                }
+                const m = /call absorb\(\{ ref: "(m\d+)"/.exec(frOutput);
+                absorbTargetRef = m?.[1] ?? "";
+                if (!absorbTargetRef) {
+                    res.write(sse({
+                        candidates: [{ content: { role: "model", parts: [{ text: "MISSING_ABSORB_REF" }] }, finishReason: "STOP" }],
+                    }));
+                    res.end();
+                    return;
+                }
+                res.write(sse({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [
+                                {
+                                    functionCall: {
+                                        id: "tu_abs_t2_abs",
+                                        name: "absorb",
+                                        args: {
+                                            ref: absorbTargetRef,
+                                            summary: "ABSORBED_SUMMARY_OK: Build completed with 42 passing tests and zero warnings.",
+                                        },
+                                    },
+                                },
+                                {
+                                    functionCall: {
+                                        id: "tu_abs_t2_dec",
+                                        name: "decompress",
+                                        args: { blockId: "b1", startId: "m00002", endId: "m00003" },
+                                    },
+                                },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 700, candidatesTokenCount: 45 },
+                }));
+                res.end();
+                return;
+            }
+            res.write(sse({
+                candidates: [{ content: { role: "model", parts: [{ text: "Parallel absorb+decompress succeeded." }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 450, candidatesTokenCount: 12 },
+            }));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await listen(upstream);
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gemini-test": { context: 400_000 } } } },
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: {
+            injectTool: true,
+            injectNudge: false,
+            minCompressRangeChars: 1000,
+            ccr: { enabled: true, minToolTokens: 50_000 },
+            absorb: { enabled: true, minToolTokens: 100, mediaOnly: false },
+        },
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    await listen(proxy);
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`;
+    const headers = { "content-type": "application/json", "x-acp-session": "ac-r3-p1-parallel-absorb-decompress" };
+
+    try {
+        const baseContents: Array<Record<string, unknown>> = Array.from({ length: 16 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `Historical detail ${i}. ${"y".repeat(2000)}` }],
+        }));
+        const res1 = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents: baseContents }),
+        });
+        assert.ok(res1.ok);
+        await res1.text();
+
+        const bigBuildOutput = `BIG_BUILD_OUTPUT_ABSORB_MARKER ${"build log line ok. ".repeat(350)}`;
+        const turn2Contents = [
+            ...baseContents,
+            { role: "model", parts: [{ functionCall: { id: "real_build_1", name: "run_build", args: { target: "all" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "real_build_1", name: "run_build", response: { output: bigBuildOutput } } }] },
+            { role: "model", parts: [{ text: "Build ran." }] },
+            { role: "user", parts: [{ text: "Absorb the build log and restore m00002-m00003." }] },
+        ];
+        const res2 = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: "SYS ANCHOR" }] }, contents: turn2Contents }),
+        });
+        assert.ok(res2.ok);
+        const sse2 = await res2.text();
+        assert.ok(absorbTargetRef, "expected rendered acp ref on large tool result");
+        assert.match(sse2, /Parallel absorb\+decompress succeeded\./);
+        assert.equal(captured.length, 4);
+
+        const round2Body = captured[3]!;
+        assert.match(round2Body, /ABSORBED_SUMMARY_OK/, "absorb refreshFolded must materialize absorbed summary on Round 2");
+        assert.match(round2Body, /\[Block b1 content \u2014 m00002\u2013m00003 \u2014 2 item\(s\)\]/, "Round 2 must preserve range-restored content alongside parallel absorb");
+        assert.match(round2Body, /Historical detail 1\./);
+        assert.match(round2Body, /Historical detail 2\./);
+    } finally {
+        await close(proxy);
+        await close(upstream);
+    }
+});

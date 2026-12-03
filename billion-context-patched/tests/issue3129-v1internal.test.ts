@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { getUnrecognizedPathStats } from "../src/server/observability.ts";
+import { setLogCapture } from "../src/logger.ts";
 import { extractSummaryFromSse, extractSummaryText } from "../src/preflight.ts";
 import {
     extractConversationId,
@@ -559,6 +560,167 @@ test("v1internal preflight summarization wraps the summary request in the v1inte
         assert.equal(stdSumParsed.request, undefined, "standard Google summary call must not carry v1internal .request wrapper");
         assert.ok(Array.isArray(stdSumParsed.contents), "standard Google summary call must keep top-level contents");
     } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
+
+test("AC-R3-P3: bare /v1internal: direct route hits visibilityMarkers=false, streamSummary=true, outputHeadroomMaxPct, and models[*].output", async () => {
+    const calls: Call[] = [];
+    let mainCallCount = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const path = req.url ?? "";
+            calls.push({ path, raw });
+            if (raw.includes("Write a tier-1 compression summary")) {
+                if (path.includes(":streamGenerateContent")) {
+                    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+                    res.write(sse(envelope({
+                        candidates: [{ index: 0, content: { role: "model", parts: [{ text: "Bare direct route streamed preflight summary covering historical turns, diagnostics, and preserved state." }] }, finishReason: "STOP" }],
+                        usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 25, totalTokenCount: 175 },
+                    })));
+                    res.end();
+                } else {
+                    res.writeHead(200, { "content-type": "application/json" });
+                    res.end(JSON.stringify(envelope({
+                        candidates: [{ index: 0, content: { role: "model", parts: [{ text: "Non-stream preflight summary covering historical turns, diagnostics, and preserved state." }] }, finishReason: "STOP" }],
+                        usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 25, totalTokenCount: 175 },
+                    })));
+                }
+                return;
+            }
+            mainCallCount += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (mainCallCount === 1) {
+                // Round 1: invoke acp_status so we can assert visibilityMarkers=false suppresses marker output
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ functionCall: { id: "call_bare_status", name: "acp_status", args: {} } }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 12_000, candidatesTokenCount: 15, totalTokenCount: 12_015 },
+                })));
+                res.end();
+                return;
+            }
+            res.write(sse(envelope({
+                candidates: [{ index: 0, content: { role: "model", parts: [{ text: "bare-v1internal-direct-ok" }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 12_000, candidatesTokenCount: 10, totalTokenCount: 12_010 },
+            })));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const capturedLogs: Array<{ level: string; msg: string }> = [];
+    setLogCapture((level, msg) => capturedLogs.push({ level, msg }));
+
+    const upstreamBase = `http://127.0.0.1:${upstreamPort}`;
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: upstreamBase,
+        routes: {
+            [upstreamBase]: {
+                compress: {
+                    visibilityMarkers: false,
+                    streamSummary: true,
+                    outputHeadroomMaxPct: 0.25,
+                },
+                models: {
+                    [MODEL]: {
+                        context: 10_000,
+                        output: 4_000,
+                    },
+                },
+            },
+        },
+        modelContextLimit: 200_000,
+        kernelConfig: defaultConfig(200_000),
+        compress: { injectTool: true, injectNudge: true },
+        sessionHeader: "x-acp-session",
+        log: true,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const bareConv = "a2b3c4d5-e6f7-4a8b-9c0d-1e2f3a4b5c6d";
+    const turn1History = Array.from({ length: 6 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "model",
+        parts: [{ text: `Bare direct turn ${i}: ${"payload ".repeat(120)}` }],
+    }));
+    const bigHistory = Array.from({ length: 16 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "model",
+        parts: [{ text: `Bare direct turn ${i}: ${"payload ".repeat(220)}` }],
+    }));
+    // Omit maxOutputTokens in generationConfig so handle.ts exercises the configured models[*].output headroom fallback.
+    const makeBareBody = (contents: typeof bigHistory) => ({
+        project: "aicode-consumers",
+        requestId: `agent/${bareConv}`,
+        model: MODEL,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request: {
+            contents,
+            systemInstruction: systemInstruction(bareConv),
+            generationConfig: {},
+            tools: [],
+            sessionId: -3750763034362895579,
+        },
+    });
+
+    try {
+        // Turn 1: bare /v1internal: (NO /bili/<url> prefix!) -> hits visibilityMarkers=false & models[*].output headroom fallback
+        const resp1 = await fetch(`http://127.0.0.1:${proxyPort}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(makeBareBody(turn1History)),
+        });
+        const text1 = await resp1.text();
+        assert.equal(resp1.status, 200, `Turn 1 bare /v1internal failed: HTTP ${resp1.status}: ${text1.slice(0, 300)}`);
+        assert.match(text1, /bare-v1internal-direct-ok/);
+        assert.ok(!text1.includes("📦"), `visibilityMarkers=false must suppress 📦 marker on bare /v1internal route, got: ${text1}`);
+        assert.ok(!text1.includes("❌"), "visibilityMarkers=false must suppress ❌ marker");
+        assert.ok(
+            capturedLogs.some((l) => l.msg.includes(`[headroom] model=${MODEL}`) && l.msg.includes("configured max output 4000")),
+            `bare /v1internal must resolve models[*].output=4000 via requestModel; logs=${JSON.stringify(capturedLogs.filter((l) => l.msg.includes("headroom")))}`,
+        );
+
+        // Turn 2: over-window history (> effectiveWindow 7500) -> triggers preflight compression -> must honor route streamSummary=true!
+        const resp2 = await fetch(`http://127.0.0.1:${proxyPort}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(makeBareBody(bigHistory)),
+        });
+        const text2 = await resp2.text();
+        assert.equal(resp2.status, 200, `Turn 2 bare /v1internal preflight failed: HTTP ${resp2.status}: ${text2.slice(0, 300)}`);
+        const summaryCalls = calls.filter((c) => c.raw.includes("Write a tier-1 compression summary"));
+        assert.ok(summaryCalls.length >= 1, `expected preflight summary call on Turn 2, calls=${calls.map((c) => c.path).join(",")}`);
+        assert.ok(
+            summaryCalls.every((c) => c.path.includes(":streamGenerateContent")),
+            `route streamSummary=true must force streaming summary on bare /v1internal route, got paths: ${summaryCalls.map((c) => c.path).join(",")}`,
+        );
+    } finally {
+        setLogCapture(null);
         proxy.close();
         upstream.close();
     }

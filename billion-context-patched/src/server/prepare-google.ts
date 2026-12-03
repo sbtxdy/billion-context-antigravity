@@ -5,7 +5,7 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
+import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCountDetailed, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
 import { base64ImageCost } from "../image-tokens.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -214,9 +214,9 @@ export async function prepareGoogle(
         judgeBaseline = undefined;
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
-        const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
+        let knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const inboundImageTokens = imageReserveFor(session, "google", parsed, opts, upstreamOrigin);
-        const { tokens: tokenCount, source: tokenCountSource, postRebuildAnchor } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
+        const { tokens: tokenCount, source: tokenCountSource, postRebuildAnchor, reflectsReplay } = effectiveTokenCountDetailed(session, renderMsgs, inboundImageTokens);
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = config.absorb;
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
@@ -243,6 +243,7 @@ export async function prepareGoogle(
                 log("warn", `[${sessionId}] ${kindLabel} detected pre-turn (${preRewrite.knownIncoming}/${preRewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${preRewrite.knownBefore} known) — rebasing ACP state before processTurn (#6469/#4758)`);
                 recordConflict(session, "unannounced-rewrite", `${preRewrite.knownIncoming}/${preRewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${preRewrite.knownBefore} known (${kindLabel})`);
                 applyPreTurnRewriteRebase(session, new Set(msgs.map((m) => m.id)), log);
+                knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
                 renderMsgs = msgs;
                 judgeBaseline = undefined;
                 preTurnRewriteHandled = true;
@@ -490,6 +491,26 @@ export async function prepareGoogle(
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
             const imageBilling = imageBillingFor(opts, upstreamOrigin);
             const imageCap = imageTokenCapFor(opts, upstreamOrigin);
+            const snipSizing = ((): { currentTokens: number; currentTokensReflectsReplay: boolean } => {
+                if (tokenCountSource === "usage" || postRebuildAnchor === true) {
+                    return { currentTokens: tokenCount, currentTokensReflectsReplay: true };
+                }
+                // Estimate-grade tokenCount may be a 2.5x-3.5x char-count upper bound
+                // (or pre-fold inbound bound); size emergency-snip against the current
+                // post-fold egress payload (k-hat calibrated when provenance matches)
+                // so low-water sessions never trigger false emergency-snip / hardCliff.
+                const textOverhead = estimateCoreMessages(egressMessages) + estimateWireOverhead("google", parsed);
+                const kFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
+                const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
+                const postFoldPreReplay = Math.round(scaledText + inboundImageTokens);
+                if (reflectsReplay === true && tokenCount <= postFoldPreReplay) {
+                    return { currentTokens: tokenCount, currentTokensReflectsReplay: true };
+                }
+                return {
+                    currentTokens: Math.min(tokenCount, postFoldPreReplay),
+                    currentTokensReflectsReplay: false,
+                };
+            })();
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
@@ -515,18 +536,8 @@ export async function prepareGoogle(
                     }
                     : undefined,
                 modelContextLimit: config.modelContextLimit,
-                currentTokens: (() => {
-                    if (tokenCountSource === "usage" || postRebuildAnchor === true) return tokenCount;
-                    // Estimate-grade tokenCount may be a 2.5x-3.5x char-count upper bound
-                    // (or pre-fold inbound bound); size emergency-snip against the current
-                    // post-fold egress payload (k-hat calibrated when provenance matches)
-                    // so low-water sessions never trigger false emergency-snip / hardCliff.
-                    const textOverhead = estimateCoreMessages(egressMessages) + estimateWireOverhead("google", parsed);
-                    const kFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
-                    const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
-                    return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
-                })(),
-                currentTokensReflectsReplay: tokenCountSource === "usage" || postRebuildAnchor === true,
+                currentTokens: snipSizing.currentTokens,
+                currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (hasPendingFoldPrune) {

@@ -1,6 +1,6 @@
 import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
-import { isStoredPlaceholderText } from "./ccr.js";
+import { isStoredPlaceholderText, parseStoredPlaceholder } from "./ccr.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
@@ -228,10 +228,19 @@ function replaceAbsorbedToolResult(
   state: CompressionState,
 ): CoreMessage {
   const ref = refForRaw(state.messageRefs, record.resultMessageId) ?? undefined;
-  const absorbedText = formatAbsorbedSummary(record.summary, ref);
+  const baseText = formatAbsorbedSummary(record.summary, ref);
   const m = msg as MediaSidecarMessage;
+  const rawText = m.text ?? "";
+  const stored = parseStoredPlaceholder(rawText);
+  const absorbedText = stored
+    ? `${baseText}\n   → ${stored.retrieveToolName}("${stored.ref}") returns the full stored text`
+    : baseText;
 
-  if (m.text === absorbedText && !hasMediaPayload(m)) {
+  const alreadyReplaced =
+    rawText === absorbedText ||
+    (rawText.startsWith(`${baseText}\n   → `) &&
+      rawText.endsWith(" returns the full stored text"));
+  if (alreadyReplaced && !hasMediaPayload(m)) {
     return msg;
   }
 
@@ -356,7 +365,7 @@ export function isAbsorbCandidate(
   failedCompressCallIds?: Set<string>,
 ): boolean {
   if (msg.contentType !== "tool-result" || !msg.toolCallId) return false;
-  if (isStoredPlaceholderText(msg.text ?? "")) return false;
+  if (isStoredPlaceholderText(msg.text ?? "") && !hasMediaPayload(msg)) return false;
   const cfg = resolveAbsorbConfig(config);
   if (isAcpOrConfiguredTool(msg.toolName, cfg)) return false;
   if (
@@ -466,9 +475,11 @@ export function appendAbsorbPrompts(
     const text = msg.text ?? "";
     if (text.includes(ABSORB_PROMPT_MARKER)) return msg;
     const textTokens = countTokens(text);
-    // #3402: image bytes are not in msg.text, so countTokens(text) never reaches
-    // minToolTokens for a media result — exempt it or the feature is dead.
-    const mediaExempt = cfg.mediaOnly && hasMediaPayload(msg);
+    // #3402 / AC-R3-K2: image bytes are not in msg.text, so countTokens(text)
+    // never reaches minToolTokens for a media result — exempt media payloads
+    // regardless of mediaOnly (when mediaOnly is true, non-media results are
+    // already screened out by isAbsorbCandidate).
+    const mediaExempt = hasMediaPayload(msg);
     if (!mediaExempt && textTokens < cfg.minToolTokens) return msg;
     const tokens = textTokens + estimateMessageMediaTokens(msg);
     const ref = refForRaw(state.messageRefs, msg.id);

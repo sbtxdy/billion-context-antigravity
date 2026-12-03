@@ -11,7 +11,7 @@ import { createCore, defaultConfig, retrieveByRef, applyRetrieve, type Config, t
 import { googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
 import { parseCompressSettings } from "../src/config.ts";
-import { getSession } from "../src/session.ts";
+import { createSession, getSession, resetSessionCompression } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
@@ -1258,4 +1258,354 @@ test("AC-R2-4 groundRelativeDates protects bare http(s)/ftp/file URLs while grou
     assert.equal(again.changed, false);
     assert.equal(again.groundedCount, 0);
     assert.equal(again.text, res.text);
+});
+
+test("AC-R3-H2: resetSessionCompression and applyPreTurnRewriteRebase clear ingestClean/incomingImageIndex and re-redact CCR-archived secrets across generations", async () => {
+    const { prepareGoogle } = await import("../src/server/prepare-google.ts");
+    const { loadOptions } = await import("../src/config.ts");
+    const { resolvePrompts, isStoredPlaceholderText } = await import("acp-kernel");
+
+    // Part A: resetSessionCompression unit contract clears ingestClean ledger and incomingImageIndex
+    {
+        const s = createSession(`ac-r3-h2-reset-${Math.random().toString(36).slice(2)}`);
+        s.metadata.ingestClean = {
+            version: 2,
+            seenIds: ["old-id-1"],
+            cleanedById: { "old-id-1": { version: 2, text: "cleaned" } },
+        };
+        s.incomingImageIndex = new Map([
+            ["m00003", [{ mediaType: "image/png", bytes: 2048, width: 100, height: 100, path: "stale-gen.png" }]],
+        ]);
+        resetSessionCompression(s);
+        assert.equal(s.metadata.ingestClean, undefined, "resetSessionCompression must delete session.metadata.ingestClean");
+        assert.equal(s.incomingImageIndex, undefined, "resetSessionCompression must clear session.incomingImageIndex");
+    }
+
+    // Part B & C: End-to-end prepareGoogle across applyPreTurnRewriteRebase (retained-tail & same-hash re-entry)
+    // and explicit resetSessionCompression re-entry with CCR-archived secret tool output (whose cleanedById
+    // was pruned on Turn 1) + short .env secret + stale incomingImageIndex.
+    const baseOpts = loadOptions({});
+    const prompts = resolvePrompts(undefined);
+    const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+    const secretOpenAi = ["sk", "proj", "RebaseSecretKey0123456789abcdefWXYZ"].join("-");
+    const secretAws = "AKIA" + "REBASESECRET9999";
+    const secretEnvGh = ["ghp", "RebaseEnvGitHubToken0123456789abcd"].join("_");
+
+    const longSecretOutput = [
+        `OPENAI_API_KEY=${secretOpenAi}`,
+        `AWS_ACCESS_KEY_ID=${secretAws}`,
+        ...Array.from({ length: 240 }, (_, i) => `deploy log ${i}: telemetry entry ${"k".repeat(64)}`),
+    ].join("\n");
+    const shortEnvOutput = `GITHUB_TOKEN=${secretEnvGh}\nNODE_ENV=production\n`;
+
+    const ccrCfg = { enabled: true, minToolTokens: 4_000, excludeTools: ["read_file"] };
+    const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+        ingestClean: { enabled: true, redactSecrets: true },
+        ccr: ccrCfg,
+    }) as Config;
+    cfg.preserveRecentMessages = 2;
+    cfg.preserveRecentTokens = 200;
+
+    const assertZeroSecretLeak = (
+        label: string,
+        prep: Awaited<ReturnType<typeof prepareGoogle>>,
+        session: ReturnType<typeof getSession>,
+    ) => {
+        const bodyStr = String(prep.body);
+        const origStr = JSON.stringify(prep.originalMessages);
+        const lastMsgsStr = JSON.stringify(session.lastMessages ?? []);
+        const ingestMetaStr = JSON.stringify(session.metadata.ingestClean ?? {});
+        const ccrEntries = Object.values(contentStoreOf(session)?.byRef ?? {});
+        const ccrStr = JSON.stringify(ccrEntries);
+        for (const [surfaceName, blob] of [
+            ["outbound body", bodyStr],
+            ["originalMessages", origStr],
+            ["session.lastMessages", lastMsgsStr],
+            ["metadata.ingestClean", ingestMetaStr],
+            ["contentStore", ccrStr],
+        ] as const) {
+            assert.equal(blob.includes("RebaseSecretKey0123456789"), false, `${label}: ${surfaceName} leaked raw OpenAI key`);
+            assert.equal(blob.includes("REBASESECRET9999"), false, `${label}: ${surfaceName} leaked raw AWS key`);
+            assert.equal(blob.includes("RebaseEnvGitHubToken0123456789"), false, `${label}: ${surfaceName} leaked raw GitHub token`);
+        }
+    };
+
+    for (const variant of ["retained-tail-rebase", "same-hash-reentry-after-rebase"] as const) {
+        const core = createCore();
+        const session = getSession(`ac-r3-h2-${variant}-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, ccrCfg);
+
+        // Turn 1: >= 24 messages so knownBefore >= REWRITE_MIN_KNOWN_REFS (20).
+        // Put CCR-archived large bash output (with secrets) and short .env read near tail.
+        const earlyTurns: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+        for (let i = 0; i < 10; i++) {
+            earlyTurns.push(
+                { role: "user", parts: [{ text: `old gen user turn ${i} (${variant}) ` + "u".repeat(800) }] },
+                { role: "model", parts: [{ text: `old gen model turn ${i} (${variant}) ` + "m".repeat(800) }] },
+            );
+        }
+        const secretBashCall = { role: "model", parts: [{ functionCall: { id: "c_sec_bash", name: "bash", args: { cmd: "env && cat deploy.log" } } }] };
+        const secretBashResp = {
+            role: "user",
+            parts: [{ functionResponse: { id: "c_sec_bash", name: "bash", response: { output: longSecretOutput } } }],
+        };
+        const secretEnvCall = { role: "model", parts: [{ functionCall: { id: "c_sec_env", name: "read_file", args: { Path: ".env" } } }] };
+        const secretEnvResp = {
+            role: "user",
+            parts: [{ functionResponse: { id: "c_sec_env", name: "read_file", response: { output: shortEnvOutput } } }],
+        };
+        const survivingAck = { role: "model", parts: [{ text: "old gen surviving anchor ack" }] };
+        const survivingPrompt = { role: "user", parts: [{ text: "old gen continue" }] };
+        const turn1Body = {
+            contents: [
+                ...earlyTurns,
+                secretBashCall,
+                secretBashResp,
+                secretEnvCall,
+                secretEnvResp,
+                survivingAck,
+                survivingPrompt,
+            ],
+            tools: [{ functionDeclarations: [{ name: "bash", description: "run" }, { name: "read_file", description: "read" }] }],
+        };
+
+        const p1 = await prepareGoogle(
+            structuredClone(turn1Body),
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assertZeroSecretLeak(`${variant}/turn1`, p1, session);
+
+        // Verify precondition: the large secret bash output was CCR-archived and pruned from cleanedById (kept only in seenIds).
+        const bashMsg1 = p1.processedMessages.find((m) => m.role === "tool" && m.toolName === "bash");
+        assert.ok(bashMsg1 && isStoredPlaceholderText(bashMsg1.text ?? ""), `${variant}: Turn 1 bash output must be CCR-archived`);
+        const icLedger1 = session.metadata.ingestClean as { seenIds: string[]; cleanedById: Record<string, unknown> };
+        assert.ok(icLedger1.seenIds.includes(bashMsg1.id), `${variant}: Turn 1 seenIds must record bash msg id`);
+        assert.equal(
+            Object.prototype.hasOwnProperty.call(icLedger1.cleanedById, bashMsg1.id),
+            false,
+            `${variant}: precondition — CCR-archived bash msg must be pruned from cleanedById`,
+        );
+
+        // Seed stale incomingImageIndex + create active compression block over early turns so Turn 2 triggers applyPreTurnRewriteRebase.
+        session.incomingImageIndex = new Map([
+            ["m00001", [{ mediaType: "image/png", bytes: 4096, width: 320, height: 240, path: "old-gen-ghost.png" }]],
+        ]);
+        const foldStart = session.state.messageRefs.byRaw[p1.originalMessages[2]!.id]!;
+        const foldEnd = session.state.messageRefs.byRaw[p1.originalMessages[11]!.id]!;
+        const foldRes = applyRanges(
+            parseCompressInput({
+                content: [{
+                    startId: foldStart,
+                    endId: foldEnd,
+                    topic: "Old gen work",
+                    summary: "Early generation discussion covering prior diagnostic runs before client history rewrite triggered rebase.",
+                }],
+            }),
+            {
+                core,
+                config: cfg,
+                messages: p1.processedMessages,
+                compressMessages: p1.originalMessages,
+                session,
+                log: () => {},
+            },
+        );
+        assert.equal(foldRes.outcome, "applied", `${variant}: active block setup must succeed: ${foldRes.text}`);
+        assert.equal(foldRes.blocksCreated, 1, `${variant}: active block must be created: ${foldRes.text}`);
+        assert.equal(session.state.blocks.some((b) => b.active), true);
+
+        const rewrittenPrefix: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+            { role: "user", parts: [{ text: "native compaction summary #1" }] },
+            { role: "model", parts: [{ text: "acknowledged #1" }] },
+            { role: "user", parts: [{ text: "fresh work #2" }] },
+            { role: "model", parts: [{ text: "fresh reply #2" }] },
+            { role: "user", parts: [{ text: "fresh work #3" }] },
+            { role: "model", parts: [{ text: "fresh reply #3" }] },
+            { role: "user", parts: [{ text: "fresh work #4" }] },
+            { role: "model", parts: [{ text: "fresh reply #4" }] },
+        ];
+
+        let verifyPrep: Awaited<ReturnType<typeof prepareGoogle>>;
+        let secretTailBody: {
+            contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+            tools: Array<{ functionDeclarations: Array<{ name: string; description: string }> }>;
+        };
+
+        if (variant === "retained-tail-rebase") {
+            // Turn 2: Client rewrites history while directly retaining the exact old-gen secret bash + .env messages in the tail.
+            secretTailBody = {
+                contents: [
+                    ...rewrittenPrefix,
+                    structuredClone(secretBashCall),
+                    structuredClone(secretBashResp),
+                    structuredClone(secretEnvCall),
+                    structuredClone(secretEnvResp),
+                    { role: "model", parts: [{ text: "post-rebase ack" }] },
+                    { role: "user", parts: [{ text: "post-rebase next" }] },
+                ],
+                tools: [{ functionDeclarations: [{ name: "bash", description: "run" }, { name: "read_file", description: "read" }] }],
+            };
+            verifyPrep = await prepareGoogle(
+                structuredClone(secretTailBody),
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "http://127.0.0.1:9999",
+                fakeReq,
+            );
+        } else {
+            // Turn 2: Client rewrites history keeping only benign surviving anchor -> triggers rebase and wipes ingestClean/incomingImageIndex.
+            const cleanRebaseBody = {
+                contents: [
+                    ...rewrittenPrefix,
+                    structuredClone(survivingAck),
+                    structuredClone(survivingPrompt),
+                    { role: "model", parts: [{ text: "clean post-rebase ack" }] },
+                    { role: "user", parts: [{ text: "re-run deploy check" }] },
+                ],
+                tools: [{ functionDeclarations: [{ name: "bash", description: "run" }, { name: "read_file", description: "read" }] }],
+            };
+            const pRebase = await prepareGoogle(
+                structuredClone(cleanRebaseBody),
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "http://127.0.0.1:9999",
+                fakeReq,
+            );
+            assertZeroSecretLeak(`${variant}/turn2-clean-rebase`, pRebase, session);
+            assert.equal(session.incomingImageIndex, undefined, `${variant}: rebase must clear stale incomingImageIndex`);
+
+            // Turn 3: Identical-hash old-gen secret bash + .env messages re-enter in the new generation.
+            secretTailBody = {
+                contents: [
+                    ...cleanRebaseBody.contents,
+                    structuredClone(secretBashCall),
+                    structuredClone(secretBashResp),
+                    structuredClone(secretEnvCall),
+                    structuredClone(secretEnvResp),
+                    { role: "model", parts: [{ text: "post-reentry ack" }] },
+                    { role: "user", parts: [{ text: "post-reentry next" }] },
+                ],
+                tools: [{ functionDeclarations: [{ name: "bash", description: "run" }, { name: "read_file", description: "read" }] }],
+            };
+            verifyPrep = await prepareGoogle(
+                structuredClone(secretTailBody),
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "http://127.0.0.1:9999",
+                fakeReq,
+            );
+        }
+
+        const boundary = session.metadata.compactionBoundary as { preTurnRebase?: boolean } | undefined;
+        assert.equal(boundary?.preTurnRebase, true, `${variant}: Turn 2 must trigger applyPreTurnRewriteRebase`);
+        assert.equal(session.incomingImageIndex, undefined, `${variant}: rebase must clear stale incomingImageIndex`);
+        assertZeroSecretLeak(`${variant}/post-rebase-verify`, verifyPrep, session);
+
+        const bashMsg2 = verifyPrep.processedMessages.find((m) => m.role === "tool" && m.toolName === "bash");
+        assert.ok(bashMsg2 && isStoredPlaceholderText(bashMsg2.text ?? ""), `${variant}: post-rebase bash output must be re-archived into fresh contentStore`);
+        const newBashRef = session.state.messageRefs.byRaw[bashMsg2.id]!;
+        const retrieved2 = retrieveByRef(contentStoreOf(session)!, newBashRef);
+        assert.equal(retrieved2.ok, true);
+        if (retrieved2.ok) {
+            assert.ok(retrieved2.text.includes("[REDACTED:openai_key:"), `${variant}: fresh contentStore must contain redacted OpenAI marker`);
+            assert.ok(retrieved2.text.includes("[REDACTED:aws_access_key:"), `${variant}: fresh contentStore must contain redacted AWS marker`);
+            assert.equal(retrieved2.text.includes("RebaseSecretKey0123456789"), false);
+            assert.equal(retrieved2.text.includes("REBASESECRET9999"), false);
+        }
+        assert.ok(String(verifyPrep.body).includes("[REDACTED:github_token:"), `${variant}: retained short .env secret must be re-redacted post-rebase`);
+
+        // Part C (on retained-tail-rebase session): explicit resetSessionCompression + identical-hash re-entry
+        if (variant === "retained-tail-rebase") {
+            session.incomingImageIndex = new Map([
+                [newBashRef, [{ mediaType: "image/png", bytes: 1024, width: 64, height: 64, path: "gen2-ghost.png" }]],
+            ]);
+            resetSessionCompression(session);
+            assert.equal(session.metadata.ingestClean, undefined);
+            assert.equal(session.incomingImageIndex, undefined);
+
+            const p3 = await prepareGoogle(
+                structuredClone(secretTailBody),
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "http://127.0.0.1:9999",
+                fakeReq,
+            );
+            assertZeroSecretLeak("explicit-reset-reentry/turn3", p3, session);
+            assert.ok(String(p3.body).includes("[REDACTED:github_token:"), "same-hash re-entry after resetSessionCompression must re-redact short .env");
+
+            // Turn 4 deterministic replay after re-entry must stay byte-identical and leak zero secrets
+            const p4 = await prepareGoogle(
+                structuredClone(secretTailBody),
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "http://127.0.0.1:9999",
+                fakeReq,
+            );
+            assertZeroSecretLeak("explicit-reset-reentry/turn4-replay", p4, session);
+            assert.equal(p4.body, p3.body, "post-rebase Turn 4 replay must remain byte-identical for Prompt Cache stability");
+        }
+    }
 });

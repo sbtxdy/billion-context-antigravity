@@ -36,10 +36,10 @@
  * broken log file or an unbuilt store degrades the blob, not the endpoint.
  */
 
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import { summarizeConflicts } from "../conflict-watch.js";
-import { safeReadJson } from "../config.js";
+import { parseBiliConfig } from "../config.js";
 import { recentClientUas } from "../client-ua-registry.js";
 import { redactForPublish } from "../log-mask.js";
 import { readLogFileLines } from "../log-file-lines.js";
@@ -267,7 +267,13 @@ function configSectionLines(): string[] {
         lines.push("(no config file)");
         return lines;
     }
-    const parsed = safeReadJson(file);
+    let parsed: unknown;
+    try {
+        const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+        parsed = parseBiliConfig(raw);
+    } catch {
+        parsed = undefined;
+    }
     if (parsed === undefined) {
         lines.push("(config file present but unparseable JSON)");
         return lines;

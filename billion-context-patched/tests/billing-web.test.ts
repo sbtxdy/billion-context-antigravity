@@ -815,3 +815,273 @@ test("AC-R2-6: deleting a pricing row in dashboard keeps .cfg-dirty-note visible
     assert.equal(pricingFields.innerHTML.includes("model-beta"), false, "last pricing row must be removed");
     assert.equal(dirtyNote.hidden, false, "deleting the last pricing row must also show .cfg-dirty-note");
 });
+
+test("AC-R3-S3: pricing row delete and add preserve unsaved DOM drafts on sibling rows and keep .cfg-dirty-note visible", async () => {
+    const html = renderPage("http://127.0.0.1:8787", "0.1.218");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch && scriptMatch[1], "renderPage() must emit an inline <script> block");
+    const scriptCode = scriptMatch[1];
+
+    class DraftInputEl {
+        value: string;
+        constructor(readonly field: string, initial: string) {
+            this.value = initial;
+        }
+    }
+    class DraftRowEl {
+        readonly inputs = new Map<string, DraftInputEl>();
+        constructor(readonly model: string) {}
+        getAttribute(name: string): string | null {
+            return name === "data-model" ? this.model : null;
+        }
+        querySelector(sel: string): DraftInputEl | null {
+            const m = sel.match(/^\[data-f="([^"]+)"\]$/);
+            return m ? (this.inputs.get(m[1]!) ?? null) : null;
+        }
+    }
+
+    const decodeAttr = (s: string) =>
+        s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+    class DraftMockEl {
+        private _id = "";
+        get id(): string { return this._id; }
+        set id(v: string) {
+            this._id = String(v);
+            if (this._id) byId.set(this._id, this);
+        }
+        value = "";
+        type = "";
+        checked = false;
+        disabled = false;
+        hidden = false;
+        textContent = "";
+        className = "";
+        dataset: Record<string, string> = {};
+        style: Record<string, string> = {};
+        parentElement: DraftMockEl | null = null;
+        children: DraftMockEl[] = [];
+        rows: DraftRowEl[] = [];
+        attrs = new Map<string, string>();
+        private _innerHTML = "";
+        private listeners = new Map<string, Array<(ev: unknown) => void>>();
+        classList = {
+            add: (...c: string[]) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...c])].join(" "); },
+            remove: (...c: string[]) => { this.className = this.className.split(/\s+/).filter((x) => x && !c.includes(x)).join(" "); },
+            toggle: (c: string, force?: boolean) => {
+                const has = this.className.split(/\s+/).includes(c);
+                const on = force === undefined ? !has : Boolean(force);
+                if (on) this.classList.add(c);
+                else this.classList.remove(c);
+            },
+            contains: (c: string) => this.className.split(/\s+/).includes(c),
+        };
+        constructor(public tagName = "div") {}
+        get innerHTML(): string {
+            return this._innerHTML;
+        }
+        set innerHTML(val: string) {
+            this._innerHTML = String(val);
+            if (this.id === "pricing-fields") {
+                const parsed: DraftRowEl[] = [];
+                const chunks = this._innerHTML.split('<div class="price-row" ');
+                for (let i = 1; i < chunks.length; i++) {
+                    const chunk = chunks[i]!;
+                    const modelMatch = chunk.match(/data-model="([^"]*)"/);
+                    if (!modelMatch) continue;
+                    const row = new DraftRowEl(decodeAttr(modelMatch[1]!));
+                    for (const inp of chunk.matchAll(/data-f="([^"]+)"\s+value="([^"]*)"/g)) {
+                        row.inputs.set(inp[1]!, new DraftInputEl(inp[1]!, decodeAttr(inp[2]!)));
+                    }
+                    parsed.push(row);
+                }
+                this.rows = parsed;
+            }
+        }
+        appendChild(c: DraftMockEl) { c.parentElement = this; this.children.push(c); if (c.id) byId.set(c.id, c); return c; }
+        get options(): DraftMockEl[] { return this.children; }
+        get lastChild(): DraftMockEl | null { return this.children[this.children.length - 1] ?? null; }
+        removeChild(ch: DraftMockEl | null) {
+            if (!ch) return null;
+            const idx = this.children.indexOf(ch);
+            if (idx >= 0) this.children.splice(idx, 1);
+            return ch;
+        }
+        append(...nodes: Array<DraftMockEl | string>) {
+            for (const n of nodes) {
+                if (typeof n === "string") {
+                    const t = new DraftMockEl("#text");
+                    t.textContent = n;
+                    this.appendChild(t);
+                } else {
+                    this.appendChild(n);
+                }
+            }
+        }
+        replaceChildren(...nodes: DraftMockEl[]) {
+            this.children = [];
+            for (const n of nodes) this.appendChild(n);
+        }
+        remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((x) => x !== this); }
+        setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); if (k === "id") this.id = String(v); }
+        getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+        removeAttribute(k: string) { this.attrs.delete(k); }
+        focus() {}
+        blur() {}
+        select() {}
+        scrollIntoView() {}
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+            const list = this.listeners.get(type) ?? [];
+            list.push(fn);
+            this.listeners.set(type, list);
+        }
+        dispatchEvent(ev: Record<string, unknown> & { type: string }) {
+            for (const fn of this.listeners.get(ev.type) ?? []) fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...ev });
+        }
+        querySelector(sel: string): DraftMockEl | null {
+            if (sel === ".cfg-dirty-note") {
+                return this.children.find((c) => c.className.split(/\s+/).includes("cfg-dirty-note")) ?? null;
+            }
+            if (sel.startsWith("#")) return byId.get(sel.slice(1)) ?? null;
+            return null;
+        }
+        querySelectorAll(sel: string) {
+            if (sel === ".price-row") return this.rows;
+            return [];
+        }
+        closest() { return null; }
+        getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+    }
+
+    const byId = new Map<string, DraftMockEl>();
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+        const el = new DraftMockEl();
+        el.id = m[1]!;
+        byId.set(el.id, el);
+    }
+
+    const pricingCardBody = new DraftMockEl("div");
+    const pricingFields = byId.get("pricing-fields")!;
+    assert.ok(pricingFields, "#pricing-fields must exist in rendered page");
+    const dirtyNote = new DraftMockEl("div");
+    dirtyNote.className = "cfg-dirty-note small";
+    dirtyNote.hidden = true;
+    pricingCardBody.appendChild(pricingFields);
+    pricingCardBody.appendChild(dirtyNote);
+
+    const savedPayloads: unknown[] = [];
+    const storageMap = new Map<string, string>();
+    const mockDoc = {
+        hidden: false,
+        documentElement: new DraftMockEl("html"),
+        body: new DraftMockEl("body"),
+        getElementById: (id: string) => byId.get(id) ?? null,
+        createElement: (tag: string) => new DraftMockEl(tag),
+        createTextNode: (txt: string) => { const e = new DraftMockEl("#text"); e.textContent = txt; return e; },
+        querySelector: (sel: string) => (sel.startsWith("#") ? byId.get(sel.slice(1)) ?? null : null),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+    };
+
+    const mockWindow: Record<string, unknown> = {
+        document: mockDoc,
+        location: { hash: "#/config", href: "http://127.0.0.1:8787/#/config", origin: "http://127.0.0.1:8787", pathname: "/" },
+        navigator: { language: "zh-CN", clipboard: { writeText: async () => {} } },
+        localStorage: {
+            getItem: (k: string) => storageMap.get(k) ?? null,
+            setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+            removeItem: (k: string) => { storageMap.delete(k); },
+        },
+        addEventListener: () => {},
+        history: { replaceState: () => {}, pushState: () => {} },
+        matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+        requestAnimationFrame: (fn: () => void) => { fn(); return 1; },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        fetch: async (url: string, init?: { method?: string; body?: string }) => {
+            if (url.endsWith("/config") && init?.method === "PUT") {
+                savedPayloads.push(JSON.parse(init.body ?? "{}"));
+                const body = { ok: true, applied: ["billing.prices"] };
+                return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+            }
+            if (url.endsWith("/config")) {
+                const body = { path: "D:\\demo\\bili-antigravity.json", raw: "{}", passthrough: { enabled: false, source: null }, providers: {} };
+                return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+            }
+            if (url.endsWith("/pricing")) {
+                const body = {
+                    models: [
+                        { model: "model-alpha", price: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, source: "registry" }, override: { input: 3, output: 15 } },
+                        { model: "model-beta", price: { input: 1, output: 5, source: "registry" }, override: null },
+                    ],
+                };
+                return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+        },
+        URLSearchParams,
+        AbortController,
+        Event: class { type: string; constructor(t: string) { this.type = t; } },
+        console, Date, Math, JSON, Promise, Set, Map, RegExp, Error, Object, Array, Number, String, Boolean, encodeURIComponent, decodeURIComponent,
+    };
+    mockWindow.window = mockWindow;
+    mockWindow.self = mockWindow;
+    mockWindow.globalThis = mockWindow;
+
+    const flush = async () => {
+        for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    vm.runInNewContext(scriptCode, mockWindow, { timeout: 5000 });
+    await flush();
+
+    // 1. Edit model-alpha unsaved draft values in the DOM
+    const alphaRow1 = pricingFields.rows.find((r) => r.model === "model-alpha");
+    assert.ok(alphaRow1, "model-alpha row must be rendered");
+    alphaRow1!.querySelector('[data-f="input"]')!.value = "9.5";
+    alphaRow1!.querySelector('[data-f="output"]')!.value = "42.25";
+    alphaRow1!.querySelector('[data-f="cacheRead"]')!.value = "0.75";
+    alphaRow1!.querySelector('[data-f="cacheWrite"]')!.value = "1.5";
+    pricingFields.dispatchEvent({ type: "input" });
+    assert.equal(dirtyNote.hidden, false, "editing inputs must mark pricing dirty");
+
+    // 2. Delete sibling row model-beta -> model-alpha's unsaved draft must survive re-render
+    const makeDelClickTarget = (modelName: string) => ({
+        closest: (sel: string) =>
+            sel === "[data-del]"
+                ? { closest: (s2: string) => (s2 === ".price-row" ? { getAttribute: (k: string) => (k === "data-model" ? modelName : null) } : null) }
+                : null,
+    });
+    pricingFields.dispatchEvent({ type: "click", target: makeDelClickTarget("model-beta") });
+    assert.equal(pricingFields.rows.some((r) => r.model === "model-beta"), false, "model-beta must be deleted");
+    const alphaRowAfterDel = pricingFields.rows.find((r) => r.model === "model-alpha");
+    assert.ok(alphaRowAfterDel, "model-alpha must remain after deleting model-beta");
+    assert.equal(alphaRowAfterDel!.querySelector('[data-f="input"]')!.value, "9.5", "unsaved input draft must survive sibling delete");
+    assert.equal(alphaRowAfterDel!.querySelector('[data-f="output"]')!.value, "42.25", "unsaved output draft must survive sibling delete");
+    assert.equal(alphaRowAfterDel!.querySelector('[data-f="cacheRead"]')!.value, "0.75", "unsaved cacheRead draft must survive sibling delete");
+    assert.equal(alphaRowAfterDel!.querySelector('[data-f="cacheWrite"]')!.value, "1.5", "unsaved cacheWrite draft must survive sibling delete");
+    assert.equal(dirtyNote.hidden, false, ".cfg-dirty-note must remain visible after sibling delete");
+
+    // 3. Add a new model row model-gamma -> model-alpha's unsaved draft must also survive re-render
+    byId.get("pricing-add-model")!.value = "model-gamma";
+    byId.get("pricing-add-btn")!.dispatchEvent({ type: "click" });
+    assert.ok(pricingFields.rows.some((r) => r.model === "model-gamma"), "model-gamma must be appended");
+    const alphaRowAfterAdd = pricingFields.rows.find((r) => r.model === "model-alpha");
+    assert.equal(alphaRowAfterAdd!.querySelector('[data-f="input"]')!.value, "9.5", "unsaved input draft must survive add-model");
+    assert.equal(alphaRowAfterAdd!.querySelector('[data-f="output"]')!.value, "42.25", "unsaved output draft must survive add-model");
+    assert.equal(dirtyNote.hidden, false, ".cfg-dirty-note must remain visible after add-model");
+
+    // 4. Saving persists the preserved draft values accurately
+    byId.get("save-pricing")!.dispatchEvent({ type: "click" });
+    await flush();
+    assert.equal(savedPayloads.length, 1, "save-pricing must PUT config once");
+    assert.deepEqual(savedPayloads[0], {
+        billing: {
+            prices: {
+                "model-alpha": { input: 9.5, output: 42.25, cacheRead: 0.75, cacheWrite: 1.5 },
+            },
+        },
+    });
+});

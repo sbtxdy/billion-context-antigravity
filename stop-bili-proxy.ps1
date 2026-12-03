@@ -165,25 +165,176 @@ function Test-PortListening {
     return $false
 }
 
+function ConvertTo-LoopbackUrlHost {
+    param([string]$Address)
+    if (-not $Address) { return $null }
+    $h = $Address.Trim().Trim('[', ']').ToLowerInvariant()
+    if ($h -in @('127.0.0.1', 'localhost')) { return $h }
+    if ($h -eq '::1') { return '[::1]' }
+    return $null
+}
+
+function Test-AnyPortListening {
+    param([int[]]$Ports)
+    foreach ($p in @($Ports)) {
+        if ($p -ge 1 -and $p -le 65535 -and (Test-PortListening -ListenPort $p)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-BiliShutdownCandidates {
+    param(
+        [int[]]$ProxyPids,
+        [string]$DefaultUrlHost,
+        [int]$DefaultPort
+    )
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $liveList = [System.Collections.Generic.List[object]]::new()
+    $netTcpAvailable = ($null -ne (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue))
+
+    $cimByPid = @{}
+    if (@($ProxyPids).Count -gt 0) {
+        try {
+            $cimNodes = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
+            foreach ($p in $cimNodes) {
+                $cid = [int]$p.ProcessId
+                if ($cid -gt 0) { $cimByPid[$cid] = $p }
+            }
+        } catch {}
+    }
+
+    foreach ($procId in @($ProxyPids)) {
+        if ($procId -le 0) { continue }
+        $pidHasSocketEntry = $false
+        if ($netTcpAvailable) {
+            try {
+                $ownedConns = @(Get-NetTCPConnection -State Listen -OwningProcess $procId -ErrorAction Stop)
+                foreach ($conn in $ownedConns) {
+                    if ($null -eq $conn -or -not $conn.PSObject.Properties['LocalPort']) { continue }
+                    $lp = 0
+                    if (-not [int]::TryParse(([string]$conn.LocalPort).Trim(), [ref]$lp) -or $lp -lt 1 -or $lp -gt 65535) { continue }
+                    $la = if ($conn.PSObject.Properties['LocalAddress'] -and $conn.LocalAddress) { [string]$conn.LocalAddress } else { '127.0.0.1' }
+                    $epHost = ConvertTo-LoopbackUrlHost -Address $la
+                    if ($epHost) {
+                        $pidHasSocketEntry = $true
+                        $key = "${epHost}:$lp"
+                        if ($seen.Add($key)) {
+                            $liveList.Add([PSCustomObject]@{ UrlHost = $epHost; Port = $lp; Source = 'live' })
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        if (-not $pidHasSocketEntry) {
+            $cmdLine = $null
+            if ($cimByPid.ContainsKey($procId)) {
+                $cmdLine = $cimByPid[$procId].CommandLine
+            } else {
+                try {
+                    $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+                    if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+                } catch {}
+            }
+            if ($cmdLine) {
+                $portMatch = [regex]::Match($cmdLine, '(?:^|\s)(?:--port(?:\s+|=)|-p\s+)(\d{1,5})(?=\s|$)')
+                if ($portMatch.Success) {
+                    $cmdPort = 0
+                    if ([int]::TryParse($portMatch.Groups[1].Value, [ref]$cmdPort) -and $cmdPort -ge 1 -and $cmdPort -le 65535) {
+                        $cmdUrlHost = $DefaultUrlHost
+                        $hostMatch = [regex]::Match($cmdLine, '(?:^|\s)--host(?:\s+|=)["'']?([^\s"'']+)["'']?(?=\s|$)')
+                        if ($hostMatch.Success) {
+                            $parsedHost = ConvertTo-LoopbackUrlHost -Address $hostMatch.Groups[1].Value
+                            if ($parsedHost) { $cmdUrlHost = $parsedHost }
+                        }
+                        # Verify ownership via socket table when available so a stale/mock CLI port
+                        # never sends shutdown to an unrelated live proxy on another port.
+                        $allowCmdEndpoint = (-not $netTcpAvailable)
+                        if ($netTcpAvailable) {
+                            $probeAddrs = if ($cmdUrlHost -eq '[::1]') { @('::1') } else { @('127.0.0.1', '::1') }
+                            $probeError = $false
+                            $ownedByOther = $false
+                            foreach ($addr in $probeAddrs) {
+                                try {
+                                    $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $cmdPort -State Listen -ErrorAction Stop)
+                                    foreach ($c in $conns) {
+                                        if (-not $c) { continue }
+                                        $ownerPid = [int]$c.OwningProcess
+                                        if ($ownerPid -eq $procId) {
+                                            $allowCmdEndpoint = $true
+                                            if ($addr -eq '::1') { $cmdUrlHost = '[::1]' }
+                                        } elseif ($ownerPid -gt 0) {
+                                            $ownedByOther = $true
+                                        }
+                                    }
+                                } catch {
+                                    $isNotFound = ($_.CategoryInfo.Category -eq 'ObjectNotFound') -or ($_.FullyQualifiedErrorId -like '*NoMatchingMSNetTCPConnection*')
+                                    if (-not $isNotFound) {
+                                        $probeError = $true
+                                    }
+                                }
+                            }
+                            if (-not $allowCmdEndpoint -and -not $ownedByOther -and $probeError) {
+                                $allowCmdEndpoint = $true
+                            }
+                        }
+                        if ($allowCmdEndpoint) {
+                            $key = "${cmdUrlHost}:$cmdPort"
+                            if ($seen.Add($key)) {
+                                $liveList.Add([PSCustomObject]@{ UrlHost = $cmdUrlHost; Port = $cmdPort; Source = 'live' })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    $defaultKey = "${DefaultUrlHost}:$DefaultPort"
+    if ($seen.Add($defaultKey)) {
+        $liveList.Add([PSCustomObject]@{ UrlHost = $DefaultUrlHost; Port = $DefaultPort; Source = 'config' })
+    }
+    return $liveList.ToArray()
+}
+
 $stopped = $false
 $shutdownRequested = $false
 $initialPids = @(Get-BiliProxyPids)
-
-# 1. Try graceful HTTP shutdown first
-try {
-    $resp = Invoke-WebRequest -Uri $ShutdownUrl -Method Post -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-    if ($resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
-        $shutdownRequested = $true
-        $stopped = $true
+$shutdownCandidates = @(Get-BiliShutdownCandidates -ProxyPids $initialPids -DefaultUrlHost $UrlHost -DefaultPort $Port)
+$watchPortSet = [System.Collections.Generic.HashSet[int]]::new()
+$null = $watchPortSet.Add($Port)
+foreach ($ep in $shutdownCandidates) {
+    if ($ep.Port -ge 1 -and $ep.Port -le 65535) {
+        $null = $watchPortSet.Add([int]$ep.Port)
     }
-} catch {}
+}
+$watchPorts = [System.Collections.Generic.List[int]]::new()
+foreach ($wp in $watchPortSet) { $watchPorts.Add($wp) }
+$watchPortArr = $watchPorts.ToArray()
+
+# 1. Try graceful HTTP shutdown first (prefer actual listening endpoints of live proxy PIDs)
+foreach ($ep in $shutdownCandidates) {
+    if ($shutdownRequested -and $ep.Source -eq 'config' -and -not (Test-PortListening -ListenPort $ep.Port)) {
+        continue
+    }
+    $epUrl = "http://$($ep.UrlHost):$($ep.Port)/__bili/shutdown"
+    try {
+        $resp = Invoke-WebRequest -Uri $epUrl -Method Post -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+        if ($resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
+            $shutdownRequested = $true
+            $stopped = $true
+        }
+    } catch {}
+}
 
 # 2. Wait up to $GracefulTimeoutMs (default 15s > server 10s drain window) using wall-clock timing
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
     $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $remaining = @(Get-BiliProxyPids)
-        $portBusy = Test-PortListening -ListenPort $Port
+        $portBusy = Test-AnyPortListening -Ports $watchPortArr
         if ($remaining.Count -eq 0 -and -not $portBusy) {
             break
         }
@@ -209,7 +360,7 @@ if ($remaining.Count -gt 0) {
     }
     for ($j = 0; $j -lt 10; $j++) {
         $stillLeft = @(Get-BiliProxyPids)
-        $portBusy = Test-PortListening -ListenPort $Port
+        $portBusy = Test-AnyPortListening -Ports $watchPortArr
         if ($stillLeft.Count -eq 0 -and -not $portBusy) {
             break
         }

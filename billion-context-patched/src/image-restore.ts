@@ -73,6 +73,52 @@ function b64Bytes(b64: string): number {
     return Math.floor((Buffer.byteLength(b64, "base64") || 0));
 }
 
+function sniffImageMime(b64: string): string | undefined {
+    const head = Buffer.from(b64.slice(0, 64), "base64");
+    if (
+        head.length >= 8
+        && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+        && head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a
+    ) {
+        return "image/png";
+    }
+    if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+        return "image/jpeg";
+    }
+    if (
+        head.length >= 6
+        && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38
+        && (head[4] === 0x37 || head[4] === 0x39) && head[5] === 0x61
+    ) {
+        return "image/gif";
+    }
+    if (
+        head.length >= 12
+        && head.toString("ascii", 0, 4) === "RIFF"
+        && head.toString("ascii", 8, 12) === "WEBP"
+    ) {
+        return "image/webp";
+    }
+    if (head.length >= 26 && head[0] === 0x42 && head[1] === 0x4d && decodeImageDims(b64) !== undefined) {
+        return "image/bmp";
+    }
+    return undefined;
+}
+
+/** Shared Google `inlineData`/`inline_data` image MIME gate used by both
+ *  `messageImageBytes` and `rescaleGoogle` so restore indexing and egress
+ *  rescaling assign identical `mNNNNN[-k]` indices.
+ *  - Explicit `image/*` MIME -> normalized MIME.
+ *  - Explicit non-`image/*` MIME (e.g. `application/pdf`, `audio/*`, `""`) -> `undefined`.
+ *  - Omitted (`undefined`) -> sniff image header magic, defaulting to `"image/png"`. */
+export function resolveGoogleInlineImageMime(explicitMime: string | undefined, b64?: string): string | undefined {
+    if (explicitMime !== undefined) {
+        const trimmed = explicitMime.trim();
+        return trimmed.toLowerCase().startsWith("image/") ? trimmed : undefined;
+    }
+    return (typeof b64 === "string" ? sniffImageMime(b64) : undefined) ?? "image/png";
+}
+
 function googleInline(part: Record<string, unknown>): { data: string; mimeType?: string } | undefined {
     for (const key of ["inlineData", "inline_data"] as const) {
         const candidate = part[key];
@@ -172,8 +218,9 @@ export function messageImageBytes(m: CoreMessage): RestorableImage[] {
         for (const part of mm.rawGoogleParts as unknown[]) {
             if (!isObj(part)) continue;
             const inline = googleInline(part);
-            if (inline) {
-                out.push({ mediaType: inline.mimeType ?? "image/png", b64: inline.data, bytes: b64Bytes(inline.data) });
+            const topMime = inline ? resolveGoogleInlineImageMime(inline.mimeType, inline.data) : undefined;
+            if (inline && topMime) {
+                out.push({ mediaType: topMime, b64: inline.data, bytes: b64Bytes(inline.data) });
             }
             const fr = part.functionResponse;
             if (isObj(fr) && Array.isArray(fr.parts)) {
@@ -182,8 +229,9 @@ export function messageImageBytes(m: CoreMessage): RestorableImage[] {
                 for (const np of fr.parts) {
                     if (!isObj(np)) continue;
                     const ni = googleInline(np);
-                    if (ni?.mimeType && ni.mimeType.toLowerCase().startsWith("image/")) {
-                        out.push({ mediaType: ni.mimeType, b64: ni.data, bytes: b64Bytes(ni.data) });
+                    const subMime = ni ? resolveGoogleInlineImageMime(ni.mimeType, ni.data) : undefined;
+                    if (ni && subMime) {
+                        out.push({ mediaType: subMime, b64: ni.data, bytes: b64Bytes(ni.data) });
                     }
                 }
             }
@@ -209,7 +257,13 @@ export function messageImageBytes(m: CoreMessage): RestorableImage[] {
     }
     // Singular fallback: the shared imageBase64 sidecar (one data-URL image).
     if (typeof mm.imageBase64 === "string") {
-        out.push({ mediaType: typeof mm.imageMediaType === "string" ? mm.imageMediaType : "image/png", b64: mm.imageBase64, bytes: b64Bytes(mm.imageBase64) });
+        const mediaType = resolveGoogleInlineImageMime(
+            typeof mm.imageMediaType === "string" ? mm.imageMediaType : undefined,
+            mm.imageBase64,
+        );
+        if (mediaType) {
+            out.push({ mediaType, b64: mm.imageBase64, bytes: b64Bytes(mm.imageBase64) });
+        }
     }
     return out;
 }

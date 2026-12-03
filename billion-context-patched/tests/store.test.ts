@@ -15,7 +15,7 @@ import {
 } from "acp-kernel";
 import { parseCompressSettings } from "../src/config.ts";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
-import { adoptContentStore, drainPendingRetrievals, executeRetrieve, retrieveToolName, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes } from "../src/store.ts";
+import { adoptContentStore, drainPendingRetrievals, executeRetrieve, retrieveToolName, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes, type CcrSettings } from "../src/store.ts";
 import { RETRIEVE_TOOL_NAME } from "../src/compress-tool.ts";
 import { restoreExportDirName } from "../src/image-restore.ts";
 import { getSession, resetSessionCompression } from "../src/session.ts";
@@ -907,3 +907,72 @@ function findEnvelope(root: string): string | null {
     }
     return null;
 }
+
+test("AC-R3-K3: ccr.retrieveInlineTokens merges across levels, propagates through applyCompressSettings, and governs executeRetrieve inline vs file export", () => {
+    const asCcr = (ccr: CcrSettings) => ({ ccr: ccr as NonNullable<Parameters<typeof applyCompressSettings>[2]["ccr"]> });
+
+    // 1. Three-level cascade merge (global -> provider -> model)
+    const merged = mergeCompress(
+        asCcr({ enabled: true, retrieveInlineTokens: 5000 }),
+        asCcr({ minToolTokens: 200 }),
+        asCcr({ retrieveInlineTokens: 120 }),
+    );
+    assert.equal((merged.ccr as CcrSettings | undefined)?.retrieveInlineTokens, 120, "model level overrides global retrieveInlineTokens");
+    assert.equal(merged.ccr?.minToolTokens, 200, "provider minToolTokens preserved");
+    assert.equal(merged.ccr?.enabled, true, "global enabled preserved");
+
+    // 2. applyCompressSettings propagation + default/invalid fallback to 4000
+    const cfgDefault = applyCompressSettings(defaultConfig(200_000), 200_000, asCcr({ enabled: true, minToolTokens: 50 }));
+    assert.equal(cfgDefault.ccr?.retrieveInlineTokens, 4000, "unset retrieveInlineTokens defaults to 4000");
+
+    const cfgLow = applyCompressSettings(defaultConfig(200_000), 200_000, asCcr({ enabled: true, minToolTokens: 50, retrieveInlineTokens: 120 }));
+    assert.equal(cfgLow.ccr?.retrieveInlineTokens, 120);
+
+    const cfgHigh = applyCompressSettings(defaultConfig(200_000), 200_000, asCcr({ enabled: true, minToolTokens: 50, retrieveInlineTokens: 10_000 }));
+    assert.equal(cfgHigh.ccr?.retrieveInlineTokens, 10_000);
+
+    const cfgInvalid = applyCompressSettings(defaultConfig(200_000), 200_000, asCcr({ enabled: true, retrieveInlineTokens: -10 }));
+    assert.equal(cfgInvalid.ccr?.retrieveInlineTokens, 4000, "invalid negative retrieveInlineTokens falls back to default 4000");
+
+    const runWithText = (sessionTag: string, text: string, cfg: ReturnType<typeof applyCompressSettings>) => {
+        const core = createCore();
+        const turn = core.processTurn({
+            messages: [
+                { id: "u1", role: "user", contentType: "text", text: "run command" },
+                { id: "c1", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_1", text: "{}" },
+                { id: "r1", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "call_1", text },
+            ],
+            state: createInitialState(),
+            config: cfg,
+            tokenCount: 0,
+            renderTags: "text-only",
+        });
+        const session = getSession(`${sessionTag}-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, cfg.ccr);
+        adoptContentStore(session, turn.contentStore);
+        const ref = Object.keys(contentStoreOf(session).byRef)[0]!;
+        return { session, ref, res: executeRetrieve({ ref }, session) };
+    };
+
+    // 3. Low retrieveInlineTokens (120): ~500-token payload overflows to disk file export instead of staying inline
+    const medText = "medium payload line for export check\n".repeat(60); // ~555 tok (<4000, >=120)
+    const lowRun = runWithText("t-k3-low", medText, cfgLow);
+    assert.equal(lowRun.res.outcome, "success");
+    assert.ok(lowRun.res.text.includes("<acp-retrieved-file"), `retrieveInlineTokens=120 must export ~555-tok payload: ${lowRun.res.text}`);
+    const matchPath = /path="([^"]+)"/.exec(lowRun.res.text);
+    assert.ok(matchPath?.[1] && existsSync(matchPath[1]), "exported file must exist on disk");
+    assert.equal(readFileSync(matchPath![1]!, "utf8"), medText, "exported file content must be byte-exact");
+
+    // 4. High retrieveInlineTokens (10000): ~6000-token payload stays inline instead of overflowing at default 4000
+    const largeText = "large payload line staying inline under 10k cap\n".repeat(500); // ~6000 tok (>=4000, <10000)
+    const highRun = runWithText("t-k3-high", largeText, cfgHigh);
+    assert.equal(highRun.res.outcome, "success");
+    assert.ok(!highRun.res.text.includes("<acp-retrieved-file"), "retrieveInlineTokens=10000 must keep ~6000-tok payload inline");
+    assert.ok(highRun.res.text.includes("<acp-retrieved "), "inline retrieval frame expected");
+    assert.ok(highRun.res.text.includes(largeText.slice(0, 120)), "full payload returned inline");
+
+    // 5. Default (unset -> 4000): same ~6000-token payload overflows to file export as before
+    const defaultRun = runWithText("t-k3-default", largeText, cfgDefault);
+    assert.equal(defaultRun.res.outcome, "success");
+    assert.ok(defaultRun.res.text.includes("<acp-retrieved-file"), "unset retrieveInlineTokens must preserve 4000-tok default export");
+});

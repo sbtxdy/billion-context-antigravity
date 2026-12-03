@@ -63,7 +63,11 @@ function extractModelFromBody(body: string | Buffer): string | undefined {
 /** #460: strip echoed <acp> render tags from ordinary unsigned Google response text
  *  parts without touching thought parts or thoughtSignature-bearing parts (#6842).
  *  Handles both plain GenerateContentResponse and v1internal { response: ... } frames. */
-function stripGoogleResponseObj(obj: Record<string, unknown>, filterText: (s: string) => string): { changed: boolean; wrapped: boolean } {
+function stripGoogleResponseObj(
+    obj: Record<string, unknown>,
+    filterText: (s: string) => string,
+    flushTailText?: () => string,
+): { changed: boolean; wrapped: boolean; tailBeforeFrame?: string } {
     const wrapped = Boolean(
         obj.response &&
         typeof obj.response === "object" &&
@@ -74,7 +78,13 @@ function stripGoogleResponseObj(obj: Record<string, unknown>, filterText: (s: st
     const candidates = inner.candidates;
     if (!Array.isArray(candidates)) return { changed: false, wrapped };
     let changed = false;
+    let hasFinishReason = false;
+    let lastMutableTextPart: Record<string, unknown> | undefined;
     for (const cand of candidates) {
+        if (cand && typeof cand === "object") {
+            const fr = (cand as { finishReason?: unknown }).finishReason;
+            if (typeof fr === "string" && fr.length > 0) hasFinishReason = true;
+        }
         const parts = (cand as { content?: { parts?: unknown[] } })?.content?.parts;
         if (!Array.isArray(parts)) continue;
         for (const part of parts) {
@@ -82,13 +92,28 @@ function stripGoogleResponseObj(obj: Record<string, unknown>, filterText: (s: st
             const p = part as Record<string, unknown>;
             if (p.thought === true || p.thoughtSignature !== undefined || typeof p.text !== "string") continue;
             const next = filterText(p.text);
+            lastMutableTextPart = p;
             if (next !== p.text) {
                 p.text = next;
                 changed = true;
             }
         }
     }
-    return { changed, wrapped };
+    let tailBeforeFrame: string | undefined;
+    if (hasFinishReason && flushTailText) {
+        // Flush any buffered fragment (e.g. a trailing "<") before the terminal
+        // finishReason frame so no text frame is ever emitted after STOP.
+        const rem = flushTailText();
+        if (rem) {
+            if (lastMutableTextPart) {
+                lastMutableTextPart.text = String(lastMutableTextPart.text ?? "") + rem;
+                changed = true;
+            } else {
+                tailBeforeFrame = rem;
+            }
+        }
+    }
+    return { changed, wrapped, tailBeforeFrame };
 }
 
 /** Lightweight #460 tag-echo stripper for non-rewriter Google turns (v1internal
@@ -128,11 +153,15 @@ async function pipeGoogleWithTagStrip(
         if (!chunk || res.writableEnded || res.destroyed) return;
         if (!res.write(chunk)) await awaitDrain(res);
     };
-    const flushTail = async () => {
-        const rem = filter.flush();
+    const writeTextFrame = async (rem: string) => {
         if (!rem) return;
         const inner = { candidates: [{ content: { role: "model", parts: [{ text: rem }] }, index: 0 }] };
         await writeOut(`data: ${JSON.stringify(sawWrapped ? { response: inner } : inner)}\n\n`);
+    };
+    const flushTail = async () => {
+        const rem = filter.flush();
+        if (!rem) return;
+        await writeTextFrame(rem);
     };
     const processFrame = async (frame: string) => {
         const lines = frame.split("\n");
@@ -153,8 +182,13 @@ async function pipeGoogleWithTagStrip(
         try {
             const parsed = JSON.parse(payload) as unknown;
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                const { changed, wrapped } = stripGoogleResponseObj(parsed as Record<string, unknown>, (s) => filter.push(s));
+                const { changed, wrapped, tailBeforeFrame } = stripGoogleResponseObj(
+                    parsed as Record<string, unknown>,
+                    (s) => filter.push(s),
+                    () => filter.flush(),
+                );
                 if (wrapped) sawWrapped = true;
+                if (tailBeforeFrame) await writeTextFrame(tailBeforeFrame);
                 if (changed) {
                     const otherLines = lines.filter((l) => !l.startsWith("data:"));
                     const prefix = otherLines.length > 0 ? otherLines.join("\n") + "\n" : "";
@@ -1577,10 +1611,14 @@ async function forwardCaptured(
         // Master moved the #2347 dump tee ahead of the branch split (it reassigns
         // responseBody), so the guard wraps the post-tee body: the dump twin still
         // observes raw upstream bytes even when the guard aborts them.
-        responseBody = wrapStreamWithRunawayGuard(responseBody, (v) => {
-            log("error", `[${prepared.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
-            clientAbort.abort();
-        });
+        let runawayGuardTripped = false;
+        const wrapRunawayGuard = (stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> =>
+            wrapStreamWithRunawayGuard(stream, (v) => {
+                runawayGuardTripped = true;
+                log("error", `[${prepared.session.id}] output-side runaway guard tripped (${v.reason}; ${JSON.stringify(v.detail)}) — aborting upstream stream`);
+                clientAbort.abort();
+            });
+        responseBody = wrapRunawayGuard(responseBody);
         // P1.1: wrap the rewriter loops in try/catch. If a rewriter throws
         // (decompress/search edge case, JSON.parse failure, fetch abort),
         // emitStreamError sends a protocol-appropriate error + finish so the
@@ -1594,7 +1632,13 @@ async function forwardCaptured(
             const absorbSection = absorbActive
                 ? buildAbsorbSystemPrompt(absorbToolName(loopConfig))
                 : "";
-            const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (parsedReq as { model?: string }).model ?? prepared.model, opts.compress).visibilityMarkers ?? true;
+            const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+            const visibilityMarkers = resolveCompress(
+                opts.routes,
+                loopBillingUpstream,
+                prepared.google?.model ?? (parsedReq as { model?: string }).model ?? prepared.model,
+                opts.compress,
+            ).visibilityMarkers ?? true;
             const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
             const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true));
             const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "");
@@ -1603,7 +1647,6 @@ async function forwardCaptured(
             const adapter = prepared.protocol === "google"
                 ? createGoogleAdapter(parsedReq, prepared.google?.system, activeAbsorbName, prepared.google?.model, prepared.systemNotes, prepared.google?.systemParts, activeRetrieveName)
                 : pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, activeAbsorbName, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
-            const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             let foldCommittedInTurn = false;
             const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
             const loopSanctionedRewriteIds = new Set<string>(prepared.sanctionedRewrittenIds ?? []);
@@ -1622,7 +1665,13 @@ async function forwardCaptured(
                     prepared.session.state = turn.state;
                     adoptContentStore(prepared.session, turn.contentStore);
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens, absorbViewMode);
-                    const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
+                    const attachedTailIds = new Set((prepared.attachedTailMessages ?? []).map((m) => m.id));
+                    const records = current.filter(
+                        (m) =>
+                            typeof m.id === "string" &&
+                            (m.id.startsWith("acp_loop_") ||
+                                (m.id.startsWith("acp_retrieved_") && !attachedTailIds.has(m.id))),
+                    );
                     let out = stripKernelSummaries(viewed as BiliMessage[], turn.state) as BiliMessage[];
                     if (prepared.protocol === "google") {
                         const resolvedLoopCfg = loopConfig as ResolvedKernelConfig;
@@ -1814,7 +1863,14 @@ async function forwardCaptured(
                 responseBody,
                 loopCtx,
                 parsedReq,
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                {
+                    url: upstreamUrl,
+                    headers: reqHeaders,
+                    model: throttleModel,
+                    wireTransform,
+                    responseStreamTransform: v1Active ? v1UnwrapStream : undefined,
+                    wrapRunawayGuard,
+                },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,
@@ -1839,7 +1895,12 @@ async function forwardCaptured(
             }
             res.end();
         } catch (e) {
-            emitStreamError(res, prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
+            if (clientAbort.signal.aborted && !runawayGuardTripped) {
+                log("info", `[${prepared.session.id}] client disconnected during streaming compress loop — ending cleanly`);
+                if (!res.writableEnded && !res.destroyed) res.end();
+            } else {
+                emitStreamError(res, prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
+            }
         } finally {
             clearUpstreamTimer();
             if (dumpRaw) await dumpRaw;

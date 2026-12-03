@@ -658,6 +658,8 @@ export type CompressSettings = {
         maxPreviewChars?: number;
         /** Max lines for structured preview body (kernel default 12). */
         maxPreviewLines?: number;
+        /** Max tokens returned inline by acp_retrieve before spilling to file export (kernel default 4000). */
+        retrieveInlineTokens?: number;
     };
     /** [#1336] Planning-aware retrieval: when `planAware` is true,
      *  search_context re-ranks its candidate blocks against the session's
@@ -977,6 +979,59 @@ export interface ResolvedModelEntry {
     viaNormalization?: boolean;
 }
 
+const MODEL_VARIANT_SUFFIXES = [
+    "-interleaved-thinking",
+    "-thinking",
+    "-reasoning",
+    "-extended",
+    "-tiered",
+    "-fast",
+    "-xhigh",
+    "-high",
+    "-medium",
+    "-low",
+] as const;
+
+function stripModelVariantSuffixes(canon: string): string[] {
+    const out: string[] = [];
+    let cur = canon;
+    for (;;) {
+        let stripped = false;
+        for (const suffix of MODEL_VARIANT_SUFFIXES) {
+            if (cur.length > suffix.length && cur.endsWith(suffix)) {
+                cur = cur.slice(0, -suffix.length);
+                if (/[a-z0-9]/.test(cur)) out.push(cur);
+                stripped = true;
+                break;
+            }
+        }
+        if (!stripped) {
+            const m = cur.match(/-\d+k$/);
+            if (m && cur.length > m[0].length) {
+                cur = cur.slice(0, -m[0].length);
+                if (/[a-z0-9]/.test(cur)) out.push(cur);
+                stripped = true;
+            }
+        }
+        if (!stripped) break;
+    }
+    return out;
+}
+
+function matchCanonicalModelKey(
+    models: Record<string, ModelEntry>,
+    targetCanon: string,
+): { status: "hit"; name: string } | { status: "ambiguous" } | { status: "miss" } {
+    let hit: string | undefined;
+    for (const name of Object.keys(models)) {
+        if (canonicalModelKey(name) === targetCanon) {
+            if (hit === undefined) hit = name;
+            else return { status: "ambiguous" };
+        }
+    }
+    return hit !== undefined ? { status: "hit", name: hit } : { status: "miss" };
+}
+
 function resolveModelEntryOnModels(
     models: Record<string, ModelEntry> | undefined,
     model: string | undefined,
@@ -986,15 +1041,18 @@ function resolveModelEntryOnModels(
     if (exact !== undefined) return { entry: exact };
     const canon = canonicalModelKey(model);
     if (canon.length === 0) return {};
-    let hit: string | undefined;
-    for (const name of Object.keys(models)) {
-        if (canonicalModelKey(name) === canon) {
-            if (hit === undefined) hit = name;
-            else return {}; // two declared names share the canonical key → ambiguous
-        }
+    const direct = matchCanonicalModelKey(models, canon);
+    if (direct.status === "hit") return { entry: models[direct.name], declaredName: direct.name, viaNormalization: true };
+    if (direct.status === "ambiguous") return {};
+    // Guarded variant-suffix fallback: iteratively peel known inference/tier
+    // suffixes (-thinking, -tiered, -xhigh, -high, -medium, -low, -\d+k, etc.)
+    // without crossing major versions or distinct model lines. Ambiguity refuses.
+    for (const candidate of stripModelVariantSuffixes(canon)) {
+        const res = matchCanonicalModelKey(models, candidate);
+        if (res.status === "hit") return { entry: models[res.name], declaredName: res.name, viaNormalization: true };
+        if (res.status === "ambiguous") return {};
     }
-    if (hit === undefined) return {};
-    return { entry: models[hit], declaredName: hit, viaNormalization: true };
+    return {};
 }
 
 /** Per-model entry resolution for a request's model id: exact providers-table
@@ -3054,6 +3112,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 "previewMode",
                 "maxPreviewChars",
                 "maxPreviewLines",
+                "retrieveInlineTokens",
             ]);
             for (const key of Object.keys(co)) {
                 if (!allowedCcrKeys.has(key)) { ok = false; continue; }
@@ -3065,6 +3124,9 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 } else if (key === "minToolTokens" || key === "maxHeadChars") {
                     if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }
                     cleaned[key] = v;
+                } else if (key === "retrieveInlineTokens") {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }
+                    cleaned.retrieveInlineTokens = Math.floor(v);
                 } else if (key === "maxPreviewChars") {
                     if (typeof v !== "number" || !Number.isFinite(v) || v < 40) { ok = false; continue; }
                     cleaned.maxPreviewChars = Math.floor(v);

@@ -2362,7 +2362,7 @@ const CLIPPED_REPORT_MIN_RATIO = 16;
 // shrinks → the next estimate drops). Turn 1 of a fresh explicit session
 // still feeds 0 (nothing measured yet; nothing pending either), so
 // first-turn behavior is byte-identical to pre-#728.
-export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate"; postRebuildAnchor?: boolean } {
+export function effectiveTokenCountDetailed(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate"; postRebuildAnchor?: boolean; reflectsReplay: boolean } {
     // #4383: branch 1's usage grade describes the cycle that PRODUCED it — it
     // says nothing about whether reports are still arriving. When the anchor
     // is cycle-stale (the last send's relay estimate outranks the last settle
@@ -2438,8 +2438,8 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // to end. The credit window is still bounded: the next real settle clears
     // it (loop/core.ts), so this cannot freeze the meter; zero is a valid
     // drained reading (kernel treats 0 as unknown).
-    if (session.stats.lastInputTokensSource === "usage" && (session.stats.compressCreditTokens ?? 0) > 0 && session.stats.lastInputTokens >= 0) return { tokens: session.stats.lastInputTokens, source: "usage" };
-    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: "usage" };
+    if (session.stats.lastInputTokensSource === "usage" && (session.stats.compressCreditTokens ?? 0) > 0 && session.stats.lastInputTokens >= 0) return { tokens: session.stats.lastInputTokens, source: "usage", reflectsReplay: true };
+    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: "usage", reflectsReplay: true };
     // #1820: right after a preflight rebuild the usage-grade baseline above is
     // momentarily absent (the rebuild request's own report hasn't landed yet,
     // or the upstream never reports), and every branch below sizes on the
@@ -2450,7 +2450,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // gate checked); setPostRebuildAnchor bounds the lifetime so never-
     // reporting upstreams fall back to legacy sizing rather than a frozen meter.
     const anchored = postRebuildAnchorTokens(session);
-    if (anchored > 0) return { tokens: anchored, source: "estimate", postRebuildAnchor: true };
+    if (anchored > 0) return { tokens: anchored, source: "estimate", postRebuildAnchor: true, reflectsReplay: true };
     const raw = payloadUpperNow;
     // #1569/#1839: while the latest baseline is not usage-grade (the transient
     // window right after a failed turn), sizing on ANY re-derived view is how
@@ -2477,16 +2477,25 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
         // of the current outbound is strictly better than the char-count
         // branches below (#1839 inflation), so it wins immediately.
         const fallback = staleSmallAnchorFallback(session.stats, grade);
-        if (fallback !== null) return { tokens: fallback, source: "estimate" };
-        return { tokens: grade, source: "usage" };
+        if (fallback !== null) return { tokens: fallback, source: "estimate", reflectsReplay: true };
+        return { tokens: grade, source: "usage", reflectsReplay: true };
     }
     // #553: zero-baseline ANCHOR-LESS anonymous sessions (prefix-affinity
     // mints/forks/reloads) fall back to the raw-history upper bound — see the
     // function header for why feeding 0 blinds them.
-    if (session.metadata.anonymousPrefixAffinity) return { tokens: raw, source: "estimate" };
+    if (session.metadata.anonymousPrefixAffinity) return { tokens: raw, source: "estimate", reflectsReplay: false };
     const est = session.stats.localInputEstimate ?? 0;
-    if (est <= 0) return { tokens: 0, source: "estimate" };
-    return { tokens: Math.min(est, raw), source: "estimate" };
+    if (est <= 0) return { tokens: 0, source: "estimate", reflectsReplay: false };
+    return est <= raw
+        ? { tokens: est, source: "estimate", reflectsReplay: true }
+        : { tokens: raw, source: "estimate", reflectsReplay: false };
+}
+
+export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate"; postRebuildAnchor?: boolean } {
+    const detailed = effectiveTokenCountDetailed(session, msgs, inboundImageTokens);
+    return detailed.postRebuildAnchor
+        ? { tokens: detailed.tokens, source: detailed.source, postRebuildAnchor: true }
+        : { tokens: detailed.tokens, source: detailed.source };
 }
 
 /** #1492: secondary processTurn feeds (count-token previews, the codex
@@ -3689,11 +3698,13 @@ export async function preflightCompressIfNeeded(
     // own reqConfig resolution) forces SSE summarization — the error-driven
     // learn path can't see gateway timeouts (524/503), so operators behind such
     // gateways need a deterministic escape hatch.
-    const forceStreamSummary = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === true;
+    const preflightRouteUrl = route?.rewrittenUrl ?? upstreamUrl ?? opts.upstream;
+    const preflightCompressCfg = resolveCompress(opts.routes, preflightRouteUrl, model, opts.compress);
+    const forceStreamSummary = preflightCompressCfg.streamSummary === true;
     // #2155: the same cascade resolved FALSE is an explicit operator opt-out —
     // neither learn path (400 "stream required" nor the 524/504 first-hit
     // learn) may arm streaming summaries for this request's session lane.
-    const streamSummaryOff = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === false;
+    const streamSummaryOff = preflightCompressCfg.streamSummary === false;
     const responsesProjection = prepared.responsesProjection;
     const preflightDeps: PreflightDeps = {
         core,

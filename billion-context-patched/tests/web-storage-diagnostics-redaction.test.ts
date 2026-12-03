@@ -171,3 +171,53 @@ test("#4427 publish redaction holds even when local host-masking is disabled", a
     }
 });
 
+test("AC-R3-S3: buildDiagnostics parses JSONC config (comments + trailing commas) and redacts Windows CJK/forward-slash/file:/// paths", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "bili-ac-r3-s3-diag-"));
+    const cfgFile = path.join(root, "bili-antigravity.json");
+    const home = "C:\\Users\\识宝";
+    writeFileSync(
+        cfgFile,
+        "\uFEFF" +
+            [
+                "// JSONC top-level comment",
+                "{",
+                "  /* block comment */",
+                '  "host": "127.0.0.1",',
+                '  "port": 18787,',
+                '  "apiKey": "sk-proj-jsonc-secret-9999999999999999",',
+                '  "logFile": "C:/Users/识宝/logs/bili.log",',
+                '  "caFile": "C:\\\\Users\\\\识宝\\\\certs\\\\ca.pem",',
+                '  "lowerPath": "c:\\\\users\\\\识宝\\\\cache",',
+                '  "docUri": "file:///C:/Users/识宝/docs/notes.md",',
+                '  "upstream": "https://relay.internal.corp/v1",',
+                '  "tags": ["a", "b",],',
+                "}",
+            ].join("\n") + "\n",
+        "utf8",
+    );
+    const env = {
+        DSH_HOME: path.join(root, "none"),
+        XDG_STATE_HOME: root,
+        XDG_CONFIG_HOME: root,
+        XDG_DATA_HOME: root,
+        XDG_CACHE_HOME: root,
+        BILI_CONFIG_FILE: cfgFile,
+    };
+    try {
+        const blob = (await withEnvAsync(home, env, () => buildDiagnostics("storage-legacy-only"))).blob;
+        assert.equal(blob.includes("unparseable JSON"), false, `JSONC config must parse cleanly in diagnostics:\n${blob}`);
+        assert.ok(blob.includes('"port":18787'), `parsed JSONC port must appear in diagnostics:\n${blob}`);
+        assert.ok(blob.includes('"apiKey":"***"'), `secret key value must be masked:\n${blob}`);
+        assert.equal(blob.includes("sk-proj-jsonc-secret"), false, "secret value must never leak");
+        assert.equal(blob.includes("relay.internal.corp"), false, "private upstream host must be masked");
+        assert.equal(blob.includes("识宝"), false, `CJK username must be redacted across all Windows path spellings:\n${blob}`);
+        assert.equal(blob.includes("%E8%AF%86%E5%AE%9D"), false, `percent-encoded CJK username must be redacted:\n${blob}`);
+        assert.ok(blob.includes("~/logs/bili.log"), `forward-slash Windows path must collapse to ~:\n${blob}`);
+        assert.ok(blob.includes("~\\\\certs\\\\ca.pem"), `JSON-escaped backslash path must collapse to ~:\n${blob}`);
+        assert.ok(blob.includes("~\\\\cache"), `lowercase Windows path must collapse to ~:\n${blob}`);
+        assert.ok(blob.includes("~/docs/notes.md"), `file:/// Windows path must collapse to ~:\n${blob}`);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+

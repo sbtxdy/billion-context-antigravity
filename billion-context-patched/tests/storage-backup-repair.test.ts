@@ -493,3 +493,151 @@ test("AC-R2-6: repair (no --from) falls back to per-row salvage on child FK fail
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("AC-R3-S2: salvageTable recovers >2000-row multi-chunk table with chunk-1, boundary, chunk-2, and rowid===max corruption without duplicates or dropped ranges", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = join(dir, "index.db");
+        const { db } = openSqliteDatabase(dbPath);
+        migrateSchema(db);
+        const totalRows = 4500;
+        const badSpecs: Array<{ rowNum: number; hash: string; marker: Buffer }> = [
+            { rowNum: 300, hash: "hash-bad-0300", marker: Buffer.from("AC_R3_S2_BAD_ROW_0300_OVERFLOW_P") },
+            { rowNum: 2000, hash: "hash-bad-2000", marker: Buffer.from("AC_R3_S2_BAD_ROW_2000_OVERFLOW_P") },
+            { rowNum: 2500, hash: "hash-bad-2500", marker: Buffer.from("AC_R3_S2_BAD_ROW_2500_OVERFLOW_P") },
+            { rowNum: 4500, hash: "hash-bad-4500", marker: Buffer.from("AC_R3_S2_BAD_ROW_4500_OVERFLOW_P") },
+        ];
+        const badByRow = new Map(badSpecs.map((s) => [s.rowNum, s]));
+
+        const insContent = db.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)");
+        db.transaction(() => {
+            for (let i = 1; i <= totalRows; i++) {
+                const bad = badByRow.get(i);
+                if (bad) {
+                    const big = Buffer.alloc(64 * 1024);
+                    for (let pos = 0; pos < big.length; pos += bad.marker.length) {
+                        bad.marker.copy(big, pos);
+                    }
+                    insContent.run(bad.hash, big.length, big);
+                } else {
+                    const payload = Buffer.from(`ok-row-${i}`);
+                    insContent.run(`hash-row-${i}`, payload.length, payload);
+                }
+            }
+        });
+
+        const ps = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
+        const rootPages = new Set(
+            (db.prepare("SELECT rootpage FROM sqlite_master WHERE rootpage > 0").all() as Array<{ rootpage: number }>).map((r) => r.rootpage),
+        );
+        db.close();
+
+        const raw = readFileSync(dbPath);
+        const totalPages = Math.floor(raw.length / ps);
+        for (const spec of badSpecs) {
+            let hitPage = -1;
+            for (let p = 1; p < totalPages; p++) {
+                const pageNo = p + 1;
+                if (rootPages.has(pageNo)) continue;
+                const pageStart = p * ps;
+                const pageEnd = pageStart + ps;
+                const nextPtr = raw.readUInt32BE(pageStart);
+                if (nextPtr < 1 || nextPtr > totalPages) continue;
+                const firstHit = raw.indexOf(spec.marker, pageStart + 4);
+                const secondHit = raw.indexOf(spec.marker, pageStart + Math.floor(ps / 2));
+                if (firstHit >= pageStart + 4 && firstHit < pageEnd && secondHit >= pageStart + Math.floor(ps / 2) && secondHit < pageEnd) {
+                    hitPage = p;
+                    break;
+                }
+            }
+            assert.ok(hitPage >= 1, `must locate an overflow page for ${spec.hash}`);
+            raw.writeUInt32BE(0x7fffffff, hitPage * ps);
+        }
+        writeFileSync(dbPath, raw);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: corrupted multi-chunk db must fail quick_check");
+
+        const r = await runStorageRepairCommand({ dir, json: true });
+        const data = JSON.parse(r.text) as {
+            ok: boolean;
+            mode: string;
+            rowsLost: number;
+            skippedTables: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; note?: string }>;
+        };
+        const expectedGood = totalRows - badSpecs.length;
+        assert.equal(data.mode, "salvage", `expected salvage mode: ${r.text}`);
+        assert.equal(r.code, 1, "4 lost rows must exit 1 (partial salvage)");
+        assert.equal(data.skippedTables.length, 0, `no table should be skipped: ${JSON.stringify(data.skippedTables)}`);
+        const contentRep = data.tables.find((t) => t.table === "content");
+        assert.ok(contentRep, "content table report present");
+        assert.equal(contentRep!.salvaged, expectedGood, `expected exact ${expectedGood} salvaged rows without duplicates or dropped ranges, got ${JSON.stringify(contentRep)}`);
+        assert.equal(contentRep!.lost, badSpecs.length, `expected exact ${badSpecs.length} lost rows, got ${JSON.stringify(contentRep)}`);
+        assert.equal(data.rowsLost, badSpecs.length);
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "salvaged multi-chunk db must pass quick_check");
+
+        const verify = openSqliteDatabase(dbPath);
+        try {
+            const countRow = verify.db.prepare("SELECT count(*) AS total, count(DISTINCT hash) AS distinctHashes FROM content").get() as {
+                total: number;
+                distinctHashes: number;
+            };
+            assert.equal(countRow.total, expectedGood, "exact salvaged row count in new db");
+            assert.equal(countRow.distinctHashes, expectedGood, "zero duplicate rows inserted");
+            for (const probe of [1, 299, 301, 1999, 2001, 2499, 2501, 4000, 4001, 4499]) {
+                const hit = verify.db.prepare("SELECT hash FROM content WHERE hash = ?").get(`hash-row-${probe}`) as { hash: string } | undefined;
+                assert.ok(hit, `healthy boundary/neighbor row ${probe} must survive salvage`);
+            }
+            for (const spec of badSpecs) {
+                const hit = verify.db.prepare("SELECT hash FROM content WHERE hash = ?").get(spec.hash);
+                assert.equal(hit, undefined, `corrupt row ${spec.hash} must not appear in salvaged db`);
+            }
+        } finally {
+            verify.db.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("AC-R3-S2: quickCheckVerdict flags 0-byte index.db as corrupt FAIL and repair --from restores from backup", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        const bak = await runStorageBackupCommand({ dir, json: true });
+        assert.equal(bak.code, 0, bak.text);
+        const backupPath = (JSON.parse(bak.text) as { backup: string }).backup;
+
+        // Truncate live index.db to 0 bytes — SQLite PRAGMA quick_check returns `ok` on an empty file,
+        // so quickCheckVerdict must explicitly classify 0-byte files as corrupt FAIL.
+        truncateSync(dbPath, 0);
+        assert.equal(statSync(dbPath).size, 0, "precondition: index.db must be 0 bytes");
+
+        const v = quickCheckVerdict(dbPath);
+        assert.equal(v.ok, false, `0-byte db must fail quickCheckVerdict: ${JSON.stringify(v)}`);
+        assert.equal(v.corrupt, true, `0-byte db must classify as corrupt: ${JSON.stringify(v)}`);
+        assert.match(v.detail, /empty|0-byte/i);
+
+        // A 0-byte backup must also be refused by repair --from.
+        const zeroBackup = join(dir, "empty-backup.db");
+        writeFileSync(zeroBackup, Buffer.alloc(0));
+        const refused = await runStorageRepairCommand({ dir, from: zeroBackup });
+        assert.equal(refused.code, 1, "0-byte backup must be refused");
+        assert.match(refused.text, /refused|empty|0-byte/i);
+
+        // Repairing the 0-byte index.db from the verified backup must succeed cleanly.
+        const r = await runStorageRepairCommand({ dir, from: backupPath });
+        assert.equal(r.code, 0, `repair --from must restore 0-byte index.db: ${r.text}`);
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "restored db must pass quick_check");
+        assert.ok(listQuarantined(dir).length >= 1, "0-byte original must be quarantined in place");
+
+        const ro = openSqliteDatabase(dbPath);
+        try {
+            const rows = ro.db.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number };
+            assert.equal(rows.n, 3, "all 3 seeded sessions must be restored from backup");
+        } finally {
+            ro.db.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

@@ -57,3 +57,69 @@ test("publish path redaction remains idempotent and keeps ordinary URL paths", (
         assert.equal(maskPathsForPublish(masked), masked);
     });
 });
+
+test("AC-R3-S3: Windows path redaction covers backslash, forward-slash, lowercase, file:///, JSON-escaped, and CJK username variants idempotently", () => {
+    withProfile("C:\\Users\\识宝", () => {
+        const samples = [
+            "open C:\\Users\\识宝\\AppData\\bili.log",
+            "open C:/Users/识宝/AppData/bili.log",
+            "open c:\\users\\识宝\\cache\\index.db",
+            "open c:/users/识宝/cache/index.db",
+            "uri file:///C:/Users/识宝/docs/report.md",
+            "uri file:///c:/users/识宝/docs/report.md",
+            "uri file:///C:/Users/%E8%AF%86%E5%AE%9D/docs/report.md",
+            JSON.stringify({
+                back: "C:\\Users\\识宝\\certs\\ca.pem",
+                fwd: "C:/Users/识宝/certs/ca.pem",
+                lower: "c:\\users\\识宝\\certs\\ca.pem",
+                fileUri: "file:///C:/Users/识宝/certs/ca.pem",
+            }),
+        ].join("\n");
+
+        const maskedPaths = maskPathsForPublish(samples);
+        assert.equal(maskedPaths.includes("识宝"), false, `maskPathsForPublish leaked CJK username:\n${maskedPaths}`);
+        assert.equal(maskedPaths.includes("%E8%AF%86%E5%AE%9D"), false, `maskPathsForPublish leaked percent-encoded CJK username:\n${maskedPaths}`);
+        assert.ok(maskedPaths.includes("open ~\\AppData\\bili.log"));
+        assert.ok(maskedPaths.includes("open ~/AppData/bili.log"));
+        assert.ok(maskedPaths.includes("open ~\\cache\\index.db"));
+        assert.ok(maskedPaths.includes("open ~/cache/index.db"));
+        assert.ok(maskedPaths.includes("uri file:///~/docs/report.md"));
+        assert.equal(maskPathsForPublish(maskedPaths), maskedPaths, "maskPathsForPublish must be idempotent");
+
+        const jsonLine = maskedPaths.split("\n").pop()!;
+        assert.deepEqual(JSON.parse(jsonLine), {
+            back: "~\\certs\\ca.pem",
+            fwd: "~/certs/ca.pem",
+            lower: "~\\certs\\ca.pem",
+            fileUri: "file:///~/certs/ca.pem",
+        });
+
+        // Full publish pipeline (secrets -> URLs -> paths) must also redact file:///C:/Users/识宝/... without leaking percent-encoded bytes
+        const full = redactForPublish("see file:///C:/Users/识宝/docs/report.md and C:/Users/识宝/bili.log");
+        assert.equal(full.includes("识宝"), false, `redactForPublish leaked CJK username: ${full}`);
+        assert.equal(full.includes("%E8%AF%86%E5%AE%9D"), false, `redactForPublish leaked percent-encoded username: ${full}`);
+        assert.ok(full.includes("~/docs/report.md"), `expected ~ path in file URL: ${full}`);
+        assert.ok(full.includes("~/bili.log"), `expected ~ path in forward-slash path: ${full}`);
+        assert.equal(redactForPublish(full), full, "redactForPublish must be idempotent");
+
+        // Boundaries: sibling usernames, other drive letters, prefixed tokens, and ordinary HTTP(S) URLs stay untouched
+        const untouched = [
+            "C:\\Users\\识宝Other\\index.db",
+            "C:/Users/识宝2/index.db",
+            "D:\\Users\\识宝\\index.db",
+            "prefixC:\\Users\\识宝\\index.db",
+            "https://api.openai.com/C:/Users/识宝/file.json",
+        ].join("\n");
+        assert.equal(maskPathsForPublish(untouched), untouched, "non-matching siblings and HTTP(S) URL paths must remain untouched");
+    });
+
+    // POSIX homes remain case-sensitive so /home/alice is not conflated with /home/Alice
+    const prevHome = process.env.HOME;
+    process.env.HOME = "/home/AliceCase";
+    try {
+        assert.equal(maskPathsForPublish("/home/AliceCase/db /home/alicecase/db"), "~/db /home/alicecase/db");
+    } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+    }
+});

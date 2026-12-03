@@ -411,6 +411,13 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
     let ccr: CcrConfig | undefined;
     if (s.ccr !== undefined) {
         const d = DEFAULT_CCR_CONFIG;
+        const rawCcr = s.ccr as NonNullable<CompressSettings["ccr"]> & { retrieveInlineTokens?: number };
+        const retrieveInlineTokens =
+            typeof rawCcr.retrieveInlineTokens === "number"
+            && Number.isFinite(rawCcr.retrieveInlineTokens)
+            && rawCcr.retrieveInlineTokens >= 0
+                ? Math.floor(rawCcr.retrieveInlineTokens)
+                : undefined;
         // Spread the kernel defaults first so new kernel-side keys (e.g.
         // retrieveInlineTokens, GHSA jc6g v2) carry through without a bili-side
         // edit every time the kernel grows one.
@@ -421,6 +428,7 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             minToolTokens: s.ccr.minToolTokens ?? d.minToolTokens,
             excludeTools: s.ccr.excludeTools ?? [...d.excludeTools],
             maxHeadChars: s.ccr.maxHeadChars ?? d.maxHeadChars,
+            ...(retrieveInlineTokens !== undefined ? { retrieveInlineTokens } : {}),
             ...(s.ccr.exemptErrors !== undefined ? { exemptErrors: s.ccr.exemptErrors } : {}),
             ...(s.ccr.previewMode !== undefined ? { previewMode: s.ccr.previewMode } : {}),
             ...(s.ccr.maxPreviewChars !== undefined ? { maxPreviewChars: s.ccr.maxPreviewChars } : {}),

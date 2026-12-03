@@ -21,6 +21,13 @@ import { createInitialState } from "../src/state.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
 import { assignRefs, refForRaw } from "../src/refs.js";
 import { isRenderedSummaryMessage } from "../src/prune.js";
+import { createContentStore } from "../src/content-store.js";
+import {
+  buildStoredPlaceholder,
+  DEFAULT_CCR_CONFIG,
+  isStoredPlaceholderText,
+} from "../src/ccr.js";
+import { coreToGoogle, type BiliMessage } from "../src/wire/google.js";
 import type { CompressionState, Config, CoreMessage } from "../src/types.js";
 
 const countTokens = (text: string) => Math.ceil(text.length / 4);
@@ -517,6 +524,8 @@ test("appendAbsorbPrompts: mediaOnly marks image results (even small) and skips 
     bigResult("r1", "call1", "read"),
     toolCall("c2", "call2", "screenshot"),
     mediaResult("r2", "call2", "screenshot"),
+    toolCall("c3", "call3", "echo"),
+    smallResult("r3", "call3", "echo"),
   ];
   const onMsgs = build();
   const onState = stateWithRefs(onMsgs);
@@ -524,14 +533,17 @@ test("appendAbsorbPrompts: mediaOnly marks image results (even small) and skips 
   const onRes = appendAbsorbPrompts(onMsgs, onState, onCfg, 5000, countTokens);
   assert.ok(!onRes.messages.find((m) => m.id === "r1")!.text!.includes(ABSORB_PROMPT_MARKER), "text-only result NOT marked under mediaOnly");
   assert.ok(onRes.messages.find((m) => m.id === "r2")!.text!.includes(ABSORB_PROMPT_MARKER), "small image result IS marked (exempt from minToolTokens)");
+  assert.ok(!onRes.messages.find((m) => m.id === "r3")!.text!.includes(ABSORB_PROMPT_MARKER), "tiny plain-text result stays unmarked under mediaOnly");
   assert.equal(onRes.promptedCount, 1);
 
   const offMsgs = build();
   const offState = stateWithRefs(offMsgs);
   const offCfg = defaultConfig(200000, { absorb: absorbConfig({ mediaOnly: false }) });
   const offRes = appendAbsorbPrompts(offMsgs, offState, offCfg, 5000, countTokens);
-  assert.ok(offRes.messages.find((m) => m.id === "r1")!.text!.includes(ABSORB_PROMPT_MARKER), "old behavior: large text result marked");
-  assert.ok(!offRes.messages.find((m) => m.id === "r2")!.text!.includes(ABSORB_PROMPT_MARKER), "old behavior: tiny result below bar stays unmarked");
+  assert.ok(offRes.messages.find((m) => m.id === "r1")!.text!.includes(ABSORB_PROMPT_MARKER), "mediaOnly:false marks large text result");
+  assert.ok(offRes.messages.find((m) => m.id === "r2")!.text!.includes(ABSORB_PROMPT_MARKER), "AC-R3-K2: mediaOnly:false still exempts short-text media result from minToolTokens");
+  assert.ok(!offRes.messages.find((m) => m.id === "r3")!.text!.includes(ABSORB_PROMPT_MARKER), "tiny plain-text result below minToolTokens stays unmarked");
+  assert.equal(offRes.promptedCount, 2);
 });
 
 test("applyAbsorb: mediaOnly rejects a non-media target (mirror of screening)", () => {
@@ -839,4 +851,181 @@ test("AC-3: media-bearing tool result estimates bounded media tokens, avoids fal
   } as CoreMessage;
   const respEst = estimateMessageMediaTokens(respMultiImg);
   assert.ok(respEst >= 3000, `multi-image Responses output[] must score both images (got ${respEst})`);
+});
+
+test("AC-R3-K2: appendAbsorbPrompts mediaOnly true/false × short-text screenshot / plain text / CCR placeholder with inline media matrix", () => {
+  const storedTextOnlyPlaceholder = buildStoredPlaceholder({
+    ref: "m00004",
+    kind: "tool output",
+    tokens: 6000,
+    head: "big log",
+  });
+  const storedWithMediaPlaceholder = buildStoredPlaceholder({
+    ref: "m00006",
+    kind: "tool output",
+    tokens: 6000,
+    head: "dom dump",
+  });
+
+  const build = (): CoreMessage[] => [
+    toolCall("c-small", "call_small", "echo"),
+    smallResult("r-small", "call_small", "echo"),
+    toolCall("c-big", "call_big", "read"),
+    bigResult("r-big", "call_big", "read"),
+    toolCall("c-shot", "call_shot", "screenshot"),
+    mediaResult("r-shot", "call_shot", "screenshot"),
+    toolCall("c-ccr-txt", "call_ccr_txt", "bash"),
+    {
+      id: "r-ccr-txt",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "bash",
+      toolCallId: "call_ccr_txt",
+      text: storedTextOnlyPlaceholder,
+    },
+    toolCall("c-ccr-img", "call_ccr_img", "browser_snapshot"),
+    Object.assign(smallResult("r-ccr-img", "call_ccr_img", "browser_snapshot"), {
+      text: storedWithMediaPlaceholder,
+      rawGoogleParts: [
+        {
+          functionResponse: {
+            id: "call_ccr_img",
+            name: "browser_snapshot",
+            response: { output: storedWithMediaPlaceholder },
+            parts: [{ inlineData: { mimeType: "image/png", data: "A".repeat(4000) } }],
+          },
+        },
+      ],
+    }),
+  ];
+
+  for (const mediaOnly of [true, false]) {
+    const msgs = build();
+    const state = stateWithRefs(msgs);
+    const cfg = defaultConfig(200_000, { absorb: absorbConfig({ enabled: true, mediaOnly, minToolTokens: 1000 }) });
+
+    // Direct isAbsorbCandidate checks on CCR placeholders
+    assert.equal(isAbsorbCandidate(msgs.find((m) => m.id === "r-ccr-txt")!, cfg), false, `mediaOnly=${mediaOnly}: text-only CCR placeholder stays non-candidate`);
+    assert.equal(isAbsorbCandidate(msgs.find((m) => m.id === "r-ccr-img")!, cfg), true, `mediaOnly=${mediaOnly}: CCR placeholder carrying inline media IS candidate`);
+
+    const res = appendAbsorbPrompts(msgs, state, cfg, 5000, countTokens);
+    const hasPrompt = (id: string) => res.messages.find((m) => m.id === id)!.text!.includes(ABSORB_PROMPT_MARKER);
+
+    assert.equal(hasPrompt("r-small"), false, `mediaOnly=${mediaOnly}: small plain text unmarked`);
+    assert.equal(hasPrompt("r-big"), !mediaOnly, `mediaOnly=${mediaOnly}: large plain text marked iff !mediaOnly`);
+    assert.equal(hasPrompt("r-shot"), true, `mediaOnly=${mediaOnly}: short-text screenshot always marked`);
+    assert.equal(hasPrompt("r-ccr-txt"), false, `mediaOnly=${mediaOnly}: text-only CCR placeholder never marked`);
+    assert.equal(hasPrompt("r-ccr-img"), true, `mediaOnly=${mediaOnly}: CCR placeholder with inline media always marked`);
+  }
+});
+
+test("AC-R3-K2: CCR-stored tool result carrying inline screenshot absorbs via inline-summary, strips media, keeps retrieve handle, and projects cleanly on Google wire", () => {
+  const core = createCore({ countTokens });
+  const bigDom =
+    "<!-- checkout snapshot header padding to keep body rows beyond 96-char CCR head preview 0123456789abcdef -->\n" +
+    "<div>checkout_body_row_marker</div>\n".repeat(400); // >2000 tokens
+  const pngB64 = "B".repeat(24_000);
+  const makeInbound = (): BiliMessage[] => [
+    { id: "u1", role: "user", contentType: "text", text: "inspect checkout page" },
+    toolCall("c1", "call_snap", "browser_snapshot") as BiliMessage,
+    {
+      id: "r1",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "browser_snapshot",
+      toolCallId: "call_snap",
+      text: bigDom,
+      rawGoogleParts: [
+        {
+          functionResponse: {
+            id: "call_snap",
+            name: "browser_snapshot",
+            response: { output: bigDom, url: "https://shop.invalid/checkout" },
+            parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }],
+          },
+          thoughtSignature: "sig_ccr_img",
+        },
+      ],
+    },
+  ];
+
+  const cfg: Config = defaultConfig(200_000, {
+    ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, minToolTokens: 100 },
+    absorb: absorbConfig({ enabled: true, mediaOnly: false, minToolTokens: 4000, viewMode: "inline-summary" }),
+  });
+
+  // Turn 1: CCR stores the big DOM text AND absorb STILL prompts for the unstripped inline screenshot
+  const t1 = core.processTurn({
+    messages: makeInbound(),
+    state: createInitialState(),
+    config: cfg,
+    tokenCount: 5000,
+    contentStore: createContentStore(),
+    absorbViewMode: "inline-summary",
+  });
+  const ref = refForRaw(t1.state.messageRefs, "r1")!;
+  assert.ok(t1.contentStore.byRef[ref], "CCR must archive the large text payload");
+  const r1T1 = t1.messages.find((m) => m.id === "r1")!;
+  assert.ok(r1T1.text!.includes(`[acp-stored #${ref}`), "CCR placeholder preserved before absorb prompt");
+  assert.ok(r1T1.text!.includes(ABSORB_PROMPT_MARKER), "absorb prompt appended despite CCR placeholder because inline screenshot remains");
+
+  // Google wire projection on Turn 1 must NOT leak raw bigDom back while keeping inline screenshot intact
+  const wireT1 = coreToGoogle(t1.messages as BiliMessage[]);
+  const frT1 = wireT1.flatMap((c) => c.parts).find((p) => p.functionResponse?.id === "call_snap")?.functionResponse;
+  assert.ok(frT1, "functionResponse present on wire");
+  assert.ok(!JSON.stringify(frT1.response).includes("checkout_body_row_marker"), "raw CCR-stored body must not leak onto wire");
+  assert.equal("url" in (frT1.response as Record<string, unknown>), false, "multi-key raw response replaced by CCR+absorb output");
+  assert.ok(JSON.stringify(frT1.response).includes(ABSORB_PROMPT_MARKER), "absorb prompt projected onto wire");
+  assert.equal(frT1.parts?.length, 1, "inline screenshot kept intact on Turn 1 so model can inspect and distill it");
+
+  // Model absorbs the visual content
+  const absorbed = applyAbsorb({
+    ref,
+    summary: "Checkout screenshot shows $49 total and red card-declined banner.",
+    messages: t1.messages,
+    state: t1.state,
+    config: cfg,
+    countTokens,
+    viewMode: "inline-summary",
+  });
+  assert.ok(absorbed.ok, absorbed.resultText);
+
+  // Turn 2: inline-summary replaces with distilled summary + retrieve handle and strips heavy media
+  const t2 = core.processTurn({
+    messages: makeInbound(),
+    state: absorbed.state,
+    config: cfg,
+    tokenCount: 5200,
+    contentStore: t1.contentStore,
+    absorbViewMode: "inline-summary",
+  });
+  const r1T2 = t2.messages.find((m) => m.id === "r1")! as BiliMessage;
+  assert.equal(hasMediaPayload(r1T2), false, "Turn 2 must strip inline screenshot media");
+  assert.equal(isStoredPlaceholderText(r1T2.text ?? ""), false);
+  assert.ok(r1T2.text!.includes(`${ABSORBED_SUMMARY_PREFIX} ${ref}]`), `expected absorbed summary prefix in: ${r1T2.text}`);
+  assert.ok(r1T2.text!.includes("red card-declined banner"), "distilled visual summary retained");
+  assert.ok(r1T2.text!.includes(`acp_retrieve("${ref}")`), "CCR retrieve handle retained for stored full text");
+  assert.ok(!r1T2.text!.includes(ABSORB_PROMPT_MARKER), "no re-prompt after absorption");
+  assert.equal(r1T2.rawGoogleParts?.[0]?.thoughtSignature, "sig_ccr_img");
+  assert.equal(r1T2.rawGoogleParts?.[0]?.functionResponse?.parts, undefined);
+
+  // Google wire on Turn 2 carries absorbed summary + retrieve handle with media stripped
+  const wireT2 = coreToGoogle(t2.messages as BiliMessage[]);
+  const frT2 = wireT2.flatMap((c) => c.parts).find((p) => p.functionResponse?.id === "call_snap")?.functionResponse;
+  assert.ok(frT2, "Turn 2 functionResponse present on wire");
+  assert.equal(frT2.parts, undefined, "Turn 2 wire functionResponse must not resend stripped inline screenshot");
+  assert.ok(JSON.stringify(frT2.response).includes("red card-declined banner"));
+  assert.ok(JSON.stringify(frT2.response).includes(`acp_retrieve(\\"${ref}\\")`) || JSON.stringify(frT2.response).includes(`acp_retrieve("${ref}")`));
+  assert.ok(!JSON.stringify(frT2.response).includes("checkout_body_row_marker"));
+
+  // Strict idempotency on pre-tag hideAbsorbedMessages(inline-summary) pass
+  const preTagInbound: BiliMessage[] = [
+    {
+      ...makeInbound()[2]!,
+      text: buildStoredPlaceholder({ ref, kind: "tool output", tokens: 2000, head: "dom" }),
+    },
+  ];
+  const hiddenOnce = hideAbsorbedMessages(preTagInbound, absorbed.state, "inline-summary");
+  const hiddenTwice = hideAbsorbedMessages(hiddenOnce, absorbed.state, "inline-summary");
+  assert.equal(hiddenTwice, hiddenOnce, "hideAbsorbedMessages(inline-summary) must stay strictly idempotent");
 });

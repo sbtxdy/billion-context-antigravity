@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import { createCore, defaultConfig, resolvePrompts, type Config } from "acp-kernel";
 import { loadOptions } from "../src/config.js";
@@ -17,6 +17,7 @@ import {
     describeRestorable,
     messageImageBytes,
     parseImageRef,
+    restoreExportDir,
     writeRestoredImage,
     type IndexedImage,
     type RestorableImage,
@@ -651,4 +652,90 @@ test("AC-H4: host Google snake_case media fields match camelCase in imageTokensI
         "imagePlaceholdersForSummary must match between snake_case and camelCase Google media parts",
     );
     assert.equal(imagePlaceholdersForSummary(snakeMsg, "m00005").length, 4);
+});
+
+test("AC-R3-K1: messageImageBytes and buildIncomingImageIndex ignore non-image Google inlineData (PDF/audio) without shifting multi-image mNNNNN[-k] indices", async () => {
+    const PDF_B64 = Buffer.from("%PDF-1.4\n%fake-pdf\n").toString("base64");
+    const AUDIO_B64 = Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00").toString("base64");
+
+    // 1. Mixed top-level rawGoogleParts: PDF + PNG1 + audio(snake_case) + PNG2(uppercase MIME)
+    const mixedTop = messageImageBytes({
+        rawGoogleParts: [
+            { inlineData: { mimeType: "application/pdf", data: PDF_B64 } },
+            { inlineData: { mimeType: "image/png", data: RED_PNG } },
+            { inline_data: { mime_type: "audio/mpeg", data: AUDIO_B64 } },
+            { inline_data: { mime_type: "IMAGE/PNG", data: BLUE_PNG } },
+        ],
+    } as never);
+    assert.equal(mixedTop.length, 2, "PDF and audio inlineData must be excluded from top-level image bytes");
+    assert.deepEqual(mixedTop.map((i) => i.b64), [RED_PNG, BLUE_PNG]);
+
+    // 2. Mixed functionResponse.parts: PDF + omitted-MIME PNG1 + audio + explicit PNG2
+    const mixedFr = messageImageBytes({
+        rawGoogleParts: [{
+            functionResponse: {
+                name: "capture_bundle",
+                parts: [
+                    { inlineData: { mimeType: "application/pdf", data: PDF_B64 } },
+                    { inlineData: { data: RED_PNG } },
+                    { inline_data: { mime_type: "audio/wav", data: AUDIO_B64 } },
+                    { inlineData: { mimeType: "image/png", data: BLUE_PNG } },
+                ],
+            },
+        }],
+    } as never);
+    assert.equal(mixedFr.length, 2, "functionResponse.parts indexes omitted-MIME PNG and explicit PNG while skipping PDF/audio");
+    assert.deepEqual(mixedFr.map((i) => i.b64), [RED_PNG, BLUE_PNG]);
+    assert.equal(mixedFr[0]!.mediaType, "image/png");
+
+    // 3. End-to-end buildIncomingImageIndex: PDF/audio-only Google body writes ZERO files under retrieve/img/
+    const nonImgSessId = "ac-r3-k1-nonimg-only";
+    const nonImgIdx = buildIndex("google", {
+        contents: [{
+            role: "user",
+            parts: [
+                { inlineData: { mimeType: "application/pdf", data: PDF_B64 } },
+                { inline_data: { mime_type: "audio/mpeg", data: AUDIO_B64 } },
+            ],
+        }],
+    }, false, nonImgSessId);
+    assert.equal(nonImgIdx.size, 0, "PDF/audio inlineData must never be indexed");
+    assert.equal(existsSync(restoreExportDir(nonImgSessId)), false, "non-image inlineData must not spill files to retrieve/img/");
+
+    // 4. End-to-end functionResponse.parts mixed with PDF/audio + omitted-MIME PNG + explicit PNG
+    const mixedSessId = "ac-r3-k1-mixed-fr";
+    const mixedIdx = buildIndex("google", {
+        contents: [{
+            role: "user",
+            parts: [{
+                functionResponse: {
+                    name: "capture_bundle",
+                    response: { output: "captured" },
+                    parts: [
+                        { inlineData: { mimeType: "application/pdf", data: PDF_B64 } },
+                        { inlineData: { data: RED_PNG } },
+                        { inline_data: { mime_type: "audio/mpeg", data: AUDIO_B64 } },
+                        { inlineData: { mimeType: "image/png", data: BLUE_PNG } },
+                    ],
+                },
+            }],
+        }],
+    }, false, mixedSessId);
+    assert.equal(mixedIdx.size, 1);
+    const [ref, imgs] = [...mixedIdx.entries()][0]!;
+    assert.equal(imgs.length, 2, "exactly 2 screenshots indexed (PDF/audio excluded)");
+    assert.equal(readdirSync(restoreExportDir(mixedSessId)).length, 2, "retrieve/img/ receives only the 2 screenshots");
+    const listed = describeRestorable(mixedIdx);
+    assert.equal(listed.length, 2);
+    assert.ok(listed[0]!.startsWith(`${ref} `), `first screenshot keeps base ref ${ref}: ${listed[0]}`);
+    assert.ok(listed[1]!.startsWith(`${ref}[-1] `), `second screenshot keeps ${ref}[-1] without PDF/audio shift: ${listed[1]}`);
+
+    const session = getSession(mixedSessId);
+    session.incomingImageIndex = mixedIdx;
+    const read0 = await executeReadOriginalImage({ ref }, session, () => {});
+    const read1 = await executeReadOriginalImage({ ref: `${ref}[-1]` }, session, () => {});
+    assert.equal(read0.outcome, "success");
+    assert.equal(read1.outcome, "success");
+    assert.equal(read0.image?.base64, RED_PNG, "omitted-MIME screenshot restores cleanly via base ref");
+    assert.equal(read1.image?.base64, BLUE_PNG, "second screenshot restores cleanly via [-1] without shift");
 });

@@ -79,7 +79,10 @@ const CODE_SYMBOL_LINE_RE =
 
 const LINE_NUMBER_PREFIX_RE = /^\s*\d+[:|\t]/;
 const LARGE_JSON_EDGE_ERROR_RE =
-  /"(?:isError|is_error)"\s*:\s*true\b|"ok"\s*:\s*false\b|"(?:exitCode|exit_code)"\s*:\s*-?[1-9]\d*\b/;
+  /(?<!\\)"(?:isError|is_error)"\s*:\s*true\b|(?<!\\)"ok"\s*:\s*false\b|(?<!\\)"(?:exitCode|exit_code)"\s*:\s*-?[1-9]\d*\b/;
+const LARGE_JSON_OK_TRUE_RE = /(?<!\\)"ok"\s*:\s*true\b/;
+const LARGE_JSON_EDGE_ERROR_FIELD_RE =
+  /(?<!\\)"error"\s*:\s*(?:\{|"(?:[ \t]|\\[tnr])*(?:[^"\\\s]|\\[^tnr]))/;
 
 /** UTF-16 surrogate-safe string slice: never splits a high/low surrogate pair. */
 function safeSlice(text: string, maxUnits: number): string {
@@ -186,11 +189,16 @@ function detectJsonErrorObject(trimmed: string): string | undefined {
   if (trimmed.length > MAX_PREVIEW_SCAN_CHARS) {
     // Fallback head+tail scan for very large JSON error payloads (>128KB):
     // structured responses often place a large `output` field first and error
-    // flags (`isError`/`ok`/`exitCode`) near the tail.
+    // flags (`isError`/`ok`/`exitCode`/`error`) near the head or tail.
     const head = trimmed.slice(0, 4096);
-    if (LARGE_JSON_EDGE_ERROR_RE.test(head)) return "json-head-error";
     const tail = trimmed.slice(-4096);
-    return LARGE_JSON_EDGE_ERROR_RE.test(tail) ? "json-tail-error" : undefined;
+    if (LARGE_JSON_EDGE_ERROR_RE.test(head)) return "json-head-error";
+    if (LARGE_JSON_EDGE_ERROR_RE.test(tail)) return "json-tail-error";
+    if (!LARGE_JSON_OK_TRUE_RE.test(head) && !LARGE_JSON_OK_TRUE_RE.test(tail)) {
+      if (LARGE_JSON_EDGE_ERROR_FIELD_RE.test(head)) return "json-head-error";
+      if (LARGE_JSON_EDGE_ERROR_FIELD_RE.test(tail)) return "json-tail-error";
+    }
+    return undefined;
   }
   try {
     const parsed = JSON.parse(trimmed) as unknown;

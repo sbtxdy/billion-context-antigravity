@@ -437,10 +437,14 @@ async function handleRequest(
             // re-guard the truncated body before forwarding.
             const overhead = estimateRawBodyTokens({ ...unwrapped.inner, contents: [] });
             const budget = guard.limit - overhead;
-            const truncated = truncateV1ContentsForBudget(unwrapped.inner.contents, budget, { model: v1Model });
+            const truncated = truncateV1ContentsForBudget(unwrapped.inner.contents, budget, {
+                model: v1Model,
+                imageBilling: v1ImageBilling,
+                imageTokenCap: v1ImageCap,
+            });
             const truncatedInner = { ...unwrapped.inner, contents: truncated.contents };
             const reGuard = sideRequestGuard(truncatedInner, "google", window, v1ImageBilling, v1ImageCap);
-            if (truncated.contents.length > 0 && !reGuard.blocked) {
+            if (truncated.fits && truncated.contents.length > 0 && !reGuard.blocked) {
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
                 log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
@@ -1050,7 +1054,7 @@ async function handleRequest(
         // three-level merge; default 0.25, aligned with billion-context-pi).
         // Resolved once here so the side-request guard below AND the main-path
         // reservation measure against the SAME capped window.
-        const resolvedHeadroomCompress = resolveCompress(opts.routes, providerDestUrl, (parsed as { model?: string }).model, opts.compress);
+        const resolvedHeadroomCompress = resolveCompress(opts.routes, providerDestUrl, requestModel ?? (parsed as { model?: string }).model, opts.compress);
         const headroomCap = resolveOutputHeadroomCap(resolvedHeadroomCompress.outputHeadroomMaxPct);
         // #1729: dsh native compaction guard — a compaction summarize call
         // (replayed prefix + COMPACTION_INSTRUCTION as the final user message)
@@ -1244,7 +1248,7 @@ async function handleRequest(
                 // runtime-info (per-request plugin truth) but above the
                 // generic configured/registry sources, same rank order as the
                 // window chain's launcher tier (1b).
-                const fbLauncher = (parsed as { model?: string }).model;
+                const fbLauncher = requestModel ?? (parsed as { model?: string }).model;
                 const launcherMax = fbLauncher !== undefined ? launcherMaxOutput(fbLauncher) : undefined;
                 if (typeof launcherMax === "number" && launcherMax > 0) {
                     maxOutput = launcherMax;
@@ -1255,7 +1259,7 @@ async function handleRequest(
                 }
             }
             if (!(maxOutput > 0)) {
-                const fbModel = (parsed as { model?: string }).model;
+                const fbModel = requestModel ?? (parsed as { model?: string }).model;
                 if (fbModel) {
                     let host: string | undefined;
                     try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }

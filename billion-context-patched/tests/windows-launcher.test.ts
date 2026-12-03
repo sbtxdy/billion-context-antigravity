@@ -1607,3 +1607,266 @@ exit $LASTEXITCODE
         });
     }
 });
+
+test("AC-R3-W1: port-changed stop-bili-proxy.ps1 and launch-antigravity.ps1 gracefully shut down old proxy on P1 via live listener discovery without 15s wait or force-kill, including CJK and space paths", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(exe, async () => {
+            const outerTmp = mkdtempSync(path.join(os.tmpdir(), "bili-ac-r3-w1-"));
+            const cjkSpaceDir = path.join(outerTmp, "测试 空格 目录");
+            mkdirSync(cjkSpaceDir, { recursive: true });
+            const sandboxStop = path.join(cjkSpaceDir, "stop-bili-proxy.ps1");
+            const sandboxLaunch = path.join(cjkSpaceDir, "launch-antigravity.ps1");
+            const fakeEntryJs = path.join(cjkSpaceDir, "billion-context-patched", "dist", "index.js");
+            mkdirSync(path.dirname(fakeEntryJs), { recursive: true });
+            writeFileSync(fakeEntryJs, "// stub\n", "utf8");
+            copyFileSync(STOP_PS1, sandboxStop);
+            copyFileSync(LAUNCH_PS1, sandboxLaunch);
+
+            const stateFile = path.join(cjkSpaceDir, "alive.flag");
+            const killedLog = path.join(cjkSpaceDir, "killed.log");
+            const cfgPath = path.join(cjkSpaceDir, "bili-antigravity.json");
+            const pidFile = path.join(cjkSpaceDir, "bili-proxy.pid");
+
+            let oldShutdownCalls = 0;
+            const oldSrv = await startMockLoopbackServer((req, res) => {
+                if (req.method === "POST" && req.url === "/__bili/shutdown") {
+                    oldShutdownCalls++;
+                    writeFileSync(stateFile, "0", "utf8");
+                    res.writeHead(200, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: true }));
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+            // Reserve a distinct port P2 and close it so nothing listens on the newly configured port P2.
+            const closedNewSrv = await startMockLoopbackServer((_req, res) => {
+                res.writeHead(404);
+                res.end();
+            });
+            const newPortP2 = closedNewSrv.port;
+            await closedNewSrv.close();
+
+            try {
+                writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port: newPortP2 }, null, 2) + "\n", "utf8");
+
+                // Part A: Old proxy listens on P1 (without --port in cmdline), config already updated to P2.
+                // stop-bili-proxy.ps1 discovers P1 via Get-NetTCPConnection -OwningProcess and gracefully drains fast.
+                writeFileSync(stateFile, "1", "utf8");
+                writeFileSync(pidFile, "99801\n", "utf8");
+                const stopSocketProbeScript = `
+$global:MockStateFile = ${psQuote(stateFile)}
+$global:MockKilledLog = ${psQuote(killedLog)}
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1' -and ($Id -contains 99801)) {
+        return @([PSCustomObject]@{ Id = 99801; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
+        return @([PSCustomObject]@{ ProcessId = 99801; CommandLine = 'node "${fakeEntryJs}" start' })
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State, [int]$OwningProcess)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -ne '1') { return @() }
+    if ($PSBoundParameters.ContainsKey('OwningProcess')) {
+        if ($OwningProcess -eq 99801) {
+            return @([PSCustomObject]@{ LocalAddress = '127.0.0.1'; LocalPort = ${oldSrv.port}; OwningProcess = 99801 })
+        }
+        return @()
+    }
+    if ($LocalAddress -eq '127.0.0.1' -and $LocalPort -eq ${oldSrv.port}) {
+        return @([PSCustomObject]@{ LocalAddress = '127.0.0.1'; LocalPort = ${oldSrv.port}; OwningProcess = 99801 })
+    }
+    return @()
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockKilledLog -Value ($Id -join ',')
+}
+
+& ${psQuote(sandboxStop)} -GracefulTimeoutMs 15000
+`;
+                const tA = Date.now();
+                const resA = await runPsInlineAsync(exe, stopSocketProbeScript, { cwd: cjkSpaceDir });
+                const elapsedA = Date.now() - tA;
+                assert.equal(resA.status, 0, resA.stderr || resA.stdout);
+                assert.equal(oldShutdownCalls, 1, "stop-bili-proxy.ps1 must POST /__bili/shutdown to old listening port P1");
+                assert.ok(elapsedA < 10_000, `must exit gracefully without waiting 15s timeout (elapsed=${elapsedA}ms)`);
+                assert.equal(existsSync(killedLog), false, "graceful drain on old port P1 must not call Stop-Process -Force");
+                assert.equal(existsSync(pidFile), false, "PID file must be cleaned up after graceful stop");
+                assert.match(resA.stdout, /\[OK\]/);
+
+                // Part B: CommandLine --port P1 fallback (when -OwningProcess is unsupported) + launch-antigravity.ps1 Stop-ProxyClean
+                // invoking stop-bili-proxy.ps1 from a CJK + space path with config updated to P2.
+                oldShutdownCalls = 0;
+                writeFileSync(stateFile, "1", "utf8");
+                writeFileSync(pidFile, "99802\n", "utf8");
+                const launchCleanScript = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$launchAst = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(sandboxLaunch)}, [ref]$tokens, [ref]$errs)
+foreach ($fn in $launchAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Fail-Exit','Get-PidFromFile','Test-IsBiliNodeProcess','Test-ProxyHealthy','Test-HasResidualProxy','Stop-ProxyClean')
+}, $true)) { Invoke-Expression $fn.Extent.Text }
+
+$Gui = $false
+$StopScript = ${psQuote(sandboxStop)}
+$PidFile = ${psQuote(pidFile)}
+$Port = ${newPortP2}
+$ExplicitPort = $false
+$HealthUrl = "http://127.0.0.1:${newPortP2}/__bili/health"
+$global:MockStateFile = ${psQuote(stateFile)}
+$global:MockKilledLog = ${psQuote(killedLog)}
+
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1' -and ($Id -contains 99802)) {
+        return @([PSCustomObject]@{ Id = 99802; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
+        return @([PSCustomObject]@{ ProcessId = 99802; CommandLine = 'node "${fakeEntryJs}" start --port ${oldSrv.port} --config "${cfgPath}"' })
+    }
+    return @()
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1' -and $LocalAddress -eq '127.0.0.1' -and $LocalPort -eq ${oldSrv.port}) {
+        return @([PSCustomObject]@{ OwningProcess = 99802 })
+    }
+    $errRec = New-Object System.Management.Automation.ErrorRecord([System.Exception]::new('No matching MSFT_NetTCPConnection objects found'), 'CmdletizationQuery_NotFound,Get-NetTCPConnection', [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+    $PSCmdlet.ThrowTerminatingError($errRec)
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    Add-Content -Path $global:MockKilledLog -Value ($Id -join ',')
+}
+
+Stop-ProxyClean
+Write-Output 'CLEAN_STOP_OK'
+`;
+                const tB = Date.now();
+                const resB = await runPsInlineAsync(exe, launchCleanScript, { cwd: cjkSpaceDir });
+                const elapsedB = Date.now() - tB;
+                assert.equal(resB.status, 0, resB.stderr || resB.stdout);
+                assert.match(resB.stdout, /CLEAN_STOP_OK/);
+                assert.equal(oldShutdownCalls, 1, "launch-antigravity.ps1 Stop-ProxyClean must gracefully hit old port P1 via --port fallback");
+                assert.ok(elapsedB < 10_000, `Stop-ProxyClean must complete fast without 15s hang (elapsed=${elapsedB}ms)`);
+                assert.equal(existsSync(killedLog), false, "Stop-ProxyClean must not force-kill when graceful shutdown on P1 succeeds");
+                assert.equal(existsSync(pidFile), false, "PID file must be removed after Stop-ProxyClean");
+
+                // Part C: IPv6 ::1 listener endpoint formatting helper produces bracketed [::1] candidate
+                const ipv6HelperScript = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$stopAst = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(sandboxStop)}, [ref]$tokens, [ref]$errs)
+foreach ($fn in $stopAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('ConvertTo-LoopbackUrlHost','Get-BiliShutdownCandidates')
+}, $true)) { Invoke-Expression $fn.Extent.Text }
+
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State, [int]$OwningProcess)
+    if ($OwningProcess -eq 99803) {
+        return @([PSCustomObject]@{ LocalAddress = '::1'; LocalPort = 18791; OwningProcess = 99803 })
+    }
+    return @()
+}
+
+$eps = @(Get-BiliShutdownCandidates -ProxyPids @(99803) -DefaultUrlHost '127.0.0.1' -DefaultPort 18792)
+$eps | ConvertTo-Json -Compress
+`;
+                const resC = await runPsInlineAsync(exe, ipv6HelperScript, { cwd: cjkSpaceDir });
+                assert.equal(resC.status, 0, resC.stderr || resC.stdout);
+                const parsedEps = JSON.parse(resC.stdout.trim()) as Array<{ UrlHost: string; Port: number; Source: string }>;
+                assert.equal(parsedEps.length, 2);
+                assert.deepEqual(
+                    { UrlHost: parsedEps[0]!.UrlHost, Port: parsedEps[0]!.Port, Source: parsedEps[0]!.Source },
+                    { UrlHost: "[::1]", Port: 18791, Source: "live" },
+                    "IPv6 loopback live listener must be bracketed and prioritized before config port",
+                );
+                assert.deepEqual(
+                    { UrlHost: parsedEps[1]!.UrlHost, Port: parsedEps[1]!.Port, Source: parsedEps[1]!.Source },
+                    { UrlHost: "127.0.0.1", Port: 18792, Source: "config" },
+                );
+
+                // Part D: Real Get-NetTCPConnection ObjectNotFound on ::1 must NOT override
+                // non-matching OwningProcess on 127.0.0.1 during CLI --port ownership probe.
+                const foreignOwnerScript = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$stopAst = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(sandboxStop)}, [ref]$tokens, [ref]$errs)
+foreach ($fn in $stopAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('ConvertTo-LoopbackUrlHost','Get-BiliShutdownCandidates')
+}, $true)) { Invoke-Expression $fn.Extent.Text }
+
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    return @([PSCustomObject]@{ ProcessId = 99804; CommandLine = 'node "${fakeEntryJs}" start --port 18795' })
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State, [int]$OwningProcess)
+    if ($LocalAddress -eq '127.0.0.1' -and $LocalPort -eq 18795) {
+        return @([PSCustomObject]@{ LocalAddress = '127.0.0.1'; LocalPort = 18795; OwningProcess = 77777 })
+    }
+    $errRec = New-Object System.Management.Automation.ErrorRecord([System.Exception]::new('No matching MSFT_NetTCPConnection objects found'), 'CmdletizationQuery_NotFound,Get-NetTCPConnection', [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+    $PSCmdlet.ThrowTerminatingError($errRec)
+}
+
+$eps = @(Get-BiliShutdownCandidates -ProxyPids @(99804) -DefaultUrlHost '127.0.0.1' -DefaultPort 18796)
+$eps | ConvertTo-Json -Compress
+`;
+                const resD = await runPsInlineAsync(exe, foreignOwnerScript, { cwd: cjkSpaceDir });
+                assert.equal(resD.status, 0, resD.stderr || resD.stdout);
+                const parsedRawD = JSON.parse(resD.stdout.trim()) as
+                    | Array<{ UrlHost: string; Port: number; Source: string }>
+                    | { UrlHost: string; Port: number; Source: string };
+                const parsedEpsD = Array.isArray(parsedRawD) ? parsedRawD : [parsedRawD];
+                assert.equal(
+                    parsedEpsD.some((e) => e.Port === 18795),
+                    false,
+                    "CLI --port owned by another PID must NOT be added as shutdown candidate when ::1 throws ObjectNotFound",
+                );
+                assert.deepEqual(
+                    { UrlHost: parsedEpsD[0]!.UrlHost, Port: parsedEpsD[0]!.Port, Source: parsedEpsD[0]!.Source },
+                    { UrlHost: "127.0.0.1", Port: 18796, Source: "config" },
+                );
+            } finally {
+                await oldSrv.close();
+                rmSync(outerTmp, { recursive: true, force: true });
+            }
+        });
+    }
+});

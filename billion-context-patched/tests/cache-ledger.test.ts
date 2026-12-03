@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCacheReport, type CacheSample, type FoldEvent, type CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
+import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
 import { METADATA_CANONICAL_SYS_FP } from "../src/fold-reconcile.ts";
 import type { Session } from "../src/session.ts";
 
@@ -834,4 +834,185 @@ test("canonicalSysFpForSettle is gated to the responses wire only (#2973)", () =
     empty.metadata[METADATA_CANONICAL_SYS_FP] = { fp: "", size: 0 };
     assert.equal(canonicalSysFpForSettle(empty, "responses"), undefined);
     assert.equal(canonicalSysFpForSettle(makeSession(), "responses"), undefined);
+});
+
+test("AC-R3-H3: detectBatchPruneCommits matrix across legacy/mixed entries, two-sample single consumption, and restart/reset recovery", () => {
+    const mkTrackedSession = (): Session => {
+        const s = makeSession();
+        s.stats = {
+            requests: 0,
+            totalCompressions: 0,
+            totalDecompressions: 0,
+            totalTokensSaved: 0,
+            lastInputTokens: 0,
+            contextTokens: 0,
+            cachedTokens: 0,
+            cacheSamples: 0,
+        } as unknown as Session["stats"];
+        return s;
+    };
+    const mkBody = (tag: string) => ({
+        contents: [
+            { role: "user", parts: [{ text: "stable prefix " + "a".repeat(200) }] },
+            { role: "model", parts: [{ text: `mid content ${tag} ` + "b".repeat(200) }] },
+            { role: "user", parts: [{ text: "tail question" }] },
+        ],
+    });
+    const settleWithBody = (s: Session, body: Record<string, unknown>, input: number, cached: number) => {
+        noteForwardedBody(s, JSON.stringify(body), 3, undefined, undefined, body);
+        settleUsageReport(s, { total: input, reportedCached: cached, output: 50, protocol: "google", upstream: "http://u" });
+    };
+
+    // 1. Sparse untouched session keeps batch-prune ledger keys absent; first-sample pre-existing commits only baseline.
+    {
+        const s0 = mkTrackedSession();
+        settleWithBody(s0, mkBody("v1"), 100_000, 95_000);
+        const led0 = getCacheLedger(s0);
+        assert.equal(led0.lastBatchPruneCommits, undefined, "untouched session keeps lastBatchPruneCommits absent");
+        assert.equal(led0.batchPruneThisSample, undefined);
+
+        const sFirst = mkTrackedSession();
+        sFirst.metadata.batchPrune = {
+            commits: 2,
+            committed: { m1: { kind: "dedup-read", savedTokens: 5_000, committedAtTurn: 1, committedAt: Date.now() } },
+        };
+        settleWithBody(sFirst, mkBody("v1"), 100_000, 10_000);
+        const ledFirst = getCacheLedger(sFirst);
+        assert.equal(ledFirst.lastBatchPruneCommits, 2, "first sample baselines pre-existing commit count");
+        assert.equal(ledFirst.batchPruneThisSample, undefined, "first sample (!prevLine) must never attribute batchPruneThisSample");
+    }
+
+    // 2. Cold lastBatchPruneCommits === undefined after prevLine: legacy / stale / mixed-fresh / empty-stub matrix.
+    const coldCases: Array<{
+        name: string;
+        buildBatchPrune: (prevAt: number) => Record<string, unknown>;
+        expectAttributed: boolean;
+    }> = [
+        {
+            name: "legacy-only entries without committedAt",
+            buildBatchPrune: () => ({
+                commits: 2,
+                committed: {
+                    old1: { kind: "dedup-read", savedTokens: 4_000, committedAtTurn: 2 },
+                },
+            }),
+            expectAttributed: false,
+        },
+        {
+            name: "mixed legacy (no committedAt) + stale timestamp (< prevLine.at)",
+            buildBatchPrune: (prevAt) => ({
+                commits: 2,
+                committed: {
+                    old1: { kind: "dedup-read", savedTokens: 4_000, committedAtTurn: 2 },
+                    old2: { kind: "dedup-read", savedTokens: 3_000, committedAtTurn: 3, committedAt: prevAt - 500 },
+                },
+            }),
+            expectAttributed: false,
+        },
+        {
+            name: "mixed legacy (no committedAt) + fresh timestamp (>= prevLine.at)",
+            buildBatchPrune: (prevAt) => ({
+                commits: 2,
+                committed: {
+                    old1: { kind: "dedup-read", savedTokens: 4_000, committedAtTurn: 2 },
+                    fresh1: { kind: "emergency-snip", savedTokens: 9_000, committedAtTurn: 5, committedAt: prevAt + 10 },
+                },
+            }),
+            expectAttributed: true,
+        },
+        {
+            name: "minimal synthetic stub { commits: 1, committed: {} }",
+            buildBatchPrune: () => ({ commits: 1, committed: {} }),
+            expectAttributed: true,
+        },
+    ];
+
+    for (const tc of coldCases) {
+        const s = mkTrackedSession();
+        settleWithBody(s, mkBody("base"), 100_000, 95_000);
+        const led = getCacheLedger(s);
+        const prevAt = led.lines[led.lines.length - 1]!.at;
+        s.metadata.batchPrune = tc.buildBatchPrune(prevAt);
+        delete led.lastBatchPruneCommits;
+        settleWithBody(s, mkBody("rewritten"), 100_000, 10_000);
+        const rep = buildSessionCacheReport(s);
+        if (tc.expectAttributed) {
+            assert.equal(rep.seam.batchPrune.count, 1, `${tc.name}: expected batch-prune attribution`);
+            assert.equal(rep.seam.suspects, 0, `${tc.name}: attributed break must not be flagged as suspect`);
+        } else {
+            assert.equal(rep.seam.batchPrune.count, 0, `${tc.name}: must baseline without masking unrelated seam`);
+            assert.equal(rep.seam.suspects, 1, `${tc.name}: unrelated mid-history rewrite must stay suspect`);
+        }
+    }
+
+    // 3. Two-sample single consumption: one commit attributes Sample 2 ONLY; Sample 3 with unchanged commits catches real seam.
+    const sLive = mkTrackedSession();
+    settleWithBody(sLive, mkBody("s1"), 100_000, 95_000);
+    const livePrevAt = getCacheLedger(sLive).lines[0]!.at;
+    sLive.metadata.batchPrune = {
+        commits: 1,
+        committed: {
+            c1: { kind: "emergency-snip", savedTokens: 12_000, committedAtTurn: 2, committedAt: livePrevAt + 10 },
+        },
+    };
+    settleWithBody(sLive, mkBody("s2-pruned"), 100_000, 10_000);
+    let repLive = buildSessionCacheReport(sLive);
+    assert.equal(repLive.seam.batchPrune.count, 1, "Sample 2 consumes the 0->1 batch-prune commit");
+    assert.equal(repLive.seam.suspects, 0);
+
+    // Sample 3: commits stays at 1 (no new prune) while mid-history changes again -> must NOT reuse Sample 2's credit!
+    settleWithBody(sLive, mkBody("s3-unexplained-break"), 100_000, 10_000);
+    repLive = buildSessionCacheReport(sLive);
+    assert.equal(repLive.seam.batchPrune.count, 1, "Sample 3 with delta=0 must NOT consume prior commit a second time");
+    assert.equal(repLive.seam.suspects, 1, "Sample 3 unrelated mid-history break must be caught as seam suspect");
+    assert.equal(getCacheLedger(sLive).batchPruneThisSample, undefined, "batchPruneThisSample must be cleared when delta=0");
+
+    // 4. Restart / reload recovery (persisted metadata hydrated into fresh process session with different lastBoot) + post-reset recovery.
+    const reloaded = mkTrackedSession();
+    reloaded.metadata = structuredClone(sLive.metadata);
+    const reloadedLed = getCacheLedger(reloaded);
+    assert.equal(reloadedLed.lastBatchPruneCommits, 1, "reloaded ledger retains persisted high-water mark");
+    // Emulate proxy restart (different BOOT_ID than persisted lastBoot)
+    (reloadedLed as unknown as { lastBoot?: string }).lastBoot = "previous-process-boot-id";
+
+    // Sample R1: first sample after restart (rs=1); commits still 1 -> stays baselined at 1, updates lastBoot
+    settleWithBody(reloaded, mkBody("r1-after-restart"), 100_000, 95_000);
+    assert.equal(getCacheLedger(reloaded).lastBatchPruneCommits, 1);
+    assert.equal(getCacheLedger(reloaded).batchPruneThisSample, undefined);
+
+    // Sample R2: still commits=1, unrelated mid-history rewrite -> flagged as suspect (not masked by pre-restart commit)
+    settleWithBody(reloaded, mkBody("r2-unrelated-seam"), 100_000, 10_000);
+    let repReloaded = buildSessionCacheReport(reloaded);
+    assert.equal(repReloaded.seam.batchPrune.count, 1, "post-restart unchanged commits must not mask unrelated seam");
+    assert.equal(repReloaded.seam.suspects, 2, "post-restart unrelated mid-history break must increment suspects");
+
+    // Sample R3: new post-restart commit bumps 1 -> 2 -> attributed cleanly
+    reloaded.metadata.batchPrune = {
+        commits: 2,
+        committed: {
+            c1: { kind: "emergency-snip", savedTokens: 12_000, committedAtTurn: 2, committedAt: livePrevAt + 10 },
+            c2: { kind: "dedup-read", savedTokens: 8_000, committedAtTurn: 6, committedAt: Date.now() },
+        },
+    };
+    settleWithBody(reloaded, mkBody("r3-post-restart-prune"), 100_000, 10_000);
+    repReloaded = buildSessionCacheReport(reloaded);
+    assert.equal(repReloaded.seam.batchPrune.count, 2, "post-restart commit delta 1->2 must attribute cleanly");
+    assert.equal(repReloaded.seam.suspects, 2, "attributed post-restart prune must not increment suspects");
+
+    // Sample R4 & R5: after rebase/reset clears batchPrune (commits drops 2 -> 0), a fresh generation commit (0 -> 1) attributes again
+    delete reloaded.metadata.batchPrune;
+    settleWithBody(reloaded, mkBody("r4-post-reset-warm"), 100_000, 95_000);
+    assert.equal(getCacheLedger(reloaded).lastBatchPruneCommits, 0, "resetting batchPrune re-anchors high-water to 0");
+    assert.equal(getCacheLedger(reloaded).batchPruneThisSample, undefined);
+
+    reloaded.metadata.batchPrune = {
+        commits: 1,
+        committed: {
+            g2_1: { kind: "emergency-snip", savedTokens: 10_000, committedAtTurn: 1, committedAt: Date.now() },
+        },
+    };
+    settleWithBody(reloaded, mkBody("r5-new-gen-prune"), 100_000, 10_000);
+    repReloaded = buildSessionCacheReport(reloaded);
+    assert.equal(repReloaded.seam.batchPrune.count, 3, "new-generation commit 0->1 after reset must attribute cleanly");
+    assert.equal(repReloaded.seam.suspects, 2);
 });

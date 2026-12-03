@@ -39,9 +39,17 @@ import {
     extractAntigravityTaskMessage,
     stripAntigravityTitleEnvelope,
 } from "../src/session-title.ts";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { UnifiedStore, sha256Hex, verifySqliteBackupQuickCheck, type StorageCompactResult } from "../src/storage/store.ts";
 import { runStorageBackupCommand } from "../src/storage-backup-repair.ts";
 import { renderPage } from "../src/web/page.ts";
+import {
+    _resetDiskCacheForTest,
+    buildOverview,
+    buildSessionDetail,
+    buildSessionList,
+    buildSessionTree,
+} from "../src/web/sessions-data.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // Pin pure-SQLite storage mode explicitly so tests/preload-storage-baseline.mjs
@@ -2122,4 +2130,165 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
         messages.some((m) => m.includes("重启") && m.includes("forkAdoption")),
         `expected restart-required toast containing "重启" and changed keys, got ${JSON.stringify(messages)}`,
     );
+});
+
+test("AC-R3-S1: node:sqlite driver.open tracks real isOpen state and compactStorageAsync aborts cleanly on close() without shouldAbort", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-r3-s1-open-"));
+    try {
+        // 1. Direct driver.open verification against real built-in node:sqlite DatabaseSync
+        const rawDbPath = path.join(dir, "driver-check.db");
+        const opened = openSqliteDatabase(rawDbPath);
+        assert.strictEqual(opened.db.open, true, "driver.open must be boolean true while DatabaseSync is open");
+        opened.db.close();
+        assert.strictEqual(opened.db.open, false, "driver.open must turn boolean false immediately after close()");
+
+        // 2. compactStorageAsync WITHOUT shouldAbort: close() mid-compaction must abort cleanly without ERR_INVALID_STATE
+        const dbPath = path.join(dir, "index.db");
+        const u = UnifiedStore.open(dbPath);
+        const internalDb = (u as unknown as { db: typeof opened.db }).db;
+        const ins = internalDb.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 0, 'sha256', ?)");
+        internalDb.transaction(() => {
+            for (let i = 0; i < 1600; i++) {
+                const buf = Buffer.from(`zero-ref-payload-${i}-${"x".repeat(64)}`, "utf8");
+                ins.run(`zhash-${i}`, buf.byteLength, buf);
+            }
+        });
+
+        let result: StorageCompactResult;
+        try {
+            // Schedule close() after the first batch yield (compactStorageAsync yields via setImmediate between batches).
+            const compactPromise = u.compactStorageAsync({ batchSize: 100, vacuum: "full" });
+            setImmediate(() => {
+                u.close();
+            });
+            result = await compactPromise;
+        } finally {
+            if (internalDb.open) u.close();
+        }
+        assert.strictEqual(internalDb.open, false, "store db must report open === false after close()");
+        assert.equal(result.aborted, true, `compactStorageAsync must abort cleanly when closed without shouldAbort: ${JSON.stringify(result)}`);
+        assert.equal(result.vacuumed, "none", "aborted compaction must skip VACUUM");
+    } finally {
+        rmrf(dir);
+    }
+});
+
+test("AC-R3-S1: corrupt payload_json, stats_json, and metadata_json degrade cleanly across list, overview, detail, and tree read paths", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-r3-s1-corrupt-read-"));
+    const prevDir = process.env.BILI_SESSIONS_DIR;
+    try {
+        process.env.BILI_SESSIONS_DIR = dir;
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        _resetDiskCacheForTest();
+
+        const dbPath = path.join(dir, "index.db");
+        const u = UnifiedStore.open(dbPath);
+        u.close();
+
+        const raw = new DatabaseSync(dbPath);
+        try {
+            const okSummaryText = JSON.stringify({ messages: [{ id: "m1", role: "user", contentType: "text", text: "hello" }] });
+            const okSummary = Buffer.from(okSummaryText, "utf8");
+            const okSummaryHash = sha256Hex(okSummaryText);
+            const okMsg = Buffer.from(JSON.stringify({ id: "m1", role: "user", contentType: "text", text: "hello" }), "utf8");
+            const okMsgHash = sha256Hex(okMsg.toString("utf8"));
+            const insContent = raw.prepare("INSERT OR IGNORE INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)");
+            insContent.run(okSummaryHash, okSummary.byteLength, okSummary);
+            insContent.run(okMsgHash, okMsg.byteLength, okMsg);
+
+            const insSess = raw.prepare(
+                `INSERT INTO sessions (session_id, title, created_at, updated_at, next_block_id, next_run_id, meta_json, stats_json, metadata_json, kstate_json, tail_json)
+                 VALUES (?, ?, 1000, 2000, 2, 1, '{}', ?, ?, '{}', '{}')`,
+            );
+            const insBlk = raw.prepare(
+                `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes)
+                 VALUES ('b1', ?, 0, 0, 0, 1, 1, 1, ?, NULL, NULL, 1, 1500, 'cov', ?, ?)`,
+            );
+
+            // Healthy sibling session
+            insSess.run("healthy-s1", "Healthy Session", JSON.stringify({ requests: 4, inputTokens: 1200, cachedTokens: 600, tokensSaved: 300 }), JSON.stringify({}));
+            insBlk.run(
+                "healthy-s1",
+                okSummaryHash,
+                JSON.stringify({
+                    blockId: "b1",
+                    tier: 1,
+                    topic: "Healthy Topic",
+                    summary: "Healthy block summary",
+                    active: true,
+                    startRef: "m00001",
+                    endRef: "m00001",
+                    directBlockIds: [],
+                    originalTokens: 500,
+                    compressedTokens: 100,
+                }),
+                okSummary,
+            );
+            raw.prepare(
+                `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash)
+                 VALUES ('healthy-s1', 0, 'm1', 'm00001', 1, 'user', 'message', ?)`,
+            ).run(okMsgHash);
+
+            // Syntactically corrupted sessions across stats_json, metadata_json, and blocks.payload_json
+            const corruptRows: Array<[string, string | null, string, string, string]> = [
+                ["corrupt-empty", null, "", "", ""],
+                ["corrupt-trunc", null, '{"requests":1', '{"k":"trunc', '{"topic":"trunc'],
+                ["corrupt-syntax", "Corrupt Stats Title", "{bad-stats", "{bad-meta", "{bad-payload"],
+                ["corrupt-block-only", "Bad Payload Only", '{"requests":2}', "{}", "{not-json"],
+            ];
+            for (const [id, title, statsJson, metadataJson, payloadJson] of corruptRows) {
+                insSess.run(id, title, statsJson, metadataJson);
+                insBlk.run(id, okSummaryHash, payloadJson, okSummary);
+            }
+        } finally {
+            raw.close();
+        }
+
+        const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        try {
+            _setStoreForTest(store);
+            _resetDiskCacheForTest();
+
+            // 1. Session list must succeed without throwing and keep healthy + degraded rows readable
+            const list = await buildSessionList();
+            assert.equal(list.length, 5, `expected all 5 sessions in list without throwing, got ${list.length}`);
+            const healthyRow = list.find((s) => s.id === "healthy-s1");
+            assert.ok(healthyRow, "healthy sibling session must remain intact in list");
+            assert.equal(healthyRow!.requests, 4);
+
+            // 2. Overview must aggregate without throwing
+            const overview = await buildOverview();
+            assert.equal(overview.sessions, 5, "overview must include all sessions without throwing");
+            assert.ok(overview.requests >= 4, "overview must preserve healthy session request totals");
+
+            // 3. Detail read path: healthy returns full detail; corrupted rows degrade cleanly without throwing
+            const healthyDetail = await buildSessionDetail("healthy-s1");
+            assert.ok(healthyDetail, "healthy session detail must load");
+            assert.equal(healthyDetail!.id, "healthy-s1");
+            for (const badId of ["corrupt-empty", "corrupt-trunc", "corrupt-syntax", "corrupt-block-only"]) {
+                const detail = await buildSessionDetail(badId);
+                assert.equal(detail, null, `corrupted session ${badId} detail must degrade cleanly to null without throwing`);
+            }
+
+            // 4. Tree read path: healthy returns tree; corrupted rows degrade cleanly without throwing
+            const healthyTree = await buildSessionTree("healthy-s1");
+            assert.ok(healthyTree, "healthy session tree must load");
+            assert.equal(healthyTree!.blocks.length, 1);
+            assert.equal(healthyTree!.blocks[0]!.blockId, "b1");
+            for (const badId of ["corrupt-empty", "corrupt-trunc", "corrupt-syntax", "corrupt-block-only"]) {
+                const tree = await buildSessionTree(badId);
+                assert.equal(tree, null, `corrupted session ${badId} tree must degrade cleanly to null without throwing`);
+            }
+        } finally {
+            store.closeQuietly();
+        }
+    } finally {
+        _resetStoreForTest();
+        _resetSessionsForTest();
+        _resetDiskCacheForTest();
+        if (prevDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevDir;
+        rmrf(dir);
+    }
 });

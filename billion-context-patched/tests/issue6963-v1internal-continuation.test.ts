@@ -1023,3 +1023,228 @@ test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy
         upstream.close();
     }
 });
+
+test("AC-R3-P4: three-stage continuation (Leg 1 id-less proxy tool ok -> MAX_TOKENS -> Leg 2 id-less failed compress) never drops Leg 1 frames", async () => {
+    const conv3 = "7a1d8f40-6963-4000-8000-000000000033";
+    const calls: Call[] = [];
+    let reqIdx = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            calls.push({ path: req.url ?? "", raw: Buffer.concat(chunks).toString("utf8") });
+            reqIdx += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (reqIdx === 1) {
+                // Leg 1 Round 1: id-less proxy tool acp_status succeeds -> pushes acp_loop_r1_asst_tc_noid_0 & acp_loop_r1_tool_noid_0
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: { name: "acp_status", args: {} },
+                                thoughtSignature: "sig-leg1-noid-preserved",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 15, totalTokenCount: 165 },
+                })));
+                res.end();
+                return;
+            }
+            if (reqIdx === 2) {
+                // Leg 1 Round 2: returns MAX_TOKENS so Antigravity starts continuation Leg 2
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "Leg 1 partial output..." }] },
+                        finishReason: "MAX_TOKENS",
+                    }],
+                    usageMetadata: { promptTokenCount: 220, candidatesTokenCount: 40, totalTokenCount: 260 },
+                })));
+                res.end();
+                return;
+            }
+            if (reqIdx === 3) {
+                // Leg 2 Round 1: id-less proxy tool compress FAILS (bogus refs) -> triggers failedMutating drop + recovery receipt
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    name: "compress",
+                                    args: { content: "m99998\u2013m99999 Bogus\nSummary of nonexistent refs." },
+                                },
+                                thoughtSignature: "sig-leg2-failed-noid",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 230, candidatesTokenCount: 25, totalTokenCount: 255 },
+                })));
+                res.end();
+                return;
+            }
+            // Leg 2 Round 2: model continues cleanly after receiving recovery receipt
+            res.write(sse(envelope({
+                candidates: [{
+                    index: 0,
+                    content: { role: "model", parts: [{ text: "leg2-recovered-with-leg1-intact" }] },
+                    finishReason: "STOP",
+                }],
+                usageMetadata: { promptTokenCount: 260, candidatesTokenCount: 20, totalTokenCount: 280 },
+            })));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+        const leg1 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv3, tools: true, requestId: `agent/${conv3}/1` }),
+        );
+        assert.equal(leg1.status, 200);
+        assert.equal(calls.length, 2, "Leg 1 must execute Round 1 (acp_status) + Round 2 (MAX_TOKENS)");
+
+        const leg2 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({
+                convId: conv3,
+                tools: true,
+                maxOutputTokens: 8192,
+                requestId: `agent/${conv3}/2`,
+                token: { location: "generationConfig", value: "tok-3stage-noid" },
+            }),
+        );
+        assert.equal(leg2.status, 200);
+        assert.equal(calls.length, 4, "Leg 1 (2 rounds) + Leg 2 (failed id-less compress + recovery retry)");
+        assert.match(leg2.text, /leg2-recovered-with-leg1-intact/);
+
+        // Inspect Leg 2 Round 2 outbound body: Leg 1's id-less acp_status call + result MUST survive intact,
+        // while Leg 2's failed compress tool call MUST be stripped.
+        const leg2R2Inner = (JSON.parse(calls[3]!.raw) as Record<string, unknown>).request as {
+            contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+        };
+        const allParts = leg2R2Inner.contents.flatMap((c) => c.parts ?? []);
+        const leg1StatusCall = allParts.find(
+            (p) => (p.functionCall as { name?: string } | undefined)?.name === "acp_status" && p.thoughtSignature === "sig-leg1-noid-preserved",
+        );
+        const leg1StatusResp = allParts.find(
+            (p) => (p.functionResponse as { name?: string } | undefined)?.name === "acp_status",
+        );
+        assert.ok(leg1StatusCall, "Leg 1 committed id-less acp_status functionCall must NOT be dropped by Leg 2 failedMutating cleanup");
+        assert.ok(leg1StatusResp, "Leg 1 committed id-less acp_status functionResponse must NOT be dropped by Leg 2 failedMutating cleanup");
+
+        const leakedFailedCompressCall = allParts.find(
+            (p) => (p.functionCall as { name?: string } | undefined)?.name === "compress" && p.thoughtSignature === "sig-leg2-failed-noid",
+        );
+        assert.equal(leakedFailedCompressCall, undefined, "Leg 2's own failed compress tool-call frame must still be stripped before retry");
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
+
+test("AC-R3-P4: pipeGoogleWithTagStrip flushes buffered trailing '<' before STOP frame without emitting text after STOP", async () => {
+    let scenario = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            scenario += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (scenario === 1) {
+                // Single terminal frame carrying trailing "<" + finishReason: "STOP"
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "result <" }] },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else if (scenario === 2) {
+                // Cross-frame: frame 1 buffers trailing "<", frame 2 is pure STOP metadata with no text parts
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "prefix <" }] },
+                    }],
+                })));
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, totalTokenCount: 25 },
+                })));
+            } else {
+                // Echoed <acp> tag + trailing "<" on the STOP frame
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: 'clean <acp tokens="1" type="text">m00001</acp><' }] },
+                        finishReason: "STOP",
+                    }],
+                })));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    // injectTool: false routes through pipeGoogleWithTagStrip directly
+    const proxy = await startProxy(upstreamPort, { injectTool: false });
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const assertNoTextAfterStop = (sseText: string, expectedText: string, label: string) => {
+        const frames = ssePayloads(sseText) as Array<{
+            response?: { candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string }> } }> };
+        }>;
+        let stopIndex = -1;
+        let combined = "";
+        for (let i = 0; i < frames.length; i++) {
+            const cand = frames[i]?.response?.candidates?.[0];
+            const text = (cand?.content?.parts ?? []).map((p) => p.text ?? "").join("");
+            if (stopIndex >= 0) {
+                assert.equal(text, "", `${label}: no text frame may follow finishReason=STOP (saw ${JSON.stringify(text)} at frame ${i})`);
+            }
+            combined += text;
+            if (cand?.finishReason === "STOP") stopIndex = i;
+        }
+        assert.ok(stopIndex >= 0, `${label}: expected a STOP frame`);
+        assert.equal(combined, expectedText, `${label}: visible text must preserve exact order and trailing '<'`);
+    };
+
+    try {
+        const r1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request({ convId: "7a1d8f40-6963-4000-8000-000000000041" }));
+        assert.equal(r1.status, 200);
+        assertNoTextAfterStop(r1.text, "result <", "same-frame trailing '<' + STOP");
+
+        const r2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request({ convId: "7a1d8f40-6963-4000-8000-000000000042" }));
+        assert.equal(r2.status, 200);
+        assertNoTextAfterStop(r2.text, "prefix <", "cross-frame buffered '<' before metadata-only STOP");
+
+        const r3 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request({ convId: "7a1d8f40-6963-4000-8000-000000000043" }));
+        assert.equal(r3.status, 200);
+        assertNoTextAfterStop(r3.text, "clean <", "echoed <acp> stripped + trailing '<' flushed before STOP");
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});

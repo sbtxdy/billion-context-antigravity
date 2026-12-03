@@ -398,7 +398,7 @@ test("AC-R2-5: v1internal checkpoint pixel-bills PNG/JPEG screenshots verbatim a
             assert.ok(lastParts.some((p) => (p.inlineData as { data?: string } | undefined)?.data === tailPngB64), "tail PNG preserved through truncation + reGuard");
         }
 
-        // Matrix 4: over-window text + anchor carrying 48KB PNG (> bytes budget, < pixel window) -> reGuard passes under pixel billing (NOT false 413).
+        // Matrix 4: over-window text + anchor carrying 48KB PNG (> bytes budget, < pixel window) -> preserves recent tail (>2 entries) under pixel billing instead of stripping to [anchor].
         {
             const idxBefore = calls.length;
             const anchorImgContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
@@ -410,7 +410,12 @@ test("AC-R2-5: v1internal checkpoint pixel-bills PNG/JPEG screenshots verbatim a
             assert.equal(calls.length, idxBefore + 1);
             const inner = (JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>).request as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
             assert.ok(inner.contents.length < anchorImgContents.length);
+            assert.ok(inner.contents.length > 2, `Matrix 4 must retain recent tail entries alongside anchor PNG, got length=${inner.contents.length}`);
             assert.ok(inner.contents[0]!.parts.some((p) => (p.inlineData as { data?: string } | undefined)?.data === pngB64), "anchor PNG preserved");
+            assert.ok(
+                inner.contents[inner.contents.length - 1]!.parts.some((p) => typeof p.text === "string" && p.text.startsWith("TURN-27 ")),
+                "Matrix 4 must retain most recent tail turn",
+            );
         }
     } finally {
         proxy.close();
@@ -468,4 +473,178 @@ test("AC-R2-5: restoreOutputBudget uses modelHint for model-less Google/v1intern
         "gemini-4-argon-high",
     );
     assert.equal(sess.metadata.outputBudgetDegraded, undefined, "matching modelHint clears degraded marker on recovery");
+});
+
+test("AC-R3-P2: truncateV1ContentsForBudget pixel-bills 4.5MB screenshot anchor, fileData data URLs, and nested function_response parts", () => {
+    const hugePngB64 = makeLargeValidPngBase64(1920, 1080, 4_500_000); // ~6MB b64 (~1.5M bytes-tok, only 1105 pixel-tok)
+    const midPngB64 = makeLargeValidPngBase64(1024, 768, 80_000); // ~106K b64 (~26.7K bytes-tok, 765 pixel-tok)
+
+    // 1. 4.5MB anchor PNG + over-window text under pixels/auto vs bytes/cap
+    const contents45MB: Array<Record<string, unknown>> = [
+        { role: "user", parts: [{ text: "ANCHOR-4.5MB-PNG" }, { inlineData: { mimeType: "image/png", data: hugePngB64 } }] },
+        ...bigContents(28, 2_000).slice(1),
+    ];
+    const pixRes = truncateV1ContentsForBudget(contents45MB, 9_500, { model: MODEL, imageBilling: "pixels" });
+    assert.equal(pixRes.truncated, true);
+    assert.equal(pixRes.fits, true, "4.5MB screenshot anchor must fit under pixel billing");
+    assert.ok(pixRes.contents.length > 2, `must retain recent tail alongside 4.5MB screenshot anchor, got ${pixRes.contents.length}`);
+    assert.ok((pixRes.contents[pixRes.contents.length - 1]!.parts as Array<{ text?: string }>)[0]?.text?.startsWith("TURN-27 "));
+
+    const autoRes = truncateV1ContentsForBudget(contents45MB, 9_500, { model: MODEL, imageBilling: "auto" });
+    assert.equal(autoRes.fits, true, "auto imageBilling must resolve to pixels");
+    assert.ok(autoRes.contents.length > 2);
+
+    const bytesRes = truncateV1ContentsForBudget(contents45MB, 9_500, { model: MODEL, imageBilling: "bytes" });
+    assert.equal(bytesRes.truncated, true);
+    assert.equal(bytesRes.fits, false, "bytes billing must report fits=false for 4.5MB anchor");
+    assert.equal(bytesRes.contents.length, 1);
+
+    const cappedBytesRes = truncateV1ContentsForBudget(contents45MB, 9_500, { model: MODEL, imageBilling: "bytes", imageTokenCap: 500 });
+    assert.equal(cappedBytesRes.fits, true, "imageTokenCap must cap per-image cost in bytes mode");
+    assert.ok(cappedBytesRes.contents.length > 2);
+
+    // 2. fileData data: URL under pixels billing must not double-charge base64 URI as text
+    const fileDataContents: Array<Record<string, unknown>> = [
+        { role: "user", parts: [{ text: "ANCHOR-DATA-URI" }, { fileData: { mimeType: "image/png", fileUri: `data:image/png;base64,${midPngB64}` } }] },
+        ...bigContents(28, 2_000).slice(1),
+    ];
+    const fileDataPix = truncateV1ContentsForBudget(fileDataContents, 9_500, { model: MODEL, imageBilling: "pixels" });
+    assert.equal(fileDataPix.fits, true, "fileData base64 data URI must use pixel cost rather than raw URI char count");
+    assert.ok(fileDataPix.contents.length > 2);
+
+    // 3. snake_case function_response + camelCase functionResponse nested image parts
+    const snakeFrContents: Array<Record<string, unknown>> = [
+        { role: "user", parts: [{ text: "ANCHOR-TASK" }] },
+        ...bigContents(24, 2_000).slice(1),
+        { role: "model", parts: [{ function_call: { id: "c_img", name: "take_screenshot", args: {} } }] },
+        {
+            role: "user",
+            parts: [{
+                function_response: {
+                    id: "c_img",
+                    name: "take_screenshot",
+                    response: { ok: true },
+                    parts: [{ inline_data: { mime_type: "image/png", data: midPngB64 } }],
+                },
+            }],
+        },
+    ];
+    const snakeFrPix = truncateV1ContentsForBudget(snakeFrContents, 9_500, { model: MODEL, imageBilling: "pixels" });
+    assert.equal(snakeFrPix.fits, true);
+    assert.ok(snakeFrPix.contents.length > 2, "pixel-billed snake_case function_response nested image must fit in retained tail");
+    const lastSnakeParts = snakeFrPix.contents[snakeFrPix.contents.length - 1]!.parts as Array<Record<string, unknown>>;
+    assert.ok(lastSnakeParts.some((p) => p.function_response !== undefined), "tail snake_case function_response with nested image preserved");
+
+    const snakeFrBytes = truncateV1ContentsForBudget(snakeFrContents, 9_500, { model: MODEL, imageBilling: "bytes" });
+    const lastSnakeBytesParts = snakeFrBytes.contents[snakeFrBytes.contents.length - 1]!.parts as Array<Record<string, unknown>>;
+    assert.ok(!lastSnakeBytesParts.some((p) => p.function_response !== undefined), "bytes-billed 80KB nested function_response exceeds 9500 budget and must be dropped");
+});
+
+test("AC-R3-P2: v1internal checkpoint e2e preserves tail for 4.5MB anchor PNG, nested functionResponse image, and returns local 413 when fits=false", async () => {
+    const hugePngB64 = makeLargeValidPngBase64(1920, 1080, 4_500_000);
+    const tailNestedPngB64 = makeLargeValidPngBase64(1024, 768, 48_000);
+
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    // Second proxy explicitly configured with imageBilling: "bytes" to trigger fits: false on large anchor PNG.
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const bytesProxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: {
+            [`http://127.0.0.1:${upstreamPort}`]: {
+                imageBilling: "bytes",
+                models: { [MODEL]: { context: 10_000 } },
+            },
+        },
+        modelContextLimit: 10_000,
+        kernelConfig: defaultConfig(10_000),
+        compress: { injectTool: true, injectNudge: true },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await once(bytesProxy, "listening");
+    const bytesProxyPort = (bytesProxy.address() as { port: number }).port;
+
+    try {
+        // 1. 4.5MB anchor PNG + over-window text -> 200 with anchor + retained tail (>2)
+        {
+            const idxBefore = calls.length;
+            const reqContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                { role: "user", parts: [{ text: "ANCHOR-4.5MB-E2E" }, { inlineData: { mimeType: "image/png", data: hugePngB64 } }] },
+                ...bigContents(28, 2_000).slice(1),
+            ];
+            const res = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(reqContents));
+            assert.equal(res.status, 200, `4.5MB screenshot checkpoint must truncate and forward, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.equal(calls.length, idxBefore + 1);
+            const inner = (JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>).request as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+            assert.ok(inner.contents.length > 2, `4.5MB anchor PNG checkpoint must keep recent tail (>2), got ${inner.contents.length}`);
+            assert.ok(inner.contents[0]!.parts.some((p) => (p.inlineData as { data?: string } | undefined)?.data === hugePngB64));
+            assert.ok(inner.contents[inner.contents.length - 1]!.parts.some((p) => typeof p.text === "string" && p.text.startsWith("TURN-27 ")));
+        }
+
+        // 2. functionResponse nested screenshot in recent tail + over-window text -> 200 with tail preserved
+        {
+            const idxBefore = calls.length;
+            const nestedContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                ...bigContents(26, 2_000),
+                { role: "model", parts: [{ functionCall: { id: "c_nested", name: "capture_screen", args: {} } }] },
+                {
+                    role: "user",
+                    parts: [{
+                        functionResponse: {
+                            id: "c_nested",
+                            name: "capture_screen",
+                            response: { ok: true },
+                            parts: [{ inlineData: { mimeType: "image/png", data: tailNestedPngB64 } }],
+                        },
+                    }],
+                },
+            ];
+            const res = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(nestedContents));
+            assert.equal(res.status, 200, `nested functionResponse image checkpoint must succeed, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.equal(calls.length, idxBefore + 1);
+            const inner = (JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>).request as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+            assert.ok(inner.contents.length > 2, `must retain anchor + tail pair, got ${inner.contents.length}`);
+            const lastFr = inner.contents[inner.contents.length - 1]!.parts[0]?.functionResponse as { parts?: Array<{ inlineData?: { data?: string } }> } | undefined;
+            assert.equal(lastFr?.parts?.[0]?.inlineData?.data, tailNestedPngB64, "nested functionResponse screenshot preserved");
+        }
+
+        // 3. fits=false (bytes-billed 48KB anchor PNG exceeding 10K window) -> MUST reject locally with 413, zero upstream forward
+        {
+            const idxBefore = calls.length;
+            const unshrinkableBytesImg: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                { role: "user", parts: [{ text: "UNSHRINKABLE-BYTES-PNG" }, { inlineData: { mimeType: "image/png", data: tailNestedPngB64 } }] },
+                ...bigContents(28, 2_000).slice(1),
+            ];
+            const res = await drive(bytesProxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(unshrinkableBytesImg));
+            assert.equal(res.status, 413, `fits=false must return local 413, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.match(res.text, /v1internal_side_request_payload_too_large/);
+            assert.equal(calls.length, idxBefore, "fits=false must NEVER forward to upstream");
+        }
+    } finally {
+        proxy.close();
+        bytesProxy.close();
+        upstream.close();
+    }
 });

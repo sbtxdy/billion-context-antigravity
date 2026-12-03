@@ -788,3 +788,99 @@ test("Review regressions: ingestClean preserves [ACP absorb], inline-summary sta
     const vPrefix = judgeInboundOutbound(entryStrict, exitBadPrefix, { sanctionedAbsorbedResultIds: new Set(["r_s"]) });
     assert.equal(vPrefix.ok, false, "sanctionedAbsorbedResultIds must reject when text lacks ABSORBED_SUMMARY_PREFIX");
 });
+
+test("AC-R3-K2: host processTurn + executeAbsorb matrix across mediaOnly true/false, short-text screenshot, plain text, and CCR placeholder with inline screenshot", () => {
+    const core = createCore();
+    const bigDom = "<div>snapshot line content</div>\n".repeat(450);
+    const pngB64 = "A".repeat(8000);
+
+    const buildMsgs = (): BiliMessage[] => [
+        { id: "u1", role: "user", contentType: "text", text: "audit page and logs" },
+        { id: "c-small", role: "assistant", contentType: "tool-call", toolName: "echo", toolCallId: "call_small", text: "{}" },
+        { id: "r-small", role: "tool", contentType: "tool-result", toolName: "echo", toolCallId: "call_small", text: "ok" },
+        { id: "c-big", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "call_big", text: "{}" },
+        { id: "r-big", role: "tool", contentType: "tool-result", toolName: "read_file", toolCallId: "call_big", text: BIG_TEXT },
+        { id: "c-shot", role: "assistant", contentType: "tool-call", toolName: "screenshot", toolCallId: "call_shot", text: "{}" },
+        {
+            id: "r-shot",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "screenshot",
+            toolCallId: "call_shot",
+            text: "Showing shot.png",
+            rawGoogleParts: [{
+                functionResponse: {
+                    id: "call_shot",
+                    name: "screenshot",
+                    response: { output: "Showing shot.png" },
+                    parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }],
+                },
+            }],
+        },
+        { id: "c-ccr-img", role: "assistant", contentType: "tool-call", toolName: "browser_snapshot", toolCallId: "call_ccr_img", text: "{}" },
+        {
+            id: "r-ccr-img",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "browser_snapshot",
+            toolCallId: "call_ccr_img",
+            text: bigDom,
+            rawGoogleParts: [{
+                functionResponse: {
+                    id: "call_ccr_img",
+                    name: "browser_snapshot",
+                    response: { output: bigDom },
+                    parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }],
+                },
+            }],
+        },
+        { id: "u2", role: "user", contentType: "text", text: "continue" },
+    ];
+
+    for (const mediaOnly of [true, false]) {
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: true, minToolTokens: 1000, excludeTools: ["read_file"] },
+            absorb: { enabled: true, mediaOnly, minToolTokens: 2000 },
+        });
+        const t1 = core.processTurn({
+            messages: buildMsgs(),
+            state: createInitialState(),
+            config: cfg,
+            tokenCount: 50_000,
+            absorbViewMode: "inline-summary",
+        });
+        const hasPrompt = (id: string) => t1.messages.find((m) => m.id === id)!.text!.includes(ABSORB_PROMPT_MARKER);
+
+        assert.equal(hasPrompt("r-small"), false, `mediaOnly=${mediaOnly}: small plain text unmarked`);
+        assert.equal(hasPrompt("r-big"), !mediaOnly, `mediaOnly=${mediaOnly}: large plain text marked iff !mediaOnly`);
+        assert.equal(hasPrompt("r-shot"), true, `mediaOnly=${mediaOnly}: short-text screenshot always marked`);
+        assert.equal(hasPrompt("r-ccr-img"), true, `mediaOnly=${mediaOnly}: CCR-stored output with inline screenshot always marked`);
+
+        // Execute absorb on the CCR-stored + inline-screenshot message through host executeAbsorb
+        const session = makeSession();
+        session.state = t1.state;
+        const ccrImgRef = session.state.messageRefs.byRaw["r-ccr-img"]!;
+        const absRes = executeAbsorb(
+            { ref: ccrImgRef, summary: "Snapshot shows clean layout with login button." },
+            `abs_ccr_${String(mediaOnly)}`,
+            cfg.absorb!,
+            { config: cfg, messages: t1.messages, session, viewMode: "inline-summary" },
+        );
+        assert.match(absRes.text, /^absorbed m\d+/);
+
+        const t2 = core.processTurn({
+            messages: buildMsgs(),
+            state: session.state,
+            config: cfg,
+            tokenCount: 50_000,
+            contentStore: t1.contentStore,
+            absorbViewMode: "inline-summary",
+        });
+        const rCcrAfter = t2.messages.find((m) => m.id === "r-ccr-img") as BiliMessage;
+        assert.ok(rCcrAfter.text!.includes(`${ABSORBED_SUMMARY_PREFIX} ${ccrImgRef}]`), `expected absorbed summary prefix in: ${rCcrAfter.text}`);
+        assert.ok(rCcrAfter.text!.includes("login button"), "distilled visual summary retained");
+        assert.ok(rCcrAfter.text!.includes(`acp_retrieve("${ccrImgRef}")`), "CCR retrieve handle retained alongside absorbed summary");
+        const firstPart = (rCcrAfter.rawGoogleParts as Array<{ functionResponse?: { parts?: unknown[] } }> | undefined)?.[0];
+        assert.equal(firstPart?.functionResponse?.parts, undefined, "inline screenshot stripped on Turn 2");
+    }
+});

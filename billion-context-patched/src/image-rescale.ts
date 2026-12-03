@@ -32,7 +32,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { decodeImageDims } from "./image-tokens.js";
-import { parseImageRef } from "./image-restore.js";
+import { parseImageRef, resolveGoogleInlineImageMime } from "./image-restore.js";
 import { imageRescaleEnabled, imageRescaleMaxDim } from "./knobs.js";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -427,7 +427,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
     return undefined;
 }
 
-function googleInlineData(part: Part): { key: "inlineData" | "inline_data"; inline: Part; mimeType: string; explicitMime?: string; data: string } | undefined {
+function googleInlineData(part: Part): { key: "inlineData" | "inline_data"; inline: Part; explicitMime?: string; data: string } | undefined {
     for (const key of ["inlineData", "inline_data"] as const) {
         const inline = asPart(part[key]);
         if (inline && typeof inline.data === "string") {
@@ -436,7 +436,7 @@ function googleInlineData(part: Part): { key: "inlineData" | "inline_data"; inli
                 : typeof inline.mime_type === "string"
                     ? inline.mime_type
                     : undefined;
-            return { key, inline, mimeType: explicitMime ?? "image/png", explicitMime, data: inline.data };
+            return { key, inline, explicitMime, data: inline.data };
         }
     }
     return undefined;
@@ -472,10 +472,11 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
         const p = asPart(part);
         if (p) {
             const topInline = googleInlineData(p);
-            if (topInline) {
+            const topMime = topInline ? resolveGoogleInlineImageMime(topInline.explicitMime, topInline.data) : undefined;
+            if (topInline && topMime) {
                 const imgRef = indexedImageRef(ref, imageIdx++);
                 if (!matchesOriginalImageReceipt(topInline.data, parts)) {
-                    const r = await rescaleImage(topInline.mimeType, topInline.data, ctx.maxDim);
+                    const r = await rescaleImage(topMime, topInline.data, ctx.maxDim);
                     if (r) {
                         any = true;
                         logCompression(ctx, imgRef, r);
@@ -506,11 +507,11 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
                     const sp = asPart(sub);
                     if (sp) {
                         const subInline = googleInlineData(sp);
-                        if (subInline) {
-                            const indexedInRestore = subInline.explicitMime !== undefined && subInline.explicitMime.toLowerCase().startsWith("image/");
-                            const imgRef = indexedInRestore ? indexedImageRef(ref, imageIdx++) : ref;
+                        const subMime = subInline ? resolveGoogleInlineImageMime(subInline.explicitMime, subInline.data) : undefined;
+                        if (subInline && subMime) {
+                            const imgRef = indexedImageRef(ref, imageIdx++);
                             if (!matchesOriginalImageReceipt(subInline.data, getReceiptSources())) {
-                                const r = await rescaleImage(subInline.mimeType, subInline.data, ctx.maxDim);
+                                const r = await rescaleImage(subMime, subInline.data, ctx.maxDim);
                                 if (r) {
                                     any = true;
                                     frAny = true;

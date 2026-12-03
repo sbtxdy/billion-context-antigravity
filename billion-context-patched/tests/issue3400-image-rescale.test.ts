@@ -17,10 +17,10 @@ import type { ProxyOptions } from "../src/config.js";
 process.env.BILI_CONFIG_FILE = "/nonexistent/bili-issue3400-config.json";
 
 const { createSession, peekSession } = await import("../src/session.js");
-const {
-    applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage,
+const { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage,
     buildRescaleNote, clearRescaleEncodeCache,
 } = await import("../src/image-rescale.js");
+const { buildIncomingImageIndex, messageImageBytes, writeRestoredImage } = await import("../src/image-restore.js");
 const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/store.js");
 const { assignRefs, defaultConfig } = await import("acp-kernel");
 const { judgeInboundOutbound } = await import("../src/invariant-judge.js");
@@ -746,4 +746,124 @@ test("AC-R2-2: googleToCore -> applyImageRescalePass -> coreToGoogle preserves [
     const verdict = judgeInboundOutbound(inbound, outboundCore);
     assert.equal(verdict.ok, true, `invariant-judge must pass cleanly: ${JSON.stringify(verdict.violations)}`);
     assert.deepEqual(verdict.violations, []);
+});
+
+test("AC-R3-K1: rescaleGoogle skips non-image inlineData (PDF/audio) verbatim without shifting multi-image mNNNNN[-k] handles", async () => {
+    const BIG1 = await makePng(2000, 1400);
+    const BIG2 = await makePng(1900, 1500);
+    const PDF_B64 = Buffer.from("%PDF-1.4\n" + "x".repeat(200_000)).toString("base64");
+    const AUDIO_B64 = Buffer.from("ID3\x03\x00" + "y".repeat(200_000)).toString("base64");
+
+    const { session, ctx } = ctxFor("s-ac-r3-k1-mixed-nonimg", true);
+    const pdfPart = { inlineData: { mimeType: "application/pdf", data: PDF_B64 } };
+    const audioPart = { inline_data: { mime_type: "audio/mpeg", data: AUDIO_B64 } };
+    const msg: BiliMessage = {
+        id: "g-mixed-top",
+        role: "user",
+        contentType: "text",
+        text: "compare shots",
+        rawGoogleParts: [
+            pdfPart,
+            { inlineData: { mimeType: "image/png", data: BIG1.b64 } },
+            audioPart,
+            { inline_data: { mime_type: "IMAGE/PNG", data: BIG2.b64 } },
+        ] as BiliMessage["rawGoogleParts"],
+    };
+    const ref = "m00007";
+    session.state.messageRefs = { byRaw: { [msg.id]: ref }, byRef: { [ref]: msg.id } };
+
+    // Index through real messageImageBytes + writeRestoredImage
+    const extracted = messageImageBytes(msg);
+    assert.equal(extracted.length, 2, "only the 2 PNGs are extracted; PDF and audio are ignored");
+    session.incomingImageIndex = new Map([
+        [ref, extracted.map((im, i) => ({
+            mediaType: im.mediaType,
+            bytes: im.bytes,
+            path: writeRestoredImage(ref, i, im, session.id)!,
+        }))],
+    ]);
+
+    const out = await applyImageRescalePass([msg], ctx);
+    const outParts = out[0]!.rawGoogleParts as Array<Record<string, unknown>>;
+    assert.equal(outParts.length, 4);
+    assert.deepEqual(outParts[0], pdfPart, "PDF inlineData must pass through byte-identical");
+    assert.deepEqual(outParts[2], audioPart, "audio inline_data must pass through byte-identical");
+    assert.ok(((outParts[1]!.inlineData as { data: string }).data).length < BIG1.b64.length, "first screenshot shrunk");
+    assert.ok(((outParts[3]!.inline_data as { data: string }).data).length < BIG2.b64.length, "second screenshot shrunk");
+
+    const notesText = out.map((m) => m.text ?? "").join("\n");
+    assert.ok(notesText.includes(`acp_read_original_image("${ref}")`), `first screenshot must keep base handle ${ref}: ${notesText}`);
+    assert.ok(notesText.includes(`acp_read_original_image("${ref}[-1]")`), `second screenshot must keep ${ref}[-1] without PDF/audio shift: ${notesText}`);
+    assert.ok(!notesText.includes(`${ref}[-2]`), `must not shift to [-2]: ${notesText}`);
+
+    const orig0 = await executeReadOriginalImage({ ref }, session, log);
+    const orig1 = await executeReadOriginalImage({ ref: `${ref}[-1]` }, session, log);
+    assert.equal(orig0.outcome, "success");
+    assert.equal(orig1.outcome, "success");
+    assert.equal(orig0.image?.base64, BIG1.b64, "base ref returns exact original BIG1");
+    assert.equal(orig1.image?.base64, BIG2.b64, "[-1] ref returns exact original BIG2");
+});
+
+test("AC-R3-K1: functionResponse.parts with omitted mimeType stays consistent between buildIncomingImageIndex, rescaleGoogle, and acp_read_original_image", async () => {
+    const BIG1 = await makePng(2000, 1300);
+    const BIG2 = await makePng(1850, 1450);
+    const PDF_B64 = Buffer.from("%PDF-1.4\n" + "z".repeat(160_000)).toString("base64");
+    const pdfPart = { inlineData: { mimeType: "application/pdf", data: PDF_B64 } };
+
+    const body: GoogleRequestBody = {
+        contents: [
+            { role: "model", parts: [{ functionCall: { id: "fc_omitted", name: "capture", args: {} } }] },
+            {
+                role: "user",
+                parts: [{
+                    functionResponse: {
+                        id: "fc_omitted",
+                        name: "capture",
+                        response: { output: "captured two views + report.pdf" },
+                        parts: [
+                            pdfPart,
+                            // Omitted mimeType on first image part:
+                            { inlineData: { data: BIG1.b64 } } as unknown as { inlineData: { mimeType: string; data: string } },
+                            { inlineData: { mimeType: "image/png", data: BIG2.b64 } },
+                        ],
+                    },
+                }],
+            },
+        ],
+    };
+
+    const { session, ctx } = ctxFor("s-ac-r3-k1-fr-omitted-mime", true);
+    const { msgs } = googleToCore(body);
+    session.state.messageRefs = assignRefs(msgs, { existing: session.state.messageRefs, nextIndex: 1 }).map;
+
+    // Build restore index via the real production entry point
+    session.incomingImageIndex = buildIncomingImageIndex(body, "google", session.state, session.id);
+    const frMsg = msgs.find((m) => m.contentType === "tool-result")!;
+    const ref = session.state.messageRefs.byRaw[frMsg.id]!;
+    const indexed = session.incomingImageIndex.get(ref);
+    assert.equal(indexed?.length, 2, "both omitted-MIME PNG and explicit PNG must be indexed (PDF skipped)");
+    assert.equal(indexed![0]!.mediaType, "image/png");
+
+    // Rescale pass must shrink both images, leave PDF verbatim, and quote matching handles
+    const rescaled = await applyImageRescalePass(msgs, ctx);
+    const outFrMsg = rescaled.find((m) => m.id === frMsg.id)!;
+    const outFrFirst = (outFrMsg.rawGoogleParts as Array<{ functionResponse?: { parts?: Array<Record<string, unknown>> } }> | undefined)?.[0];
+    const outFrParts = outFrFirst?.functionResponse?.parts!;
+    assert.equal(outFrParts.length, 3);
+    assert.deepEqual(outFrParts[0], pdfPart, "PDF inside functionResponse.parts stays verbatim");
+    assert.ok(((outFrParts[1]!.inlineData as { data: string }).data).length < BIG1.b64.length, "omitted-MIME screenshot shrunk");
+    assert.ok(((outFrParts[2]!.inlineData as { data: string }).data).length < BIG2.b64.length, "explicit-MIME screenshot shrunk");
+
+    const noteMsg = rescaled.find((m) => m.id.startsWith("acp_imgnote_"))!;
+    assert.ok(noteMsg.text!.includes(`acp_read_original_image("${ref}")`), `missing base handle ${ref}: ${noteMsg.text}`);
+    assert.ok(noteMsg.text!.includes(`acp_read_original_image("${ref}[-1]")`), `missing [-1] handle: ${noteMsg.text}`);
+
+    // Round-trip both handles through acp_read_original_image
+    const read0 = await executeReadOriginalImage({ ref }, session, log);
+    const read1 = await executeReadOriginalImage({ ref: `${ref}[-1]` }, session, log);
+    assert.equal(read0.outcome, "success");
+    assert.equal(read1.outcome, "success");
+    assert.equal(read0.image?.base64, BIG1.b64, "omitted-MIME screenshot round-trips exact original bytes");
+    assert.equal(read0.image?.mediaType, "image/png");
+    assert.equal(read1.image?.base64, BIG2.b64, "second screenshot round-trips exact original bytes");
 });

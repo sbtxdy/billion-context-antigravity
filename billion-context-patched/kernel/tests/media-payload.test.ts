@@ -1214,3 +1214,152 @@ test("collectFoldMediaRefs applies the ephemeral filter to carried-forward block
   const carried = collectFoldMediaRefs([], [{ id: "b1", summary: oldBlockSummary } as never]);
   assert.deepEqual(carried, [durable]);
 });
+
+test("AC-R3-K1: hasUnrecoverableMediaPayload pins non-image Google inlineData (top-level, functionResponse.parts, snake_case, mixed with fileData) while keeping image/* and omitted mimeType foldable", () => {
+  const pdfB64 = Buffer.from("%PDF-1.7\nbody").toString("base64");
+  const audioB64 = Buffer.from("ID3audio").toString("base64");
+  // 1. Top-level camelCase PDF & snake_case audio -> pinned
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-pdf-top", "see pdf", {
+        rawGoogleParts: [{ inlineData: { mimeType: "application/pdf", data: pdfB64 } }],
+      }),
+    ),
+    true,
+    "top-level Google application/pdf inlineData must be pinned (not archived to retrieve/img)",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-audio-snake", "listen", {
+        rawGoogleParts: [{ inline_data: { mime_type: " audio/mpeg ", data: audioB64 } }],
+      }),
+    ),
+    true,
+    "top-level snake_case Google audio/mpeg inline_data must be pinned",
+  );
+  // 2. functionResponse.parts & function_response.parts non-image -> pinned
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-fr-pdf", "tool result", {
+        rawGoogleParts: [
+          {
+            functionResponse: {
+              name: "read_doc",
+              response: { ok: true },
+              parts: [{ inlineData: { mimeType: "application/pdf", data: pdfB64 } }],
+            },
+          },
+        ],
+      }),
+    ),
+    true,
+    "functionResponse.parts application/pdf inlineData must be pinned",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-fr-snake-audio", "tool result", {
+        rawGoogleParts: [
+          {
+            function_response: {
+              name: "read_audio",
+              response: { ok: true },
+              parts: [{ inline_data: { mime_type: "audio/wav", data: audioB64 } }],
+            },
+          },
+        ],
+      }),
+    ),
+    true,
+    "function_response.parts snake_case audio/wav must be pinned",
+  );
+  // 3. Mixed [non-image inlineData, durable fileData] in BOTH orders -> STILL pinned
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-mixed-pdf-filedata", "mixed", {
+        rawGoogleParts: [
+          { inlineData: { mimeType: "application/pdf", data: pdfB64 } },
+          { fileData: { mimeType: "image/png", fileUri: "https://cdn.example.com/ref.png" } },
+        ],
+      }),
+    ),
+    true,
+    "co-located fileData handle must not unpin unrecoverable non-image inlineData",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-mixed-filedata-before-pdf", "mixed reverse", {
+        rawGoogleParts: [
+          { fileData: { mimeType: "image/png", fileUri: "https://cdn.example.com/ref.png" } },
+          { inlineData: { mimeType: "application/pdf", data: pdfB64 } },
+        ],
+      }),
+    ),
+    true,
+    "leading fileData must not short-circuit before a trailing non-image inlineData",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-mixed-filedata-before-fr-pdf", "mixed fr reverse", {
+        rawGoogleParts: [
+          { fileData: { mimeType: "image/png", fileUri: "https://cdn.example.com/ref.png" } },
+          {
+            functionResponse: {
+              name: "read_doc",
+              response: { ok: true },
+              parts: [{ inlineData: { mimeType: "application/pdf", data: pdfB64 } }],
+            },
+          },
+        ],
+      }),
+    ),
+    true,
+    "leading top-level fileData must not short-circuit before nested functionResponse PDF",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-mixed-fr-filedata-before-pdf", "mixed nested reverse", {
+        rawGoogleParts: [
+          {
+            functionResponse: {
+              name: "read_doc",
+              response: { ok: true },
+              parts: [
+                { fileData: { mimeType: "image/png", fileUri: "https://cdn.example.com/ref.png" } },
+                { inlineData: { mimeType: "application/pdf", data: pdfB64 } },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+    true,
+    "leading fileData inside functionResponse.parts must not short-circuit before trailing PDF",
+  );
+  // 4. Positive controls: image/* and omitted mimeType remain foldable (spilled to retrieve/img)
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-img-ok", "screenshot", {
+        rawGoogleParts: [{ inlineData: { mimeType: "image/png", data: IMG_DATA } }],
+      }),
+    ),
+    false,
+    "image/png inlineData remains archivable and foldable",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("g-omitted-mime-ok", "omitted", {
+        rawGoogleParts: [
+          {
+            functionResponse: {
+              name: "snap",
+              response: { ok: true },
+              parts: [{ inlineData: { data: IMG_DATA } }],
+            },
+          },
+        ],
+      }),
+    ),
+    false,
+    "omitted mimeType inlineData remains archivable as image/png and foldable",
+  );
+});

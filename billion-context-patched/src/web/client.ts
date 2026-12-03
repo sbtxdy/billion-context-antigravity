@@ -3785,8 +3785,33 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const ov = m.override && m.override[f] != null ? m.override[f] : "";
         const def = m.price && m.price[f] != null ? m.price[f] : "";
         return '<label style="flex:1;min-width:110px"><span class="dim small">' + label + '</span>'
-            + '<input class="field-input mono" data-f="' + f + '" value="' + ov + '" placeholder="' + (def !== "" ? def : "—")
+            + '<input class="field-input mono" data-f="' + f + '" value="' + escapeHtml(String(ov)) + '" placeholder="' + escapeHtml(String(def !== "" ? def : "—"))
             + '" inputmode="decimal" spellcheck="false"></label>';
+    }
+    function syncPricingDraftFromDom() {
+        const host = $("pricing-fields");
+        if (!host) return;
+        const rows = host.querySelectorAll(".price-row");
+        if (!rows || !rows.length) return;
+        const byModel = new Map();
+        for (const m of pricingModels) byModel.set(m.model, m);
+        rows.forEach((row) => {
+            const model = row.getAttribute("data-model") || "";
+            const entry = byModel.get(model);
+            if (!entry) return;
+            const draft = {};
+            let hasAny = false;
+            for (const f of ["input", "output", "cacheRead", "cacheWrite"]) {
+                const el = row.querySelector('[data-f="' + f + '"]');
+                if (!el) continue;
+                const v = String(el.value || "").trim();
+                if (v !== "") {
+                    draft[f] = v;
+                    hasAny = true;
+                }
+            }
+            entry.override = hasAny ? draft : null;
+        });
     }
     function renderPricing() {
         const host = $("pricing-fields");
@@ -4688,10 +4713,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const model = inp ? inp.value.trim() : "";
             if (!model) { toast(t("cfg.pricing_add_ph"), "err"); return; }
             if (pricingModels.some((m) => m.model === model)) { toast(t("cfg.pricing_dup"), "err"); return; }
+            syncPricingDraftFromDom();
             pricingModels.push({ model, price: null, override: null });
             inp.value = "";
             renderPricing();
-            const note = $("pricing-fields").parentElement.querySelector(".cfg-dirty-note");
+            const note = $("pricing-fields").parentElement && $("pricing-fields").parentElement.querySelector(".cfg-dirty-note");
             if (note) note.hidden = false;
         });
         const pf = $("pricing-fields");
@@ -4701,13 +4727,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const row = del.closest(".price-row");
             if (!row) return;
             const model = row.getAttribute("data-model") || "";
+            syncPricingDraftFromDom();
             pricingModels = pricingModels.filter((m) => m.model !== model);
             renderPricing();
             const note = pf.parentElement && pf.parentElement.querySelector(".cfg-dirty-note");
             if (note) note.hidden = false;
         });
         if (pf) pf.addEventListener("input", () => {
-            const note = pf.parentElement.querySelector(".cfg-dirty-note");
+            const note = pf.parentElement && pf.parentElement.querySelector(".cfg-dirty-note");
             if (note) note.hidden = false;
         });
         const spr = $("save-pricing");

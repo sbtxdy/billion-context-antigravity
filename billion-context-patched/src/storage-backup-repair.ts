@@ -87,6 +87,7 @@ const SQLITE_SPEC = "node:sqlite";
 const BUN_SQLITE_SPEC = "bun:sqlite";
 
 interface RoDb {
+    exec?(sql: string): unknown;
     prepare(sql: string): {
         get(...args: unknown[]): Record<string, unknown>;
         all(...args: unknown[]): unknown[];
@@ -96,16 +97,33 @@ interface RoDb {
 
 function openReadOnly(path: string): RoDb {
     const isBun = typeof process !== "undefined" && process.versions != null && process.versions.bun != null;
-    if (isBun) {
-        return new (require(BUN_SQLITE_SPEC).Database)(path, { readonly: true }) as RoDb;
+    const db = isBun
+        ? (new (require(BUN_SQLITE_SPEC).Database)(path, { readonly: true }) as RoDb)
+        : // eslint-disable-next-line @typescript-eslint/no-require-imports
+          (new (require(SQLITE_SPEC).DatabaseSync)(path, { readOnly: true }) as RoDb);
+    try {
+        if (typeof db.exec === "function") {
+            db.exec("PRAGMA busy_timeout = 5000;");
+        } else {
+            db.prepare("PRAGMA busy_timeout = 5000").get();
+        }
+    } catch {
+        /* best-effort: non-database/corrupt files still proceed to quick_check classification */
     }
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return new (require(SQLITE_SPEC).DatabaseSync)(path, { readOnly: true }) as RoDb;
+    return db;
 }
 
 /** quick_check as a verdict: empty result = ok. A corruption-shaped THROW
  *  is a FAIL verdict (same classification as the integrity worker). */
 export function quickCheckVerdict(path: string): { ok: boolean; detail: string; corrupt: boolean } {
+    try {
+        const st = statSync(path);
+        if (st.isFile() && st.size === 0) {
+            return { ok: false, detail: "empty (0-byte) database file", corrupt: true };
+        }
+    } catch {
+        /* let openReadOnly surface ENOENT / EACCES cleanly */
+    }
     let db: RoDb;
     try {
         db = openReadOnly(path);
@@ -496,55 +514,56 @@ function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["d
         report.note = "max(rowid) unreadable — table skipped";
         return report;
     }
-    const stack: Array<[number, number]> = [[0, Math.min(max, SALVAGE_CHUNK)]];
-    while (stack.length > 0) {
-        const [lo, hi] = stack.pop()!;
-        let rows: Array<Record<string, unknown>>;
-        try {
-            rows = src.prepare(`SELECT rowid AS __rid, ${cols.map(quoteId).join(", ")} FROM ${quoteId(table)} WHERE rowid > ? AND rowid <= ?`).all(lo, hi) as Array<Record<string, unknown>>;
-        } catch {
-            if (hi - lo > 1) {
-                const mid = lo + Math.floor((hi - lo) / 2);
-                stack.push([mid, hi]);
-                stack.push([lo, mid]);
+    for (let chunkLo = 0; chunkLo < max; chunkLo += SALVAGE_CHUNK) {
+        const chunkHi = Math.min(max, chunkLo + SALVAGE_CHUNK);
+        const stack: Array<[number, number]> = [[chunkLo, chunkHi]];
+        while (stack.length > 0) {
+            const [lo, hi] = stack.pop()!;
+            let rows: Array<Record<string, unknown>>;
+            try {
+                rows = src.prepare(`SELECT rowid AS __rid, ${cols.map(quoteId).join(", ")} FROM ${quoteId(table)} WHERE rowid > ? AND rowid <= ?`).all(lo, hi) as Array<Record<string, unknown>>;
+            } catch {
+                if (hi - lo > 1) {
+                    const mid = lo + Math.floor((hi - lo) / 2);
+                    stack.push([mid, hi]);
+                    stack.push([lo, mid]);
+                    continue;
+                }
+                // Single rowid: try per-column salvage.
+                const row = salvageOneRow(src, table, cols, hi);
+                if (row === null) {
+                    report.rowsLost++;
+                } else {
+                    try {
+                        insertRows(fresh, table, cols, [row]);
+                        for (const c of cols) if (row[c] === null) report.nulls++;
+                        report.rowsSalvaged++;
+                    } catch {
+                        report.rowsLost++;
+                    }
+                }
                 continue;
             }
-            // Single rowid: try per-column salvage.
-            const row = salvageOneRow(src, table, cols, hi);
-            if (row === null) {
-                report.rowsLost++;
-            } else {
-                for (const c of cols) if (row[c] === null) report.nulls++;
-                try {
-                    insertRows(fresh, table, cols, [row]);
-                    report.rowsSalvaged++;
-                } catch {
-                    report.rowsLost++;
-                }
-            }
-            continue;
-        }
-        // Rows came back as a batch: every value in them is known-good.
-        // Rowids are dense per insert but deletions leave gaps; the walk
-        // uses (lo, hi] BOUNDS, not counts, so gaps are skipped for free.
-        // If batch insert fails (e.g. FOREIGN KEY constraint failed because a
-        // parent content row was lost to corruption), fall back to per-row
-        // inserts so intact sibling rows survive instead of aborting salvage.
-        try {
-            insertRows(fresh, table, cols, rows);
-            report.rowsSalvaged += rows.length;
-        } catch {
-            for (const row of rows) {
-                try {
-                    insertRows(fresh, table, cols, [row]);
-                    report.rowsSalvaged++;
-                } catch {
-                    report.rowsLost++;
+            // Rows came back as a batch: every value in them is known-good.
+            // Rowids are dense per insert but deletions leave gaps; the walk
+            // uses (lo, hi] BOUNDS, not counts, so gaps are skipped for free.
+            // If batch insert fails (e.g. FOREIGN KEY constraint failed because a
+            // parent content row was lost to corruption), fall back to per-row
+            // inserts so intact sibling rows survive instead of aborting salvage.
+            try {
+                insertRows(fresh, table, cols, rows);
+                report.rowsSalvaged += rows.length;
+            } catch {
+                for (const row of rows) {
+                    try {
+                        insertRows(fresh, table, cols, [row]);
+                        report.rowsSalvaged++;
+                    } catch {
+                        report.rowsLost++;
+                    }
                 }
             }
         }
-        if (hi >= max) break;
-        stack.push([hi, Math.min(max, hi + SALVAGE_CHUNK)]);
     }
     return report;
 }

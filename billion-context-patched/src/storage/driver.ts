@@ -43,7 +43,8 @@ export interface NodeSqliteDatabase {
     exec(sql: string): unknown;
     prepare(sql: string): NodeSqliteStatement;
     getAutoCommit(): boolean;
-    open: boolean;
+    isOpen?: boolean;
+    open?: boolean | (() => void);
     close(): void;
 }
 
@@ -120,6 +121,7 @@ function openNodeSqlite(path: string): SqliteDatabase {
               };
               return new DatabaseSync(path);
           })();
+    let closed = false;
     let depth = 0;
     const begin = (readOnly: boolean) => db.exec(depth === 0 ? (readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE") : `SAVEPOINT sp${depth}`);
     const commit = () => db.exec(depth === 1 ? "COMMIT" : `RELEASE sp${depth - 1}`);
@@ -152,9 +154,17 @@ function openNodeSqlite(path: string): SqliteDatabase {
         prepare: (sql) => adaptNodeSqliteStatement(db.prepare(sql)),
         transaction: (fn) => transaction(fn, false),
         readTransaction: (fn) => transaction(fn, true),
-        close: () => void db.close(),
+        close: () => {
+            try {
+                db.close();
+            } finally {
+                closed = true;
+            }
+        },
         get open() {
-            return db.open;
+            if (typeof db.isOpen === "boolean") return db.isOpen;
+            if (typeof db.open === "boolean") return db.open;
+            return !closed;
         },
     };
 }

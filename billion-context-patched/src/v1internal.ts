@@ -18,7 +18,13 @@
 
 import { defaultCountTokens } from "acp-kernel";
 import { signLeadingFunctionCall, type GooglePart } from "acp-kernel/wire";
-import { REMOTE_IMAGE_TOKENS } from "./image-tokens.js";
+import {
+    base64ImageCost,
+    REMOTE_IMAGE_TOKENS,
+    resolveImageBilling,
+    type ImageBillingMode,
+    type ResolvedImageBilling,
+} from "./image-tokens.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
@@ -222,6 +228,11 @@ interface V1TruncateResult {
     fits: boolean;
 }
 
+interface V1BillingOpts {
+    imageBilling: ResolvedImageBilling;
+    imageTokenCap?: number;
+}
+
 const HANDLED_PART_KEYS = new Set([
     "text",
     "thought",
@@ -233,68 +244,88 @@ const HANDLED_PART_KEYS = new Set([
     "fileData",
     "file_data",
     "functionCall",
+    "function_call",
     "functionResponse",
+    "function_response",
 ]);
 
-function v1InlineDataTokens(val: unknown): number {
+function v1RemoteImageCost(configuredCap?: number): number {
+    const envCap = Number(process.env.BILI_IMAGE_TOKEN_CAP ?? "");
+    const cap = Number.isInteger(envCap) && envCap > 0
+        ? envCap
+        : (typeof configuredCap === "number" && Number.isInteger(configuredCap) && configuredCap > 0 ? configuredCap : 0);
+    return cap > 0 ? Math.min(REMOTE_IMAGE_TOKENS, cap) : REMOTE_IMAGE_TOKENS;
+}
+
+function v1InlineDataTokens(val: unknown, billing: V1BillingOpts): number {
     if (!val || typeof val !== "object" || Array.isArray(val)) return 0;
     const obj = val as Record<string, unknown>;
     const data = typeof obj.data === "string" ? obj.data : undefined;
     const mime = typeof obj.mimeType === "string" ? obj.mimeType : typeof obj.mime_type === "string" ? obj.mime_type : undefined;
     if (data !== undefined) {
-        // Align with sideRequestGuard's Google bytes-mode image billing
-        // (ceil(base64.length / 4)) plus mime text and a small structural
-        // cushion covering snake_case inline_data opaquePartCost, without
-        // stringifying multi-MB base64 blobs.
-        return Math.ceil(data.length / 4) + (mime ? defaultCountTokens(mime) * 2 : 0) + 16;
+        // Align with sideRequestGuard's Google image billing (base64ImageCost
+        // in pixels or bytes mode + optional cap) plus mime text and a small
+        // structural cushion, without stringifying multi-MB base64 blobs.
+        return base64ImageCost(data, billing.imageBilling, billing.imageTokenCap) + (mime ? defaultCountTokens(mime) * 2 : 0) + 16;
     }
     return defaultCountTokens(JSON.stringify(obj));
 }
 
-function v1FileDataTokens(val: unknown): number {
+function v1FileDataTokens(val: unknown, billing: V1BillingOpts): number {
     if (!val || typeof val !== "object" || Array.isArray(val)) return 0;
     const obj = val as Record<string, unknown>;
     const uri = typeof obj.fileUri === "string" ? obj.fileUri : typeof obj.file_uri === "string" ? obj.file_uri : undefined;
     const mime = typeof obj.mimeType === "string" ? obj.mimeType : typeof obj.mime_type === "string" ? obj.mime_type : undefined;
     if (uri !== undefined) {
         let mediaTokens: number;
+        let uriTextTokens = 0;
         if (uri.startsWith("data:")) {
             const i = uri.indexOf("base64,");
-            mediaTokens = i >= 0 ? Math.ceil(uri.slice(i + "base64,".length).length / 4) : REMOTE_IMAGE_TOKENS;
+            if (i >= 0) {
+                mediaTokens = base64ImageCost(uri.slice(i + "base64,".length), billing.imageBilling, billing.imageTokenCap);
+                uriTextTokens = defaultCountTokens(uri.slice(0, i + "base64,".length));
+            } else {
+                mediaTokens = v1RemoteImageCost(billing.imageTokenCap);
+                uriTextTokens = defaultCountTokens(uri);
+            }
         } else {
-            mediaTokens = REMOTE_IMAGE_TOKENS;
+            mediaTokens = v1RemoteImageCost(billing.imageTokenCap);
+            uriTextTokens = defaultCountTokens(uri);
         }
-        return mediaTokens + defaultCountTokens(uri) + (mime ? defaultCountTokens(mime) : 0) + 16;
+        return mediaTokens + uriTextTokens + (mime ? defaultCountTokens(mime) : 0) + 16;
     }
     return defaultCountTokens(JSON.stringify(obj));
 }
 
-function v1PartTokens(part: unknown, allowNestedFr: boolean): number {
+function v1FunctionResponseTokens(fr: unknown, allowNestedFr: boolean, billing: V1BillingOpts): number {
+    if (allowNestedFr && fr && typeof fr === "object" && !Array.isArray(fr)) {
+        const frObj = fr as Record<string, unknown>;
+        if (Array.isArray(frObj.parts)) {
+            let tokens = 0;
+            for (const nested of frObj.parts) tokens += v1PartTokens(nested, false, billing);
+            const { parts: _parts, ...rest } = frObj;
+            tokens += defaultCountTokens(JSON.stringify(rest));
+            return tokens;
+        }
+        return defaultCountTokens(JSON.stringify(frObj));
+    }
+    return defaultCountTokens(JSON.stringify(fr) ?? "");
+}
+
+function v1PartTokens(part: unknown, allowNestedFr: boolean, billing: V1BillingOpts): number {
     if (typeof part === "string") return defaultCountTokens(part);
     if (!part || typeof part !== "object") return 0;
     const p = part as Record<string, unknown>;
     let tokens = 0;
     if (typeof p.text === "string") tokens += defaultCountTokens(p.text);
-    if (p.inlineData !== undefined) tokens += v1InlineDataTokens(p.inlineData);
-    if (p.inline_data !== undefined) tokens += v1InlineDataTokens(p.inline_data);
-    if (p.fileData !== undefined) tokens += v1FileDataTokens(p.fileData);
-    if (p.file_data !== undefined) tokens += v1FileDataTokens(p.file_data);
+    if (p.inlineData !== undefined) tokens += v1InlineDataTokens(p.inlineData, billing);
+    if (p.inline_data !== undefined) tokens += v1InlineDataTokens(p.inline_data, billing);
+    if (p.fileData !== undefined) tokens += v1FileDataTokens(p.fileData, billing);
+    if (p.file_data !== undefined) tokens += v1FileDataTokens(p.file_data, billing);
     if (p.functionCall !== undefined) tokens += defaultCountTokens(JSON.stringify(p.functionCall) ?? "");
-    if (p.functionResponse !== undefined) {
-        const fr = p.functionResponse;
-        if (allowNestedFr && fr && typeof fr === "object" && !Array.isArray(fr)) {
-            const frObj = fr as Record<string, unknown>;
-            if (Array.isArray(frObj.parts)) {
-                for (const nested of frObj.parts) tokens += v1PartTokens(nested, false);
-                const { parts: _parts, ...rest } = frObj;
-                tokens += defaultCountTokens(JSON.stringify(rest));
-            } else {
-                tokens += defaultCountTokens(JSON.stringify(frObj));
-            }
-        } else {
-            tokens += defaultCountTokens(JSON.stringify(fr) ?? "");
-        }
-    }
+    if (p.function_call !== undefined) tokens += defaultCountTokens(JSON.stringify(p.function_call) ?? "");
+    if (p.functionResponse !== undefined) tokens += v1FunctionResponseTokens(p.functionResponse, allowNestedFr, billing);
+    if (p.function_response !== undefined) tokens += v1FunctionResponseTokens(p.function_response, allowNestedFr, billing);
     for (const [k, v] of Object.entries(p)) {
         if (HANDLED_PART_KEYS.has(k) || v === undefined) continue;
         tokens += defaultCountTokens(JSON.stringify(v) ?? "");
@@ -302,13 +333,13 @@ function v1PartTokens(part: unknown, allowNestedFr: boolean): number {
     return tokens;
 }
 
-function v1ContentTokens(entry: Record<string, unknown>): number {
+function v1ContentTokens(entry: Record<string, unknown>, billing: V1BillingOpts): number {
     const roleTokens = typeof entry.role === "string" ? defaultCountTokens(entry.role) : 0;
     const parts = entry.parts;
     if (typeof parts === "string") return roleTokens + defaultCountTokens(parts);
     if (!Array.isArray(parts)) return roleTokens;
     let tokens = roleTokens;
-    for (const p of parts) tokens += v1PartTokens(p, true);
+    for (const p of parts) tokens += v1PartTokens(p, true, billing);
     return tokens;
 }
 
@@ -336,14 +367,19 @@ function contentHasThoughtSignature(entry: Record<string, unknown>): boolean {
 export function truncateV1ContentsForBudget(
     contents: unknown,
     budget: number,
-    opts?: { model?: string },
+    opts?: { model?: string; imageBilling?: ImageBillingMode; imageTokenCap?: number },
 ): V1TruncateResult {
     if (!Array.isArray(contents) || contents.length === 0) {
         const empty = Array.isArray(contents) ? (contents as Array<Record<string, unknown>>) : [];
         return { contents: empty, truncated: false, fits: true };
     }
+    // Default to "bytes" when omitted to stay compatible with sideRequestGuard's default.
+    const billing: V1BillingOpts = {
+        imageBilling: opts?.imageBilling !== undefined ? resolveImageBilling(opts.imageBilling) : "bytes",
+        imageTokenCap: opts?.imageTokenCap,
+    };
     const all = contents as Array<Record<string, unknown>>;
-    const total = all.reduce((s, c) => s + v1ContentTokens(c), 0);
+    const total = all.reduce((s, c) => s + v1ContentTokens(c, billing), 0);
     if (total <= budget) return { contents: all, truncated: false, fits: true };
     // First non-functionResponse user instruction = the anchor (the original task to preserve).
     let anchorIdx = -1;
@@ -354,7 +390,7 @@ export function truncateV1ContentsForBudget(
         }
     }
     const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
-    const anchorTokens = anchor ? v1ContentTokens(anchor) : 0;
+    const anchorTokens = anchor ? v1ContentTokens(anchor, billing) : 0;
     if (anchor && anchorTokens > budget) {
         // Pathological: the anchor alone exceeds the budget — nothing to shrink.
         return { contents: [anchor], truncated: true, fits: false };
@@ -366,7 +402,7 @@ export function truncateV1ContentsForBudget(
     let tailTokens = 0;
     const start = anchorIdx >= 0 ? anchorIdx + 1 : 0;
     for (let i = all.length - 1; i >= start; i--) {
-        const t = v1ContentTokens(all[i]);
+        const t = v1ContentTokens(all[i], billing);
         if (tailTokens + t > tailBudget) break;
         tail.unshift(all[i]);
         tailTokens += t;
@@ -391,7 +427,7 @@ export function truncateV1ContentsForBudget(
             result[i] = { ...entry, parts: signedParts };
         }
     }
-    const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);
+    const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c, billing), 0);
     return { contents: result, truncated: true, fits: result.length > 0 && resultTokens <= budget };
 }
 

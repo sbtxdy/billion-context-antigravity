@@ -1787,3 +1787,274 @@ test("AC-R2-3: Google streaming loopCtx passes lastNudge: prepared.nudge to post
         dropSessionForGc(convId);
     }
 });
+
+// ---------------------------------------------------------------------------
+// AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read,
+//           purge-error-input (with & without wire id), and shed-old-media
+// ---------------------------------------------------------------------------
+test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-error-input (with & without wire id), and shed-old-media passes Round 2 continuity judge", async () => {
+    const makeSmallPngBase64 = (width: number, height: number, totalBytes = 16 * 1024): string => {
+        const buf = Buffer.alloc(Math.max(32, totalBytes));
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+        buf.writeUInt32BE(13, 8);
+        buf.write("IHDR", 12, "ascii");
+        buf.writeUInt32BE(width, 16);
+        buf.writeUInt32BE(height, 20);
+        return buf.toString("base64");
+    };
+
+    const pngB64 = makeSmallPngBase64(640, 480, 16 * 1024);
+    const midAndTailContents = [
+        { role: "model", parts: [{ text: makeText("mid-analysis-1", 2_000) }] },
+        { role: "user", parts: [{ text: makeText("mid-question-2", 2_000) }] },
+        { role: "model", parts: [{ text: makeText("mid-analysis-2", 2_000) }] },
+        { role: "user", parts: [{ text: makeText("mid-question-3", 2_000) }] },
+        { role: "model", parts: [{ text: makeText("recent-tail-a", 12_000) }] },
+        { role: "user", parts: [{ text: makeText("recent-tail-q", 12_000) }] },
+    ];
+
+    const arms: Array<{
+        name: string;
+        convId: string;
+        expectedKind: "dedup-read" | "purge-error-input" | "shed-old-media";
+        expectedStubMarker: string;
+        prefixContents: Array<Record<string, unknown>>;
+        tools: Array<Record<string, unknown>>;
+    }> = [
+        {
+            name: "dedup-read",
+            convId: "a1111111-2222-4333-8444-555555555501",
+            expectedKind: "dedup-read",
+            expectedStubMarker: "[acp-pruned: superseded read",
+            prefixContents: [
+                { role: "user", parts: [{ text: "inspect src/matrix.ts twice" }] },
+                { role: "model", parts: [{ functionCall: { id: "dr1", name: "read_file", args: { Path: "src/matrix.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "dr1", name: "read_file", response: { output: makeText("matrix-v1", 12_000) } } }] },
+                { role: "model", parts: [{ functionCall: { id: "dr2", name: "read_file", args: { Path: "src/matrix.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "dr2", name: "read_file", response: { output: makeText("matrix-v2", 12_000) } } }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+        },
+        {
+            name: "purge-error-input (with wire id)",
+            convId: "a1111111-2222-4333-8444-555555555502",
+            expectedKind: "purge-error-input",
+            expectedStubMarker: "[acp-pruned: oversized input field",
+            prefixContents: [
+                { role: "user", parts: [{ text: "write src/broken-id.ts" }] },
+                {
+                    role: "model",
+                    parts: [{
+                        functionCall: {
+                            id: "err_w_id",
+                            name: "write_file",
+                            args: { Path: "src/broken-id.ts", Content: makeText("oversized-failed-write-id", 12_000) },
+                        },
+                    }],
+                },
+                {
+                    role: "user",
+                    parts: [{
+                        functionResponse: {
+                            id: "err_w_id",
+                            name: "write_file",
+                            response: { error: "Permission denied: EACCES writing src/broken-id.ts" },
+                        },
+                    }],
+                },
+                { role: "model", parts: [{ text: "noted failed write with wire id" }] },
+                { role: "user", parts: [{ text: "continue analysis after error" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "write_file", description: "write" }] }],
+        },
+        {
+            name: "purge-error-input (without wire id)",
+            convId: "a1111111-2222-4333-8444-555555555503",
+            expectedKind: "purge-error-input",
+            expectedStubMarker: "[acp-pruned: oversized input field",
+            prefixContents: [
+                { role: "user", parts: [{ text: "write src/broken-noid.ts" }] },
+                {
+                    role: "model",
+                    parts: [{
+                        functionCall: {
+                            name: "write_file",
+                            args: { Path: "src/broken-noid.ts", Content: makeText("oversized-failed-write-noid", 12_000) },
+                        },
+                    }],
+                },
+                {
+                    role: "user",
+                    parts: [{
+                        functionResponse: {
+                            name: "write_file",
+                            response: { error: "Permission denied: EACCES writing src/broken-noid.ts" },
+                        },
+                    }],
+                },
+                { role: "model", parts: [{ text: "noted failed write without wire id" }] },
+                { role: "user", parts: [{ text: "continue analysis after no-id error" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "write_file", description: "write" }] }],
+        },
+        {
+            name: "shed-old-media",
+            convId: "a1111111-2222-4333-8444-555555555504",
+            expectedKind: "shed-old-media",
+            expectedStubMarker: "[acp-pruned: aged image",
+            prefixContents: [
+                {
+                    role: "user",
+                    parts: [
+                        { text: "inspect earlier screenshot" },
+                        { inlineData: { mimeType: "image/png", data: pngB64 } },
+                    ],
+                },
+                { role: "model", parts: [{ text: "reviewed screenshot details" }] },
+                { role: "user", parts: [{ text: "follow up turn 1" }] },
+                { role: "model", parts: [{ text: "reply turn 1" }] },
+                { role: "user", parts: [{ text: "follow up turn 2" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+        },
+    ];
+
+    for (const arm of arms) {
+        const upstreamBodies: Record<string, unknown>[] = [];
+        const judgeVerdicts: JudgeVerdict[] = [];
+        _setInvariantJudgeForTest(true, (v) => judgeVerdicts.push(v));
+
+        let callNum = 0;
+        const upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                upstreamBodies.push(parsed);
+                callNum += 1;
+                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+                if (callNum === 1) {
+                    // Fold m00006–m00009 (strictly AFTER the candidate at m00001..m00003)
+                    res.write(sse(envelope({
+                        candidates: [{
+                            index: 0,
+                            content: {
+                                role: "model",
+                                parts: [{
+                                    functionCall: {
+                                        id: `call_cmp_${arm.expectedKind}`,
+                                        name: "compress",
+                                        args: {
+                                            content: `m00006–m00009 Mid analysis (${arm.name})\nSummarized mid-session analysis across two exchanges before recent work.`,
+                                        },
+                                    },
+                                    thoughtSignature: `sig_cmp_${arm.expectedKind}`,
+                                }],
+                            },
+                            finishReason: "STOP",
+                        }],
+                        usageMetadata: { promptTokenCount: 18_000, cachedContentTokenCount: 16_000, candidatesTokenCount: 40, totalTokenCount: 18_040 },
+                    })));
+                } else {
+                    res.write(sse(envelope({
+                        candidates: [{
+                            index: 0,
+                            content: { role: "model", parts: [{ text: `Completed ${arm.name}.` }] },
+                            finishReason: "STOP",
+                        }],
+                        usageMetadata: { promptTokenCount: 12_000, cachedContentTokenCount: 4_000, candidatesTokenCount: 20, totalTokenCount: 12_020 },
+                    })));
+                }
+                res.end();
+            });
+        });
+
+        await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+        const upPort = (upstream.address() as { port: number }).port;
+        const proxy = await startV1Proxy(upPort, {
+            batchPrune: {
+                enabled: true,
+                dedupReads: arm.expectedKind === "dedup-read",
+                purgeErrorInputs: arm.expectedKind === "purge-error-input",
+                shedOldMedia: arm.expectedKind === "shed-old-media",
+                errorMinAgeTurns: 2,
+                errorInputMinChars: 500,
+                keepRecentMediaTurns: 2,
+                minCooldownTurns: 20,
+                minSavingsTokens: 50_000, // defer on Round 1; commit via fold-piggyback in refreshFolded
+                preserveRecentMessages: 2,
+                snipEnabled: false,
+                idleColdMinutes: 0,
+            },
+            ccr: { enabled: false },
+        });
+        const proxyPort = (proxy.address() as { port: number }).port;
+
+        try {
+            const payload = {
+                project: "aicode-consumers",
+                requestId: `agent/${arm.convId}`,
+                model: MODEL,
+                userAgent: "antigravity",
+                requestType: "agent",
+                request: {
+                    contents: [...arm.prefixContents, ...midAndTailContents],
+                    systemInstruction: v1SystemInstruction(arm.convId),
+                    tools: arm.tools,
+                    generationConfig: { maxOutputTokens: 4096 },
+                    sessionId: -3750763034362895579,
+                },
+            };
+
+            const resp = await postV1(proxyPort, upPort, payload);
+            assert.equal(resp.status, 200, `${arm.name}: expected HTTP 200`);
+            assert.equal(upstreamBodies.length, 2, `${arm.name}: must run Round 1 + Round 2`);
+
+            const r1Inner = upstreamBodies[0]!.request as Record<string, unknown>;
+            const r2Inner = upstreamBodies[1]!.request as Record<string, unknown>;
+            const r1Json = JSON.stringify(r1Inner.contents);
+            const r2Json = JSON.stringify(r2Inner.contents);
+
+            assert.equal(r1Json.includes(arm.expectedStubMarker), false, `${arm.name}: Round 1 must defer rewrite while hot`);
+            const prunedIdx = r2Json.indexOf(arm.expectedStubMarker);
+            const summaryIdx = r2Json.indexOf("[Compressed conversation section]");
+            assert.ok(prunedIdx >= 0, `${arm.name}: Round 2 refreshFolded must commit ${arm.expectedKind} via fold-piggyback`);
+            assert.ok(summaryIdx > prunedIdx, `${arm.name}: piggyback rewrite must occur strictly BEFORE fold summary anchor`);
+
+            const bpMeta = peekSession(arm.convId)?.metadata.batchPrune as { commits?: number; committed?: Record<string, { kind?: string }> } | undefined;
+            assert.equal(bpMeta?.commits, 1, `${arm.name}: batchPrune ledger must record 1 commit`);
+            assert.ok(
+                Object.values(bpMeta?.committed ?? {}).some((e) => e.kind === arm.expectedKind),
+                `${arm.name}: committed entry must have kind=${arm.expectedKind}`,
+            );
+
+            const loopVerdicts = judgeVerdicts.filter((v) => v.lane === "loop");
+            assert.equal(loopVerdicts.length, 1, `${arm.name}: Round 2 must run loop continuity judge`);
+            assert.equal(loopVerdicts[0]!.folded, true, `${arm.name}: loop judge must run in folded (I2) regime`);
+            assert.equal(
+                loopVerdicts[0]!.ok,
+                true,
+                `${arm.name}: Round 2 continuity judge must exempt sanctioned ${arm.expectedKind} before sumIdx, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
+            );
+            for (const v of judgeVerdicts) {
+                assert.equal(v.ok, true, `${arm.name}: unexpected invariant-judge violation: ${JSON.stringify(v.violations)}`);
+            }
+
+            // Negative control: omitting sanctionedRewrittenIds on the exact same R1 -> R2 pair must still trip I2!
+            const negVerdicts: JudgeVerdict[] = [];
+            _setInvariantJudgeForTest(true, (v) => negVerdicts.push(v));
+            maybeJudgeContinuity(JSON.stringify(r1Inner), JSON.stringify(r2Inner), "google", `neg-${arm.expectedKind}`);
+            assert.equal(negVerdicts.length, 1, `${arm.name}: negative control must emit verdict`);
+            assert.equal(negVerdicts[0]!.ok, false, `${arm.name}: without sanctionedRewrittenIds, pre-anchor rewrite must fail I2`);
+            assert.ok(
+                negVerdicts[0]!.violations.some((v) => v.kind === "mid-history-rewrite" || v.kind === "mid-history-drop"),
+                `${arm.name}: negative control must flag mid-history-rewrite or mid-history-drop, got: ${JSON.stringify(negVerdicts[0]!.violations)}`,
+            );
+        } finally {
+            _setInvariantJudgeForTest(false);
+            await closeServer(proxy);
+            await closeServer(upstream);
+            dropSessionForGc(arm.convId);
+        }
+    }
+});

@@ -25,7 +25,8 @@ import { base64ImageCost } from "../src/image-tokens.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
 import { loadOptions, parseCompressSettings, type CompressSettings } from "../src/config.js";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.js";
-import { parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/store.js";
+import { contentStoreOf, parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/store.js";
+import { effectiveTokenCountDetailed } from "../src/server.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
 import { _resetSessionsForTest, acquireInFlight, createSession, getSession, markDirty, releaseInFlight, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
@@ -1632,5 +1633,459 @@ test("AC-R2-6 prepareGoogle pure SQLite writerOff + ingestClean keeps delta inge
         } catch {
             /* best-effort cleanup on Windows */
         }
+    }
+});
+
+test("AC-R3-H1: dedupReads truncation-first matrix and CCR stored-placeholder redline", () => {
+    const t0 = 1_700_000_000_000;
+    const fullBody = "Showing lines 1-1200 of 1200\n" + makeText("complete-file-1200-lines", 4_000);
+    const fullFrom100 = "Showing lines 100-1200 of 1200\n" + makeText("complete-from-100", 4_000);
+    const fullNoHeader = makeText("complete-no-header", 4_000);
+
+    // 1. Parameterized same-start open-ended (no EndLine) matrix:
+    //    older complete read vs newer truncated/partial/complete variants
+    const matrix: Array<{
+        name: string;
+        path: string;
+        startLine?: number;
+        olderText: string;
+        newerText: string;
+        expectSuperseded: boolean;
+    }> = [
+        {
+            name: "Partial read + byte limit header",
+            path: "src/m_partial.ts",
+            olderText: fullBody,
+            newerText:
+                "Partial read (lines 1-794 of 794). Showing bytes 0-46080 of 56043 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46080.\n" +
+                makeText("partial-read-body", 4_000),
+            expectSuperseded: false,
+        },
+        {
+            name: "Showing bytes ... truncated without Partial read prefix",
+            path: "src/m_bytes.ts",
+            olderText: fullBody,
+            newerText: "Showing bytes 0-46080 of 56043, truncated\n" + makeText("bytes-truncated-body", 4_000),
+            expectSuperseded: false,
+        },
+        {
+            name: "Showing lines 1-420 of 1200 (silent line cap, no Partial/truncated wording)",
+            path: "src/m_linescap.ts",
+            olderText: fullBody,
+            newerText: "Showing lines 1-420 of 1200\n" + makeText("lines-1-420-body", 4_000),
+            expectSuperseded: false,
+        },
+        {
+            name: "JSON-wrapped truncated: true flag",
+            path: "src/m_json_trunc.ts",
+            olderText: fullBody,
+            newerText: JSON.stringify({ truncated: true, output: makeText("json-trunc-body", 4_000) }),
+            expectSuperseded: false,
+        },
+        {
+            name: "Same non-zero StartLine=100 without EndLine, newer truncated at line 500 of 1200",
+            path: "src/m_start100_trunc.ts",
+            startLine: 100,
+            olderText: fullFrom100,
+            newerText: "Showing lines 100-500 of 1200\n" + makeText("start100-trunc-body", 4_000),
+            expectSuperseded: false,
+        },
+        {
+            name: "Same non-zero StartLine=100 without EndLine, newer complete 100-1200 of 1200",
+            path: "src/m_start100_full.ts",
+            startLine: 100,
+            olderText: fullFrom100,
+            newerText: "Showing lines 100-1200 of 1200\n" + makeText("start100-full-v2", 4_000),
+            expectSuperseded: true,
+        },
+        {
+            name: "Same open-ended read, newer complete 1-80 of 80",
+            path: "src/m_complete_hdr.ts",
+            olderText: "Showing lines 1-80 of 80\n" + makeText("small-v1", 4_000),
+            newerText: "Showing lines 1-80 of 80\n" + makeText("small-v2", 4_000),
+            expectSuperseded: true,
+        },
+        {
+            name: "Same open-ended read, newer untruncated headerless full content",
+            path: "src/m_complete_plain.ts",
+            olderText: fullNoHeader,
+            newerText: makeText("complete-no-header-v2", 4_000),
+            expectSuperseded: true,
+        },
+    ];
+
+    const msgs: BiliMessage[] = [makeUserMsg("u0", "run dedupReads truncation-first matrix")];
+    const olderMsgIndices: Array<{ name: string; idx: number; olderText: string; expectSuperseded: boolean }> = [];
+    for (let i = 0; i < matrix.length; i++) {
+        const tc = matrix[i]!;
+        const args = tc.startLine !== undefined ? { Path: tc.path, StartLine: tc.startLine } : { Path: tc.path };
+        msgs.push(makeGoogleAssistantCall(`c_old_${i}`, `call_old_${i}`, "read_file", args));
+        const olderIdx = msgs.length;
+        msgs.push(makeGoogleToolResult(`r_old_${i}`, `call_old_${i}`, "read_file", tc.olderText));
+        msgs.push(makeGoogleAssistantCall(`c_new_${i}`, `call_new_${i}`, "read_file", args));
+        msgs.push(makeGoogleToolResult(`r_new_${i}`, `call_new_${i}`, "read_file", tc.newerText));
+        olderMsgIndices.push({ name: tc.name, idx: olderIdx, olderText: tc.olderText, expectSuperseded: tc.expectSuperseded });
+    }
+
+    // 2. CCR [acp-stored #mNNNNN] placeholder redline matrix:
+    //    (a) older verbatim read vs newer CCR placeholder -> older MUST NOT be superseded
+    //    (b) older CCR placeholder vs newer verbatim read -> older CCR handle MUST NOT be overwritten
+    //    (c) both CCR placeholders -> neither modified
+    const ccrPlaceholderNew = buildStoredPlaceholder({
+        ref: "m00041",
+        kind: "file read",
+        tokens: 4_500,
+        head: "export function alpha() {}",
+        command: "read_file src/ccr_newer.ts",
+        lines: 1200,
+        preview: "preview snippet of ccr_newer.ts",
+        retrieveToolName: "acp_retrieve",
+    });
+    const ccrPlaceholderOld = buildStoredPlaceholder({
+        ref: "m00042",
+        kind: "file read",
+        tokens: 4_500,
+        head: "export function beta() {}",
+        command: "read_file src/ccr_older.ts",
+        lines: 1200,
+        preview: "preview snippet of ccr_older.ts",
+        retrieveToolName: "acp_retrieve",
+    });
+    const ccrPlaceholderBoth1 = buildStoredPlaceholder({
+        ref: "m00043",
+        kind: "file read",
+        tokens: 4_500,
+        head: "export function gamma1() {}",
+        lines: 900,
+        retrieveToolName: "acp_retrieve",
+    });
+    const ccrPlaceholderBoth2 = buildStoredPlaceholder({
+        ref: "m00044",
+        kind: "file read",
+        tokens: 4_500,
+        head: "export function gamma2() {}",
+        lines: 900,
+        retrieveToolName: "acp_retrieve",
+    });
+    assert.equal(isStoredPlaceholderText(ccrPlaceholderNew), true);
+    assert.equal(isStoredPlaceholderText(ccrPlaceholderOld), true);
+
+    // (a) older full read vs newer CCR placeholder
+    msgs.push(makeGoogleAssistantCall("c_ccr_a1", "call_ccr_a1", "read_file", { Path: "src/ccr_newer.ts" }));
+    const ccrAOlderIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_a1", "call_ccr_a1", "read_file", fullBody));
+    msgs.push(makeGoogleAssistantCall("c_ccr_a2", "call_ccr_a2", "read_file", { Path: "src/ccr_newer.ts" }));
+    const ccrANewerIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_a2", "call_ccr_a2", "read_file", ccrPlaceholderNew));
+
+    // (b) older CCR placeholder vs newer full read
+    msgs.push(makeGoogleAssistantCall("c_ccr_b1", "call_ccr_b1", "read_file", { Path: "src/ccr_older.ts" }));
+    const ccrBOlderIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_b1", "call_ccr_b1", "read_file", ccrPlaceholderOld));
+    msgs.push(makeGoogleAssistantCall("c_ccr_b2", "call_ccr_b2", "read_file", { Path: "src/ccr_older.ts" }));
+    const ccrBNewerIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_b2", "call_ccr_b2", "read_file", fullBody));
+
+    // (c) both CCR placeholders
+    msgs.push(makeGoogleAssistantCall("c_ccr_c1", "call_ccr_c1", "read_file", { Path: "src/ccr_both.ts" }));
+    const ccrCOlderIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_c1", "call_ccr_c1", "read_file", ccrPlaceholderBoth1));
+    msgs.push(makeGoogleAssistantCall("c_ccr_c2", "call_ccr_c2", "read_file", { Path: "src/ccr_both.ts" }));
+    const ccrCNewerIdx = msgs.length;
+    msgs.push(makeGoogleToolResult("r_ccr_c2", "call_ccr_c2", "read_file", ccrPlaceholderBoth2));
+
+    msgs.push(makeUserMsg("u_tail", "done"));
+
+    const res = applyBatchPrunePass(msgs, {
+        config: {
+            enabled: true,
+            dedupReads: true,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        countTokens,
+    });
+
+    for (const check of olderMsgIndices) {
+        const outText = res.messages[check.idx]!.text ?? "";
+        if (check.expectSuperseded) {
+            assert.ok(
+                outText.includes("[acp-pruned: superseded read"),
+                `${check.name}: expected older read to be superseded, got: ${outText.slice(0, 120)}`,
+            );
+        } else {
+            assert.equal(
+                outText,
+                check.olderText,
+                `${check.name}: truncated/partial newer read must NEVER supersede older complete read`,
+            );
+        }
+    }
+
+    assert.equal(res.messages[ccrAOlderIdx]!.text, fullBody, "CCR placeholder as newer read must NEVER supersede older verbatim read");
+    assert.equal(res.messages[ccrANewerIdx]!.text, ccrPlaceholderNew, "CCR placeholder as newer read must remain untouched");
+    assert.equal(res.messages[ccrBOlderIdx]!.text, ccrPlaceholderOld, "CCR placeholder as older read must NEVER be overwritten (preserves #m00042 retrieve handle)");
+    assert.equal(res.messages[ccrBNewerIdx]!.text, fullBody, "newer verbatim read after CCR placeholder must remain untouched");
+    assert.equal(res.messages[ccrCOlderIdx]!.text, ccrPlaceholderBoth1, "paired CCR placeholders must keep older handle untouched");
+    assert.equal(res.messages[ccrCNewerIdx]!.text, ccrPlaceholderBoth2, "paired CCR placeholders must keep newer handle untouched");
+});
+
+test("AC-R3-H3: estimate-grade emergency-snip avoids double-subtracting replayedSavingsTokens across staleSmallAnchorFallback and localInputEstimate while preserving post-fold AC-F2 guard", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const ccrCfg = { enabled: true, minToolTokens: 50_000 };
+        const snipCfg = applyCompressSettings(defaultConfig(100_000), 100_000, {
+            ccr: ccrCfg,
+            batchPrune: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: false,
+                snipEnabled: true,
+                snipTriggerRatio: 0.44,
+                snipTargetRatio: 0.36,
+                snipKeepRecentMessages: 2,
+                snipMinToolTokens: 250,
+                minSavingsTokens: 1_000,
+                minCooldownTurns: 0,
+                idleColdMinutes: 0,
+            },
+        }) as Config;
+        const primeCfg = applyCompressSettings(defaultConfig(100_000), 100_000, { ccr: ccrCfg }) as Config;
+
+        // Build a ~60K-tok pre-replay payload (~45K post-replay after a 15K committed dedup-read stub):
+        // - r_old: ~20K tok (seeded into batchPrune.committed with savedTokens=15_000)
+        // - r_big: ~10K tok (archivable emergency-snip target; shedding brings 45K -> ~35K <= 36K target)
+        // - m_live + u_live: ~30K tok live history
+        const oldReadText = makeText("old-pruned-read", 80_000);
+        const bigBashText = makeText("archivable-bash-log", 40_000);
+        const buildBody = (liveCharsEach = 60_000) => ({
+            contents: [
+                { role: "user", parts: [{ text: "start investigation" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_old", name: "read_file", args: { Path: "src/old.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_old", name: "read_file", response: { output: oldReadText } } }] },
+                { role: "model", parts: [{ functionCall: { id: "c_big", name: "bash", args: { cmd: "npm run diag" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_big", name: "bash", response: { output: bigBashText } } }] },
+                { role: "model", parts: [{ text: makeText("live-analysis", liveCharsEach) }] },
+                { role: "user", parts: [{ text: makeText("live-followup", liveCharsEach) }] },
+                { role: "model", parts: [{ text: "short tail reply" }] },
+                { role: "user", parts: [{ text: "short tail ask" }] },
+            ],
+        });
+
+        const primeSessionWithCommittedPrune = async (sid: string, liveCharsEach = 60_000) => {
+            const session = getSession(sid);
+            storeEffectiveCcr(session, ccrCfg);
+            const body = buildBody(liveCharsEach);
+            const prime = await prepareGoogle(
+                structuredClone(body),
+                baseOpts,
+                core,
+                primeCfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                100_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const oldToolId = prime.processedMessages.find((m) => m.role === "tool" && m.toolName === "read_file")!.id;
+            session.metadata.batchPrune = {
+                ...createBatchPruneLedger(),
+                turnCounter: 5,
+                committed: {
+                    [oldToolId]: {
+                        kind: "dedup-read",
+                        stubText: "[acp-pruned: superseded read]",
+                        savedTokens: 15_000,
+                        committedAtTurn: 1,
+                    },
+                },
+            };
+            return { session, body, oldToolId, prime };
+        };
+
+        // Case 1: staleSmallAnchorFallback (503/drop fallback) returns 45K (already post-replay >= 44% trigger).
+        // Double-subtracting 15K replayedSavingsTokens would drop it to 30K (< 44%) and silence emergency-snip!
+        {
+            const { session, body, prime } = await primeSessionWithCommittedPrune("ac-r3-h3-stale-small");
+            session.stats.lastInputTokens = 4_000;
+            session.stats.lastInputTokensSource = "estimate";
+            session.stats.lastUsageGradeTokens = 4_000;
+            session.stats.contextTokensSource = "estimate";
+            session.stats.contextEstimateTokens = 45_000;
+            session.stats.localInputEstimate = 0;
+
+            const verdict = effectiveTokenCountDetailed(session, prime.originalMessages, 0);
+            assert.equal(verdict.source, "estimate");
+            assert.equal(verdict.tokens, 45_000);
+            assert.equal(verdict.reflectsReplay, true, "staleSmallAnchorFallback must mark reflectsReplay=true");
+
+            const prep = await prepareGoogle(
+                structuredClone(body),
+                baseOpts,
+                core,
+                snipCfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                100_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const bpAfter = prep.session.metadata.batchPrune as { lastSnipTurn?: number; committed?: Record<string, { kind: string }> };
+            assert.ok(bpAfter.lastSnipTurn !== undefined, "staleSmallAnchorFallback at 45% must trigger emergency-snip without double-subtracting 15K");
+            assert.ok(Object.values(bpAfter.committed ?? {}).some((e) => e.kind === "emergency-snip"));
+            assert.ok(Object.keys(contentStoreOf(prep.session)?.byRef ?? {}).length >= 1, "snipped tool output must be archived losslessly in contentStore");
+        }
+
+        // Case 2: localInputEstimate <= raw (503/drop sets anchorStale=true) returns 45K (post-replay outbound estimate).
+        {
+            const { session, body, prime } = await primeSessionWithCommittedPrune("ac-r3-h3-local-estimate");
+            session.stats.lastInputTokens = 38_000;
+            session.stats.lastInputTokensSource = "usage";
+            session.stats.contextTokensSource = "estimate";
+            session.stats.localInputEstimate = 45_000;
+
+            const verdict = effectiveTokenCountDetailed(session, prime.originalMessages, 0);
+            assert.equal(verdict.source, "estimate");
+            assert.equal(verdict.tokens, 45_000);
+            assert.equal(verdict.reflectsReplay, true, "localInputEstimate <= raw must mark reflectsReplay=true");
+
+            const prep = await prepareGoogle(
+                structuredClone(body),
+                baseOpts,
+                core,
+                snipCfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                100_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const bpAfter = prep.session.metadata.batchPrune as { lastSnipTurn?: number; committed?: Record<string, { kind: string }> };
+            assert.ok(bpAfter.lastSnipTurn !== undefined, "localInputEstimate at 45% must trigger emergency-snip without double-subtracting 15K");
+            assert.ok(Object.values(bpAfter.committed ?? {}).some((e) => e.kind === "emergency-snip"));
+        }
+
+        // Case 3: Post-fold AC-F2 guard — stale pre-fold localInputEstimate (52K) when folded egress is ~30K pre-replay (~15K post-replay < 44K):
+        // postFoldPreReplay < tokenCount MUST take precedence and prevent false emergency-snip!
+        {
+            const { session, body, prime } = await primeSessionWithCommittedPrune("ac-r3-h3-postfold-guard");
+            const byRaw = session.state.messageRefs.byRaw;
+            const liveMsgs = prime.originalMessages;
+            const foldStartRef = byRaw[liveMsgs[5]!.id]!;
+            const foldEndRef = byRaw[liveMsgs[6]!.id]!;
+            const foldRes = applyRanges(
+                parseCompressInput({
+                    content: [{
+                        startId: foldStartRef,
+                        endId: foldEndRef,
+                        topic: "Folded live analysis",
+                        summary: "Summarized earlier analysis and follow-up cleanly.",
+                    }],
+                }),
+                {
+                    core,
+                    config: primeCfg,
+                    messages: prime.processedMessages,
+                    compressMessages: liveMsgs,
+                    session,
+                    log: () => {},
+                },
+            );
+            assert.equal(foldRes.outcome, "applied", `setup fold must succeed: ${foldRes.text}`);
+            // Keep stale pre-fold localInputEstimate=52_000 (with compressCreditTokens=0 so effectiveTokenCount falls through to estimate=52_000)
+            session.stats.compressCreditTokens = 0;
+            session.stats.lastInputTokens = 50_000;
+            session.stats.lastInputTokensSource = "usage";
+            session.stats.contextTokensSource = "estimate";
+            session.stats.localInputEstimate = 52_000;
+
+            const prep = await prepareGoogle(
+                structuredClone(body),
+                baseOpts,
+                core,
+                snipCfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                100_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const bpAfter = prep.session.metadata.batchPrune as { lastSnipTurn?: number; committed?: Record<string, { kind: string }> };
+            assert.equal(bpAfter.lastSnipTurn, undefined, "post-fold egress (~30K pre-replay / ~15K post-replay) < 52K stale estimate must NOT falsely trigger emergency-snip");
+            assert.equal(Object.values(bpAfter.committed ?? {}).some((e) => e.kind === "emergency-snip"), false);
+        }
+
+        // Case 4: Unreplayed inbound upper bound (anonymousPrefixAffinity -> reflectsReplay=false) on ~50K pre-replay payload:
+        // subtracting 15K replayedSavingsTokens ONCE brings it to ~35K (< 44K), so emergency-snip must NOT falsely fire.
+        {
+            const { session, body, prime } = await primeSessionWithCommittedPrune("ac-r3-h3-anon-unreplayed", 40_000);
+            session.metadata.anonymousPrefixAffinity = true;
+            session.stats.lastInputTokens = 0;
+            delete session.stats.lastInputTokensSource;
+            delete session.stats.lastUsageGradeTokens;
+            session.stats.localInputEstimate = 0;
+
+            const verdict = effectiveTokenCountDetailed(session, prime.originalMessages, 0);
+            assert.equal(verdict.source, "estimate");
+            assert.equal(verdict.reflectsReplay, false, "anonymousPrefixAffinity raw bound must mark reflectsReplay=false");
+
+            const prep = await prepareGoogle(
+                structuredClone(body),
+                baseOpts,
+                core,
+                snipCfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                100_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const bpAfter = prep.session.metadata.batchPrune as { lastSnipTurn?: number; committed?: Record<string, { kind: string }> };
+            assert.equal(bpAfter.lastSnipTurn, undefined, "unreplayed raw upper bound (~50K) minus 15K replay savings (~35K < 44K) must NOT falsely trigger emergency-snip");
+        }
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
     }
 });

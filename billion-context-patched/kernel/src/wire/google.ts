@@ -218,7 +218,11 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
           : typeof inlineSnake?.data === "string"
             ? inlineSnake.data
             : undefined;
-      if (inlineMime !== undefined && inlineData !== undefined) {
+      if (
+        inlineMime !== undefined &&
+        inlineMime.trim().toLowerCase().startsWith("image/") &&
+        inlineData !== undefined
+      ) {
         const base = deriveCanonicalMessageId(
           isModel ? "assistant" : "user",
           "text",
@@ -691,6 +695,8 @@ function toolResultParts(m: BiliMessage): GooglePart[] {
       if (absorbIdx !== -1) {
         const fullText = m.text;
         const absorbSuffix = fullText.slice(absorbIdx).trim();
+        const beforeAbsorb = fullText.slice(0, absorbIdx).trimEnd();
+        const isStoredPlusAbsorb = isStoredPlaceholderText(beforeAbsorb);
         let changed = false;
         const projected = raw.map((p) => {
           const fr = p.functionResponse!;
@@ -703,11 +709,13 @@ function toolResultParts(m: BiliMessage): GooglePart[] {
             ...p,
             functionResponse: {
               ...fr,
-              response: projectAbsorbIntoResponse(
-                fr.response,
-                fullText,
-                absorbSuffix,
-              ),
+              response: isStoredPlusAbsorb
+                ? { output: fullText }
+                : projectAbsorbIntoResponse(
+                    fr.response,
+                    fullText,
+                    absorbSuffix,
+                  ),
             },
           };
         });
