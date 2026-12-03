@@ -380,6 +380,7 @@ test("#4982 e2e: draining same-lane predecessor + squatter → newcomer ladders 
         const p1 = spawnBili(sandbox, port);
         p1Ref = p1;
         if (!(await waitForStatus(port, 90_000))) throw new Error(`P1 never became ready:\n${p1.out.value}`);
+        await waitUntil(() => readMarkers(stateHome).some((m) => m.pid === p1.child.pid), 10_000, "P1 to write its registry marker");
         const p1Marker = readMarkers(stateHome).find((m) => m.pid === p1.child.pid);
         assert.ok(p1Marker, "P1 must have registered itself");
 

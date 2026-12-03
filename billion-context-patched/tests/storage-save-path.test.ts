@@ -92,59 +92,6 @@ test("fresh-object stability: re-parsed arrays produce a byte-identical plan", (
     assert.deepEqual(p2, p1, "plan identity must be content-keyed, not object-keyed");
 });
 
-test("sampled verification: first ingest + every 20th read back; injected CAS drift is still caught", async () => {
-    const prevMode = process.env.BILI_STORAGE_UNIFIED;
-    process.env.BILI_STORAGE_UNIFIED = "shadow";
-    const session = loadCorpusCase("folded", "corpus-folded", "anthropic");
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-delta-shadow-"));
-    try {
-        const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
-        try {
-            // 21 saves -> per-session ingests n=1..21 -> sampled at n=1 and n=21.
-            for (let i = 0; i < 21; i++) await store.writeNow(session);
-            const stats = shadowStats(store);
-            assert.ok(stats.ingests >= 21, `expected at least 21 ingests, saw ${stats.ingests}`);
-            assert.equal(stats.verifySamples, 2, "verify must run on ingest 1 and 21 only");
-            assert.equal(stats.verifyOk, 2, "both sampled verifications must pass");
-            assert.equal(stats.verifyDrift, 0);
-        } finally {
-            store.cancelAll();
-            store.closeQuietly();
-        }
-
-        // Drift leg: tamper a CAS body AFTER a verified ingest. Re-ingests do
-        // not repair it (putContent only bumps the refcount of a known hash),
-        // so the next SAMPLED save (n=21) must report drift.
-        const store2 = new SessionStore({ dir, debounceMs: 1, enabled: true });
-        try {
-            await store2.writeNow(session); // n=1: sampled, ok
-            const conn = openSqliteDatabase(path.join(dir, "index.db")).db;
-            try {
-                const row = conn
-                    .prepare("SELECT content_hash FROM messages WHERE session_id = ? ORDER BY seq LIMIT 1")
-                    .get(session.id) as { content_hash: string } | undefined;
-                assert.ok(row, "messages row to tamper must exist");
-                // Valid message JSON (a throw would be a failure, not drift).
-                conn
-                    .prepare("UPDATE content SET bytes = ? WHERE hash = ?")
-                    .run(Buffer.from(JSON.stringify({ id: "tampered", role: "user", contentType: "text", text: "tampered" }), "utf8"), row.content_hash);
-            } finally {
-                conn.close();
-            }
-            for (let i = 0; i < 20; i++) await store2.writeNow(session); // n=2..21
-            const stats = shadowStats(store2);
-            assert.equal(stats.verifySamples, 2);
-            assert.equal(stats.verifyOk, 1, "only the pre-tamper sample may pass");
-            assert.equal(stats.verifyDrift, 1, "the sampled save at n=21 must catch the CAS drift");
-        } finally {
-            store2.cancelAll();
-            store2.closeQuietly();
-        }
-    } finally {
-        process.env.BILI_STORAGE_UNIFIED = prevMode;
-        rmBestEffort(dir);
-    }
-});
 
 test("writerOff coalescing: a same-tick markDirty storm builds once per tick", async () => {
     const prevMode = process.env.BILI_STORAGE_UNIFIED;

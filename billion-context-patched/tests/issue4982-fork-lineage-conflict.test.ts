@@ -20,13 +20,9 @@ test("#4982: a mirror with an exhausted store still attempts the queued fork (ne
     const stats = { disabled: true };
     const shadow = {
         stats,
-        sync: null,
-        backend: {
-            async lastLiveSeq() { backendCalls++; return 0; },
-            async cloneSessionRows() { cloneCalls++; return false; },
-        },
-        async enqueue<T>(work: () => Promise<T>): Promise<T> {
-            return work();
+        sync: {
+            lastLiveSeq() { backendCalls++; return 0; },
+            cloneSessionRows() { cloneCalls++; return false; },
         },
     } as unknown as UnifiedShadow;
     const child: LegacySessionLike = {

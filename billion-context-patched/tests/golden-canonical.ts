@@ -39,6 +39,12 @@ export function sha256(s: string): string {
     return createHash("sha256").update(s, "utf8").digest("hex");
 }
 
-export function sortObjectKeys(value: unknown): unknown {
-    return canonicalize(value);
+export function sortObjectKeys(v: unknown): unknown {
+    if (Array.isArray(v)) return v.map(sortObjectKeys);
+    if (v && typeof v === "object" && !(v instanceof Map) && !(v instanceof Set)) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(v as Record<string, unknown>).sort()) out[k] = sortObjectKeys((v as Record<string, unknown>)[k]);
+        return out;
+    }
+    return v;
 }
