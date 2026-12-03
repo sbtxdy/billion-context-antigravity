@@ -7,7 +7,6 @@ import { buildStoredPlaceholder, createInitialState } from "acp-kernel";
 import { exportSession, renderSessionJsonlFromTables } from "../src/export.ts";
 import { SessionStore } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
-import { SqliteBackend } from "../src/storage/backend.ts";
 import { planIngest } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
@@ -66,7 +65,7 @@ for (const [name, raw, expected] of [
             const value = session();
             seed(store, value, raw, false);
             const before = store.getMessages(value.id, { includeRetired: true });
-            const output = records(await renderSessionJsonlFromTables(new SqliteBackend(store), value.id, true));
+            const output = records(await renderSessionJsonlFromTables(store, value.id, true));
             assert.equal(output[0]!.source, "unified");
             const messages = output.filter((line) => line.type === "message");
             assert.equal(messages.length, 2);
@@ -123,7 +122,7 @@ test("full export still resolves object placeholders after a non-object row", as
         seed(store, value, "null", false);
         const ccr = new Map([["m00002", "original content\nwith Unicode 日本語"]]);
         for (const full of [false, true]) {
-            const output = records(await renderSessionJsonlFromTables(new SqliteBackend(store), value.id, full, ccr));
+            const output = records(await renderSessionJsonlFromTables(store, value.id, full, ccr));
             const messages = output.filter((line) => line.type === "message");
             assert.equal(messages[0]!.message, null);
             assert.deepEqual(messages[1]!.message, full

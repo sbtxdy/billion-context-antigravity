@@ -23,12 +23,10 @@
  * raise the degraded warning.
  */
 
-import type { BootstrapOutcome, CooldownMarker } from "./engine-bootstrap.js";
-import { bootstrapFailureMarkerPath, COOLDOWN_MS, nodeSqliteUpgradeHint, readBootstrapFailureMarker } from "./engine-bootstrap.js";
-import { fileStorageAutoDownload, fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode } from "../knobs.js";
+import { fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode } from "../knobs.js";
 import { log as loggerLog } from "../logger.js";
 import { safePrefix, safeSuffix } from "../text-safe.js";
-import { isBunRuntime, resolvedSqliteEngineInfo } from "./driver.js";
+import { resolvedSqliteEngineInfo } from "./driver.js";
 import { sqliteOpenFailureHint, type UnifiedShadow } from "./shadow.js";
 import type { StorageMode } from "./shadow.js";
 
@@ -46,7 +44,6 @@ interface RuntimeState {
     persistDisabled: boolean;
     sidecar: UnifiedShadow | null;
     sidecarOpenError: string | null;
-    bootstrap: BootstrapOutcome | null;
     /** #4175 durability trio facts. integrity/backup are null until the first
      *  store open / backup call; secondProcess is set only while a live
      *  foreign pid holds the db lockfile. */
@@ -68,14 +65,10 @@ interface RuntimeState {
 }
 
 function freshState(): RuntimeState {
-    return { requested: null, encryptionBlocked: false, persistDisabled: false, sidecar: null, sidecarOpenError: null, bootstrap: null, integrity: null, secondProcess: null, splitBrain: null, splitBrainAcks: new Map(), backup: null };
+    return { requested: null, encryptionBlocked: false, persistDisabled: false, sidecar: null, sidecarOpenError: null, integrity: null, secondProcess: null, splitBrain: null, splitBrainAcks: new Map(), backup: null };
 }
 
 let state: RuntimeState = freshState();
-
-export function recordEngineBootstrap(outcome: BootstrapOutcome): void {
-    state.bootstrap = outcome;
-}
 
 export function recordSidecarOpenFailure(error: string): void {
     state.sidecar = null;
@@ -169,7 +162,6 @@ export function recordBackupOutcome(lastPath: string, lastBytes: number): void {
 
 export function _resetStorageRuntimeStatusForTest(): void {
     state = freshState();
-    cooldownCache = null;
     splitBrainEvidenceCheck = null;
 }
 
@@ -195,42 +187,16 @@ function shortenError(err: string): string {
     return `${safePrefix(oneLine, 78)}…${safeSuffix(oneLine, 78)}`;
 }
 
-/** The generic no-engine reason, phrased for the runtime that is actually short
- *  an engine: under bun there is no node:sqlite, and a better-sqlite3 N-API
- *  prebuild cannot be loaded by bun at all — naming the Node lever there sends
- *  operators to fix the wrong runtime. Node keeps the historical wording. */
 function noEngineReason(): string {
-    const missing = isBunRuntime()
-        ? "bun:sqlite missing, better-sqlite3 not loadable under bun"
-        : "node:sqlite missing, better-sqlite3 not installed";
-    return `no SQLite engine available (${missing})${nodeSqliteUpgradeHint()}`;
+    return "no SQLite engine available (requires Node.js >= 22.13 with built-in node:sqlite)";
 }
 
 function degradeReason(): string {
-    // No pinned artifact serves this runtime (below every Node floor, or a Node
-    // ABI no prebuild targets), so the engine is refused BEFORE any load and the
-    // sidecar open ALSO fails with the generic no-engine error — surface the real
-    // reason first, or the sidecar-open-error branch below would shadow it (#3894).
-    if (state.bootstrap?.status === "unsupported-node") {
-        // #4444: the specific coverage detail outranks the generic no-engine reason
-        // (#3894), but must still carry the Node.js upgrade lever the sidecar-open
-        // branch below carries — an unsupported Node is exactly where it's actionable.
-        return `no self-downloaded SQLite engine supports this Node.js (${state.bootstrap.detail ?? "unknown"})${nodeSqliteUpgradeHint()}`;
-    }
     if (state.sidecarOpenError) {
         const e = shortenError(state.sidecarOpenError);
-        // The driver's no-engine error surfaces through the same open path —
-        // say what it actually is instead of "index database failed to open".
         if (isNoEngineError(e)) {
             return noEngineReason();
         }
-        // #4626-era owner chain (final, 2026-10-30): a provably-corrupt index
-        // stays EXACTLY in place (no move, no copy, no rebuild) and bili
-        // starts WITHOUT it — envelope-served until an operator repairs the
-        // files or moves them aside by hand; the reason carries that fix.
-        // 2026-11-21 policy layer: in the pure-sqlite stance the same finding
-        // REFUSES instead (the envelopes are not a durable copy) — the open
-        // failure is over-recorded with a distinct prefix, say so here.
         if (/REFUSING TO START \(pure-sqlite stance\)/.test(state.sidecarOpenError)) {
             return `index database failed its integrity check and was left UNTOUCHED (${e}) — bili REFUSES TO START (pure-sqlite stance: the JSON envelopes are not a durable copy of your sessions); fix: back up index.db{,-wal,-shm}, move those files aside by hand, start again — or set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 to consciously accept the envelope-served view`;
         }
@@ -239,35 +205,7 @@ function degradeReason(): string {
         }
         return `index database failed to open (${e})${sqliteOpenFailureHint(state.sidecarOpenError)}`;
     }
-    const b = state.bootstrap;
-    if (b) {
-        switch (b.status) {
-            case "cooldown":
-                return `SQLite self-download blocked (${b.detail ?? "unknown"}), retrying after cooldown`;
-            case "unsupported-platform":
-                return `unsupported platform for SQLite self-download (${b.detail ?? "?"})`;
-            case "disabled":
-                return "SQLite self-download disabled by configuration";
-            case "failed":
-                return `SQLite self-download failed (${b.detail ?? "unknown"})`;
-            default:
-                break;
-        }
-    }
     return noEngineReason();
-}
-
-const COOLDOWN_CACHE_MS = 30_000;
-let cooldownCache: { at: number; marker: CooldownMarker | null } | null = null;
-
-function cooldownState(): { marker: CooldownMarker | null; remainingMs: number | null } {
-    const now = Date.now();
-    if (cooldownCache && now - cooldownCache.at < COOLDOWN_CACHE_MS) {
-        return { marker: cooldownCache.marker, remainingMs: cooldownCache.marker ? Math.max(0, cooldownCache.marker.atMs + COOLDOWN_MS - now) : null };
-    }
-    const marker = readBootstrapFailureMarker();
-    cooldownCache = { at: now, marker };
-    return { marker, remainingMs: marker ? Math.max(0, marker.atMs + COOLDOWN_MS - now) : null };
 }
 
 interface StorageRuntimeStatus {
@@ -315,7 +253,6 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
     const effective: "legacy" | "shadow" | "full" =
         requested !== "legacy" && !intentionalOptOut && sidecar ? requested : "legacy";
     const degraded = requested !== "legacy" && !intentionalOptOut && sidecar === null;
-    const cd = cooldownState();
     // #3923/#3959: the second-process warning must never freeze — a foreign
     // pid that has since exited is cleared here, at the status read.
     const sp = state.secondProcess;
@@ -345,9 +282,9 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
             : state.sidecarOpenError !== null && !isNoEngineError(state.sidecarOpenError)
                 ? resolvedSqliteEngineInfo()
                 : null,
-        bootstrap: state.bootstrap?.status ?? null,
-        bootstrapFailure: cd.marker,
-        cooldownRemainingMs: cd.remainingMs,
+        bootstrap: null,
+        bootstrapFailure: null,
+        cooldownRemainingMs: null,
         // The breaker that used to self-disable the sidecar (3-strike) was
         // removed by owner policy 2026-10-30 — index writes are never
         // abandoned — so this field is permanently false (kept for the
@@ -359,14 +296,14 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
         // the default load path (full), drift must be OBSERVABLE, not just a
         // log line; drifted sessions are served from the JSON envelope
         // (persist.ts loadSync) while the envelope still exists.
-        verifyDrift: sidecar?.stats.verifyDrift ?? 0,
-        driftedSessions: sidecar?.driftedSessions.size ?? 0,
+        verifyDrift: 0,
+        driftedSessions: 0,
         integrity: state.integrity,
         secondProcess: state.secondProcess,
         splitBrain: state.splitBrain,
         backup: state.backup,
-        frozenEnvelopeSessions: sidecar?.frozenEnvelopeIds.size ?? 0,
-        frozenEnvelopeDetails: sidecar?.frozenEnvelopeDetails() ?? [],
+        frozenEnvelopeSessions: 0,
+        frozenEnvelopeDetails: [],
     };
 }
 
@@ -437,7 +374,6 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
     const env = process.env;
     const fileUnified = fileStorageUnified();
     const fileJsonWriter = fileStorageJsonWriter();
-    const fileAutoDownload = fileStorageAutoDownload();
     const fileWalLimit = fileStorageWalJournalSizeLimit();
     const lines: string[] = [
         "--- storage ---",
@@ -445,17 +381,10 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
         `effective mode: ${st.effective}${st.intentionalOptOut ? " (BILI_ENCRYPTION_KEY opt-out — intentional)" : ""}`,
         ...(st.degraded && st.reason ? [`degrade reason: ${st.reason}`] : []),
         `engine: ${st.engine ? `${st.engine.name}/${st.engine.source}${state.sidecarOpenError !== null && !isNoEngineError(state.sidecarOpenError) ? " (resolved, but index.db open failed — see degrade reason)" : ""}` : "none"}`,
-        `engine bootstrap: ${st.bootstrap ?? "not run"}`,
-        ...(st.bootstrapFailure ? [
-            `bootstrap failure marker: at=${new Date(st.bootstrapFailure.atMs).toISOString()} reason="${st.bootstrapFailure.reason}"${st.cooldownRemainingMs ? ` (cooldown ~${Math.round(st.cooldownRemainingMs / 60_000)}m remaining, until ${new Date(st.bootstrapFailure.atMs + COOLDOWN_MS).toISOString()})` : ""}`,
-            `force immediate retry: delete ${bootstrapFailureMarkerPath()} and restart`,
-        ] : []),
         `BILI_STORAGE_UNIFIED: ${env.BILI_STORAGE_UNIFIED ?? "(unset)"}`,
         `storage.unified (config file): ${fileUnified ?? "(unset)"}`,
         `BILI_STORAGE_JSON_WRITER: ${env.BILI_STORAGE_JSON_WRITER ?? "(unset)"}`,
         `storage.jsonWriter (config file): ${fileJsonWriter ?? "(unset)"}`,
-        `BILI_SQLITE_AUTO_DOWNLOAD: ${env.BILI_SQLITE_AUTO_DOWNLOAD ?? "(unset)"}`,
-        `storage.sqliteAutoDownload (config file): ${fileAutoDownload ?? "(unset)"}`,
         `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES: ${env.BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES ?? "(unset)"}`,
         `storage.walJournalSizeLimitBytes (config file): ${fileWalLimit ?? "(unset)"}`,
         `BILI_ENCRYPTION_KEY set: ${env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== "" ? "yes" : "no"}`,

@@ -42,12 +42,12 @@ import { DatabaseSync } from "node:sqlite";
 import { UnifiedStore } from "../src/storage/store.js";
 import { UnifiedShadow, hadIntegrityQuickCheckFailure } from "../src/storage/shadow.js";
 import { resetIntegrityCheckStateForTests, setIntegritySyncThresholdForTests } from "../src/storage/integrity-check.js";
-import { probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
+import { probeBuiltinSqlite } from "../src/storage/driver.js";
 import { setLogCapture } from "../src/logger.js";
 import { SessionStore } from "../src/persist.js";
 import { _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.js";
 
-const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
+const HAS_ENGINE = probeBuiltinSqlite();
 const SKIP = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 
 function tmpDir(): string {

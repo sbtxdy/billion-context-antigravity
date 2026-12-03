@@ -31,19 +31,15 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
-import type { CcrLedgerRow } from "./slim.ts";
-import { splitMediaContent } from "./identity.js";
+import { planIngest, planIngestDelta, planIngestReanchor, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
-import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, type StorageBackend } from "./backend.ts";
-import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
+import type { MessageRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
@@ -84,11 +80,8 @@ export function storageStancePureSqlite(
     env: NodeJS.ProcessEnv = process.env,
     fileUnified?: string,
     fileJsonWriter?: string,
-    fileBackend?: string,
 ): boolean {
     if (resolveStorageMode(env, fileUnified) !== "full") return false;
-    if ((env.BILI_ENCRYPTION_KEY ?? "").trim() !== "") return false; // encryption blocks the sidecar → legacy-only, envelope IS the source of truth
-    if (resolveBackendName(env, fileBackend) !== "sqlite") return false; // network backends keep the envelope as the sync read path
     return effectiveJsonWriterOff(env, fileJsonWriter, fileUnified);
 }
 
@@ -121,13 +114,12 @@ function applyProvenCorruptionPolicy(
     env: NodeJS.ProcessEnv,
     fileUnified: string | undefined,
     fileJsonWriter: string | undefined,
-    fileBackend: string | undefined,
     detail: string,
     err: unknown,
 ): void {
     recordSidecarOpenFailure(detail);
     integrityQuickCheckFailed = true; // proven-corrupt: operator hand-fix only — no in-process auto-retry
-    if (!storageStancePureSqlite(env, fileUnified, fileJsonWriter, fileBackend) || legacyDegradeAllowed(env)) return;
+    if (!storageStancePureSqlite(env, fileUnified, fileJsonWriter) || legacyDegradeAllowed(env)) return;
     // Over-record so the status wire carries the REFUSAL, not the historical
     // degrade wording (degradeReason() branches on this prefix).
     recordSidecarOpenFailure(`REFUSING TO START (pure-sqlite stance): ${detail}`);
@@ -138,8 +130,6 @@ function applyProvenCorruptionPolicy(
     throw err;
 }
 
-const VERIFY_BATCH_SIZE = 32;
-
 /** Bound transient CAS strings during normal cold loads, not the retained history. */
 const VIEW_READ_BATCH_SIZE = 32;
 
@@ -149,27 +139,7 @@ interface ResidentFields {
     blockContents?: Map<string, { one: BlockView | null; full: BlockView }>;
 }
 
-
-/** #3133: read-back verification cadence — the verify leg (full read-back +
- *  double shadowDigest) is O(log) per save, while the drift it guards is a
- *  migration-parity property, not a per-commit one. The FIRST ingest of a
- *  session always verifies (cold-path full check), then every N-th. */
-export const VERIFY_EVERY_INGESTS = 20;
-
-/** #5744: wall-clock threshold for the slow-ingest warn (ms). The old
- *  request-level warn keyed on message count, which cannot separate a fast
- *  big session from a slow small one. */
 const SLOW_INGEST_WARN_MS = 500;
-
-/** #4323: consecutive sampled drifts required before escalating. A one-off
- *  drift is transient external churn (the watermark clear below heals it);
- *  N in a row proves the views are STRUCTURALLY divergent — the multi-writer
- *  signature (#394), where nothing this process does can converge them.
- *  Escalation = loud WARN with both sides' fold counts + freeze of THIS
- *  process's JSON envelope writes for the session (persist.ts consults
- *  envelopeFrozen on every save route); the unified store keeps receiving
- *  every save, and the first clean sample re-admits the session. */
-export const DRIFT_ESCALATE_STREAK = 3;
 
 /** #3823 + #4614: on win32 two open-time error strings are OS-level refusals,
  * not a corrupt index.db, so the generic "delete the file" recovery advice
@@ -273,73 +243,18 @@ export function orphanContents(legacy: LegacySessionLike): boolean {
 export class UnifiedShadow {
     readonly mode: StorageMode;
     readonly stats: ShadowStats = { ingests: 0, deltaIngests: 0, verifySamples: 0, verifyOk: 0, verifyDrift: 0, imports: 0, disabled: false, lastError: null, orphanSkips: 0 };
-    /** #3135 ④/#3818: sessions whose last sampled verify drifted. Members are
-     *  served from the JSON envelope by persist.loadSync (while it exists)
-     *  until a save verifies clean again; surfaced on /__bili/status wire as
-     *  driftedSessions so drift is observable, not just logged. */
-    readonly driftedSessions = new Set<string>();
-    /** #4323: per-session consecutive sampled-drift count (resets on a clean
-     *  sample). Per-process only, same as ingestCounts. */
-    readonly driftStreaks = new Map<string, number>();
-    /** #4323: sessions whose drift escalated to DRIFT_ESCALATE_STREAK — this
-     *  process stops writing their JSON envelopes (persist.ts routes their
-     *  saves index-only) so a multi-writer ping-pong (#394) can no longer
-     *  churn the file copy; the first clean sample re-admits. */
-    readonly frozenEnvelopeIds = new Set<string>();
-    /** #5408: when (epoch ms) this process froze each session's envelope
-     *  writes — feeds the status wire and the skip-save logs so a frozen
-     *  session surfaces WITH an age and a reason instead of only a count. */
-    private readonly frozenEnvelopeSince = new Map<string, number>();
-    /** #7857-review F3: true when the store's legacy table group is absent
-     *  (the 7-table egress shape). There the sampled unified-vs-legacy view
-     *  comparison is structurally unverifiable: a NON-armed session's rows
-     *  are projected core-only by design (ingestCoreSessionOnly), so the
-     *  unified replay is empty while the live view holds the real history.
-     *  Running the sampler would false-positive every 20th save (a DIGEST
-     *  DRIFT error + watermark drop, then driftStreaks → DRIFT_ESCALATE_STREAK
-     *  → frozenEnvelopeIds FROZEN — restart data loss for the very shape
-     *  that must work). Armed sessions already bypass via egressOn; the
-     *  egress probe remains the plane's sole verification here. */
-    private skipViewVerification = false;
-    /** #3931 step 3: the sqlite fast lane. Null when the selected backend
-     *  is a network backend (mysql) — then every sync facade method below
-     *  returns its miss value (null / [] / no-op) and callers fall back to
-     *  the JSON envelope exactly as they do when no sidecar opened, while
-     *  the async twins route through `backend`. The sqlite path stays
-     *  byte-identical to the pre-step-3 behavior. */
-    private readonly sync: UnifiedStore | null;
+    private readonly sync: UnifiedStore;
     private closed = false;
-    /** Async contract backend (mysql when sync === null; SqliteBackend
-     *  wrapper is NOT constructed on the sqlite path — record()/viewFor()
-     *  keep calling the raw store synchronously). */
-    private readonly backend: StorageBackend | null = null;
-    /** Serializes async-backend work (record queue) the way the sync store
-     *  implicitly serialized inside one event-loop turn. */
-    private queueTail: Promise<void> = Promise.resolve();
     private readonly legacyLoad: (record: unknown) => LegacySessionLike | null;
-    /** #5103: the sqlite file behind this shadow (null on network backends).
-     *  Ingest-failure warnings must name it — "staying legacy-only" without a
-     *  path left users hunting %TEMP% logs for which file said what. */
-    private readonly dbPath: string | null;
-    /** Streak gauge for diagnostics/wire only — it never disables anything
-     *  (the breaker was removed, 2026-10-30 owner policy); resets on the next
-     *  successful ingest. */
+    private readonly dbPath: string;
     private consecutiveFailures = 0;
-    /** #3133: per-session ingest counters (verify sampling). Per-process
-     *  only — nothing persisted, no schema change. */
-    private readonly ingestCounts = new Map<string, number>();
-    /** Warn-dedup key of the last logged failure — the error message itself
-     *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
-     *  the message victim-specific where possible, so distinct victims still
-     *  each warn once. */
     private lastWarnKey: string | null = null;
 
-    private constructor(mode: StorageMode, store: UnifiedStore | null, legacyLoad: (record: unknown) => LegacySessionLike | null, backend?: StorageBackend, dbPath?: string) {
+    private constructor(mode: StorageMode, store: UnifiedStore, legacyLoad: (record: unknown) => LegacySessionLike | null, dbPath: string) {
         this.mode = mode;
         this.sync = store;
-        if (store === null) this.backend = backend ?? null;
         this.legacyLoad = legacyLoad;
-        this.dbPath = dbPath ?? null;
+        this.dbPath = dbPath;
     }
 
     /** #5103 / 2026-10-30 owner policy (never abandon index writes): record
@@ -381,57 +296,27 @@ export class UnifiedShadow {
         }
     }
 
-    /** #3931 step 3: true when this shadow rides a network backend (mysql).
-     *  Sync facade methods miss; async twins carry the traffic. */
-    get isAsyncBackend(): boolean {
-        return this.sync === null;
-    }
-
-    /** Honest engine label for status surfaces (sqlite keeps the raw store
-     *  introspection; mysql reports itself). */
     get engineInfo(): { name: string; source: string } {
-        return this.sync
-            ? { name: this.sync.engine, source: this.sync.engineSource }
-            : { name: "mysql", source: "network" };
+        return { name: this.sync.engine, source: this.sync.engineSource };
     }
 
-    /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.
-     *  THROWS when the environment is broken (transient open failures) or
-     *  when a PROVEN-corrupt index would leave a pure-sqlite process without
-     *  any durable copy (owner policy 2026-11-21, #7156 incident) and the
-     *  BILI_STORAGE_ALLOW_LEGACY_DEGRADE escape hatch is not set — boot
-     *  refuses on the thrown error instead of degrading. */
     static maybeOpen(
         dir: string,
         env: NodeJS.ProcessEnv = process.env,
         legacyLoad?: (record: unknown) => LegacySessionLike | null,
         fileUnified?: string,
         fileWalLimit?: number,
-        fileBackend?: string,
         fileJsonWriter?: string,
     ): UnifiedShadow | null {
         const mode = resolveStorageMode(env, fileUnified);
         if (mode === "legacy") return null;
         const walLimit = resolveStorageWalJournalSizeLimit(env, fileWalLimit);
-        // #3931: the backend seam. Step 1 keeps sqlite as the only real
-        // implementation; a non-sqlite selection (e.g. "mysql", step 2)
-        // logs ONE notice line and stays on sqlite rather than crashing
-        // boots — the hard error lives at openBackend() for the paths that
-        // open a backend directly (export).
-        // The notice judges the RAW selection (#3932 review): resolveBackendName's
-        // output would have collapsed typo'd names to sqlite and silenced them.
-        const selected = selectedBackendRaw(env, fileBackend);
-        if (selected && selected !== "sqlite") {
-            const notice = backendSelectionNotice(selected);
-            if (notice) loggerLog("warn", notice);
-        }
         let store: UnifiedStore;
         try {
             try {
-                store = UnifiedStore.open(`${dir}/index.db`, undefined, {
-                    walJournalSizeLimitBytes: walLimit,
-                    legacyTables: true,
-                });
+            store = UnifiedStore.open(`${dir}/index.db`, undefined, {
+                walJournalSizeLimitBytes: walLimit,
+            });
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
                 // proved the file set corrupt — handled below WITHOUT moving any file
@@ -461,7 +346,7 @@ export class UnifiedShadow {
                 // (boot exits) unless BILI_STORAGE_ALLOW_LEGACY_DEGRADE is
                 // set; every other stance falls through to the historical
                 // alarm + return null below.
-                applyProvenCorruptionPolicy(dir, env, fileUnified, fileJsonWriter, fileBackend, `integrity quick_check failed: ${err.detail}`, err);
+                applyProvenCorruptionPolicy(dir, env, fileUnified, fileJsonWriter, `integrity quick_check failed: ${err.detail}`, err);
                 loggerLog(
                     "error",
                     `[storage] index.db FAILED its integrity quick_check (${err.detail}) — starting WITHOUT the index (no file moved, no copy, no automatic rebuild; 2026-10-30 owner policy): back up ${path.join(dir, "index.db")}{,-wal,-shm}, then MOVE those files aside by hand and start again — the fresh index re-imports the JSON envelopes (#4175/#4626/#4816)`,
@@ -504,7 +389,7 @@ export class UnifiedShadow {
                 // at the first post-open write instead of at quick_check —
                 // large store / cached verdict); every other stance keeps the
                 // historical alarm + return null below.
-                applyProvenCorruptionPolicy(dir, env, fileUnified, fileJsonWriter, fileBackend, `first post-open write failed: ${corruptionDetail}`, err);
+                applyProvenCorruptionPolicy(dir, env, fileUnified, fileJsonWriter, `first post-open write failed: ${corruptionDetail}`, err);
                 loggerLog(
                     "error",
                     `[storage] index.db FAILED at an open-path write (${corruptionDetail}) — the integrity check did not run synchronously (large store / cached verdict), so the corruption surfaced here instead of at quick_check. Starting WITHOUT the index (no file moved, no copy, no automatic rebuild; 2026-10-30 owner policy): back up ${path.join(dir, "index.db")}{,-wal,-shm}, then MOVE those files aside by hand and start again — the fresh index re-imports the JSON envelopes (#7156/#4175/#4626)`,
@@ -533,8 +418,7 @@ export class UnifiedShadow {
             recordSidecarOpenFailure(errStr);
             throw err;
         }
-        const shadow = new UnifiedShadow(mode, store, legacyLoad ?? (() => null), undefined, path.join(dir, "index.db"));
-        if (store.hasLegacyTables() === false) shadow.skipViewVerification = true;
+        const shadow = new UnifiedShadow(mode, store, legacyLoad ?? (() => null), path.join(dir, "index.db"));
         recordSidecarInstance(shadow);
         const engineTag = ` [engine: ${store.engine}/${store.engineSource}]`;
         const walTag = ` [wal-cap: ${walLimit}]`;
@@ -563,31 +447,6 @@ export class UnifiedShadow {
         return shadow;
     }
 
-    /** #3931 step 3: async open for network backends. sqlite resolves
-     *  synchronously through maybeOpen (same instance, zero behavior
-     *  change); mysql opens the pool + runs DDL via backend.init() and can
-     *  only be awaited — SessionStore assigns this.shadow when it resolves
-     *  and `ready()` gates the async consumers (saves/boot/admin). */
-    static async openAsync(
-        dir: string,
-        env: NodeJS.ProcessEnv = process.env,
-        legacyLoad?: (record: unknown) => LegacySessionLike | null,
-        fileUnified?: string,
-        fileWalLimit?: number,
-        fileBackend?: string,
-        _fileMysqlDsn?: string,
-        fileJsonWriter?: string,
-    ): Promise<UnifiedShadow | null> {
-        return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
-    }
-
-    /** #4942 test seam: build a shadow directly on an async backend without
-     *  env-driven open or sidecar-instance registration (hermetic suites
-     *  stub the StorageBackend contract; see tests/storage-mysql-seam.test.ts). */
-    static fromBackend(mode: StorageMode, backend: StorageBackend, legacyLoad?: (record: unknown) => LegacySessionLike | null): UnifiedShadow {
-        return new UnifiedShadow(mode, null, legacyLoad ?? (() => null), backend);
-    }
-
     /** True when reads should go unified-first (full mode). A failing sidecar
      *  still serves reads through the drift/lag guards (loadSync watermark +
      *  #4323 richer-view pick), so ingest health is not part of this gate. */
@@ -607,12 +466,6 @@ export class UnifiedShadow {
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
     record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
-        // #3931 step 3: network backend — the ingest runs on the serial
-        // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
-        if (this.sync === null) {
-            this.enqueueAsyncRecord(record, rawTail, liveCcr);
-            return;
-        }
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
@@ -668,144 +521,19 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            const deltaApplied = this.ingestDelta(legacy, hasRawTail);
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
                 const plan = planIngest(legacy);
                 phase = "ingest-session";
-                // #3285: only a raw-tail plan is the complete log — that is
-                // what lets the full path sweep foreign rows as stale.
-                // #5408: while drift-latched the ENVELOPE is what loadSync
-                // serves (the latch exists because the index diverged from
-                // it), so the index must converge to THAT view — sweep on
-                // every latched full ingest even without a raw tail. Before
-                // this, a folded-resident save (no raw tail) never swept:
-                // foreign rows rode every replay and the drift could never
-                // clear on its own (the incident behind #5408 sat frozen for
-                // 8h on exactly this shape).
-                const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog });
+                this.sync.ingestSession(plan, undefined, { completeLog: hasRawTail });
             }
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
             if (ingestMs > SLOW_INGEST_WARN_MS) {
-                // #5744: attach WAL forensics so a stall spike can be attributed
-                // to a checkpoint burst (multi-second tick inside the window)
-                // instead of per-row statement cost — read-only, warn path only.
                 const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
                 loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
-            }
-            // #3133 sampled verification: ingest integrity is already guarded
-            // by the SQLite write path; the read-back digest is a migration
-            // parity oracle, so it runs on the first ingest of a session and
-            // then every VERIFY_EVERY_INGESTS-th (drift stays observable via
-            // stats.verifyDrift on the sampled saves).
-            // #7439 R-C step 1: a session latched before egress recording
-            // started is re-admitted here once — the flow table is the single
-            // byte generation (ruling 5: server canonical, never client
-            // bytes), so the drift it was latched for can no longer recur;
-            // the skipLastMessages gate in BatchedViewVerification (wired
-            // from egressAuthority) prevents re-latching on subsequent
-            // samples. Clearing the stale latch restores the delta fast path
-            // for sessions that were already on the O(rows) full-ingest path.
-            phase = "verify-sample";
-            const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
-            this.ingestCounts.set(legacy.id, count);
-            if (!this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
-                this.stats.verifySamples++;
-                const sessionRow = this.sync.getSessionRow(legacy.id);
-                if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
-                for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
-                    const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
-                    verifier.addBlocks(rows);
-                    if (rows.length < VERIFY_BATCH_SIZE) break;
-                }
-                for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-                    verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
-                }
-                const verified = verifier.finish();
-                warnTailGaps(legacy.id, verified);
-                if (!verified.matches) {
-                    this.stats.verifyDrift++;
-                    // #3919: membership from BEFORE this add is the repeat
-                    // signal — two consecutive sampled drifts mean the views
-                    // are NOT converging (the watermark clear healed nothing),
-                    // which is the structural-drift signature the user needs
-                    // to distinguish from one-off external churn.
-                    const repeat = this.driftedSessions.has(legacy.id);
-                    this.driftedSessions.add(legacy.id);
-                    // #4323: count CONSECUTIVE sampled drifts — membership alone
-                    // caps at "repeat yes/no" and cannot distinguish 3+ samples.
-                    // N in a row marks a STRUCTURAL divergence: the watermark
-                    // clear healed nothing. Note the drift can be a single-
-                    // instance artifact (#4392 — digest shape), not only the
-                    // multi-writer #394 case; escalate ONCE at the threshold
-                    // with a loud WARN naming both sides' fold counts, then
-                    // freeze THIS process's envelope writes for the session so
-                    // the ping-pong stops churning the file copy (persist.ts
-                    // consults envelopeFrozen on every save route; the unified
-                    // store keeps receiving every save either way).
-                    const streak = (this.driftStreaks.get(legacy.id) ?? 0) + 1;
-                    this.driftStreaks.set(legacy.id, streak);
-                    // #3919: the digest says WHICH bytes disagree but not WHERE —
-                    // append the field-level diagnosis (diverged dimensions +
-                    // first divergent tail slot, fingerprints only, never body
-                    // text) so one log line is enough to classify the trigger.
-                    // The line prefix stays byte-identical for existing greps.
-                    // #5408: computed BEFORE the escalation so the ESCALATED
-                    // warn carries it too — that line is the one operators see
-                    // when they grep for the freeze, and "diverged: state"
-                    // without the sub-key drill-down left #5408 undiagnosable.
-                    let diagnosis = "";
-                    try {
-                        diagnosis = formatDriftDiagnostics(verified.diagnostics);
-                    } catch {
-                        // diagnostics must never break the heal path
-                    }
-                    if (streak === DRIFT_ESCALATE_STREAK) {
-                        this.frozenEnvelopeIds.add(legacy.id);
-                        // #5408: stamp WHEN this process froze the writes — the
-                        // skip-save logs and the status wire surface the age.
-                        this.frozenEnvelopeSince.set(legacy.id, Date.now());
-                        let sides = "";
-                        try {
-                            const envBlocks = legacy.state.blocks.filter((b) => b.active).length;
-                            const idxBlocks = verified.activeBlocks;
-                            sides = ` [envelope ${envBlocks} active block(s) vs index ${idxBlocks}]`;
-                        } catch {
-                            // counts must never break the heal path
-                        }
-                        loggerLog("warn", `[storage] DIGEST DRIFT ESCALATED for ${legacy.id}: ${streak} consecutive sampled drifts — the views have stopped converging${sides}${diagnosis}. Both legs are built in THIS process, so a persistent gap is a digest-shape mismatch first (field only one leg builds, ordering — #4392) and only then a writer: known producers are a second bili instance sharing one sessions dir (#394 anti-pattern; second-instance detection: #4177), or ONE host re-writing history slots below the ingest watermark on every save (the delta fast path skips them by design, so the sampled backstop cannot converge against a repeating trigger — #4614). Freezing THIS process's JSON envelope writes for the session until a clean sample re-admits it — the unified store keeps receiving every save (#4323)`);
-                    }
-                    // Panels consume {disabled, lastError} — make the sampled
-                    // degradation visible there, not just in the counter/log.
-                    this.stats.lastError = `digest drift for ${legacy.id}: unified replay != legacy load view`;
-                    // #3166 review: the backstop must heal, not only report —
-                    // the watermark still vouches for a prefix the digest just
-                    // proved stale (e.g. an envelope re-render or interior
-                    // rewrite below the boundary), and every same-length save
-                    // would re-take the unverified empty delta against it.
-                    // Drop the watermark so the next save re-points every
-                    // tail slot through the exact full path (divergence
-                    // window bounded to ≤ VERIFY_EVERY_INGESTS saves).
-                    this.sync.clearIngestWatermark(legacy.id);
-                    loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
-                } else {
-                    this.stats.verifyOk++;
-                    // #3135 ④/#3818: a clean sample re-admits the session to
-                    // index-first reads (the watermark re-verify path above
-                    // proved the views converged again).
-                    this.driftedSessions.delete(legacy.id);
-                    // #4323: convergence also ends the streak and unfreezes
-                    // this process's envelope writes for the session.
-                    this.driftStreaks.delete(legacy.id);
-                    if (this.frozenEnvelopeIds.delete(legacy.id)) {
-                        this.frozenEnvelopeSince.delete(legacy.id);
-                        loggerLog("info", `[storage] drift resolved for ${legacy.id}: clean sample re-admits the session — envelope writes resume (#4323)`);
-                    }
-                }
             }
             this.consecutiveFailures = 0;
         } catch (err) {
@@ -948,31 +676,6 @@ export class UnifiedShadow {
         }
     }
 
-    /** #4323: true once this session's drift escalated and no clean sample
-     *  has since re-admitted it. Sqlite lanes only — network backends keep
-     *  the envelope as their sync read path, where freezing would strand
-     *  the session. persist.ts consults this on every save route. */
-    envelopeFrozen(id: string): boolean {
-        return this.sync !== null && this.frozenEnvelopeIds.has(id);
-    }
-
-    /** #5408: freeze metadata for status surfaces — null when not frozen. */
-    envelopeFrozenInfo(id: string): { sinceMs: number } | null {
-        if (!this.envelopeFrozen(id)) return null;
-        return { sinceMs: this.frozenEnvelopeSince.get(id) ?? Date.now() };
-    }
-
-    /** #5408: every frozen session with its freeze time, sorted by id — the
-     *  /__bili/status wire detail behind the frozenEnvelopeSessions count. */
-    frozenEnvelopeDetails(): { id: string; sinceMs: number }[] {
-        const out: { id: string; sinceMs: number }[] = [];
-        for (const id of this.frozenEnvelopeIds) out.push({ id, sinceMs: this.frozenEnvelopeSince.get(id) ?? Date.now() });
-        out.sort((a, b) => a.id.localeCompare(b.id));
-        return out;
-    }
-
-    /** #4323: active block rows the unified store holds for `id` — null when
-     *  the sqlite fast lane is unavailable; callers must not guess from null. */
     activeBlockCount(id: string): number | null {
         if (this.sync === null) return null;
         try {
@@ -1011,11 +714,6 @@ export class UnifiedShadow {
 
     /** GC parity: remove the session's rows when the legacy files are deleted. */
     remove(id: string): void {
-        if (this.sync === null) return;
-        this.ingestCounts.delete(id);
-        this.driftStreaks.delete(id);
-        this.frozenEnvelopeIds.delete(id);
-        this.frozenEnvelopeSince.delete(id);
         try {
             this.sync.deleteSession(id);
         } catch (err) {
@@ -1034,23 +732,7 @@ export class UnifiedShadow {
     }
 
     listCheckpoints(sessionId?: string): CheckpointRow[] {
-        if (this.sync === null) return [];
         return this.sync.listCheckpoints(sessionId);
-    }
-
-    getCheckpoint(cpId: string): CheckpointRow | undefined {
-        if (this.sync === null) return undefined;
-        return this.sync.getCheckpoint(cpId);
-    }
-
-    checkpointState(cpId: string): { stateJson: string; byteLen: number } {
-        if (this.sync === null) throw new Error('[storage] sync checkpoint API unavailable on a network backend — use the async twin');
-        return this.sync.checkpointState(cpId);
-    }
-
-    deleteCheckpoint(cpId: string): boolean {
-        if (this.sync === null) return false;
-        return this.sync.deleteCheckpoint(cpId);
     }
 
     /** Ingest freshness watermark for load-side import gating (null = never
@@ -1065,14 +747,6 @@ export class UnifiedShadow {
         return this.sync.sessionIdentity(sessionId);
     }
 
-    /** Absolute-seq tip of the session's message log (+1 = next free seq).
-     *  Used as a checkpoint's seq_at. #4739 follow-up: one MAX(seq) aggregate
-     *  over live rows (#4730's lastLiveSeq) instead of materializing the whole
-     *  log (rows + CAS reads + media hydration) just to reduce it to a scalar. */
-    sessionTipSeq(sessionId: string): number {
-        if (this.sync === null) return 0;
-        return (this.sync.lastLiveSeq(sessionId) ?? -1) + 1;
-    }
 
     /** #3301: message rows for specific ids (+ seq±1 neighbors) — stored
      *  decompositions for fold-anchor backfill after a wire-shape flip. */
@@ -1353,371 +1027,19 @@ export class UnifiedShadow {
         return this.sync.deleteKv(namespace, key);
     }
 
-    // ---- #3931 step 3: async facade (network backends) ----------------------
-    // On sqlite every twin delegates to the sync method above (zero behavior
-    // change). On mysql the sync facades MISS by design (callers fall back to
-    // JSON envelopes exactly as they do when no sidecar opened) and these
-    // twins carry the traffic through the async StorageBackend contract.
-
-    private enqueue<T>(work: () => Promise<T>): Promise<T> {
-        const backend = this.backend;
-        if (!backend) return Promise.reject(new Error("[storage] async shadow work without a backend"));
-        const next = this.queueTail.then(work, work);
-        this.queueTail = next.then(() => undefined, () => undefined);
-        return next;
-    }
-
-    /** record()'s async port — MUST stay in lockstep with the sync body
-     *  above (orphan guard + #3841 reap journal, #3133 watermark delta,
-     *  full ingest, #3133 sampled verify + drift latch). Serialized by the
-     *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
-    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
-        void this.enqueue(async () => {
-            // #5627: same failing-stage forensics as the sync record() above.
-            let phase = "legacy-load";
-            let sessionId: string | undefined;
-            try {
-                const backend = this.backend!;
-                const loaded0 = this.legacyLoad(record);
-                if (!loaded0) return;
-                sessionId = loaded0.id;
-                let legacy = loaded0;
-                let hasRawTail = false;
-                if (rawTail && rawTail.lastMessages.length > 0) {
-                    hasRawTail = true;
-                    legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
-                }
-                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
-                // #4216/#4242: orphan shape rides the plan journal — normal
-                // ingest (the async twin of the sync fix); no freeze.
-                // #3133 watermark delta.
-                phase = "ingest-delta";
-                let applied = false;
-                // #5677: same latch gate as the sync path above — a drift-
-                // latched session's stored prefix is proven untrustworthy by
-                // definition; the exact full path keeps both legs same-
-                // generation so the next sample can re-admit and release it.
-                if (!this.driftedSessions.has(legacy.id)) {
-                    try {
-                        // #3285 (2026-11-21 per-session): prime THIS session's
-                        // trust before reading the watermark (idempotent).
-                        await backend.primeIngestTrust(legacy.id);
-                        const mark = await backend.ingestWatermark(legacy.id);
-                        if (mark) {
-                            const boundary = await backend.probeIngestBoundary(legacy.id, mark.seq);
-                            if (boundary) {
-                                const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail);
-                                if (plan) {
-                                    applied = await backend.ingestSession(plan, { trustedSeq: mark.seq, boundaryMsgId: boundary.msgId, boundaryHash: boundary.contentHash, trustedTailSeqs: mark.tailSeqs });
-                                    if (applied) this.stats.deltaIngests++;
-                                } else if (!hasRawTail) {
-                                    // #7474 window re-anchor (async twin): sliding
-                                    // tail windows resolve per-row by indexed
-                                    // identity instead of the O(all rows) remap.
-                                    const rp = planIngestReanchor(legacy);
-                                    if (rp) {
-                                        applied = this.sync?.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs }) ?? false;
-                                        if (applied) this.stats.deltaIngests++;
-                                    }
-                                }
-                            }
-                        }
-                    } catch {
-                        applied = false;
-                    }
-                }
-                // #5412: mirror the sync path's latched-sweep promotion (#5408
-                // B1 / #4323). While the sampler has latched this session as
-                // drift-latched, the envelope is the view loadSync serves —
-                // the full re-ingest must claim authoritative-set authority
-                // even without a raw tail so its stale sweep retires foreign
-                // residue rows; otherwise every latched save re-takes the
-                // incomplete view, the next sample drifts again, and the
-                // frozen session never self-heals.
-                const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                if (!applied) {
-                    phase = "plan-ingest";
-                    const plan = planIngest(legacy);
-                    phase = "ingest-session";
-                    await backend.ingestSession(plan, undefined, { completeLog });
-                }
-                this.stats.ingests++;
-                phase = "verify-sample";
-                const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
-                this.ingestCounts.set(legacy.id, count);
-                if ((count - 1) % VERIFY_EVERY_INGESTS === 0) {
-                    this.stats.verifySamples++;
-                    const sessionRow = await backend.getSessionRow(legacy.id);
-                    if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
-                    for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
-                        const rows = await backend.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
-                        verifier.addBlocks(rows);
-                        if (rows.length < VERIFY_BATCH_SIZE) break;
-                    }
-                    for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-                        verifier.addMessages(await backend.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
-                    }
-                    const verified = verifier.finish();
-                    warnTailGaps(legacy.id, verified);
-                    if (!verified.matches) {
-                        this.stats.verifyDrift++;
-                        this.driftedSessions.add(legacy.id);
-                        this.stats.lastError = `digest drift for ${legacy.id}: unified replay != legacy load view`;
-                        await backend.clearIngestWatermark(legacy.id);
-                        loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view — dropped the ingest watermark, the next save re-ingests the full tail`);
-                    } else {
-                        this.stats.verifyOk++;
-                        this.driftedSessions.delete(legacy.id);
-                    }
-                }
-                this.consecutiveFailures = 0;
-            } catch (err) {
-                this.noteIngestFailure(err, phase, sessionId);
-            }
-        });
-    }
-
-    private viaAsync<T>(miss: T, syncValue: () => T, via: () => Promise<T>): Promise<T> {
-        return this.sync === null ? via() : Promise.resolve(syncValue());
-    }
-
-    viewForAsync(id: string): Promise<LegacySessionLike | null> {
-        return this.viaAsync(null, () => this.viewFor(id), async () => {
-            try {
-                const backend = this.backend!;
-                const loaded = await backend.readSnapshot(async (reader) => {
-                    const sessionRow = await reader.getSessionRow(id);
-                    if (!sessionRow) return null;
-                    const builder = new LegacyViewBuilder(sessionRow, await reader.getRefs(id), await reader.getDeadRefs(id));
-                    for (let offset = 0; ; offset += VIEW_READ_BATCH_SIZE) {
-                        const blocks = await reader.getBlocks(id, { limit: VIEW_READ_BATCH_SIZE, offset });
-                        builder.addBlocks(blocks);
-                        if (blocks.length < VIEW_READ_BATCH_SIZE) break;
-                    }
-                    for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
-                        builder.addMessages(await reader.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
-                    }
-                    // #6785 step 6: same slim-envelope hydration on the async
-                    // (MySQL seam) leg — one source, both legs.
-                    builder.addCcrEntries(await reader.getCcrEntries(id));
-                    // #6785 step 7: same orphan-journal union on the async leg.
-                    builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
-                    builder.addStateFields(await reader.getStateFields(id) ?? {});
-                    return builder.finish() as LegacySessionLike;
-                });
-                if (!loaded) return null;
-                warnTailGaps(id, loaded as unknown as { tailGaps?: number });
-                return loaded;
-            } catch (err) {
-                loggerLog("warn", `[storage] unified load failed for ${id} (${String(err)}) — falling back to the legacy file`);
-                return null;
-            }
-        });
-    }
-
-    importRecordAsync(record: unknown): Promise<LegacySessionLike | null> {
-        return this.viaAsync(null, () => this.importRecord(record), async () => {
-            try {
-                const legacy = this.legacyLoad(record);
-                if (!legacy) return null;
-                // #4216/#4242: orphan shape rides the plan journal — import normally.
-                // envelopeImport: stored block lineage + stats stay authoritative
-                // (see the sync twin's contract, 2026-11-21 / #7156).
-                await this.enqueue(() => this.backend!.ingestSession(planIngest(legacy), undefined, { envelopeImport: true }));
-                this.stats.imports++;
-                loggerLog("info", `[storage] unified import on first open: ${legacy.id}`);
-                return legacy;
-            } catch (err) {
-                loggerLog("warn", `[storage] unified import failed for a legacy record (${String(err)}) — serving the legacy view`);
-                return null;
-            }
-        });
-    }
-
-    removeAsync(id: string): Promise<void> {
-        return this.viaAsync(undefined, () => this.remove(id), () => this.enqueue(() => this.backend!.deleteSession(id)).then(() => undefined));
-    }
-
-    listSessionIdsAsync(): Promise<string[]> {
-        return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
-    }
-
-    sessionSummariesAsync(): Promise<SessionSummaryRow[]> {
-        return this.viaAsync([], () => this.sessionSummaries(), () => this.backend!.sessionSummaries());
-    }
-
-    webSummaryRowsAsync(): Promise<WebSummaryRow[]> {
-        return this.viaAsync([], () => this.webSummaryRows(), () => this.backend!.webSummaryRows());
-    }
-
-    lookupConversationAsync(namespace: string, conversationId: string): Promise<string | null> {
-        return this.viaAsync(null, () => this.lookupConversation(namespace, conversationId), () => this.backend!.lookupConversation(namespace, conversationId));
-    }
-
-    listConversationBindingsAsync(namespace?: string): Promise<{ namespace: string; conversationId: string; sessionId: string; claimedAt: number }[]> {
-        return this.viaAsync([], () => this.listConversationBindings(namespace), () => this.backend!.listConversationBindings(namespace));
-    }
-
-    sessionCountersAsync(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null> {
-        return this.viaAsync(null, () => this.sessionCounters(sessionId), () => this.backend!.sessionCounters(sessionId));
-    }
-
-    sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
-        return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
-    }
-
-    sessionTipSeqAsync(sessionId: string): Promise<number> {
-        return this.viaAsync(0, () => this.sessionTipSeq(sessionId), async () => {
-            const max = await this.backend!.lastLiveSeq(sessionId);
-            return (max ?? -1) + 1;
-        });
-    }
-
-    insertCheckpointAsync(cp: Parameters<UnifiedStore["insertCheckpoint"]>[0]): Promise<void> {
-        return this.viaAsync(undefined, () => this.createCheckpoint(cp), () => this.enqueue(() => this.backend!.insertCheckpoint(cp)).then(() => undefined));
-    }
-
-    listCheckpointsAsync(sessionId?: string): Promise<CheckpointRow[]> {
-        return this.viaAsync([], () => this.listCheckpoints(sessionId), () => this.backend!.listCheckpoints(sessionId));
-    }
-
-    getCheckpointAsync(cpId: string): Promise<CheckpointRow | undefined> {
-        return this.viaAsync(undefined, () => this.getCheckpoint(cpId), () => this.backend!.getCheckpoint(cpId));
-    }
-
-    checkpointStateAsync(cpId: string): Promise<{ stateJson: string; byteLen: number }> {
-        return this.viaAsync({ stateJson: "", byteLen: 0 }, () => this.checkpointState(cpId), () => this.backend!.checkpointState(cpId));
-    }
-
-    deleteCheckpointAsync(cpId: string): Promise<boolean> {
-        return this.viaAsync(false, () => this.deleteCheckpoint(cpId), () => this.backend!.deleteCheckpoint(cpId));
-    }
-
-    gcAsync(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
-        return this.viaAsync({ archived: 0, contentRowsDeleted: 0 }, () => this.gc(opts), () => this.enqueue(() => this.backend!.gc(opts)));
-    }
-
-    restoreArchivedAsync(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; reason?: string }> {
-        return this.viaAsync({ ok: false, reason: "async backend" }, () => this.restoreArchived(sessionId, opts), () => this.enqueue(() => this.backend!.restoreArchived(sessionId, opts)));
-    }
-
-    rawMessagesAsync(sessionId: string): Promise<{ seq: number; content: string; ts: number | null }[]> {
-        return this.viaAsync([] as { seq: number; content: string; ts: number | null }[], () => this.rawMessages(sessionId), async () => (await this.backend!.getMessages(sessionId)).map((m) => ({ seq: m.seq, content: m.content, ts: m.ts ?? null })));
-    }
-
-    tailSeqsAsync(sessionId: string): Promise<number[] | null> {
-        return this.viaAsync(null, () => this.tailSeqs(sessionId), () => this.backend!.tailSeqs(sessionId));
-    }
-
-    tailViewRowsAsync(sessionId: string): Promise<MessageRow[]> {
-        return this.viaAsync([], () => this.tailViewRows(sessionId), () => this.backend!.getMessages(sessionId));
-    }
-
-    /** #4730/#4911: async twin of lastLiveSeq — the fork endpoint's inclusive
-     *  throughSeq awaits this one. Network backends cannot serve the sync
-     *  facade; sqlite delegates to the identical sync body via viaAsync. */
-    lastLiveSeqAsync(sessionId: string): Promise<number | null> {
-        return this.viaAsync(null, () => this.lastLiveSeq(sessionId), async () => {
-            try {
-                return await this.backend!.lastLiveSeq(sessionId);
-            } catch (err) {
-                loggerLog("warn", `[storage] lastLiveSeq failed for ${sessionId} (${String(err)}) — kernel-only fork bound`);
-                return null;
-            }
-        });
-    }
-
-    /** #4316 PR3/3, #4911: async twin of cloneSessionRows — routes the fork
-     *  adoption row clone through the backend on network backends; sqlite
-     *  delegates to the identical sync body. Serialized on the shadow queue
-     *  like every other write twin so it can never race a pending parent
-     *  ingest. A failing sidecar degrades to the kernel-only
-     *  fork (false) — the fork itself must never fail for a storage nicety. */
-    cloneSessionRowsAsync(parentId: string, childId: string, throughSeq: number): Promise<boolean> {
-        return this.viaAsync(false, () => this.cloneSessionRows(parentId, childId, throughSeq), async () => {
-            try {
-                return await this.enqueue(() => this.backend!.cloneSessionRows(parentId, childId, throughSeq));
-            } catch (err) {
-                loggerLog("warn", `[storage] fork row clone ${parentId} -> ${childId} failed (${String(err)}) — kernel-only fork`);
-                return false;
-            }
-        });
-    }
-
-    /** Fork publication is strict: clone and initial state land together, or
-     * nothing lands. Unlike shadow mirrors, an error cannot mean success. */
-    createForkAsync(parentId: string, child: LegacySessionLike): Promise<boolean> {
+    /** Fork publication is strict: clone and initial state land together, or nothing lands. */
+    createFork(parentId: string, child: LegacySessionLike): boolean {
         const initial = planIngest(child);
-        if (this.sync !== null) {
-            const throughSeq = this.sync.lastLiveSeq(parentId);
-            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial));
-        }
-        return this.enqueue(async () => {
-            const throughSeq = await this.backend!.lastLiveSeq(parentId);
-            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial);
-        });
-    }
-
-    getCcrAsync(sessionId: string): Promise<MessageContentStore | null> {
-        return this.viaAsync(null, () => this.getCcr(sessionId), () => this.backend!.getCcr(sessionId));
-    }
-
-    setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {
-        return this.viaAsync(undefined, () => this.setSessionExt(sessionId, key, value), () => this.enqueue(() => this.backend!.setSessionExt(sessionId, key, value)).then(() => undefined));
-    }
-
-    getSessionExtAsync(sessionId: string, key: string): Promise<unknown> {
-        return this.viaAsync(null, () => this.getSessionExt(sessionId, key), () => this.backend!.getSessionExt(sessionId, key));
-    }
-
-    listSessionExtAsync(sessionId: string): Promise<{ key: string; value: unknown; updatedAt: number }[]> {
-        return this.viaAsync([], () => this.listSessionExt(sessionId), () => this.backend!.listSessionExt(sessionId));
-    }
-
-    deleteSessionExtAsync(sessionId: string, key?: string): Promise<number> {
-        return this.viaAsync(0, () => this.deleteSessionExt(sessionId, key), () => this.backend!.deleteSessionExt(sessionId, key));
-    }
-
-    setKvAsync(namespace: string, key: string, value: unknown): Promise<void> {
-        return this.viaAsync(undefined, () => this.setKv(namespace, key, value), () => this.enqueue(() => this.backend!.setKv(namespace, key, value)).then(() => undefined));
-    }
-
-    getKvAsync(namespace: string, key: string): Promise<unknown> {
-        return this.viaAsync(null, () => this.getKv(namespace, key), () => this.backend!.getKv(namespace, key));
-    }
-
-    listKvAsync(namespace?: string, keyPrefix?: string): Promise<{ namespace: string; key: string; value: unknown; updatedAt: number }[]> {
-        return this.viaAsync([], () => this.listKv(namespace, keyPrefix), () => this.backend!.listKv(namespace, keyPrefix));
-    }
-
-    deleteKvAsync(namespace: string, key?: string): Promise<number> {
-        return this.viaAsync(0, () => this.deleteKv(namespace, key), () => this.backend!.deleteKv(namespace, key));
-    }
-
-    /** Drains the async record queue, then closes the backend pool. */
-    async closeAsync(): Promise<void> {
-        if (this.sync !== null) {
-            this.close();
-            return;
-        }
-        try {
-            await this.queueTail;
-        } catch {
-            // queue work reports its own failures
-        }
-        await this.backend?.close();
+        const throughSeq = this.sync.lastLiveSeq(parentId);
+        return this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial);
     }
 
     close(): void {
-        if (this.sync === null || this.closed) return;
+        if (this.closed) return;
         this.closed = true;
         try {
             this.sync.close();
         } catch (err) {
-            // shutdown path — never throw, but a swallowed close failure leaves
-            // the sqlite handle locked (windows EBUSY on temp-dir teardown); log
-            // it so the next CI red names the real culprit.
             loggerLog("warn", `[storage] sidecar sqlite close failed — handle may stay locked: ${String(err)}`);
         }
     }
@@ -1732,309 +1054,3 @@ function warnTailGaps(id: string, view: { tailGaps?: number }): void {
     }
 }
 
-function shadowDigest(view: unknown): string {
-    return canonicalDigest(view);
-}
-
-interface DriftSlotFingerprint {
-    id: string;
-    role: string;
-    length: number;
-    sha8: string;
-}
-
-interface DriftDiagnostics {
-    /** Top-level view keys whose canonicalized JSON differs, sorted. */
-    keys: string[];
-    /** #5408: state sub-keys that disagree (when `state` itself diverged) —
-     *  "diverged: state" alone cannot be acted on because every full re-ingest
-     *  converges the tables it owns; the sub-key names the actual residue. */
-    stateKeys?: string[];
-    /** First divergent lastMessages slot (or the length-mismatch index). */
-    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
-}
-
-/** Compare the replay by component, retaining only message fingerprints across batches. */
-class BatchedViewVerification {
-    readonly messageSeqs: number[];
-    private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null };
-    private readonly remainingContents: LegacySessionLike["blockContents"];
-    private readonly orphans: LegacySessionLike["blockContents"];
-    // #5677: the parsed row rides along with its signature so the FIRST
-    // divergent slot can be field-diffed without re-reading the store; the
-    // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
-    private readonly keys = new Set<string>();
-    private headerDiag: DriftDiagnostics | null = null;
-    private drift = false;
-    private blockCount = 0;
-    private activeBlocks = 0;
-    private tailGaps = 0;
-    private tailSlot: DriftDiagnostics["tailSlot"];
-
-    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
-        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
-        this.orphans = header.blockContents;
-        this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
-        this.tail = JSON.parse(session.tailJson);
-        this.messageSeqs = [...new Set([...(this.tail.tailSeqs ?? []), ...(this.tail.pluginSnapshotSeqs ?? [])])];
-        const withoutBulk = (view: LegacySessionLike | typeof header) => ({
-            ...view,
-            state: { ...view.state, blocks: [] },
-            blockContents: new Map(),
-            lastMessages: view.lastMessages === undefined ? undefined : [],
-            pluginSnapshot: view.pluginSnapshot === undefined ? undefined : [],
-        });
-        const expect = withoutBulk(legacy);
-        const got = withoutBulk(header);
-        if (shadowDigest(expect) !== shadowDigest(got)) {
-            this.drift = true;
-            try {
-                const diag = describeViewDivergence(expect, got);
-                // #5408: retain the header-level drill-down (state sub-keys) —
-                // the bulk phases below can only name "state" coarsely.
-                this.headerDiag = diag;
-                for (const key of diag.keys) this.keys.add(key);
-            } catch {
-                // Diagnostic detail must not suppress a proven drift.
-            }
-        }
-    }
-
-    addBlocks(rows: BlockRow[]): void {
-        for (const row of rows) {
-            const payload = JSON.parse(row.payloadJson);
-            if (payload?.active === true) this.activeBlocks++;
-            if (this.blockCount >= this.legacy.state.blocks.length || shadowDigest(payload) !== shadowDigest(this.legacy.state.blocks[this.blockCount])) this.changed("state");
-            this.blockCount++;
-            this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
-            // A current block wins over an identically named journal entry.
-            this.orphans.delete(row.blockId);
-        }
-    }
-
-    addMessages(rows: MessageRow[]): void {
-        for (const row of rows) {
-            const raw = JSON.parse(row.content);
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
-        }
-    }
-
-    private changed(key: string): void {
-        this.drift = true;
-        this.keys.add(key);
-    }
-
-    private compareContents(id: string, view: unknown): void {
-        if (!this.remainingContents.has(id) || shadowDigest(this.remainingContents.get(id)) !== shadowDigest(view)) this.changed("blockContents");
-        this.remainingContents.delete(id);
-    }
-
-    private compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null): void {
-        // The two legs intentionally hold different SLICES of the same log. The rows are
-        // the raw tail interned at save time (`tailSeqs`, oldest-first, the whole resident
-        // window); the envelope carries only `boundedFoldedSnapshot`, which prunes from the
-        // FRONT and keeps the NEWEST messages under `persist.tailTokens` (#2960 (5), caveat
-        // 2a). Measured on live sessions the envelope is an exact SUFFIX of the row tail —
-        // tail=1095/envelope=10 and tail=752/envelope=22, element-wise aligned at the end,
-        // zero id and zero content mismatches inside the overlap.
-        //
-        // Comparing positionally from index 0 therefore compared the oldest row against the
-        // oldest RETAINED message, i.e. off by `tail.length - messages.length`, so `want` was
-        // undefined for every slot outside the envelope window: `changed()` for every
-        // tailSeq, the streak latched, and each save paid a multi-second FULL ingest
-        // (measured: 44 full ingests, avg 4522 ms, max 9363 ms, 170.8 s of stalled event
-        // loop in one episode). Align the envelope to its suffix position instead and
-        // compare only the overlap — a genuine content divergence inside that window still
-        // reports, and a leg that is not a suffix produces mismatches rather than silence.
-        //
-        // Absence of a leg is handled by the header digest, which distinguishes `undefined`
-        // from `[]` (`withoutBulk`), so it must not be re-litigated here. Row PRESENCE is
-        // still checked (tailGaps, #4390) for every seq.
-        const expected = this.legacy[key];
-        const tailLen = seqs?.length ?? 0;
-        const offset = expected === undefined ? 0 : Math.max(0, tailLen - expected.length);
-        let index = 0;
-        for (const seq of seqs ?? []) {
-            const rec = this.messages.get(seq);
-            if (!rec) {
-                // A recorded tail pointer with no row: the table leg is shorter than the tail
-                // it claims, so this is a real divergence (#4390), not an alignment artifact.
-                this.tailGaps++;
-                this.changed(key);
-                if (key === "lastMessages" && !this.tailSlot) {
-                    this.tailSlot = { index, expect: missingSlot(), got: missingSlot() };
-                }
-                index++;
-                continue;
-            }
-            const wantIndex = index - offset;
-            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
-            if (want !== undefined && want.digest !== rec.sig.digest) {
-                this.changed(key);
-                if (key === "lastMessages" && expected && !this.tailSlot) {
-                    const fields = diffFieldNames(expected[wantIndex], rec.raw);
-                    this.tailSlot = fields === undefined
-                        ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields };
-                }
-            }
-            index++;
-        }
-        // The envelope claims MORE messages than the row tail holds: the table leg lost rows
-        // the envelope still carries. That is a real divergence in either direction.
-        if (seqs && expected && expected.length > tailLen) {
-            this.changed(key);
-            if (key === "lastMessages" && !this.tailSlot) this.tailSlot = { index: tailLen, expect: messageSignature(expected[tailLen]).slot, got: missingSlot() };
-        }
-    }
-
-    finish(): { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics } {
-        if (this.blockCount !== this.legacy.state.blocks.length) this.changed("state");
-        for (const [id, view] of this.orphans) this.compareContents(id, view);
-        if (this.remainingContents.size > 0) this.changed("blockContents");
-        // Ruling 7439 (egress-authority sessions): the message BYTES are
-        // authoritative in the egress op log, not in the messages table —
-        // there the rows are the identity/cursor ledger (watermark, pin
-        // tail-overlap) and the client legitimately resends its OWN bytes
-        // while the server serves the canonical ones, so this comparison
-        // diverges by design on those sessions and would latch the session
-        // onto the O(rows) full-ingest path (observed: 'diverged:
-        // lastMessages' → chronic slow full ingests). Marked sessions skip
-        // ONLY this dimension; every other check still runs.
-        if (!this.skipLastMessages) this.compareMessages("lastMessages", this.tail.tailSeqs);
-        this.compareMessages("pluginSnapshot", this.tail.pluginSnapshotSeqs);
-        const diagnostics: DriftDiagnostics = { keys: [...this.keys].sort() };
-        if (this.headerDiag?.stateKeys) diagnostics.stateKeys = this.headerDiag.stateKeys;
-        if (this.tailSlot) diagnostics.tailSlot = this.tailSlot;
-        return { matches: !this.drift, activeBlocks: this.activeBlocks, tailGaps: this.tailGaps, diagnostics };
-    }
-}
-
-function missingSlot(): DriftSlotFingerprint {
-    return { id: "-", role: "-", length: 0, sha8: "-" };
-}
-
-/** #6351: the two legs hold the same message in DIFFERENT media representations.
- *
- *  Rows are written media-SPLIT (`planIngest` -> `splitMediaContent`: an
- *  `imageBase64` payload and every >=2 KiB data URL become `{"$media":hash}`
- *  CAS references), but `UnifiedStore.getMessages()` returns them media-
- *  HYDRATED (`hydrateMedia` inlines the payload again) — the verifier reads the
- *  tail through exactly that accessor, so its leg is hydrated while the
- *  envelope's `lastMessages` keeps the split form.
- *
- *  Hashing the canonical JSON as-is therefore compares a ~2 KB placeholder
- *  against a ~200 KB inlined payload for the SAME message and marks drift: a
- *  measured 1,991 vs 201,293 bytes on one tool result, and ten 390-byte user
- *  rows that hydrate to 112-672 KB. That is a digest-shape mismatch (#4392
- *  family), so the latch it triggers re-ingests the whole tail forever (#5677).
- *
- *  Normalize BOTH legs to the split form before hashing: it is idempotent on
- *  already-split input, so the envelope leg passes through unchanged, and
- *  `splitMediaContent(hydrate(x)) === x` was verified byte-identical on every
- *  media-bearing row sampled, so a real content edit still changes the digest.
- */
-function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const json = JSON.stringify(canonicalize(value)) ?? "null";
-    const normalized = splitMediaContent(json).content;
-    const digest = sha256(normalized);
-    const message = value as { id?: unknown; role?: unknown } | null;
-    return {
-        digest,
-        slot: !message || typeof message !== "object" ? missingSlot() : {
-            id: typeof message.id === "string" ? message.id : "-",
-            role: typeof message.role === "string" ? message.role : "-",
-            length: normalized.length,
-            sha8: digest.slice(0, 8),
-        },
-    };
-}
-
-/** #5677: top-level field names whose canonicalized values disagree between
- *  two slot copies. NAMES ONLY — values never leave this function (the log
- *  line goes to disk and mirrors publicly). undefined when either side is not
- *  a plain object; for two plain objects a digest mismatch always names ≥1
- *  field, so an empty result is impossible there. */
-function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
-    if (!a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
-    const ao = a as Record<string, unknown>;
-    const bo = b as Record<string, unknown>;
-    const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
-    const out: string[] = [];
-    for (const k of [...new Set([...Object.keys(ao), ...Object.keys(bo)])].sort()) {
-        if (ser(ao[k]) !== ser(bo[k])) out.push(k);
-    }
-    return out.length > 0 ? out : undefined;
-}
-
-// #3919: which dimensions disagree when the sampled verify detects drift —
-// the digest is a single hash and leaves classification to guesswork. Pure;
-// runs only on detected drift (rare). Fingerprints carry id/role/length/
-// short-hash ONLY — never message body text (the log line goes to disk and
-// mirrors publicly).
-export function describeViewDivergence(expectView: unknown, gotView: unknown): DriftDiagnostics {
-    const e = (expectView ?? {}) as Record<string, unknown>;
-    const g = (gotView ?? {}) as Record<string, unknown>;
-    const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
-    const keys: string[] = [];
-    for (const k of [...new Set([...Object.keys(e), ...Object.keys(g)])].sort()) {
-        // tailGaps is read-time diagnostic metadata, not parity surface (#4390) —
-        // the live legacy leg structurally lacks the key, so it must never be
-        // named as a diverged dimension (a real gap diverges lastMessages itself).
-        if (k === "tailGaps") continue;
-        if (ser(e[k]) !== ser(g[k])) keys.push(k);
-    }
-    const diagnostics: DriftDiagnostics = { keys };
-    if (keys.includes("state")) {
-        // #5408: drill one level into the state object so the log names which
-        // sub-field disagrees (messageRefs / kstate residue / coverage), not
-        // just that "state" as a whole does.
-        const es = e["state"];
-        const gs = g["state"];
-        if (es !== null && typeof es === "object" && !Array.isArray(es) && gs !== null && typeof gs === "object" && !Array.isArray(gs)) {
-            const eo = es as Record<string, unknown>;
-            const go = gs as Record<string, unknown>;
-            const subKeys: string[] = [];
-            for (const k of [...new Set([...Object.keys(eo), ...Object.keys(go)])].sort()) {
-                if (ser(eo[k]) !== ser(go[k])) subKeys.push(k);
-            }
-            if (subKeys.length > 0) diagnostics.stateKeys = subKeys;
-        }
-    }
-    if (keys.includes("lastMessages") && Array.isArray(e["lastMessages"]) && Array.isArray(g["lastMessages"])) {
-        const et = e["lastMessages"] as unknown[];
-        const gt = g["lastMessages"] as unknown[];
-        let index = -1;
-        for (let i = 0; i < Math.min(et.length, gt.length); i++) {
-            if (ser(et[i]) !== ser(gt[i])) { index = i; break; }
-        }
-        if (index === -1 && et.length !== gt.length) index = Math.min(et.length, gt.length);
-        if (index !== -1) {
-            const fp = (m: unknown): DriftSlotFingerprint => {
-                if (!m || typeof m !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
-                const s = m as { id?: unknown; role?: unknown };
-                const s2 = ser(m) ?? "";
-                return { id: typeof s.id === "string" ? s.id : "-", role: typeof s.role === "string" ? s.role : "-", length: s2.length, sha8: sha256(s2).slice(0, 8) };
-            };
-            const ea = index < et.length ? et[index] : null;
-            const ga = index < gt.length ? gt[index] : null;
-            const fields = diffFieldNames(ea, ga);
-            diagnostics.tailSlot = fields === undefined
-                ? { index, expect: fp(ea), got: fp(ga) }
-                : { index, expect: fp(ea), got: fp(ga), fields };
-        }
-    }
-    return diagnostics;
-}
-
-/** Compact log-suffix form of describeViewDivergence (""-free: always starts with a space). */
-export function formatDriftDiagnostics(d: DriftDiagnostics): string {
-    const parts = [`diverged: ${d.keys.length > 0 ? d.keys.join(",") : "<unknown>"}`];
-    if (d.stateKeys) parts.push(`state: ${d.stateKeys.join(",")}`);
-    if (d.tailSlot) {
-        const { index, expect: ex, got: go, fields } = d.tailSlot;
-        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${fields ? `; fields: ${fields.join(",")}` : ""}`);
-    }
-    return " [" + parts.join("; ") + "]";
-}

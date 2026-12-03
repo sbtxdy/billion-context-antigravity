@@ -34,7 +34,7 @@ test("#4982: a mirror with an exhausted store still attempts the queued fork (ne
         state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, nextBlockId: 1, nextRunId: 1 },
         blockContents: new Map(),
     };
-    await UnifiedShadow.prototype.createForkAsync.call(shadow, "parent", child);
+    UnifiedShadow.prototype.createFork.call(shadow, "parent", child);
     assert.equal(cloneCalls, 1, "the fork ATTEMPTED its work against the exhausted store instead of refusing");
     assert.ok(backendCalls >= 1, "the live-seq lookup ran as part of the attempt");
 });

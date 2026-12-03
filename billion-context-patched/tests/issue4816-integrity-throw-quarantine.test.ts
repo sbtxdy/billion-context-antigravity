@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { UnifiedStore, StorageIntegrityError } from "../src/storage/store.js";
 import { UnifiedShadow } from "../src/storage/shadow.js";
 import { sqliteCorruptionDetail } from "../src/storage/sqlite-errors.js";
-import { openSqliteDatabase, probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
+import { openSqliteDatabase, probeBuiltinSqlite } from "../src/storage/driver.js";
 import {
     readIntegrityCache,
     resetIntegrityCheckStateForTests,
@@ -45,7 +45,7 @@ import {
     storageDiagnosticsLines,
 } from "../src/storage/runtime-status.js";
 
-const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
+const HAS_ENGINE = probeBuiltinSqlite();
 const SKIP_NO_ENGINE = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 
 function tmpDir(): string {

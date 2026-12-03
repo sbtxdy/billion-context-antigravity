@@ -31,17 +31,13 @@ function withoutRetired<T extends { retiredAt: number | null }>(rows: T[]) {
     return rows.map(({ retiredAt: _retiredAt, ...row }) => row);
 }
 
-function setup(t: TestContext, engine: "node:sqlite" | "better-sqlite3" = "node:sqlite", count = 8) {
+function setup(t: TestContext, engine: "node:sqlite" = "node:sqlite", count = 8) {
     const dir = mkdtempSync(join(tmpdir(), "bili-message-join-"));
     const file = join(dir, "index.db");
     let store: UnifiedStore;
     try { store = UnifiedStore.open(file, engine); }
     catch (error) {
         rmSync(dir, { recursive: true, force: true });
-        if (engine === "better-sqlite3" && String(error).includes("[storage:better-sqlite3]")) {
-            t.skip(String(error));
-            return;
-        }
         throw error;
     }
     const writer = openSqliteDatabase(file, engine).db;
@@ -71,7 +67,7 @@ function countSelects(t: TestContext, store: UnifiedStore) {
     return () => ({ count, maxPayloadRows });
 }
 
-for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
+for (const engine of ["node:sqlite"] as const) {
     for (const read of ["all", "uncovered", "uncovered-full"] as const) {
         test(`${engine}: ${read} message reads fetch base content in bounded statements`, (t) => {
             const fixture = setup(t, engine, 1003);

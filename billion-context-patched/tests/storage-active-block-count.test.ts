@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { StorageBackend } from "../src/storage/backend.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
@@ -79,8 +78,3 @@ test("an unavailable SQLite handle remains unknown rather than zero", (t) => {
     assert.equal(shadow.activeBlockCount("target"), null);
 });
 
-test("an async backend remains unknown without invoking backend methods", () => {
-    const backend = new Proxy({}, { get() { throw new Error("sync count must not use an async backend"); } }) as StorageBackend;
-    const shadow = UnifiedShadow.fromBackend("full", backend);
-    assert.equal(shadow.activeBlockCount("target"), null);
-});

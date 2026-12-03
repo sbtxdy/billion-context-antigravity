@@ -71,7 +71,7 @@ function bootLine(env: NodeJS.ProcessEnv, fileUnified?: string, fileJsonWriter?:
     setLogCapture((_level, msg) => logs.push(msg));
     try {
         withEnv({ XDG_STATE_HOME: state }, () => {
-            const shadow = UnifiedShadow.maybeOpen(sessions, env, (r) => r as LegacySessionLike, fileUnified, undefined, undefined, fileJsonWriter);
+            const shadow = UnifiedShadow.maybeOpen(sessions, env, (r) => r as LegacySessionLike, fileUnified, undefined, fileJsonWriter);
             assert.ok(shadow, "sidecar must open");
             shadow.close();
         });

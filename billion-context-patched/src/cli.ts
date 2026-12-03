@@ -4,11 +4,8 @@
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
 import { startServer } from "./server.js";
-import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
-import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
-import { resolveProxy } from "./upstream-proxy.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
 import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
@@ -371,10 +368,6 @@ export async function main(): Promise<void> {
 
     ensureConfigTemplate();
     const opts = loadOptions();
-    const bootstrapOutcome = await ensureSqliteEngine({
-        resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
-    });
-    recordEngineBootstrap(bootstrapOutcome);
     await startServer(opts);
 
     void hydrateAffinityUnified();

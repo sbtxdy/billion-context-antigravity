@@ -38,51 +38,6 @@ function plan(db: Db, sql: string): string {
     return rows.map((r) => r.detail).join(" | ");
 }
 
-test("#7574 a library interrupted between the two egress tables completes on its next open", () => {
-    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "bili-7574-egress-")), "index.db");
-    const { db } = openSqliteDatabase(file);
-    try {
-        // The state a mid-PR dev build left behind: the first CREATE of the
-        // batch committed, the process died before the second one.
-        db.exec(`CREATE TABLE egress_state (
-            session_id TEXT NOT NULL,
-            op_seq INTEGER NOT NULL,
-            log_seq INTEGER,
-            row_type TEXT NOT NULL CHECK (row_type IN ('B','I','D','U')),
-            msgid TEXT,
-            payload TEXT NOT NULL,
-            bytes TEXT,
-            created_at INTEGER NOT NULL,
-            PRIMARY KEY (session_id, op_seq)
-        )`);
-        db.prepare("INSERT INTO egress_state VALUES ('s1', 1, 1, 'B', 'm1', '{}', NULL, 0)").run();
-        assert.ok(!tables(db).includes("egress_flow"), "precondition: the pair is half-built");
-
-        migrateSchema(db);
-
-        const names = tables(db);
-        assert.ok(names.includes("egress_state"), "egress_state is still there");
-        assert.ok(names.includes("egress_flow"), "the missing egress_flow is created");
-        const idx = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_egress_state_msgid', 'idx_egress_flow_msgid') ORDER BY name").all() as unknown as { name: string }[])
-            .map((r) => r.name);
-        assert.deepEqual(idx, ["idx_egress_flow_msgid", "idx_egress_state_msgid"], "both msgid lookup indexes exist (PK is now (session_id, rid) — 2026-11-27 owner ruling)");
-        assert.ok(
-            (db.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('egress_state') WHERE name = 'pos'").get() as { n: number }).n === 1,
-            "the rebuilt state table carries the 7773 materialized shape (pos column)",
-        );
-        assert.equal(
-            (db.prepare("SELECT COUNT(*) AS n FROM egress_state").get() as { n: number }).n,
-            0,
-            "7773 §7: the tables were never released — the interim rows are dropped, not migrated",
-        );
-        // Idempotent: the next open is a no-op for the group.
-        migrateSchema(db);
-        assert.ok(tables(db).includes("egress_flow"));
-    } finally {
-        db.close();
-        fs.rmSync(path.dirname(file), { recursive: true, force: true });
-    }
-});
 
 test("#7574 a library that upgraded from an earlier release gets the conversations(session_id) index", () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "bili-7574-conv-")), "index.db");
@@ -131,7 +86,7 @@ test("#7574 a database born on this build is unchanged by the two probes", () =>
         const res = migrateSchema(db);
         assert.equal(res.from, 0);
         const names = tables(db);
-        for (const t of ["egress_state", "egress_flow", "conversations", "state_fields", "orphan_blocks", "l1_world"]) {
+        for (const t of ["conversations", "state_fields", "orphan_blocks"]) {
             assert.ok(names.includes(t), `fresh library has ${t}`);
         }
         assert.match(plan(db, "SELECT conversation_id FROM conversations WHERE session_id = 's7'"), /idx_conversations_session/);

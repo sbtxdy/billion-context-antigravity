@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { identityOfStoredContent } from "../src/storage/identity.ts";
-import { openBackend, type StorageBackend } from "../src/storage/backend.ts";
 
 /**
  * #4665 — archive/restore must carry the v8 row state (#4390) across:

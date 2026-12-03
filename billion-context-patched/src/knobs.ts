@@ -421,12 +421,6 @@ export function guardrailTextRunThreshold(): number {
     return n > 0 ? Math.floor(n) : 0; // 0 or negative = lane off
 }
 
-/** BILI_PERSIST_ZSTD > persist.zstd > false (#1080 owner decision: plain JSON default). */
-export function persistZstdEnabled(): boolean {
-    const envRaw = process.env.BILI_PERSIST_ZSTD;
-    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
-    return filePersist().zstd === true;
-}
 
 /** BILI_PERSIST_DEBOUNCE_MS > persist.debounceMs > 500. */
 export function persistDebounceMs(): number {
@@ -448,17 +442,6 @@ export function persistTailTokens(): number {
     return Number.isFinite(v) && v >= 0 ? v : 16_384;
 }
 
-/** BILI_PERSIST_EPERM_ALERT_THRESHOLD > persist.epermAlertThreshold > 5. */
-export function persistEpermAlertThreshold(): number {
-    const v = tInt("BILI_PERSIST_EPERM_ALERT_THRESHOLD", filePersist().epermAlertThreshold);
-    return Number.isFinite(v) && v > 0 ? v : 5;
-}
-
-/** BILI_PERSIST_EPERM_ALERT_REPEAT_MS > persist.epermAlertRepeatMs > 0 (no repeat cap). */
-export function persistEpermAlertRepeatMs(): number {
-    const v = tInt("BILI_PERSIST_EPERM_ALERT_REPEAT_MS", filePersist().epermAlertRepeatMs);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-}
 
 // --- session pool & GC (was BILI_MAX_SESSIONS / BILI_SESSION_GC* env-only) ---
 
@@ -862,26 +845,9 @@ export function fileStorageJsonWriter(): string | undefined {
     return typeof v === "string" ? v : undefined;
 }
 
-export function fileStorageAutoDownload(): boolean | undefined {
-    const v = loadConfigFile().storage?.sqliteAutoDownload;
-    return typeof v === "boolean" ? v : undefined;
-}
-
 export function fileStorageArchiveAfterDays(): number | undefined {
     const v = loadConfigFile().storage?.archiveAfterDays;
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
-}
-
-export function fileStorageBackend(): string | undefined {
-    const v = loadConfigFile().storage?.backend;
-    return typeof v === "string" ? v : undefined;
-}
-
-/** storage.mysql.dsn (#3388 step 2): the DSN for storage.backend="mysql".
- *  env BILI_MYSQL_DSN wins (resolveMysqlDsn applies the precedence). */
-export function fileStorageMysqlDsn(): string | undefined {
-    const v = loadConfigFile().storage?.mysql?.dsn;
-    return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
 
 export function fileStorageWalJournalSizeLimit(): number | undefined {
@@ -991,24 +957,6 @@ export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fil
     return resolveJsonWriterChoice(env, fileValue) === "off";
 }
 
-/** SQLite engine self-download switch (#2833): env BILI_SQLITE_AUTO_DOWNLOAD
- *  (1/true vs 0/false, strict) wins over config-file `storage.sqliteAutoDownload`
- *  (strict boolean); absent = true (enabled). Garbage env values fall through to
- *  the file/default tier rather than silently disabling the download. Pure:
- *  env + file value in, decision out (never throws). */
-export function resolveSqliteAutoDownload(env: NodeJS.ProcessEnv = process.env, fileValue?: boolean): boolean {
-    const raw = env.BILI_SQLITE_AUTO_DOWNLOAD?.trim().toLowerCase();
-    if (raw === "1" || raw === "true") return true;
-    if (raw === "0" || raw === "false") return false;
-    return typeof fileValue === "boolean" ? fileValue : true;
-}
-
-/** #3250 WAL reclamation cap in bytes. Env
- *  BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES (positive integer) wins over the
- *  config-file `storage.walJournalSizeLimitBytes`; a garbage/non-positive env
- *  value falls through to the file/default tier (same discipline as
- *  resolveSqliteAutoDownload — never crash boot on a typo'd knob). Pure:
- *  env + file value in, bytes out (never throws). */
 export function resolveStorageWalJournalSizeLimit(env: NodeJS.ProcessEnv = process.env, fileValue?: number): number {
     const raw = env.BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES?.trim();
     if (raw) {

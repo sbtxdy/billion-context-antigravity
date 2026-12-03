@@ -28,7 +28,7 @@ import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { startServer } from "../src/server.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { probeBuiltinSqlite, probeHostBetterSqlite3, setPreferredSqliteEngineForTests, setSqliteEnginesUnavailableForTests } from "../src/storage/driver.ts";
+import { probeBuiltinSqlite, setSqliteEnginesUnavailableForTests } from "../src/storage/driver.ts";
 import { _resetStorageRuntimeStatusForTest, ackSplitBrainContest, recordSecondProcessOwner, recordSplitBrainContest, registerSplitBrainEvidenceCheck, storageStatusWire, type SplitBrainContestInput } from "../src/storage/runtime-status.ts";
 import { createServedMarkerWriter, peerStillContests, writerMarkerDir, type WriterIdentity } from "../src/served-markers.ts";
 import { isPidAlive } from "../src/instance.ts";
@@ -67,7 +67,6 @@ function isolate(base: string): void {
 
 function resetSeams(): void {
     setSqliteEnginesUnavailableForTests(false);
-    setPreferredSqliteEngineForTests(null);
     _resetStorageRuntimeStatusForTest();
 }
 
@@ -187,7 +186,7 @@ test("#3959 D1: secondProcess stays while the foreign pid lives, self-clears onc
 
 // ---- D2: coexistence at store open (#5082 semantics) -------------------------
 
-test("#3959/#5082 D2: every live foreign pid is informational — cross-lane, same lane, registry miss alike", { skip: !(probeBuiltinSqlite() || probeHostBetterSqlite3()) && "no SQLite engine available on this host" }, async () => {
+test("#3959/#5082 D2: every live foreign pid is informational — cross-lane, same lane, registry miss alike", { skip: !probeBuiltinSqlite() && "no SQLite engine available on this host" }, async () => {
     const snap = saveEnv();
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "bili-3959-d2-"));
     const logs: string[] = [];

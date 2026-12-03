@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { UnifiedStore, sha256Hex, type IngestSessionInput } from "../src/storage/store.ts";
-import { SqliteBackend } from "../src/storage/backend.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
 function fixture(requests = 1): IngestSessionInput {
@@ -38,16 +37,13 @@ function fixture(requests = 1): IngestSessionInput {
     };
 }
 
-for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
+for (const engine of ["node:sqlite"] as const) {
     test(`${engine}: selected rows, page boundaries and narrow reads preserve their contracts`, (t) => {
         const dir = mkdtempSync(join(tmpdir(), "bili-read-snapshot-"));
         const file = join(dir, "index.db");
         let store: UnifiedStore | undefined;
         try {
-            try { store = UnifiedStore.open(file, engine); } catch (err) {
-                if (engine === "better-sqlite3" && String(err).includes("[storage:better-sqlite3]")) return t.skip(String(err));
-                throw err;
-            }
+store = UnifiedStore.open(file, engine);
             store.ingestSession(fixture());
             const db = openSqliteDatabase(file, engine).db;
             try {
@@ -90,10 +86,7 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
         const file = join(dir, "index.db");
         let store: UnifiedStore | undefined;
         try {
-            try { store = UnifiedStore.open(file, engine); } catch (err) {
-                if (engine === "better-sqlite3" && String(err).includes("[storage:better-sqlite3]")) return t.skip(String(err));
-                throw err;
-            }
+store = UnifiedStore.open(file, engine);
             store.ingestSession(fixture());
             const writer = openSqliteDatabase(file, engine).db;
             const reader = store;
@@ -117,29 +110,4 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
     });
 }
 
-test("async sqlite snapshot isolates normal writes across await and closes on callback failure", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "bili-read-snapshot-"));
-    const backend = SqliteBackend.open(join(dir, "index.db"));
-    try {
-        await backend.ingestSession(fixture());
-        await backend.readSnapshot(async (reader) => {
-            assert.equal(JSON.parse((await reader.getSessionRow("snapshot"))!.statsJson).requests, 1);
-            await backend.ingestSession(fixture(2));
-            assert.equal(JSON.parse((await reader.getSessionRow("snapshot"))!.statsJson).requests, 1);
-            assert.deepEqual((await reader.getMessages("snapshot", { seqs: [2] })).map((row) => row.seq), [2]);
-        });
-        assert.equal(JSON.parse((await backend.getSessionRow("snapshot"))!.statsJson).requests, 2);
-        await assert.rejects(backend.readSnapshot(async (reader) => {
-            await reader.getSessionRow("snapshot");
-            throw new Error("async reader failed");
-        }), /async reader failed/);
-        await backend.ingestSession(fixture(3));
-        await backend.readSnapshot(async (reader) => {
-            assert.equal(JSON.parse((await reader.getSessionRow("snapshot"))!.statsJson).requests, 3);
-        });
-    } finally {
-        await backend.close();
-        rmSync(dir, { recursive: true, force: true });
-    }
-});
 

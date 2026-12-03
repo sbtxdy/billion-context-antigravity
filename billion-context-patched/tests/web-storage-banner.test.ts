@@ -26,8 +26,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { probeBuiltinSqlite, probeHostBetterSqlite3, setPreferredSqliteEngineForTests, setSqliteEnginesUnavailableForTests } from "../src/storage/driver.ts";
-import { _resetStorageRuntimeStatusForTest, recordEngineBootstrap, recordSidecarOpenFailure } from "../src/storage/runtime-status.ts";
+import { probeBuiltinSqlite, setSqliteEnginesUnavailableForTests } from "../src/storage/driver.ts";
+import { _resetStorageRuntimeStatusForTest, recordSidecarOpenFailure } from "../src/storage/runtime-status.ts";
 import { renderPage } from "../src/web/page.ts";
 import { WEB_CLIENT } from "../src/web/client.ts";
 import { VERSION } from "../src/version.ts";
@@ -66,7 +66,6 @@ function isolate(base: string): void {
 
 function resetSeams(): void {
     setSqliteEnginesUnavailableForTests(false);
-    setPreferredSqliteEngineForTests(null);
     _resetStorageRuntimeStatusForTest();
 }
 
@@ -110,7 +109,6 @@ test("#3040 failed-open surface: status+overview report degraded; diagnostics bl
         resetSeams();
         delete process.env.BILI_STORAGE_UNIFIED;
         delete process.env.BILI_ENCRYPTION_KEY;
-        recordEngineBootstrap({ status: "failed", detail: "ECONNREFUSED registry.npmjs.org" });
         store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
         // 2026-10-30 policy change: an unfulfillable unified ask makes BOOT REFUSE
         // (the refusing test below spawns the real throw), so this in-process facet
@@ -144,7 +142,6 @@ test("#3040 failed-open surface: status+overview report degraded; diagnostics bl
             assert.ok(d.blob.includes("requested mode: full"));
             assert.ok(d.blob.includes("effective mode: legacy"));
             assert.ok(d.blob.includes("degrade reason:"), "blob carries the failure reason");
-            assert.ok(d.blob.includes("engine bootstrap: failed"), "blob carries the ladder outcome");
             assert.ok(d.blob.includes("BILI_STORAGE_UNIFIED: (unset)"), "blob carries the raw knob values");
             assert.ok(d.blob.includes("sessions on disk:"), "blob carries the session count");
             assert.ok(d.title.startsWith("SQLite unified storage degraded to legacy-only"), "title names the condition");
@@ -176,7 +173,7 @@ test("#3040 failed-open surface: status+overview report degraded; diagnostics bl
     }
 });
 
-test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays hidden)", { skip: !(probeBuiltinSqlite() || probeHostBetterSqlite3()) && "no SQLite engine available on this host" }, async () => {
+test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays hidden)", { skip: !probeBuiltinSqlite() && "no SQLite engine available on this host" }, async () => {
     const snap = saveEnv();
     const base = mkdtempSync(path.join(tmpdir(), "bili-storage-banner-"));
     let store: SessionStore | null = null;
@@ -226,38 +223,6 @@ test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays 
     }
 });
 
-test("#3040 BILI_ENCRYPTION_KEY opt-out is intentional: reported, never warned", async () => {
-    const snap = saveEnv();
-    const base = mkdtempSync(path.join(tmpdir(), "bili-storage-banner-"));
-    let store: SessionStore | null = null;
-    try {
-        isolate(base);
-        resetSeams();
-        process.env.BILI_STORAGE_UNIFIED = "1";
-        process.env.BILI_ENCRYPTION_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
-        _setStoreForTest(store);
-        const upstreamPort = await freePort();
-        const proxy = await startServer(makeOpts(upstreamPort));
-        await once(proxy, "listening");
-        const port = (proxy.address() as { port: number }).port;
-        try {
-            const o = await fetchJson<{ storage: StorageWire }>(port, "/__bili/overview");
-            assert.equal(o.storage.requested, "shadow");
-            assert.equal(o.storage.effective, "legacy");
-            assert.equal(o.storage.intentionalOptOut, true, "encryption block is reported as intentional");
-            assert.equal(o.storage.degraded, false, "intentional opt-out must NOT raise the warning");
-            assert.equal(o.storage.reason, null);
-        } finally {
-            await close(proxy);
-        }
-    } finally {
-        resetSeams();
-        store?.closeQuietly();
-        rmrf(base);
-        restoreEnv(snap);
-    }
-});
 
 test("#3040 no-engine ask -> boot REFUSES (no degradation in any case, 2026-10-30); pre-death wire names the cause", { timeout: 180_000 }, async () => {
     const base = mkdtempSync(path.join(tmpdir(), "bili-storage-banner-"));

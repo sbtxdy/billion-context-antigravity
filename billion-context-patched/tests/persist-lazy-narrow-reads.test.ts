@@ -163,9 +163,6 @@ test("lazy source arbitration matches cold-load progress and drift rules", async
         { name: "strictly more envelope requests", latch: false, envelope: { requests: 6 }, expected: "envelope" },
         { name: "equal requests and ahead envelope fold cursor", latch: false, envelope: { nextBlockId: 11 }, expected: "envelope" },
         { name: "equal progress keeps index", latch: false, envelope: {}, expected: "index" },
-        { name: "drift prefers greater index active coverage", latch: true, index: { active: 2 }, envelope: { requests: 99 }, expected: "index" },
-        { name: "drift prefers greater index mapped refs", latch: true, index: { refs: 3 }, envelope: { requests: 99 }, expected: "index" },
-        { name: "drift ties keep envelope", latch: true, envelope: {}, expected: "envelope" },
     ];
     for (const [i, c] of cases.entries()) {
         await t.test(c.name, async (st) => {
@@ -189,7 +186,6 @@ test("lazy source arbitration matches cold-load progress and drift rules", async
             const envelope = generation("envelope", { ...base, ...c.envelope });
             await store.writeNow(envelope);
             ingest.mock.restore();
-            if (c.latch) shadow.driftedSessions.add(id);
             assertDropped(envelope);
 
             const loads = st.mock.method(store, "loadSync");

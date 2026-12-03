@@ -37,17 +37,13 @@ function input(sessionId = "target"): IngestSessionInput {
     };
 }
 
-function setup(engine: "node:sqlite" | "better-sqlite3", t: TestContext) {
+function setup(engine: "node:sqlite", t: TestContext) {
     const dir = mkdtempSync(join(tmpdir(), "bili-block-join-"));
     const file = join(dir, "index.db");
     let store: UnifiedStore;
     try { store = UnifiedStore.open(file, engine); }
     catch (error) {
         rmSync(dir, { recursive: true, force: true });
-        if (engine === "better-sqlite3" && String(error).includes("[storage:better-sqlite3]")) {
-            t.skip(String(error));
-            return;
-        }
         throw error;
     }
     const writer = openSqliteDatabase(file, engine).db;
@@ -56,7 +52,7 @@ function setup(engine: "node:sqlite" | "better-sqlite3", t: TestContext) {
     return { store, writer };
 }
 
-for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
+for (const engine of ["node:sqlite"] as const) {
     test(`${engine}: complete and paginated block reads retain fields, order and null views`, (t) => {
         const fixture = setup(engine, t);
         if (!fixture) return;

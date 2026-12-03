@@ -968,3 +968,4 @@ export function loadLegacyView(rows: LegacyViewRows, ccrRows?: readonly CcrLedge
     if (orphanViews !== undefined) builder.addOrphanViews(orphanViews);
     return builder.finish();
 }
+

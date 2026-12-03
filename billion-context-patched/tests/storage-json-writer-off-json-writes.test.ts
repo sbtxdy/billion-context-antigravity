@@ -184,27 +184,6 @@ test("jsonWriter=off: only whitelisted .json files may be written in the session
                 assertNoJsonWrites("phase B (restart adopt + save)", jsonDiff(before, jsonSnapshot(dir)));
             }
 
-            // Phase C: replica + restore — the ONLY phase allowed .json
-            // writes, and only the whitelisted materialization.
-            {
-                const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
-                const before = jsonSnapshot(dir);
-                await store.loadSync(session.id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:8199" });
-                const cp = await store.createReplica(session.id, { label: "json-writer-off-gate" });
-                // NO sessionId — the default `restore-<uuid8>` id.
-                const restored = await store.restoreReplica(cp.cp_id);
-                assert.ok(restored.sessionId.startsWith("restore-"), "default restore id must start with restore-");
-                assert.equal(restored.restoredFrom, session.id);
-                store.cancelAll();
-                store.closeQuietly();
-                const diff = jsonDiff(before, jsonSnapshot(dir));
-                const allowed = materializedFilesFor(restored.sessionId, "responses", "http://127.0.0.1:8199");
-                assertWhitelistedJsonWrites("phase C (replica + restore)", diff, allowed);
-                // Portability is the reason the materialization is
-                // whitelisted — it must actually happen, not just be allowed.
-                assert.ok(diff.added.includes(relPathFor(restored.sessionId, "responses", "http://127.0.0.1:8199").split(path.sep).join("/")),
-                    "restore must materialize a portable JSON envelope");
-            }
 
             // No transient files may be left behind by any phase.
             const leftover: string[] = [];
