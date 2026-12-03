@@ -14,13 +14,14 @@
  *   - cli.ts:        recordEngineBootstrap(ensureSqliteEngine outcome)
  *   - shadow.ts:     recordSidecarOpenFailure / recordSidecarInstance
  *                    (inside UnifiedShadow.maybeOpen)
- *   - persist.ts:    recordRequestedMode(mode, encryptionBlocked) — the
+ *   - persist.ts:    recordRequestedMode(mode, encryptionBlocked, persistDisabled) — the
  *                    SessionStore constructor is the single mode-resolution
  *                    seam, so it also owns the requested-mode record.
  *
- * The BILI_ENCRYPTION_KEY opt-out is INTENTIONAL legacy-only (index.db would
- * hold cleartext payloads); it is reported as intentionalOptOut and must NOT
- * raise the degraded warning.
+ * Disabled persistence (BILI_PERSIST=0 / enabled: false) is reported as
+ * intentionalOptOut and must NOT raise the degraded warning. Legacy
+ * client-side envelope encryption (BILI_ENCRYPTION_KEY) was removed in this
+ * build (`encryptionBlocked` stays false for wire/signature compatibility).
  */
 
 import { fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode } from "../knobs.js";
@@ -213,7 +214,7 @@ interface StorageRuntimeStatus {
     effective: "legacy" | "shadow" | "full";
     /** Requested a unified mode but the sidecar is not carrying data. */
     degraded: boolean;
-    /** BILI_ENCRYPTION_KEY opt-out or disabled persistence — intentional legacy-only, never warns. */
+    /** Disabled persistence (BILI_PERSIST=0 / enabled: false) — intentional legacy-only, never warns. */
     intentionalOptOut: boolean;
     /** Human-readable degrade cause (set iff degraded). */
     reason: string | null;
@@ -243,9 +244,8 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
     // Fallback before the first SessionStore build: full knob resolution
     // (a running server always has a store, so this path is defensive).
     const requested = state.requested ?? resolveStorageMode(process.env, fileStorageUnified());
-    // #3135 ②/#3818: both "the user turned this off on purpose" flavors —
-    // encryption opt-out and disabled persistence — are intentional and must
-    // never surface as a degrade.
+    // #3135 ②/#3818: turning persistence off is intentional and must never
+    // surface as a degrade (encryptionBlocked stays false in this build).
     const intentionalOptOut = state.encryptionBlocked || state.persistDisabled;
     const sidecar = state.sidecar;
     // healthy sidecar ⇒ its mode === requested (maybeOpen opens only under
@@ -378,7 +378,7 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
     const lines: string[] = [
         "--- storage ---",
         `requested mode: ${st.requested}`,
-        `effective mode: ${st.effective}${st.intentionalOptOut ? " (BILI_ENCRYPTION_KEY opt-out — intentional)" : ""}`,
+        `effective mode: ${st.effective}${st.intentionalOptOut ? " (persistence disabled — intentional)" : ""}`,
         ...(st.degraded && st.reason ? [`degrade reason: ${st.reason}`] : []),
         `engine: ${st.engine ? `${st.engine.name}/${st.engine.source}${state.sidecarOpenError !== null && !isNoEngineError(state.sidecarOpenError) ? " (resolved, but index.db open failed — see degrade reason)" : ""}` : "none"}`,
         `BILI_STORAGE_UNIFIED: ${env.BILI_STORAGE_UNIFIED ?? "(unset)"}`,
@@ -387,7 +387,9 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
         `storage.jsonWriter (config file): ${fileJsonWriter ?? "(unset)"}`,
         `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES: ${env.BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES ?? "(unset)"}`,
         `storage.walJournalSizeLimitBytes (config file): ${fileWalLimit ?? "(unset)"}`,
-        `BILI_ENCRYPTION_KEY set: ${env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== "" ? "yes" : "no"}`,
+        ...(env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== ""
+            ? ["BILI_ENCRYPTION_KEY: set in env, IGNORED (at-rest envelope encryption is not supported in this build)"]
+            : []),
         `sessions on disk: ${ctx.sessions}`,
         // #5408: name the frozen sessions in the diagnostics blob — before
         // this the only trace of an hours-long freeze was old drift lines.

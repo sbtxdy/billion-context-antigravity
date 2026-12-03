@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { SessionStore, effectiveFileStorageMode, _setStoreForTest } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
 import { resolveStorageMode } from "../src/knobs.ts";
-import { storageStatusWire, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
+import { storageDiagnosticsLines, storageStatusWire, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
 
 /**
  * Storage full-flip wrap-up (#3818, absorbs #3135).
@@ -166,10 +166,40 @@ test("#3818 ② disabled persistence reports intentionalOptOut with no degraded 
         assert.equal(wire.intentionalOptOut, true, "persistence disabled is an intentional opt-out, not a degrade");
         assert.equal(wire.degraded, false, "no degraded banner when the user turned persistence off");
         assert.equal(wire.reason, null, "no fabricated engine reason");
+        const diagLines = storageDiagnosticsLines({ sessions: 0, storageLogLines: [] });
+        assert.ok(
+            diagLines.some((l) => l.includes("effective mode: legacy (persistence disabled — intentional)")),
+            `disabled persistence must not be mislabeled as BILI_ENCRYPTION_KEY opt-out, got: ${JSON.stringify(diagLines)}`,
+        );
+        assert.ok(
+            !diagLines.some((l) => l.includes("BILI_ENCRYPTION_KEY")),
+            `unset BILI_ENCRYPTION_KEY should stay absent from diagnostics, got: ${JSON.stringify(diagLines)}`,
+        );
         store.closeQuietly();
         rmrf(dir);
     } finally {
         delete process.env.BILI_STORAGE_UNIFIED;
+    }
+});
+
+test("diagnostics explicitly marks BILI_ENCRYPTION_KEY as ignored without echoing its value", () => {
+    _resetStorageRuntimeStatusForTest();
+    const prevKey = process.env.BILI_ENCRYPTION_KEY;
+    const dummyKey = "deadbeef".repeat(8);
+    process.env.BILI_ENCRYPTION_KEY = dummyKey;
+    try {
+        const lines = storageDiagnosticsLines({ sessions: 0, storageLogLines: [] });
+        assert.ok(
+            lines.some((l) => l === "BILI_ENCRYPTION_KEY: set in env, IGNORED (at-rest envelope encryption is not supported in this build)"),
+            `expected explicit ignored warning, got: ${JSON.stringify(lines)}`,
+        );
+        assert.ok(
+            !lines.some((l) => l.includes(dummyKey)),
+            "diagnostics must never echo the raw BILI_ENCRYPTION_KEY value",
+        );
+    } finally {
+        if (prevKey === undefined) delete process.env.BILI_ENCRYPTION_KEY;
+        else process.env.BILI_ENCRYPTION_KEY = prevKey;
     }
 });
 

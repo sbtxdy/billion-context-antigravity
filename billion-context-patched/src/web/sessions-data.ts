@@ -273,9 +273,8 @@ interface WebSessionDetail extends WebSessionSummary {
     /** bili build that last persisted this session file (absent on pre-stamp files). */
     biliVersion?: string;
     /** #2671: effective storage mode at the session file's last write —
-     *  "full"/"shadow" means an index.db copy exists, "legacy" means none
-     *  (including full-blocked-by-encryption). Absent on pre-stamp files
-     *  (client renders those as legacy). */
+     *  "full"/"shadow" means an index.db copy exists, "legacy" means none.
+     *  Absent on pre-stamp files (client renders those as legacy). */
     storageMode?: string;
     /** Measured system-prompt size in tokens — the not-compressible baseline drawn
      *  under the trajectory chart. */

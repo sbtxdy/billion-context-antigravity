@@ -951,8 +951,8 @@ export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fil
 
 /** Was off REQUESTED explicitly (env spelling or file "off")? Used by the
  *  persist constructor to warn once when the request cannot take effect
- *  (shadow/legacy/encryption/network backend), distinguishing it from the
- *  pure-sqlite default being in effect. */
+ *  (shadow/legacy), distinguishing it from the pure-sqlite default being in
+ *  effect. */
 export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fileValue?: string): boolean {
     return resolveJsonWriterChoice(env, fileValue) === "off";
 }

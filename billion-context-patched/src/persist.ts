@@ -63,16 +63,12 @@ import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBR
  *  - Forward-compat: `mergeState` fills any fields missing on a file written
  *    by an older version, so a schema change never breaks old files.
  *  - Disable with BILI_PERSIST=0 for ephemeral/test runs.
- *  - Storage encoding at rest: via the kernel store's codec hook, every file
- *    is optionally zstd-compressed when BILI_PERSIST_ZSTD=1/true (default
- *    off — plain JSON; #1080, BILIZSTD1 envelope) and, independently,
- *    AES-256-GCM-encrypted when
- *    BILI_ENCRYPTION_KEY (hex/base64, exactly 32 bytes) is set (#708,
- *    BILIENC1 envelope) — the body-mode byte records compression even inside
- *    BILIENC1, so the two stay separately configurable. Legacy plaintext
- *    files are NEVER rewritten at boot (downgrade safety — see
- *    sweepStaleTemps); they convert organically on their next save. Key
- *    material never touches disk or logs.
+ *  - Storage encoding at rest: pure SQLite (`node:sqlite`) by default, with
+ *    plain-JSON session envelopes when `storage.jsonWriter=on` or `shadow` is
+ *    selected. Legacy client-side envelope encryption (`BILI_ENCRYPTION_KEY` /
+ *    `BILIENC1`) and zstd envelope framing (`BILI_PERSIST_ZSTD` / `BILIZSTD1`)
+ *    were removed in this build — session files on disk are NOT encrypted by
+ *    bili.
  *
  * MECHANISM lives in `acp-kernel/persist` (StateStore: atomic write, rename
  * retries, debounce, per-id serialization, corrupt-tolerant load, recursive
@@ -331,10 +327,10 @@ function durableWriteFile(file: string, data: Buffer | string, mode?: number): v
 }
 
 /** #1097: the kernel CCR content-store envelope lives in ONE dedicated file
- *  per session, next to the session JSON (same namespace, same codec): the
- *  originals are payload bytes, not state — keeping them out of the session
- *  record preserves whole-file encryption, .json discovery, and the bounded
- *  in-memory session cache (the envelope is lazily loaded per session). */
+ *  per session, next to the session JSON (same namespace): the originals are
+ *  payload bytes, not state — keeping them out of the session record preserves
+ *  .json discovery and the bounded in-memory session cache (the envelope is
+ *  lazily loaded per session). */
 export function contentStoreRelPathFor(id: string, protocol?: string, upstreamOrigin?: string): string {
     const base = relPathFor(id, protocol, upstreamOrigin);
     return base.slice(0, -".json".length) + ".content-store.json";
@@ -423,8 +419,8 @@ const STALE_COLD_LOAD_WARN_MIN = 30;
 export class SessionStore {
     /** #5188: args of the SYNCHRONOUS first-open path only. When that path ran
      *  and failed, the save path retries maybeOpen on a cooldown; intentional
-     *  opt-outs (persistence off, encryption active) and the mysql async attach
-     *  never record args, so they keep their documented one-shot posture. */
+     *  opt-outs (persistence off) never record args, so they keep their
+     *  documented one-shot posture. */
     private readonly syncSidecarOpen: { legacyLoad: (rec: unknown) => LegacySessionLike | null } | null = null;
     private sidecarReopenNextAttemptAt = 0;
     private sidecarReadCheckNextAttemptAt = 0;
@@ -4015,14 +4011,12 @@ export class SessionStore {
 }
 
 /** Effective storage mode under which a session file is being written (#2671).
- *  Mirrors the SessionStore constructor's resolution: encryption hard-blocks
- *  the unified sidecar, so from the file's perspective there is no db copy
- *  and the stamp is "legacy". Stamped into metadata on every save so the web
- *  UI can show, per session, whether an index.db copy exists — lanes with
- *  different BILI_STORAGE_UNIFIED settings share one sessions dir. Also the
- *  stamp source for live (never-persisted) sessions at creation time (#3093)
- *  so the detail panel never falls back to a bogus legacy dash while a
- *  session is still running. */
+ *  Mirrors the SessionStore constructor's resolution and is stamped into
+ *  metadata on every save so the web UI can show, per session, whether an
+ *  index.db copy exists — lanes with different BILI_STORAGE_UNIFIED settings
+ *  share one sessions dir. Also the stamp source for live (never-persisted)
+ *  sessions at creation time (#3093) so the detail panel never falls back to a
+ *  bogus legacy dash while a session is still running. */
 export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // #3135 ③/#3818: a live store instance is the authority — the knob tier
     // below cannot see a dead sidecar (missing engine, 3-strike disable,
@@ -4327,10 +4321,7 @@ function resolveStorageModeForProcess(): StorageMode {
 
 /** One-line effective-storage label for status panels (#2671). Mirrors the
  *  constructor's mode resolution so a panel can never claim a mode the store
- *  didn't take: encryption blocks the unified sidecar even when
- *  BILI_STORAGE_UNIFIED asks for it, and that must be visible. Uses the raw
- *  env presence for the encryption check — an unparseable key never gets this
- *  far (the constructor throws first). */
+ *  didn't take. */
 export function storageStatusLabel(): string {
     const mode = resolveStorageModeForProcess();
     if (mode === "legacy") return "storage: legacy (json only)";

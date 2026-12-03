@@ -60,17 +60,16 @@ export function resetIntegrityQuickCheckLatchForTests(): void {
  *  persistent copy (the pure-sqlite stance)? True exactly when the persist
  *  constructor's jsonWriterOff switch is in force — same knobs, same
  *  precedence, so the two can never disagree: effective mode full, sqlite
- *  backend, no encryption opt-out, and the envelope writer off (the
- *  pure-sqlite default or an explicit off).
+ *  backend, and the envelope writer off (the pure-sqlite default or an
+ *  explicit off).
  *
  *  Why it matters (owner policy 2026-11-21, the #7156 production incident):
  *  a proven-corrupt index.db in this stance has NO durable fallback behind
  *  it — the historical "loud alarm + start WITHOUT the index" contract would
  *  serve a near-empty, non-persistent JSON view and silently lose the
  *  durable history, which is WORSE than the corruption itself. In every
- *  other stance (explicit dual-write full, shadow, legacy, network
- *  backends, encryption) the envelopes remain a real recovery source and
- *  the historical contract applies.
+ *  other stance (explicit dual-write full, shadow, legacy) the envelopes
+ *  remain a real recovery source and the historical contract applies.
  *
  *  Lives HERE (not in knobs.ts) because knobs.ts importing a storage module
  *  at top level flips the config/knobs/update module-evaluation order into
@@ -105,9 +104,9 @@ export function legacyDegradeAllowed(env: NodeJS.ProcessEnv = process.env): bool
  *     hatch). This stance historically degraded, which served a near-empty
  *     non-persistent JSON view over the only durable copy — strictly worse
  *     than refusing.
- *   - every other stance (explicit dual-write full, shadow, legacy,
- *     network backends, encryption) → fall through; the caller keeps the
- *     historical 2026-10-30 contract (loud alarm + start WITHOUT the index). */
+ *   - every other stance (explicit dual-write full, shadow, legacy) → fall
+ *     through; the caller keeps the historical 2026-10-30 contract (loud
+ *     alarm + start WITHOUT the index). */
 function applyProvenCorruptionPolicy(
     dir: string,
     env: NodeJS.ProcessEnv,
@@ -426,10 +425,9 @@ export class UnifiedShadow {
         // written — unset the knob to roll back") is false under the
         // pure-sqlite default (no knob set, envelopes NOT written) and
         // contradicted the accurate jsonWriter-off line printed by persist.
-        // At this point mode is full, the backend is sqlite (mysql logs its
-        // own line in openAsync), and encryption-blocking never reaches here
-        // (persist gates the open), so effectiveJsonWriterOff equals the
-        // jsonWriterOff persist.ts computes for save decisions.
+        // At this point mode is full and the backend is sqlite, so
+        // effectiveJsonWriterOff equals the jsonWriterOff persist.ts computes
+        // for save decisions.
         const sqliteSelection = unifiedSelectionIsSqlite(env, fileUnified);
         const selection = sqliteSelection
             ? "pure-sqlite selection (storage.unified absent or =sqlite)"
