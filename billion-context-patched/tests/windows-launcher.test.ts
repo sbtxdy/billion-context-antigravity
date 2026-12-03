@@ -875,3 +875,200 @@ function Stop-Process {
         rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test("AC-H5: launch-antigravity.ps1 suppresses false stale-config alarm after hot reload, preserves alarm when configRestartRequired or file edited later, and guards language_server by path", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-launch-h5-"));
+    try {
+        const entryJs = path.join(tmpDir, "dist", "index.js");
+        const cfgFile = path.join(tmpDir, "bili-antigravity.json");
+        mkdirSync(path.dirname(entryJs), { recursive: true });
+        writeFileSync(entryJs, "// stub\n", "utf8");
+        writeFileSync(cfgFile, "{}\n", "utf8");
+
+        const nowMs = Date.now();
+        const tOld = new Date(nowMs - 120_000);
+        const tAfterStart = new Date(nowMs + 60_000);
+        const tManualLater = new Date(nowMs + 120_000);
+        utimesSync(entryJs, tOld, tOld);
+        utimesSync(cfgFile, tAfterStart, tAfterStart);
+
+        const psCode = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
+$fnAsts = $ast.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Get-ProxyStaleReasons','Test-IsAntigravityProcessPath','Get-AntigravityLanguageServerProcesses')
+}, $true)
+foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
+
+$EntryJs = ${psQuote(entryJs)}
+$ConfigFile = ${psQuote(cfgFile)}
+$curProc = [System.Diagnostics.Process]::GetCurrentProcess()
+
+# 1. Config saved via dashboard & hot-reloaded -> NO stale alarm
+$hotReloaded = [PSCustomObject]@{ ok = $true; lastConfigReloadedAt = ${tAfterStart.getTime()}; configRestartRequired = $false }
+$reasonsHot = @(Get-ProxyStaleReasons -ProxyProcess $curProc -Health $hotReloaded)
+
+# 2. Config changed restart-only key (host/port) -> MUST report restart-required stale alarm
+$needsRestart = [PSCustomObject]@{ ok = $true; lastConfigReloadedAt = ${tAfterStart.getTime()}; configRestartRequired = $true }
+$reasonsRestart = @(Get-ProxyStaleReasons -ProxyProcess $curProc -Health $needsRestart)
+
+# 3. File manually edited AFTER lastConfigReloadedAt + 2s -> MUST report stale alarm
+[System.IO.File]::SetLastWriteTimeUtc($ConfigFile, [System.DateTimeOffset]::FromUnixTimeMilliseconds(${tManualLater.getTime()}).UtcDateTime)
+$reasonsManual = @(Get-ProxyStaleReasons -ProxyProcess $curProc -Health $hotReloaded)
+
+# 4. language_server path ownership guard: only Antigravity-owned executable/cmdline matches
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Name -contains 'language_server') {
+        return @(
+            [PSCustomObject]@{ Id = 50001; ProcessName = 'language_server'; Path = '' },
+            [PSCustomObject]@{ Id = 50002; ProcessName = 'language_server'; Path = 'C:\\Users\\demo\\AppData\\Local\\Programs\\Cursor\\language_server.exe' },
+            [PSCustomObject]@{ Id = 50003; ProcessName = 'language_server'; Path = '' }
+        )
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    return @(
+        [PSCustomObject]@{ ProcessId = 50001; ExecutablePath = 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\resources\\language_server.exe'; CommandLine = '"language_server.exe" --antigravity' },
+        [PSCustomObject]@{ ProcessId = 50002; ExecutablePath = 'C:\\Users\\demo\\AppData\\Local\\Programs\\Cursor\\language_server.exe'; CommandLine = '"language_server.exe" --cursor' },
+        [PSCustomObject]@{ ProcessId = 50003; ExecutablePath = $null; CommandLine = $null }
+    )
+}
+$matchedLs = @(Get-AntigravityLanguageServerProcesses | ForEach-Object { [int]$_.Id })
+
+[PSCustomObject]@{
+    reasonsHot = $reasonsHot
+    reasonsRestart = $reasonsRestart
+    reasonsManual = $reasonsManual
+    matchedLs = $matchedLs
+} | ConvertTo-Json -Compress
+`;
+        const res = await runPsInlineAsync(exe, psCode);
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+        const parsed = JSON.parse(res.stdout.trim()) as {
+            reasonsHot: string[];
+            reasonsRestart: string[];
+            reasonsManual: string[];
+            matchedLs: number[];
+        };
+        assert.deepEqual(parsed.reasonsHot, [], "hot-reloaded config must NOT trigger false stale alarm");
+        assert.equal(parsed.reasonsRestart.length, 1, "configRestartRequired=true must trigger stale alarm");
+        assert.match(parsed.reasonsRestart[0]!, /bili-antigravity\.json/);
+        assert.deepEqual(parsed.reasonsManual, ["bili-antigravity.json"], "manual file edit after hot reload must trigger stale alarm");
+        assert.deepEqual(parsed.matchedLs, [50001], "must match only Antigravity language_server and skip foreign/unverified processes");
+    } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("AC-H5: stop-bili-proxy.ps1 retains bili-proxy.pid when residual proxy processes survive, and open-bili-dashboard.cmd honors custom port from bili-antigravity.json", async (t) => {
+    const exe = preferredPowerShell();
+    if (!exe) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-stop-dash-h5-"));
+    copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
+    copyFileSync(DASHBOARD_CMD, path.join(tmpDir, "open-bili-dashboard.cmd"));
+    writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99501\n", "utf8");
+
+    const srv = await startMockLoopbackServer((_req, res) => {
+        res.writeHead(500);
+        res.end("stuck");
+    });
+
+    try {
+        // Part A: stop-bili-proxy.ps1 must retain bili-proxy.pid when residual proxy PID 99501 survives Stop-Process
+        const stopWrapper = `
+function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) }
+function Get-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [string[]]$Name)
+    if ($Id -contains 99501) {
+        return @([PSCustomObject]@{ Id = 99501; ProcessName = 'node' })
+    }
+    return @()
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
+    return @([PSCustomObject]@{ ProcessId = 99501; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+}
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param([string]$LocalAddress, [int]$LocalPort, [string]$State)
+    return @([PSCustomObject]@{ OwningProcess = 99501 })
+}
+function Stop-Process {
+    [CmdletBinding()]
+    param([int[]]$Id, [switch]$Force)
+    # Simulate stubborn residual process that fails to exit
+}
+
+& ${psQuote(path.join(tmpDir, "stop-bili-proxy.ps1"))} -Port ${srv.port} -GracefulTimeoutMs 50
+`;
+        const stopRes = await runPsInlineAsync(exe, stopWrapper, { cwd: tmpDir });
+        assert.equal(stopRes.status, 0, stopRes.stderr || stopRes.stdout);
+        assert.match(stopRes.stdout, /\[WARN\]/);
+        const pidFilePath = path.join(tmpDir, "bili-proxy.pid");
+        assert.equal(existsSync(pidFilePath), true, "bili-proxy.pid MUST be retained when residual proxy processes survive");
+        assert.equal(readFileSync(pidFilePath, "utf8").trim(), "99501");
+
+        // Part B: open-bili-dashboard.cmd dynamically resolves host & port from bili-antigravity.json with safe fallback
+        const dashPath = path.join(tmpDir, "open-bili-dashboard.cmd");
+        const cfgPath = path.join(tmpDir, "bili-antigravity.json");
+        const runDash = () => spawnSync("cmd.exe", ["/c", dashPath], {
+            cwd: tmpDir,
+            env: { ...process.env, BILI_DASHBOARD_DRY_RUN: "1" },
+            encoding: "utf8",
+            timeout: 15_000,
+        });
+
+        writeFileSync(cfgPath, JSON.stringify({ host: "localhost", port: 18789 }, null, 2), "utf8");
+        const rCustom = runDash();
+        assert.equal(rCustom.status, 0, rCustom.stderr || rCustom.stdout);
+        assert.equal(rCustom.stdout.trim(), "http://localhost:18789/__bili/");
+
+        writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port: 9876 }, null, 2), "utf8");
+        const rPortOnly = runDash();
+        assert.equal(rPortOnly.status, 0, rPortOnly.stderr || rPortOnly.stdout);
+        assert.equal(rPortOnly.stdout.trim(), "http://127.0.0.1:9876/__bili/");
+
+        // JSONC comments (// and /* ... */) and URL strings with // must parse cleanly
+        writeFileSync(
+            cfgPath,
+            "// top comment\n{\n  /* block comment */\n  \"host\": \"127.0.0.1\",\n  \"port\": 19876,\n  \"upstream\": \"https://daily-cloudcode-pa.googleapis.com\"\n}\n",
+            "utf8",
+        );
+        const rJsonc = runDash();
+        assert.equal(rJsonc.status, 0, rJsonc.stderr || rJsonc.stdout);
+        assert.equal(rJsonc.stdout.trim(), "http://127.0.0.1:19876/__bili/");
+
+        writeFileSync(cfgPath, "{ broken json", "utf8");
+        const rBroken = runDash();
+        assert.equal(rBroken.status, 0, rBroken.stderr || rBroken.stdout);
+        assert.equal(rBroken.stdout.trim(), "http://127.0.0.1:8787/__bili/");
+
+        rmSync(cfgPath, { force: true });
+        const rMissing = runDash();
+        assert.equal(rMissing.status, 0, rMissing.stderr || rMissing.stdout);
+        assert.equal(rMissing.stdout.trim(), "http://127.0.0.1:8787/__bili/");
+    } finally {
+        await srv.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

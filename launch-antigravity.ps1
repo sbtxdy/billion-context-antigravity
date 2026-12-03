@@ -48,6 +48,19 @@ function Test-ProxyHealthy {
     }
 }
 
+function Get-ProxyHealth {
+    try {
+        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.StatusCode -ne 200) { return $null }
+        if ($resp.Content) {
+            try { return ($resp.Content | ConvertFrom-Json) } catch {}
+        }
+        return [PSCustomObject]@{ ok = $true }
+    } catch {
+        return $null
+    }
+}
+
 function Get-PidFromFile {
     if (-not (Test-Path $PidFile)) { return $null }
     try {
@@ -113,7 +126,10 @@ function Get-ActiveProxyProcess {
 }
 
 function Get-ProxyStaleReasons {
-    param([System.Diagnostics.Process]$ProxyProcess)
+    param(
+        [System.Diagnostics.Process]$ProxyProcess,
+        [object]$Health = $null
+    )
     $reasons = [System.Collections.Generic.List[string]]::new()
     if ($null -eq $ProxyProcess) {
         return $reasons.ToArray()
@@ -123,11 +139,93 @@ function Get-ProxyStaleReasons {
         if ((Test-Path $EntryJs) -and ((Get-Item $EntryJs).LastWriteTimeUtc -gt $startUtc)) {
             $reasons.Add('dist\index.js')
         }
-        if ((Test-Path $ConfigFile) -and ((Get-Item $ConfigFile).LastWriteTimeUtc -gt $startUtc)) {
-            $reasons.Add('bili-antigravity.json')
+        $restartReq = $false
+        $reloadedUtc = $null
+        if ($null -ne $Health) {
+            $rawRestart = if ($Health -is [System.Collections.IDictionary]) {
+                $Health['configRestartRequired']
+            } elseif ($Health.PSObject.Properties['configRestartRequired']) {
+                $Health.configRestartRequired
+            } else {
+                $null
+            }
+            if ($rawRestart -eq $true) {
+                $restartReq = $true
+            }
+            $rawReloaded = if ($Health -is [System.Collections.IDictionary]) {
+                $Health['lastConfigReloadedAt']
+            } elseif ($Health.PSObject.Properties['lastConfigReloadedAt']) {
+                $Health.lastConfigReloadedAt
+            } else {
+                $null
+            }
+            if ($null -ne $rawReloaded) {
+                [long]$ms = 0
+                if ([long]::TryParse([string]$rawReloaded, [ref]$ms) -and $ms -gt 0) {
+                    $reloadedUtc = [System.DateTimeOffset]::FromUnixTimeMilliseconds($ms).UtcDateTime
+                }
+            }
+        }
+        if ($restartReq) {
+            $reasons.Add('bili-antigravity.json (需重启生效)')
+        } elseif (Test-Path $ConfigFile) {
+            $cfgWriteUtc = (Get-Item $ConfigFile).LastWriteTimeUtc
+            if ($cfgWriteUtc -gt $startUtc) {
+                $coveredByHotReload = ($null -ne $reloadedUtc) -and ($reloadedUtc.AddSeconds(2) -ge $cfgWriteUtc)
+                if (-not $coveredByHotReload) {
+                    $reasons.Add('bili-antigravity.json')
+                }
+            }
         }
     } catch {}
     return $reasons.ToArray()
+}
+
+function Test-IsAntigravityProcessPath {
+    param(
+        [string]$ExecutablePath = '',
+        [string]$CommandLine = ''
+    )
+    if ($ExecutablePath -and ($ExecutablePath -match '(?i)antigravity')) {
+        return $true
+    }
+    if ($CommandLine -and ($CommandLine -match '(?i)antigravity')) {
+        return $true
+    }
+    return $false
+}
+
+function Get-AntigravityLanguageServerProcesses {
+    $procs = @(Get-Process -Name 'language_server' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return @() }
+    $cimByPid = @{}
+    try {
+        $cimProcs = @(Get-CimInstance Win32_Process -Filter "Name='language_server.exe'" -ErrorAction SilentlyContinue)
+        foreach ($c in $cimProcs) {
+            $cid = [int]$c.ProcessId
+            if ($cid -gt 0) { $cimByPid[$cid] = $c }
+        }
+    } catch {}
+    $matched = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $procs) {
+        $procId = 0
+        try { $procId = [int]$p.Id } catch { continue }
+        $exePath = ''
+        $cmdLine = ''
+        if ($cimByPid.ContainsKey($procId)) {
+            if ($cimByPid[$procId].ExecutablePath) { $exePath = [string]$cimByPid[$procId].ExecutablePath }
+            if ($cimByPid[$procId].CommandLine) { $cmdLine = [string]$cimByPid[$procId].CommandLine }
+        }
+        if (-not $exePath) {
+            try {
+                if ($p.PSObject.Properties['Path'] -and $p.Path) { $exePath = [string]$p.Path }
+            } catch {}
+        }
+        if (Test-IsAntigravityProcessPath -ExecutablePath $exePath -CommandLine $cmdLine) {
+            $matched.Add($p)
+        }
+    }
+    return $matched.ToArray()
 }
 
 function Test-HasResidualProxy {
@@ -215,7 +313,7 @@ if (-not $ProxyOnly -and -not (Test-Path $AntigravityExe)) {
 
 # 1. Confirm Antigravity restart BEFORE touching any running proxy
 $runningAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
-$runningLs  = @(Get-Process -Name 'language_server' -ErrorAction SilentlyContinue)
+$runningLs  = @(Get-AntigravityLanguageServerProcesses)
 $agyRunning = ($runningAgy.Count -gt 0 -or $runningLs.Count -gt 0)
 $userApprovedAgyRestart = $false
 
@@ -240,8 +338,9 @@ if (-not $ProxyOnly -and $agyRunning) {
     }
 
     if (-not $doClose) {
-        if (Test-ProxyHealthy) {
-            $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess))
+        $healthInfo = Get-ProxyHealth
+        if ($null -ne $healthInfo) {
+            $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess) -Health $healthInfo)
             if ($staleReasons.Count -gt 0) {
                 Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但 Antigravity 仍在运行且未重启，当前代理保持运行。" -ForegroundColor Yellow
                 Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
@@ -260,22 +359,26 @@ if (-not $ProxyOnly -and $agyRunning) {
     Write-Host "[INFO] 正在退出已有 Antigravity 进程..." -ForegroundColor Cyan
     $runningAgy | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
     Start-Sleep -Seconds 2
-    Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    foreach ($lsProc in @(Get-AntigravityLanguageServerProcesses)) {
+        Stop-Process -Id $lsProc.Id -Force -ErrorAction SilentlyContinue
+    }
 
     for ($w = 0; $w -lt 10; $w++) {
-        $left = @(Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue)
+        $left = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue) + @(Get-AntigravityLanguageServerProcesses)
         if ($left.Count -eq 0) { break }
         Start-Sleep -Milliseconds 500
     }
-    $agyRunning = (@(Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue).Count -gt 0)
+    $agyRunning = ((@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count + @(Get-AntigravityLanguageServerProcesses).Count) -gt 0)
 }
 
 # 2. Start, reuse, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
-if (Test-ProxyHealthy) {
+$healthInfo = Get-ProxyHealth
+if ($null -ne $healthInfo) {
     $proxyStale = $false
     $staleReasons = @()
     if (-not $RestartProxy) {
-        $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess))
+        $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess) -Health $healthInfo)
         $proxyStale = ($staleReasons.Count -gt 0)
     }
 

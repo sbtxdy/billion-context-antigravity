@@ -158,13 +158,19 @@ if ($initialPids.Count -gt 0 -and $afterPids.Count -lt $initialPids.Count) {
     $stopped = $true
 }
 
-# 4. Clean up PID file
-if (Test-Path $PidFile) {
-    Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+# 4. Clean up PID file only after all proxy processes have exited
+if ($afterPids.Count -eq 0) {
+    if (Test-Path $PidFile) {
+        Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    try {
+        [System.IO.File]::WriteAllText($PidFile, "$($afterPids[0])`n", [System.Text.UTF8Encoding]::new($false))
+    } catch {}
 }
 
 if ($afterPids.Count -gt 0) {
-    Write-Host "[WARN] 仍有残留 billion-context 代理进程未能退出 (PID=$($afterPids -join ', '))。" -ForegroundColor Yellow
+    Write-Host "[WARN] 仍有残留 billion-context 代理进程未能退出 (PID=$($afterPids -join ', '))，已保留 bili-proxy.pid 以便排查。" -ForegroundColor Yellow
 } elseif ($stopped) {
     Write-Host "[OK] billion-context 本地代理已停止。" -ForegroundColor Green
 } else {
