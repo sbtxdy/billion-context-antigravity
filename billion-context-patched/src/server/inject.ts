@@ -1,10 +1,9 @@
 import type { Config, PackSurface, Prompts, ToolPrompts } from "acp-kernel";
-import { applyAcpToolOverrides, buildBlockOpsSystemPrompt, defaultPrompts } from "acp-kernel";
+import { applyAcpToolOverrides, defaultPrompts } from "acp-kernel";
 import type { ProxyOptions } from "../config.js";
 import { type AnthropicRequestBody, type GoogleFunctionDeclaration, type GoogleTool } from "acp-kernel/wire";
 import { appendSystemText } from "../util.js";
 import { absorbEnabled, absorbToolName } from "../absorb.js";
-import { blockOpsEnabled } from "../acp-block-ops.js";
 import { BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, packOwnsDescription, ptcNoteMode, withAcpNotes, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { forceTextProtocol as knobForceTextProtocol, renderNone as knobRenderNone } from "../knobs.js";
 import { GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
@@ -26,7 +25,7 @@ export function injectSystem(
     // the caller (prepareAnthropic), never merged into system.
     const parts: string[] = [];
     let acpStandingPushed = false;
-    if (opts.compress.injectTool && !suppressCompressPrompt) { parts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(surface?.promptSections))), visibilityMarkers), mcpDialectNote, blockOpsEnabled(config)))); acpStandingPushed = true; }
+    if (opts.compress.injectTool && !suppressCompressPrompt) { parts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(surface?.promptSections))), visibilityMarkers), mcpDialectNote))); acpStandingPushed = true; }
     else if (!knobRenderNone()) {
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
         const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
@@ -36,9 +35,6 @@ export function injectSystem(
     // byte-stable once detected; never on a view that carries no ACP surface.
     if (generationBoundaryActive && acpStandingPushed) parts.push(GENERATION_BOUNDARY_NOTE);
     if (opts.compress.injectTool && absorbEnabled(config)) parts.push(buildAbsorbSystemPrompt(absorbToolName(config)));
-    // #5765: block-lifecycle tools ride as a separate appended section only
-    // when enabled (default off) — byte-stable like the absorb section.
-    if (opts.compress.injectTool && blockOpsEnabled(config)) parts.push(buildBlockOpsSystemPrompt("function"));
     if (parts.length === 0) return parsed.system;
     // #1876: APPEND the prompt as a trailing block (client blocks byte-exact)
     // instead of merging everything into one block via kernel buildSystem.

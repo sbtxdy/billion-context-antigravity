@@ -25,18 +25,6 @@ import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type Sq
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
-import {
-    snapL1Record,
-    snapR3LatchedRead,
-    snapR3LatchedReadOnSession,
-    snapR3LatchClear,
-    snapR3LatchClearOnSession,
-    snapR3LatchWrite,
-    snapR3LatchWriteOnSession,
-    snapR3LatchedList,
-    snapR3LatchedListOnSessions,
-} from "./snap.js";
-import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
@@ -2269,229 +2257,6 @@ export class UnifiedStore {
         return ok;
     }
 
-    /** L1 witness probe: a sampled fingerprint of the FIRST live ids (the
-     *  head of the id space is what survives rounds — the tail churns). */
-    private snapWitnessProbe(sid: string): string {
-        const rows = this.db
-            .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT 8")
-            .all(sid) as { msg_id: string }[];
-        return sha256Hex(rows.length ? rows.map((r) => r.msg_id).join("\u0000") : "empty");
-    }
-
-
-    // #5874 2×2 stage 0 (brief 19544722): the element world match lives at the
-    // head of the chain, BEFORE protocol conversion. These accessors are the
-    // storage side of that stage — the pure decision (snapshot/plane.ts) and
-    // the kernel-input assembly (snapshot/assemble.ts) are lane-side.
-
-    private snapSessRawOf(sid: string): string {
-        // Raw host session id (P9: never truncated) → the l1_world key; the
-        // conversation binding when the host supplied one, the sid otherwise.
-        // (Same resolution as the save path below — stage 0 and the plane
-        // commit must address the SAME l1 row.)
-        return (
-            (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string } | undefined)
-                ?.conversation_id ?? sid
-        );
-    }
-
-
-    /** Stage 0 for one turn: ensure the l1 row exists (idempotent session-
-     *  level v1 record), run the element world match on the stored envelope,
-     *  and persist the new canon (every verdict except `diverge` — that one
-     *  has zero side effects by construction). A session-level identity
-     *  conflict ("red") throws — the lane maps it to the R3 hard 400 BEFORE
-     *  any kernel side effect.
-     */
-    snapStage0(sid: string, incoming: string[], opts?: { resync?: boolean, seqs?: number[] | null }): Stage0Result {
-        const sessRaw = this.snapSessRawOf(sid);
-        const now = Date.now();
-        const l1 = snapL1Record(this.db, sessRaw, sid, this.snapWitnessProbe(sid), now);
-        if (l1 === "red") {
-            // PR#6785 review: an R3 LATCH PLACEHOLDER row is not a real
-            // ledger — snapR3LatchWrite created it BEFORE the first stage-0
-            // run with ledger_id = sessRaw (the real sid unknown; legitimate
-            // rows never carry witness_probe "" because snapWitnessProbe
-            // always hashes). After the operator unlatches
-            // (POST /__bili/snapshot/r3-unlatch), the placeholder would keep
-            // mapping sess_raw → a DIFFERENT ledger forever and 400 every
-            // turn for a conversation-bound session (snapSessRawOf(sid) ≠
-            // sid). Rebind it to the real sid instead (the mapping is the
-            // identity anchor; a placeholder is no anchor yet).
-            const row = this.db
-                .prepare("SELECT ledger_id, witness_probe FROM l1_world WHERE sess_raw = ?")
-                .get(sessRaw) as { ledger_id: string; witness_probe: string } | undefined;
-            if (row && row.ledger_id === sessRaw && row.witness_probe === "") {
-                this.db
-                    .prepare("UPDATE l1_world SET ledger_id = ?, witness_probe = ? WHERE sess_raw = ?")
-                    .run(sid, this.snapWitnessProbe(sid), sessRaw);
-            } else {
-                // Session-level identity conflict (R3): the raw host id maps
-                // to a DIFFERENT ledger. Hard-reject BEFORE any kernel side
-                // effect — snapL1Record wrote nothing on this path.
-                throw new FoundationRejectError(`l1 ledger conflict: sess_raw=${sessRaw} maps to another ledger (R3)`);
-            }
-        }
-        // The gone-set: stored messages whose ids legally vanish from the
-        // envelope head because a LIVE fold block covers them (the covered
-        // messages stay in the ledger — compression deactivates the coverage,
-        // not the rows). Pure ledger math, no per-row state table.
-        const goneRows = this.db
-            .prepare("SELECT m.msg_id FROM messages m JOIN blocks b ON b.session_id = m.session_id AND m.seq >= b.start_seq AND m.seq <= b.end_seq WHERE m.session_id = ? AND m.retired_at IS NULL AND b.active = 1")
-            .all(sid) as { msg_id: string }[];
-        const explainedGone = new Set(goneRows.map((r) => r.msg_id));
-        // The ledger frontier: the max live stamped seq (0 for an empty
-        // ledger) — the M2 contiguity evidence anchors on it.
-        const maxSeq = (this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL").get(sid) as { m: number }).m;
-        return stage0Decide({ db: this.db, sessRaw, ledgerId: sid, incoming, seqs: opts?.seqs ?? null, resync: opts?.resync, maxSeq, explainedGone, now, convBound: this.snapConvBound(sid) });
-    }
-
-    /** The stage-0 resync (brief red gate R4 / the resync ruling): clear the
-     *  l1 element envelope so the NEXT turn re-issues it from the client's
-     *  current array (one-round convergence). This turn runs the legacy full
-     *  path and the normal in-request flush re-baselines the ledger. The l1
-     *  identity row itself (the v1 mapping + witness + R3 latch) survives:
-     *  a resync re-baselines the ENVELOPE, never the session identity.
-     */
-    snapStage0Reset(sid: string): void {
-        const sessRaw = this.snapSessRawOf(sid);
-        this.db
-            .prepare("UPDATE l1_world SET tail_json = NULL, head_json = NULL, count = NULL, max_pos = NULL WHERE sess_raw = ?")
-            .run(sessRaw);
-    }
-
-    /** D2 (#7064): whether this sid is CONVERSATION-BOUND — the host already
-     *  declared a conversation identity (a conversations row for this sid),
-     *  so the per-turn id verdict is skipped entirely and the R3 fault path
-     *  (400 / latch) never fires for id mismatch: the session IS the
-     *  identity. */
-    snapConvBound(sid: string): boolean {
-        // The claim INSERT at ingest time writes a `proxy`-namespace row for
-        // EVERY session (conversation_id = session_id — a self-claim, not a
-        // host identity). D2 applies only to HOST-namespace claims (the
-        // agent registered a real conversation): namespace <> 'proxy'.
-        const row = this.db
-            .prepare("SELECT 1 FROM conversations WHERE session_id = ? AND namespace <> 'proxy' LIMIT 1")
-            .get(sid);
-        return row !== undefined;
-    }
-
-    /** #7064 §8: the ledger's LIVE stamped ids in seq order (0-based index ⇔
-     *  ledger position). The incremental pin re-stamps a steady-state turn's
-     *  prefix cores from this list — ingest is INSERT OR IGNORE on (session_id,
-     *  seq), so a position's msg_id is written once and the kernel's ref space
-     *  only stays stable when every presented id matches the ledger. Empty
-     *  array = empty ledger (bootstrap: the full-list path must run). */
-    snapMsgIdLiveIds(sid: string): string[] {
-        const rows = this.db
-            .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
-            .all(sid) as { msg_id: string }[];
-        return rows.map((r) => r.msg_id);
-    }
-
-    snapPinLiveIds(sid: string): string[] {
-        return this.snapMsgIdLiveIds(sid);
-    }
-
-
-    /** #6181 M3: whether this sid's R3 breaker latch PERSISTED from a
-     *  previous process (a restart must not re-arm a misbehaving host and
-     *  re-400 the same broken envelope). */
-    snapR3Latched(sid: string): boolean {
-        try {
-            // Identity consolidation (discussions/7591): the sessions row is
-            // the carrier of record; the l1_world column is a legacy
-            // READ-FALLBACK only (pre-migration latches stay readable until
-            // that table is dropped — nothing NEW ever lands there).
-            if (snapR3LatchedReadOnSession(this.db, sid)) return true;
-            return snapR3LatchedRead(this.db, this.snapSessRawOf(sid));
-        } catch {
-            return false; // schema/column edge: treat as unlatched, the in-memory breaker still fires
-        }
-    }
-
-    /** #6181 M3: persist the R3 breaker latch (best-effort — a failed
-     *  write degrades to the in-memory latch, which still fires this
-     *  process). Identity consolidation (discussions/7591, owner ruling
-     *  2026-11-24): the carrier switch is GATED on egressPlane — when it is
-     *  on, new latches land on the SESSIONS row (of record); when it is off,
-     *  the legacy l1_world carrier (placeholder-row ritual) is used, so
-     *  behavior is byte-identical to pre-migration until the switch flips.
-     *  Read / clear / list stay dual-carrier (a superset, always correct). */
-    snapR3Latch(sid: string): void {
-        try {
-            snapR3LatchWrite(this.db, this.snapSessRawOf(sid), Date.now());
-        } catch { /* best-effort — see above */ }
-    }
-
-    /** #6785 review: operator escape hatch — clear the persisted R3 latch
-     *  for one RAW host session id. Returns the ledger id the l1 row binds
-     *  (the caller uses it to clear the in-memory breaker too) or null when
-     *  no row exists / a fault. Keyed by sess_raw (the roster key), not by
-     *  sid — the admin surface has the raw id, and the latch row predates
-     *  the sid→raw resolution in its placeholder phase. Identity
-     *  consolidation (discussions/7591): clears BOTH carriers — the
-     *  sessions row (of record) and the legacy l1 row. */
-    snapR3LatchClear(sessRaw: string): string | null {
-        try {
-            // discussions/7591 review M1: clear BOTH carriers unconditionally.
-            // A session latched pre-migration (l1 row) and re-latched
-            // post-migration (sessions row) holds a timestamp under the same
-            // key in both tables; bailing out after the first hit would leave
-            // the legacy read-fallback (snapR3Latched below) still latched and
-            // pin the session on the legacy path until the l1 table is
-            // dropped. Return non-null when EITHER carrier was latched — the
-            // admin caller uses that to clear the in-memory breaker too.
-            const fromSession = snapR3LatchClearOnSession(this.db, sessRaw);
-            const fromL1 = snapR3LatchClear(this.db, sessRaw);
-            return fromSession ?? fromL1;
-        } catch {
-            return null;
-        }
-    }
-
-    /** #6785 review: the persisted-latch roster (an operator must be able
-     *  to SEE which raw ids are stuck before clearing them). Empty on a
-     *  fault — the roster is diagnostic, never load-bearing. Identity
-     *  consolidation (discussions/7591): the union of both carriers
-     *  (sessions row of record + legacy l1 fallback), deduped per raw id
-     *  (the newer latch wins). */
-    snapR3LatchedList(): Array<{ sessRaw: string; ledgerId: string; latchedAt: number }> {
-        try {
-            const byRaw = new Map<string, { sessRaw: string; ledgerId: string; latchedAt: number }>();
-            for (const r of snapR3LatchedListOnSessions(this.db)) byRaw.set(r.sessRaw, r);
-            for (const r of snapR3LatchedList(this.db)) {
-                const have = byRaw.get(r.sessRaw);
-                if (!have || r.latchedAt > have.latchedAt) byRaw.set(r.sessRaw, r);
-            }
-            return [...byRaw.values()].sort((a, b) => b.latchedAt - a.latchedAt);
-        } catch {
-            return [];
-        }
-    }
-
-    /** #6785 review: the ledger sid a raw host session id conversational-
-     *  binds to (null when the host supplied no conversation binding — the
-     *  common case, where sid === raw). The unlatch route clears the
-     *  in-memory breaker for BOTH ids: the latch row's ledger_id can still
-     *  be the sessRaw placeholder (first fault before any stage-0 run),
-     *  while the breaker itself is keyed by the real sid. */
-    snapSidOfRaw(sessRaw: string): string | null {
-        if (sessRaw.length === 0) return null;
-        try {
-            return (this.db.prepare("SELECT session_id FROM conversations WHERE conversation_id = ? LIMIT 1").get(sessRaw) as { session_id: string } | undefined)
-                ?.session_id ?? null;
-        } catch {
-            return null;
-        }
-    }
-
-
-
-
-    /** #3250: cadence-tick WAL reclamation (see WAL_CHECKPOINT_EVERY_INGESTS).
-     *  Never throws into the ingest path — a failed checkpoint just leaves the
-     *  WAL longer than ideal until the next tick. */
     private maybeCheckpointWal(): void {
         this.ingestCount += 1;
         if (this.ingestCount % WAL_CHECKPOINT_EVERY_INGESTS !== 0) return;
@@ -2969,9 +2734,9 @@ export class UnifiedStore {
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM conversations WHERE session_id = ?").run(sessionId);
-                // #5874: the L1 identity entry rides the session (keyed by
-                // ledger_id); no orphan may survive (T6).
-                this.db.prepare("DELETE FROM l1_world WHERE ledger_id = ?").run(sessionId);
+                if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'l1_world'").get()) {
+                    this.db.prepare("DELETE FROM l1_world WHERE ledger_id = ?").run(sessionId);
+                }
             }
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
@@ -3002,14 +2767,13 @@ export class UnifiedStore {
                     "(SELECT COUNT(*) FROM session_ext WHERE session_id = ?) AS ext, " +
                     "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS cps, " +
                     "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCps, " +
-                    "(SELECT COUNT(*) FROM l1_world WHERE ledger_id = ?) AS l1Entries, " +
                     "(SELECT COUNT(*) FROM state_fields WHERE session_id = ?) AS stateFields",
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as {
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as {
             sessions: number; conversations: number;
             messages: number; media: number; blocks: number; deadRefs: number;
             refs: number; ccrEntries: number; orphanBlocks: number; ext: number; cps: number; pinnedCps: number;
-            l1Entries: number; stateFields: number;
+            stateFields: number;
         };
         const inlineBytes =
             ((this.db
@@ -3058,7 +2822,7 @@ export class UnifiedStore {
                 sessionExt: counts.ext,
                 checkpoints: counts.cps,
                 pinnedCheckpoints: counts.pinnedCps,
-                l1Entries: counts.l1Entries,
+                l1Entries: 0,
                 stateFields: counts.stateFields,
             },
             inlineBytes,

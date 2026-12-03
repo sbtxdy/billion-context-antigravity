@@ -3,7 +3,7 @@ import { estimateRawBodyTokens } from "../preflight.js";
 import { imageTokensInParsedBody } from "../image-tokens.js";
 import { reserveOutputHeadroom } from "../util.js";
 import { type ResolvedImageBilling } from "../image-tokens.js";
-import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NAME, RULE_TOOL_NAME } from "acp-kernel";
+import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NAME } from "acp-kernel";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
 
@@ -245,7 +245,6 @@ export const BILI_TOOL_NAMES: ReadonlySet<string> = new Set([
     // structural signal like the other kernel-fixed ACP names.
     ...BLOCK_OP_TOOL_NAMES,
     ABSORB_TOOL_NAME,
-    RULE_TOOL_NAME,
     RETRIEVE_TOOL_NAME,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 ]);

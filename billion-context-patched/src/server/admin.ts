@@ -7,7 +7,6 @@ import type { ProxyOptions } from "../config.js";
 import { loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
-import { resetEgressModuleCache } from "../egress-transforms.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
@@ -16,7 +15,6 @@ import { logGenerations } from "../log-retention.js";
 import { configFile, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
-import { r3FaultTracker } from "../snapshot/plane.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
@@ -31,7 +29,6 @@ import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
 import { FAVICON_ICO_BASE64 } from "../web/favicon.js";
 import { ackSplitBrainContest, storageStatusWire } from "../storage/runtime-status.js";
-import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
@@ -180,8 +177,6 @@ const RESTART_REQUIRED_CONFIG_KEYS = [
     "sessionHeader",
     "mitm",
     "storage",
-    "stableSystemAnchor",
-    "modelEndpoints",
     "streamErrorShape",
     "degenerateTurn",
     "subagentSplit",
@@ -189,8 +184,6 @@ const RESTART_REQUIRED_CONFIG_KEYS = [
     "forkAdoption",
     "affinitySimhash",
     "resumeInheritance",
-    "chainContentDetection",
-    "chainEgressStamp",
     "maskHosts",
 ] as const;
 
@@ -260,8 +253,6 @@ function applyHotReloadedOptions(
     opts.promptCache = fresh.promptCache;
     opts.imageBilling = fresh.imageBilling;
     opts.imageTokenCap = fresh.imageTokenCap;
-    opts.egressTransforms = fresh.egressTransforms;
-    resetEgressModuleCache();
     resetProxyCache();
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
     Object.assign(opts.routes, fresh.routes);
@@ -398,11 +389,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         const agProvEntry = fileCfg.providers?.[agOrigin] as { compress?: typeof fileCfg.compress } | undefined;
         const agProvCompress = agProvEntry?.compress;
         const topCompress = fileCfg.compress;
-        const mergedOs = {
-            ...(topCompress?.outputSteering ?? {}),
-            ...(agProvCompress?.outputSteering ?? {}),
-        };
-        const effEffortRouting = mergedOs.enabled !== false && mergedOs.effortRouting === true;
         const effSnip = agProvCompress?.batchPrune?.snipEnabled ?? topCompress?.batchPrune?.snipEnabled ?? false;
         const effRedact = agProvCompress?.ingestClean?.redactSecrets ?? topCompress?.ingestClean?.redactSecrets ?? false;
         const effAudit = agProvCompress?.compressAudit?.enabled ?? topCompress?.compressAudit?.enabled ?? false;
@@ -446,7 +432,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             },
             antigravity: {
                 providerOrigin: agOrigin,
-                effortRouting: effEffortRouting,
                 snipEnabled: effSnip,
                 redactSecrets: effRedact,
                 compressAuditEnabled: effAudit,
@@ -789,61 +774,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
-    // #6785 review: R3 breaker latch visibility + operator escape hatch.
-    // A latched raw session id degrades to the legacy path PERSISTENTLY
-    // (it survives restarts) and nothing else clears it — the operator
-    // must be able to see which sids are stuck (and since when) and unstick
-    // one that latched in error. Loopback-gated like every /__bili/ route;
-    // 501 in legacy mode (same discipline as /__bili/replicas).
-    if (req.method === "GET" && (req.url === "/__bili/snapshot/r3-latches" || req.url?.startsWith("/__bili/snapshot/r3-latches?"))) {
-        const store = getStore();
-        if (!store.replicasAvailable()) {
-            res.writeHead(501, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
-            return;
-        }
-        const latched = store.snapR3LatchedList();
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, count: latched.length, latched }));
-        return;
-    }
-    if (req.method === "POST" && req.url === "/__bili/snapshot/r3-unlatch") {
-        try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessRaw?: unknown };
-            if (typeof parsed.sessRaw !== "string" || parsed.sessRaw.length === 0) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessRaw: string } — take the raw id from GET /__bili/snapshot/r3-latches" }));
-                return;
-            }
-            const store = getStore();
-            if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-                return;
-            }
-            // Clear BOTH latch planes: the persisted row (by raw id) and the
-            // in-memory breaker — for every sid the row can resolve to. The
-            // latch row's ledger_id can still be the sessRaw placeholder
-            // (first fault before any stage-0 run) while the breaker is
-            // keyed by the real sid, so clear both resolvable keys (plus the
-            // raw id itself, which is the sid in the common no-conversation
-            // case). clearLatched on a non-latched key is a no-op.
-            const ledgerId = store.snapR3LatchClear(parsed.sessRaw);
-            const keys = new Set<string>([parsed.sessRaw]);
-            if (ledgerId !== null) keys.add(ledgerId);
-            const convSid = store.snapSidOfRaw(parsed.sessRaw);
-            if (convSid !== null) keys.add(convSid);
-            for (const k of keys) r3FaultTracker.clearLatched(k);
-            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"} in-memory-keys=[${[...keys].join(", ")}]`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, persistedRowCleared: ledgerId !== null, ledgerId: ledgerId ?? undefined }));
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
     if (req.method === "GET" && (req.url === "/__bili/replicas" || req.url?.startsWith("/__bili/replicas?"))) return await sendReplicasList(res, req.url);
     if (req.method === "GET" && req.url === "/__bili/memory") return await sendMemoryReport(res);
     if (req.method === "POST" && req.url === "/__bili/replicas") {
@@ -1177,7 +1107,7 @@ async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHos
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), attribution: attributionStatusWire() }, null, 2));
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire() }, null, 2));
 }
 
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
@@ -1202,7 +1132,6 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),
         storage: storageStatusWire(),
-        attribution: attributionStatusWire(),
     }, null, 2));
 }
 

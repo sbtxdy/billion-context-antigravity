@@ -48,10 +48,6 @@ import {
     BILI_DECOMPRESS_TOOL_GOOGLE,
     ABSORB_TOOL_RESPONSES,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
-    RULE_TOOL,
-    RULE_TOOL_OPENAI,
-    RULE_TOOL_RESPONSES,
-    RULE_TOOL_GOOGLE,
     retrieveToolsFor,
 } from "../src/compress-tool.ts";
 import { verifySdkHmac, WIRE_RULES, WIRE_HEADER_RULES, VALIDATORS, startFakeUpstream, validateResponsesWsCreate, validateCodexResponsesWsCreate, validateGoSessionHeaders, validateVertexAnthropicBody, vertexAnthropicPathInfo, vertexErrorEnvelope, type Wire } from "./wire-contract-fakes.ts";
@@ -500,14 +496,13 @@ const BILI_INDIVIDUALS: Array<[string, Wire]> = [
     ["BILI_SEARCH_CONTEXT_TOOL", "anthropic"], ["BILI_SEARCH_CONTEXT_TOOL_OPENAI", "openai-chat"], ["BILI_SEARCH_CONTEXT_TOOL_RESPONSES", "responses"], ["BILI_SEARCH_CONTEXT_TOOL_GOOGLE", "google"],
     ["BILI_DECOMPRESS_TOOL", "anthropic"], ["BILI_DECOMPRESS_TOOL_OPENAI", "openai-chat"], ["BILI_DECOMPRESS_TOOL_RESPONSES", "responses"], ["BILI_DECOMPRESS_TOOL_GOOGLE", "google"],
     ["ABSORB_TOOL_RESPONSES", "responses"],
-    ["RULE_TOOL", "anthropic"], ["RULE_TOOL_OPENAI", "openai-chat"], ["RULE_TOOL_RESPONSES", "responses"], ["RULE_TOOL_GOOGLE", "google"],
 ];
 
 const BILI_CONSTANTS: Record<string, unknown> = {
     BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_READONLY_TOOLS_RESPONSES,
     BILI_SEARCH_CONTEXT_TOOL, BILI_SEARCH_CONTEXT_TOOL_OPENAI, BILI_SEARCH_CONTEXT_TOOL_RESPONSES, BILI_SEARCH_CONTEXT_TOOL_GOOGLE,
     BILI_DECOMPRESS_TOOL, BILI_DECOMPRESS_TOOL_OPENAI, BILI_DECOMPRESS_TOOL_RESPONSES, BILI_DECOMPRESS_TOOL_GOOGLE,
-    ABSORB_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, RULE_TOOL_GOOGLE,
+    ABSORB_TOOL_RESPONSES,
     RETRIEVE_TOOLS: retrieveToolsFor("acp_retrieve"),
 };
 
@@ -607,7 +602,7 @@ async function startRig(fakeUrl: string, model: string, compressOverrides: Recor
         port: 0,
         host: "127.0.0.1",
         upstream: fakeUrl,
-        routes: { [fakeUrl]: { models: { [model]: { context: 100_000 } }, ...(rigOpts?.dropFields ? { compat: { dropFields: rigOpts.dropFields } } : {}) } },
+        routes: { [fakeUrl]: { models: { [model]: { context: 100_000 } } } },
         modelContextLimit: 100_000,
         kernelConfig: defaultConfig(100_000),
         compress: { injectTool: true, injectNudge: true, ...compressOverrides },
@@ -672,12 +667,12 @@ for (const lane of LANES) {
     });
 }
 
-test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surface legally on Google", async () => {
+test("wire-contract D: opt-in lane (absorb+ccr) forwards the extended surface legally on Google", async () => {
     const lane = LANES[0];
     const fake = await startFakeUpstream(lane.wire);
     let rig: Rig | undefined;
     try {
-        rig = await startRig(fake.url, lane.model, { absorb: { enabled: true }, rules: true, ccr: { enabled: true } });
+        rig = await startRig(fake.url, lane.model, { absorb: { enabled: true }, ccr: { enabled: true } });
         const res = await fetch(`${rig.proxyUrl}${lane.path}`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-google-optin" },
@@ -687,8 +682,8 @@ test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surf
         await res.text();
         assert.equal(fake.violations.length, 0, `opt-in fake violations:\n${fake.violations.join("\n")}`);
         const fwdNames = extractForwardedNames(lane.wire, fake.requests[0].body);
-        const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "acp_rule", "absorb", "acp_retrieve"].sort();
-        assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + acp_rule (rules:true) + absorb/acp_retrieve + client tools");
+        const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "absorb", "acp_retrieve"].sort();
+        assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + absorb/acp_retrieve + client tools");
     } finally {
         if (rig) await rig.close();
         await fake.close();

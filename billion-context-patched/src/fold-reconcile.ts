@@ -139,7 +139,6 @@ import { simhashHex, hammingHex } from "./affinity-simhash.js";
 import { reapDestroyedSubstrate, type Session } from "./session.js";
 import { coveredRealHistoryIds, isResponsesTurnSeparatorId } from "./session.js";
 import { dshNativeCompactionWitness, recordConflict } from "./conflict-watch.js";
-import { dshCarrierRawMarkers, oneShotCarrierPaths } from "./durable-message-guards.js";
 import { log as loggerLog } from "./logger.js";
 
 type FoldReconcileMode = "off" | "warn" | "repair";
@@ -1884,21 +1883,6 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // denominators and the destroy streak. NO claim logic is touched —
     // snapshots retain their original ids (truncationExplained retention).
     const expected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
-    // Channel 1 — first sight: brand-new inbound ids matching the lane's
-    // carrier signatures are marked BEFORE they can be folded and retired.
-    // New ids only (anchored ids were judged on an earlier pass); a lane
-    // without an evidence-backed classifier is untouched (KDD #9). Present
-    // carriers per turn are few, so steady state pays ~nothing.
-    const classifyCarrier = typeof session.metadata.pluginAgent === "string"
-        ? oneShotCarrierPaths[session.metadata.pluginAgent] : undefined;
-    if (classifyCarrier !== undefined) {
-        for (const m of msgs) {
-            const id = m.id;
-            if (id === undefined || anchors[id] !== undefined || expected[id] !== undefined) continue;
-            const path = classifyCarrier(m);
-            if (path !== undefined) expected[id] = path;
-        }
-    }
     let expectedSize = Object.keys(expected).length;
 
     const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
@@ -1955,15 +1939,6 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                         || content.includes("\"imageBase64\":\"")
                         || content.includes("\"text\":\"[image]\"")
                         || content.includes("data:image/");
-                    const hasCarrierMarker = classifyCarrier !== undefined && dshCarrierRawMarkers.some((mk) => content.includes(mk));
-                    if (hasCarrierMarker) {
-                        let parsed: unknown;
-                        try { parsed = JSON.parse(content); } catch { continue; }
-                        if (typeof parsed === "object" && parsed !== null) {
-                            const path = classifyCarrier(parsed as CoreMessage);
-                            if (path !== undefined) { expected[id] = path; continue; }
-                        }
-                    }
                     if (hasImageMarker) offloadPending[id] = 1;
                 }
             }

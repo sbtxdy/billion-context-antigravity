@@ -18,7 +18,7 @@ import type { Session } from "../src/session.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
-import { stripAcpStatusMarkers } from "../src/acp-panel.ts";
+import { stripRawStage } from "../src/marker/engine.ts";
 
 const SUMMARY = "summary ".repeat(20);
 
@@ -120,8 +120,8 @@ test("#1029-①: incoming history resends are stripped of ACP status marker line
         { role: "tool", content: "tool results stay untouched" },
         { role: "user", content: "user quoting [ACP] without an emoji prefix survives" },
     ];
-    const n = stripAcpStatusMarkers(msgs);
-    assert.equal(n, 3, "three marker lines removed");
+    const counts = stripRawStage({ messages: msgs }, "openai");
+    assert.equal(counts.markerLines, 3, "three marker lines removed");
     assert.equal((msgs[1] as { content: string }).content, "没问题。\n", "non-marker assistant text preserved");
     assert.equal((msgs[2] as { content: Array<{ text: string }> }).content[0].text, "some real answer", "marker line removed from text part");
     assert.equal((msgs[4] as { content: string }).content, "tool results stay untouched", "tool role untouched");
@@ -130,8 +130,8 @@ test("#1029-①: incoming history resends are stripped of ACP status marker line
 
 test("#1029-①: marker-only messages degrade to a space and are never deleted (tool pairing)", () => {
     const solo: unknown[] = [{ role: "assistant", content: "❌ [ACP] Compression FAILED: x", tool_calls: [{ id: "c1" }] }];
-    assert.equal(stripAcpStatusMarkers(solo), 1);
+    assert.equal(stripRawStage({ messages: solo }, "openai").markerLines, 1);
     assert.equal(solo.length, 1, "message kept");
     assert.equal((solo[0] as { content: string }).content, " ", "degraded to a space");
-    assert.equal(stripAcpStatusMarkers(null), 0, "non-array input is a no-op");
+    assert.equal(stripRawStage({ messages: null }, "openai").markerLines, 0, "non-array input is a no-op");
 });

@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
-import { buildAnonymousProvenance } from "../src/anon-provenance.js";
 import { maskUrlsForDiagnostics, maskUrlsForPublish, maskUrlsInText, setMaskHostsEnabled } from "../src/log-mask.js";
 
 const maskers = [
@@ -33,16 +32,6 @@ for (const [name, mask] of maskers) {
         assert.equal(mask(input), '123https://api.openai.com/v1 "éftp://<private-host>/pub" <ws://<private-host>/ws> _socks5h://<private-host>:1080');
     });
 }
-
-test("anonymous provenance can preview a long unbroken first user message", () => {
-    const text = "x".repeat(200_000);
-    const result: unknown = runInNewContext(
-        "build({}, [{ role: 'user', content: text }]).firstMsg",
-        { build: buildAnonymousProvenance, text },
-        { timeout: 2_000 },
-    );
-    assert.equal(result, "x".repeat(160));
-});
 
 test("malformed URL fragments preserve each surface's existing fallback", () => {
     assert.equal(maskUrlsInText("123http://[bad"), "123<unparseable-url>");

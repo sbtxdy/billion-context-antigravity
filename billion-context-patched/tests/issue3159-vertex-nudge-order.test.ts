@@ -6,9 +6,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { startFakeUpstream, VALIDATORS } from "./wire-contract-fakes.ts";
-import { appendTrailingUserText } from "../src/wire-body.ts";
-import { insertCheckpointCarrier } from "../src/chain-checkpoint.ts";
+import { startFakeUpstream } from "./wire-contract-fakes.ts";
 
 // Regression for #3159: Vertex rejects a request whose user content carries
 // plain text AFTER a functionResponse part ("Requests ending with a model
@@ -42,9 +40,6 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
         modelContextLimit: 1_000_000,
         kernelConfig: defaultConfig(1_000_000),
         compress: { injectTool: true, injectNudge: true },
-        // Explicit: ProxyOptions does not inherit the file-config default, and
-        // the sysNotes trigger below requires the anchor reconciler to run.
-        stableSystemAnchor: true,
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -87,45 +82,6 @@ async function sendTurn(h: Harness, sessionId: string, contents: unknown[], syst
     return res.status;
 }
 
-test("#3159 vertex: trailing note appended after a tool response forwards with text BEFORE functionResponse", async () => {
-    const fake = await startFakeUpstream("google");
-    let h: Harness | undefined;
-    try {
-        h = await startHarness(fake.url);
-        // Turn 1 captures the system anchor silently; turn 2's localized
-        // head-system change makes reconcileSystemAnchor emit a diff note,
-        // which appendGoogleNudge appends to the trailing user content — the
-        // exact #3159 shape (plain text after the functionResponse part).
-        assert.equal(await sendTurn(h, "issue3159-note", TURN_1_CONTENTS, { parts: [{ text: BASE_SYSTEM }] }), 200, "turn 1 baseline completes");
-        const turn2Status = await sendTurn(
-            h,
-            "issue3159-note",
-            [...TURN_1_CONTENTS, MODEL_TURN, { role: "user", parts: [TOOL_RESPONSE_PART] }],
-            { parts: [{ text: `${BASE_SYSTEM}\nUPDATED LINE` }] },
-        );
-        assert.equal(turn2Status, 200, "turn 2 must complete — a WC-018 violation would relay the fake's 400");
-        assert.equal(fake.violations.length, 0, `fake upstream violations:\n${fake.violations.join("\n")}`);
-
-        const capturedBody = fake.requests[1]?.body as
-            | { contents?: Array<{ role?: string; parts?: Array<Record<string, unknown>> }> }
-            | undefined;
-        assert.ok(capturedBody?.contents, "upstream saw the turn-2 request with contents");
-        const last = capturedBody.contents[capturedBody.contents.length - 1]!;
-        assert.equal(last.role, "user");
-        const parts = last.parts ?? [];
-        assert.ok(parts.length >= 2, `expected note text + functionResponse part, got ${JSON.stringify(parts)}`);
-        assert.equal(typeof parts[0]?.text, "string", "forwarded user content leads with the NOTE TEXT part");
-        assert.ok(String(parts[0]?.text).includes("UPDATED"), "the appended text is the system-drift diff note");
-        assert.equal((parts[1]?.functionResponse as { id?: string } | undefined)?.id, "call_1", "the functionResponse trails the note text");
-
-        const wc017 = VALIDATORS.google(capturedBody).filter((v) => v.startsWith("WC-018"));
-        assert.deepEqual(wc017, [], `no WC-018 violations in the forwarded turn-2 body:\n${wc017.join("\n")}`);
-    } finally {
-        if (h) await h.close();
-        await fake.close();
-    }
-});
-
 test("#3159 vertex: defective client order (functionResponse before text) is normalized on rebuild", async () => {
     const fake = await startFakeUpstream("google");
     let h: Harness | undefined;
@@ -165,30 +121,4 @@ test("#3159 vertex: defective client order (functionResponse before text) is nor
         if (h) await h.close();
         await fake.close();
     }
-});
-
-// The two post-assembly boundaries that mutate an ALREADY forwarded body:
-// appendTrailingUserText (degenerate-turn retry nudge / fake-completion hint)
-// and insertCheckpointCarrier (opt-in outbound chain stamp). Both used to
-// append text after whatever parts existed — including a trailing
-// functionResponse — re-creating the WC-017 shape invisible to the rebuild.
-test("#3159 vertex: post-assembly trailing-text merge keeps text before functionResponse", () => {
-    const out = appendTrailingUserText("google", JSON.stringify({ contents: [{ role: "user", parts: [{ text: "q" }, TOOL_RESPONSE_PART] }] }), "nudge-text")!;
-    const parsed = JSON.parse(out) as { contents: Array<{ role?: string; parts?: Array<Record<string, unknown>> }> };
-    const parts = parsed.contents[0]?.parts ?? [];
-    assert.deepEqual(parts, [{ text: "q" }, { text: "nudge-text" }, TOOL_RESPONSE_PART], "merged text leads the trailing functionResponse");
-    assert.deepEqual(VALIDATORS.google(parsed).filter((v) => v.startsWith("WC-017")), [], "merged body carries no WC-017 violation");
-    // No defect ⇒ plain append, byte-stable (prefix-cache anchor untouched).
-    const plain = appendTrailingUserText("google", JSON.stringify({ contents: [{ role: "user", parts: [{ text: "q" }] }] }), "more")!;
-    assert.deepEqual(JSON.parse(plain), { contents: [{ role: "user", parts: [{ text: "q" }, { text: "more" }] }] });
-});
-
-test("#3159 vertex: outbound chain-checkpoint carrier lands before a trailing functionResponse", () => {
-    const stamped = insertCheckpointCarrier({ contents: [{ role: "user", parts: [{ text: "q" }, TOOL_RESPONSE_PART] }] }, "google", "checkpoint-tag") as
-        | { contents: Array<{ role?: string; parts?: Array<Record<string, unknown>> }> }
-        | null;
-    assert.ok(stamped, "carrier inserted into the google body");
-    const parts = stamped.contents[0]?.parts ?? [];
-    assert.deepEqual(parts, [{ text: "q" }, { text: "checkpoint-tag" }, TOOL_RESPONSE_PART], "carrier text leads the trailing functionResponse");
-    assert.deepEqual(VALIDATORS.google(stamped).filter((v) => v.startsWith("WC-017")), [], "stamped body carries no WC-017 violation");
 });

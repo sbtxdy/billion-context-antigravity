@@ -7,7 +7,6 @@ import { startServer } from "./server.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
 import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
-import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
 import { exportSession } from "./export.js";
@@ -21,7 +20,7 @@ const HELP = `bili ${VERSION} — billion-context proxy (Antigravity)
 Usage:
   bili [start] [options]           start the proxy (default: reads ${defaultConfigFile()})
   bili export [session] [--full]   list sessions / export one as a Markdown handoff
-  bili sessions ls|rm|archive|restore|foreign-blocks [id]
+  bili sessions ls|rm|archive|restore [id]
   bili storage gc|backup|repair    manage local SQLite session storage
   bili acp-cache diff <dir>        offline prefix-diff attribution over ACP_DUMP_BODY dumps
   bili --version                   print version
@@ -51,7 +50,7 @@ type Parsed = {
     acpCacheLog?: string;
     acpCacheNoLog?: boolean;
     acpCacheSession?: string;
-    sessionsSub?: "ls" | "rm" | "archive" | "restore" | "foreign-blocks";
+    sessionsSub?: "ls" | "rm" | "archive" | "restore";
     sessionsTarget?: string;
     sessionsNoVacuum?: boolean;
     sessionsApply?: boolean;
@@ -274,7 +273,7 @@ export function parseArgs(argv: string[]): Parsed {
         } else if (cmd === "sessions") {
             command = "sessions";
             const sub = positional[1];
-            if (sub === "ls" || sub === "foreign-blocks") {
+            if (sub === "ls") {
                 sessionsSub = sub;
             } else if (sub === "rm" || sub === "archive" || sub === "restore") {
                 sessionsSub = sub;
@@ -284,7 +283,7 @@ export function parseArgs(argv: string[]): Parsed {
                     process.exit(2);
                 }
             } else {
-                console.error(`bili sessions: unknown action "${sub ?? ""}" (try "bili sessions ls|rm|archive|restore|foreign-blocks")`);
+                console.error(`bili sessions: unknown action "${sub ?? ""}" (try "bili sessions ls|rm|archive|restore")`);
                 process.exit(2);
             }
         } else if (cmd === "storage") {
@@ -351,7 +350,7 @@ export async function main(): Promise<void> {
         }
         try {
             const r = command === "sessions"
-                ? await runSessionsCommand({ sub: sessionsSub!, target: sessionsTarget, json: jsonOutput, noVacuum: sessionsNoVacuum, apply: sessionsApply, restoreTarget: sessionsRestoreTarget })
+                ? await runSessionsCommand({ sub: sessionsSub!, target: sessionsTarget, json: jsonOutput, noVacuum: sessionsNoVacuum })
                 : storageSub === "backup"
                     ? await runStorageBackupCommand({ keep: storageKeep, json: jsonOutput })
                     : storageSub === "repair"
@@ -378,6 +377,5 @@ export async function main(): Promise<void> {
     recordEngineBootstrap(bootstrapOutcome);
     await startServer(opts);
 
-    void hydrateRolloutIdentity();
     void hydrateAffinityUnified();
 }

@@ -1,5 +1,4 @@
 import { inflateRawSync } from "node:zlib";
-import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 
 /**
  * Unified storage schema v1 (#2671, 6-OVERALL-DESIGN.md §schema).
@@ -409,22 +408,6 @@ const STORAGE_DDL_V1 = STORAGE_DDL_V1_CORE + "\n" + STORAGE_DDL_V1_LEGACY;
  *  diverges) and D2 (conversation-bound sessions skip the verdict) made the
  *  full canon unnecessary. Pre-slimming rows migrate on first open
  *  (probe below). */
-const L1WORLD_DDL_V12 = `-- #5874 snapshot foundation v2 (P0 schema, l1_world identity ledger).
-CREATE TABLE IF NOT EXISTS l1_world (
-    sess_raw       TEXT PRIMARY KEY,
-    ledger_id      TEXT NOT NULL,
-    witness_probe  TEXT NOT NULL,
-    issued_at      INTEGER NOT NULL,
-    armed_at       INTEGER,
-    tail_json      TEXT,
-    head_json      TEXT,
-    count          INTEGER,
-    max_pos        INTEGER,
-    r3_latched_at  INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_l1_ledger ON l1_world(ledger_id);
-`;
-
 /** #6785 step 7: the ORPHAN BLOCKS table. The orphan journal (#4216/#4242:
  *  blockContents entries whose block was reaped out of state.blocks) used to
  *  accumulate in sessions.orphans_json — an ever-growing JSON blob re-merged
@@ -671,13 +654,6 @@ export function migrateSchema(db: {
     // table itself (the discipline v2/v5/v6/v8 already use) makes both
     // merge orderings coexist without renumbering — the final master
     // version number stays a mechanical merge-time hygiene step.
-    const hasL1World = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'l1_world'")
-        .get();
-    if (legacy && !hasL1World) db.transaction(() => db.exec(L1WORLD_DDL_V12));
-    // #6785 step 7: orphan blocks — own probe (a db written between the
-    // egress_snapshot and orphan_blocks landings picks it up here; fresh dbs
-    // pass through — same discipline, no version bump).
     const hasOrphanBlocks = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orphan_blocks'")
         .get();
@@ -802,58 +778,6 @@ export function migrateSchema(db: {
     // 2×2 (#5874 brief, element-level world): the L1 world carries the
     // per-element msgid ENVELOPE ({id, pos} canon, §4.0) in addition to the
     // session-level witness_probe. Pure additive probe-first ALTER (a dev
-    // window that created l1_world before this column exists upgrades with
-    // one ALTER; a fresh DB already has it from the DDL above). The 2×2
-    // stage-0 (src/snapshot/identity.ts matchWorld) reads/writes these; the
-    // session-level v1 path (#5901) leaves them NULL and is unaffected.
-    const l1Cols = (db.prepare("PRAGMA table_info(l1_world)").all() as unknown as { name?: unknown }[])
-        .map((c) => c.name);
-    if (l1Cols.length > 0) {
-        if (!l1Cols.includes("tail_json")) db.exec("ALTER TABLE l1_world ADD COLUMN tail_json TEXT");
-        if (!l1Cols.includes("head_json")) db.exec("ALTER TABLE l1_world ADD COLUMN head_json TEXT");
-        if (!l1Cols.includes("count")) db.exec("ALTER TABLE l1_world ADD COLUMN count INTEGER");
-        if (!l1Cols.includes("max_pos")) db.exec("ALTER TABLE l1_world ADD COLUMN max_pos INTEGER");
-        // #7064 slimming migration: a pre-slimming row's full envelope
-        // (envelope_json) reshapes onto the window columns once — the
-        // checksum column is dropped with it (D1: no verdict reads it).
-        // Rows whose JSON does not parse degrade to a BLANK cursor (the
-        // next turn re-issues the world; D1: bookkeeping, never a reject).
-        if (l1Cols.includes("envelope_json")) {
-            const legacy = (db.prepare(
-                "SELECT sess_raw, envelope_json FROM l1_world WHERE envelope_json IS NOT NULL AND (tail_json IS NULL OR count IS NULL)"
-            ).all() as unknown as { sess_raw: string, envelope_json: string | null }[]);
-            for (const row of legacy) {
-                let tail = "[]";
-                let head = "[]";
-                let count = 0;
-                let maxPos = 0;
-                try {
-                    const win = parseLegacyEnvelopeToWindow(row.envelope_json ?? "[]");
-                    tail = JSON.stringify(win.tailIds);
-                    head = JSON.stringify(win.headIds);
-                    count = win.count;
-                    maxPos = win.maxPos;
-                } catch {
-                    // blank cursor — world re-issues on the next turn
-                }
-                db.prepare(
-                    "UPDATE l1_world SET tail_json = ?, head_json = ?, count = ?, max_pos = ? WHERE sess_raw = ?"
-                ).run(tail, head, count, maxPos, row.sess_raw);
-            }
-            // #6785 review fix (owner): on a < 3.35 host the reshaped data
-            // stays in the NEW columns and the legacy columns are kept
-            // (inert — readers probe table_info; the legacy SELECT above is
-            // re-run only while rows still lack tail_json, which it now has).
-            if (dropColumnOk) {
-                db.exec("ALTER TABLE l1_world DROP COLUMN envelope_json");
-                if (l1Cols.includes("envelope_checksum")) db.exec("ALTER TABLE l1_world DROP COLUMN envelope_checksum");
-            }
-        }
-        // #6181 M3: the R3 breaker latch PERSISTS (a proxy restart must not
-        // re-arm a misbehaving host's sid and re-400 the same broken
-        // envelope); NULL/0 = not latched, else the epoch-ms of the latch.
-        if (!l1Cols.includes("r3_latched_at")) db.exec("ALTER TABLE l1_world ADD COLUMN r3_latched_at INTEGER");
-    }
     // #7439 step 6: blocks self-contained — the summary bytes and msgid
     // coordinates move INTO the blocks table (zero cross-table pointers).
     // PROBE-FIRST, not version-gated: the blocks table is a master table

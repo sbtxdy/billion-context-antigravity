@@ -128,12 +128,6 @@ export type {
   CollectContentOptions,
   InlineRestoreResult,
 } from "./decompress.js";
-export {
-  retireBlocks,
-  restoreBlocks,
-  rewriteBlockSummary,
-} from "./block-ops.js";
-export type { BlockOpOutcome } from "./block-ops.js";
 export { buildStatusReport } from "./report.js";
 export type { StatusReportOptions, StatusReportMeta } from "./report.js";
 export { segmentGroups } from "./segment.js";
@@ -269,25 +263,6 @@ export type {
   ParsedAbsorb,
   AppendAbsorbPromptsResult,
 } from "./absorb.js";
-export {
-  RULE_TOOL_NAME,
-  DEFAULT_RULE_LIMITS,
-  RULES_USAGE_PROMPT,
-  listRules,
-  allocateRuleId,
-  resolveRuleLimits,
-  addRule,
-  removeRule,
-  clearRules,
-  formatRulesForPrompt,
-  formatRulesList,
-} from "./rules.js";
-export type {
-  RuleLimits,
-  AddRuleResult,
-  RemoveRuleResult,
-  ClearRulesResult,
-} from "./rules.js";
 export { parseCompressArgs } from "./parse-compress-input.js";
 export type {
   CompressParseDiagnostics,
@@ -343,29 +318,3 @@ export {
   type NodeEffects,
 } from "./pipeline.js";
 export { VIABLE_RANGE_MIN_TOKENS, viableRanges } from "./viable.js";
-export {
-  classifyTurn,
-  verbosityDirective,
-  renderSteeringBlock,
-  applySteeringToPrompt,
-  clampEffortToFloor,
-  resolveVerbosityLevel,
-  resolveOutputSteeringConfig,
-  decideOutputSteering,
-  VERBOSITY_LEVELS,
-  EFFORT_LADDER,
-  DEFAULT_OUTPUT_STEERING_CONFIG,
-  DEFAULT_STEERING_SENTINEL,
-  DEFAULT_VERBOSITY_LEVEL,
-  MIN_VERBOSITY_LEVEL,
-  MAX_VERBOSITY_LEVEL,
-} from "./output-steering.js";
-export type {
-  TurnKind,
-  StructuralMessage,
-  StructuralBlock,
-  OutputSteeringConfig,
-  OutputSteeringDecision,
-  SteeringPlacement,
-  EffortValue,
-} from "./output-steering.js";

@@ -19,7 +19,6 @@ import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDE
 import type { BiliMessage } from "acp-kernel/wire";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "./ingest-clean.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import {
     auditCompressedBlock,
     formatAuditLogSummary,
@@ -1959,7 +1958,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             ctx.log(`[acp-proxy: compress-sanitize redactedSecrets=${totalSummaryRedacted} groundedDates=${totalSummaryGrounded}]`);
         }
         const auditReceipt = formatAuditReceipt(auditReports, {
-            blockOpsEnabled: effectiveBlockOpsConfig(ctx.session, ctx.config)?.enabled === true,
+            blockOpsEnabled: false,
         });
         if (auditReceipt !== "") {
             msg += auditReceipt;

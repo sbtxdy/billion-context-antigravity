@@ -170,7 +170,7 @@ test("Google array response reaches the actual HTTP compression loop", { timeout
         modelContextLimit: 200000, kernelConfig: defaultConfig(200000),
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" }, sessionHeader: "x-acp-session",
-        log: false, debug: false, passthrough: false, chainContentDetection: false,
+        log: false, debug: false, passthrough: false,
         autoUpdate: false, mitm: { enabled: false, domains: [] },
     };
     let proxy: http.Server | undefined;

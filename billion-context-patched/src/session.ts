@@ -6,8 +6,6 @@ import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
-import { durableMessageToolPaths, withDurableProtection } from "./durable-message-guards.js";
-import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
@@ -882,8 +880,6 @@ type AnonymousPrefixAffinityStamp = {
     tailHash: string;
     via: "prefix" | "new";
     lineage?: { parents: string[]; reason: "truncated" | "forked"; sharedPrefix?: number };
-    /** #2879: first-writer provenance of the mint request (see anon-provenance.ts). */
-    producer?: AnonymousProvenance;
 };
 
 // #833: wire paths resolve the kernel Config per request (global → provider →
@@ -954,23 +950,10 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     // user-disabled summary chain for days off one such stamp. Refuse the
     // snapshot and resolve the live file tier onto the fallback instead.
     if (staleEffectiveStamp(session)) {
-        const live = liveFileOverlayConfig(fallback);
-        const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
-        const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        return liveFileOverlayConfig(fallback);
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
-    // #2446 follow-up (CI regression): the per-lane durable classifier is a
-    // FUNCTION and must never be persisted into session.metadata — fork-adoption
-    // structuredClones metadata.effectiveConfig (plugin.ts) and disk persistence
-    // cannot serialize a function. The lane id is already clone-safe here, so
-    // re-resolve the classifier AND the default `durable/*` policy from it at
-    // read time; every consumer (plugin tool, nudge panel) then sees the same
-    // protection the wire path used this turn.
-    const restored = restoreProtectedUserPatterns(base);
-    const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
-    const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    return restoreProtectedUserPatterns(base);
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe

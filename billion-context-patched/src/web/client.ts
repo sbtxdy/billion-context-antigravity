@@ -809,7 +809,6 @@ export const WEB_CLIENT = `(function () {
             if (swEl && ag) {
                 const chip = (label, on) => '<span class="ag-sw-chip' + (on ? ' on' : '') + '">' + escapeHtml(label) + ': ' + escapeHtml(on ? t("ov.ag_sw_on") : t("ov.ag_sw_off")) + '</span>';
                 swEl.innerHTML = [
-                    chip(t("ov.ag_sw_effort"), Boolean(ag.effortRouting)),
                     chip(t("ov.ag_sw_snip"), Boolean(ag.snipEnabled)),
                     chip(t("ov.ag_sw_redact"), Boolean(ag.redactSecrets)),
                     chip(t("ov.ag_sw_audit"), Boolean(ag.compressAuditEnabled)),
@@ -4062,8 +4061,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
             tsRow.inp.checked = effectiveCompressVal(draft, "messageTimestamps") !== false;
-            const mergedOs = effectiveCompressObj(draft, "outputSteering") || {};
-            effortRow.inp.checked = Boolean(mergedOs.enabled !== false && mergedOs.effortRouting === true);
             const gcObj = sessionsGcOf(draft);
             gcRow.inp.checked = Boolean(gcObj && gcObj.enabled === true);
             gcDaysInp.value = String(gcObj && typeof gcObj.maxAgeDays === "number" && gcObj.maxAgeDays > 0 ? gcObj.maxAgeDays : 7);
@@ -4155,25 +4152,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const dbg = row("quick-debug", t("cfg.q_debug"));
         qCtrls.push(dbg.inp);
         dbg.inp.addEventListener("change", () => commit((d) => { if (dbg.inp.checked) d.debug = true; else delete d.debug; }));
-        const effortRow = row("quick-effort-routing", t("cfg.q_effort_routing"));
-        qCtrls.push(effortRow.inp);
-        effortRow.inp.addEventListener("change", () => commit((d) => {
-            const target = ensureAgCompress(d);
-            const cur = target.outputSteering && typeof target.outputSteering === "object" && !Array.isArray(target.outputSteering) ? target.outputSteering : {};
-            if (effortRow.inp.checked) {
-                target.outputSteering = { ...cur, enabled: true, effortRouting: true };
-            } else {
-                target.outputSteering = { ...cur, enabled: false, effortRouting: false };
-                const topC = compressOf(d);
-                if (topC && topC !== target && topC.outputSteering && typeof topC.outputSteering === "object" && !Array.isArray(topC.outputSteering)) {
-                    topC.outputSteering = { ...topC.outputSteering, enabled: false, effortRouting: false };
-                }
-            }
-        }));
-        const effortHint = document.createElement("span");
-        effortHint.className = "dim small";
-        effortHint.textContent = t("cfg.q_effort_routing_hint");
-        effortRow.ctl.appendChild(effortHint);
         const gcRow = row("quick-session-gc", t("cfg.q_session_gc"));
         qCtrls.push(gcRow.inp);
         const gcDaysInp = document.createElement("input");

@@ -1632,8 +1632,6 @@ test("AC-H5: PUT /__bili/config and POST /__bili/config/reload synchronize ident
         assert.equal(liveOpts.promptCache.routing, "enabled");
         assert.equal(liveOpts.imageBilling, "bytes");
         assert.equal(liveOpts.imageTokenCap, 4096);
-        assert.equal(liveOpts.egressTransforms?.length, 1);
-        assert.equal(liveOpts.egressTransforms?.[0]?.id, "put-xform");
         assert.ok(liveOpts.routes["https://put-provider.example"], "PUT must sync routes");
 
         const h1 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` })).body) as {
@@ -1673,8 +1671,6 @@ test("AC-H5: PUT /__bili/config and POST /__bili/config/reload synchronize ident
         assert.equal(liveOpts.promptCache.routing, "auto");
         assert.equal(liveOpts.imageBilling, "pixels");
         assert.equal(liveOpts.imageTokenCap, 2048);
-        assert.equal(liveOpts.egressTransforms?.length, 1);
-        assert.equal(liveOpts.egressTransforms?.[0]?.id, "reload-xform");
         assert.equal(liveOpts.routes["https://put-provider.example"], undefined);
         assert.ok(liveOpts.routes["https://reload-provider.example"], "reload must sync routes");
 

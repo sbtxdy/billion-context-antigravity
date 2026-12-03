@@ -24,17 +24,36 @@
 
 import { biliToolsDeclaredOnWire, declaredToolEntries } from "../session-self-heal.js";
 import { extractBillingAttributionBlock } from "../preflight.js";
-import { ANONYMOUS, hostProfileFor, type HostProfile } from "../host-profiles.js";
+interface HostProfile {
+    readonly identity: string;
+    readonly toolsHostScopedByDefault: boolean;
+    readonly wantsBillingBlock: boolean;
+    readonly stampsBodyPromptCacheKey: boolean;
+    readonly coworkTransportPossible: boolean;
+    readonly instructionsFingerprintKeyed: boolean;
+    readonly personaOrderKeyed: boolean;
+    readonly compactsClientSide: boolean;
+}
+
+const ANONYMOUS: HostProfile = {
+    identity: "",
+    toolsHostScopedByDefault: false,
+    wantsBillingBlock: false,
+    stampsBodyPromptCacheKey: false,
+    coworkTransportPossible: false,
+    instructionsFingerprintKeyed: false,
+    personaOrderKeyed: false,
+    compactsClientSide: false,
+};
+
+function hostProfileFor(agentName: string | undefined | null): HostProfile {
+    const key = typeof agentName === "string" ? agentName.trim().toLowerCase() : "";
+    return { ...ANONYMOUS, identity: key };
+}
 import { CODE_MODE_OMNIBUS_TOOL_NAMES, mcpBiliToolName } from "../compress-tool.js";
 
 type LaneProtocol = "anthropic" | "openai" | "google" | "responses";
 
-// ① HostProfile registry lives in ../host-profiles.ts — an import-free leaf
-// so host-side agent bundles can read declared defaults without dragging
-// this module's server dependencies (preflight → kernel) across the proxy
-// boundary (#3482 review). Re-exported for consumers already on this path.
-export { hostProfileFor } from "../host-profiles.js";
-export type { HostProfile } from "../host-profiles.js";
 
 // ② WireObservation — facts read off THIS request body.
 interface WireObservation {

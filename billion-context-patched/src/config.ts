@@ -8,15 +8,11 @@ import { log as loggerLog } from "./logger.js";
 import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
-import { parseModelEndpointPatterns, type ModelEndpointPattern } from "./model-endpoints.js";
-import { parseCompatDropFields } from "./compat-drop.js";
 import type { ImageBillingMode } from "./image-tokens.js";
-import type { OutputSteeringConfig } from "./output-steering.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
 import type { CompressAuditConfig } from "./compress-audit.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
-import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
 
 const VALID_CREDENTIAL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 function validSummaryCredentialName(name: string): boolean {
@@ -81,7 +77,7 @@ type ProviderRoute = {
      *  ADDITIVE union with the global list (a provider entry adds paths but
      *  cannot retract global ones): dot-separated plain-object key paths of
      *  client-sent fields this upstream's strict schema rejects. */
-    compat?: { roles?: Record<string, string>; dropFields?: string[] };
+    compat?: { roles?: Record<string, string> };
     /** Route-scoped passthrough (#661): same semantics as the global
      *  `passthrough` flag, but only for requests whose upstream URL matches
      *  this route — request body forwarded byte-for-byte (no kernel
@@ -703,7 +699,7 @@ export type CompressSettings = {
      *  kernel's resolveOutputSteeringConfig at resolution time (an out-of-range value
      *  falls back to its default with a warning rather than rejecting the whole block).
      *  Off unless enabled at some level. See src/output-steering.ts. */
-    outputSteering?: Partial<OutputSteeringConfig>;
+    outputSteering?: Record<string, unknown>;
     /** [#1279] Price profile for the session cache-economics report
      *  (`acp_cache` / `/acp-cache` / `GET /__bili/cache-report`). Normalized
      *  multipliers over the input-token unit (p_in = 1): `w` = cacheWrite/input,
@@ -1068,16 +1064,6 @@ export type ProxyOptions = {
      *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
-    /** #1295: declared custom-wire model endpoints — the single source of
-     *  truth feeding BOTH the protocol classifier (proxy side) and the fetch
-     *  claim (client side). Empty = built-in path tables only. Optional so
-     *  inline test fixtures stay terse; consumers treat absent as empty. */
-    modelEndpoints?: ModelEndpointPattern[];
-    /** Named dialing recipes from the providers table (pi/opencode idiom) —
-     *  referenced by `compress.externalSummary.targets` ("glm/glm-4.9-flash").
-     *  Populated by loadOptions; optional so inline test fixtures (which
-     *  never reference chains) stay terse. Refreshed together with `routes`
-     *  on web Apply. */
     namedProviders?: Record<string, NamedProviderRecipe>;
     /** Global default upstream HTTP proxy. Per-URL `proxy` overrides this.
      *  Empty string explicitly disables environment/system proxy fallback. */
@@ -1091,11 +1077,6 @@ export type ProxyOptions = {
      *  traffic (MCP/web) regains the user's shell proxy, while model egress
      *  keeps the clean-env direct semantics (e1c6c92). */
     auxProxyFallback?: ProxyFallbackOptions;
-    /** #6003 phase 2: user-registerable egress body-rewrite pipeline, parsed
-     *  from the top-level `egressTransforms` config array (file-only). Runs after
-     *  session processing and before v1Wrap/re-sign/fetch on every outbound path.
-     *  Empty/absent = no-op (zero regression). Refreshed on config reload. */
-    egressTransforms?: EgressTransformEntry[];
     modelContextLimit: number;
     kernelConfig: Config;
     /** Global-level compression settings (level 1) — the tuning fields from the
@@ -1114,7 +1095,7 @@ export type ProxyOptions = {
      *  plain-object key paths of client-fixed fields to strip before forward
      *  for strict-schema gateways that 400 on unknown fields; per-provider
      *  lists union onto it additively. Empty = byte-for-byte transparent. */
-    compat?: { roles: Record<string, string>; dropFields?: string[] };
+    compat?: { roles: Record<string, string> };
     /** #1455: how upstream stream failures are presented to the client on the
      *  anthropic/openai wire — "protocol" (default) = protocol-native error
      *  frames; "completion" = legacy synthesized-completion shape for hosts
@@ -1224,37 +1205,7 @@ export type ProxyOptions = {
      *  back on the wire), and the derivedFrom lineage. Disable with
      *  `resumeInheritance: false` or env BILI_RESUME_INHERITANCE=0. */
     resumeInheritance?: boolean;
-    /** Body-content detection of the bili→bili chain awareness: when an inbound
-     *  request carries ACP artifacts / a `<bili-chain …/>` checkpoint in the
-     *  BODY but no x-bili-hop header, record an advisory observation and/or apply
-     *  first-processor-wins passthrough (#1086/#1421). OFF by default (#1683
-     *  follow-up): scanning the body can false-positive on CCR/file-introduced
-     *  text and model-echoed tags, so by default ONLY the x-bili-hop header drives
-     *  chain recognition. Re-enable via env BILI_CHAIN_CONTENT=1 or
-     *  `chainContentDetection: true` in the config file (env wins). The
-     *  x-bili-hop signal is unaffected by this switch. */
-    chainContentDetection?: boolean;
-    /** Egress emission of the model-visible `<bili-chain …/>` checkpoint
-     *  carrier (#1683): when set, every request THIS instance processes leaves
-     *  with a digest-bearing stamp so a downstream bili applies first-processor-
-     *  wins even if x-bili-hop was stripped in transit (#1421). The carrier
-     *  lands in a slot the terminal MODEL also reads (trailing user message on
-     *  openai/responses; trailing text part on anthropic/google), so models
-     *  treat it as phantom user input and burn tokens commenting on it — hence
-     *  OFF by default. Enable it for the narrow multi-bili + hop-header-
-     *  stripped-middlebox case via env BILI_CHAIN_STAMP=1 or
-     *  `chainEgressStamp: true` in the config file (env wins). Independent of
-     *  chainContentDetection (inbound body-detection is also default OFF); the
-     *  x-bili-hop passthrough is unaffected either way. */
-    chainEgressStamp?: boolean;
-    /** #1085: freeze the client's head-system text into a per-session sticky
-     *  anchor and append detected changes to the conversation as trailing
-     *  notes, keeping the forwarded prefix byte-stable for the provider's
-     *  prefix cache when instruction files (AGENTS.md & co.) change mid-
-     *  session. Default OFF; enable with env BILI_STABLE_SYSTEM_ANCHOR=1 or
-     *  `stableSystemAnchor: true` in the config file (env wins). */
-     stableSystemAnchor?: boolean;
- };
+};
 
 /** #2028/#3651/#3723: dsh client-lane settings namespace. The former
  *  `allowDshCompaction` escape hatch was REMOVED (#3651) — dsh native
@@ -1809,7 +1760,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const namedProviders = loadNamedProviders(env);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     warnCcrPluginDivergences(routes, fileConfig.compress);
-    const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
     const passthrough = passthroughState(env);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
     const biliProxy = nonEmpty(env.BILI_UPSTREAM_PROXY);
@@ -1894,7 +1844,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         upstream,
         auxProxyFallback,
         routes,
-        modelEndpoints,
         namedProviders,
         proxy,
         proxyMode,
@@ -1912,7 +1861,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         promptCache: {
             routing: parsePromptCacheRouting(env.ACP_PROMPT_CACHE_ROUTING ?? fileConfig.promptCache?.routing),
         },
-        compat: { roles: {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
+        compat: { roles: {} },
         streamErrorShape: parseStreamErrorShape(env.BILI_STREAM_ERROR_SHAPE ?? fileConfig.compat?.streamErrorShape),
         degenerateTurn: parseDegenerateTurn(env.BILI_DEGENERATE_TURN ?? fileConfig.compat?.degenerateTurn),
         imageBilling: parseImageBilling(fileConfig.imageBilling),
@@ -1951,13 +1900,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         forkAdoption: (env.BILI_FORK_ADOPTION ?? (fileConfig.forkAdoption === true ? "1" : "0")) !== "0",
         affinitySimhash: (env.BILI_AFFINITY_SIMHASH ?? (fileConfig.affinitySimhash === false ? "0" : "1")) !== "0",
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
-        chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
-        chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
-        stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
-        // #6003 phase 2: file-only (not one of the six env categories); parsed +
-        // validated here so a malformed entry warns once at boot instead of at
-        // first request. Absent → [] → every call site short-circuits (no-op).
-        egressTransforms: parseEgressTransformEntries(fileConfig.egressTransforms),
     };
 }
 
@@ -2027,7 +1969,7 @@ interface PiSubagentsFileConfig {
  *  version's baked-in plan — `enabled` (boolean) overrides ANY percentage,
  *  `percent` (0–100) re-scales the cohort, `salt` re-randomizes it, `base`
  *  re-scopes the nesting. */
-export interface RolloutFeatureOverride {
+interface RolloutFeatureOverride {
     enabled?: boolean;
     percent?: number;
     salt?: string;
@@ -2036,7 +1978,7 @@ export interface RolloutFeatureOverride {
 
 /** `rollout` config block (#3062): machine-wide rollout identity + per-feature
  *  overrides. See src/rollout.ts for the resolution contract. */
-export interface RolloutFileConfig {
+interface RolloutFileConfig {
     /** Pins the bucketing identity (support/testing) instead of the persisted
      *  state-dir UUID. */
     installId?: string;
@@ -3132,7 +3074,7 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
@@ -3164,10 +3106,6 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
             }
             if (clonedModels) route.models = clonedModels;
         }
-        const compat: ProviderRoute["compat"] = {};
-        const compatDrops = parseCompatDropFields(obj.compat?.dropFields);
-        if (compatDrops) compat.dropFields = compatDrops;
-        if (Object.keys(compat).length > 0) route.compat = compat;
         if (typeof obj.passthrough === "boolean") route.passthrough = obj.passthrough;
         if (typeof obj.direct === "boolean") route.direct = obj.direct;
         const imageBilling = parseImageBilling(obj.imageBilling);
@@ -3661,7 +3599,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             // Shape-guard only: sub-field validation is the kernel resolver's job at
             // resolution time, so one out-of-range value can't nuke the whole block.
-            out.outputSteering = os as Partial<OutputSteeringConfig>;
+            out.outputSteering = os as Record<string, unknown>;
         }
     }
     if ("priceProfile" in obj && obj.priceProfile !== undefined) {

@@ -96,8 +96,8 @@ import { getSession } from "../src/session.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { DEGENERATE_RETRY_NUDGE } from "../src/degenerate-retry.ts";
-import { TAG_OPEN } from "../src/chain-checkpoint.ts";
+import { DEGENERATE_RETRY_NUDGE } from "../src/degenerate-turn.ts";
+const TAG_OPEN = "\x3cbili-chain ";
 import { rmrf } from "./tmp-rm.ts";
 
 type Item = Record<string, unknown>;

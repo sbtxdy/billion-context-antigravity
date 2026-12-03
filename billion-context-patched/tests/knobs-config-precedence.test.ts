@@ -116,8 +116,6 @@ test("defaults: no env, no file", () => {
     assert.equal(knobs.forceTextProtocol(), false);
     assert.equal(knobs.keepResponseId(), false);
     assert.equal(knobs.noCacheControl(), false);
-    assert.equal(knobs.fakeCompletionRetries(), 0);
-    assert.equal(knobs.fakeBufCapBytes(), 16 * 1024 * 1024);
 });
 
 test("file tier: every migrated block resolves from the config file", () => {
@@ -189,8 +187,6 @@ test("file tier: every migrated block resolves from the config file", () => {
     assert.equal(knobs.forceTextProtocol(), true);
     assert.equal(knobs.keepResponseId(), true);
     assert.equal(knobs.noCacheControl(), true);
-    assert.equal(knobs.fakeCompletionRetries(), 2);
-    assert.equal(knobs.fakeBufCapBytes(), 1048576);
 });
 
 test("env tier always wins over the file (live test seams)", () => {

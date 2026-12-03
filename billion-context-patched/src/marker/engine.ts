@@ -14,8 +14,6 @@
 // tests/marker-lane-coverage.test.ts can assert every spec id fires on
 // every protocol.
 
-import { isAcpPanelText, stripAcpPanelMessages, stripAcpPanelResponsesInput } from "../acp-panel.js";
-import { stripEmbeddedChainCarriers } from "../chain-checkpoint.js";
 import { MARKER_LINE, stripMarkerLines } from "../loop/tag-echo-filter.js";
 import type { WireProtocol } from "../util.js";
 import { isNudgeEchoText } from "./anchors.js";
@@ -99,7 +97,6 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
 // anthropic / openai chat `messages` walk.
 function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(messages)) return;
-    counts.panels += stripAcpPanelMessages(messages);
     // #2815 / #5812: the latest user message is the CURRENT turn — live user
     // input, not echoed history. A pasted acp_status report or a marker-shaped
     // error line (bug-report scenario) must not be eaten or blanked (#5812
@@ -178,10 +175,9 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         );
         if (allPlain) {
             const joined = parts.map((p) => (p as Record<string, unknown>).text as string).join("");
-            if (isAcpPanelText(joined) || isNudgeEchoText(joined)) {
+            if (isNudgeEchoText(joined)) {
                 contents.splice(i, 1);
-                counts.panels += isAcpPanelText(joined) ? 1 : 0;
-                counts.nudges += isNudgeEchoText(joined) && !isAcpPanelText(joined) ? 1 : 0;
+                counts.nudges++;
             }
         }
     }
@@ -190,7 +186,6 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
 // Responses `input` walk: message items (plus the type-less omp wire form).
 function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(input)) return;
-    counts.panels += stripAcpPanelResponsesInput(input);
     // #2815 review: same latest-user-turn paste guard as the messages walk.
     let lastUserIdx = -1;
     for (let i = 0; i < input.length; i++) {
@@ -233,7 +228,6 @@ export function stripRawStage(parsed: unknown, wire: WireProtocol): RawStripCoun
     const counts = emptyCounts();
     if (!isPlainRecord(parsed)) return counts;
     const t0 = performance.now();
-    counts.carriers = stripEmbeddedChainCarriers(parsed, wire);
     if (wire === "google") {
         stripGoogleContents(parsed, counts);
     } else if (wire === "responses") {
