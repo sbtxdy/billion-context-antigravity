@@ -33,7 +33,7 @@
   - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
-  - 支持 `outputSteering`（Antigravity 默认关闭 `effortRouting` 避免工具轮误降思考档位，需要时可在看板快捷配置随时开启），以及更稳健的 `v1internal` SSE UTF-8 分帧解码与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀）。
+  - 提供更稳健的 `v1internal` SSE UTF-8 分帧解码与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀）。
   - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及 7 天超龄未压缩会话自动安全清理（绝不触碰已压缩会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
 
 ---
@@ -64,7 +64,7 @@
 
 ### 环境要求
 - **Windows 10 / 11**（已安装 PowerShell 7 `pwsh` 或 Windows PowerShell）
-- **Node.js >= 20**（附带 `npm`）
+- **Node.js >= 22.13**（内置原生 `node:sqlite`，附带 `npm`）
 - 已安装 **Antigravity Desktop**（默认检测 `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`）
 
 ### 1. 克隆仓库并构建代理
@@ -135,7 +135,7 @@ cd ..
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`，`idleColdMinutes: 0`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；`outputSteering` 默认关闭（避免在工具回传轮误将模型思考档位压至 `low`）。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`，`idleColdMinutes: 0`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
 - `sessions.gc`：默认开启安全自动清理（`enabled: true`, `maxAgeDays: 7`），仅清理超过 7 天且从未产生压缩块的纯临时会话并增量回收空间，所有已压缩会话永久保留。
 - `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的常规压缩提醒护栏（`nudgeMinUsage: "35%"`、`nudgeIgnoredBackoff: 2` 及忽略提醒前缀留存保缓存）、压缩触发阈值（`40%` 常规 / `44% → 36%` 无损 Snip / `46%` 硬截断）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
 
