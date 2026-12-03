@@ -197,6 +197,13 @@ function proxyToolResultFailed(result: string): boolean {
     return (result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
 }
 
+function compressResultCommitted(result: string): boolean {
+    // Strict positive match on executeCompress()'s success receipt prefix so
+    // `[Compression no-op: ...]`, `[Compression refused: ...]`, and
+    // `[Compression REFUSED: ...]` are never misclassified as committed folds.
+    return result.trimStart().startsWith("[Compressed ");
+}
+
 // #1453 client-facing labels for transport failures that end the turn in-band.
 // Deliberately kind-level only: raw error text can embed endpoint hostnames/IPs,
 // which must never reach the client stream (the full masked chain goes to the
@@ -289,6 +296,10 @@ export interface LoopCtx {
      *  host = upstream hostname, fp = `${billing}:${cap}` fingerprint. When
      *  present, each sent round captures its image facts alongside the body. */
     imageLearn?: { host: string; fp: string };
+    /** Invoked once when the turn terminates cleanly (non-truncated, non-error,
+     *  non-aborted) so the host can commit deferred turn-level state such as
+     *  latched Google nudges. */
+    onTurnCleanComplete?: () => void;
 }
 
 export interface RequestOptions {
@@ -1846,9 +1857,12 @@ export async function* runCompressLoop(
                 if (
                     willReRequest &&
                     ctx.refreshFolded &&
-                    proxyResults.some((pr) => (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result))
+                    proxyResults.some((pr) =>
+                        (pr.name === "compress" && compressResultCommitted(pr.result)) ||
+                        (pr.name === absorbName && !proxyToolResultFailed(pr.result)),
+                    )
                 ) {
-                    const foldCommitted = proxyResults.some((pr) => pr.name === "compress" && !proxyToolResultFailed(pr.result));
+                    const foldCommitted = proxyResults.some((pr) => pr.name === "compress" && compressResultCommitted(pr.result));
                     try {
                         const refreshed = await ctx.refreshFolded(coreMessages, { foldCommitted });
                         if (refreshed.length > 0) {
@@ -1896,7 +1910,10 @@ export async function* runCompressLoop(
                     yield adapter.emitError(msg);
                     return;
                 }
-                if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
+                if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) {
+                    ctx.reply?.save();
+                    ctx.onTurnCleanComplete?.();
+                }
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.

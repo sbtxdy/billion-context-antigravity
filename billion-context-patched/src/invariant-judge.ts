@@ -168,6 +168,11 @@ interface JudgeOptions {
    *  (nudge / sysNotes / deferred retrievals) so normalizeGoogleUserPartOrder
    *  placing text before functionResponse never false-positives mid-insertion. */
   sanctionedTailTexts?: ReadonlySet<string>;
+  /** Producer-proven historical latched nudge texts replayed from
+   *  session.metadata.latchedNudges (count-budgeted per text occurrence). Kept
+   *  separate from sanctionedTailTexts so misplaced current-turn tail
+   *  injections still trip carrier-drift before sumIdx. */
+  sanctionedLatchedTexts?: readonly string[];
 }
 
 const BILI_RESIZED_LINE_RE = /^\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+KB\), original \d+×\d+ \(\d+KB\)/;
@@ -582,11 +587,42 @@ export function judgeInboundOutbound(
     opts?.sanctionedTailTexts && opts.sanctionedTailTexts.size > 0
       ? new Set([...opts.sanctionedTailTexts].map(normRawText).filter(Boolean))
       : undefined;
+  let latchedBudget: Map<string, number> | undefined;
+  if (opts?.sanctionedLatchedTexts && opts.sanctionedLatchedTexts.length > 0) {
+    latchedBudget = new Map();
+    for (const raw of opts.sanctionedLatchedTexts) {
+      const key = normRawText(raw);
+      if (key) latchedBudget.set(key, (latchedBudget.get(key) ?? 0) + 1);
+    }
+    if (latchedBudget.size === 0) latchedBudget = undefined;
+  }
+  const consumedLatchedIndices = new Set<number>();
   const isSanctionedTailMsg = (m: CoreMessage): boolean =>
     normalizedSanctionedTails !== undefined &&
     m.role === "user" &&
     m.contentType === "text" &&
     normalizedSanctionedTails.has(normText(m));
+  /** Read-only lookahead check: only treats `m` as a skippable latched nudge
+   *  while remaining budget exists (or this exact exit index was already
+   *  consumed), without spending budget during lookahead scans. */
+  const isSanctionedLatchedCandidate = (idx: number, m: CoreMessage): boolean => {
+    if (latchedBudget === undefined || m.role !== "user" || m.contentType !== "text") return false;
+    if (consumedLatchedIndices.has(idx)) return true;
+    const rem = latchedBudget.get(normText(m)) ?? 0;
+    return rem > 0;
+  };
+  /** Count-budgeted exemption for actual gap / carrier-drift verification:
+   *  each distinct exit index consumes at most 1 unit of budget for its text. */
+  const consumeSanctionedLatchedAt = (idx: number, m: CoreMessage): boolean => {
+    if (latchedBudget === undefined || m.role !== "user" || m.contentType !== "text") return false;
+    if (consumedLatchedIndices.has(idx)) return true;
+    const key = normText(m);
+    const rem = latchedBudget.get(key) ?? 0;
+    if (rem <= 0) return false;
+    latchedBudget.set(key, rem - 1);
+    consumedLatchedIndices.add(idx);
+    return true;
+  };
 
   let j = 0;
   if (renderLane) {
@@ -611,7 +647,7 @@ export function judgeInboundOutbound(
       for (let k = j; k < exit.length; k++) {
         const x = exit[k];
         if (isReasoning(x)) continue;
-        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x))) continue;
+        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isSanctionedLatchedCandidate(k, x))) continue;
         if (ownedSep !== undefined && ownedSep.has(k)) continue;
         // #564/#2627: exact equality is fidelity evidence on its own — it says
         // "this client element is still here, byte for byte" and never that bili
@@ -635,7 +671,7 @@ export function judgeInboundOutbound(
       if (located) {
         for (let k = j; k < found; k++) {
           const x = exit[k];
-          if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isProvenOrUnattributableSeparator(k)) continue;
+          if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
           violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before tail inbound[${i}]: ${fp(x)}` });
         }
       }
@@ -668,7 +704,7 @@ export function judgeInboundOutbound(
       for (let k = j; k < freezeEnd; k++) {
         const x = exit[k];
         if (isReasoning(x)) continue;
-        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x))) continue;
+        if (!eCarrier && (isCarrier(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isSanctionedLatchedCandidate(k, x))) continue;
         if (ownedSep !== undefined && ownedSep.has(k)) continue;
         // #564/#2627 (see the render-tail scan): byte equality first — an
         // unchanged client element is fidelity evidence even when producer
@@ -701,7 +737,7 @@ export function judgeInboundOutbound(
 
       for (let k = j; k < found; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
         violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before inbound[${i}]: ${fp(x)}` });
       }
       matched++;
@@ -718,7 +754,7 @@ export function judgeInboundOutbound(
     if (folded && sumIdx > j) {
       for (let k = j; k < sumIdx; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
         violations.push({ kind: "carrier-drift", index: -1, detail: `element before fold carrier at outbound[${k}]: ${fp(x)}` });
         break;
       }
@@ -800,6 +836,8 @@ interface InvariantJudgeInput {
   sanctionedRewrittenIds?: ReadonlySet<string>;
   /** Producer-proven trailing Google user texts (nudge / sysNotes / deferred retrievals). */
   sanctionedTailTexts?: ReadonlySet<string>;
+  /** Producer-proven historical latched Google nudge texts replayed from metadata (count-budgeted). */
+  sanctionedLatchedTexts?: readonly string[];
 }
 
 /** Collect producer-proven message ids committed in ingestClean and batchPrune ledgers. */
@@ -911,6 +949,7 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
       ...(input.sanctionedRewrittenIds !== undefined ? { sanctionedRewrittenIds: input.sanctionedRewrittenIds } : {}),
       ...(input.sanctionedTailTexts !== undefined ? { sanctionedTailTexts: input.sanctionedTailTexts } : {}),
+      ...(input.sanctionedLatchedTexts !== undefined ? { sanctionedLatchedTexts: input.sanctionedLatchedTexts } : {}),
     });
     (sink ?? defaultSink(input.sessionId, "main"))({ ...v, lane: "main" });
     return undefined;

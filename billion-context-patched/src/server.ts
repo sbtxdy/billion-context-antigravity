@@ -1962,6 +1962,14 @@ export type Prepared = {
      *  false-positives when normalizeGoogleUserPartOrder places text before
      *  functionResponse. */
     sanctionedTailTexts?: string[];
+    /** Producer-proven latched Google nudge texts replayed from
+     *  session.metadata.latchedNudges to keep ignored-nudge prefixes byte-stable
+     *  across turns until a later compression fold covers their anchor. */
+    sanctionedLatchedTexts?: string[];
+    /** Newly injected Google nudge for THIS turn, committed to
+     *  session.metadata.latchedNudges only when upstream completes cleanly
+     *  without a fold covering the turn. */
+    pendingNudgeLatch?: { anchorId: string; text: string };
     /** Ephemeral user-side tail messages (deferred retrievals + corrective
      *  drop notes) attached to Round 1 on the Google wire; preserved into
      *  in-loop Round 2+ re-requests and refreshFolded so an in-turn compress/

@@ -53,6 +53,7 @@ import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputB
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
+import { commitLatchedNudge, compressFoldSignature, pruneCoveredLatchedNudges, pruneLatchedNudges, readLatchedNudges, replayLatchedNudgesToMessages } from "../nudge-latch.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
@@ -301,9 +302,73 @@ export function installV1ResponseFramer(res: http.ServerResponse): void {
  *  the per-turn min(localInputEstimate, raw) views, where the arm guarantees a
  *  near-window payload still crosses the emergency band on retry. The next
  *  real usage report overwrites it. */
-function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) => void, reason: string, est: number): void {
+const TRANSIENT_CAPACITY_5XX_RE =
+    /\b(?:no\s+capacity\s+available|model_capacity_exhausted|overloaded(?:_error)?|service\s+(?:is\s+)?(?:currently\s+)?unavailable|temporarily\s+unavailable)\b|"status"\s*:\s*"UNAVAILABLE"|服务暂时不可用|容量不足|算力不足/i;
+
+/** Detect 503/529 upstream capacity/availability errors that are explicitly NOT
+ *  context-overflow rejections so they never falsely arm emergency shrink. */
+export function isNonOverflowTransient5xx(status: number, bodyText: string): boolean {
+    if (status !== 503 && status !== 529) return false;
+    if (!bodyText || inspectContextOverflow(status, bodyText).isOverflow) return false;
+    return TRANSIENT_CAPACITY_5XX_RE.test(bodyText);
+}
+
+/** Decide whether a usage-less transport/5xx failure should arm emergency shrink.
+ *  Skips explicit transient capacity 503/529 errors and low-water payloads
+ *  (<50% of the declared context window), while preserving #604 self-heal for
+ *  high-water generic 5xx/network failures and all overflow-marked 5xx bodies. */
+export function shouldArmFailureShrink(opts: {
+    est: number;
+    window?: number;
+    status?: number;
+    bodyText?: string;
+}): { arm: boolean; skipReason?: string } {
+    if (!Number.isFinite(opts.est) || opts.est <= 0) {
+        return { arm: false, skipReason: "invalid-estimate" };
+    }
+    if (opts.status !== undefined && opts.bodyText !== undefined) {
+        if (inspectContextOverflow(opts.status, opts.bodyText).isOverflow) {
+            return { arm: true };
+        }
+        if (isNonOverflowTransient5xx(opts.status, opts.bodyText)) {
+            return { arm: false, skipReason: "transient-capacity-5xx" };
+        }
+    }
+    if (
+        typeof opts.window === "number" &&
+        Number.isFinite(opts.window) &&
+        opts.window > 0 &&
+        opts.est < Math.floor(opts.window * 0.5)
+    ) {
+        return { arm: false, skipReason: "below-half-window" };
+    }
+    return { arm: true };
+}
+
+function armFailureShrink(
+    prepared: Prepared,
+    log: (level: string, msg: string) => void,
+    reason: string,
+    est: number,
+    detail?: { status?: number; bodyText?: string },
+): void {
     const s = prepared.session;
-    if (!Number.isFinite(est) || est <= 0) return;
+    const windowLimit =
+        typeof s.metadata.effectiveContextLimit === "number" && s.metadata.effectiveContextLimit > 0
+            ? s.metadata.effectiveContextLimit
+            : undefined;
+    const decision = shouldArmFailureShrink({
+        est,
+        window: windowLimit,
+        status: detail?.status,
+        bodyText: detail?.bodyText,
+    });
+    if (!decision.arm) {
+        if (decision.skipReason !== "invalid-estimate") {
+            log("debug", `[${s.id}] ${reason} with no usage report — skipped emergency shrink arm (${decision.skipReason}, est=${est}${windowLimit ? `, window=${windowLimit}` : ""})`);
+        }
+        return;
+    }
     // An upstream-proven ceiling (overflow-arm) plus its route-origin evidence
     // must never be demoted by a local payload estimate: demoting it back to
     // "estimate" drops baselineFloorRaw below the probe threshold and re-fires
@@ -441,6 +506,18 @@ async function forwardCaptured(
             systemNotes: s.systemNotes ?? prev?.systemNotes,
             dropReasoning: s.dropReasoning ?? prev?.dropReasoning,
             attachedTailMessages: s.attachedTailMessages ?? prev?.attachedTailMessages,
+            sanctionedLatchedTexts:
+                s.sanctionedLatchedTexts !== undefined
+                    ? s.sanctionedLatchedTexts
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.sanctionedLatchedTexts,
+            pendingNudgeLatch:
+                s.pendingNudgeLatch !== undefined
+                    ? s.pendingNudgeLatch
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.pendingNudgeLatch,
         };
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
@@ -906,6 +983,10 @@ async function forwardCaptured(
                 prepared.sanctionedTailTexts && prepared.sanctionedTailTexts.length > 0
                     ? new Set(prepared.sanctionedTailTexts.map((t) => t.trim()).filter(Boolean))
                     : undefined;
+            const sanctionedLatchedTexts =
+                prepared.sanctionedLatchedTexts && prepared.sanctionedLatchedTexts.length > 0
+                    ? prepared.sanctionedLatchedTexts.map((t) => t.trim()).filter(Boolean)
+                    : undefined;
             const ownedSeparatorCores = maybeRunInvariantJudge({
                 parsed: sentParsed,
                 originalMessages: prepared.judgeBaseline ?? prepared.originalMessages,
@@ -916,6 +997,7 @@ async function forwardCaptured(
                 coveredIds: activeBlockCoveredIds(prepared.session.state),
                 ...(sanctionedRewrittenIds ? { sanctionedRewrittenIds } : {}),
                 ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
+                ...(sanctionedLatchedTexts && sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}),
             });
             const sentSlot = lastForwardedBody(prepared.session);
             if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
@@ -1330,9 +1412,10 @@ async function forwardCaptured(
                 errBody = null; // body consumed/broken — respond with status only
             }
         }
+        const bodyText = errBody ? errBody.toString("utf8") : "";
         if (prepared?.session && errBody) {
             const s = prepared.session;
-            const errText = errBody.toString("utf8");
+            const errText = bodyText;
             const info = inspectContextOverflow(upstream.status, errText);
             if (info.isOverflow) {
                 armOverflowShrink(info);
@@ -1373,7 +1456,13 @@ async function forwardCaptured(
         // already armed by the overflow path above, and armFailureShrink's
         // overflow-arm guard keeps this estimate from demoting that ceiling (#2484).
         if (prepared?.session && upstream.status >= 500) {
-            armFailureShrink(prepared, log, `upstream ${upstream.status}`, outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+            armFailureShrink(
+                prepared,
+                log,
+                `upstream ${upstream.status}`,
+                outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate,
+                { status: upstream.status, bodyText },
+            );
         }
         // #174: always log a non-2xx upstream response (status + request-id +
         // body snippet) — a 4xx/5xx with zero log trace is a diagnostic
@@ -1381,7 +1470,6 @@ async function forwardCaptured(
         const errSid = prepared?.session.id ?? "unknown";
         const reqId = upstream.headers.get("x-request-id") ?? upstream.headers.get("request-id");
         const reqIdText = reqId ? ` request-id=${reqId}` : "";
-        const bodyText = errBody ? new TextDecoder().decode(errBody) : "";
         let snippet = bodyText.slice(0, 600).replace(/\s+/g, " ").trim();
         if (bodyText.length > 600) snippet += " …";
         if (!snippet) snippet = "(no body)";
@@ -1606,6 +1694,8 @@ async function forwardCaptured(
             const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
             const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
             const adapter = pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
+            let foldCommittedInTurn = false;
+            const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
             const refreshFolded = async (current: CoreMessage[], refreshOpts?: { foldCommitted?: boolean }): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
                     const turn = core.processTurn({
@@ -1690,13 +1780,40 @@ async function forwardCaptured(
                                 }).messages;
                             }
                         }
+                        const foldActuallyCommitted =
+                            refreshOpts?.foldCommitted === true &&
+                            compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
+                        if (foldActuallyCommitted) {
+                            foldCommittedInTurn = true;
+                            prepared.pendingNudgeLatch = undefined;
+                            if (prepared.session.transient?.v1ContinuationReplay) {
+                                delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
+                            }
+                            const liveIds = new Set(out.map((m) => m.id));
+                            if (pruneLatchedNudges(prepared.session.metadata, liveIds) > 0) {
+                                markDirty(prepared.session);
+                            }
+                        }
+                        const loopLatched = readLatchedNudges(prepared.session.metadata);
+                        if (loopLatched.length > 0) {
+                            out = replayLatchedNudgesToMessages(out, loopLatched).messages as BiliMessage[];
+                        }
                     }
                     // Preserve ephemeral Round-1 tail injections (deferred retrievals +
-                    // corrective notes) right before in-loop records so an in-turn compress
-                    // or absorb never strips just-delivered content/images from Round 2.
+                    // corrective notes) and any non-folded Round-1 pending nudge in exact
+                    // Round-1 order right before in-loop records so Round 2 stays byte-aligned.
+                    const liveOutIds = new Set(out.map((m) => m.id));
+                    const pendingNudgeTail: BiliMessage[] =
+                        prepared.protocol === "google" &&
+                        !foldCommittedInTurn &&
+                        prepared.pendingNudgeLatch &&
+                        liveOutIds.has(prepared.pendingNudgeLatch.anchorId)
+                            ? [{ id: "acp_latched_nudge_pending", role: "user", contentType: "text", text: prepared.pendingNudgeLatch.text }]
+                            : [];
                     out = [
                         ...out,
                         ...(prepared.attachedTailMessages ?? []),
+                        ...pendingNudgeTail,
                         ...(records as BiliMessage[]),
                     ];
                     return prepared.dropReasoning ? prepared.dropReasoning(out) : out;
@@ -1704,13 +1821,42 @@ async function forwardCaptured(
             };
             const loopDumpDir = opts.dumpSse;
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
-            const baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
-            const loopMessages = prepared.attachedTailMessages && prepared.attachedTailMessages.length > 0
-                ? [...baseLoopMessages, ...prepared.attachedTailMessages]
-                : baseLoopMessages;
+            let baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            let pendingInitNudgeTail: BiliMessage[] = [];
+            if (prepared.protocol === "google") {
+                const initLatched = readLatchedNudges(prepared.session.metadata);
+                if (initLatched.length > 0) {
+                    baseLoopMessages = replayLatchedNudgesToMessages(baseLoopMessages, initLatched).messages as BiliMessage[];
+                }
+                if (prepared.pendingNudgeLatch) {
+                    pendingInitNudgeTail = [{ id: "acp_latched_nudge_pending", role: "user", contentType: "text", text: prepared.pendingNudgeLatch.text }];
+                }
+            }
+            const loopMessages =
+                (prepared.attachedTailMessages && prepared.attachedTailMessages.length > 0) || pendingInitNudgeTail.length > 0
+                    ? [...baseLoopMessages, ...(prepared.attachedTailMessages ?? []), ...pendingInitNudgeTail]
+                    : baseLoopMessages;
+            const onTurnCleanComplete = (): void => {
+                if (prepared.protocol !== "google") return;
+                const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
+                if (prepared.session.transient?.v1ContinuationReplay) {
+                    delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
+                }
+                if (foldHappened) {
+                    if (pruneCoveredLatchedNudges(prepared.session.metadata, activeBlockCoveredIds(prepared.session.state)) > 0) {
+                        markDirty(prepared.session);
+                    }
+                    return;
+                }
+                if (prepared.pendingNudgeLatch) {
+                    if (commitLatchedNudge(prepared.session.metadata, prepared.pendingNudgeLatch)) {
+                        markDirty(prepared.session);
+                    }
+                }
+            };
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
+                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
@@ -1789,7 +1935,35 @@ async function forwardCaptured(
                     prepared.session.stats.outputTokens += out;
                     billOutputUsage(prepared.session, out);
                 }
-                await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal));
+                await withSessionLock(prepared.session, async () => {
+                    const foldSigBeforeNonStream = compressFoldSignature(prepared.session.state);
+                    await rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal);
+                    if (prepared.protocol === "google" && !clientAbort.signal.aborted) {
+                        const foldHappened = compressFoldSignature(prepared.session.state) !== foldSigBeforeNonStream;
+                        const rec = json as Record<string, unknown>;
+                        const candidates = Array.isArray(rec.candidates) ? rec.candidates : [];
+                        const firstCand = candidates[0] as Record<string, unknown> | undefined;
+                        const finishReason = typeof firstCand?.finishReason === "string" ? firstCand.finishReason.toUpperCase() : "";
+                        const cleanJsonCompletion =
+                            rec.error === undefined &&
+                            candidates.length > 0 &&
+                            finishReason !== "MAX_TOKENS" &&
+                            finishReason !== "ERROR" &&
+                            finishReason !== "MALFORMED_FUNCTION_CALL" &&
+                            finishReason !== "UNEXPECTED_TOOL_CALL";
+                        if (foldHappened) {
+                            if (prepared.session.transient?.v1ContinuationReplay) {
+                                delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
+                            }
+                            pruneCoveredLatchedNudges(prepared.session.metadata, activeBlockCoveredIds(prepared.session.state));
+                        } else if (cleanJsonCompletion && prepared.pendingNudgeLatch) {
+                            if (prepared.session.transient?.v1ContinuationReplay) {
+                                delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
+                            }
+                            commitLatchedNudge(prepared.session.metadata, prepared.pendingNudgeLatch);
+                        }
+                    }
+                });
                 captureHandoffJson(reply, prepared.protocol, json);
                 reply?.save();
                 res.end(JSON.stringify(json));

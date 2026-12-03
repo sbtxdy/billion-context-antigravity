@@ -40,6 +40,7 @@ import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, e
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
+import { findGoogleNudgeAnchorId, hasLatchedNudgeAt, pruneLatchedNudges, readLatchedNudges, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -106,7 +107,9 @@ export async function prepareGoogle(
     let attachedRetrievals: PendingRetrieval[] | undefined;
     let attachedRetrievalNoteIds: string[] | undefined;
     const sanctionedTailTexts: string[] = [];
+    const sanctionedLatchedTexts: string[] = [];
     const attachedTailMessages: BiliMessage[] = [];
+    let pendingNudgeLatch: PendingNudgeLatch | undefined;
     let googleOutboundSystem: string | undefined;
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
@@ -434,7 +437,27 @@ export async function prepareGoogle(
         // system is assembled below, so the recorded system row is the
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
-        rebuiltContents = coreToGoogle(egressMessages, { model });
+        // Replay previously-delivered Google nudges onto their original anchor
+        // messages until a later compression fold covers them (or client rewind
+        // drops the anchor), keeping ignored-nudge prefixes byte-identical.
+        let wireMessages = egressMessages;
+        if (!isTitleGen) {
+            const latched = readLatchedNudges(session.metadata);
+            if (latched.length > 0) {
+                const replay = replayLatchedNudgesToMessages(egressMessages, latched);
+                wireMessages = replay.messages as BiliMessage[];
+                if (replay.replayedTexts.length > 0) {
+                    sanctionedLatchedTexts.push(...replay.replayedTexts);
+                }
+                if (replay.droppedCount > 0) {
+                    const liveIds = new Set(egressMessages.map((m) => m.id));
+                    if (pruneLatchedNudges(session.metadata, liveIds) > 0) {
+                        markDirty(session);
+                    }
+                }
+            }
+        }
+        rebuiltContents = coreToGoogle(wireMessages, { model });
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
@@ -551,6 +574,19 @@ export async function prepareGoogle(
             }
         }
         if (willInjectNudge && turn.nudge) {
+            const deliverNudgeText = (finalText: string): void => {
+                const anchorId = !isTitleGen ? findGoogleNudgeAnchorId(egressMessages) : undefined;
+                if (anchorId && hasLatchedNudgeAt(session.metadata, anchorId, finalText)) {
+                    // Already replayed verbatim onto this anchor (e.g. same-turn retry).
+                    nudgeOutcome = "injected";
+                    return;
+                }
+                appendSanctionedTail(finalText);
+                nudgeOutcome = "injected";
+                if (anchorId) {
+                    pendingNudgeLatch = { anchorId, text: finalText };
+                }
+            };
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
             // tier>=2 keep the legacy advisory.
@@ -561,8 +597,7 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
-                        nudgeOutcome = "injected";
+                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
                     } else {
                         nudgeOutcome = "skipped";
                     }
@@ -577,8 +612,7 @@ export async function prepareGoogle(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, false), visibilityMarkers));
-                        nudgeOutcome = "injected";
+                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, false), visibilityMarkers));
                     } else {
                         nudgeOutcome = "skipped";
                         log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
@@ -593,8 +627,7 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        appendSanctionedTail(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
-                        nudgeOutcome = "injected";
+                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
                     } else {
                         nudgeOutcome = "skipped";
                     }
@@ -649,7 +682,7 @@ export async function prepareGoogle(
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

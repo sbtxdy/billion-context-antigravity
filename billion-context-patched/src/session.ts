@@ -409,6 +409,8 @@ export type Session = {
             systemNotes?: string[];
             dropReasoning?: (msgs: CoreMessage[]) => CoreMessage[];
             attachedTailMessages?: CoreMessage[];
+            sanctionedLatchedTexts?: string[];
+            pendingNudgeLatch?: { anchorId: string; text: string };
         };
     };
     id: string;

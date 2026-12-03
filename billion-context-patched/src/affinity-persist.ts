@@ -65,6 +65,18 @@ function affinityFile(): string {
 let timer: NodeJS.Timeout | null = null;
 let writing = false;
 let pendingSince: number | null = null;
+/** Last persisted `(depth, tailHash)` per session known to this process
+ *  (from boot hydration or our own prior write). Lets `mergeWithDisk` tell
+ *  our own single-instance same-depth refresh apart from a true cross-instance
+ *  fork (#1724). */
+const lastKnownDiskBySession = new Map<string, { depth: number; tailHash: string }>();
+
+function recordKnownDiskEntries(entries: readonly AffinitySnapshotEntry[]): void {
+    lastKnownDiskBySession.clear();
+    for (const e of entries) {
+        lastKnownDiskBySession.set(e.sessionId, { depth: e.depth, tailHash: e.tailHash });
+    }
+}
 
 /** Entries another process left on disk since we hydrated; null on read failure
  *  (the caller then writes its own snapshot unchanged). */
@@ -97,6 +109,7 @@ function readDiskEntries(): AffinitySnapshotEntry[] | null {
 function mergeWithDisk(
     mine: AffinitySnapshotEntry[],
     disk: AffinitySnapshotEntry[],
+    knownDisk?: ReadonlyMap<string, { depth: number; tailHash: string }>,
 ): { entries: AffinitySnapshotEntry[]; forks: number } {
     const byId = new Map<string, AffinitySnapshotEntry>();
     for (const e of disk) byId.set(e.sessionId, e);
@@ -107,7 +120,11 @@ function mergeWithDisk(
             byId.set(m.sessionId, m);
             continue;
         }
-        if (m.depth === d.depth && m.tailHash !== d.tailHash) forks++;
+        if (m.depth === d.depth && m.tailHash !== d.tailHash) {
+            const prev = knownDisk?.get(m.sessionId);
+            const isOwnPrevWrite = prev !== undefined && prev.depth === d.depth && prev.tailHash === d.tailHash;
+            if (!isOwnPrevWrite) forks++;
+        }
         byId.set(m.sessionId, m.depth > d.depth || (m.depth === d.depth && m.lastSeen >= d.lastSeen) ? m : d);
     }
     return { entries: [...byId.values()], forks };
@@ -130,7 +147,7 @@ function writeSnapshotLegacy(): void {
         const file = affinityFile();
         const mine = prefixAffinity.exportSnapshot();
         const disk = readDiskEntries();
-        const merged = disk === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, disk);
+        const merged = disk === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, disk, lastKnownDiskBySession);
         const entries = normalizeForWrite(merged.entries);
         const snapshot = { version: 1, entries };
         const tmp = `${file}.tmp`;
@@ -145,6 +162,7 @@ function writeSnapshotLegacy(): void {
             fs.closeSync(fd);
         }
         fs.renameSync(tmp, file);
+        recordKnownDiskEntries(entries);
         if (disk !== null) {
             const mineIds = new Set(mine.map((e) => e.sessionId));
             const preserved = entries.filter((e) => !mineIds.has(e.sessionId)).length;
@@ -174,9 +192,10 @@ function persistUnifiedNow(): Promise<void> {
         // untouched and let the outer handler select the legacy fallback.
         const live = parseStoreDoc(await store.getKvAsync(AFF_NS, AFF_KEY));
         const mine = prefixAffinity.exportSnapshot();
-        const merged = live === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, live);
+        const merged = live === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, live, lastKnownDiskBySession);
         const entries = normalizeForWrite(merged.entries);
         await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries });
+        recordKnownDiskEntries(entries);
         if (merged.forks > 0) {
             log("info", `[prefix-affinity] unified write resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
         }
@@ -216,8 +235,12 @@ export async function hydrateAffinityUnified(): Promise<void> {
         // read-only hydration source; eg persistence is memory-only below.
         const kvIds = new Set(kvEntries.map((e) => e.sessionId));
         if (!hadRow || fileEntries.some((e) => !kvIds.has(e.sessionId))) {
-            await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries: normalizeForWrite(merged.entries) });
+            const written = normalizeForWrite(merged.entries);
+            await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries: written });
+            recordKnownDiskEntries(written);
             if (!hadRow && merged.entries.length > 0) log("info", `[prefix-affinity] migrated ${merged.entries.length} chain(s) from the legacy JSON file into unified storage`);
+        } else {
+            recordKnownDiskEntries(kvEntries);
         }
         kvReady = true;
     } catch (err) {
@@ -232,6 +255,7 @@ export function _resetAffinityPersistForTest(): void {
     kvWarned = false;
     writing = false;
     pendingSince = null;
+    lastKnownDiskBySession.clear();
     if (timer) clearTimeout(timer);
     timer = null;
 }
@@ -286,6 +310,8 @@ export function hydratePrefixAffinity(): void {
         if (!fs.existsSync(file)) return;
         const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
         const imported = prefixAffinity.importSnapshot(parsed.entries);
+        const diskEntries = parseStoreDoc(parsed);
+        if (diskEntries) recordKnownDiskEntries(diskEntries);
         if (imported > 0) log("info", `[prefix-affinity] hydrated ${imported} chain(s) from ${path.basename(file)} — anonymous sessions reattach across restarts`);
     } catch (e) {
         log("warn", `[prefix-affinity] hydrate failed (${e instanceof Error ? e.message : String(e)}); starting with empty affinity`);
