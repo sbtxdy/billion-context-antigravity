@@ -9,6 +9,7 @@ import {
     defaultCountTokens,
     detectErrorToolResult,
     extractCommand,
+    ABSORBED_SUMMARY_PREFIX,
     isStoredPlaceholderText,
     matchToolPattern,
     normalizeHead,
@@ -1103,6 +1104,7 @@ function buildArchivedToolFoldCandidate(params: {
 function isArchivableToolResultText(text: string): boolean {
     if (text.length === 0) return false;
     if (text.startsWith("[acp-pruned:")) return false;
+    if (text.startsWith(ABSORBED_SUMMARY_PREFIX)) return false;
     if (isStoredPlaceholderText(text)) return false;
     return true;
 }
@@ -1190,8 +1192,12 @@ function scanBatchPruneCandidates(
             if (!READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) continue;
             const result = resultByCall.get(call);
             if (!result || result.isError) continue;
-            // A previously pruned stub carries no file content and must not supersede another read.
-            if (committedIds?.has(result.message.id) || result.text.startsWith("[acp-pruned:")) continue;
+            // A previously pruned stub or absorbed summary carries no verbatim file content and must not supersede or be pruned as a duplicate read.
+            if (
+                committedIds?.has(result.message.id) ||
+                result.text.startsWith("[acp-pruned:") ||
+                result.text.startsWith(ABSORBED_SUMMARY_PREFIX)
+            ) continue;
             const pathInfo = extractPathArg(call.args);
             if (!pathInfo) continue;
             const range = extractLineRange(call.args);
@@ -1726,7 +1732,11 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
 
     for (let i = 0; i < messages.length; i++) {
         const m = messages[i]!;
-        if (m.id && hasOwn(ledger.committed, m.id)) {
+        if (
+            m.id &&
+            hasOwn(ledger.committed, m.id) &&
+            !(typeof m.text === "string" && m.text.startsWith(ABSORBED_SUMMARY_PREFIX))
+        ) {
             let entry = ledger.committed[m.id]!;
             if (
                 (entry.kind === "idle-tool-fold" || entry.kind === "emergency-snip") &&

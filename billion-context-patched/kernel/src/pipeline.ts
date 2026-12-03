@@ -12,6 +12,9 @@ export interface PipelineContext {
   /** Per-session CCR content store for this turn (ccr-store node updates it
    *  via effects.ccr; processTurn echoes it back in the result). */
   readonly contentStore: import("./content-store.js").MessageContentStore;
+  /** Host-selected absorb rendering mode ("drop-pair" for plugin lanes vs
+   *  "inline-summary" for proxy lanes where the client never persists absorb calls). */
+  readonly absorbViewMode?: import("./types.js").AbsorbViewMode;
 }
 
 export interface NodeEffects {

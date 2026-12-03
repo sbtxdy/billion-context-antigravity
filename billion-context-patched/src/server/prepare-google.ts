@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
-import { renderNudgeText, viableRanges } from "acp-kernel";
+import { ABSORB_PROMPT_MARKER, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
@@ -108,6 +108,7 @@ export async function prepareGoogle(
     let attachedRetrievalNoteIds: string[] | undefined;
     const sanctionedTailTexts: string[] = [];
     const sanctionedLatchedTexts: string[] = [];
+    const sanctionedRewrittenIds: string[] = [];
     const attachedTailMessages: BiliMessage[] = [];
     let pendingNudgeLatch: PendingNudgeLatch | undefined;
     let googleOutboundSystem: string | undefined;
@@ -259,7 +260,8 @@ export async function prepareGoogle(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        const absorbViewMode = pluginMode ? "drop-pair" : "inline-summary";
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session), absorbViewMode });
         session.state = turn.state;
         if (preTurnRewriteHandled) gcRedundantRefFloor(session);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
@@ -286,7 +288,22 @@ export async function prepareGoogle(
         storeEffectiveAbsorb(session, loopConfig);
         storeEffectiveBlockOps(session, loopConfig);
         storeEffectiveRules(session, config);
-        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
+        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount, absorbViewMode);
+        if (absorbActive || (session.state.viewLatches !== undefined && Object.keys(session.state.viewLatches).length > 0)) {
+            const inboundTextById = new Map<string, string>();
+            for (const m of renderMsgs) {
+                if (m.contentType === "tool-result") inboundTextById.set(m.id, m.text ?? "");
+            }
+            for (const m of turn.messages) {
+                if (
+                    m.contentType === "tool-result" &&
+                    (m.text ?? "").includes(ABSORB_PROMPT_MARKER) &&
+                    !(inboundTextById.get(m.id) ?? "").includes(ABSORB_PROMPT_MARKER)
+                ) {
+                    sanctionedRewrittenIds.push(m.id);
+                }
+            }
+        }
         // #3204: also drop DEAD-ref-bracketing spans at this single point so
         // every downstream consumer (decision prompt + directive, prose nudge,
         // emergency override, preflight length gates) sees only spans the
@@ -682,7 +699,7 @@ export async function prepareGoogle(
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
@@ -702,7 +719,7 @@ export function prepareGoogleCountTokens(
         const { msgs } = googleToCore(parsed);
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session), absorbViewMode: "inline-summary" });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
         log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);

@@ -1,4 +1,4 @@
-import { isStoredPlaceholderText } from "acp-kernel";
+import { ABSORBED_SUMMARY_PREFIX, isStoredPlaceholderText } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { redactSecretsInText } from "./secret-redact.js";
 
@@ -443,9 +443,20 @@ function parseGooglePatch(stored: string): GoogleResponsePatch | undefined {
     return undefined;
 }
 
+const ABSORB_PROMPT_TAIL_ANCHOR = "\n\n[ACP absorb] This tool result (";
+
+function splitTrailingAbsorbPrompt(text: string | undefined): { base: string; tail: string } {
+    if (typeof text !== "string" || text.length === 0) return { base: "", tail: "" };
+    const idx = text.lastIndexOf(ABSORB_PROMPT_TAIL_ANCHOR);
+    if (idx === -1) return { base: text, tail: "" };
+    return { base: text.slice(0, idx), tail: text.slice(idx) };
+}
+
 function applyGooglePatchToMessage<T extends BiliMessage>(m: T, patch: GoogleResponsePatch): T {
+    const { tail: absorbTail } = splitTrailingAbsorbPrompt(readMessageText(m));
+    const replayedText = absorbTail ? `${patch.text}${absorbTail}` : patch.text;
     if (!Array.isArray(m.rawGoogleParts)) {
-        return withUpdatedText(m, patch.text);
+        return withUpdatedText(m, replayedText);
     }
     const nextParts = m.rawGoogleParts.map((raw, idx) => {
         const fieldMap = patch.parts[String(idx)];
@@ -471,7 +482,7 @@ function applyGooglePatchToMessage<T extends BiliMessage>(m: T, patch: GoogleRes
         };
         return nextPart;
     });
-    return withUpdatedText(m, patch.text, { rawGoogleParts: nextParts });
+    return withUpdatedText(m, replayedText, { rawGoogleParts: nextParts });
 }
 
 function cleanGoogleToolMessage<T extends BiliMessage>(
@@ -530,9 +541,10 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
 
     if (changedFieldCount === 0) return undefined;
 
+    const { base: baseText, tail: absorbTail } = splitTrailingAbsorbPrompt(readMessageText(m));
     const nextText = projectGoogleResponseText(
         nextParts,
-        readMessageText(m),
+        baseText,
         changedFieldCount === 1 ? singleOrig : undefined,
         changedFieldCount === 1 ? singleCleaned : undefined,
     );
@@ -542,7 +554,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
         text: nextText,
     };
     return {
-        message: withUpdatedText(m, nextText, { rawGoogleParts: nextParts }),
+        message: withUpdatedText(m, absorbTail ? `${nextText}${absorbTail}` : nextText, { rawGoogleParts: nextParts }),
         storedValue: JSON.stringify(patch),
         savedChars: totalSaved,
         redactedCount: totalRedacted,
@@ -623,9 +635,13 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         const m = messages[i]!;
         const id = m.id;
 
-        // 0. Never overwrite a CCR stored placeholder with raw or cleaned bytes
-        // (googleToCore keeps rawGoogleParts carrying the original response).
-        if (typeof m.text === "string" && isStoredPlaceholderText(m.text)) {
+        // 0. Never overwrite a CCR stored placeholder or in-place absorbed
+        // summary with raw or stale cleaned bytes (googleToCore keeps
+        // rawGoogleParts carrying the original response).
+        if (
+            typeof m.text === "string" &&
+            (isStoredPlaceholderText(m.text) || m.text.startsWith(ABSORBED_SUMMARY_PREFIX))
+        ) {
             if (typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
                 seenSet.add(id);
                 nextLedger.seenIds.push(id);
@@ -638,9 +654,12 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         if (typeof id === "string" && id.length > 0 && hasOwn(nextLedger.cleanedById, id)) {
             const stored = nextLedger.cleanedById[id]!;
             const googlePatch = hasGoogleFunctionResponse(m) ? parseGooglePatch(stored) : undefined;
-            out[i] = googlePatch
-                ? applyGooglePatchToMessage(m, googlePatch)
-                : applyPlainStringToMessage(m, stored);
+            if (googlePatch) {
+                out[i] = applyGooglePatchToMessage(m, googlePatch);
+            } else {
+                const { tail: absorbTail } = splitTrailingAbsorbPrompt(readMessageText(m));
+                out[i] = applyPlainStringToMessage(m, absorbTail ? `${stored}${absorbTail}` : stored);
+            }
             replayedCount++;
             continue;
         }
@@ -696,12 +715,13 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
 
         const rawText = readMessageText(m);
         if (typeof rawText === "string") {
-            const res = cleanToolOutputText(rawText, cfg, { noiseClean });
+            const { base: baseText, tail: absorbTail } = splitTrailingAbsorbPrompt(rawText);
+            const res = cleanToolOutputText(baseText, cfg, { noiseClean });
             if (res.changed) {
                 if (typeof id === "string" && id.length > 0) {
                     nextLedger.cleanedById[id] = res.text;
                 }
-                out[i] = applyPlainStringToMessage(m, res.text);
+                out[i] = applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text);
                 cleanedCount++;
                 savedChars += res.savedChars;
                 redactedCount += res.redactedCount ?? 0;

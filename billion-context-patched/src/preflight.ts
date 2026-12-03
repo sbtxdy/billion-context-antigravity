@@ -1765,6 +1765,7 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
         tokenCount,
         renderTags: "text-only",
         contentStore: contentStoreOf(deps.session),
+        absorbViewMode: "inline-summary",
     });
     let boundary = -1;
     for (const r of probe.nudge?.compressibleRanges ?? []) {
@@ -2183,11 +2184,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             const turn = deps.core.processTurn({
                 messages, state: deps.session.state, config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
                 tokenCount: currentTokens, renderTags: "text-only", contentStore: contentStoreOf(deps.session),
+                absorbViewMode: "inline-summary",
             });
             measuredNudge = turn.nudge;
             deps.session.state = turn.state;
             adoptContentStore(deps.session, turn.contentStore);
-            const view = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens);
+            const view = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens, "inline-summary");
             refreshImages(view);
             const est = applyEstimateCalibration(estimateCoreMessages(view) + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve;
             result.payloadEstimate = est;
@@ -2407,12 +2409,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             tokenCount: currentTokens,
             renderTags: "text-only",
             contentStore: contentStoreOf(deps.session),
+            absorbViewMode: "inline-summary",
         });
         deps.session.state = turn.state;
         adoptContentStore(deps.session, turn.contentStore);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
         // same reduced payload prepare* will actually forward.
-        turn.messages = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens);
+        turn.messages = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens, "inline-summary");
         // Floor on the session's measured input baseline: the upstream's
         // input_tokens also covers the system prompt + tool definitions, which
         // are not in turn.messages, so the direct estimate can undershoot.
@@ -2587,6 +2590,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         tokenCount: currentTokens,
                         renderTags: "text-only",
                         contentStore: contentStoreOf(deps.session),
+                        absorbViewMode: "inline-summary",
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
                     const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));

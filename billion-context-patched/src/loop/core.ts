@@ -1,5 +1,6 @@
 import {
     hideConsumedCompressCalls,
+    type AbsorbViewMode,
     type CompressionCore,
     type Config,
     type CoreMessage,
@@ -11,7 +12,7 @@ import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
-import { maybeJudgeContinuity } from "../invariant-judge.js";
+import { activeAbsorbedToolCallIds, maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
@@ -242,6 +243,7 @@ export interface LoopCtx {
     messages: CoreMessage[];
     /** View handed to applyCompression (see RewriteCtx.compressMessages). */
     compressMessages?: CoreMessage[];
+    absorbViewMode?: AbsorbViewMode;
     session: Session;
     reply?: HandoffReply;
     log: (msg: string) => void;
@@ -508,7 +510,7 @@ export function executeProxyTool(
     }
     const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
     if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
-        return executeAbsorb(args, callId, absorb, ctx);
+        return executeAbsorb(args, callId, absorb, { ...ctx, viewMode: ctx.absorbViewMode ?? "inline-summary" });
     }
     if (effectiveRulesEnabled(ctx.session, ctx.config) && toolName === RULE_TOOL_NAME) {
         return executeRule(args, ctx);
@@ -700,7 +702,7 @@ export async function* runCompressLoop(
         // previous body are its entry-side ownership; the ones proven for this
         // body ride its slot to the next round.
         const ownedSeparatorCores = forensicsBodyStr !== null
-            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores)
+            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state))
             : undefined;
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;

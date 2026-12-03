@@ -51,8 +51,14 @@ function latchKeyEqual(
  *  instead of waiting for a fold. tokenCount is deliberately NOT included
  *  (pressure fluctuation is what the latch exists to gate). */
 export function viewLatchConfigDigest(ctx: PipelineContext): string {
+  const absorbViewMode =
+    ctx.absorbViewMode ?? ctx.config.absorb?.viewMode ?? "drop-pair";
   return JSON.stringify({
     absorb: resolveAbsorbConfig(ctx.config),
+    // Include viewMode only when non-default so existing drop-pair digests stay
+    // byte-identical while switching to proxy inline-summary releases stale
+    // legacy { hidden: true } latches cleanly.
+    ...(absorbViewMode !== "drop-pair" ? { absorbViewMode } : {}),
     // CCR rides the same boundary: a session that disarms CCR must never
     // keep projecting latched [acp-stored] placeholders — the retrieve
     // channel they advertise would be gone (dangling placeholder = silent

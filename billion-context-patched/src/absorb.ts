@@ -8,11 +8,14 @@ import {
     parseAbsorbInput,
     type AbsorbConfig,
     type AbsorbOutcome,
+    type AbsorbViewMode,
     type CompressionState,
     type Config,
     type CoreMessage,
 } from "acp-kernel";
 import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
+import type { ResolvedKernelConfig } from "./compress-settings.js";
+import { redactSecretsInText } from "./secret-redact.js";
 import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { effectiveRulesEnabled } from "./rules-feature.js";
 import { ccrEnabled, retrieveToolName } from "./store.js";
@@ -70,8 +73,14 @@ export function isProxyToolFor(name: string, session: Session | undefined, confi
 // config.absorb.enabled (processTurn already injects markers from the same
 // config — the append here is an idempotent safety net). Returns a new array
 // that shares message refs with the input.
-export function applyAbsorbView(messages: CoreMessage[], state: CompressionState, config: Config, tokenCount: number): CoreMessage[] {
-    const hidden = hideAbsorbedMessages(messages, state);
+export function applyAbsorbView(
+    messages: CoreMessage[],
+    state: CompressionState,
+    config: Config,
+    tokenCount: number,
+    viewMode?: AbsorbViewMode,
+): CoreMessage[] {
+    const hidden = hideAbsorbedMessages(messages, state, viewMode ?? config.absorb?.viewMode ?? "drop-pair");
     const prompted = appendAbsorbPrompts(hidden, state, config, tokenCount, defaultCountTokens);
     return prompted.messages;
 }
@@ -81,6 +90,7 @@ type AbsorbExecCtx = {
     messages: CoreMessage[];
     session: Session;
     log?: (msg: string) => void;
+    viewMode?: AbsorbViewMode;
 };
 
 // Execute one absorb call against the session (streaming loop, JSON rewrite
@@ -94,15 +104,21 @@ export function executeAbsorb(args: unknown, callId: string | undefined, absorb:
         return toolFail('[absorb FAILED: invalid input — expected { ref: "mNNNNN", summary: "..." }]');
     }
     const before = ctx.session.state.absorbed?.length ?? 0;
+    const resolvedCfg = ctx.config as ResolvedKernelConfig;
+    const shouldRedact =
+        resolvedCfg.compressAudit?.redactSecrets === true ||
+        resolvedCfg.ingestClean?.redactSecrets === true;
+    const sanitizedSummary = shouldRedact ? redactSecretsInText(parsed.summary).text : parsed.summary;
     let outcome: AbsorbOutcome;
     try {
         outcome = applyAbsorb({
             ref: parsed.ref,
-            summary: parsed.summary,
+            summary: sanitizedSummary,
             absorbCallId: parsed.absorbCallId,
             messages: ctx.messages,
             state: ctx.session.state,
             config: { ...ctx.config, absorb },
+            ...(ctx.viewMode ? { viewMode: ctx.viewMode } : {}),
         });
     } catch (err) {
         log(`[acp-absorb] error: ${String(err)}`);

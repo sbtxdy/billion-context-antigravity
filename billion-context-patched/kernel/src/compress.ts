@@ -165,6 +165,9 @@ export interface ProcessTurnInput {
   /** Per-session CCR content store (pass result.contentStore back here).
    *  Omit for pre-CCR sessions — an empty store is used. */
   contentStore?: MessageContentStore;
+  /** Host-selected absorb rendering mode ("drop-pair" for plugin lanes vs
+   *  "inline-summary" for proxy lanes where the client never persists absorb calls). */
+  absorbViewMode?: import("./types.js").AbsorbViewMode;
   /** #3236: the EXACT message array class applyCompression will run on for
    * this lane. Hosts whose render view (`messages`) differs from the fold
    * view (pruned separators, host-side compaction tails) pass the unpruned
@@ -1070,6 +1073,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       tokenCountSource: input.tokenCountSource,
       countTokens,
       contentStore,
+      absorbViewMode: input.absorbViewMode,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1417,8 +1421,9 @@ const pruneNode: PipelineNode = {
 const absorbHideNode: PipelineNode = {
   name: "absorb-hide",
   enabled: (io) => (io.state.absorbed?.length ?? 0) > 0,
-  run(io) {
-    return { ...io, messages: hideAbsorbedMessages(io.messages, io.state) };
+  run(io, ctx) {
+    const viewMode = ctx.absorbViewMode ?? ctx.config.absorb?.viewMode ?? "drop-pair";
+    return { ...io, messages: hideAbsorbedMessages(io.messages, io.state, viewMode) };
   },
 };
 

@@ -249,10 +249,14 @@ export type {
 } from "./ccr-preview.js";
 export {
   ABSORB_PROMPT_MARKER,
+  ABSORBED_SUMMARY_PREFIX,
   DEFAULT_ABSORB_CONFIG,
   resolveAbsorbConfig,
   buildAbsorbPrompt,
   buildAbsorbSystemPrompt,
+  estimateMessageMediaTokens,
+  estimateAbsorbTargetTokens,
+  formatAbsorbedSummary,
   isAbsorbCandidate,
   hideAbsorbedMessages,
   appendAbsorbPrompts,

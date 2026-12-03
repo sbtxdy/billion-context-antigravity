@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type AbsorbViewMode, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, liveCompressionRanges } from "./acp-status.js";
 import { prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -47,6 +47,7 @@ export type RewriteCtx = {
      *  lanes pin their round's own processTurn offer (#4227); a lane without
      *  one falls back to the live recompute below. */
     lastNudge?: NudgeDecision;
+    absorbViewMode?: AbsorbViewMode;
 };
 
 
@@ -706,6 +707,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
                 contentStore: contentStoreOf(ctx.session),
                 // #3236: screen advertised tail ranges on the apply class.
                 applyView: ctx.compressMessages,
+                ...(ctx.absorbViewMode ? { absorbViewMode: ctx.absorbViewMode } : {}),
             });
             nudge = turn.nudge;
         } catch {
@@ -769,6 +771,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
             tokenCount: statusInputBaseline(ctx.session),
             contentStore: contentStoreOf(ctx.session),
             applyView: ctx.compressMessages,
+            ...(ctx.absorbViewMode ? { absorbViewMode: ctx.absorbViewMode } : {}),
             actionableSpans: remaining,
         });
         const runs = audit.runs;

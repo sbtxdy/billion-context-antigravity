@@ -5,12 +5,17 @@ import {
   appendAbsorbPrompts,
   buildAbsorbPrompt,
   buildAbsorbSystemPrompt,
+  estimateAbsorbTargetTokens,
+  estimateMessageMediaTokens,
+  formatAbsorbedSummary,
   hideAbsorbedMessages,
   isAbsorbCandidate,
   parseAbsorbInput,
   DEFAULT_ABSORB_CONFIG,
   ABSORB_PROMPT_MARKER,
+  ABSORBED_SUMMARY_PREFIX,
 } from "../src/absorb.js";
+import { hasMediaPayload } from "../src/protected.js";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
@@ -554,4 +559,284 @@ test("kernel ships mediaOnly neutral; the media-scoped default is host policy", 
   // absorb onto kernel AbsorbConfig").
   assert.equal(defaultConfig(100000).absorb?.mediaOnly, undefined);
   assert.equal(DEFAULT_ABSORB_CONFIG.mediaOnly, undefined);
+});
+
+test("AC-2: hideAbsorbedMessages(inline-summary) keeps tool-call intact, retains summary in place, and strips Google/image media sidecars idempotently", () => {
+  const googleMediaMsg = Object.assign(
+    smallResult("r-img", "call_img", "read_file"),
+    {
+      text: "Created At: 2026-12-03\nShowing image preview-inline-light.png",
+      imageBase64: "A".repeat(4000),
+      imageMediaType: "image/png",
+      rawGoogleParts: [
+        {
+          functionResponse: {
+            id: "call_img",
+            name: "read_file",
+            response: {
+              output: "Created At: 2026-12-03\nShowing image preview-inline-light.png",
+            },
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "image/png",
+                  data: "A".repeat(4000),
+                },
+              },
+            ],
+          },
+          thoughtSignature: "sig_resp_keep",
+        },
+      ],
+    },
+  );
+  const messages: CoreMessage[] = [
+    { id: "u1", role: "user", contentType: "text", text: "audit the card preview" },
+    toolCall("c-img", "call_img", "read_file"),
+    googleMediaMsg,
+    toolCall("c-txt", "call_txt", "read_file"),
+    smallResult("r-txt", "call_txt", "read_file"),
+  ];
+  const state = stateWithRefs(messages);
+  const ref = refForRaw(state.messageRefs, "r-img")!;
+  const cfg = defaultConfig(200000, {
+    absorb: absorbConfig({ mediaOnly: true, viewMode: "inline-summary" }),
+  });
+
+  const outcome = applyAbsorb({
+    ref,
+    summary: "Light card has green+blue competing buttons and 12px outer radius.",
+    absorbCallId: "abs_1",
+    messages,
+    state,
+    config: cfg,
+    viewMode: "inline-summary",
+  });
+  assert.ok(outcome.ok, outcome.resultText);
+
+  const visible = hideAbsorbedMessages(messages, outcome.state, "inline-summary");
+  assert.deepEqual(
+    visible.map((m) => m.id),
+    ["u1", "c-img", "r-img", "c-txt", "r-txt"],
+    "inline-summary keeps tool-call and tool-result positions intact (no dropped sibling call)",
+  );
+
+  const replaced = visible.find((m) => m.id === "r-img")! as CoreMessage & {
+    imageBase64?: unknown;
+    rawGoogleParts?: Array<{
+      thoughtSignature?: string;
+      functionResponse?: { id?: string; name?: string; response?: { output?: string }; parts?: unknown[] };
+    }>;
+  };
+  const expectedText = formatAbsorbedSummary(
+    "Light card has green+blue competing buttons and 12px outer radius.",
+    ref,
+  );
+  assert.equal(replaced.text, expectedText);
+  assert.ok(replaced.text!.startsWith(ABSORBED_SUMMARY_PREFIX));
+  assert.equal(hasMediaPayload(replaced), false, "all inline media must be stripped");
+  assert.equal(replaced.imageBase64, undefined);
+  assert.equal(replaced.rawGoogleParts?.length, 1);
+  assert.equal(replaced.rawGoogleParts![0]!.thoughtSignature, "sig_resp_keep");
+  assert.equal(replaced.rawGoogleParts![0]!.functionResponse?.id, "call_img");
+  assert.equal(replaced.rawGoogleParts![0]!.functionResponse?.name, "read_file");
+  assert.equal(replaced.rawGoogleParts![0]!.functionResponse?.response?.output, expectedText);
+  assert.equal(replaced.rawGoogleParts![0]!.functionResponse?.parts, undefined);
+
+  // Strict idempotency on second pass (returns exact same reference)
+  const secondPass = hideAbsorbedMessages(visible, outcome.state, "inline-summary");
+  assert.equal(secondPass, visible);
+});
+
+test("AC-2: processTurn with absorbViewMode=inline-summary retains summary across turns, survives disable, and releases legacy hidden viewLatches", () => {
+  const core = createCore({ countTokens });
+  const cfgOn = defaultConfig(200000, { absorb: absorbConfig({ mediaOnly: true }) });
+  const cfgOff = defaultConfig(200000, { absorb: absorbConfig({ enabled: false, mediaOnly: true }) });
+
+  const makeInbound = (): CoreMessage[] => [
+    { id: "u1", role: "user", contentType: "text", text: "inspect preview" },
+    toolCall("c1", "call1", "read_file"),
+    Object.assign(smallResult("r1", "call1", "read_file"), {
+      text: "Showing preview.png",
+      rawGoogleParts: [
+        {
+          functionResponse: {
+            id: "call1",
+            name: "read_file",
+            response: { output: "Showing preview.png" },
+            parts: [{ inlineData: { mimeType: "image/png", data: "B".repeat(20_000) } }],
+          },
+        },
+      ],
+    }),
+  ];
+
+  let state = createInitialState();
+  const t1 = core.processTurn({
+    messages: makeInbound(),
+    state,
+    config: cfgOn,
+    tokenCount: 5000,
+    absorbViewMode: "inline-summary",
+  });
+  state = t1.state;
+  const r1Prompted = t1.messages.find((m) => m.id === "r1")!;
+  assert.ok(r1Prompted.text!.includes(ABSORB_PROMPT_MARKER));
+  const ref = refForRaw(state.messageRefs, "r1")!;
+
+  // Model executes absorb in proxy loop (client will NOT persist absorb tool-call).
+  const absorbed = applyAbsorb({
+    ref,
+    summary: "Sidebar uses #1e293b slate instead of neutral black.",
+    messages: t1.messages,
+    state,
+    config: cfgOn,
+    viewMode: "inline-summary",
+  });
+  assert.ok(absorbed.ok, absorbed.resultText);
+  state = absorbed.state;
+
+  // Turn 2: client resends raw inbound history (no absorb call). Summary MUST survive.
+  const t2 = core.processTurn({
+    messages: makeInbound(),
+    state,
+    config: cfgOn,
+    tokenCount: 5200,
+    absorbViewMode: "inline-summary",
+  });
+  state = t2.state;
+  const r1Turn2 = t2.messages.find((m) => m.id === "r1")!;
+  assert.ok(t2.messages.some((m) => m.id === "c1"), "tool-call retained");
+  assert.ok(r1Turn2.text!.includes("Sidebar uses #1e293b slate"), "summary retained across turn");
+  assert.equal(hasMediaPayload(r1Turn2), false, "media stripped on Turn 2");
+  assert.ok(!r1Turn2.text!.includes(ABSORB_PROMPT_MARKER), "no re-prompt on already absorbed result");
+
+  // Turn 3: user disables absorb.enabled; previously absorbed summary MUST still survive.
+  const t3 = core.processTurn({
+    messages: makeInbound(),
+    state,
+    config: cfgOff,
+    tokenCount: 5200,
+    absorbViewMode: "inline-summary",
+  });
+  const r1Turn3 = t3.messages.find((m) => m.id === "r1")!;
+  assert.equal(r1Turn3.text, r1Turn2.text, "byte-identical summary after absorb disabled");
+  assert.equal(hasMediaPayload(r1Turn3), false);
+
+  // Legacy session upgrade: simulate pre-fix state where viewLatches pinned { hidden: true } under old digest.
+  const legacyState: CompressionState = {
+    ...state,
+    viewLatches: {
+      [refForRaw(state.messageRefs, "c1")!]: { text: null, hidden: true },
+      [ref]: { text: null, hidden: true },
+    },
+    viewLatchConfigDigest: JSON.stringify({
+      absorb: cfgOn.absorb,
+      ccr: defaultConfig(200000).ccr,
+      filters: { enabled: false, filters: null },
+    }),
+  };
+  const upgraded = core.processTurn({
+    messages: makeInbound(),
+    state: legacyState,
+    config: cfgOn,
+    tokenCount: 5200,
+    absorbViewMode: "inline-summary",
+  });
+  assert.ok(upgraded.messages.some((m) => m.id === "c1"), "legacy hidden call latch released on upgrade");
+  assert.ok(
+    upgraded.messages.find((m) => m.id === "r1")!.text!.includes("Sidebar uses #1e293b slate"),
+    "legacy hidden result surfaces retained summary on upgrade",
+  );
+});
+
+test("AC-3: media-bearing tool result estimates bounded media tokens, avoids false distill-harder warning, and still warns on bloated summary", () => {
+  const pngBase64 = "C".repeat(260_000); // ~195 KB decoded PNG screenshot
+  const imgMsg = Object.assign(smallResult("r-png", "call_png", "read_file"), {
+    text: "Created At: 2026-12-03T14:24:02+08:00\nCompleted At: 2026-12-03T14:24:03+08:00\nShowing image preview-inline-light.png (195 KB)",
+    rawGoogleParts: [
+      {
+        functionResponse: {
+          id: "call_png",
+          name: "read_file",
+          response: { output: "Showing image" },
+          parts: [{ inlineData: { mimeType: "image/png", data: pngBase64 } }],
+        },
+      },
+    ],
+  });
+  const mediaTok = estimateMessageMediaTokens(imgMsg);
+  assert.ok(mediaTok >= 1024 && mediaTok <= 2805, `media estimate (${mediaTok}) must be bounded in [1024, 2805]`);
+
+  const messages: CoreMessage[] = [
+    toolCall("c-png", "call_png", "read_file"),
+    imgMsg,
+  ];
+  const state = stateWithRefs(messages);
+  const cfg = defaultConfig(200000, { absorb: absorbConfig({ mediaOnly: true }) });
+
+  const prompted = appendAbsorbPrompts(messages, state, cfg, 5000, countTokens);
+  const promptedMsg = prompted.messages.find((m) => m.id === "r-png")!;
+  assert.ok(promptedMsg.text!.includes("K tokens"), `prompt should advertise realistic K-token media size: ${promptedMsg.text}`);
+
+  // Stripping the appended [ACP absorb] tail ensures target token count matches original content + media
+  assert.equal(
+    estimateAbsorbTargetTokens(promptedMsg, countTokens),
+    estimateAbsorbTargetTokens(imgMsg, countTokens),
+  );
+
+  // Concise ~180-token visual summary MUST NOT trigger false "distill harder" warning
+  const conciseSummary = "Visual audit of light inline card: ".padEnd(720, "detail ");
+  const okRes = applyAbsorb({
+    ref: refForRaw(state.messageRefs, "r-png")!,
+    summary: conciseSummary,
+    messages: prompted.messages,
+    state,
+    config: cfg,
+    countTokens,
+    viewMode: "inline-summary",
+  });
+  assert.ok(okRes.ok, okRes.resultText);
+  assert.ok(!okRes.resultText.includes("distill harder"), `must not falsely warn on concise image summary: ${okRes.resultText}`);
+  const rec = okRes.state.absorbed![0]!;
+  assert.equal(
+    rec.tokensReclaimed,
+    estimateAbsorbTargetTokens(imgMsg, countTokens) - countTokens(conciseSummary),
+    "inline-summary credits net tokens reclaimed",
+  );
+
+  // Genuine bloated summary larger than image + text MUST still warn
+  const hugeSummary = "bloat ".repeat(2000);
+  const bloatedRes = applyAbsorb({
+    ref: refForRaw(state.messageRefs, "r-png")!,
+    summary: hugeSummary,
+    messages: prompted.messages,
+    state,
+    config: cfg,
+    countTokens,
+    viewMode: "inline-summary",
+  });
+  assert.ok(bloatedRes.ok);
+  assert.ok(bloatedRes.resultText.includes("distill harder"), "genuinely bloated summary must still warn");
+  assert.equal(bloatedRes.state.absorbed![0]!.tokensReclaimed, 0);
+
+  // Responses function_call_output carrying multiple input_image items in output[] must score every image
+  const respMultiImg: CoreMessage = {
+    id: "r-resp-multi",
+    role: "tool",
+    contentType: "tool-result",
+    toolName: "read_file",
+    toolCallId: "fc_multi",
+    text: "two screenshots",
+    rawResponsesItem: {
+      type: "function_call_output",
+      call_id: "fc_multi",
+      output: [
+        { type: "input_image", image_url: `data:image/png;base64,${"A".repeat(260_000)}` },
+        { type: "input_image", image_url: `data:image/png;base64,${"B".repeat(260_000)}` },
+      ],
+    },
+  } as CoreMessage;
+  const respEst = estimateMessageMediaTokens(respMultiImg);
+  assert.ok(respEst >= 3000, `multi-image Responses output[] must score both images (got ${respEst})`);
 });

@@ -213,6 +213,8 @@ export interface AbsorbRecord {
   createdAt: number;
 }
 
+export type AbsorbViewMode = "drop-pair" | "inline-summary";
+
 export interface AbsorbConfig {
   enabled: boolean;
   /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). */
@@ -225,6 +227,13 @@ export interface AbsorbConfig {
   excludeTools: string[];
   /** #3402: when true, only image-bearing tool results are candidates, and they bypass minToolTokens. */
   mediaOnly?: boolean;
+  /** How absorbed targets render on subsequent turns:
+   *  - "drop-pair" (kernel default / plugin mode): drop original tool-call + tool-result pair
+   *    assuming the host persists the model's absorb tool-call in client history.
+   *  - "inline-summary" (proxy mode): keep original tool-call intact (preserving pairing and
+   *    Gemini thoughtSignature) and replace tool-result in place with the retained summary
+   *    while stripping heavy media/raw sidecars. */
+  viewMode?: AbsorbViewMode;
 }
 
 /** #5765: opt-in switch for the block-lifecycle tools (acp_retire /

@@ -50,7 +50,7 @@
 // Pure: no I/O, no mutation. `judgeInboundOutbound` never throws on well-formed
 // input; the runtime wrapper records events only and never blocks traffic.
 
-import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
+import { ABSORBED_SUMMARY_PREFIX, hasMediaPayload, parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
 import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -161,9 +161,18 @@ interface JudgeOptions {
   // when the exit actually carries fold evidence (anchor or success receipt);
   // zero carriers + missing covered cells is the anomaly that must stay red.
   coveredIds?: ReadonlySet<string>;
-  /** Producer-proven message ids deterministically transformed by ingestClean
-   *  or batchPrune ledgers (role/contentType/toolCallId must still match). */
+  /** Producer-proven message ids deterministically transformed by ingestClean,
+   *  batchPrune, or newly injected [ACP absorb] prompts (role/contentType/
+   *  toolCallId must still match). */
   sanctionedRewrittenIds?: ReadonlySet<string>;
+  /** Producer-proven absorbed result message ids on the main lane: outbound
+   *  replacement must start with ABSORBED_SUMMARY_PREFIX and carry no media. */
+  sanctionedAbsorbedResultIds?: ReadonlySet<string>;
+  /** Producer-proven absorbed toolCallIds for loop-lane Round 1→2 continuity
+   *  where Round 1's [ACP absorb] prompt changed the entry canonical id while
+   *  Round 2 carries the in-place "[ACP absorbed ...]" summary for the same
+   *  toolCallId (and no media payload). */
+  sanctionedAbsorbedToolCallIds?: ReadonlySet<string>;
   /** Producer-proven normalized texts injected at the trailing Google user turn
    *  (nudge / sysNotes / deferred retrievals) so normalizeGoogleUserPartOrder
    *  placing text before functionResponse never false-positives mid-insertion. */
@@ -398,6 +407,8 @@ function stableEqual(
   a: CoreMessage,
   b: CoreMessage,
   sanctionedRewrittenIds?: ReadonlySet<string>,
+  sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
+  sanctionedAbsorbedResultIds?: ReadonlySet<string>,
 ): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
@@ -405,6 +416,27 @@ function stableEqual(
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName) && isSanctionedCompressTwin(a, b)) return true; // #4401/#5866
   if (normText(a) === normText(b)) return true;
+  const explicitIdA = Boolean(a.toolCallId && a.toolCallId !== a.id);
+  const explicitIdB = Boolean(b.toolCallId && b.toolCallId !== b.id);
+  const absorbedByCallId =
+    sanctionedAbsorbedToolCallIds !== undefined &&
+    a.toolCallId !== undefined &&
+    a.toolCallId === b.toolCallId &&
+    sanctionedAbsorbedToolCallIds.has(a.toolCallId);
+  const absorbedByResultId =
+    sanctionedAbsorbedResultIds !== undefined &&
+    sanctionedAbsorbedResultIds.has(a.id) &&
+    (!explicitIdA || !explicitIdB || a.toolCallId === b.toolCallId);
+  if (
+    (absorbedByCallId || absorbedByResultId) &&
+    a.contentType === "tool-result" &&
+    b.contentType === "tool-result" &&
+    (!a.toolName || !b.toolName || a.toolName === b.toolName) &&
+    normText(b).startsWith(ABSORBED_SUMMARY_PREFIX) &&
+    !hasMediaPayload(b)
+  ) {
+    return true;
+  }
   // Producer-proven local transform (ingestClean / batchPrune ledger): the
   // exact inbound id was deterministically cleaned/pruned while preserving
   // role, contentType, and toolName. Note: Gemini functionCalls without wire
@@ -417,8 +449,6 @@ function stableEqual(
     sanctionedRewrittenIds.has(a.id) &&
     (!a.toolName || !b.toolName || a.toolName === b.toolName)
   ) {
-    const explicitIdA = Boolean(a.toolCallId && a.toolCallId !== a.id);
-    const explicitIdB = Boolean(b.toolCallId && b.toolCallId !== b.id);
     if (!explicitIdA || !explicitIdB || a.toolCallId === b.toolCallId) {
       const bNorm = normText(b);
       const bMedia = (b as { imagePart?: boolean; imageBase64?: string }).imagePart === true
@@ -583,6 +613,8 @@ export function judgeInboundOutbound(
   const rts = opts.renderTailStart;
   const renderLane = typeof rts === "number" && Number.isFinite(rts) && rts >= 0;
   const sanctionedRewrittenIds = opts?.sanctionedRewrittenIds;
+  const sanctionedAbsorbedResultIds = opts?.sanctionedAbsorbedResultIds;
+  const sanctionedAbsorbedToolCallIds = opts?.sanctionedAbsorbedToolCallIds;
   const normalizedSanctionedTails =
     opts?.sanctionedTailTexts && opts.sanctionedTailTexts.size > 0
       ? new Set([...opts.sanctionedTailTexts].map(normRawText).filter(Boolean))
@@ -629,7 +661,7 @@ export function judgeInboundOutbound(
     let located = false; // have we matched at least one tail message yet?
     for (let i = rts!; i < entry.length; i++) {
       const e = entry[i];
-      if (isReasoning(e)) continue;
+      if (isReasoning(e) || isRescaleNote(e)) continue;
       if (entryOwnedSep !== undefined && entryOwnedSep.has(i)) {
         const k = located ? matchOwnedEntrySeparator(e, j, exit.length) : -1;
         if (k >= 0) { total++; matched++; j = k + 1; }
@@ -655,7 +687,7 @@ export function judgeInboundOutbound(
         // opaque rewrite that lost producer proof must not hide an UNCHANGED
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
-        if (stableEqual(e, x, sanctionedRewrittenIds)) { found = k; break; }
+        if (stableEqual(e, x, sanctionedRewrittenIds, sanctionedAbsorbedToolCallIds, sanctionedAbsorbedResultIds)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
@@ -683,7 +715,7 @@ export function judgeInboundOutbound(
   } else {
     for (let i = 0; i < entry.length; i++) {
       const e = entry[i];
-      if (isReasoning(e)) continue;
+      if (isReasoning(e) || isRescaleNote(e)) continue;
       if (folded && j >= freezeEnd) { foldStart = i; break; } // remainder is the folded region
       if (entryOwnedSep !== undefined && entryOwnedSep.has(i)) {
         const k = matchOwnedEntrySeparator(e, j, freezeEnd);
@@ -710,7 +742,7 @@ export function judgeInboundOutbound(
         // unchanged client element is fidelity evidence even when producer
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
-        if (stableEqual(e, x, sanctionedRewrittenIds)) { found = k; break; }
+        if (stableEqual(e, x, sanctionedRewrittenIds, sanctionedAbsorbedToolCallIds, sanctionedAbsorbedResultIds)) { found = k; break; }
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;
@@ -834,6 +866,8 @@ interface InvariantJudgeInput {
   coveredIds?: ReadonlySet<string>;
   /** Producer-proven message ids deterministically transformed by ingestClean / batchPrune. */
   sanctionedRewrittenIds?: ReadonlySet<string>;
+  /** Producer-proven absorbed result message ids (strict summary prefix + media-stripped gate). */
+  sanctionedAbsorbedResultIds?: ReadonlySet<string>;
   /** Producer-proven trailing Google user texts (nudge / sysNotes / deferred retrievals). */
   sanctionedTailTexts?: ReadonlySet<string>;
   /** Producer-proven historical latched Google nudge texts replayed from metadata (count-budgeted). */
@@ -854,6 +888,26 @@ export function activeSanctionedRewriteIds(metadata: Record<string, unknown> | u
   addKeys(ingest?.cleanedById);
   const bp = metadata.batchPrune as { committed?: unknown } | undefined;
   addKeys(bp?.committed);
+  return set;
+}
+
+export function activeAbsorbedResultIds(state: CompressionState | null | undefined): Set<string> | undefined {
+  const absorbed = state?.absorbed;
+  if (!absorbed || absorbed.length === 0) return undefined;
+  let set: Set<string> | undefined;
+  for (const rec of absorbed) {
+    if (rec.resultMessageId) (set ??= new Set()).add(rec.resultMessageId);
+  }
+  return set;
+}
+
+export function activeAbsorbedToolCallIds(state: CompressionState | null | undefined): Set<string> | undefined {
+  const absorbed = state?.absorbed;
+  if (!absorbed || absorbed.length === 0) return undefined;
+  let set: Set<string> | undefined;
+  for (const rec of absorbed) {
+    if (rec.toolCallId) (set ??= new Set()).add(rec.toolCallId);
+  }
   return set;
 }
 
@@ -948,6 +1002,7 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
       ...(input.sanctionedRewrittenIds !== undefined ? { sanctionedRewrittenIds: input.sanctionedRewrittenIds } : {}),
+      ...(input.sanctionedAbsorbedResultIds !== undefined ? { sanctionedAbsorbedResultIds: input.sanctionedAbsorbedResultIds } : {}),
       ...(input.sanctionedTailTexts !== undefined ? { sanctionedTailTexts: input.sanctionedTailTexts } : {}),
       ...(input.sanctionedLatchedTexts !== undefined ? { sanctionedLatchedTexts: input.sanctionedLatchedTexts } : {}),
     });
@@ -977,6 +1032,7 @@ export function maybeJudgeContinuity(
   _slots?: readonly unknown[],
   _bodyArr?: readonly unknown[],
   prevSeparatorProvenance?: ReadonlySet<number>,
+  sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
 ): ReadonlySet<number> | undefined {
   if (!armed() || !prev) return undefined;
   try {
@@ -987,6 +1043,7 @@ export function maybeJudgeContinuity(
     if (!entry) return undefined;
     const v = judgeInboundOutbound(entry, exitCores, {
       ...(prevSeparatorProvenance !== undefined && prevSeparatorProvenance.size > 0 ? { entrySeparatorProvenance: prevSeparatorProvenance } : {}),
+      ...(sanctionedAbsorbedToolCallIds !== undefined && sanctionedAbsorbedToolCallIds.size > 0 ? { sanctionedAbsorbedToolCallIds } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
     return undefined;

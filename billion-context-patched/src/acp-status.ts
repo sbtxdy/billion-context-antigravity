@@ -4,6 +4,7 @@ import {
     defaultCountTokens,
     formatRanges,
     viableRanges,
+    type AbsorbViewMode,
     type CompressionCore,
     type Config,
     type CoreMessage,
@@ -39,6 +40,7 @@ interface AcpStatusCtx {
     // LoopCtx/RewriteCtx both carry it structurally; undefined when the lane
     // has no split view (messages IS the apply class).
     compressMessages?: CoreMessage[];
+    absorbViewMode?: AbsorbViewMode;
 }
 
 // #3192: the submit gate rejects any range that still cites a ref recorded DEAD
@@ -79,6 +81,7 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
         renderTags: "none",
         contentStore: contentStoreOf(ctx.session),
         applyView: ctx.compressMessages,
+        ...(ctx.absorbViewMode ? { absorbViewMode: ctx.absorbViewMode } : {}),
     });
     if (!turn.nudge) return undefined;
     const minChars = ctx.config.compress.minCompressRange;
@@ -198,6 +201,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 tokenCount: statusInputBaseline(ctx.session),
                 contentStore: contentStoreOf(ctx.session),
                 applyView: ctx.compressMessages,
+                ...(ctx.absorbViewMode ? { absorbViewMode: ctx.absorbViewMode } : {}),
             });
             const line = formatProtectedMass(audit.mass);
             if (line) base = `${base}\n\n${line}`;
@@ -335,6 +339,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             tokenCount: billed,
             contentStore: contentStoreOf(ctx.session),
             applyView: ctx.compressMessages,
+            ...(ctx.absorbViewMode ? { absorbViewMode: ctx.absorbViewMode } : {}),
             actionableSpans: offeredSpans ?? [],
             normalRanges: offeredSpans,
         });

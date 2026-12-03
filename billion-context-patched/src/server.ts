@@ -1962,6 +1962,9 @@ export type Prepared = {
      *  false-positives when normalizeGoogleUserPartOrder places text before
      *  functionResponse. */
     sanctionedTailTexts?: string[];
+    /** Producer-proven message ids deterministically rewritten during prepare
+     *  (e.g. tool-result messages that received a live [ACP absorb] prompt). */
+    sanctionedRewrittenIds?: string[];
     /** Producer-proven latched Google nudge texts replayed from
      *  session.metadata.latchedNudges to keep ignored-nudge prefixes byte-stable
      *  across turns until a later compression fold covers their anchor. */

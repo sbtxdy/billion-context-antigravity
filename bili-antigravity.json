@@ -11,7 +11,7 @@
     "anchoredSummary": true,
     "selfCompactRubric": true,
     "absorb": {
-      "enabled": true,
+      "enabled": false,
       "mediaOnly": true
     },
     "ccr": {

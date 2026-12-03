@@ -550,7 +550,8 @@ test("AC-3b: in-loop compress refreshes view and commits pending dedup-read via 
     const upstreamBodies: Record<string, unknown>[] = [];
 
     let callNum = 0;
-    const fileContent = makeText("dup-file-body", 4000);
+    // Keep r1 + r2 above default preserveRecentTokens (5,000 tok) so m00001-m00004 sits outside the protected recent zone and genuinely folds.
+    const fileContent = makeText("dup-file-body", 12_000);
 
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -647,6 +648,7 @@ test("AC-3b: in-loop compress refreshes view and commits pending dedup-read via 
         const r2Json = JSON.stringify(upstreamBodies[1]!);
         assert.equal(r1Json.includes("[acp-pruned: superseded read"), false, "Round 1 must defer dedup-read while cache is hot");
         assert.equal(r2Json.includes("[acp-pruned: superseded read"), true, "Round 2 in-loop fold refresh must commit deferred dedup-read via fold-piggyback");
+        assert.equal(peekSession(convId)?.state.blocks.some((b) => b.active), true, "compress must genuinely commit an active block before fold-piggyback");
         const bpMeta = peekSession(convId)?.metadata.batchPrune as { commits?: number; committed?: Record<string, { kind?: string }> } | undefined;
         assert.equal(bpMeta?.commits, 1, "in-loop fold-piggyback must record commit in batchPrune ledger");
         assert.ok(Object.values(bpMeta?.committed ?? {}).some((e) => e.kind === "dedup-read"), "committed entry must be dedup-read");

@@ -1,6 +1,6 @@
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
-import { activeBlockCoveredIds, activeSanctionedRewriteIds, maybeRunInvariantJudge } from "../invariant-judge.js";
+import { activeAbsorbedResultIds, activeBlockCoveredIds, activeSanctionedRewriteIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -978,7 +978,11 @@ async function forwardCaptured(
             const renderTailStart = typeof prepared.session.metadata["snapshotRenderTailStart"] === "number"
                 ? (prepared.session.metadata["snapshotRenderTailStart"] as number)
                 : undefined;
-            const sanctionedRewrittenIds = activeSanctionedRewriteIds(prepared.session.metadata);
+            let sanctionedRewrittenIds = activeSanctionedRewriteIds(prepared.session.metadata);
+            const sanctionedAbsorbedResultIds = !prepared.pluginMode ? activeAbsorbedResultIds(prepared.session.state) : undefined;
+            if (prepared.sanctionedRewrittenIds && prepared.sanctionedRewrittenIds.length > 0) {
+                sanctionedRewrittenIds = new Set([...(sanctionedRewrittenIds ?? []), ...prepared.sanctionedRewrittenIds]);
+            }
             const sanctionedTailTexts =
                 prepared.sanctionedTailTexts && prepared.sanctionedTailTexts.length > 0
                     ? new Set(prepared.sanctionedTailTexts.map((t) => t.trim()).filter(Boolean))
@@ -996,6 +1000,7 @@ async function forwardCaptured(
                 ...(renderTailStart !== undefined ? { renderTailStart } : {}),
                 coveredIds: activeBlockCoveredIds(prepared.session.state),
                 ...(sanctionedRewrittenIds ? { sanctionedRewrittenIds } : {}),
+                ...(sanctionedAbsorbedResultIds && sanctionedAbsorbedResultIds.size > 0 ? { sanctionedAbsorbedResultIds } : {}),
                 ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
                 ...(sanctionedLatchedTexts && sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}),
             });
@@ -1652,6 +1657,7 @@ async function forwardCaptured(
         }
         return;
     }
+    const absorbViewMode = prepared.pluginMode ? "drop-pair" : "inline-summary";
     const ctx: RewriteCtx = {
         core,
         config,
@@ -1660,6 +1666,7 @@ async function forwardCaptured(
         log: (msg: string) => log("info", `[${prepared.session.id}] ${msg}`),
         debug: opts.debug,
         lastNudge: prepared.nudge,
+        absorbViewMode,
     };
     if (prepared.stream) {
         // #2346: intrinsic runaway-enumeration terminator for the streamed response —
@@ -1698,6 +1705,7 @@ async function forwardCaptured(
             const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
             const refreshFolded = async (current: CoreMessage[], refreshOpts?: { foldCommitted?: boolean }): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
+                    const absorbViewMode = prepared.pluginMode ? "drop-pair" : "inline-summary";
                     const turn = core.processTurn({
                         messages: prepared.originalMessages,
                         state: prepared.session.state,
@@ -1705,10 +1713,11 @@ async function forwardCaptured(
                         tokenCount: usageGradeInputBaseline(prepared.session),
                         renderTags: prepared.renderTags ?? "text-only",
                         contentStore: contentStoreOf(prepared.session),
+                        absorbViewMode,
                     });
                     prepared.session.state = turn.state;
                     adoptContentStore(prepared.session, turn.contentStore);
-                    const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens);
+                    const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens, absorbViewMode);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
                     let out = stripKernelSummaries(viewed as BiliMessage[], turn.state) as BiliMessage[];
                     if (prepared.protocol === "google") {
@@ -1856,7 +1865,7 @@ async function forwardCaptured(
             };
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
+                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, absorbViewMode, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,

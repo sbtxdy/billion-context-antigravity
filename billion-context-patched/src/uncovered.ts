@@ -25,6 +25,7 @@ import {
   countMessageTokens,
   defaultCountTokens,
   refForRaw,
+  type AbsorbViewMode,
   type CompressionCore,
   type CompressionState,
   type Config,
@@ -75,6 +76,7 @@ interface UncoveredAuditInput {
   tokenCount?: number;
   contentStore?: MessageContentStore;
   applyView?: CoreMessage[];
+  absorbViewMode?: AbsorbViewMode;
   /** Spans the model can act on right now (post-filter offer / remaining list).
    *  Runs overlapping these are NOT reported — they are surfaced elsewhere. */
   actionableSpans?: readonly { startRef: string; endRef: string }[];
@@ -219,6 +221,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
       renderTags: "none" as const,
       contentStore: input.contentStore,
       applyView: input.applyView,
+      ...(input.absorbViewMode ? { absorbViewMode: input.absorbViewMode } : {}),
     };
     if (!input.normalRanges) {
       normalWindows.push(...windowsOf(

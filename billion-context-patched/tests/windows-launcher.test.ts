@@ -187,6 +187,8 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     assert.equal(raw.autoUpdate, false);
     assert.equal(raw.logFile, "../bili.log");
 
+    assert.equal(raw.compress?.absorb?.enabled, false);
+    assert.equal(raw.compress?.absorb?.mediaOnly, true);
     assert.equal(raw.compress?.ccr?.enabled, true);
     assert.equal(raw.compress?.ccr?.exemptErrors, true);
     assert.equal(raw.compress?.ccr?.previewMode, "structured");
