@@ -23,7 +23,7 @@
 
 ## 4. 验收条件（Acceptance Criteria）
 
-- **AC-1 默认配置合法且安全红线达标**：`bili-antigravity.json` 强制仅绑定 `127.0.0.1`、关闭自动更新、默认关闭 `compress.absorb`（保留 `mediaOnly: true` 供手动开启，避免读图即时破缓存与 `🫧 [ACP] absorbed` 气泡刷屏）、开启 `sessions.gc`（7 天仅清未压缩旧会话）、开启脱敏与报错豁免，并合并出 `44% → 36%` 无损 Snip 覆盖与 `idleColdMinutes: 0`（老配置中若残留已移除的 `outputSteering` 等键仍静默兼容）。
+- **AC-1 默认配置合法且安全红线达标**：`bili-antigravity.json` 强制仅绑定 `127.0.0.1`、关闭自动更新、默认关闭 `compress.absorb`（保留 `mediaOnly: true` 供手动开启，避免读图即时破缓存与 `🫧 [ACP] absorbed` 气泡刷屏）、将 `manage_subagents` 纳入 `compress.ccr.excludeTools`（避免并发子代理批量汇总报告入站被 CCR 折叠成占位符）、开启 `sessions.gc`（7 天仅清未压缩旧会话）、开启脱敏与报错豁免，并合并出 `44% → 36%` 无损 Snip 覆盖与 `idleColdMinutes: 0`（老配置中若残留已移除的 `outputSteering` 等键仍静默兼容）。
   - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip override`；`billion-context-patched/tests/windows-launcher.test.ts` → `bili-antigravity.json enforces loopback, redaction, error exemption, and safe snip watermarks`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-1: bili-antigravity.json disables effortRouting, enables 7d session GC, and stop script drain exceeds 10s`
 - **AC-2 端口冲突与升级接管策略确定**：严格端口/手动启动冲突时快速失败，Windows 跨协议族端口冲突识别为忙碌且不误吞真实权限报错。
   - 校验：`billion-context-patched/tests/listen-policy.test.ts` → `decideEaddrinuse: strict-port and manual launches keep their fail-fast reasons`、`isPortBusyError: Windows cross-family collisions count as busy, real privilege errors do not`

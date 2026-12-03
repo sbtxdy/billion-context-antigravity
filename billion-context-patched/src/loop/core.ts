@@ -77,22 +77,29 @@ export function failedCallSignature(name: string, argsJson: string): string {
 
 export function buildVisibilityMarker(toolName: string, result: string): string {
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-    const failed = lines.some((l) =>
-        l.includes("FAILED")
-        || l.includes("not found")
-        || l.includes("is required")
-    );
+    const firstLine = lines[0] ?? "";
+    const isRetrievedHeader = firstLine.startsWith("[acp-retrieved ");
+    const failed = isRetrievedHeader
+        ? false
+        : (toolName === "acp_retrieve"
+            || /^retrieve\s+\S+:/.test(firstLine)
+            || lines.some((l) =>
+                l.includes("FAILED")
+                || l.includes("not found")
+                || l.includes("is required")
+            ));
     const icons: Record<string, string> = {
         compress: "📦",
         decompress: "📤",
         search_context: "🔍",
         acp_status: "📊",
+        acp_retrieve: "📄",
         acp_retire: "🗄️",
         acp_restore: "♻️",
         acp_rewrite: "✂️",
         absorb: "🫧",
     };
-    const icon = failed ? "❌" : (icons[toolName] ?? "📦");
+    const icon = failed ? "❌" : (icons[toolName] ?? (isRetrievedHeader ? "📄" : "📦"));
 
     if (toolName === "acp_status") {
         // #2789: the status report is multi-line BY DESIGN — wrap the body in
@@ -101,7 +108,18 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
         return `\n${icon} [ACP] acp_status result:\n${STATUS_REPORT_OPEN}\n${result.trim()}\n${STATUS_REPORT_CLOSE}\n`;
     }
 
-    const inner = (lines[0] ?? "").replace(/^\[/, "").replace(/\]$/, "").trim();
+    // For acp_retrieve (and custom ccr.toolName aliases), keep only the clean
+    // bracketed header so the UI banner doesn't leak a stray `]` or internal
+    // untrusted-data prompt notice.
+    if (!failed && isRetrievedHeader) {
+        const noticeIdx = firstLine.lastIndexOf("] Stored original ");
+        const header = noticeIdx > 1
+            ? firstLine.slice(1, noticeIdx)
+            : firstLine.replace(/^\[/, "").replace(/\]$/, "");
+        return `\n${icon} [ACP] ${header.trim()}\n`;
+    }
+
+    const inner = firstLine.replace(/^\[/, "").replace(/\]$/, "").trim();
     return `\n${icon} [ACP] ${inner}\n`;
 }
 

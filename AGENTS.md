@@ -45,7 +45,7 @@
 - TypeScript 类型检查：`npm run typecheck`
 - 压缩内核单测：`npm --prefix kernel test`
 - Metrics v2 离线确定性压测门禁：`npm run bench -- --assert`
-- 代理定向单测：`node --import ./tests/preload-test-env.mjs --import tsx --test <测试文件路径>`
+- 代理定向单测：`node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test <测试文件路径>`
 - 代理全量单测（内置单机互斥锁，禁止并发跑两份）：`npm test`
 - 静态防错检查：`npm run check:unused-exports`、`npm run check:test-import-graph`
 

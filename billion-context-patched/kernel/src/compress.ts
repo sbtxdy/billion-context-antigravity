@@ -110,6 +110,8 @@ export interface CompressionCore {
       lineEnd?: number;
       pattern?: string;
       maxLines?: number;
+      exportAlongsideSlice?: boolean;
+      repeatCount?: number;
     },
   ): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
@@ -1130,6 +1132,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       lineEnd?: number;
       pattern?: string;
       maxLines?: number;
+      exportAlongsideSlice?: boolean;
+      repeatCount?: number;
     },
   ): ApplyRetrieveResult {
     return applyRetrieve({ store, ref, ...opts });

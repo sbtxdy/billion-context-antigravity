@@ -184,6 +184,75 @@ test("executeRetrieve: hit returns the framed original IN the tool result (GHSA 
     assert.equal(session.stats.retrieveMisses, 2);
 });
 
+test("executeRetrieve: 3rd+ sliced hit on oversized ref auto-exports full original and degrades cleanly if export write fails", () => {
+    const stateTmp = mkdtempSync(path.join(tmpdir(), "bili-ccr-repeat-export-"));
+    const prevXdgState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateTmp;
+    try {
+        const bigLines = Array.from({ length: 420 }, (_, i) => `L-row-${i + 1}: ${"verbose-subagent-report-".repeat(8)}`);
+        const fullText = bigLines.join("\n");
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: true, minToolTokens: 1000 },
+        });
+        const core = createCore();
+        const turn = core.processTurn({
+            messages: [
+                { id: "u1", role: "user", contentType: "text", text: "dump large output" },
+                { id: "a-tc", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_big", text: JSON.stringify({ command: "dump" }) },
+                { id: "t-res", role: "tool", contentType: "tool-result", toolCallId: "call_big", toolName: "bash", text: fullText },
+            ],
+            state: createInitialState(),
+            config: cfg,
+            tokenCount: 0,
+            renderTags: "text-only",
+        });
+        const session = getSession(`t-ccr-repeat-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 1000 });
+        adoptContentStore(session, turn.contentStore);
+        const ref = Object.keys(session.contentStore!.byRef)[0]!;
+        const expectedExportPath = path.join(stateTmp, "billion-context", "retrieve", `${ref}.txt`);
+
+        // 1st and 2nd sliced hits: inline only, no disk export
+        const hit1 = executeRetrieve({ ref, lineStart: 1, lineEnd: 10 }, session);
+        assert.equal(hit1.outcome, "success");
+        assert.ok(hit1.text.includes("L1: L-row-1:"));
+        assert.ok(!hit1.text.includes("<acp-retrieved-file"), "1st slice stays inline-only");
+        assert.equal(existsSync(expectedExportPath), false);
+
+        const hit2 = executeRetrieve({ ref, lineStart: 11, lineEnd: 20 }, session);
+        assert.equal(hit2.outcome, "success");
+        assert.ok(hit2.text.includes("L11: L-row-11:"));
+        assert.ok(!hit2.text.includes("<acp-retrieved-file"), "2nd slice stays inline-only");
+        assert.equal(existsSync(expectedExportPath), false);
+
+        // 3rd sliced hit: auto-exports full original to disk and appends file pointer
+        const hit3 = executeRetrieve({ ref, lineStart: 21, lineEnd: 30 }, session);
+        assert.equal(hit3.outcome, "success");
+        assert.ok(hit3.text.includes("L21: L-row-21:"), "3rd slice still returns requested lines");
+        assert.ok(hit3.text.includes(`<acp-retrieved-file ref="${ref}"`), "3rd slice appends exported file pointer");
+        assert.ok(hit3.text.includes("(3× this session)"), "3rd slice surfaces repeat count");
+        assert.equal(existsSync(expectedExportPath), true, "full original written to disk");
+        assert.equal(readFileSync(expectedExportPath, "utf8"), fullText, "exported file matches full original byte-for-byte");
+
+        // Write failure degradation: replace export file with a directory to force EISDIR portably
+        rmSync(expectedExportPath, { force: true });
+        mkdirSync(expectedExportPath);
+        const hit4 = executeRetrieve({ ref, lineStart: 31, lineEnd: 40 }, session);
+        assert.equal(hit4.outcome, "success", "sliced retrieve degrades cleanly when repeat export write fails");
+        assert.ok(hit4.text.includes("L31: L-row-31:"), "requested slice still delivered");
+        assert.ok(!hit4.text.includes("<acp-retrieved-file"), "failed write must not emit a dead file pointer");
+
+        // Non-sliced export write failure still returns explicit FAILED
+        const fullFail = executeRetrieve({ ref }, session);
+        assert.equal(fullFail.outcome, "failure");
+        assert.match(fullFail.text, /FAILED: could not write/);
+    } finally {
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdgState;
+        rmrf(stateTmp);
+    }
+});
+
 test("buildStoredPlaceholder renders the kernel wire format the gates assert on", () => {
     const text = buildStoredPlaceholder({ ref: "m00423", kind: "shell output", tokens: 4213, head: "npm run build", command: "npm run build", retrieveToolName: RETRIEVE_TOOL_NAME });
     assert.ok(text.includes("[acp-stored #m00423"));

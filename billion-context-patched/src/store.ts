@@ -207,6 +207,11 @@ export function parseRetrieveSliceArgs(args: Record<string, unknown>): {
  *  tool result carries a file pointer the model reads with its file tool.
  *  When slice parameters (lineStart/lineEnd/pattern) are given, returns a
  *  bounded inline slice directly. A hallucinated ref costs one tool call. */
+/** Number of hits on the same oversized ref at which sliced `acp_retrieve`
+ *  also exports the full original to disk and appends a file pointer, breaking
+ *  cross-turn amnesia paging loops and their prompt-cache resets. */
+const REPEAT_SLICE_EXPORT_THRESHOLD = 3;
+
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const rawRef = args.ref;
@@ -216,10 +221,19 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
     const sliceArgs = parseRetrieveSliceArgs(args);
+    const hasSlice =
+        sliceArgs.lineStart !== undefined
+        || sliceArgs.lineEnd !== undefined
+        || sliceArgs.pattern !== undefined;
+    const nextHitCount = (session.retrieveCountsByRef?.get(ref) ?? 0) + 1;
+    const store = contentStoreOf(session);
     const result = applyRetrieve({
-        store: contentStoreOf(session),
+        store,
         ref,
         exportDir: retrievalExportDir(),
+        ...(hasSlice && nextHitCount >= REPEAT_SLICE_EXPORT_THRESHOLD
+            ? { exportAlongsideSlice: true, repeatCount: nextHitCount }
+            : {}),
         ...sliceArgs,
     });
     if (!result.ok) {
@@ -231,6 +245,15 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     session.state = noteRetrieval(session.state);
     recordRetrieveHit(session, ref);
     if (result.export !== undefined && !writeRetrievalExport(result.export)) {
+        if (hasSlice) {
+            // Degrade cleanly to the requested inline slice without a dead file pointer.
+            const fallback = applyRetrieve({ store, ref, ...sliceArgs });
+            if (fallback.ok) {
+                session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
+                loggerLog("info", `[ccr] retrieve ${ref} (${fallback.entry.tokens} tok, ${fallback.entry.chars} chars, repeat-slice export failed — delivered slice only)`);
+                return toolOk(fallback.toolResultText);
+            }
+        }
         // The pointer names a file we could not write — degrade to a bounded
         // head preview instead of handing the model a dead path.
         return toolFail(`[${retrieveToolName(session)} FAILED: could not write ${result.export.path} — head preview follows]\n${result.entry.head}`);

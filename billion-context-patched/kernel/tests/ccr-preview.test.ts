@@ -560,3 +560,96 @@ test("AC-H2: >128KB structured JSON with trailing error flags is exempted by CCR
   assert.equal(okRes.storedCount, 1, "clean >128KB structured JSON must still archive normally");
   assert.equal(isStoredPlaceholderText(okRes.messages[1]!.text), true);
 });
+
+test("applyRetrieve exportAlongsideSlice exports oversized originals while preserving slice text and skipping small entries", () => {
+  const bigLines = Array.from({ length: 500 }, (_, i) => `row-${i + 1}: ${"payload-data-".repeat(10)}`);
+  const fullText = bigLines.join("\n");
+  const bigTokens = countTokens(fullText);
+  assert.ok(bigTokens >= 4000);
+
+  const bigStore = storeOriginal(createContentStore(), {
+    ref: "m00170",
+    rawId: "raw170",
+    text: fullText,
+    kind: "tool result",
+    toolName: "mcp_dump",
+    tokens: bigTokens,
+    head: "row-1",
+  });
+
+  // Default (exportAlongsideSlice omitted/false): stays inline-only with no export
+  const plainSlice = applyRetrieve({
+    store: bigStore,
+    ref: "m00170",
+    exportDir: "/tmp/ccr-repeat",
+    inlineTokenLimit: 4000,
+    lineStart: 1,
+    lineEnd: 20,
+  });
+  assert.equal(plainSlice.ok, true);
+  if (plainSlice.ok) {
+    assert.equal(plainSlice.export, undefined);
+    assert.ok(!plainSlice.toolResultText.includes("<acp-retrieved-file"));
+  }
+
+  // Enabled on oversized entry: keeps requested slice AND exports full original outside </acp-retrieved>
+  const repeatSlice = applyRetrieve({
+    store: bigStore,
+    ref: "m00170",
+    exportDir: "/tmp/ccr-repeat",
+    inlineTokenLimit: 4000,
+    lineStart: 21,
+    lineEnd: 30,
+    exportAlongsideSlice: true,
+    repeatCount: 3,
+  });
+  assert.equal(repeatSlice.ok, true);
+  if (repeatSlice.ok) {
+    assert.ok(repeatSlice.export !== undefined, "repeat-slice export must emit RetrievalExport");
+    assert.equal(repeatSlice.export?.text, fullText, "exported payload must be the FULL original, not the slice");
+    assert.ok(repeatSlice.toolResultText.includes("L21: row-21:"), "requested slice content preserved");
+    assert.ok(repeatSlice.toolResultText.includes("(3× this session)"), "repeat count surfaced");
+    const closeIdx = repeatSlice.toolResultText.indexOf("</acp-retrieved>");
+    const fileTagIdx = repeatSlice.toolResultText.indexOf('<acp-retrieved-file ref="m00170"');
+    assert.ok(closeIdx > 0 && fileTagIdx > closeIdx, "export pointer must appear outside untrusted </acp-retrieved> fence");
+  }
+
+  // Below inlineTokenLimit: never exports even when exportAlongsideSlice is true
+  const smallText = "small line 1\nsmall line 2\nsmall line 3";
+  const smallStore = storeOriginal(createContentStore(), {
+    ref: "m00171",
+    rawId: "raw171",
+    text: smallText,
+    kind: "tool result",
+    tokens: 120,
+    head: "small line 1",
+  });
+  const smallSlice = applyRetrieve({
+    store: smallStore,
+    ref: "m00171",
+    exportDir: "/tmp/ccr-repeat",
+    inlineTokenLimit: 4000,
+    lineStart: 1,
+    lineEnd: 2,
+    exportAlongsideSlice: true,
+    repeatCount: 5,
+  });
+  assert.equal(smallSlice.ok, true);
+  if (smallSlice.ok) {
+    assert.equal(smallSlice.export, undefined);
+    assert.ok(!smallSlice.toolResultText.includes("<acp-retrieved-file"));
+  }
+
+  // Invalid slice regex still fails without exporting
+  const badSlice = applyRetrieve({
+    store: bigStore,
+    ref: "m00170",
+    exportDir: "/tmp/ccr-repeat",
+    inlineTokenLimit: 4000,
+    pattern: "[unclosed",
+    exportAlongsideSlice: true,
+    repeatCount: 3,
+  });
+  assert.equal(badSlice.ok, false);
+  if (!badSlice.ok) assert.equal(badSlice.reason, "invalid-slice");
+});

@@ -474,6 +474,14 @@ export interface ApplyRetrieveInput {
   pattern?: string;
   /** Maximum lines returned in a sliced retrieval (default 200, max 500). */
   maxLines?: number;
+  /** Optional: when true alongside `exportDir` and slice parameters on an
+   *  oversized entry (`tokens >= inlineTokenLimit`), ALSO emit a
+   *  RetrievalExport effect for the full original and append a file pointer
+   *  after the slice so models break out of repeated ephemeral slice loops. */
+  exportAlongsideSlice?: boolean;
+  /** Optional 1-based retrieval count for this ref in the current session,
+   *  shown in the repeat-slice export notice when `exportAlongsideSlice` fires. */
+  repeatCount?: number;
 }
 
 export type ApplyRetrieveResult =
@@ -529,6 +537,27 @@ function frameRetrievedSlice(
   return `${header}\n<acp-retrieved ref="${ref}" lines="${slice.lineStart}-${slice.lineEnd}">\n${safeBody}\n</acp-retrieved>`;
 }
 
+function buildRepeatSliceExportFooter(
+  ref: string,
+  entry: StoredEntry,
+  path: string,
+  lines: number,
+  repeatCount?: number,
+): string {
+  const countNote =
+    repeatCount !== undefined && repeatCount > 1
+      ? ` (${repeatCount}× this session)`
+      : "";
+  const lineCount = groupThousands(lines);
+  return (
+    `\n[bili] #${ref} was sliced repeatedly${countNote}. Retrieved slices are ephemeral ` +
+    "(not kept on later turns) and repeated proxy-loop paging resets prompt cache.\n" +
+    `Full original (${lineCount} lines, ${groupThousands(entry.tokens)} tok) exported to:\n` +
+    `<acp-retrieved-file ref="${ref}" path="${escapeXmlAttribute(path)}" lines="${lineCount}" />\n` +
+    "Read or search that exported file with your file-read tool instead of paging again."
+  );
+}
+
 /** Kernel primitive behind acp_retrieve: resolve a ref to the tool result
  *  that returns its stored original. Retrieval is a plain tool call — the
  *  payload rides back in the tool-result slot itself (lowest trust tier,
@@ -568,10 +597,34 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
         toolResultText: `retrieve ${ref}: ${sliced.error}`,
       };
     }
+    const sliceText = frameRetrievedSlice(ref, found.entry, sliced, input.pattern);
+    if (
+      input.exportAlongsideSlice === true &&
+      input.exportDir !== undefined &&
+      found.entry.tokens >= limit
+    ) {
+      const path = join(input.exportDir, `${ref}.txt`);
+      const totalLines = countLines(found.text);
+      return {
+        ok: true,
+        text: sliced.text,
+        toolResultText:
+          sliceText +
+          buildRepeatSliceExportFooter(
+            ref,
+            found.entry,
+            path,
+            totalLines,
+            input.repeatCount,
+          ),
+        entry: found.entry,
+        export: { path, text: found.text },
+      };
+    }
     return {
       ok: true,
       text: sliced.text,
-      toolResultText: frameRetrievedSlice(ref, found.entry, sliced, input.pattern),
+      toolResultText: sliceText,
       entry: found.entry,
     };
   }

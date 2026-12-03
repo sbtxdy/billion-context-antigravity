@@ -27,7 +27,8 @@
         "edit_file",
         "write_file",
         "grep_search",
-        "find_by_name"
+        "find_by_name",
+        "manage_subagents"
       ]
     },
     "ingestClean": {

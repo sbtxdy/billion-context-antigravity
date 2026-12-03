@@ -192,6 +192,10 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     assert.equal(raw.compress?.ccr?.enabled, true);
     assert.equal(raw.compress?.ccr?.exemptErrors, true);
     assert.equal(raw.compress?.ccr?.previewMode, "structured");
+    assert.ok(
+        Array.isArray(raw.compress?.ccr?.excludeTools) && raw.compress.ccr.excludeTools.includes("manage_subagents"),
+        "bili-antigravity.json must exclude manage_subagents from CCR so subagent report batches stay inline",
+    );
     assert.equal(raw.compress?.ingestClean?.redactSecrets, true);
     assert.equal(raw.compress?.compressAudit?.redactSecrets, true);
 
