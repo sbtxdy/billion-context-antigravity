@@ -972,7 +972,7 @@ test("AC-H3: internalRebuild suppresses batchPrune.turnCounter increment", async
         await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);
         assert.equal((session.metadata.batchPrune as { turnCounter: number }).turnCounter, 1, "normal turn increments turnCounter to 1");
 
-        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq, undefined, true);
+        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq, true);
         assert.equal((session.metadata.batchPrune as { turnCounter: number }).turnCounter, 1, "internalRebuild=true must NOT advance turnCounter");
 
         await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);

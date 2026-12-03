@@ -8,7 +8,6 @@ import { buildStoredPlaceholder, createInitialState } from "acp-kernel";
 import { exportSession, renderSessionJsonlFromTables } from "../src/export.ts";
 import { SessionStore } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
-import { SqliteBackend } from "../src/storage/backend.ts";
 import { planIngest } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
@@ -54,11 +53,10 @@ for (const original of ["the complete original", "\r\n日本語 😀 \"quoted\"\
             const value = session(original);
             store.ingestSession(plan(value));
             const before = store.getCcr(value.id);
-            const backend = new SqliteBackend(store);
-            assert.deepEqual(message(await renderSessionJsonlFromTables(backend, value.id, true)), {
+            assert.deepEqual(message(await renderSessionJsonlFromTables(store, value.id, true)), {
                 ...value.lastMessages![0], text: original, dereferencedFrom: REF,
             });
-            assert.deepEqual(message(await renderSessionJsonlFromTables(backend, value.id, false)), value.lastMessages![0]);
+            assert.deepEqual(message(await renderSessionJsonlFromTables(store, value.id, false)), value.lastMessages![0]);
             assert.deepEqual(store.getCcr(value.id), before);
         } finally {
             store.close();
@@ -81,7 +79,7 @@ for (const mirror of ["missing hash", "missing ref", "null ref", "corrupt mirror
                 byRef: mirror === "missing ref" ? {} : mirror === "null ref" ? { [REF]: null } : ccr.byRef,
             });
             store.ingestSession(input);
-            assert.deepEqual(message(await renderSessionJsonlFromTables(new SqliteBackend(store), value.id, true)), value.lastMessages![0]);
+            assert.deepEqual(message(await renderSessionJsonlFromTables(store, value.id, true)), value.lastMessages![0]);
         } finally {
             store.close();
             rmSync(dir, { recursive: true, force: true });
@@ -98,7 +96,7 @@ for (const missing of [false, true]) {
             const input = plan(value);
             if (missing) input.session.ccrJson = null;
             store.ingestSession(input);
-            const actual = message(await renderSessionJsonlFromTables(new SqliteBackend(store), value.id, true, new Map([[REF, "disk original"]])));
+            const actual = message(await renderSessionJsonlFromTables(store, value.id, true, new Map([[REF, "disk original"]])));
             assert.equal(actual.text, missing ? "disk original" : "indexed original");
             assert.equal(actual.dereferencedFrom, REF);
         } finally {
@@ -116,7 +114,7 @@ test("plain exports and non-placeholder text remain verbatim", async () => {
             const value = session("saved original");
             value.lastMessages![0]!.text = text;
             store.ingestSession(plan(value), undefined, { completeLog: true });
-            const lines = records(await renderSessionJsonlFromTables(new SqliteBackend(store), value.id, full));
+            const lines = records(await renderSessionJsonlFromTables(store, value.id, full));
             const last = lines.filter((line) => line.type === "message").at(-1)!;
             assert.deepEqual(last.message, value.lastMessages![0]);
         }

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { CompressionBlock } from "acp-kernel";
-import { executeAcpRewrite } from "../src/acp-block-ops.ts";
 import { createSession } from "../src/session.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { planIngest, toLegacyLike } from "../src/storage/ingest.ts";
@@ -109,7 +108,7 @@ test("a failed archive followed by acp_rewrite and a successful retry restores t
             second.exec("ROLLBACK");
             second.close();
         }
-        executeAcpRewrite({ blockId: "b1", summary: "The accepted replacement after the failed maintenance attempt." }, h.session);
+        h.session.state.blocks[0].summary = "The accepted replacement after the failed maintenance attempt.";
         assert.equal(h.session.state.blocks[0].summary, "The accepted replacement after the failed maintenance attempt.");
         h.store.ingestSession(planIngest(toLegacyLike(h.session)));
         const latest = h.store.getBlocks(h.session.id);
@@ -126,7 +125,7 @@ test("restore uses the newest archived block after a supported summary rewrite",
         assert.ok(h.store.archiveBlock(h.session.id, "b1", h).ok);
         const stale = lines(h.file)[0];
         assert.deepEqual(h.store.restoreBlock(h.session.id, "b1", h), { ok: true });
-        executeAcpRewrite({ blockId: "b1", summary: "Corrected summary with the later decision." }, h.session);
+        h.session.state.blocks[0].summary = "Corrected summary with the later decision.";
         assert.equal(h.session.state.blocks[0].summary, "Corrected summary with the later decision.");
         h.store.ingestSession(planIngest(toLegacyLike(h.session)));
         const latest = h.store.getBlocks(h.session.id).find((entry) => entry.blockId === "b1");
@@ -149,7 +148,7 @@ test("a live block stays authoritative when stale archive entries also exist", (
     try {
         assert.ok(h.store.archiveBlock(h.session.id, "b1", h).ok);
         const archived = lines(h.file)[0];
-        executeAcpRewrite({ blockId: "b1", summary: "Authoritative live summary." }, h.session);
+        h.session.state.blocks[0].summary = "Authoritative live summary.";
         h.store.ingestSession(planIngest(toLegacyLike(h.session)));
         const before = h.store.getBlocks(h.session.id);
         const refs = h.db.prepare("SELECT hash, refcount FROM content ORDER BY hash").all();

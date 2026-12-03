@@ -32,7 +32,7 @@ import {
 } from "../src/storage/ingest.js";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import { UnifiedStore } from "../src/storage/store.js";
-import { canonicalize } from "../src/storage/canonical.js";
+import { canonicalize } from "./golden-canonical.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 

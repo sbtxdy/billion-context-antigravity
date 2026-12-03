@@ -30,7 +30,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { openSqliteDatabase, setDatabaseSyncFactoryForTests, setPreferredSqliteEngineForTests, type NodeSqliteDatabase } from "../src/storage/driver.ts";
+import { openSqliteDatabase, setDatabaseSyncFactoryForTests, type NodeSqliteDatabase } from "../src/storage/driver.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import { setLogCapture } from "../src/logger.ts";
@@ -231,7 +231,6 @@ test("#4949 A2: nested transactions roll back cleanly on a constraint failure", 
     const dir = tmpDir("nest");
     const dbPath = path.join(dir, "index.db");
     try {
-        setPreferredSqliteEngineForTests("node:sqlite");
         const { db } = openSqliteDatabase(dbPath, "node:sqlite");
         try {
             db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY)");
@@ -258,7 +257,6 @@ test("#4949 A2: nested transactions roll back cleanly on a constraint failure", 
             assert.equal(db.transaction(() => { db.exec("INSERT INTO p(id) VALUES (1)"); return "ok"; }), "ok");
         } finally {
             db.close();
-            setPreferredSqliteEngineForTests(null);
         }
     } finally {
         rmBestEffort(dir);
@@ -278,7 +276,6 @@ test("#4949 B: a failing sidecar never self-disables — every save retries, hea
         const real = new DatabaseSync(dbPath);
         const flaky = new FlakyHandle(real);
         setDatabaseSyncFactoryForTests(() => flaky);
-        setPreferredSqliteEngineForTests("node:sqlite");
         const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike);
         assert.ok(shadow, "shadow sidecar must open");
         const { captured, stop } = captureLogs();
@@ -329,7 +326,6 @@ test("#4949 B: a failing sidecar never self-disables — every save retries, hea
             stop();
             shadow.close();
             setDatabaseSyncFactoryForTests(null);
-            setPreferredSqliteEngineForTests(null);
         }
     } finally {
         rmBestEffort(dir);

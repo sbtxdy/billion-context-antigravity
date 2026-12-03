@@ -3,7 +3,7 @@ import { estimateRawBodyTokens } from "../preflight.js";
 import { imageTokensInParsedBody } from "../image-tokens.js";
 import { reserveOutputHeadroom } from "../util.js";
 import { type ResolvedImageBilling } from "../image-tokens.js";
-import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NAME, RULE_TOOL_NAME } from "acp-kernel";
+import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NAME } from "acp-kernel";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
 
@@ -185,15 +185,6 @@ export interface DemoteGateSignals {
     publicForkPrefix: boolean;
 }
 // Heuristic demotion eligibility — every conjunct is cheap (no request-body
-// scan). `publicForkPrefix` deliberately vetoes: a public-fork child's EARLY
-// mainline turns (raw inherited prefix, no artifacts yet, no agent header)
-// false-positive the leak-shape heuristic; once anchored, the fork's side
-// requests enter the lane via `sideIntent` instead (which resolves without
-// any fork input — the #2164 fix).
-export function demoteGate(s: DemoteGateSignals): boolean {
-    return !s.countTokens && !s.responsesCompact && s.protocol !== null && s.pluginMode
-        && s.requestAgent !== "main" && !s.wsLaneEnvelope && !s.publicForkPrefix;
-}
 
 export interface SideLaneSignals {
     countTokens: boolean;
@@ -245,7 +236,6 @@ export const BILI_TOOL_NAMES: ReadonlySet<string> = new Set([
     // structural signal like the other kernel-fixed ACP names.
     ...BLOCK_OP_TOOL_NAMES,
     ABSORB_TOOL_NAME,
-    RULE_TOOL_NAME,
     RETRIEVE_TOOL_NAME,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 ]);
@@ -293,7 +283,7 @@ function biliToolNamesIn(parsed: Record<string, unknown>): string[] | null {
  *  no mutation. Lets callers (the persona-lane bypass in server.ts) ask
  *  "would this request be demoted via #1897?" before any decision point that
  *  must not pay the mutation or re-run the check. */
-export function hasLeakedBiliToolsOnly(parsed: unknown): boolean {
+function hasLeakedBiliToolsOnly(parsed: unknown): boolean {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     const p = parsed as Record<string, unknown>;
     const names = biliToolNamesIn(p);

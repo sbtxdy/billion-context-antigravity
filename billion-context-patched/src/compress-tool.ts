@@ -21,7 +21,6 @@ import {
     DECOMPRESS_TOOL_OPENAI,
     DECOMPRESS_TOOL_RESPONSES,
     RETRIEVE_TOOL_NAME,
-    RULE_TOOL_NAME,
     SEARCH_CONTEXT_TOOL,
     SEARCH_CONTEXT_TOOL_GOOGLE,
     SEARCH_CONTEXT_TOOL_OPENAI,
@@ -32,26 +31,6 @@ import {
     ACP_TOOLS_OPENAI,
     ACP_TOOLS_RESPONSES,
     ACP_READONLY_TOOLS_RESPONSES,
-    ACP_RETIRE_TOOL,
-    ACP_RESTORE_TOOL,
-    ACP_REWRITE_TOOL,
-    ACP_RETIRE_TOOL_OPENAI,
-    ACP_RESTORE_TOOL_OPENAI,
-    ACP_REWRITE_TOOL_OPENAI,
-    ACP_RETIRE_TOOL_RESPONSES,
-    ACP_RESTORE_TOOL_RESPONSES,
-    ACP_REWRITE_TOOL_RESPONSES,
-    ACP_RETIRE_TOOL_GOOGLE,
-    ACP_RESTORE_TOOL_GOOGLE,
-    ACP_REWRITE_TOOL_GOOGLE,
-    ACP_TEXT_OPEN,
-    ACP_TEXT_CLOSE,
-    ACP_STATUS_OPEN,
-    ACP_STATUS_CLOSE,
-    ACP_SEARCH_OPEN,
-    ACP_SEARCH_CLOSE,
-    ACP_DECOMPRESS_OPEN,
-    ACP_DECOMPRESS_CLOSE,
     buildCompressSystemPrompt,
     buildCompressHybridSystemPrompt,
     defaultPrompts,
@@ -109,7 +88,6 @@ export {
     ABSORB_TOOL_OPENAI,
     ABSORB_TOOL_GOOGLE,
     buildAbsorbSystemPrompt,
-    RULE_TOOL_NAME,
 } from "acp-kernel";
 export type { ParsedRange, AbsorbConfig } from "acp-kernel";
 export { ACP_TOOL_NAMES as PROXY_TOOL_NAMES, ACP_MUTATING_TOOLS as MUTATING_PROXY_TOOLS, ACP_READONLY_TOOLS as READONLY_PROXY_TOOLS } from "acp-kernel";
@@ -253,14 +231,9 @@ export const BILI_ACP_TOOLS_GOOGLE = ACP_TOOLS_GOOGLE.map((t) => (t.name === SEA
 // offers what execution will refuse (see the #1179 note above). Image recovery
 // still applies here (it does not require CCR), so these keep imageRef.
 const BILI_DECOMPRESS_IMG_ANTHROPIC = { name: DECOMPRESS_TOOL.name, description: DECOMPRESS_TOOL.description + DECOMPRESS_IMAGE_NOTE, input_schema: withImageRestoreParam(DECOMPRESS_TOOL.input_schema) };
-const BILI_DECOMPRESS_IMG_OPENAI = { type: "function" as const, function: { name: DECOMPRESS_TOOL_OPENAI.function.name, description: DECOMPRESS_TOOL_OPENAI.function.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(DECOMPRESS_TOOL_OPENAI.function.parameters) } };
-const BILI_DECOMPRESS_IMG_RESPONSES = { type: "function" as const, name: DECOMPRESS_TOOL_RESPONSES.name, description: DECOMPRESS_TOOL_RESPONSES.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(DECOMPRESS_TOOL_RESPONSES.parameters) };
 const BILI_DECOMPRESS_IMG_GOOGLE = { name: DECOMPRESS_TOOL_GOOGLE.name, description: DECOMPRESS_TOOL_GOOGLE.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(DECOMPRESS_TOOL_GOOGLE.parameters) };
 export const BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE = ACP_TOOLS_ANTHROPIC.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_ANTHROPIC : t));
-export const BILI_ACP_TOOLS_OPENAI_NO_RANGE = ACP_TOOLS_OPENAI.map((t) => (t.function.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_OPENAI : t.function.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_OPENAI : t));
-export const BILI_ACP_TOOLS_RESPONSES_NO_RANGE = ACP_TOOLS_RESPONSES.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_RESPONSES : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_RESPONSES : t));
 export const BILI_ACP_TOOLS_GOOGLE_NO_RANGE = ACP_TOOLS_GOOGLE.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_GOOGLE : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_GOOGLE : t));
-export const BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE = ACP_READONLY_TOOLS_RESPONSES.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_RESPONSES : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_RESPONSES : t));
 export const BILI_ACP_READONLY_TOOLS_RESPONSES = ACP_READONLY_TOOLS_RESPONSES.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_RESPONSES : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL_RESPONSES : t));
 
 // #3252 (code-mode/PTC harnesses): a code-mode harness (dsh "PTC" preset,
@@ -375,17 +348,8 @@ export function mcpBiliToolName(name: string): string {
  *  (#3403). */
 const MCP_DIALECT_NOTE = "On this host the context-management tools are exposed under MCP-prefixed names: call `mcp__bili__compress` (not `compress`) — likewise `mcp__bili__decompress`, `mcp__bili__search_context`, `mcp__bili__acp_status`.";
 
-// #5765: the block-ops clause is appended only when blockOps is enabled —
-// the note must never name a tool the outbound tool table doesn't carry
-// (same invariant as the tool arrays themselves).
-const MCP_DIALECT_NOTE_BLOCK_OPS = " The block-lifecycle tools are likewise prefixed: `mcp__bili__acp_retire`, `mcp__bili__acp_restore`, `mcp__bili__acp_rewrite`.";
-
-function mcpDialectNoteText(blockOpsOn: boolean): string {
-    return MCP_DIALECT_NOTE + (blockOpsOn ? MCP_DIALECT_NOTE_BLOCK_OPS : "");
-}
-
-export function withMcpDialectNote(prompt: string, on: boolean, blockOpsOn = false): string {
-    return on ? `${prompt}\n\n${mcpDialectNoteText(blockOpsOn)}` : prompt;
+export function withMcpDialectNote(prompt: string, on: boolean): string {
+    return on ? `${prompt}\n\n${MCP_DIALECT_NOTE}` : prompt;
 }
 
 /** Note mode for one request: the harness is code-mode-shaped when the
@@ -418,36 +382,6 @@ export function absorbToolsFor(name: string) {
         google: { name, description: ABSORB_TOOL_GOOGLE.description, parameters: ABSORB_TOOL_GOOGLE.parameters },
     };
 }
-
-// #5765: the block-lifecycle tools' four wire shapes, fixed names (no
-// toolName rename — one switch, no identity surface). Served by every
-// injection point (wire extras, plugin manifest) only when
-// config.blockOps.enabled — absent from the default arrays, same as absorb.
-export function blockOpsTools() {
-    return {
-        anthropic: [ACP_RETIRE_TOOL, ACP_RESTORE_TOOL, ACP_REWRITE_TOOL],
-        openai: [ACP_RETIRE_TOOL_OPENAI, ACP_RESTORE_TOOL_OPENAI, ACP_REWRITE_TOOL_OPENAI],
-        responses: [ACP_RETIRE_TOOL_RESPONSES, ACP_RESTORE_TOOL_RESPONSES, ACP_REWRITE_TOOL_RESPONSES],
-        google: [ACP_RETIRE_TOOL_GOOGLE, ACP_RESTORE_TOOL_GOOGLE, ACP_REWRITE_TOOL_GOOGLE],
-    };
-}
-
-// The reconciled kernel (acp-kernel#332) ships RULE_TOOL_NAME + the rule state
-// helpers but no wire tool objects. Synthesize all four wire shapes here so
-// every injection point (wire helpers, plugin manifest) serves one definition.
-const RULE_TOOL_DESCRIPTION = "Record a short, principle-level reminder so it survives context compression — the call and its result are protected and stay in context. Record when: the user calls out or repeatedly emphasizes a lesson; the user asks you to remember or follow a behavior; you personally hit a major pitfall worth remembering long-term. Keep each rule to one short line. Omit the rule argument to list recorded rules. To remove a recorded rule pass delete with its id (e.g. \"rule3\"); to remove every recorded rule pass clear: true. delete and clear are mutually exclusive with each other and with rule — use one operation per call.";
-const RULE_PARAM_SCHEMA = {
-    type: "object",
-    properties: {
-        rule: { type: "string", description: "Short principle-level reminder to record. Omit to list recorded rules." },
-        delete: { type: "string", description: "Id of a recorded rule to remove (e.g. \"rule3\"). Mutually exclusive with rule and clear." },
-        clear: { type: "boolean", description: "Remove every recorded rule at once. Mutually exclusive with rule and delete." },
-    },
-};
-export const RULE_TOOL = { name: RULE_TOOL_NAME, description: RULE_TOOL_DESCRIPTION, input_schema: RULE_PARAM_SCHEMA };
-export const RULE_TOOL_OPENAI = { type: "function" as const, function: { name: RULE_TOOL_NAME, description: RULE_TOOL_DESCRIPTION, parameters: RULE_PARAM_SCHEMA } };
-export const RULE_TOOL_RESPONSES = { type: "function" as const, name: RULE_TOOL_NAME, description: RULE_TOOL_DESCRIPTION, parameters: RULE_PARAM_SCHEMA };
-export const RULE_TOOL_GOOGLE = { name: RULE_TOOL_NAME, description: RULE_TOOL_DESCRIPTION, parameters: RULE_PARAM_SCHEMA };
 
 // #3400 (renamed to the acp_ prefix convention in #3546): acp_read_original_image —
 // fetch the ORIGINAL full-resolution bytes of an

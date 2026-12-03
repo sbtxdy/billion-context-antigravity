@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { SessionStore } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { exportSession, renderSessionJsonlFromTables, renderSessionJsonlFromSession } from "../src/export.ts";
-import { SqliteBackend } from "../src/storage/backend.ts";
 import { buildStoredPlaceholder, createInitialState } from "acp-kernel";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { Session } from "../src/session.ts";
@@ -78,7 +77,7 @@ test("--jsonl renders from the unified tables: header, blocks, dead refs (folded
             const unified = UnifiedStore.open(path.join(dir, "folded", "index.db"));
             try {
                 assert.ok(unified.getSessionRow(session.id), "full mode must have ingested the session");
-                const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(unified), session.id, false));
+                const lines = parseLines(await renderSessionJsonlFromTables(unified, session.id, false));
                 assert.equal(lines[0]!.type, "session");
                 assert.equal(lines[0]!.source, "unified");
                 assert.equal(lines[0]!.sessionId, session.id);
@@ -142,7 +141,7 @@ test("--jsonl includes retired (rewound) rows marked by retiredAt; live rows omi
             assert.equal(all.length, 3);
             assert.ok(all[0]!.retiredAt != null, "id-a is retired at the store level");
 
-            const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(store), "retired-1", false));
+            const lines = parseLines(await renderSessionJsonlFromTables(store, "retired-1", false));
             assert.equal(lines[0]!.type, "session");
             const msgsOut = lines.filter((l) => l.type === "message") as Record<string, unknown>[];
             assert.equal(msgsOut.length, 3, "the export must include the retired row (#4664)");

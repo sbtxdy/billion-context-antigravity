@@ -4,31 +4,24 @@ import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retriev
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
-import { featureEnabled } from "../rollout.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
+import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, absorbToolsFor, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { buildBlockOpsSystemPrompt } from "acp-kernel";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
-import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
@@ -155,21 +148,10 @@ export async function prepareGoogle(
     visibilityMarkers: boolean,
     upstreamOrigin: string,
     req: http.IncomingMessage,
-    decide?: DecideConfig,
     internalRebuild?: boolean,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
-    // #6525: the client may stamp the envelope (`biliMsgIds`) on plugin-wire
-    // full-resend turns. Read + strip it before anything can reach the real
-    // upstream, then pin behind the rollout gate (same contract as the openai/
-    // anthropic twins). Nothing extra is ever forwarded either way.
-    const incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
-    delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
-    // Same unconditional strip for the seqs carrier (biliLedgerSeqs) — parity
-    // with the openai/anthropic/responses prepare lanes: the real upstream
-    // must never see a field it does not know.
-    delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     const inboundMessageCount = Array.isArray(parsed.contents) ? parsed.contents.length : 1;
     let googleClientSystem = "";
     let googleSystemParts: string[] | undefined;
@@ -225,50 +207,7 @@ export async function prepareGoogle(
         let msgs = coreOut.msgs;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;
-        // Title-gen side-requests carry their own tiny system — reconciling
-        // them would pollute the conversation's anchor state.
-        if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
-            const outcome = reconcileSystemAnchor(session, "google", systemText, sessionId, log);
-            sysNotes = outcome.notes;
-            googleClientSystem = outcome.outbound;
-        }
         originalMessages = msgs;
-        // #6525/#4491 parity: pin identity to client-supplied ids (plugin lanes
-        // only — pure proxy traffic has no msgid channel), the SAME gated
-        // contract as the openai/anthropic twins. No watermark fast-path on
-        // this wire, so there is no `wpHit` skip.
-        let msgidPinned = false;
-        if (pluginMode && incomingMsgIds !== undefined) {
-            if (featureEnabled("pluginLaneServerHistory")) {
-                // #7439 follow-up: per-CORE or per-WIRE-ELEMENT full list
-                // (dual-mode, same rule as stage0 — a split group guarantees
-                // element count < core count, no ambiguity).
-                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
-                const v = wireHit
-                    ? validateWireMsgIds(incomingMsgIds, wireG!)
-                    : validateMsgIds(incomingMsgIds, msgs.length);
-                if (v.ok) {
-                    msgs = wireHit
-                        ? applyWireMsgIdPin(msgs, wireG!, v.ids)
-                        : applyMsgIdPin(msgs, v.ids);
-                    originalMessages = msgs;
-                    msgidPinned = true;
-                } else {
-                    log("warn", `[${sessionId}] [msgid] google-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#6525)`);
-                }
-            } else {
-                log("info", `[${sessionId}] [msgid] google-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#6525)`);
-            }
-        }
-        // #3756 snapshot render: the outbound prefix renders from the unified
-        // transcript (server-authoritative, fold-time ids — immune to identity
-        // re-mints #3752); only the live tail keeps the client's bytes.
-        // No-op returns `msgs` when the lane is inactive/degraded.
-        // reconcileFoldCoverage below still observes the CLIENT view.
-        // (#651 keeps reasoning-drop off this wire — Gemini validates
-        // thoughtSignature — so only tokenCount + processTurn consume the
-        // render view, unlike the openai/responses lanes' third consumer.)
         const rawInboundMessages = msgs;
         let renderMsgs = msgs;
         judgeBaseline = undefined;
@@ -281,13 +220,6 @@ export async function prepareGoogle(
         const absorbBlock = config.absorb;
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
         const absorbActive = absorbBlock?.enabled === true && shouldInject;
-        // #5765: block-lifecycle tools — one switch, off by default.
-        const blockOps = blockOpsTools();
-        const blockOpsActive = blockOpsEnabled(config) && shouldInject;
-        // acp_rule has no processTurn side effect (no markers/instructions are
-        // ever injected into messages), so unlike absorb it needs no loop-
-        // config stripping — only tool availability matters.
-        const rulesActive = rulesEnabled(config) && shouldInject;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
@@ -464,8 +396,6 @@ export async function prepareGoogle(
             if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
         }
         storeEffectiveAbsorb(session, loopConfig);
-        storeEffectiveBlockOps(session, loopConfig);
-        storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount, absorbViewMode);
         if (absorbActive || (session.state.viewLatches !== undefined && Object.keys(session.state.viewLatches).length > 0)) {
             const inboundTextById = new Map<string, string>();
@@ -498,31 +428,22 @@ export async function prepareGoogle(
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        // #2155: a self-heal-suppressed session stops nagging. #3004: the decide
-        // ladder's fallback is the ONE exception — it is the failure-recovery path
-        // and must reach the model even while suppression is latched, or the two
-        // mechanisms dead-lock (suppression gates this flag, which gates the branch
-        // that breaks it; release waits on compression only a nudge could prompt).
-        // Self-limiting: consumeFallback resets on the same round, so at most one
-        // advisory punches through per 3 consecutive decision failures.
-        const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
-        const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session);
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && !nudgeSuppressed(session) && !compressBreakerArmed(session);
         const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeSuppressed(session),
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
             modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, Math.max(loopConfig.nudge.growthFloor, (turn.nudge.breakdown?.ignoredBackoff ?? 1) > 1 ? (turn.nudge.breakdown?.growthFloor ?? 0) : 0), loopConfig.nudge.maxContextLimitPct)),
         });
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
+        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
@@ -653,7 +574,7 @@ export async function prepareGoogle(
         // and round-2 re-requests — skipping them here would fork the prefix
         // at every fold and collapse the upstream cache hit.
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(surface?.promptSections))), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(surface?.promptSections))), visibilityMarkers), laneDecisions.mcpDialect))); acpStandingPushed = true; }
         else if (!isTitleGen && renderStrategy !== "none") {
             // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
             const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
@@ -663,7 +584,6 @@ export async function prepareGoogle(
         // byte-stable once detected; never on a view that carries no ACP surface.
         if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
         googleOutboundSystem = sysParts.join("\n\n");
         // Untouched when nothing was added beyond the client's own text: the
         // original `systemInstruction` object then rides through byte-identical
@@ -682,7 +602,7 @@ export async function prepareGoogle(
             systemInstruction = parsed.systemInstruction;
         }
         if (injectTools) {
-            toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session));
+            toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : [])], surface?.toolPrompts, ccrEnabled(session));
         }
         const appendSanctionedTail = (text: string): void => {
             sanctionedTailTexts.push(text);
@@ -769,53 +689,15 @@ export async function prepareGoogle(
                     pendingNudgeLatch = { anchorId, text: finalText };
                 }
             };
-            // #2228: model-decided timing (see prepareAnthropic for the policy):
-            // gentle/over-limit T1 arms ask the model first; EMERGENCY and
-            // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
-            if (useDecide && ladderMode(session.metadata) === "fallback") {
-                consumeFallback(session.metadata);
-                try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
-                    nudgeOutcome = "skipped";
-                }
-            } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
-                const sideBody: Record<string, unknown> = { ...parsed, contents: [...rebuiltContents, { role: "user", parts: [{ text: buildDecisionPrompt(ranges) }] }], tools: toolsOut, systemInstruction, generationConfig: { ...(parsed.generationConfig ?? {}), maxOutputTokens: decide.maxTokens } };
-                stripDecisionReasoningFields("google", sideBody);
-                const outcome = await runNudgeDecision({ req, opts, protocol: "google", sideBody, session, log });
-                if (outcome.kind === "yes") {
-                    const span = resolveDecisionRange(outcome, ranges);
-                    if (span) {
-                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, false), visibilityMarkers));
-                    } else {
-                        nudgeOutcome = "skipped";
-                        log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
-                    }
+            try {
+                const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
+                if (rendered.text) {
+                    deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, false), visibilityMarkers));
                 } else {
-                    nudgeOutcome = "vetoed";
-                    // #3004: arm-level delivery truth (see the openai-lane note).
-                    log("info", `[${sessionId}] [acp-decide] tier-1 nudge arm not injected (${outcome.kind === "failed" ? `decision failed: ${outcome.detail}` : "model declined"}) — nothing sent this round`);
-                }
-            } else {
-                try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
-                    const renderedWithPayload = rendered.text;
-                    if (rendered.text) {
-                        deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, false), visibilityMarkers));
-                    } else {
-                        nudgeOutcome = "skipped";
-                    }
-                } catch {
                     nudgeOutcome = "skipped";
                 }
+            } catch {
+                nudgeOutcome = "skipped";
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";

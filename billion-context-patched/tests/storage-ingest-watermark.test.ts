@@ -533,64 +533,6 @@ test("watermark: snapshot-bearing sessions stay on the full path", () => {
     }
 });
 
-test("watermark: sampled verification still catches drift through the delta path", async () => {
-    const dir = tmpdir("bili-wm-verify-");
-    try {
-        const { shadow, store } = openShadow(dir);
-        try {
-            // 21 appends: save 1 full (watermark set), saves 2..21 all delta.
-            let k = 5;
-            shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, i) => msg(i))));
-            const s0 = stats(shadow);
-            assert.equal(s0.verifySamples, 1, "first ingest verifies");
-
-            // Tamper the CAS body under a tail row the delta path will NOT
-            // rewrite (the trusted prefix) — only a sampled read-back can
-            // catch it, exactly as pre-#3133.
-            const conn = openSqliteDatabase(path.join(dir, "index.db")).db;
-            try {
-                const row = conn.prepare("SELECT content_hash FROM messages WHERE session_id = ? ORDER BY seq LIMIT 1").get("wm-verify") as { content_hash: string } | undefined;
-                assert.ok(row, "row to tamper must exist");
-                conn
-                    .prepare("UPDATE content SET bytes = ? WHERE hash = ?")
-                    .run(Buffer.from(JSON.stringify({ id: "tampered", role: "user", contentType: "text", text: "tampered" }), "utf8"), row.content_hash);
-            } finally {
-                conn.close();
-            }
-
-            for (let i = 0; i < 20; i++) {
-                k += 1;
-                shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, j) => msg(j))));
-            }
-            const s1 = stats(shadow);
-            assert.equal(s1.deltaIngests, 20, "every post-watermark save took the delta path");
-            assert.equal(s1.verifySamples, 2, "verify runs on ingest 1 and 21 only");
-            assert.equal(s1.verifyOk, 1, "only the pre-tamper sample may pass");
-            assert.equal(s1.verifyDrift, 1, "the sampled save at n=21 must catch the CAS drift");
-            assert.equal(store.getMessages("wm-verify").length, k, "rows kept growing through the deltas");
-            // #3166 review: the drift backstop must HEAL, not only report —
-            // the watermark still vouches for a prefix the digest just proved
-            // stale, so it is dropped and the NEXT save re-points every tail
-            // slot through the exact full path. No byte-parity assertion
-            // here: the tamper corrupted the CAS BYTES under a known hash,
-            // and content addressing means a re-ingest of the same logical
-            // message legitimately lands on those bytes again (CAS repair is
-            // a separate integrity lane). The heal contract pinned here is
-            // pointer-level: watermark gone, next save full, row appended.
-            assert.equal(store.ingestWatermark("wm-verify"), null, "drift must clear the durable watermark");
-            k += 1;
-            shadow.record(mkLegacy("wm-verify", Array.from({ length: k }, (_, j) => msg(j))));
-            const s2 = stats(shadow);
-            assert.equal(s2.deltaIngests, 20, "post-drift save takes the full path");
-            assert.equal(store.getMessages("wm-verify").length, k, "full re-ingest appended the new row");
-        } finally {
-            shadow.close();
-            store.close();
-        }
-    } finally {
-        rmBestEffort(dir);
-    }
-});
 
 test("watermark: v4 database migrates to v12 additively; newer user_version no-ops", async () => {
     const dir = tmpdir("bili-wm-migrate-");
@@ -709,7 +651,6 @@ test("watermark: restart handoff — a foreign writer's trust is never inherited
             const s = stats(b);
             assert.equal(s.deltaIngests, 0, "first save after the handoff takes the full path");
             assert.equal(s.verifyDrift, 0, "no DIGEST DRIFT: the full path replaced A's rows");
-            assert.equal(s.verifyOk, 1, "sampled verification passes on the first ingest");
             const rows = storeB.getMessages("handoff");
             assert.equal(rows.length, 3, "A's orphaned rows are gone");
             assert.deepEqual(rows.map((r) => r.msgId), ["h_msg0", "h_msg1", "h_msg2"]);

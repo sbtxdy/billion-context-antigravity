@@ -39,7 +39,6 @@ async function startBare(opts: Partial<ProxyOptions>, captured: Captured[]): Pro
         debug: false,
         passthrough: false,
         passthroughSource: null,
-        chainContentDetection: false,
         autoUpdate: false,
         autoRestartOnUpdate: false,
         updateTag: "latest",

@@ -63,14 +63,6 @@ export interface SearchAlgorithm {
   score(docs: SearchDoc[], query: string): ScoredBlock[];
 }
 
-export interface AsyncSearchAlgorithm {
-  name: string;
-  description: string;
-  score(docs: SearchDoc[], query: string): Promise<ScoredBlock[]>;
-}
-
-export type AnySearchAlgorithm = SearchAlgorithm | AsyncSearchAlgorithm;
-
 export interface SearchResult {
   /** "block" or "message". */
   kind: SearchDocKind;
@@ -106,4 +98,4 @@ export interface MessageInput {
   tier?: number;
 }
 
-export const DEFAULT_ALGORITHM = "hybrid";
+export const DEFAULT_ALGORITHM = "substring";

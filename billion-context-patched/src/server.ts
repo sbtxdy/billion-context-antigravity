@@ -1,34 +1,72 @@
 import http from "node:http";
 import fs from "node:fs";
-import path from "node:path";
 import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, defaultPrompts, deactivateBlock } from "acp-kernel";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
+import { resolveCompress } from "./compress-settings.js";
 import type { ProxyOptions } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
-import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps } from "./config.js";
-import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
-import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
-import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
+import { findRoute, findRouteKey, resolveConfiguredOutputLimit, resolveMessageTimestamps } from "./config.js";
+import { loadRegistry, peekRegistryOutputLimit } from "./registry.js";
+import { upstreamTimeoutMs } from "./fetch-util.js";
+import { resolveProxyDecision, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { extractAntigravityTaskMessage, stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
-// Protocol codecs + the historical-image strip primitive live in the kernel now
-// (single source of truth shared with the omp/pi adapters): import from
-// "acp-kernel/wire" (kernel #215).
-import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
-import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
-import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
-import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, totalInFlight, postRebuildAnchorTokens, setPostRebuildAnchor, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
+import { learnedImageReserve, noteClientAbort } from "./cache-ledger.js";
+import { preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
+import { epochConfirmPending } from "./fold-reconcile.js";
+import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
+import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
+import { reapOrphanBlocks } from "./orphan-gc.js";
+import { recordConflict } from "./conflict-watch.js";
+import { getStore, setGlobalSessionCommitListener } from "./persist.js";
+import { log as loggerLog, configureLogger, closeLogger, isStreamWriteError, isBenignSocketRaceError, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { kernelWarnSink } from "./kernel-warn-channel.js";
+import { configureLogRetention } from "./log-retention.js";
+import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
+import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type SameLanePeer } from "./instance.js";
+import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
+import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
+import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
+import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
+import { tcpConnectable } from "./liveness.js";
+import { conversationHeaderSource } from "./session-id.js";
+import { reconcileDerivedLineage } from "./fork-adoption.js";
+import { flushPrefixAffinity, hydratePrefixAffinity } from "./affinity-persist.js";
+import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
+import type { BiliMessage } from "acp-kernel/wire";
+import { applyEstimateCalibration, currentCalibrationFactor, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, type WireProtocol } from "./util.js";
+import { BILI_TUNNEL_HEADER, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
+import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
+import { handle } from "./server/handle.js";
+import { bodyDumpEnabled } from "./server/observability.js";
+import {
+    clientErrorBackstopMs as knobClientErrorBackstopMs,
+    countTokensPassthrough as knobCountTokensPassthrough,
+    exposureLogIntervalMs as knobExposureLogIntervalMs,
+    keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
+    limitsReceiveBytes as knobLimitsReceiveBytes,
+    limitsMaxMessages,
+    logRetentionPolicy as knobLogRetentionPolicy,
+    postResponseLingerMs as knobPostResponseLingerMs,
+    preflightHoldGraceMs as knobPreflightHoldGraceMs,
+    requestWatchdogBudgetMs as knobRequestWatchdogBudgetMs,
+    streamKeepAliveMs as knobStreamKeepAliveMs,
+} from "./knobs.js";
+import { BILI_HOP_HEADER, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherMaxOutput } from "./server/context-window.js";
+import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
+import { outputBudgetField } from "./server/side-request.js";
+import { estimateWireOverhead, readOutputBudget } from "./server/budget.js";
+export { forward } from "./server/relay.js";
 
 function isVersionNewer(candidate: string, current: string): boolean {
     const parse = (v: string) => v.replace(/^v/, "").split("-")[0]!.split(".").map((n) => Number(n) || 0);
@@ -38,108 +76,6 @@ function isVersionNewer(candidate: string, current: string): boolean {
     }
     return false;
 }
-import {
-    coreToGoogle,
-    googleToCore,
-    googleSystemText,
-    injectGoogleSystem,
-    conversationSignalGoogle,
-    type GoogleContent,
-    type GoogleFunctionDeclaration,
-    type GoogleRequestBody,
-    type GoogleSystemInstruction,
-    type GoogleTool,
-} from "acp-kernel/wire";
-import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, retrieveToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
-import { absorbEnabled, storeEffectiveAbsorb } from "./absorb.js";
-import { ccrEnabled, ccrLoopConfig, ccrPluginWireOk, contentStoreOf, executeRetrieve, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes, storeEffectiveCcr, type CcrSettings } from "./store.js";
-import { buildIncomingImageIndex, pruneRetrieveImgExports } from "./image-restore.js";
-import { rulesEnabled, storeEffectiveRules } from "./rules-feature.js";
-import { storeEffectiveSearchPlanAware } from "./decompress-shared.js";
-import { applyRanges } from "./stream.js";
-import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
-import { epochConfirmPending } from "./fold-reconcile.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
-import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
-import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
-import { renderUI, handleConfigGet, handleConfigPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
-import { reapOrphanBlocks } from "./orphan-gc.js";
-import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
-import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
-import { kernelWarnSink } from "./kernel-warn-channel.js";
-import { configureLogRetention } from "./log-retention.js";
-import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
-import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
-import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
-import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
-import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
-import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
-import { tcpConnectable } from "./liveness.js";
-import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { reconcileSystemAnchor } from "./system-anchor.js";
-import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
-export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
-import { emitPreflightError } from "./stream-error.js";
-import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
-import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
-import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "./fork-adoption.js";
-import { flushPrefixAffinity, hydratePrefixAffinity, scheduleAffinityPersist } from "./affinity-persist.js";
-import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
-import { evaluateChain, extractChainCarriers, stripEmbeddedChainCarriers } from "./chain-checkpoint.js";
-import type { BiliMessage } from "acp-kernel/wire";
-import { appendSystemText, applyEstimateCalibration, currentCalibrationFactor, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
-
-import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
-
-import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
-import { dropCompatFieldsJson } from "./compat-drop.js";
-import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
-import { handle } from "./server/handle.js";
-import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
-import {
-    clientErrorBackstopMs as knobClientErrorBackstopMs,
-    countTokensPassthrough as knobCountTokensPassthrough,
-    exposureLogIntervalMs as knobExposureLogIntervalMs,
-    forceTextProtocol as knobForceTextProtocol,
-    keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
-    keepResponseId as knobKeepResponseId,
-    limitsReceiveBytes as knobLimitsReceiveBytes,
-    limitsMaxMessages,
-    limitsIngestBytes as knobLimitsIngestBytes,
-    logRetentionPolicy as knobLogRetentionPolicy,
-    noCompressPrompt as knobNoCompressPrompt,
-    noInjectTool as knobNoInjectTool,
-    postResponseLingerMs as knobPostResponseLingerMs,
-    preflightHoldGraceMs as knobPreflightHoldGraceMs,
-    renderNone as knobRenderNone,
-    requestWatchdogBudgetMs as knobRequestWatchdogBudgetMs,
-    streamKeepAliveMs as knobStreamKeepAliveMs,
-} from "./knobs.js";
-import { BILI_HOP_HEADER, anthropicBetaContextWindow, capRegistryWindowByStandard, expandedContextSuffixWindow, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherContextWindow, launcherMaxOutput, parseLauncherModelWindows, windowSourceLogged } from "./server/context-window.js";
-import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
-import { pipeThrough } from "./server/stream-io.js";
-import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
-import { droppedOpenaiParts } from "./wire-drop-warn.js";
-import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
-import { FoundationRejectError } from "./snapshot/plane.js";
-export { forward } from "./server/relay.js";
-
-
-// #1284: upstream targets already warned about a "not a model conversation →
-// relaying verbatim" verdict — misrouted third-party endpoints can retry in
-// tight loops. Bounded FIFO, same shape as warnedWireDropKeys.
-export const NON_CONVERSATION_RELAY_WARN_CAP = 4096;
-const nonConversationRelayWarned = new Set<string>();
-
-// #1295 review F4: (declaration, URL-pinned protocol) pairs already warned
-// about a modelEndpointPatterns/explicitProtocol conflict — a misconfigured
-// client retries in tight loops, so one warn per pair per process suffices.
-// Bounded FIFO, same shape as nonConversationRelayWarned.
-export const declPinConflictWarned = new Set<string>();
 
 // #1073/#3245: a forward-proxy-style (absolute-form) request whose authority IS
 // this instance's own listening endpoint is a fetch of us, not a tunnel — e.g.
@@ -728,15 +664,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         try {
             await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
         } catch (err) {
-            if (err instanceof FoundationRejectError) {
-                if (!res.headersSent) {
-                    res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
-                    res.end(JSON.stringify({ error: { message: err.message, type: "snapshot_identity_fault" } }));
-                } else {
-                    res.end();
-                }
-                return;
-            }
             const msg = String(err);
             const e = err as { name?: string; message?: string };
             // #411: a client cancel aborts the upstream fetch via
@@ -1378,23 +1305,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (process.env.BILI_PERSIST !== undefined) envKnobs.push(`BILI_PERSIST=${process.env.BILI_PERSIST}`);
         if (envKnobs.length > 0) {
             log("info", `[config] env overrides active (win over the config file): ${envKnobs.join(", ")}`);
-        }
-        // #3062: rollout state for the registry — the whole block is skipped
-        // while the registry is empty (the mechanism ships gating nothing; each
-        // adopter adds its own entry). The id prefix + bucket numbers let
-        // support tickets answer "why is feature X off for me" from one line.
-        warnRolloutConfigProblems();
-        if (Object.keys(ROLLOUT_FEATURES).length > 0) {
-            const rolloutId = rolloutInstallId();
-            const gated = rolloutDecisions(rolloutId);
-            if (gated.length > 0) {
-                log(
-                    "info",
-                    `[rollout] install ${rolloutId.slice(0, 8)} — ${gated
-                        .map((d) => `${d.feature}=${d.enabled ? "on" : "off"}(${d.source}, ${d.bucket}/${BP_MAX} vs ${d.percentBp}bp${d.base ? `, base ${d.base}` : ""})`)
-                        .join(", ")}`,
-                );
-            }
         }
         if (nonLoopbackBind) {
             log(
@@ -2605,50 +2515,6 @@ export function usageGradeInputBaseline(session: Session): number {
 // hop-marker chain, bypass/passthrough marks, route/global passthrough #661,
 // decode-fail fallback, count_tokens) bypasses the prepares — a stamped
 // full-resend body would otherwise ship biliMsgIds to a real model endpoint
-// (strict-schema upstreams 400 'Extra inputs are not permitted'; #661 body
-// fingerprinting breaks). A body WITHOUT the fields passes back
-// byte-identical, so #661's contract is untouched in the normal case.
-export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: string) => void): Buffer {
-    if (bodyBuffer.length === 0) return bodyBuffer;
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
-    } catch {
-        return bodyBuffer;
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
-    const p = parsed as Record<string, unknown>;
-    const hasIds = Object.prototype.hasOwnProperty.call(p, MSG_IDS_BODY_FIELD);
-    const hasSeqs = Object.prototype.hasOwnProperty.call(p, MSG_SEQS_BODY_FIELD);
-    if (!hasIds && !hasSeqs) return bodyBuffer;
-    if (hasIds) delete p[MSG_IDS_BODY_FIELD];
-    if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
-    log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
-    return Buffer.from(JSON.stringify(p), "utf8");
-}
-
-// #1757: protocol-neutral companion to scrubAnthropicPck for opt-in
-// compat.dropFields — client-fixed fields some strict-schema gateways reject
-// (SenseNova Responses 400 'json: unknown field "summary"' on pi-ai's fixed
-// reasoning.summary). Structural key deletion only (string leaves such as
-// tool-call arguments are never touched); a body with none of the configured
-// paths passes back byte-identical, so #661's fingerprinting contract is
-// untouched in the normal case (same guarantee as #1403).
-export function scrubCompatDrop(bodyBuffer: Buffer, dropPaths: readonly string[], log: (level: string, msg: string) => void): Buffer {
-    if (dropPaths.length === 0 || bodyBuffer.length === 0) return bodyBuffer;
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
-    } catch {
-        return bodyBuffer;
-    }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
-    const dropped = dropCompatFieldsJson(parsed as Record<string, unknown>, dropPaths);
-    if (dropped === 0) return bodyBuffer;
-    log("info", `stripped ${dropped} field(s) per compat.dropFields (${dropPaths.join(", ")}) from verbatim forward (#1757)`);
-    return Buffer.from(JSON.stringify(parsed), "utf8");
-}
-
 export function isCountTokensRequest(method: string, urlPath: string, hasBody: boolean): boolean {
     return (
         method === "POST" &&
@@ -2765,63 +2631,6 @@ export function buildForwardTarget(
     const decision = resolveProxyDecision(opts.routes, opts.proxy, route?.rewrittenUrl ?? upstreamUrl, opts.proxyFallback);
     logUpstreamProxyDecision(opts, upstreamUrl, decision);
     return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
-}
-
-// #2228: model-decided nudge timing — the side-channel decision call. It
-// reuses the main request's forward target (same URL/headers/proxy/resign
-// arm) so the session's stable prefix lands on the SAME cache line as the
-// main turn; only the tail differs (one neutral question, small output
-// budget). The answer never enters any history — it only decides whether the
-// main request gets a directive or nothing. Timeout-bounded (no client abort
-// handle exists at prepare time): a hung decision degrades to "inject
-// nothing this round", and repeated hard failures fall back to the legacy
-// advisory nudge via the ladder in nudge-decide.ts.
-export async function runNudgeDecision(args: {
-    req: http.IncomingMessage;
-    opts: ProxyOptions;
-    protocol: "anthropic" | "openai" | "google" | "responses";
-    sideBody: Record<string, unknown>;
-    session: Session;
-    log: (level: string, msg: string) => void;
-}): Promise<DecisionOutcome> {
-    const { req, opts, protocol, sideBody, session, log } = args;
-    let outcome: DecisionOutcome;
-    try {
-        const route = resolveUpstream(opts, req.url ?? "", req);
-        const target = buildForwardTarget(req, opts, route);
-        let url = target.upstreamUrl;
-        if (protocol === "google" && url.includes(":streamGenerateContent")) {
-            url = url.replace(":streamGenerateContent", ":generateContent");
-        }
-        const bodyStr = JSON.stringify(sideBody);
-        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
-        try {
-            if (!response.ok) {
-                outcome = { kind: "failed", detail: `HTTP ${response.status}` };
-            } else {
-                const text = await response.text();
-                let json: Record<string, unknown> | null = null;
-                try {
-                    json = JSON.parse(text) as Record<string, unknown>;
-                } catch {
-                    json = null;
-                }
-                outcome = parseDecision(json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text));
-            }
-        } finally {
-            clearTimer();
-        }
-    } catch (e) {
-        outcome = { kind: "failed", detail: String(e) };
-    }
-    recordDecision(session.metadata, outcome.kind !== "failed");
-    markDirty(session);
-    log(
-        outcome.kind === "failed" ? "warn" : "info",
-        `[acp-decide] session=${session.id} ${protocol}: ${outcome.kind === "failed" ? outcome.detail : outcome.kind === "yes" ? `yes${outcome.range ? ` (${outcome.range})` : ""}` : "no"}`,
-    );
-    return outcome;
 }
 
 // #247: context exceeds the (new) model's window — usually right after a

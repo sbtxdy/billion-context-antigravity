@@ -28,32 +28,23 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { emitPreflightError } from "../stream-error.js";
 import { affinityToken, clientConversationHeader } from "../session-id.js";
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
-import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume } from "../fork-adoption.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
-import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
 import { checkTunnelDestination, tunnelAllowlistFromEnv } from "../tunnel-guard.js";
-import { resolveCompatDropFields } from "../compat-drop.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
-import { matchModelEndpoint } from "../model-endpoints.js";
 import { imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, wrapV1Internal } from "../v1internal.js";
 import { BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { isAudioOutputCall, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard } from "./side-request.js";
-import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
-import { MSG_IDS_BODY_FIELD, incomingMsgIdsHeader, incomingMsgIdsOf } from "../msgid-pin.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
-import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { handleAdminRoute } from "./admin.js";
 import { storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
-import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
-import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, selfAddressedLocalPath, scrubCompatDrop, scrubMsgIdFields, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { BodyTooLargeError, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, selfAddressedLocalPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { logRequestCost } from "./request-cost.js";
 
 // #7168/#7439: DSH rides top-level `dsh_*` client extensions on every request —
@@ -75,10 +66,6 @@ function withoutDshClientExtensions(parsed: unknown): unknown {
     return out;
 }
 
-// #5243: warn-once per model when the live codex model table is unavailable and
-// window sizing falls back to config.toml model_context_window.
-const codexConfigWindowWarned = new Set<string>();
-
 // #6220: BILI_PLUGIN_BYPASS forces the bypass decision for EVERY request, and
 // both forced states carry an approved risk that must not be silent (decision
 // thread #6220): force-on with the in-process compressor absent sends all
@@ -99,12 +86,6 @@ let bypassOverrideOffWarned = false;
 // truncated subviews never adopt weakly regardless of ratio.
 const WEAK_ADOPT_MIN_PREFIX_RATIO = 0.8;
 
-// #6088: warn-once per (pre-fork) session when a request negotiates Anthropic
-// message threads — every turn then carries only the newest message(s), so the
-// session silently never compresses. Keyed by the base id so `|sub:` forks of
-// the same conversation do not repeat the line.
-const messageThreadsWarned = new Set<string>();
-
 // #2986: the derivedFromSessionId link is what keeps a kind child session
 // reachable along its parent chain after a restart — without it the shared
 // prefix is re-sent whole and over-window requests 503 (the #2985 failure). It
@@ -121,14 +102,6 @@ function persistLineageLinkNow(session: Session): void {
         loggerLog("warn", `[${session.id}] [lineage] immediate lineage persist failed (${String(err)}); the debounced save will retry (#2986)`);
     });
 }
-
-/** Vertex model ids are mixed-convention — `claude-haiku-5-5` is bare while
- *  others carry an `@YYYYMMDD` tag — so the path-derived id is normalised before
- *  any model-keyed lookup. Logged once per raw id: a silent rewrite would make a
- *  lookup miss read as "compression chose not to", and a line per request would
- *  be noise on a stream that re-sends the same id every turn. */
-const vertexModelNormalised = new Set<string>();
-const VERTEX_MODEL_LOG_CAP = 64;
 
 export async function handle(
     req: http.IncomingMessage,
@@ -168,17 +141,6 @@ function memProbe(debug: boolean, log: (level: string, msg: string) => void, ses
     log("debug", `[${sessionId}] mem-probe ${stage}: heap=${mi(mu.heapUsed)} external=${mi(mu.external)} rss=${mi(mu.rss)}${payloadBytes !== undefined ? ` payload=${payloadBytes}B` : ""}`);
 }
 
-// #6884: non-empty header presence, proto-agnostically over Node's header map
-// (string values, string[] tolerated for folded multi-values; anything else
-// counts as absent). Lane evidence for the wire-client sidecar clauses in
-// handleRequest — same trust tier as the verbatim session-id roster
-// (src/session-id.ts): the header is client-stamped, not bili-derived.
-function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
-    const v = h[name];
-    if (typeof v === "string") return v.length > 0;
-    if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
-    return false;
-}
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -293,31 +255,12 @@ async function handleRequest(
                 route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`,
             )
             : undefined;
-        // #1295: declared endpoints are checked BEFORE the built-in path tables —
-        // one config source (src/model-endpoints.ts) feeds both this classifier
-        // and the client-side fetch claim, so the two gates can no longer drift.
-        // The target URL mirrors buildForwardTarget's derivation exactly.
-        const declaredTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
-            .replace(/^mitm:\/\//, "https://");
-        const declared = matchModelEndpoint(opts.modelEndpoints, declaredTarget);
         if (req.method !== "POST" || bodyBuffer.length === 0) {
             protocol = null;
         } else if (route?.explicitProtocol !== undefined) {
-            if (declared !== undefined && route.explicitProtocol !== declared.wire) {
-                const key = `${declared.match}|${route.explicitProtocol}`;
-                if (!declPinConflictWarned.has(key)) {
-                    declPinConflictWarned.add(key);
-                    if (declPinConflictWarned.size > NON_CONVERSATION_RELAY_WARN_CAP) {
-                        declPinConflictWarned.delete(declPinConflictWarned.values().next().value as string);
-                    }
-                    loggerLog("warn", `modelEndpointPatterns declares ${declared.match} as ${declared.wire} but the request URL pins explicit protocol ${route.explicitProtocol}; the URL pin wins — check for a stale declaration or a client baseUrl that pins the other family`);
-                }
-            }
             protocol = route.explicitProtocol === "google" ? "google" : null;
         } else if (declaredProtocol !== undefined) {
             protocol = declaredProtocol === "google" ? "google" : null;
-        } else if (declared !== undefined) {
-            protocol = declared.wire === "google" ? "google" : null;
         } else {
             let destPath = urlPath;
             if (route?.rewrittenUrl !== undefined) {
@@ -405,28 +348,11 @@ async function handleRequest(
         res.end(JSON.stringify({ error: { type: "invalid_request", message: String(err) } }));
         return;
     }
-    // #1757: resolve compat.dropFields once, ahead of the verbatim branches
-    // that forward before reaching the final boundary (they can't use
-    // forward()'s own resolution). Same destination derivation as
-    // buildForwardTarget, so the list matches what the processed path applies.
-    const compatDropPaths = resolveCompatDropFields(opts.routes, forwardUpstreamUrl(req, opts, route), opts.compat?.dropFields);
-    // #1117: an unattributed in-process caller (native patch marked it — its
-    // URL was already /bili/-routed by the settings overlay, so refusal was
-    // impossible client-side) relays byte-untouched, mirroring a direct send
-    // without the overlay: no session, no injection, no guard. Same raw
-    // forward as the #920 bypass.
     if (passthroughMark) {
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(bodyBuffer, compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel);
+        await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel);
         return;
     }
-    // #300: bili→bili chain detection. If the inbound request already carries
-    // the x-bili-hop marker, an upstream bili instance already ran the
-    // compression pipeline on it. Processing it again would double-compress
-    // and corrupt session state (#292). Skip ALL processing (no tool/tag
-    // injection, no acp-loop, no session state) and pass the request through
-    // verbatim. Clients never send this header, so its presence on an inbound
-    // request always means "came from a bili instance".
     const hopMarker = headerValue(req, BILI_HOP_HEADER);
     if (hopMarker !== undefined) {
         const selfLoop = hopMarker === instanceId;
@@ -434,27 +360,6 @@ async function handleRequest(
             ? `[chain] inbound request carries THIS instance's ${BILI_HOP_HEADER} marker (${hopMarker}) — self-loop detected. Passing through without processing; check your upstream config (it may point back to this instance).`
             : `[chain] inbound request carries ${BILI_HOP_HEADER} from another bili instance (${hopMarker}) — bili→bili chain detected. Passing through without processing to avoid double compression; keep only one bili instance in the chain.`);
     }
-    // #1086: byte pre-filter for the ACP-artifact content fallback — the only
-    // remaining signal when a middlebox strips x-bili-hop. The DECISION is
-    // deferred until session identity is resolved below: artifacts in a
-    // session THIS instance processed are self-produced and must run through
-    // the kernel (v0.1.133 judged them chains before binding, which stopped
-    // compression permanently on single-instance setups).
-    // #1100: "no local state ⇒ foreign" is only sound when persistence proves
-    // ownership across a restart. With BILI_PERSIST=0 an instance can't recover
-    // ownership, so "no state" is ambiguous with our own replayed session — a
-    // decisive passthrough would re-brick compression (#1086). Skip the fallback
-    // entirely when the store is disabled; the hop marker above still catches chains.
-    const artifactSeed = hopMarker === undefined && bodyBuffer.length > 0
-        && opts.chainContentDetection !== false && getStore().enabled && artifactSeedHit(bodyBuffer);
-    // #920: legacy opencode-acp sessions bypass the whole pipeline. The thin
-    // plugin stamps this header per request for sessions with acp state on
-    // disk; acp owns their context in-process, so binding/injecting/compressing
-    // here would double-manage it. Raw forward, zero state touched.
-    // #6220: BILI_PLUGIN_BYPASS overrides this decision per request —
-    //   "on"  → force bypass (every request forwarded verbatim)
-    //   "off" → never bypass (ignore the header)
-    //   unset → current behavior (the header decides)
     const bypassOverride = pluginBypassOverride();
     const headerBypass = headerValue(req, BILI_PLUGIN_BYPASS_HEADER) === "1";
     if (bypassOverride === "on" && !bypassOverrideOnWarned) {
@@ -469,15 +374,10 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(bodyBuffer, compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
-    // Per-request context limit: look up body.model against the per-route model
-    // declaration in providers.json first (same model can have different
-    // windows behind different relays), then the built-in table. Falls back to
-    // the global env default if neither matches.
-    // Parse body once and reuse everywhere (fixes duplicate JSON.parse).
     let parsed: unknown = null;
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
@@ -490,7 +390,7 @@ async function handleRequest(
             parsed = null;
         }
     }
-    if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
+    parsed = withoutDshClientExtensions(parsed);
     // #3129: CloudCode/Antigravity v1internal dialect — unwrap the outer envelope
     // so the pipeline sees a standard GoogleRequest, and decide identity. The
     // inner request.sessionId is a constant FNV-1a hash, so identity comes from
@@ -526,7 +426,7 @@ async function handleRequest(
             const requestTypeLabel = typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro";
             if (!guard.blocked) {
                 log("info", `v1internal background utility call (requestType=${requestTypeLabel}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-                await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(bodyBuffer, compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+                await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
                 return;
             }
             // Over window: shrink inner.contents to fit (first user instruction
@@ -541,7 +441,7 @@ async function handleRequest(
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
                 log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
-                await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(newBuffer, compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+                await forward(req, res, opts, newBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
                 return;
             }
             // Still over after shrinking (pathological single giant message):
@@ -581,50 +481,6 @@ async function handleRequest(
         if (Array.isArray(p.contents)) return p.contents.length;
         return null;
     })();
-    // #1395 step 3 (#1421): chain-checkpoint ENFORCEMENT — first-processor-
-    // wins. A verifiable checkpoint means an upstream bili already ran the
-    // pipeline on this exact body: forward it verbatim (pipeline skipped)
-    // instead of re-running kernel/injection. Only trusted verdicts skip;
-    // stale-unmatched carriers are stripped and processed normally (this
-    // instance becomes the processor and re-stamps on egress in forward()).
-    // Gated like the legacy artifact fallback (chainContentDetection) and
-    // skipped when x-bili-hop is present (that path already decides).
-    let chainSkip = false;
-    if (protocol && hopMarker === undefined && opts.chainContentDetection !== false && parsed !== null && typeof parsed === "object") {
-        try {
-            const chainCtx = evaluateChain(parsed, protocol);
-            if (chainCtx.verdict !== "none") {
-                const sel = chainCtx.selected;
-                const selTxt = sel ? ` (v=${sel.v} processor=${sel.processor} issued-at=${sel.issuedAt} request-id=${sel.requestId})` : "";
-                const malTxt = chainCtx.malformed > 0 ? ` malformed=${chainCtx.malformed}` : "";
-                const head = `[chain] inbound ${protocol} request carries ${chainCtx.candidates.length} chain checkpoint(s) — verdict=${chainCtx.verdict}${selTxt}${malTxt}`;
-                switch (chainCtx.verdict) {
-                    case "valid":
-                        chainSkip = true;
-                        log("info", `${head}; first-processor-wins: forwarding verbatim, pipeline skipped (#1421)`);
-                        break;
-                    case "recent-mismatch":
-                        chainSkip = true;
-                        log("warn", `${head}; interop: forwarding verbatim + warn (well-formed fresh checkpoint, no digest match — body may have drifted since stamp) (#1421)`);
-                        break;
-                    case "stale":
-                        if (chainCtx.selectedMatched) {
-                            chainSkip = true;
-                            log("warn", `${head}; digest match but out-of-window/future timestamp — forwarding verbatim + warn (replay or clock skew) (#1421)`);
-                        } else {
-                            parsed = extractChainCarriers(parsed, protocol).stripped;
-                            log("info", `${head}; no digest match — stripping stale checkpoint(s), processing normally (#1421)`);
-                        }
-                        break;
-                    case "invalid":
-                        log("warn", `${head}; never trusted — processing normally (#1421)`);
-                        break;
-                }
-            }
-        } catch (err) {
-            log("debug", `[chain] evaluation failed (${String(err)}); ignoring`);
-        }
-    }
     // #806: a parseable body missing the conversation field used to crash the
     // kernel's conversation-signal fingerprint (body.messages.find on undefined —
     // top-level arrays included) and surface as an opaque 502; #806 answered that
@@ -814,7 +670,7 @@ async function handleRequest(
     // this request — skip the whole pipeline (prepared stays null) so the
     // passthrough path below forwards it verbatim. #1421: `chainSkip` is the
     // content-level twin of the same decision (verifiable checkpoint present).
-    if (!opts.passthrough && !routePassthrough && !chainSkip && hopMarker === undefined && protocol && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    if (!opts.passthrough && !routePassthrough && hopMarker === undefined && protocol && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const sessionHeader = headerValue(req, opts.sessionHeader);
         const clientConv = clientConversationHeader(req.headers);
         const convHeader = clientConv ?? sessionHeader;
@@ -824,14 +680,6 @@ async function handleRequest(
             source: v1ConvId || convHeader ? ("header" as const) : ("content-fingerprint" as const),
             clientProvided: !!v1ConvId || !!convHeader,
         };
-        const stampedInboundMsgIds = incomingMsgIdsOf(parsed);
-        const headerStampedMsgIds = stampedInboundMsgIds === undefined
-            ? incomingMsgIdsHeader(req.headers["x-bili-msg-ids"])
-            : undefined;
-        const inboundMsgIds = stampedInboundMsgIds ?? headerStampedMsgIds;
-        if (stampedInboundMsgIds === undefined && inboundMsgIds !== undefined) {
-            (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD] = [...inboundMsgIds];
-        }
         const conversation = googleIdentity.value;
         const clientProvided = googleIdentity.clientProvided;
         let affinityMessagesCache: unknown[] | null = null;
@@ -842,7 +690,6 @@ async function handleRequest(
             return affinityMessagesCache;
         };
         let anonAffinity: AnonymousAffinity | null = null;
-        let anonProvenance: AnonymousProvenance | undefined;
         if (!clientProvided) {
             anonAffinity = prefixAffinity.resolve(affinityMessageList());
             if (!anonAffinity) {
@@ -852,26 +699,15 @@ async function handleRequest(
                 return;
             }
             if (anonAffinity.via === "simhash" && anonAffinity.adoption) {
-                // #2265: the exact chain broke (client-side decorative rewrite,
-                //  e.g. Trae re-stamping model tags) but chain-level similarity
-                //  re-attached the EXISTING session — fold state survives.
                 log("info", `[prefix-affinity] simhash adoption: anonymous ${protocol} request → session ${anonAffinity.sessionId} (chain rewritten client-side; ${Math.round(anonAffinity.adoption.coverage * 100)}% of ${anonAffinity.matchedDepth} positions similar, mean Hamming ${anonAffinity.adoption.meanHamming.toFixed(1)} — re-attaching, compression state preserved #2265)`);
                 loggerLog("info", `[prefix-affinity] session ${anonAffinity.sessionId} re-attached via simhash alignment (coverage ${Math.round(anonAffinity.adoption.coverage * 100)}%, depth ${anonAffinity.matchedDepth}/${anonAffinity.incomingDepth})`);
             } else if (anonAffinity.matchedDepth > 0) {
                 log("info", `[prefix-affinity] anonymous ${protocol} request → session ${anonAffinity.sessionId} (prefix match depth=${anonAffinity.matchedDepth}/${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}; fork semantics: diverged histories split on their next request)`);
                 loggerLog("info", `[prefix-affinity] session ${anonAffinity.sessionId} matched at depth ${anonAffinity.matchedDepth}/${anonAffinity.incomingDepth} (tail=${anonAffinity.tailHash.slice(0, 8)})`);
             } else {
-                // #2879: this fresh mint is the ONE observable moment the
-                // producer exists — capture its fingerprint here or the pfa-*
-                // ledger is forever unattributable (H1/H2 could not be told
-                // apart from #2847's files). First-writer-wins downstream.
-                anonProvenance = buildAnonymousProvenance(req.headers, affinityMessageList(), req.socket?.remoteAddress);
-                const provSuffix = `; ua=${JSON.stringify(anonProvenance.ua ?? "-")} plugin=${anonProvenance.pluginAgent ?? "-"} first=${JSON.stringify(anonProvenance.firstMsg ?? "-")}`;
                 const lineage = anonAffinity.lineage ? `; lineage=${anonAffinity.lineage.reason} of ${anonAffinity.lineage.parents.join(",")}` : "";
-                log("info", `[prefix-affinity] new anonymous session ${anonAffinity.sessionId} (depth=${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix})`);
-                loggerLog("info", `[prefix-affinity] new session ${anonAffinity.sessionId} at depth ${anonAffinity.incomingDepth} (tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix})`);
-                // A verified anonymous history replay is evidence of possible
-                // identity loss, not proof that the identified client moved.
+                log("info", `[prefix-affinity] new anonymous session ${anonAffinity.sessionId} (depth=${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}${lineage})`);
+                loggerLog("info", `[prefix-affinity] new session ${anonAffinity.sessionId} at depth ${anonAffinity.incomingDepth} (tail=${anonAffinity.tailHash.slice(0, 8)}${lineage})`);
                 if (anonAffinity.orphanSuspect !== undefined && anonAffinity.orphanSuspect.length > 0) {
                     const suspects = anonAffinity.orphanSuspect.join(", ");
                     log("warn", `[prefix-affinity] anonymous ${protocol} replay matches a full history prefix of identified session(s) ${suspects} — possible identity loss; original session state retained (#2791 family)`);
@@ -884,21 +720,7 @@ async function handleRequest(
             }
         }
         const sessionId = anonAffinity ? anonAffinity.sessionId : conversation;
-        // Tag every downstream log line of THIS request with the session id
-        // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the
-        // codebase): the web log view and plain grep can now pull process-level
-        // context around a session instead of only the few call sites that
-        // embed the id manually. One statement, runs in this request's own
-        // async context, so concurrent requests never cross-contaminate.
         enterSessionContext(sessionId);
-        if (artifactSeed) {
-            const artifactKind = detectAcpArtifacts(bodyBuffer, parsed);
-            if (artifactKind !== null && !hasProcessedState(sessionId, { protocol })) {
-                log("warn", `[chain] inbound ${protocol} request carries ACP compression artifacts (${artifactKind}) but neither ${BILI_HOP_HEADER} nor local compression state for session ${sessionId}. Historical ACP content is advisory-only — continuing to processTurn so this session establishes ownership (#1357).`);
-            } else if (artifactKind !== null) {
-                log("debug", `[chain] ACP artifacts (${artifactKind}) belong to this instance's own session ${sessionId} — self-produced, processing normally (#1086)`);
-            }
-        }
         // Two separate uses of the conversation signal:
         //  - `affinity`: a client-supplied identity value forwarded upstream
         //    as x-session-id for sticky-routing / cache pools. Proxy-generated
@@ -942,15 +764,11 @@ async function handleRequest(
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
             scheduleAffinityPersist();
-            // The rest of this stamp is latest-wins; `producer` is NOT — the
-            // mint request's fingerprint must survive every later turn (#2879).
-            const existingProducer = (session.metadata.anonymousPrefixAffinity as { producer?: AnonymousProvenance } | undefined)?.producer;
             session.metadata.anonymousPrefixAffinity = {
                 depth: anonAffinity.incomingDepth,
                 tailHash: anonAffinity.tailHash,
                 via: anonAffinity.via,
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
-                ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
         } else if (clientProvided) {
             // #1486: track identified clients' chains too, so a resume that
@@ -1289,8 +1107,7 @@ async function handleRequest(
             }
             const sideReason = sideLane.reason;
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
-            let sideBody = scrubCompatDrop(bodyBuffer, compatDropPaths, log);
-            sideBody = scrubMsgIdFields(sideBody, log);
+            const sideBody = bodyBuffer;
             const sidePrepared: Prepared = {
                 body: sideBody,
                 session,
@@ -1632,12 +1449,6 @@ async function handleRequest(
                     tickPostRebuildAnchor(session);
                     const cs = resolveCompress(opts.routes, providerDestUrl, requestModel, opts.compress);
                     preparedCs = cs;
-                    // #2228: model-decided nudge timing — resolved through the standard
-                    // three-level compress cascade; presence of the object enables the
-                    // side-call decision path at tier-1 arms (off unless explicitly set).
-                    const decide = cs.nudgeModelDecided === true
-                        ? { maxTokens: typeof cs.nudgeDecisionMaxTokens === "number" && cs.nudgeDecisionMaxTokens > 0 ? Math.floor(cs.nudgeDecisionMaxTokens) : DEFAULT_DECIDE_MAX_TOKENS }
-                        : undefined;
                     // #1279: stamp this request's effective cache-economics price
                     // profile on the session so request-context-free report faces
                     // (acp_cache / /acp-cache / __bili/cache-report) price folds
@@ -1718,15 +1529,11 @@ async function handleRequest(
                     if (countTokens) {
                         return prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model);
                     }
-                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, internalRebuild);
+                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild);
                     preparedOut.model = requestModel;
                     return preparedOut;
                 };
-                const runPrepare = async (internalRebuild?: boolean): Promise<Prepared> => {
-                    const p = await runPrepareInner(internalRebuild);
-                    noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
-                    return p;
-                };
+                const runPrepare = runPrepareInner;
                 // #3450: ONE wall per request — on the refold path the
                 // prepare/nudge stage must judge against the same window the
                 // preflight stage folds on. min(declared, stated): the
@@ -2007,18 +1814,8 @@ async function handleRequest(
     }
     if (!prepared && !forwarded) {
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
-            // A declared model endpoint (src/model-endpoints.ts) is by definition
-            // a recognized URL — GET/HEAD probes or empty-body POSTs against it
-            // are health checks, not misrouted model traffic; "unrecognized
-            // path" warnings here would be pure noise (#1295 review F6). This
-            // mirrors buildForwardTarget's URL derivation exactly.
-            const rawUrl = req.url ?? "";
-            const probeTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(rawUrl) ? rawUrl : `${opts.upstream}${urlPath}`)
-                .replace(/^mitm:\/\//, "https://");
-            if (!matchModelEndpoint(opts.modelEndpoints, probeTarget)) {
-                logUnrecognizedPath(log, req.url ?? "");
-            }
+            logUnrecognizedPath(log, req.url ?? "");
         }
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(bodyBuffer, compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forward(req, res, opts, bodyBuffer, null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }

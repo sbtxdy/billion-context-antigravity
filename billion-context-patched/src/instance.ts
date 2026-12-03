@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveZonePortBase } from "./config.js";
 import { stateDir } from "./paths.js";
 
 /** Instance registry (#394/#403/#417): the proxy-origin file is upgraded from
@@ -96,31 +95,6 @@ function instanceFilePath(): string {
     return path.join(stateDir(), "proxy-origin");
 }
 
-function portZoneFilePath(): string {
-    return path.join(stateDir(), "port-zone.json");
-}
-
-/** #1660: the sticky per-lane port inside the self-managed zone. The +1
- *  ladder can drift a lane off its base (EADDRINUSE at 18787 → 18788 → …);
- *  once a lane runs at a drifted port, every later launch must TRY that
- *  port first — the lane's persistent wrappers and managed URLs point at
- *  it. Tolerates a missing/garbage file (undefined → base). */
-function readZonePort(lane: string, file: string = portZoneFilePath()): number | undefined {
-    let raw: string;
-    try {
-        raw = fs.readFileSync(file, "utf8");
-    } catch {
-        return undefined;
-    }
-    try {
-        const parsed = JSON.parse(raw) as { lanes?: Record<string, unknown> };
-        const v = parsed?.lanes?.[lane];
-        if (typeof v === "number" && Number.isInteger(v) && v > 0 && v < 65536) return v;
-        return undefined;
-    } catch {
-        return undefined;
-    }
-}
 
 /** #1660: record a lane's settled zone port (the spawn path writes the port
  * the child ACTUALLY bound — preferred or laddered). Best-effort RMW via the
@@ -146,9 +120,6 @@ export function writeSpawnPortLog(preferredPort: number, line: string): void {
     } catch {}
 }
 
-export function lanePreferredPort(lane: string, env: NodeJS.ProcessEnv = process.env, file: string = portZoneFilePath()): number {
-    return readZonePort(lane, file) ?? resolveZonePortBase(env);
-}
 
 /** #1723: identify the EADDRINUSE holder BEFORE laddering (#1660 follow-up).
  *  Upgrade-restart overlap: the new build's child tries the lane's sticky
@@ -696,36 +667,6 @@ export function warnOnNewPeers(
     return fresh;
 }
 
-/** #1232: every LIVE registered instance as a full identity record. The
- *  single proxy-origin file is last-writer-wins and cannot represent
- *  per-lane proxies (#1225/#1231); the registry IS the directory listing,
- *  so it is the authoritative multi-instance view behind attach decisions.
- *  Dead owners are skipped here (reaped lazily on the next registration).
- *  Markers from pre-#1232 builds carry no fingerprint → never attachable. */
-function discoverLiveInstances(): ProxyInstanceFile[] {
-    const out: ProxyInstanceFile[] = [];
-    for (const e of readAllRegistryEntries()) {
-        if (!isPidAlive(e.pid)) continue;
-        out.push({
-            origin: e.origin,
-            instanceId: e.instanceId,
-            pid: e.pid,
-            startedAt: e.startedAt,
-            host: e.host ?? "",
-            port: e.port,
-            passthrough: Boolean(e.passthrough),
-            mitmDomains: e.mitmDomains ?? [],
-            modelWindows: e.modelWindows ?? {},
-            modelMaxOutputs: e.modelMaxOutputs,
-            lane: e.lane,
-            codeFingerprint: e.codeFingerprint,
-            // #7861: carry the store identity so the attach decision can
-            // refuse peers serving a DIFFERENT sessions dir.
-            sessionsDir: e.sessionsDir,
-        });
-    }
-    return out;
-}
 
 /** Unlinks only our own marker; cannot clobber another instance's entry (#527). */
 export function unregisterInstance(instanceId: string): void {

@@ -7,7 +7,6 @@ import type { ProxyOptions } from "../config.js";
 import { loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
-import { resetEgressModuleCache } from "../egress-transforms.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
@@ -16,7 +15,6 @@ import { logGenerations } from "../log-retention.js";
 import { configFile, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
-import { r3FaultTracker } from "../snapshot/plane.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
@@ -31,7 +29,6 @@ import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
 import { FAVICON_ICO_BASE64 } from "../web/favicon.js";
 import { ackSplitBrainContest, storageStatusWire } from "../storage/runtime-status.js";
-import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
@@ -180,8 +177,6 @@ const RESTART_REQUIRED_CONFIG_KEYS = [
     "sessionHeader",
     "mitm",
     "storage",
-    "stableSystemAnchor",
-    "modelEndpoints",
     "streamErrorShape",
     "degenerateTurn",
     "subagentSplit",
@@ -189,8 +184,6 @@ const RESTART_REQUIRED_CONFIG_KEYS = [
     "forkAdoption",
     "affinitySimhash",
     "resumeInheritance",
-    "chainContentDetection",
-    "chainEgressStamp",
     "maskHosts",
 ] as const;
 
@@ -260,8 +253,6 @@ function applyHotReloadedOptions(
     opts.promptCache = fresh.promptCache;
     opts.imageBilling = fresh.imageBilling;
     opts.imageTokenCap = fresh.imageTokenCap;
-    opts.egressTransforms = fresh.egressTransforms;
-    resetEgressModuleCache();
     resetProxyCache();
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
     Object.assign(opts.routes, fresh.routes);
@@ -398,11 +389,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         const agProvEntry = fileCfg.providers?.[agOrigin] as { compress?: typeof fileCfg.compress } | undefined;
         const agProvCompress = agProvEntry?.compress;
         const topCompress = fileCfg.compress;
-        const mergedOs = {
-            ...(topCompress?.outputSteering ?? {}),
-            ...(agProvCompress?.outputSteering ?? {}),
-        };
-        const effEffortRouting = mergedOs.enabled !== false && mergedOs.effortRouting === true;
         const effSnip = agProvCompress?.batchPrune?.snipEnabled ?? topCompress?.batchPrune?.snipEnabled ?? false;
         const effRedact = agProvCompress?.ingestClean?.redactSecrets ?? topCompress?.ingestClean?.redactSecrets ?? false;
         const effAudit = agProvCompress?.compressAudit?.enabled ?? topCompress?.compressAudit?.enabled ?? false;
@@ -446,7 +432,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             },
             antigravity: {
                 providerOrigin: agOrigin,
-                effortRouting: effEffortRouting,
                 snipEnabled: effSnip,
                 redactSecrets: effRedact,
                 compressAuditEnabled: effAudit,
@@ -789,166 +774,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
-    // #6785 review: R3 breaker latch visibility + operator escape hatch.
-    // A latched raw session id degrades to the legacy path PERSISTENTLY
-    // (it survives restarts) and nothing else clears it — the operator
-    // must be able to see which sids are stuck (and since when) and unstick
-    // one that latched in error. Loopback-gated like every /__bili/ route;
-    // 501 in legacy mode (same discipline as /__bili/replicas).
-    if (req.method === "GET" && (req.url === "/__bili/snapshot/r3-latches" || req.url?.startsWith("/__bili/snapshot/r3-latches?"))) {
-        const store = getStore();
-        if (!store.replicasAvailable()) {
-            res.writeHead(501, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
-            return;
-        }
-        const latched = store.snapR3LatchedList();
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, count: latched.length, latched }));
-        return;
-    }
-    if (req.method === "POST" && req.url === "/__bili/snapshot/r3-unlatch") {
-        try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessRaw?: unknown };
-            if (typeof parsed.sessRaw !== "string" || parsed.sessRaw.length === 0) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessRaw: string } — take the raw id from GET /__bili/snapshot/r3-latches" }));
-                return;
-            }
-            const store = getStore();
-            if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-                return;
-            }
-            // Clear BOTH latch planes: the persisted row (by raw id) and the
-            // in-memory breaker — for every sid the row can resolve to. The
-            // latch row's ledger_id can still be the sessRaw placeholder
-            // (first fault before any stage-0 run) while the breaker is
-            // keyed by the real sid, so clear both resolvable keys (plus the
-            // raw id itself, which is the sid in the common no-conversation
-            // case). clearLatched on a non-latched key is a no-op.
-            const ledgerId = store.snapR3LatchClear(parsed.sessRaw);
-            const keys = new Set<string>([parsed.sessRaw]);
-            if (ledgerId !== null) keys.add(ledgerId);
-            const convSid = store.snapSidOfRaw(parsed.sessRaw);
-            if (convSid !== null) keys.add(convSid);
-            for (const k of keys) r3FaultTracker.clearLatched(k);
-            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"} in-memory-keys=[${[...keys].join(", ")}]`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, persistedRowCleared: ledgerId !== null, ledgerId: ledgerId ?? undefined }));
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "GET" && (req.url === "/__bili/replicas" || req.url?.startsWith("/__bili/replicas?"))) return await sendReplicasList(res, req.url);
     if (req.method === "GET" && req.url === "/__bili/memory") return await sendMemoryReport(res);
-    if (req.method === "POST" && req.url === "/__bili/replicas") {
-        try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; label?: unknown; pinned?: unknown; opSeq?: unknown };
-            if (typeof parsed.sessionId !== "string" || !parsed.sessionId) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, label?: string, pinned?: boolean, opSeq?: number }" }));
-                return;
-            }
-            const store = getStore();
-            if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "replicas require the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
-                return;
-            }
-            // Freshest snapshot first: a resident session is force-flushed so
-            // the checkpoint freezes what the caller just saw, not the last
-            // debounced write.
-            const resident = peekSession(parsed.sessionId);
-            if (resident) await store.writeNow(resident);
-            try {
-                const row = await store.createReplica(parsed.sessionId, {
-                    label: typeof parsed.label === "string" ? parsed.label : undefined,
-                    pinned: parsed.pinned === true,
-                    resident,
-                });
-                res.writeHead(201, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, replica: serializeReplica(row) }));
-            } catch (err) {
-                const msg = String(err);
-                // A NON-RESIDENT egress-on session reaches createReplica's
-                // guard (it can only fork a resident session) — map it to a
-                // load-it-first 503, not a generic 500.
-                res.writeHead(msg.includes("not in the unified index") ? 404 : msg.includes("use the point-fork path") ? 503 : 500, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: msg.includes("use the point-fork path") ? `${msg} — load the session first, then POST again` : msg }));
-            }
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "GET" && req.url?.startsWith("/__bili/replicas/") && !req.url.endsWith("/restore")) return await sendReplicaDetail(res, req.url);
-    if (req.method === "POST" && req.url?.startsWith("/__bili/replicas/") && req.url.endsWith("/restore")) {
-        try {
-            const cpId = replicaIdFromUrl(req.url, "/restore");
-            if (!cpId) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected /__bili/replicas/<cpId>/restore" }));
-                return;
-            }
-            const store = getStore();
-            if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "replicas require the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-                return;
-            }
-            let newSessionId: string | undefined;
-            const raw = await readBody(req);
-            if (raw.byteLength > 0) {
-                const parsed = JSON.parse(raw.toString("utf8")) as { sessionId?: unknown };
-                if (parsed.sessionId !== undefined && (typeof parsed.sessionId !== "string" || !parsed.sessionId)) {
-                    res.writeHead(400, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ ok: false, error: "sessionId must be a non-empty string" }));
-                    return;
-                }
-                newSessionId = parsed.sessionId as string | undefined;
-            }
-            try {
-                const out = await store.restoreReplica(cpId, { sessionId: newSessionId });
-                res.writeHead(201, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, ...out }));
-            } catch (err) {
-                const msg = String(err);
-                const code = msg.includes("checkpoint not found") ? 404 : msg.includes("already exists") ? 409 : 500;
-                res.writeHead(code, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: msg }));
-            }
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "DELETE" && req.url?.startsWith("/__bili/replicas/")) {
-        const cpId = replicaIdFromUrl(req.url);
-        if (!cpId) {
-            res.writeHead(400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "expected /__bili/replicas/<cpId>" }));
-            return;
-        }
-        const store = getStore();
-        if (!store.replicasAvailable()) {
-            res.writeHead(501, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "replicas require the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-            return;
-        }
-        const deleted = await store.deleteReplica(cpId);
-        res.writeHead(deleted ? 200 : 404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: deleted, deleted }));
-        return;
-    }
     if (isAdminPath) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT } }));
@@ -1030,26 +856,6 @@ async function handleSplitBrainAck(req: http.IncomingMessage, res: http.ServerRe
     res.end(JSON.stringify({ ok: true }, null, 2));
 }
 
-// ---- #2671 Phase 2: replica (checkpoint) helpers --------------------------
-
-/** checkpoints row (snake_case) → HTTP payload (camelCase). */
-function serializeReplica(row: {
-    cp_id: string;
-    session_id: string;
-    seq_at: number;
-    block_set_hash: string;
-    kind: string;
-    created_at: number;
-    pinned: number;
-    label: string | null;
-}): { cpId: string; sessionId: string; seqAt: number; blockSetHash: string; kind: string; createdAt: number; pinned: boolean; label: string | null } {
-    return { cpId: row.cp_id, sessionId: row.session_id, seqAt: row.seq_at, blockSetHash: row.block_set_hash, kind: row.kind, createdAt: row.created_at, pinned: row.pinned === 1, label: row.label };
-}
-
-function replicaIdFromUrl(url: string, suffix = ""): string | null {
-    const id = url.slice("/__bili/replicas/".length, url.length - suffix.length);
-    return id && !id.includes("/") ? decodeURIComponent(id) : null;
-}
 
 /** GET /__bili/memory — resident-pool diagnostics (#R3): process numbers plus
  * the per-session resident breakdown (lastMessages / pluginSnapshot /
@@ -1076,47 +882,6 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     }, null, 2));
 }
 
-async function sendReplicasList(res: http.ServerResponse, url: string): Promise<void> {
-    const store = getStore();
-    if (!store.replicasAvailable()) {
-        res.writeHead(501, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "replicas require the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-        return;
-    }
-    const q = new URL(url, "http://localhost").searchParams.get("sessionId");
-    const rows = await store.listReplicas(q ?? undefined);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, replicas: rows.map(serializeReplica) }, null, 2));
-}
-
-async function sendReplicaDetail(res: http.ServerResponse, url: string): Promise<void> {
-    const store = getStore();
-    if (!store.replicasAvailable()) {
-        res.writeHead(501, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "replicas require the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
-        return;
-    }
-    const cpId = replicaIdFromUrl(url);
-    if (!cpId) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "expected /__bili/replicas/<cpId>" }));
-        return;
-    }
-    try {
-        const row = (await store.listReplicas()).find((r) => r.cp_id === cpId);
-        if (!row) {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: `checkpoint not found: ${cpId}` }));
-            return;
-        }
-        const byteLen = await store.replicaByteLen(cpId);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, replica: { ...serializeReplica(row), byteLen } }, null, 2));
-    } catch (err) {
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: String(err) }));
-    }
-}
 
 function sendStats(res: http.ServerResponse): void {
     const all = listSessions();
@@ -1177,7 +942,7 @@ async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHos
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), attribution: attributionStatusWire() }, null, 2));
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire() }, null, 2));
 }
 
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
@@ -1202,7 +967,6 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),
         storage: storageStatusWire(),
-        attribution: attributionStatusWire(),
     }, null, 2));
 }
 

@@ -2,7 +2,6 @@ import {
     ABSORB_TOOL_NAME,
     applyAbsorb,
     appendAbsorbPrompts,
-    BLOCK_OP_TOOL_NAMES,
     defaultCountTokens,
     hideAbsorbedMessages,
     parseAbsorbInput,
@@ -13,11 +12,9 @@ import {
     type Config,
     type CoreMessage,
 } from "acp-kernel";
-import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
+import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { redactSecretsInText } from "./secret-redact.js";
-import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
-import { effectiveRulesEnabled } from "./rules-feature.js";
 import { ccrEnabled, retrieveToolName } from "./store.js";
 import { log as loggerLog } from "./logger.js";
 import type { Session } from "./session.js";
@@ -59,11 +56,7 @@ export function isProxyToolFor(name: string, session: Session | undefined, confi
     if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) return true;
     const absorb = effectiveAbsorbConfig(session, config);
     if (absorb?.enabled === true && name === (absorb.toolName ?? ABSORB_TOOL_NAME)) return true;
-    // #5765: opt-in block ops (config.blockOps.enabled) — same adjudication
-    // pattern as absorb above.
-    if (effectiveBlockOpsConfig(session, config)?.enabled === true && BLOCK_OP_TOOL_NAMES.has(name)) return true;
-    if (ccrEnabled(session) && name === retrieveToolName(session)) return true;
-    return effectiveRulesEnabled(session, config) && name === RULE_TOOL_NAME;
+    return ccrEnabled(session) && name === retrieveToolName(session);
 }
 
 // Per-turn view transform: drop absorbed tool-call/result pairs, then append

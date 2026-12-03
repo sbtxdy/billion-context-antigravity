@@ -89,28 +89,6 @@ export function nudgeSuppressed(session: Session): boolean {
     return selfHealOf(session)?.action === "suppress-nudge";
 }
 
-/** True when a zombie plugin session has been degraded back to proxy mode
- * (tools re-injected wire-side, the proxy owns compression again). */
-export function pluginLaneDegraded(session: Session): boolean {
-    return selfHealOf(session)?.action === "degrade-to-proxy";
-}
-
-/** Restore a degraded session to plugin mode the moment the plugin header
- * reappears (the client re-registered). Called BEFORE the pluginMode flip so
- * the very first header-bearing request is already served in plugin mode —
- * otherwise the degrade would lag one round (pluginMode is computed before
- * the round's evaluation hook runs). */
-export function pluginLaneRestore(session: Session, headerPresent: boolean, log: LogFn): boolean {
-    if (!headerPresent || selfHealOf(session)?.action !== "degrade-to-proxy") return false;
-    clearSelfHeal(session);
-    const st = counters.get(session);
-    if (st) {
-        st.zombieStreak = 0;
-        st.idleStreak = 0;
-    }
-    log("info", `[${session.id}] [self-heal] plugin lane is back (plugin header) — session restored to plugin mode`);
-    return true;
-}
 
 function clearSelfHeal(session: Session): void {
     delete session.metadata["selfHeal"];
@@ -137,29 +115,6 @@ function isBiliToolName(name: string): boolean {
 
 const TOOL_WALK_MAX_DEPTH = 8;
 // Codex serializes an MCP server on the Responses wire as a namespace entry
-// named exactly `mcp__<server>` whose members carry BARE names (openai/codex:
-// callable_namespace = format!("mcp__{server_name}")); the flat
-// `mcp__bili__<tool>` spelling is the legacy/other-host form. Both declare the
-// same MCP lane (#3522). Exact match only — `mcp__bilibili` must not count.
-const MCP_BILI_NAMESPACE_NAME = "mcp__bili";
-
-function declaresMcpBiliInList(entries: unknown, depth: number): boolean {
-    if (!Array.isArray(entries) || depth > TOOL_WALK_MAX_DEPTH) return false;
-    for (const entry of entries) {
-        if (entry === null || typeof entry !== "object") continue;
-        const rec = entry as Record<string, unknown>;
-        const name = rec["name"];
-        if (typeof name === "string" && (name.startsWith("mcp__bili__") || name === MCP_BILI_NAMESPACE_NAME)) return true;
-        const fn = rec["function"];
-        if (fn !== null && typeof fn === "object") {
-            const name = (fn as Record<string, unknown>)["name"];
-            if (typeof name === "string" && name.startsWith("mcp__bili__")) return true;
-        }
-        if (declaresMcpBiliInList(rec["functionDeclarations"], depth + 1)) return true;
-        if (declaresMcpBiliInList(rec["tools"], depth + 1)) return true;
-    }
-    return false;
-}
 
 export function countBiliToolUses(messages: CoreMessage[]): number {
     let n = 0;

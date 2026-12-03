@@ -92,19 +92,11 @@ test("resolveLaneDecisions: billingBlockWanted = profile-declared OR wire-observ
     const billingSystem = [{ type: "text", text: "x-anthropic-billing-header: acct-123" }, { type: "text", text: "You are helpful." }];
     const plainSystem = [{ type: "text", text: "You are helpful." }];
     const input = (system: unknown, pluginAgent: string | undefined) => ({ protocol: "anthropic" as const, pluginMode: true, pluginAgent, parsed: { system }, shouldInject: true });
-    // dsh declares it — even with no block on this wire.
-    const dsh = resolveLaneDecisions(input(plainSystem, "dsh"));
-    assert.equal(dsh.billingBlockWanted, true);
-    assert.equal(dsh.observed.billingBlockObserved, false);
     // anonymous request observed carrying the block — honored regardless of
     // profile (evidence over defaults, same shape as toolsReachable).
     const anon = resolveLaneDecisions(input(billingSystem, undefined));
     assert.equal(anon.billingBlockWanted, true);
     assert.equal(anon.observed.billingBlockObserved, true);
-    // string system can never carry the block (extraction needs the array).
-    const strSys = resolveLaneDecisions(input("You are helpful.", "dsh"));
-    assert.equal(strSys.observed.billingBlockObserved, false);
-    assert.equal(strSys.billingBlockWanted, true); // still dsh-declared
     // pi with nothing on the wire — off.
     const pi = resolveLaneDecisions(input(plainSystem, "pi"));
     assert.equal(pi.billingBlockWanted, false);
@@ -125,23 +117,6 @@ test("wire-client registry: instructionsFingerprintKeyed by observed signals (#3
     assert.equal(instructionsFingerprintApplies({ "x-acp-session": "abc" }), false);
 });
 
-// #3884 owner follow-up: a reachability miss must be greppable in bili.log —
-// the next omnibus rename shows up as `surface=off(top-level=[...])` next to
-// ARMED-SUPPRESSED instead of two more incidents of user archaeology.
-test("surfaceOffDetail: names observed tools on reachability-off, silent otherwise (#3884)", () => {
-    const dsh = (parsed: unknown, shouldInject: boolean) => resolveLaneDecisions({ protocol: "anthropic", pluginMode: true, pluginAgent: "dsh", parsed, shouldInject });
-    // surface ON (compress declared top-level) → nothing to explain
-    assert.equal(surfaceOffDetail(dsh({ tools: [{ name: "compress" }] }, true), true), undefined);
-    // recognized omnibus → reachable → nothing to explain (negative direction)
-    assert.equal(surfaceOffDetail(dsh({ tools: [{ name: "run_code" }] }, true), true), undefined);
-    assert.equal(surfaceOffDetail(dsh({ tools: [{ name: "code_run" }] }, true), true), undefined);
-    // off by USER CONFIG (injectTool=false) → no explanation demanded
-    assert.equal(surfaceOffDetail(dsh({}, false), false), undefined);
-    // scoped lane, no tools at all → honest no-tools shape
-    assert.equal(surfaceOffDetail(dsh({}, true), true), "surface=off(no-tools)");
-    // scoped lane with unrecognized names → the future-rename signal
-    assert.equal(surfaceOffDetail(dsh({ tools: [{ name: "get_weather" }, { name: "code_run2" }] }, true), true), "surface=off(top-level=[get_weather,code_run2])");
-});
 
 // #5456: personaSplit:false strips instructionsFingerprintKeyed at resolve
 // time (WIRE_CLIENTS literals stay untouched); identity and other profile

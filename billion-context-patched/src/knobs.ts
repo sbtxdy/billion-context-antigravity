@@ -421,12 +421,6 @@ export function guardrailTextRunThreshold(): number {
     return n > 0 ? Math.floor(n) : 0; // 0 or negative = lane off
 }
 
-/** BILI_PERSIST_ZSTD > persist.zstd > false (#1080 owner decision: plain JSON default). */
-export function persistZstdEnabled(): boolean {
-    const envRaw = process.env.BILI_PERSIST_ZSTD;
-    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
-    return filePersist().zstd === true;
-}
 
 /** BILI_PERSIST_DEBOUNCE_MS > persist.debounceMs > 500. */
 export function persistDebounceMs(): number {
@@ -448,17 +442,6 @@ export function persistTailTokens(): number {
     return Number.isFinite(v) && v >= 0 ? v : 16_384;
 }
 
-/** BILI_PERSIST_EPERM_ALERT_THRESHOLD > persist.epermAlertThreshold > 5. */
-export function persistEpermAlertThreshold(): number {
-    const v = tInt("BILI_PERSIST_EPERM_ALERT_THRESHOLD", filePersist().epermAlertThreshold);
-    return Number.isFinite(v) && v > 0 ? v : 5;
-}
-
-/** BILI_PERSIST_EPERM_ALERT_REPEAT_MS > persist.epermAlertRepeatMs > 0 (no repeat cap). */
-export function persistEpermAlertRepeatMs(): number {
-    const v = tInt("BILI_PERSIST_EPERM_ALERT_REPEAT_MS", filePersist().epermAlertRepeatMs);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-}
 
 // --- session pool & GC (was BILI_MAX_SESSIONS / BILI_SESSION_GC* env-only) ---
 
@@ -849,20 +832,6 @@ export function noCacheControl(): boolean {
     return loadConfigFile().compat?.noCacheControl === true;
 }
 
-// --- fake-completion fallback (was BILI_FAKE_COMPLETION_* env-only) ---
-
-/** BILI_FAKE_COMPLETION_RETRIES > fakeCompletion.retries > 0 (disabled; opt-in). */
-export function fakeCompletionRetries(): number {
-    const v = tInt("BILI_FAKE_COMPLETION_RETRIES", loadConfigFile().fakeCompletion?.retries);
-    return Number.isFinite(v) && v >= 0 ? v : 0;
-}
-
-/** BILI_FAKE_BUF_CAP > fakeCompletion.bufCapBytes > 16 MiB. */
-export function fakeBufCapBytes(): number {
-    const v = tInt("BILI_FAKE_BUF_CAP", loadConfigFile().fakeCompletion?.bufCapBytes);
-    return Number.isFinite(v) && v > 0 ? v : 16 * 1024 * 1024;
-}
-
 /** Config-file tiers of the storage knobs (#3040): single readers so the
  *  runtime-status surface and the store constructor report exactly what the
  *  file says (moved out of persist.ts, which used to be the only home). */
@@ -871,56 +840,14 @@ export function fileStorageUnified(): string | undefined {
     return typeof v === "string" ? v : undefined;
 }
 
-/** KDD #25 (discussions/7735) + the single-gate unification (discussions/7773
- *  follow-up, PR #7738): THE one "egressPlane on?" read for the whole plane —
- *  store creation (which tables a fresh DB gets), kv256, affinity retirement
- *  AND every runtime behavior (arming, frozen ingest, serving-from-log, route
- *  table persistence). featureEnabled() is NOT usable in any of them:
- *  it resolves against the install id (rolloutInstallId), whose first-call
- *  bootstrap performs the wx file race — a side effect that must not fire
- *  from inside UnifiedStore.open — and two predicates that can disagree
- *  (percent bucketing vs boolean) manufacture mixed states: a
- *  `{ percent: 100 }` config armed routing while the DDL/kv/affinity side
- *  stayed legacy. Mirrors rollout.resolveInternal's tiers minus install-id
- *  bucketing: env force ("0"/"false" = off, anything else set = on), then
- *  the explicit config boolean; percent-only configs fall closed because
- *  the built-in plan's egressPlane percent is 0 (opt-in feature). The
- *  rollout percent field for egressPlane is therefore intentionally inert —
- *  staged GA goes through `enabled: true` / the env var, not bucketing. */
-export function egressPlaneGateOn(): boolean {
-    const envRaw = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
-    const raw = loadConfigFile().rollout?.features?.egressPlane;
-    if (raw === true) return true;
-    if (typeof raw === "object" && raw !== null) return raw.enabled === true;
-    return false;
-}
-
 export function fileStorageJsonWriter(): string | undefined {
     const v = loadConfigFile().storage?.jsonWriter;
     return typeof v === "string" ? v : undefined;
 }
 
-export function fileStorageAutoDownload(): boolean | undefined {
-    const v = loadConfigFile().storage?.sqliteAutoDownload;
-    return typeof v === "boolean" ? v : undefined;
-}
-
 export function fileStorageArchiveAfterDays(): number | undefined {
     const v = loadConfigFile().storage?.archiveAfterDays;
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
-}
-
-export function fileStorageBackend(): string | undefined {
-    const v = loadConfigFile().storage?.backend;
-    return typeof v === "string" ? v : undefined;
-}
-
-/** storage.mysql.dsn (#3388 step 2): the DSN for storage.backend="mysql".
- *  env BILI_MYSQL_DSN wins (resolveMysqlDsn applies the precedence). */
-export function fileStorageMysqlDsn(): string | undefined {
-    const v = loadConfigFile().storage?.mysql?.dsn;
-    return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
 
 export function fileStorageWalJournalSizeLimit(): number | undefined {
@@ -1030,24 +957,6 @@ export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fil
     return resolveJsonWriterChoice(env, fileValue) === "off";
 }
 
-/** SQLite engine self-download switch (#2833): env BILI_SQLITE_AUTO_DOWNLOAD
- *  (1/true vs 0/false, strict) wins over config-file `storage.sqliteAutoDownload`
- *  (strict boolean); absent = true (enabled). Garbage env values fall through to
- *  the file/default tier rather than silently disabling the download. Pure:
- *  env + file value in, decision out (never throws). */
-export function resolveSqliteAutoDownload(env: NodeJS.ProcessEnv = process.env, fileValue?: boolean): boolean {
-    const raw = env.BILI_SQLITE_AUTO_DOWNLOAD?.trim().toLowerCase();
-    if (raw === "1" || raw === "true") return true;
-    if (raw === "0" || raw === "false") return false;
-    return typeof fileValue === "boolean" ? fileValue : true;
-}
-
-/** #3250 WAL reclamation cap in bytes. Env
- *  BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES (positive integer) wins over the
- *  config-file `storage.walJournalSizeLimitBytes`; a garbage/non-positive env
- *  value falls through to the file/default tier (same discipline as
- *  resolveSqliteAutoDownload — never crash boot on a typo'd knob). Pure:
- *  env + file value in, bytes out (never throws). */
 export function resolveStorageWalJournalSizeLimit(env: NodeJS.ProcessEnv = process.env, fileValue?: number): number {
     const raw = env.BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES?.trim();
     if (raw) {

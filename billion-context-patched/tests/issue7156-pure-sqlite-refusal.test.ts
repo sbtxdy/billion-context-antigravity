@@ -37,7 +37,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { UnifiedShadow, hadIntegrityQuickCheckFailure, resetIntegrityQuickCheckLatchForTests, storageStancePureSqlite, legacyDegradeAllowed } from "../src/storage/shadow.js";
-import { openSqliteDatabase, probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
+import { openSqliteDatabase, probeBuiltinSqlite } from "../src/storage/driver.js";
 import { resetIntegrityCheckStateForTests, setIntegritySyncThresholdForTests } from "../src/storage/integrity-check.js";
 import { UnifiedStore } from "../src/storage/store.js";
 import { setLogCapture } from "../src/logger.js";
@@ -46,7 +46,7 @@ import {
     storageStatusWire,
 } from "../src/storage/runtime-status.js";
 
-const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
+const HAS_ENGINE = probeBuiltinSqlite();
 const SKIP_NO_ENGINE = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 
 function tmpDir(): string {
@@ -106,9 +106,6 @@ test("pure-sqlite stance: truth table (mirrors the persist jsonWriterOff switch)
     // Non-full modes never qualify (the envelopes ARE the source of truth there).
     assert.equal(storageStancePureSqlite({ BILI_STORAGE_UNIFIED: "legacy" }), false);
     assert.equal(storageStancePureSqlite({ BILI_STORAGE_UNIFIED: "shadow" }), false);
-    // Encryption blocks the sidecar (persist forces envelope-only) → not the
-    // pure-sqlite stance even if everything else says sqlite.
-    assert.equal(storageStancePureSqlite({ BILI_ENCRYPTION_KEY: "secret" }), false, "encryption keeps the envelope as sole source of truth");
     // The escape hatch is tri-state and never implied by storage config.
     assert.equal(legacyDegradeAllowed({}), false);
     assert.equal(legacyDegradeAllowed({ BILI_STORAGE_ALLOW_LEGACY_DEGRADE: "1" }), true);
@@ -162,7 +159,7 @@ test("#7156 pure-sqlite DEFAULT: a proven-corrupt index REFUSES TO START (throws
         // storage.unified=full + storage.jsonWriter=off.
         resetLatches();
         assert.throws(
-            () => UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, () => null, "full", undefined, undefined, "off"),
+            () => UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, () => null, "full", undefined, "off"),
             (err: unknown) => {
                 assert.match(String((err as Error).message ?? err), /malformed|not a database/i);
                 return true;

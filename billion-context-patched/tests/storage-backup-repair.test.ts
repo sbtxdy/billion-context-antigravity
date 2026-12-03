@@ -29,7 +29,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, t
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openSqliteDatabase, probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
+import { openSqliteDatabase, probeBuiltinSqlite } from "../src/storage/driver.js";
 import { migrateSchema } from "../src/storage/schema.js";
 import {
     quickCheckVerdict,
@@ -38,7 +38,7 @@ import {
     runStorageRepairCommand,
 } from "../src/storage-backup-repair.js";
 
-const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
+const HAS_ENGINE = probeBuiltinSqlite();
 const SKIP_NO_ENGINE = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 
 function tmpDir(): string {

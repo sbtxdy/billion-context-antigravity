@@ -3,8 +3,6 @@ import path from "node:path";
 import { indexToRef, matchSession as matchSessionKernel, parseStoredPlaceholder, refForRaw, renderHandoff as renderHandoffKernel, renderMessage, type CompressionBlock, type MessageContentStore, type CoreMessage } from "acp-kernel";
 import { blockContentSnapshot, type Session } from "./session.js";
 import { SessionStore } from "./persist.js";
-import { SqliteBackend, backendSelectionNotice, listBackendNames, openBackend, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
-import { fileStorageBackend, fileStorageMysqlDsn } from "./knobs.js";
 import { UnifiedStore } from "./storage/store.js";
 import { displaySessionTitle, firstBlockTopicLead, topicLeadFrom } from "./session-title.js";
 
@@ -290,11 +288,8 @@ function ccrOriginals(store: MessageContentStore | null): Map<string, string> {
  * rows included carrying `retiredAt`, live rows omit it — #4390/#4664), then
  * blocks ordered by ord, then dead refs. Deterministic for a given store
  * state; a generated artifact, never a source of truth. */
-// #3931: consumes the StorageBackend contract (not UnifiedStore) — the
-// jsonl renderer is the step-1 seam proof: it runs unchanged against the
-// mysql backend once that lands.
-export async function renderSessionJsonlFromTables(backend: StorageBackend, sessionId: string, full: boolean, extraCcr?: ReadonlyMap<string, string>): Promise<string> {
-    const row = await backend.getSessionRow(sessionId);
+export async function renderSessionJsonlFromTables(store: UnifiedStore, sessionId: string, full: boolean, extraCcr?: ReadonlyMap<string, string>): Promise<string> {
+    const row = store.getSessionRow(sessionId);
     if (!row) throw new Error(`session ${sessionId} is not in the unified index`);
     const lines: string[] = [];
     lines.push(
@@ -318,11 +313,11 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
     );
     // CCR entries contain reference metadata; originals live in byHash.
     // The on-disk store fills gaps in the indexed mirror.
-    const ccr = ccrOriginals(full ? await backend.getCcr(sessionId) : null);
+    const ccr = ccrOriginals(full ? store.getCcr(sessionId) : null);
     if (extraCcr) for (const [k, v] of extraCcr) if (!ccr.has(k)) ccr.set(k, v);
     // #4664: historian read — include retired (tombstoned) rows so a rewound
     // session exports its full history; live rows omit `retiredAt`.
-    for (const m of await backend.getMessages(sessionId, { includeRetired: true })) {
+    for (const m of store.getMessages(sessionId, { includeRetired: true })) {
         let message: unknown;
         try {
             message = JSON.parse(m.content);
@@ -336,7 +331,7 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
         }
         lines.push(JSON.stringify({ type: "message", seq: m.seq, rawId: m.msgId, ref: m.ref, refNum: m.refNum ?? undefined, role: m.role, kind: m.kind ?? undefined, ...(m.retiredAt != null ? { retiredAt: m.retiredAt } : {}), message }));
     }
-    for (const b of await backend.getBlocks(sessionId)) {
+    for (const b of store.getBlocks(sessionId)) {
         // #5765: lifecycle flags ride the verbatim payload blob (the table
         // projection predates them); parse failure degrades to absent fields.
         let payload: { retired?: boolean; rewrittenAt?: number } | undefined;
@@ -361,7 +356,7 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
             }),
         );
     }
-    const dead = await backend.getDeadRefs(sessionId);
+    const dead = store.getDeadRefs(sessionId);
     if (dead.length > 0) lines.push(JSON.stringify({ type: "deadRefs", refs: dead.map((d) => ({ ref: d.ref, refNum: d.refNum, recordedAt: d.recordedAt })) }));
     return `${lines.join("\n")}\n`;
 }
@@ -427,31 +422,17 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
 
 async function renderSelectedSessionJsonl(store: SessionStore, session: Session, full: boolean): Promise<string> {
     const index = path.join(store.dir, "index.db");
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (existsSync(index) && !encrypted) {
-        const selected = selectedBackendRaw(process.env, fileStorageBackend());
-        if (selected && selected !== "sqlite" && !listBackendNames().includes(selected)) {
-            const notice = backendSelectionNotice(selected);
-            if (notice) process.stderr.write(`[export] ${notice}\n`);
-        }
-        // Guarded open: a corrupt/foreign index.db must degrade to the
-        // legacy-tail renderer, not fail the export (#2690 review notes).
-        // Encryption gates the read for the same reason the ingest side
-        // does — index.db holds cleartext payloads, so an encrypted lane
-        // must never read from it.
+    if (existsSync(index)) {
         try {
-            // #3931 step 2: openBackend is async (network backends
-            // open a pool + DDL init); the sqlite path resolves
-            // immediately.
-            const backend = await openBackend("sqlite", index);
+            const unified = UnifiedStore.open(index);
             try {
-                if (await backend.getSessionRow(session.id)) {
+                if (unified.getSessionRow(session.id)) {
                     const disk = store.loadContentStore(session);
                     const extra = disk ? ccrOriginals(disk) : undefined;
-                    return await renderSessionJsonlFromTables(backend, session.id, full, extra);
+                    return await renderSessionJsonlFromTables(unified, session.id, full, extra);
                 }
             } finally {
-                await backend.close();
+                unified.close();
             }
         } catch (err) {
             process.stderr.write(`[export] unified index unreadable (${String(err)}) — falling back to the legacy-tail renderer\n`);

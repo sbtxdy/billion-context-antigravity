@@ -13,7 +13,7 @@ import { restampRefsToLedger } from "acp-kernel";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { resolveStorageMode } from "../src/storage/shadow.ts";
 import { resolveStorageWalJournalSizeLimit } from "../src/knobs.ts";
-import { probeBuiltinSqlite, setPreferredSqliteEngineForTests, type SqliteEngineName } from "../src/storage/driver.ts";
+import { probeBuiltinSqlite, type SqliteEngineName } from "../src/storage/driver.ts";
 
 /**
  * Unified-storage acceptance (Phase 1, #2671).
@@ -63,7 +63,6 @@ const CASE_META: Record<string, { protocol: string; id: string }> = {
     "image": { protocol: "anthropic", id: "corpus-image" },
     "ccr": { protocol: "responses", id: "corpus-ccr" },
     "twinfile": { protocol: "openai", id: "corpus-twin" },
-    "zstd": { protocol: "anthropic", id: "corpus-folded" },
 };
 
 function loadCase(name: string): Session {
@@ -185,31 +184,11 @@ function runCase(engine: SqliteEngineName, name: string): void {
     }
 }
 
-const ENGINES: SqliteEngineName[] = ["better-sqlite3", "node:sqlite"];
+const ENGINES: SqliteEngineName[] = ["node:sqlite"];
 
-/** better-sqlite3 is an optional native dep — when its install was skipped
- *  (Windows runners without a VS toolchain, minimal containers) the corpus
- *  runs still cover node:sqlite, and the better-sqlite3 leg skips loudly. */
-function betterSqliteAvailable(): boolean {
-    const req = createRequire(import.meta.url);
-    try {
-        req("better-sqlite3");
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-/** node:sqlite is a NODE builtin; bun ships `bun:sqlite` instead and cannot load
- *  it, so the legs that drive that engine explicitly skip on a bun runtime (the
- *  driver probe is the same test the production ladder runs). */
 function nodeSqliteAvailable(): boolean {
     return probeBuiltinSqlite();
 }
-
-test("storage unified: corpus round-trip digests equal the legacy manifest (better-sqlite3)", { skip: !betterSqliteAvailable() && "better-sqlite3 not installed (optional native dependency)" }, () => {
-    for (const name of Object.keys(CASE_META)) runCase("better-sqlite3", name);
-});
 
 test("storage unified: corpus round-trip digests equal the legacy manifest (node:sqlite)", { skip: !nodeSqliteAvailable() && "node:sqlite not available on this runtime (bun ships bun:sqlite)" }, () => {
     for (const name of Object.keys(CASE_META)) runCase("node:sqlite", name);
@@ -527,30 +506,6 @@ test("storage unified FULL mode: boot() walks files, imports, and #286 rekey rem
     }
 });
 
-test("storage unified: encryption guard keeps the sidecar closed", () => {
-    const meta = CASE_META["folded"]!;
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-enc-"));
-    const prevMode = process.env.BILI_STORAGE_UNIFIED;
-    const prevKey = process.env.BILI_ENCRYPTION_KEY;
-    process.env.BILI_STORAGE_UNIFIED = "full";
-    process.env.BILI_ENCRYPTION_KEY = "a".repeat(64); // 32 bytes hex
-    try {
-        fs.cpSync(path.join(CORPUS_ROOT, "folded"), path.join(dir, "folded"), { recursive: true });
-        const caseDir = path.join(dir, "folded");
-        const store = new SessionStore({ dir: caseDir, debounceMs: 1, enabled: true });
-        const session = store.loadSync(meta.id, { protocol: meta.protocol, upstreamOrigin: "http://127.0.0.1:8199" });
-        assert.ok(session, "encrypted legacy loadSync returned null");
-        assert.equal(sessionDigest(toLegacyLike(session)), manifest["folded"]!.digest, "encrypted legacy read digest drift");
-        store.closeQuietly();
-        assert.ok(!fs.existsSync(path.join(caseDir, "index.db")), "index.db must NOT exist while encryption is active");
-    } finally {
-        if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
-        else process.env.BILI_STORAGE_UNIFIED = prevMode;
-        if (prevKey === undefined) delete process.env.BILI_ENCRYPTION_KEY;
-        else process.env.BILI_ENCRYPTION_KEY = prevKey;
-        try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows: an ephemeral stray handle must not fail CI */ }
-    }
-});
 
 // ---------------------------------------------------------------------------
 // #2671 config-file tier: storage.unified=full with NO env must open the

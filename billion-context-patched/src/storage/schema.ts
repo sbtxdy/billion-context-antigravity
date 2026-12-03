@@ -1,5 +1,4 @@
 import { inflateRawSync } from "node:zlib";
-import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 
 /**
  * Unified storage schema v1 (#2671, 6-OVERALL-DESIGN.md §schema).
@@ -409,22 +408,6 @@ const STORAGE_DDL_V1 = STORAGE_DDL_V1_CORE + "\n" + STORAGE_DDL_V1_LEGACY;
  *  diverges) and D2 (conversation-bound sessions skip the verdict) made the
  *  full canon unnecessary. Pre-slimming rows migrate on first open
  *  (probe below). */
-const L1WORLD_DDL_V12 = `-- #5874 snapshot foundation v2 (P0 schema, l1_world identity ledger).
-CREATE TABLE IF NOT EXISTS l1_world (
-    sess_raw       TEXT PRIMARY KEY,
-    ledger_id      TEXT NOT NULL,
-    witness_probe  TEXT NOT NULL,
-    issued_at      INTEGER NOT NULL,
-    armed_at       INTEGER,
-    tail_json      TEXT,
-    head_json      TEXT,
-    count          INTEGER,
-    max_pos        INTEGER,
-    r3_latched_at  INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_l1_ledger ON l1_world(ledger_id);
-`;
-
 /** #6785 step 7: the ORPHAN BLOCKS table. The orphan journal (#4216/#4242:
  *  blockContents entries whose block was reaped out of state.blocks) used to
  *  accumulate in sessions.orphans_json — an ever-growing JSON blob re-merged
@@ -459,194 +442,13 @@ CREATE TABLE IF NOT EXISTS state_fields (
 );
 `;
 
-/** #6785 perf (proposal discussions/7398 + revised design discussions/7439,
- *  owner design 2026-11-20/21, MATERIALIZED form discussions/7773 owner
- *  ruling 2026-11-26): the EGRESS STATE LOG — the op-log view of the
- *  outbound conversation. DUAL TABLES:
- *  egress_flow is the RECORD — every I/D/U op in order, append-only,
- *  physically NEVER deleted (the B base row never existed in the 7773
- *  ruling: not written, not read, no letter in this CHECK); growth
- *  optimization is a separate, deferred project (#7475 family), nothing
- *  here ever prunes it. egress_state is the MATERIALIZED live view — one
- *  row per LIVE message (PK (session_id, rid), pos = its position in the
- *  current view); I inserts (suffix shifts), U edits in place, D physically
- *  deletes the range. Serving reads are `ORDER BY pos` DIRECT reads — no
- *  replay, no compaction, no base concept. SELF-CONTAINED BYTES (ruling
- *  7439-1): the `bytes` column holds the message's final core JSON; replay
- *  needs only the flow table.
- *  RID IS THE NUMBER (owner ruling 2026-11-28, proposal discussions/7903):
- *  the state row carries NO number columns — its PK rid IS the message
- *  number (dense per session, one-shot, issued at I from the flow's
- *  MAX(rid)+1); the model-visible tag is "m" + rid, DERIVED at render time
- *  and never stored; the I-time anchor ("after") lives in the flow's
- *  payload, where the replay reads it from. `op_seq` is the flow's page
- *  cursor (op ordering + the concurrent-write CAS) — it numbers
- *  operations, never messages. The old dual number columns (state.log_seq
- *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
- *  ref) are GONE with no compatibility layer (owner ruling): the tables
- *  never shipped, a dev DB in the old shape is dropped and recreated below
- *  (the same one-step never-shipped rule), and the state rebuilds from the
- *  flow on demand. The state PK covers (session_id, rid); the msgid index
- *  stays (the pin channel keys on it). The flow index serves +U targeting
- *  and -D endpoint resolution.
- *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
-CREATE TABLE IF NOT EXISTS egress_state (
-    session_id TEXT NOT NULL,
-    rid INTEGER NOT NULL,
-    msgid TEXT NOT NULL,
-    part_id TEXT,
-    pos INTEGER NOT NULL,
-    op_seq INTEGER NOT NULL DEFAULT 0,
-    tokens INTEGER NOT NULL,
-    type TEXT NOT NULL,
-    role TEXT,
-    ts INTEGER,
-    sys_in TEXT,
-    bytes TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (session_id, rid)
-);
-CREATE TABLE IF NOT EXISTS egress_flow (
-    session_id TEXT NOT NULL,
-    op_seq INTEGER NOT NULL,
-    row_type TEXT NOT NULL CHECK (row_type IN ('I','D','U')),
-    rid INTEGER,
-    msgid TEXT,
-    part_id TEXT,
-    payload TEXT NOT NULL,
-    bytes TEXT,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (session_id, op_seq)
-);
-CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
-CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
-CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
-`;
-
-// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
-// forwarded request — inc_headers = client→bili as received, out_headers =
-// bili→upstream actually forwarded, resp_headers + status = upstream reply.
-// `ids` records the id channels observed (body x-bili-msg-ids count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids) — a SEPARATE plane from the
-// header JSON (a body field is not a header); never folded into headers.
-// Evidence table: NEVER pruned ("大了就大了").
-const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    ts INTEGER NOT NULL,
-    url TEXT,
-    status INTEGER,
-    inc_headers TEXT,
-    out_headers TEXT,
-    resp_headers TEXT,
-    ids TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_eg_debug_session_ts ON eg_debug(session_id, ts);`
-
-
-/** #7577 (follow-up to #7439, owner design 2026-11-23): the BLOCK LIFECYCLE
- *  log — the op-log of the fold blocks, symmetric to the message egress log.
- *  egress_block_flow is append-only (row types I block-born / U
- *  block-state-change / D reaped — the D row carries the TERMINAL full
- *  snapshot, re-lettered from the old terminal-U at discussions/7773; there
- *  is no B base row and no compaction; NEVER deleted) and carries the
- *  bounded kstate residual snapshot in `kstate_json` on every row (D4: no
- *  fifth table — the sidecar rides the block-change rows, whose count = fold
- *  count, 2-3 orders of magnitude below the message count).
- *  egress_block_state is the MATERIALIZED live view (7773): one row per
- *  LIVE block (PK (session_id, block_id), pos = its position in the current
- *  set) — I inserts, U edits in place, D physically deletes the row;
- *  serving reads are `ORDER BY pos` DIRECT reads, no replay.
- *  SELF-CONTAINED BYTES (D2,
- *  ruling 7439-1): the one/full block content is inlined in the payload —
- *  zero content-CAS refs, zero hash columns. DUAL CLOCKS (owner ruling
- *  2026-11-24): the block tables number THEMSELVES (op_seq dense within
- *  egress_block_flow); flow_op_seq is the pointer to the flow clock (its
- *  MAX at write time) used for cross-table alignment at point forks — the
- *  original shared-clock design was rejected in review because it broke the
- *  flow's density invariant on the first fold. Probe-first, no version
- *  bump (the tables never shipped, like the egress pair). */
-const EGRESS_BLOCK_DDL = `-- #7577: block lifecycle log (flow + materialized live state), self-contained bytes, kstate sidecar.
--- Dual clocks (owner ruling 2026-11-24): the block tables number THEMSELVES
--- (op_seq dense within egress_block_flow); flow_op_seq is the pointer to the
--- egress_flow clock (its MAX at write time) used for cross-table alignment at
--- point forks. egress_flow keeps its own exclusive number pool — untouched.
-CREATE TABLE IF NOT EXISTS egress_block_flow (
-    session_id TEXT NOT NULL,
-    op_seq INTEGER NOT NULL,
-    flow_op_seq INTEGER NOT NULL DEFAULT 0,
-    row_type TEXT NOT NULL CHECK (row_type IN ('I','U','D')),
-    block_id TEXT,
-    payload TEXT NOT NULL,
-    kstate_json TEXT,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (session_id, op_seq)
-);
-CREATE INDEX IF NOT EXISTS idx_egress_block_flow_block ON egress_block_flow (session_id, block_id);
-CREATE TABLE IF NOT EXISTS egress_block_state (
-    session_id TEXT NOT NULL,
-    block_id TEXT NOT NULL,
-    pos INTEGER NOT NULL,
-    op_seq INTEGER NOT NULL,
-    flow_op_seq INTEGER NOT NULL DEFAULT 0,
-    payload TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (session_id, block_id)
-);
-`;
-
-/** Usage-event stream (owner ruling 2026-11-27): the per-request usage /
- *  cache-hit samples (S) and fold events (F), plus restart-boundary marks
- *  (M), for egress-on sessions — where the in-memory cache ledger's inputs
- *  were previously LOST on restart (the ledger lived in session metadata /
- *  the legacy projection, neither of which exists for an egress-on session).
- *  Append-only like egress_flow: rows are NEVER deleted (the session-scope
- *  sweep only), op_seq dense per session, payload = the exact arguments the
- *  in-memory ledger consumed. REBUILD BY REPLAY (same discipline as
- *  egressStateAt): rows are replayed through recordCacheSample /
- *  recordCacheFolds in order; replay must reproduce the ledger field-for-
- *  field (golden-tested) — a failed replay is session-level damage on the
- *  existing ladder, never a fuzzy merge. The MATIALIZED summary is a
- *  session_ext row (`usage:stats`, <=1024 chars, re-derived from the stream)
- *  — dual clock: this stream is the authority, the ext row is a derived
- *  view that is rebuilt, never written back into the stream.
- *  Never shipped: probe-first, no version bump (same rule as the rest of
- *  the egress family). */
-const EGRESS_USAGE_DDL = `-- usage event stream for egress-on sessions (S samples / F folds / M restart marks).
-CREATE TABLE IF NOT EXISTS egress_usage (
-    session_id TEXT NOT NULL,
-    op_seq INTEGER NOT NULL,
-    row_type TEXT NOT NULL CHECK (row_type IN ('S','F','M')),
-    at INTEGER NOT NULL,
-    payload TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (session_id, op_seq)
-);
-CREATE INDEX IF NOT EXISTS idx_egress_usage_at ON egress_usage (session_id, at, op_seq);
-`;
-
-/** egress-mode table creation gate (KDD #25, discussions/7735).
- *  INTERNAL_ONLY — callers pass an object literal (structural typing);
- *  no other module imports the name. */
-interface MigrateSchemaOptions {
-    /** When false, the 9 legacy unified-projection tables are NOT created
-     *  on a fresh database (only the core trio sessions/session_ext/
-     *  kv_store plus the probed l1/orphan/state/egress groups follow the
-     *  gates below). Already-created tables are NEVER dropped, and an
-     *  open with the gate true recreates any missing legacy table — a
-     *  fresh eg DB that later turns egressPlane off converges on the next
-     *  open (probe-first, #5874 discipline). */
-    legacyTables?: boolean;
-}
 
 /** Applied inside one transaction whenever user_version < STORAGE_SCHEMA_VERSION. */
 export function migrateSchema(db: {
     exec(sql: string): void;
     prepare(sql: string): { get(...a: unknown[]): unknown; all(...a: unknown[]): unknown[]; run(...a: unknown[]): unknown };
     transaction<T>(fn: () => T): T;
-}, opts: MigrateSchemaOptions = {}): { from: number; to: number } {
-    const legacy = opts.legacyTables ?? true;
+}): { from: number; to: number } {
     const row = db.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
     const from = row?.user_version ?? 0;
     // #6785 review fix (owner): DROP COLUMN needs SQLite ≥ 3.35. The host
@@ -671,189 +473,21 @@ export function migrateSchema(db: {
     // table itself (the discipline v2/v5/v6/v8 already use) makes both
     // merge orderings coexist without renumbering — the final master
     // version number stays a mechanical merge-time hygiene step.
-    const hasL1World = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'l1_world'")
-        .get();
-    if (legacy && !hasL1World) db.transaction(() => db.exec(L1WORLD_DDL_V12));
-    // #6785 step 7: orphan blocks — own probe (a db written between the
-    // egress_snapshot and orphan_blocks landings picks it up here; fresh dbs
-    // pass through — same discipline, no version bump).
     const hasOrphanBlocks = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orphan_blocks'")
         .get();
-    if (legacy && !hasOrphanBlocks) db.exec(ORPHAN_BLOCKS_DDL);
-    // #6785 step 8: kstate rows — own probe (same discipline, no bump).
+    if (!hasOrphanBlocks) db.exec(ORPHAN_BLOCKS_DDL);
     const hasStateFields = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state_fields'")
         .get();
-    if (legacy && !hasStateFields) db.exec(STATE_FIELDS_DDL);
-    // egress-mode convergence (KDD #25, discussions/7735): an eg-mode fresh
-    // DB skipped the legacy group at v1 time (and never takes the versioned
-    // steps again once user_version reached the current one), so a flag-off
-    // open must recreate the WHOLE missing group in one pass. The probe
-    // asks for every table of the group; one exec converges any partial
-    // state too (pure CREATE IF NOT EXISTS, #5874 discipline).
+    if (!hasStateFields) db.exec(STATE_FIELDS_DDL);
     const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "ccr_entries", "conversations", "message_media"].every(
         (name) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined,
     );
-    if (legacy && !hasAllLegacyTables) db.exec(STORAGE_DDL_V1_LEGACY);
-    // #6785 perf (proposal discussions/7398): the egress state log — own
-    // probe (same discipline, no version bump).
-    const hasEgressState = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_state'")
-        .get();
-    // #7574 item 10: the group is TWO tables + TWO indexes, so it is applied
-    // inside ONE transaction. Executed bare (the driver autocommits each
-    // statement of the batch separately) a crash after the first CREATE left
-    // egress_state without egress_flow, and this table probe then said
-    // "already there" on every later open — the half-built pair stayed
-    // half-built forever. The probe now asks for BOTH tables, so a library
-    // interrupted by the old code converges on its next open.
-    const hasEgressFlow = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
-        .get();
-    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-    // eg_debug: fresh evidence table — idempotent, unconditional, no legacy
-    // shapes (created 2026-11-29, never shipped before this build).
-    db.exec(EG_DEBUG_DDL);
-    // 7439 ruling (canonical message number): a dev DB created with the
-    // pre-numbering row shape (log_seq primary key, no op_seq column) is
-    // replaced in place — the two tables NEVER shipped in any release, so
-    // there is no user data and no migration path; a fresh recreate is the
-    // whole migration.
-    const egressCols = (db.prepare("PRAGMA table_info(egress_state)").all() as unknown as { name?: unknown }[])
-        .map((c) => c.name);
-    const egressFlowSql = String((db
-        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
-        .get() as { sql?: unknown } | undefined)?.sql ?? "");
-    // 7773: the OLD shapes are (a) the pre-7773 op-copy state shape
-    // (egress_state with an op_seq column — it was an op mirror, now it is
-    // the materialized live view), (b) an interrupted state table that has
-    // neither op_seq nor pos, and (c) any flow table whose row_type CHECK
-    // still names the retired 'B'. The two tables NEVER shipped in any
-    // release, so a fresh recreate is the whole migration for every variant
-    // (the group is probed as a pair above, so the flow CHECK is replaced
-    // together with the state shape whenever the state is old — the sql
-    // check stays for a DB where only the flow row survived). The NEW shape
-    // is recognized by the ABSENCE of op_seq plus the presence of pos —
-    // that is the exact opposite of the old op-copy shape, never "old".
-    // 2026-11-27 (owner ruling, discussion follow-up to #7773): log
-    // addressing moved off msgid onto the self-issued row id `rid` (dense
-    // per-session, issued at I, NEVER re-issued — retired rows keep their
-    // rid forever; msgid stayed the CLIENT-facing identity but is no longer
-    // the state PK and no longer an op anchor). A state table without the
-    // rid column is an old-shape dev DB — same never-shipped rule, one-step
-    // drop + recreate (the owner's live DBs are rebuilt by the operator).
-    // 2026-11-28 (owner ruling, discussions/7903): the rid became THE
-    // message number — the dual number columns (state.log_seq/num/ref,
-    // flow.log_seq) are gone. A state table that still carries log_seq/
-    // num/ref is an old-shape dev DB: same one-step drop + recreate, no
-    // compatibility layer (owner ruling — no migration, no alias).
-    // 2026-11-29 (owner ruling): state gained op_seq — the pointer to the
-    // flow op that produced each row's current content (its I, or the
-    // latest U applied to it). A state table WITHOUT op_seq is old shape
-    // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
-    // is retired with this reversal.
-    // 2026-11-29 (owner ruling): both tables gained part_id — the explicit
-    // wire (kernel) id for #pN-part messages, distinct from the element
-    // msgid. Missing = old shape, same one-step drop + recreate.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
-        || egressFlowSql.includes("('B','I','D','U')");
-    if (egressOldShape) {
-        // #7574 item 10: drop + recreate is one step (same transaction rule).
-        db.transaction(() => {
-            db.exec("DROP TABLE IF EXISTS egress_flow");
-            db.exec("DROP TABLE IF EXISTS egress_state");
-            db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
-            db.exec(EGRESS_STATE_DDL);
-        });
-    }
-    // #7577: the block lifecycle log — own probe (same discipline, no bump).
-    // Usage event stream (owner ruling 2026-11-27): third table of the
-    // egress group — same never-shipped probe-first rule (a missing table
-    // recreates the group in one step).
-    const hasEgressUsage = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_usage'")
-        .get();
-    if (!hasEgressUsage) db.transaction(() => db.exec(EGRESS_USAGE_DDL));
-    const hasEgressBlockFlow = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
-        .get();
-    const blockCols = hasEgressBlockFlow
-        ? (db.prepare("PRAGMA table_info(egress_block_flow)").all() as unknown as { name?: unknown }[]).map((c) => c.name)
-        : [];
-    const blockStateCols = (db.prepare("PRAGMA table_info(egress_block_state)").all() as unknown as { name?: unknown }[])
-        .map((c) => c.name);
-    const blockFlowSql = String((db
-        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
-        .get() as { sql?: unknown } | undefined)?.sql ?? "");
-    // 7773 old shapes: the shared-clock dev layout (no flow_op_seq), the
-    // pre-7773 state replica (no pos column), or a flow whose row_type
-    // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
-    // with any of them is dropped and recreated (one step, same #7574
-    // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'")) {
-        db.transaction(() => {
-            db.exec("DROP TABLE IF EXISTS egress_block_flow");
-            db.exec("DROP TABLE IF EXISTS egress_block_state");
-            db.exec(EGRESS_BLOCK_DDL);
-        });
-    }
+    if (!hasAllLegacyTables) db.exec(STORAGE_DDL_V1_LEGACY);
     // 2×2 (#5874 brief, element-level world): the L1 world carries the
     // per-element msgid ENVELOPE ({id, pos} canon, §4.0) in addition to the
     // session-level witness_probe. Pure additive probe-first ALTER (a dev
-    // window that created l1_world before this column exists upgrades with
-    // one ALTER; a fresh DB already has it from the DDL above). The 2×2
-    // stage-0 (src/snapshot/identity.ts matchWorld) reads/writes these; the
-    // session-level v1 path (#5901) leaves them NULL and is unaffected.
-    const l1Cols = (db.prepare("PRAGMA table_info(l1_world)").all() as unknown as { name?: unknown }[])
-        .map((c) => c.name);
-    if (l1Cols.length > 0) {
-        if (!l1Cols.includes("tail_json")) db.exec("ALTER TABLE l1_world ADD COLUMN tail_json TEXT");
-        if (!l1Cols.includes("head_json")) db.exec("ALTER TABLE l1_world ADD COLUMN head_json TEXT");
-        if (!l1Cols.includes("count")) db.exec("ALTER TABLE l1_world ADD COLUMN count INTEGER");
-        if (!l1Cols.includes("max_pos")) db.exec("ALTER TABLE l1_world ADD COLUMN max_pos INTEGER");
-        // #7064 slimming migration: a pre-slimming row's full envelope
-        // (envelope_json) reshapes onto the window columns once — the
-        // checksum column is dropped with it (D1: no verdict reads it).
-        // Rows whose JSON does not parse degrade to a BLANK cursor (the
-        // next turn re-issues the world; D1: bookkeeping, never a reject).
-        if (l1Cols.includes("envelope_json")) {
-            const legacy = (db.prepare(
-                "SELECT sess_raw, envelope_json FROM l1_world WHERE envelope_json IS NOT NULL AND (tail_json IS NULL OR count IS NULL)"
-            ).all() as unknown as { sess_raw: string, envelope_json: string | null }[]);
-            for (const row of legacy) {
-                let tail = "[]";
-                let head = "[]";
-                let count = 0;
-                let maxPos = 0;
-                try {
-                    const win = parseLegacyEnvelopeToWindow(row.envelope_json ?? "[]");
-                    tail = JSON.stringify(win.tailIds);
-                    head = JSON.stringify(win.headIds);
-                    count = win.count;
-                    maxPos = win.maxPos;
-                } catch {
-                    // blank cursor — world re-issues on the next turn
-                }
-                db.prepare(
-                    "UPDATE l1_world SET tail_json = ?, head_json = ?, count = ?, max_pos = ? WHERE sess_raw = ?"
-                ).run(tail, head, count, maxPos, row.sess_raw);
-            }
-            // #6785 review fix (owner): on a < 3.35 host the reshaped data
-            // stays in the NEW columns and the legacy columns are kept
-            // (inert — readers probe table_info; the legacy SELECT above is
-            // re-run only while rows still lack tail_json, which it now has).
-            if (dropColumnOk) {
-                db.exec("ALTER TABLE l1_world DROP COLUMN envelope_json");
-                if (l1Cols.includes("envelope_checksum")) db.exec("ALTER TABLE l1_world DROP COLUMN envelope_checksum");
-            }
-        }
-        // #6181 M3: the R3 breaker latch PERSISTS (a proxy restart must not
-        // re-arm a misbehaving host's sid and re-400 the same broken
-        // envelope); NULL/0 = not latched, else the epoch-ms of the latch.
-        if (!l1Cols.includes("r3_latched_at")) db.exec("ALTER TABLE l1_world ADD COLUMN r3_latched_at INTEGER");
-    }
     // #7439 step 6: blocks self-contained — the summary bytes and msgid
     // coordinates move INTO the blocks table (zero cross-table pointers).
     // PROBE-FIRST, not version-gated: the blocks table is a master table
@@ -906,7 +540,7 @@ export function migrateSchema(db: {
     db.transaction(() => {
         if (from < 1) {
             db.exec(STORAGE_DDL_V1_CORE);
-            if (legacy) db.exec(STORAGE_DDL_V1_LEGACY);
+            db.exec(STORAGE_DDL_V1_LEGACY);
         }
         if (from < 2) {
             // v2 identity columns — probe first: dev-window builds whose V1
@@ -920,7 +554,7 @@ export function migrateSchema(db: {
                 db.exec("ALTER TABLE sessions ADD COLUMN origin TEXT");
             }
         }
-        if (from < 3 && legacy) {
+        if (from < 3) {
             // v3 identity index (#2960 R2.1): create + backfill from the
             // sessions rows themselves. Both statements are idempotent
             // (IF NOT EXISTS / OR IGNORE) so any dev-window lib that already
@@ -936,7 +570,7 @@ export function migrateSchema(db: {
             db.exec("CREATE TABLE IF NOT EXISTS session_ext (\n                session_id      TEXT NOT NULL,\n                key             TEXT NOT NULL,\n                value_json      TEXT NOT NULL,\n                updated_at      INTEGER NOT NULL,\n                PRIMARY KEY (session_id, key)\n            ) WITHOUT ROWID");
             db.exec("CREATE TABLE IF NOT EXISTS kv_store (\n                namespace       TEXT NOT NULL,\n                key             TEXT NOT NULL,\n                value_json      TEXT NOT NULL,\n                updated_at      INTEGER NOT NULL,\n                PRIMARY KEY (namespace, key)\n            ) WITHOUT ROWID");
         }
-        if (from < 7 && legacy) {
+        if (from < 7) {
             // v7 media CAS (#3762): message→media mapping table. Idempotent
             // CREATE — pre-v7 rows keep their inline bytes and read back
             // verbatim (lazy: no backfill rehash).
@@ -965,7 +599,7 @@ export function migrateSchema(db: {
                 db.exec("ALTER TABLE sessions ADD COLUMN orphans_json TEXT");
             }
         }
-        if (from < 8 && legacy) {
+        if (from < 8) {
             // v8 position-independent identity + historian tombstones
             // (#4390). identity: the cross-save JOIN key (stored-bytes
             // serialization minus id/wireIndex) — content_hash stays the
@@ -992,7 +626,7 @@ export function migrateSchema(db: {
             // migration and re-OMM'd: permanently unopenable stores (#4677).
             needV8Backfill = true;
         }
-        if (from < 9 && legacy) {
+        if (from < 9) {
             // v9 zero-ref collection index (#4796): gc()'s sweep and the
             // dry-run count address content BY refcount — without this index
             // every run full-scans the CAS table. Field report: 766K rows /
@@ -1005,7 +639,7 @@ export function migrateSchema(db: {
             // dev-window lib that already carried it re-lands cleanly.
             db.exec("CREATE INDEX IF NOT EXISTS idx_content_refcount ON content(refcount)");
         }
-        if (from < 10 && legacy) {
+        if (from < 10) {
             // v10 (#4313): immutable message wall-clock stamp. Nullable, no
             // backfill — pre-feature rows read NULL and render without the
             // time attribute (legacy bytes unchanged). Probe-first like v8.
@@ -1019,7 +653,7 @@ export function migrateSchema(db: {
         // version early return (a #5855-era db already at user_version 12
         // must pick the column up; the in-transaction probe it was at never
         // ran there). See the probe-first note before the early return.
-        if (from < 11 && legacy) {
+        if (from < 11) {
             // v11 (#5539): FK child indexes on content.hash — see the header
             // note and the DDL comment above for the mechanism and field
             // evidence. Idempotent CREATEs, same discipline as v9; a

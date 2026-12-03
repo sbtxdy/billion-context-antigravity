@@ -3,16 +3,13 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rea
 import { readdir, readFile, rm } from "node:fs/promises";
 import * as path from "node:path";
 const { join } = path;
-import { StateStore, flatFileNameFor, type PersistedEnvelope, type StateStoreCodec } from "acp-kernel/persist";
+import { StateStore, flatFileNameFor, type PersistedEnvelope } from "acp-kernel/persist";
 import type { BiliMessage } from "acp-kernel/wire";
 import { sessionsDir } from "./paths.js";
 import {
     persistEnabled as knobPersistEnabled,
-    persistZstdEnabled as knobPersistZstdEnabled,
     persistDebounceMs as knobPersistDebounceMs,
     persistTailTokens as knobPersistTailTokens,
-    persistEpermAlertThreshold as knobPersistEpermAlertThreshold,
-    persistEpermAlertRepeatMs as knobPersistEpermAlertRepeatMs,
     effectiveJsonWriterOff as knobEffectiveJsonWriterOff,
     jsonWriterOffRequested as knobJsonWriterOffRequested,
     resolveJsonWriterChoice,
@@ -23,14 +20,11 @@ import {
     fileStorageJsonWriter,
     fileStorageArchiveAfterDays,
     fileStorageWalJournalSizeLimit,
-    fileStorageBackend,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordBackupOutcome, recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
-import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
-import { PersistEpermAlert } from "./persist-eperm.js";
-import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
+import { defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
 import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
@@ -39,12 +33,11 @@ import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyConten
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
-import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, verifySqliteBackupQuickCheck, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, verifySqliteBackupQuickCheck, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
-import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
+import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger.js";
 
 /**
  * On-disk persistence for proxy sessions.
@@ -426,7 +419,6 @@ function errText(error: unknown): string {
 // only — the warn never changes what is served.
 const STALE_COLD_LOAD_WARN_MIN = 30;
 // #5408: how often the frozen-skip ERROR may repeat per session.
-const FROZEN_SKIP_NOTICE_COOLDOWN_MS = 10 * 60_000;
 
 export class SessionStore {
     /** #5188: args of the SYNCHRONOUS first-open path only. When that path ran
@@ -498,8 +490,6 @@ export class SessionStore {
     __ownWriteStampedForTests(id: string): boolean {
         return this.ownCommit.get(id)?.written !== undefined;
     }
-    private readonly codec?: StateStoreCodec;
-    private readonly readCodec: StateStoreCodec;
     private boundedReads = false;
     private diskFiles: string[] = [];
     /** #3931 step 3: loadEnvelope lazily seeds the disk index on first use
@@ -540,21 +530,8 @@ export class SessionStore {
      *  stay ON for the whole life of this process (fail-safe: never a window
      *  with no persistent copy at all). */
     private readonly jsonWriterOff: boolean;
-    /** #3931 step 3: resolves when the async backend (mysql) opened (or
-     *  failed to — the sidecar just stays undefined). Resolved immediately
-     *  for sqlite/legacy boots. */
-    private readonly mysqlReady: Promise<void> = Promise.resolve();
-    /** #4942: true when a network backend (mysql) was selected for
-     *  unified-full mode — the sidecar attaches asynchronously, so before
-     *  ready() resolves this.shadow is still undefined while the DB already
-     *  carries rows. */
-    private readonly networkFullExpected: boolean = false;
-    /** Await the storage backend before first use (mysql pool + DDL). #5046
-     *  owner policy 2026-10-30 (no degradation in any case): a backend that
-     *  cannot come up REJECTS — boot awaits this before listen(); async
-     *  request paths see it on first use. */
     ready(): Promise<void> {
-        return this.mysqlReady;
+        return Promise.resolve();
     }
     /** #3133: writerOff pending builds, keyed by session id. markDirty fires
      *  several times per request and the writerOff branch used to build
@@ -575,7 +552,6 @@ export class SessionStore {
     /** #5408: per-session cooldown for the frozen-skip ERROR log (epoch ms of
      *  the last notice) — a live session saves every turn, so without it the
      *  line would spam; one notice per cooldown still makes the freeze loud. */
-    private readonly frozenNoticeAt = new Map<string, number>();
     /** #3406: host-owned debounced envelope saves (id → armed timer / latest builder).
      *  The debounce lives HERE instead of inside the kernel store so each landed
      *  write goes through the stamped path (store.writeNow + stampOwnWrite): a
@@ -631,86 +607,24 @@ export class SessionStore {
         this.sessionsDir = opts?.dir ?? defaultDir();
         const baseLog = opts?.log ?? defaultLogger;
         this.log = baseLog;
-        // #708/#1080: env-only storage policy (a key file next to the data
-        // sits on the same untrusted filesystem). Compression is OPT-IN
-        // (owner decision, #1080): BILI_PERSIST_ZSTD=1/true enables it, the
-        // default stays plain JSON. Invalid key values throw here — fail
-        // fast at startup instead of running silently unencrypted.
-        const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-        let key: Buffer | null = null;
-        if (keyEnv) key = parseEncryptionKey(keyEnv);
-        this.codec = createStorageCodec({ key, compress: persistZstdEnabled() });
-        // Read historical compression without changing the opt-in write policy.
-        this.readCodec = this.codec ?? createStorageCodec({ compress: true })!;
-        if (key) {
-            baseLog("info", "[persist] session-file encryption enabled (AES-256-GCM)");
-        } else if (this.codec) {
-            baseLog("info", "[persist] session-file compression enabled (zstd, BILIZSTD1)");
-        }
-        const epermAlert = new PersistEpermAlert({
-            dir: this.sessionsDir,
-            threshold: epermAlertThreshold(),
-            repeatMs: epermAlertRepeatMs(),
-        });
-        // #2671 Phase 1 dry-run / Phase 1.5 full: with the unified-storage knob
-        // set (env BILI_STORAGE_UNIFIED or file storage.unified), every
-        // committed record is double-ingested into <dir>/index.db and
-        // digest-reconciled against the legacy load view; with full, reads
-        // additionally go unified-first with organic import and legacy
-        // fallback (drop-in replacement; rollback = unset the knob).
-        // Encryption is a hard opt-out: index.db holds the ingest payload in
-        // cleartext, so the sidecar refuses to open while BILI_ENCRYPTION_KEY
-        // is active and the store stays legacy-only.
         const storageMode = resolveStorageModeSafe();
-        const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null;
-        if (unifiedBlockedByEncryption) {
-            baseLog("warn", "[storage] unified sidecar DISABLED: BILI_ENCRYPTION_KEY is active and index.db would hold cleartext ingest payloads — staying legacy-only");
-        }
         this.storageMode = storageMode;
-        // #3135 ②/#3818: persistence turned off (BILI_PERSIST=0 / enabled:false)
-        // is an intentional opt-out — the runtime banner must say so instead of
-        // fabricating a "no SQLite engine" degrade for a sidecar that was never
-        // supposed to open.
-        recordRequestedMode(storageMode, unifiedBlockedByEncryption, !this.enabled);
-        // Phase 3 (#2960) + pure-sqlite default: the JSON envelope writer is
-        // OFF by default for pure-sqlite selections (storage.unified absent or
-        // "sqlite") — the SQLite index is the only persistent copy. Explicit
-        // "full" keeps the historical dual-write default. Ignored (warned
-        // once, and only when explicitly REQUESTED) under shadow/legacy/
-        // encryption — there the JSON file is the sole source of truth.
+        recordRequestedMode(storageMode, false, !this.enabled);
         const jsonWriterOffChoice = resolveJsonWriterChoice(process.env, fileStorageJsonWriter());
-        // The backend check honors a seam-injected sidecar (#4942 test seam):
-        // an async (network) shadow keeps the envelope as its sync read path
-        // even when the env spells sqlite — writerOff stays sqlite-only.
-        const writerBackendIsSqlite = opts?.shadow !== undefined ? !opts.shadow.isAsyncBackend : resolveBackendName(process.env, fileStorageBackend()) === "sqlite";
-        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full" && !unifiedBlockedByEncryption && writerBackendIsSqlite;
+        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full";
         if (this.jsonWriterOff && jsonWriterOffChoice === "unset") {
             baseLog("info", "[storage] json envelope writer off (pure-sqlite default — index.db is the only persistent copy; restore dual-write with storage.jsonWriter=on)");
         }
         if (knobJsonWriterOffRequested(process.env, fileStorageJsonWriter()) && !this.jsonWriterOff) {
-            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow/legacy keep the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
+            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture (shadow/legacy keep the JSON envelope as sole source of truth)");
         }
         const legacyLoad = recordToLegacyView;
-        // #3931 step 3: network backends (mysql) can only open asynchronously
-        // (pool + DDL), so the sidecar attaches when it resolves — until then
-        // this.shadow stays undefined and every surface keeps its documented
-        // no-sidecar posture (envelope reads/writes, banner, replicas off).
-        // `ready()` gates the async consumers (saves, boot, admin).
         if (opts?.shadow !== undefined) {
             this.shadow = opts.shadow;
-            this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
         } else {
-            if (this.enabled && !unifiedBlockedByEncryption) {
-                // #5188: remember the open args when this sync attempt actually
-                // runs, so a failure here can be retried. Deliberately NO
-                // cooldown stamp at construction: the first RETRY must be
-                // immediately eligible on first need. A transient load spike
-                // (EMFILE/BUSY under CI-shard load) clears in milliseconds, and
-                // #5140's cold-restore read arrives before any save would have
-                // triggered a paced retry — stamping here kept that read failing
-                // closed for a full cooldown window.
+            if (this.enabled) {
                 this.syncSidecarOpen = { legacyLoad };
-                this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageBackend(), fileStorageJsonWriter()) ?? undefined;
+                this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter()) ?? undefined;
             } else {
                 this.shadow = undefined;
             }
@@ -720,9 +634,7 @@ export class SessionStore {
             version: PERSIST_VERSION,
             debounceMs: this.debounceMs,
             enabled: this.enabled,
-            codec: this.codec,
             log: (level, msg) => {
-                epermAlert.observe(level, msg);
                 baseLog(level, msg);
             },
             relPath: (id, payload) =>
@@ -803,7 +715,7 @@ export class SessionStore {
                 throw new Error(`Content store for ${id} cannot be read; refusing to replace its originals`, { cause: err });
             }
             try {
-                const text = this.readCodec.decode(buf);
+                const text = buf.toString("utf8");
                 const parsed = JSON.parse(text) as MessageContentStore;
                 if (parsed && typeof parsed === "object" && parsed.version === 1
                     && parsed.byHash && typeof parsed.byHash === "object"
@@ -820,24 +732,6 @@ export class SessionStore {
             }
         }
         return null;
-    }
-
-    /** Writes a content-store envelope by id+meta with the same atomic
-     *  tmp+rename discipline as saveContentStore — used by restoreReplica,
-     *  which has no live Session to mark dirty (#2671 review 6). */
-    private writeContentStoreSidecar(id: string, meta: { protocol?: string; upstreamOrigin?: string } | undefined, store: MessageContentStore): void {
-        const rel = contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin);
-        const abs = path.join(this.sessionsDir, rel);
-        const tmp = path.join(path.dirname(abs), `.tmp-${path.basename(abs, ".json")}-${process.pid}-${this.tmpSeq++}`);
-        try {
-            mkdirSync(path.dirname(abs), { recursive: true });
-            const text = JSON.stringify(store);
-            durableWriteFile(tmp, this.codec ? this.codec.encode(text) : text);
-            renameSync(tmp, abs);
-        } catch (err) {
-            try { rmSync(tmp, { force: true }); } catch { /* best-effort */ }
-            this.log("warn", `[persist] content-store restore write failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
-        }
     }
 
     /** #1097: persist the content-store envelope when dirty; an emptied store
@@ -883,7 +777,7 @@ export class SessionStore {
             }
             mkdirSync(path.dirname(abs), { recursive: true });
             const text = JSON.stringify(session.contentStore);
-            durableWriteFile(tmp, this.codec ? this.codec.encode(text) : text, 0o600);
+            durableWriteFile(tmp, text, 0o600);
             renameSync(tmp, abs);
             session.contentStoreDirty = false;
             return true;
@@ -932,11 +826,10 @@ export class SessionStore {
         // file-walk: there JSON is the truth base. #4942: on network backends
         // the sidecar attaches asynchronously and the sync facade misses by
         // design — enumerate through the async twins instead.
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
-            for (const id of await this.unionIds()) {
+        if (this.shadow?.readsUnified) {
+            for (const id of this.shadow.listSessionIds()) {
                 if (out.has(id)) continue;
-                const session = await this.loadAsync(id);
+                const session = this.loadSync(id);
                 if (session) out.set(id, session);
             }
         }
@@ -967,11 +860,10 @@ export class SessionStore {
         // file-based: bounded boot is the cold-start triage path for huge
         // legacy trees. #4942: network backends enumerate through the async
         // twins (the sync facade misses by design there).
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
-            for (const id of await this.unionIds()) {
+        if (this.shadow?.readsUnified) {
+            for (const id of this.shadow.listSessionIds()) {
                 if (out.has(id)) continue;
-                const session = await this.loadAsync(id);
+                const session = this.loadSync(id);
                 if (session) out.set(id, session);
             }
         }
@@ -988,21 +880,6 @@ export class SessionStore {
             if (existsSync(path.join(root, flatFileNameFor(id)))) return true;
         }
         return false;
-    }
-
-    /** #4942: enumeration for the boot/loadAll unions. sqlite keeps the sync
-     *  listSessionIds(); network backends enumerate through sessionSummaries —
-     *  one query carries both the ids and updatedAt, so a budget-bounded
-     *  pre-warm can order newest-first (matching the savedAt-desc arbitration
-     *  of the file path) instead of alphabetical row order. Both sources
-     *  return the SAME row set (neither filters archived tombstones). */
-    private async unionIds(): Promise<string[]> {
-        const shadow = this.shadow;
-        if (!shadow) return [];
-        if (!shadow.isAsyncBackend) return shadow.listSessionIds();
-        const rows = await shadow.sessionSummariesAsync();
-        rows.sort((a, b) => b.updatedAt - a.updatedAt);
-        return rows.map((r) => r.sessionId);
     }
 
     private async bootBounded(limits: { maxSessions: number; maxBytes: number }): Promise<Map<string, Session>> {
@@ -1131,16 +1008,15 @@ export class SessionStore {
         // #4942: network backends pre-warm through the async twins under the
         // SAME budget (the sync facade misses by design there); newest-first
         // ordering comes from unionIds.
-        if (this.shadow?.readsUnified || this.networkFullExpected) {
-            if (this.networkFullExpected) await this.ready();
+        if (this.shadow?.readsUnified) {
             let warmBytes = 0;
             for (const item of warm) warmBytes += item.bytes;
-            for (const id of await this.unionIds()) {
+            for (const id of this.shadow.listSessionIds()) {
                 if (out.size >= limits.maxSessions) break;
                 if (warmBytes >= limits.maxBytes) break;
                 if (out.has(id)) continue;
                 if (this.stateFileOnDisk(id)) continue;
-                const session = await this.loadAsync(id);
+                const session = this.loadSync(id);
                 if (!session) continue;
                 const bytes = this.estimateDecodedBytes(session);
                 if (warmBytes + bytes > limits.maxBytes) continue;
@@ -1264,28 +1140,14 @@ export class SessionStore {
         }
         let raw: unknown;
         try { raw = JSON.parse(bytes.toString("utf8")); }
-        catch (plainTextError) {
-            try { raw = JSON.parse(this.readCodec.decode(bytes)); }
-            catch (decodeError) {
-                // #3157 self-heal: a size-correct but undecodable file (a VDL=0
-                // torn write — now prevented by #3157's fsync; pre-fix files can
-                // still surface) used to throw here on every load, 502-ing the
-                // whole lane until a human deleted the file. Isolate it beside
-                // the original and start this session fresh instead.
-                // #5779: allocation failure = resource exhaustion, not corruption —
-                // quarantining destroyed a healthy envelope and its fold state, and
-                // the eviction/cold-load loop rebuilt + re-quarantined it (~0.6 GiB
-                // of forensic copies per failure). Classify BOTH errors: an OOM in
-                // the first attempt leaves this catch holding only the codec's own
-                // format error. Leave the file in place; the next load retries.
-                if (isAllocationFailureError(plainTextError) || isAllocationFailureError(decodeError)) {
-                    this.log("error", `[persist] session state ${path.basename(file)} unreadable this round — decode ran out of memory, NOT corruption; file left in place for retry (${errText(plainTextError)} / ${errText(decodeError)})`);
-                    this.preoomPending.add(file);
-                    return null;
-                }
-                this.quarantineCorruptState(file, id, decodeError);
+        catch (decodeError) {
+            if (isAllocationFailureError(decodeError)) {
+                this.log("error", `[persist] session state ${path.basename(file)} unreadable this round — decode ran out of memory, NOT corruption; file left in place for retry (${errText(decodeError)})`);
+                this.preoomPending.add(file);
                 return null;
             }
+            this.quarantineCorruptState(file, id, decodeError);
+            return null;
         }
         const payload = raw && typeof raw === "object" && "payload" in raw ? raw.payload : raw;
         if (!isValidRecord(payload)) {
@@ -1836,66 +1698,6 @@ export class SessionStore {
         // copy below (stamps must never vouch across generations).
         this.durableRevision.delete(id);
         if (this.shadow?.readsUnified) {
-            // #3135 ④/#3818: the last sampled verify drifted for this
-            // session — the envelope is the fresher/authoritative copy while
-            // it exists (writerOff sessions have none and keep serving the
-            // index: their envelope IS the index). Serve the file directly
-            // and skip organic import (importing a record the digest just
-            // proved divergent would re-stamp the watermark as if verified).
-            if (this.shadow.driftedSessions.has(id)) {
-                const driftedEnvelope = this.loadEnvelope(id, meta);
-                if (driftedEnvelope) {
-                    // #4323: the latch historically served the envelope
-                    // unconditionally on the assumption it was the fresher copy
-                    // — true for one-off external churn, FALSE under a
-                    // multi-writer ping-pong (#394): the last file write may be
-                    // an OLDER generation than the index (measured incident:
-                    // envelope 12 active blocks vs index 16 — serving the file
-                    // put ~240K folded tokens back into context). Fold progress
-                    // is the freshness proxy owner-ruled for this class:
-                    // strictly more active blocks wins; a tie or an unreadable
-                    // other side keeps the historical envelope preference.
-                    const envActive = countActiveBlocks(driftedEnvelope.payload);
-                    const idxActive = this.shadow.activeBlockCount(id);
-                    if (idxActive !== null && idxActive > envActive) {
-                        const unified = this.loadUnified(id);
-                        if (unified) {
-                            this.log("warn", `[persist] serving ${id} from the UNIFIED store despite the drift latch: legacy envelope holds ${envActive} active block(s), the index holds ${idxActive} — taking the fuller fold coverage instead of the older generation (#4323/#394)`);
-                            return this.afterLoad(id, unified);
-                        }
-                    }
-                    const drifted = buildSession(driftedEnvelope.payload);
-                    // #4323: "drifted" only proves the two copies DIVERGED —
-                    // not which side is ahead. With multiple writers sharing a
-                    // sessions directory (the 2026-10-22 incident) the INDEX
-                    // can hold the newer generation: serving the stale
-                    // envelope resurrected an older fold state whose coverage
-                    // no longer matched the canonical rows, the raw history
-                    // replayed unfolded (0 compressible ranges) and preflight
-                    // dead-ended at a phantom 8.29M tokens. Compare both
-                    // sides' mapped-ref counts and serve the richer one; the
-                    // envelope keeps winning ties (its bytes are whole-file
-                    // atomic, the index's superiority must be visible).
-                    const unifiedView = this.loadUnified(id);
-                    if (unifiedView) {
-                        const envRefs = Object.keys((drifted.state as { messageRefs?: { byRef?: Record<string, unknown> } }).messageRefs?.byRef ?? {}).length;
-                        const idxState = unifiedView.state as { messageRefs?: { byRef?: Record<string, unknown> } };
-                        const idxRefs = Object.keys(idxState.messageRefs?.byRef ?? {}).length;
-                        if (idxRefs > envRefs) {
-                            this.log("warn", `[persist] drift on ${id}: unified index carries ${idxRefs} mapped ref(s) vs envelope ${envRefs} — serving the richer index side (multi-writer generation, #4323)`);
-                            return this.afterLoad(id, unifiedView);
-                        }
-                    }
-                    if (hasNegativePersistedTokens(driftedEnvelope.payload)) {
-                        this.scheduleSave(drifted);
-                        this.log("info", `[persist] clamped negative token stats on reload for ${id} (#408)`);
-                    }
-                    this.log("info", `[persist] serving ${id} from the legacy envelope: last sampled digest drifted (#3135 ④)`);
-                    this.logColdLoad(id, "legacy file (drift fallback)", drifted, driftedEnvelope.payload.savedAt);
-                    this.noteDurable(id, drifted.revisionEpoch); // #4788 D2
-                    return drifted;
-                }
-            }
             const unified = this.loadUnified(id);
             if (unified) {
                 // #4216/#4370 defensive cold-load sync: the freeze shapes are
@@ -1985,14 +1787,7 @@ export class SessionStore {
      *  so an existing envelope is never older than the DB in single-writer
      *  deployments. Null when neither copy exists. */
     async loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
-        const sync = this.loadSync(id, meta);
-        if (sync) return sync;
-        const shadow = this.shadow;
-        if (!shadow || !shadow.readsUnified || !shadow.isAsyncBackend) return null;
-        await this.ready();
-        const view = await shadow.viewForAsync(id);
-        if (!view) return null;
-        return this.afterLoad(id, view);
+        return this.loadSync(id, meta);
     }
 
     /** Shared post-load fixups for the unified read path: rebuilds the
@@ -2144,15 +1939,9 @@ export class SessionStore {
         const envelope = this.loadEnvelope(id, meta);
         let useEnvelope = indexed === null;
         if (indexed && envelope) {
-            if (this.shadow?.driftedSessions.has(id)) {
-                const envActive = countActiveBlocks(envelope.payload);
-                const envRefs = Object.keys(envelope.payload.state?.messageRefs?.byRef ?? {}).length;
-                useEnvelope = indexed.header.activeBlockCount <= envActive && indexed.header.mappedRefCount <= envRefs;
-            } else {
-                const requests = Number(envelope.payload.stats?.requests ?? 0);
-                useEnvelope = requests > indexed.header.requests ||
-                    (requests === indexed.header.requests && Number(envelope.payload.state?.nextBlockId ?? 0) > indexed.header.nextBlockId);
-            }
+            const requests = Number(envelope.payload.stats?.requests ?? 0);
+            useEnvelope = requests > indexed.header.requests ||
+                (requests === indexed.header.requests && Number(envelope.payload.state?.nextBlockId ?? 0) > indexed.header.nextBlockId);
         }
         if (useEnvelope) {
             if (!envelope) return null;
@@ -2304,23 +2093,16 @@ export class SessionStore {
     unifiedLastLiveSeqAsync(id: string): Promise<number | null> {
         if (!this.shadow) return Promise.resolve(null);
         try {
-            return this.shadow.lastLiveSeqAsync(id);
+            return Promise.resolve(this.shadow.lastLiveSeq(id));
         } catch {
             return Promise.resolve(null);
         }
     }
 
-    /** #4316 PR3/3, #4911: fork adoption row clone, awaited from the (async)
-     *  fork lane (child keeps the parent's seq values so cloned kernel refs
-     *  keep pointing at the same ledger positions; on network backends this
-     *  twin routes through the backend — see shadow.cloneSessionRowsAsync).
-     *  False when the unified store is unavailable or the clone failed — the
-     *  fork endpoint then proceeds exactly as before (kernel-only clone).
-     *  Never throws. */
     unifiedCloneSessionRowsAsync(parentId: string, childId: string, throughSeq: number): Promise<boolean> {
         if (!this.shadow) return Promise.resolve(false);
         try {
-            return this.shadow.cloneSessionRowsAsync(parentId, childId, throughSeq);
+            return Promise.resolve(this.shadow.cloneSessionRows(parentId, childId, throughSeq));
         } catch {
             return Promise.resolve(false);
         }
@@ -2718,87 +2500,6 @@ export class SessionStore {
         }
     }
 
-    // #5874 2×2 stage 0 (brief 19544722): errors PROPAGATE (the lane maps the
-    // R3 reject to a hard 400 and any other fault to the legacy full path).
-
-    /** Stage 0 (element world match) for one turn. null when the unified
-     *  store is unavailable — the lane keeps the legacy path. */
-    snapStage0(sessionId: string, incoming: string[], opts?: { resync?: boolean, seqs?: number[] | null }): import("./snapshot/plane.js").Stage0Result | null {
-        if (!this.replicasAvailable()) return null;
-        return this.liveShadow().snapStage0(sessionId, incoming, opts);
-    }
-
-    /** The stage-0 resync (diverge / re-baseline): clear the l1 envelope so
-     *  the next turn re-issues from the client's current array. */
-    snapStage0Reset(sessionId: string): void {
-        if (!this.replicasAvailable()) return;
-        this.liveShadow().snapStage0Reset(sessionId);
-    }
-
-    /** #7064 D2: whether this sid is CONVERSATION-BOUND — the host already
-     *  declared a conversation identity (a conversations row for this sid),
-     *  so the per-turn R3 identity-fault policy never fires for it: the
-     *  session IS the identity, the stage-0 cursor is bookkeeping. */
-    snapConvBound(sessionId: string): boolean {
-        if (!this.replicasAvailable()) return false;
-        return this.liveShadow().snapConvBound(sessionId);
-    }
-
-    /** #7064 §8: live stamped msg_ids in seq order (see UnifiedStore.snapMsgIdLiveIds).
-     *  [] when the unified store is unavailable — the caller treats that as an
-     *  empty ledger (C=0) and degrades to the full-list signal. */
-    snapMsgIdLiveIds(sessionId: string): string[] {
-        if (!this.replicasAvailable()) return [];
-        return this.liveShadow().snapMsgIdLiveIds(sessionId);
-    }
-
-    /** #7474 P2 (ruling 7439): pin ledger entry for both storage authorities —
-     *  the egress op log when the session has one, the messages rows otherwise.
-     *  [] when the unified store is unavailable (same degradation as
-     *  snapMsgIdLiveIds — the caller degrades to the full-list signal). */
-    snapPinLiveIds(sessionId: string): string[] {
-        if (!this.replicasAvailable()) return [];
-        return this.liveShadow().snapPinLiveIds(sessionId);
-    }
-
-
-    /** #6181 M3: whether this sid's R3 breaker latch persisted from a
-     *  previous process (a restart must not re-arm a misbehaving host). */
-    snapR3Latched(sessionId: string): boolean {
-        if (!this.replicasAvailable()) return false;
-        return this.liveShadow().snapR3Latched(sessionId);
-    }
-
-    /** #6181 M3: persist the R3 breaker latch (best-effort). */
-    snapR3Latch(sessionId: string): void {
-        if (!this.replicasAvailable()) return;
-        this.liveShadow().snapR3Latch(sessionId);
-    }
-
-    /** #6785 review: operator escape hatch — clear the persisted R3 latch
-     *  (see UnifiedStore.snapR3LatchClear; /__bili/snapshot/r3-unlatch). */
-    snapR3LatchClear(sessRaw: string): string | null {
-        if (!this.replicasAvailable()) return null;
-        return this.liveShadow().snapR3LatchClear(sessRaw);
-    }
-
-    /** #6785 review: the persisted-latch roster (see UnifiedStore.snapR3LatchedList). */
-    snapR3LatchedList(): Array<{ sessRaw: string; ledgerId: string; latchedAt: number }> {
-        if (!this.replicasAvailable()) return [];
-        return this.liveShadow().snapR3LatchedList();
-    }
-
-    /** #6785 review: conversation-binding sid of a raw id (see UnifiedStore.snapSidOfRaw). */
-    snapSidOfRaw(sessRaw: string): string | null {
-        if (!this.replicasAvailable()) return null;
-        return this.liveShadow().snapSidOfRaw(sessRaw);
-    }
-
-
-    /** #3928: physical index.db shrink after deletions (`bili sessions rm`).
-     *  Throws on failure — the deletion itself is already committed, callers
-     *  report the shrink as partial. Throws in legacy-only lanes — check
-     *  replicasAvailable() first. */
     unifiedVacuum(mode: "full" | "incremental" = "full"): void {
         this.liveShadow().vacuum(mode);
     }
@@ -2911,12 +2612,6 @@ export class SessionStore {
      *  rows whose file vanished). null = legacy/degraded — plain file walk. */
     webSummaryBaseline(): "authoritative" | "reconcile" | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
-        // #3931 step 3 (v1): the web summary surface reads the sync facade —
-        // on a network backend those rows are unavailable, and an EMPTY
-        // authoritative row set would blank the session list. Ride the disk
-        // walk (envelopes are always written there) until the async twin is
-        // wired into this surface.
-        if (this.shadow.isAsyncBackend) return null;
         return this.shadow.mode === "full" ? "authoritative" : "reconcile";
     }
 
@@ -2991,23 +2686,21 @@ export class SessionStore {
         return this.liveShadow().deleteKv(namespace, key);
     }
 
-    /** #3388/#3931 async twins: network backends (mysql) resolve ONLY through
-     *  these — the sync facades above miss-noop there (sync handle absent).
-     *  On sqlite they wrap the very same synchronous calls in one microtask. */
     setKvAsync(namespace: string, key: string, value: unknown): Promise<void> {
-        return this.liveShadow().setKvAsync(namespace, key, value);
+        this.liveShadow().setKv(namespace, key, value);
+        return Promise.resolve();
     }
 
     getKvAsync(namespace: string, key: string): Promise<unknown> {
-        return this.liveShadow().getKvAsync(namespace, key);
+        return Promise.resolve(this.liveShadow().getKv(namespace, key));
     }
 
     listKvAsync(namespace?: string, keyPrefix?: string): Promise<{ namespace: string; key: string; value: unknown; updatedAt: number }[]> {
-        return this.liveShadow().listKvAsync(namespace, keyPrefix);
+        return Promise.resolve(this.liveShadow().listKv(namespace, keyPrefix));
     }
 
     deleteKvAsync(namespace: string, key?: string): Promise<number> {
-        return this.liveShadow().deleteKvAsync(namespace, key);
+        return Promise.resolve(this.liveShadow().deleteKv(namespace, key));
     }
 
     private liveShadow(): UnifiedShadow {
@@ -3044,7 +2737,7 @@ export class SessionStore {
         if (!retained || !Array.isArray(session.pluginSnapshot) || session.pluginSnapshot.length === 0) return;
         if (this.forkBaseCut.has(session.id)) return;
         try {
-            if ((await this.shadow.listCheckpointsAsync(session.id)).some((cp) => cp.kind === "fork_base")) {
+            if (this.shadow.listCheckpoints(session.id).some((cp) => cp.kind === "fork_base")) {
                 this.forkBaseCut.add(session.id);
                 return;
             }
@@ -3053,7 +2746,7 @@ export class SessionStore {
                 .filter((b) => (b as { active?: boolean }).active !== false)
                 .map((b) => b.blockId)
                 .sort();
-            await this.shadow.insertCheckpointAsync({
+            this.shadow.createCheckpoint({
                 cpId: `cp-${randomUUID()}`,
                 sessionId: session.id,
                 seqAt: session.pluginSnapshot!.length,
@@ -3070,111 +2763,6 @@ export class SessionStore {
         }
     }
 
-    async createReplica(sessionId: string, opts: { label?: string; pinned?: boolean; kind?: "auto" | "manual" | "replica" | "fork_base"; resident?: Session } = {}): Promise<CheckpointRow> {
-        const shadow = this.liveShadow();
-        // #7439 P2: egress-on sessions have a frozen messages projection —
-        // viewForAsync returns the arm-time snapshot, not the live content.
-        // When the caller passes the resident session, use it directly
-        // (same pattern as maybeCutForkBaseAsync).
-        let record: PersistedSession;
-        if (opts.resident) {
-            record = this.buildRecordForSave(opts.resident);
-        } else {
-            const view = await shadow.viewForAsync(sessionId);
-            if (!view) throw new Error(`[storage] session ${sessionId} is not in the unified index (unknown, or never persisted under this mode)`);
-            record = viewToRecord(view);
-        }
-        // #7577 D5: egress-on sessions do not use checkpoints — the admin
-        // API does a point copy (egressPointFork) instead. Guard on the
-        // PERSISTED record's metadata (resident build or unified view, both
-        // carry it) so a stray call cannot create a checkpoint for an
-        // egress-on session whether or not it is currently loaded.
-        if (record.metadata?.["egressAuthority"] === true) {
-            throw new Error(`[storage] createReplica: session ${sessionId} is egress-on — use the point-fork path instead`);
-        }
-        // CCR originals must survive the rollback the replica exists for:
-        // the live content-store sidecar (not just what the unified index
-        // captured) is the authoritative envelope — stamp it into the frozen
-        // record (#2690 review blocking 6: "restore without the content-store
-        // envelope → CCR cannot fetch originals").
-        const ccr = this.contentStoreById(sessionId, record.meta as { protocol?: string; upstreamOrigin?: string } | undefined);
-        if (ccr) record.forkContentStore = ccr;
-        const cpId = `cp-${randomUUID()}`;
-        const activeBlockIds = record.state.blocks
-            .filter((b) => (b as { active?: boolean }).active !== false)
-            .map((b) => b.blockId)
-            .sort();
-        await shadow.insertCheckpointAsync({
-            cpId,
-            sessionId,
-            seqAt: await this.shadow!.sessionTipSeqAsync(sessionId),
-            blockSetHash: sha256Hex(JSON.stringify(activeBlockIds)),
-            kind: opts.kind ?? "replica",
-            label: opts.label ?? null,
-            pinned: opts.pinned === true,
-            createdAt: Date.now(),
-            stateJson: JSON.stringify(record),
-        });
-        const row = await shadow.getCheckpointAsync(cpId);
-        if (!row) throw new Error(`[storage] checkpoint ${cpId} missing right after insert (index inconsistency)`);
-        return row;
-    }
-
-
-    async listReplicas(sessionId?: string): Promise<CheckpointRow[]> {
-        await this.ready();
-        return this.liveShadow().listCheckpointsAsync(sessionId);
-    }
-
-    /** Blob size of one checkpoint's frozen record (for detail views). */
-    async replicaByteLen(cpId: string): Promise<number> {
-        return (await this.liveShadow().checkpointStateAsync(cpId)).byteLen;
-    }
-
-    /** Materializes a checkpoint as a NEW session (the original is never
-     *  touched). The frozen record is written through the normal dual path —
-     *  legacy JSON file + unified ingest — so the restored session is a
-     *  first-class citizen from the first read. */
-    async restoreReplica(cpId: string, opts: { sessionId?: string } = {}): Promise<{ sessionId: string; restoredFrom: string; seqAt: number }> {
-        const shadow = this.liveShadow();
-        const cp = await shadow.getCheckpointAsync(cpId);
-        if (!cp) throw new Error(`[storage] checkpoint not found: ${cpId}`);
-        const { stateJson } = await shadow.checkpointStateAsync(cpId);
-        const record = JSON.parse(stateJson) as PersistedSession;
-        const newId = opts.sessionId ?? `restore-${randomUUID().slice(0, 8)}`;
-        // A caller-chosen id must never silently overwrite a live session —
-        // refuse loudly so the HTTP layer can 409 (#2690 review blocking 6).
-        if (opts.sessionId !== undefined && this.loadEnvelope(newId) !== null) {
-            throw new Error(`[storage] session ${newId} already exists — restore to a fresh id or delete the existing session first`);
-        }
-        record.id = newId;
-        record.savedAt = Date.now();
-        record.meta = { ...record.meta, restoredFrom: cp.session_id, restoredCheckpoint: cp.cp_id } as PersistedSession["meta"];
-        await this.withPreoomSnapshot(newId, record.meta, () => this.store.writeNow(newId, () => record));
-        this.noteMetaFp(newId, record.metadata ?? {}); // #5506: replica restore landed
-        shadow.record(record);
-        // #3049: the replica record was ingested from the checkpoint payload
-        // — the ownership token must mirror exactly those counters.
-        this.ownCommit.set(newId, {
-            requests: record.stats?.requests ?? record.requests ?? 0,
-            nextBlockId: record.state?.nextBlockId ?? 0,
-            builtAtMs: Date.now(),
-        });
-        // Materialize the content-store sidecar for the restored id too:
-        // buildRecord drops forkContentStore on the next live save (no fork
-        // receipt), so the record alone is not durable — the sidecar is what
-        // survives every later save/restart cycle.
-        if (record.forkContentStore) {
-            this.writeContentStoreSidecar(newId, record.meta as { protocol?: string; upstreamOrigin?: string } | undefined, record.forkContentStore);
-        }
-        return { sessionId: newId, restoredFrom: cp.session_id, seqAt: cp.seq_at };
-    }
-
-    /** Drops a checkpoint. Explicit operator action overrides `pinned` —
-     *  pinning protects against GC, not against deletion. */
-    async deleteReplica(cpId: string): Promise<boolean> {
-        return this.liveShadow().deleteCheckpointAsync(cpId);
-    }
 
     /** #1937: sessions directory this store resolves against (the web summary
      *  index walks it; tests swap BILI_SESSIONS_DIR between runs, so the value
@@ -3209,18 +2797,7 @@ export class SessionStore {
     private async readRawFileWithBytes(file: string): Promise<{ value: unknown; bytes: number } | null> {
         try {
             const raw = await readFile(file);
-            // Format-agnostic (GC #1082 review): try plain JSON first, then any
-            // codec framing (BILIENC1 encryption, plus opt-in zstd body per
-            // #1083). Enumerating magic bytes here would re-create the cross-PR
-            // drift this method exists to avoid — every new on-disk frame would
-            // silently no-op the sweep. Framed files fail the utf8 parse on
-            // the magic prefix, so the fallback order is exact.
-            try {
-                return { value: JSON.parse(raw.toString("utf8")), bytes: raw.byteLength };
-            } catch {
-                const text = this.readCodec.decode(raw);
-                return { value: JSON.parse(text), bytes: Buffer.byteLength(text, "utf8") };
-            }
+            return { value: JSON.parse(raw.toString("utf8")), bytes: raw.byteLength };
         } catch {
             return null;
         }
@@ -3326,7 +2903,7 @@ export class SessionStore {
         // with the "no foreign writer since our last build" shape: the unified
         // rows above already prove no sibling committed, and an unchanged
         // envelope stat proves nothing wrote the file behind our back.
-        if (this.writerOffActive() || this.envelopeFrozen(incoming.id)) {
+        if (this.writerOffActive()) {
             return this.envelopeFileKey(incoming.id, incoming.meta) === own.writerOffFile;
         }
         const stat = this.statEnvelope(incoming.id, incoming.meta);
@@ -3471,7 +3048,7 @@ export class SessionStore {
             written: prev?.written,
             // #5805: index-only lanes produce no write stamp — record the
             // envelope's stat as of this build instead (see ownershipFastPath).
-            writerOffFile: this.writerOffActive() || this.envelopeFrozen(id)
+            writerOffFile: this.writerOffActive()
                 ? this.envelopeFileKey(id, committed.meta ?? prev?.meta)
                 : undefined,
             meta: committed.meta
@@ -3555,15 +3132,6 @@ export class SessionStore {
      *  process froze the session's envelope writes after digest-drift
      *  escalation. Before this, a frozen session saved silently for hours —
      *  the freeze was only discoverable by grepping old drift lines. */
-    private noteFrozenSkip(sessionId: string, route: string): void {
-        const now = Date.now();
-        const last = this.frozenNoticeAt.get(sessionId) ?? 0;
-        if (now - last < FROZEN_SKIP_NOTICE_COOLDOWN_MS) return;
-        this.frozenNoticeAt.set(sessionId, now);
-        const info = this.shadow?.envelopeFrozenInfo(sessionId);
-        const since = info ? new Date(info.sinceMs).toISOString() : "?";
-        loggerLog("error", `[persist] ${sessionId}: skipping ${route} envelope save — JSON envelope writes FROZEN since ${since} (digest-drift escalation #4323); the unified store keeps receiving the save and compression continues from the in-memory view, but the two copies are NOT converging — see the [storage] DIGEST DRIFT lines for the divergence diagnosis (#5408)`);
-    }
 
     ingestRowsNow(session: Session): void {
         if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
@@ -3638,9 +3206,7 @@ export class SessionStore {
             this.durabilityArms.delete(session.id);
             return;
         }
-        const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen) {
-            if (frozen) this.noteFrozenSkip(session.id, "scheduled");
+        if (this.writerOffActive()) {
             // Phase 3 (#2960): index-only persistence — the builder closure
             // runs the sidecar ingest (raw tail + live CCR) and the stale-disk
             // guard; no envelope write is armed, so no debounce is needed.
@@ -3931,9 +3497,7 @@ export class SessionStore {
             this.durabilityArms.delete(session.id);
             throw new Error(`Originals were not saved for ${session.id}`);
         }
-        const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen) {
-            if (frozen) this.noteFrozenSkip(session.id, "writeNow");
+        if (this.writerOffActive()) {
             // #3133: drop the armed microtask (token mismatch below) — this
             // sync build subsumes it; later mutations re-arm on their own.
             this.writerOffPending.delete(session.id);
@@ -4213,7 +3777,7 @@ export class SessionStore {
         const cooldown = shadowReopenCooldownMsOverride ?? SHADOW_REOPEN_COOLDOWN_MS;
         this.sidecarReopenNextAttemptAt = now + cooldown;
         try {
-            this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, args.legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageBackend(), fileStorageJsonWriter()) ?? undefined;
+            this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, args.legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter()) ?? undefined;
         } catch (err) {
             // Transient refusal class re-occurred mid-process (unreachable via
             // boot — that path exits first — kept defensive per #5188):
@@ -4240,9 +3804,7 @@ export class SessionStore {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
         if (!this.saveContentStore(session)) return false;
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
-        const frozen = this.envelopeFrozen(session.id);
-        if (this.writerOffActive() || frozen) {
-            if (frozen) this.noteFrozenSkip(session.id, "flushSync");
+        if (this.writerOffActive()) {
             // #3133: same subsume rule as writeNow.
             this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
@@ -4297,7 +3859,7 @@ export class SessionStore {
         const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
-        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session)) ?? false;
+        const cloned = this.shadow?.createFork(parentId, toLegacyLike(session)) ?? false;
         if (!cloned) {
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
@@ -4322,7 +3884,7 @@ export class SessionStore {
     async recoverCompletedFork(id: string): Promise<void> {
         await this.ready();
         if (this.loadEnvelope(id) !== null) return;
-        const view = await this.shadow?.viewForAsync(id);
+        const view = this.shadow?.viewFor(id);
         if (!view) return;
         const record = viewToRecord(view);
         const receipt = record.metadata?.publicForkReceipt as { requestHash?: unknown; response?: { ok?: unknown; sessionId?: unknown; childConversationId?: unknown } } | undefined;
@@ -4416,9 +3978,7 @@ export class SessionStore {
      *  Tests and short-lived processes on mysql MUST use this or the pool
      *  keeps the event loop alive forever. */
     async closeQuietlyAsync(): Promise<void> {
-        await this.ready();
-        this.cancelAll();
-        await this.shadow?.closeAsync();
+        this.closeQuietly();
     }
 
     /** Whether a write is currently pending (debounce timer armed) for a id. */
@@ -4435,13 +3995,6 @@ export class SessionStore {
         return this.jsonWriterOff && this.shadow !== undefined;
     }
 
-    /** #4323: per-session envelope freeze (escalated structural drift, see
-     *  UnifiedShadow.envelopeFrozen) — the save routes index-only exactly
-     *  like writerOff, so a multi-writer ping-pong (#394) can no longer
-     *  churn the file copy from this process. */
-    private envelopeFrozen(sessionId: string): boolean {
-        return this.shadow?.envelopeFrozen(sessionId) ?? false;
-    }
 
     /** Cancel all pending writes without flushing (e.g. for tests). */
     cancelAll(): void {
@@ -4479,10 +4032,7 @@ export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // effects; pre-store callers keep the pure knob resolution).
     const live = peekStoreForStamp();
     if (live) return live.liveStorageStamp;
-    const mode = resolveStorageModeForProcess();
-    if (mode === "legacy") return "legacy";
-    const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-    return keyEnv !== undefined && keyEnv !== "" ? "legacy" : mode;
+    return resolveStorageModeForProcess();
 }
 
 function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode()): PersistedSession {
@@ -4733,14 +4283,6 @@ function hasNegativePersistedTokens(parsed: PersistedSession): boolean {
     return (typeof last === "number" && last < 0) || (typeof ctx === "number" && ctx < 0);
 }
 
-/** #4323: active fold blocks a persisted record carries — the freshness
- *  proxy for drift-latched source selection (loadSync). Defensive: malformed
- *  files must count as zero, never throw into the load path. */
-function countActiveBlocks(payload: PersistedSession): number {
-    const blocks = payload.state?.blocks;
-    if (!Array.isArray(blocks)) return 0;
-    return blocks.filter((b) => !!b && b.active === true).length;
-}
 
 /** #2671 Phase 1.5: adapter that lets buildSession (with its full forward-
  *  compat pass, incl. mergeState) rebuild a Session from a unified-store
@@ -4792,12 +4334,8 @@ function resolveStorageModeForProcess(): StorageMode {
 export function storageStatusLabel(): string {
     const mode = resolveStorageModeForProcess();
     if (mode === "legacy") return "storage: legacy (json only)";
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (encrypted) {
-        return `storage: ${mode} requested — blocked by BILI_ENCRYPTION_KEY, running legacy-only`;
-    }
     if (mode !== "full") return "storage: shadow (dual-write dry-run → index.db)";
-    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && !encrypted
+    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified())
         ? "storage: sqlite (unified-only, json envelope off)"
         : "storage: full (unified-first reads, dual-write)";
 }
@@ -4812,14 +4350,6 @@ function defaultDebounce(): number {
 
 function persistEnabled(): boolean {
     return knobPersistEnabled();
-}
-
-/** #1080 (owner decision): session files stay plain JSON by default —
- *  recoverability (jq/grep-debuggable, no downgrade tail risk) beats silent
- *  disk savings. Only persist.enabled=false / BILI_PERSIST_ZSTD=1/true opts
- *  into zstd (BILIZSTD1); anything else keeps plain JSON. */
-function persistZstdEnabled(): boolean {
-    return knobPersistZstdEnabled();
 }
 
 /** True for any temp-file name bili or the kernel leaves in the sessions tree:
@@ -4898,13 +4428,6 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
     return view;
 }
 
-function epermAlertThreshold(): number {
-    return knobPersistEpermAlertThreshold();
-}
-
-function epermAlertRepeatMs(): number {
-    return knobPersistEpermAlertRepeatMs();
-}
 
 function defaultLogger(level: string, m: string): void {
     // Route through the tee logger (file + stderr) when available; fall back

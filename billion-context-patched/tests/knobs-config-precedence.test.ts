@@ -87,12 +87,9 @@ test("defaults: no env, no file", () => {
     assert.equal(knobs.allowPrivateHttpProviders(), false);
     assert.equal(knobs.mitmHandshakeTimeoutMs(), 10_000);
     assert.equal(knobs.persistEnabled(), true);
-    assert.equal(knobs.persistZstdEnabled(), false);
     assert.equal(knobs.publicSnapshotCapBytes(), 104_857_600);
     assert.equal(knobs.persistDebounceMs(), 500);
     assert.equal(knobs.persistTailTokens(), 16384);
-    assert.equal(knobs.persistEpermAlertThreshold(), 5);
-    assert.equal(knobs.persistEpermAlertRepeatMs(), 0);
     assert.equal(knobs.maxSessions(), 256);
     const gc = knobs.gcSettings();
     assert.equal(gc.enabled, false);
@@ -116,8 +113,6 @@ test("defaults: no env, no file", () => {
     assert.equal(knobs.forceTextProtocol(), false);
     assert.equal(knobs.keepResponseId(), false);
     assert.equal(knobs.noCacheControl(), false);
-    assert.equal(knobs.fakeCompletionRetries(), 0);
-    assert.equal(knobs.fakeBufCapBytes(), 16 * 1024 * 1024);
 });
 
 test("file tier: every migrated block resolves from the config file", () => {
@@ -161,11 +156,8 @@ test("file tier: every migrated block resolves from the config file", () => {
     assert.equal(knobs.allowPrivateHttpProviders(), true);
     assert.equal(knobs.mitmHandshakeTimeoutMs(), 1234);
     assert.equal(knobs.persistEnabled(), false);
-    assert.equal(knobs.persistZstdEnabled(), true);
     assert.equal(knobs.persistDebounceMs(), 900);
     assert.equal(knobs.persistTailTokens(), 4096);
-    assert.equal(knobs.persistEpermAlertThreshold(), 9);
-    assert.equal(knobs.persistEpermAlertRepeatMs(), 1200);
     assert.equal(knobs.maxSessions(), 64);
     const gc = knobs.gcSettings();
     assert.equal(gc.enabled, true);
@@ -189,8 +181,6 @@ test("file tier: every migrated block resolves from the config file", () => {
     assert.equal(knobs.forceTextProtocol(), true);
     assert.equal(knobs.keepResponseId(), true);
     assert.equal(knobs.noCacheControl(), true);
-    assert.equal(knobs.fakeCompletionRetries(), 2);
-    assert.equal(knobs.fakeBufCapBytes(), 1048576);
 });
 
 test("env tier always wins over the file (live test seams)", () => {

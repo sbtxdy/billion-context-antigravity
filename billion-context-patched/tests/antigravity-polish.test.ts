@@ -102,13 +102,10 @@ async function freePort(): Promise<number> {
     return p;
 }
 
-test("AC-1: bili-antigravity.json disables effortRouting, enables 7d session GC, and stop script drain exceeds 10s", () => {
+test("AC-1: bili-antigravity.json enables 7d session GC and stop script drain exceeds 10s", () => {
     const cfg = JSON.parse(readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
-        compress?: { outputSteering?: { enabled?: boolean; effortRouting?: boolean } };
         sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number } };
     };
-    assert.equal(cfg.compress?.outputSteering?.enabled, false, "outputSteering disabled by default");
-    assert.equal(cfg.compress?.outputSteering?.effortRouting, false, "effortRouting disabled by default");
     assert.equal(cfg.sessions?.gc?.enabled, true, "safe session GC enabled by default");
     assert.equal(cfg.sessions?.gc?.maxAgeDays, 7, "safe session GC retains 7 days");
 
@@ -378,10 +375,10 @@ test("AC-5 & AC-6: title cleaning, Antigravity UA detection, default upstream, h
 
         const healthRes = await fetch(`http://127.0.0.1:${port}/__bili/dashboard-health`);
         assert.equal(healthRes.status, 200);
-        const health = await healthRes.json() as { ok: boolean; storage: { totalBytes: number } | null; antigravity: { effortRouting: boolean }; diagnostics: { warnCount: number; errorCount: number } };
+        const health = await healthRes.json() as { ok: boolean; storage: { totalBytes: number } | null; antigravity: { snipEnabled: boolean }; diagnostics: { warnCount: number; errorCount: number } };
         assert.equal(health.ok, true);
         assert.ok(health.storage && typeof health.storage.totalBytes === "number");
-        assert.equal(typeof health.antigravity.effortRouting, "boolean");
+        assert.equal(typeof health.antigravity.snipEnabled, "boolean");
         assert.equal(typeof health.diagnostics.warnCount, "number");
 
         const gcRes = await fetch(`http://127.0.0.1:${port}/__bili/storage/gc`, {

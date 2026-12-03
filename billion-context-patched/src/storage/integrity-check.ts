@@ -36,7 +36,6 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { log as loggerLog } from "../logger.js";
-import { isBunRuntime } from "./driver.js";
 import { recordIntegrityOutcome } from "./runtime-status.js";
 import { STORAGE_SCHEMA_VERSION } from "./schema.js";
 
@@ -170,11 +169,7 @@ const { parentPort, workerData } = require("node:worker_threads");
 // "readOnly"), so the worker picks the engine by the runtime it actually runs
 // on — the same process.versions.bun test driver.ts uses.
 const SQLITE_SPEC = "node:sqlite";
-const BUN_SQLITE_SPEC = "bun:sqlite";
-const isBunRuntime = typeof process !== "undefined" && process.versions != null && process.versions.bun != null;
-const openReadOnly = isBunRuntime
-    ? (p) => new (require(BUN_SQLITE_SPEC).Database)(p, { readonly: true })
-    : (p) => new (require(SQLITE_SPEC).DatabaseSync)(p, { readOnly: true });
+const openReadOnly = (p) => new (require(SQLITE_SPEC).DatabaseSync)(p, { readOnly: true });
 let db;
 try {
     db = openReadOnly(workerData.path);
@@ -295,7 +290,7 @@ export function scheduleBackgroundIntegrityCheck(
         worker = new Worker(WORKER_SOURCE, {
             eval: true,
             workerData: { path: dbPath },
-            ...(isBunRuntime() ? {} : { stderr: true }),
+            stderr: true,
         });
         attachWorkerStderr(worker, dbPath);
     } catch (err) {

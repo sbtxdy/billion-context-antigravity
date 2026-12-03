@@ -49,7 +49,7 @@
 
 ## 6. 技术约束（Constraints）
 
-- 依赖与运行环境要求 `Node.js >= 20`；修改 `kernel/src/` 后，必须保证 `pretypecheck` 与 `build` 的内核前置构建顺序不被破坏。
+- 依赖与运行环境要求 `Node.js >= 22.13`（原生内置 `node:sqlite`）；修改 `kernel/src/` 后，必须保证 `pretypecheck` 与 `build` 的内核前置构建顺序不被破坏。
 - `benchmarks/scenarios.ts` 中的测试密钥样例必须在运行期动态拼接构造，禁止在源码中写入连续真实格式密钥字面量触发仓库秘钥扫描误报。
 - 运行全量 `npm test` 时严禁并发启动第二份全量测试，必须尊重 `scripts/test-suite-lock.mjs` 的单机互斥保护；定向回归优先用 `node --import ./tests/preload-test-env.mjs --import tsx --test <files>`。
 - 静态检查脚本（如 `billion-context-patched/scripts/check-unused-exports.mjs` 与 `check-test-import-graph.mjs`）保持零外部运行时依赖，确保在纯 Node 与 Windows 环境下直接执行。

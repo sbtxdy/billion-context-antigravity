@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { planIngest, loadLegacyView, LegacyViewBuilder, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
-import { SqliteBackend } from "../src/storage/backend.ts";
 import type { SqliteDatabase } from "../src/storage/driver.ts";
 
 function fixture(): LegacySessionLike {
@@ -110,43 +109,6 @@ test("ordinary sync cold load reads only unique tail/snapshot seqs and bounded b
     assert.equal(shadow.viewFor("absent"), null);
 });
 
-test("ordinary async cold load uses the snapshot reader for each bounded page", async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "bili-bounded-async-"));
-    const backend = SqliteBackend.open(join(dir, "index.db"));
-    t.after(async () => { await backend.close(); rmSync(dir, { recursive: true, force: true }); });
-    seed(backend.store);
-    const expected = loadLegacyView(allRows(backend.store), undefined, backend.store.getStateFields("bounded"), backend.store.getOrphanViews("bounded") ?? {});
-    const readSnapshot = backend.readSnapshot.bind(backend);
-    const offsets: number[] = [];
-    const requested: number[] = [];
-    let snapshots = 0;
-    backend.readSnapshot = (fn) => readSnapshot(async (reader) => {
-        snapshots++;
-        return fn({
-            ...reader,
-            getMessages: async (id, opts) => {
-                assert.ok(opts?.seqs && opts.seqs.length <= 32);
-                requested.push(...opts.seqs);
-                return reader.getMessages(id, opts);
-            },
-            getBlocks: async (id, opts) => {
-                assert.equal(opts?.limit, 32);
-                offsets.push(opts?.offset ?? 0);
-                return reader.getBlocks(id, opts);
-            },
-        });
-    });
-    backend.getMessages = async () => { throw new Error("load bypassed the snapshot reader"); };
-    backend.getBlocks = async () => { throw new Error("load bypassed the snapshot reader"); };
-    const shadow = Reflect.construct(UnifiedShadow, ["full", null, () => null, backend]) as UnifiedShadow;
-    const view = await shadow.viewForAsync("bounded");
-    assertHistory(view);
-    assert.deepEqual(view, expected);
-    assert.equal(snapshots, 1);
-    assert.deepEqual(offsets, [0, 32, 64]);
-    assert.equal(requested.length, new Set(requested).size);
-    assert.deepEqual(new Set(requested), new Set([65, 33, 9999, ...Array.from({ length: 36 }, (_, i) => i)]));
-});
 
 test("a failed block page falls back and releases the read snapshot for the next load", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-bounded-failure-"));

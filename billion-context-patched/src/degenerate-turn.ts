@@ -1,4 +1,6 @@
 import type { TagEchoFilterStats } from "./loop/tag-echo-filter.js";
+export const DEGENERATE_RETRY_NUDGE =
+    "[billion-context] Your previous response ended without a tool call. Continue now: take your next concrete action — issue the tool call you were about to make, or state your final answer explicitly.";
 
 // #673: detection of degenerate terminal turns — upstream finishes normally
 // (end_turn / stop / completed) but the client receives zero visible text and

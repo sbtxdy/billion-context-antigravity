@@ -9,11 +9,11 @@ import { Session, cacheBlockContent } from "../src/session.ts";
 import { exportSession, listSessions } from "../src/export.ts";
 import { SUBAGENT_PROMPT_PREFIX } from "../src/session-title.js";
 import { UnifiedStore } from "../src/storage/store.js";
-import { probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
+import { probeBuiltinSqlite } from "../src/storage/driver.js";
 import { createInitialState } from "acp-kernel";
 import { rmrf } from "./tmp-rm.ts";
 
-const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
+const HAS_ENGINE = probeBuiltinSqlite();
 const SKIP = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 
 // #7595: the export surface (handoff + list) must apply the same display-title

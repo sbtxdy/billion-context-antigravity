@@ -20,4 +20,3 @@ export type {
   StateStoreCodec,
   StateStoreOptions,
 } from "./store.js";
-export { mergeCompressionState } from "./state-merge.js";

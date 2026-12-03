@@ -18,7 +18,8 @@
 //   - conflict view:  src/conflict-watch.ts (COMPRESSION CONFLICTS, Fix (…))
 // tests/marker-render-contract.test.ts covers both emitted and legacy shapes.
 
-import { STATUS_REPORT_OPEN, STATUS_REPORT_CLOSE } from "../acp-panel.js";
+export const STATUS_REPORT_OPEN = "[acp-status]";
+export const STATUS_REPORT_CLOSE = "[/acp-status]";
 
 const STATUS_HEAD = /^\p{So}(?:[ \t])?\[ACP\][^\n]*acp_status[^\n]*\n?/gmu;
 

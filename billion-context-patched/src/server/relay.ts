@@ -5,24 +5,19 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
+import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, defaultCountTokens, defaultPrompts } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
 import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { warnCacheCollapse } from "../cache-warn.js";
-import { stampOutbound } from "../chain-checkpoint.js";
-import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } from "../compat-drop.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
-import { blockOpsEnabled } from "../acp-block-ops.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { type ProxyOptions } from "../config.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
-import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
 import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
@@ -45,16 +40,15 @@ import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.
 import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds } from "../upstream-alerts.js";
 import { describeUpstreamFailure, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
 import { markExpectedFailFast, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
-import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo, type WireProtocol } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo } from "../util.js";
 import { billOutputUsage } from "../billing.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { applyOutputSteering, applyOutputSteeringJson } from "../output-steering.js";
 import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { commitLatchedNudge, compressFoldSignature, pruneCoveredLatchedNudges, pruneLatchedNudges, readLatchedNudges, replayLatchedNudgesToMessages } from "../nudge-latch.js";
-import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
+import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 function extractModelFromBody(body: string | Buffer): string | undefined {
@@ -215,11 +209,6 @@ function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { 
     return { body: JSON.stringify(parsed), cap };
 }
 
-function inferWireProtocol(reqPath: string): "google" | null {
-    const p = reqPath.split("?", 2)[0];
-    if (googlePathKind(p) !== null) return "google";
-    return null;
-}
 
 // #3129: wrap every SSE data frame written to a v1internal client into the
 // {"response":...} envelope. Buffers blank-line-delimited frames across write()
@@ -472,7 +461,6 @@ async function forwardCaptured(
     const forwardStartedAt = Date.now();
     const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
     let wireBody: Buffer | string = body;
-    let compatDropPaths: string[] = [];
     const { upstreamUrl, headers, proxyUrl, skippedProxy } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
     // #3129: v1internal egress re-wrap — every outbound model body (initial send,
     // role-ladder retry, overflow refold, compress-loop round 2+) must go back to
@@ -536,76 +524,11 @@ async function forwardCaptured(
             return b;
         }
     };
-    const egressEntries = opts.egressTransforms;
-    const egressBaseFields =
-        egressEntries && egressEntries.length > 0
-            ? {
-                sessionId: prepared?.session.id,
-                upstreamUrl,
-                method: req.method ?? "GET",
-                url: upstreamUrl,
-                protocol: prepared?.protocol ?? "",
-                model: prepared?.model,
-            }
-            : undefined;
-    const runEgress = async (
-        b: string | Buffer,
-        stage: EgressTransformBase["stage"],
-        hdrs: Record<string, string>,
-    ): Promise<string | Buffer> => {
-        if (!egressBaseFields || !egressEntries || egressEntries.length === 0) return b;
-        return await applyEgressTransforms(b, { ...egressBaseFields, headers: hdrs, stage }, egressEntries, log);
-    };
-    const finalizeEgress = async (variant: string | Buffer): Promise<string | Buffer> => {
-        const transformed = await runEgress(variant, "retry", headers);
-        return v1Wrap(transformed);
-    };
-    // #1093 output-side compression: resolve through the standard three-level
-    // compress cascade (global → provider); default off = byte-for-byte passthrough.
-    // The kernel decides (turn kind / verbosity / lower-effort); bili only lands it.
-    // Resolved at provider granularity — verbosity/effort routing isn't model-specific
-    // and extracting a model across all four wires here is disproportionate.
-    const steerRaw = resolveCompress(opts.routes, upstreamUrl, undefined, opts.compress).outputSteering;
-    const steerResolved = steerRaw !== undefined ? resolveOutputSteeringConfig(steerRaw) : null;
-    const steerCfg = steerResolved?.config ?? null;
-    for (const w of steerResolved?.warnings ?? []) log("warn", `[${prepared?.session.id ?? "passthrough"}] [output-steering] ${w}`);
-    let steerProtocol: WireProtocol | null = null;
-    if (typeof body === "string") {
-        const protocol = prepared?.protocol ?? inferWireProtocol(req.url ?? "");
-        steerProtocol = protocol;
-        if (steerCfg && steerCfg.enabled && typeof wireBody === "string" && protocol !== null) {
-            const applied = applyOutputSteering(wireBody, protocol, steerCfg);
-            if (applied.changed) {
-                wireBody = applied.body;
-                log("info", `[${prepared?.session.id ?? "passthrough"}] [output-steering] applied (${applied.labels.join(", ")})`);
-            }
-        }
-        compatDropPaths = resolveCompatDropFields(opts.routes, upstreamUrl, opts.compat?.dropFields);
-        if (compatDropPaths.length > 0 && typeof wireBody === "string") {
-            const applied = applyCompatDropFields(wireBody, compatDropPaths);
-            if (applied.dropped > 0) {
-                wireBody = applied.body;
-                log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${applied.dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")}) (#1757)`);
-            }
-        }
-    }
-    if (prepared && !prepared.sidePassthrough && prepared.processedMessages.length > 0 && typeof wireBody === "string" && opts.chainEgressStamp === true) {
-        try {
-            const stamped = stampOutbound(JSON.parse(wireBody), prepared.protocol, instanceId, Date.now(), prepared.model ?? prepared.google?.model);
-            if (stamped !== null) {
-                wireBody = JSON.stringify(stamped);
-                log("debug", `[${prepared.session.id}] [stamp] outbound ${prepared.protocol} request carries checkpoint carrier`);
-            }
-        } catch (err) {
-            log("debug", `[${prepared.session.id}] [chain] outbound stamping failed (${String(err)}); forwarding unstamped`);
-        }
-    }
+    const finalizeEgress = (variant: string | Buffer): string | Buffer => v1Wrap(variant);
     if (res.destroyed || res.writableEnded) return;
-    const wireTransform = (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active
+    const wireTransform = v1Active
         ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[]): Record<string, unknown> => {
             let out = b;
-            if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
-            if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
             if (v1Active) {
                 if (prepared?.continuationReplay) {
                     const stripped = stripV1ContinuationTokens(out, v1Meta);
@@ -729,18 +652,10 @@ async function forwardCaptured(
     // longer trims images from the outbound copy. An oversized frame reaches the
     // upstream as-is and a size rejection answers with the size diagnosis (the
     // close-1009 path below); trimming images is the user's job, not the proxy's.
-    let outboundCopyRewritten = false;
-    // #1884: sign the FINAL wire body right before the send — everything
-    // upstream of this point (prepare* injection, compat, steering) already
-    // mutated it, so any inbound signature is stale here.
+    const outboundCopyRewritten = false;
     if (req.method !== "GET" && req.method !== "HEAD") {
         if (typeof wireBody === "string") {
             wireBody = scrubLoneSurrogatesOnWire(wireBody);
-        }
-        if (egressBaseFields) {
-            const beforeEgress = wireBody;
-            wireBody = await runEgress(wireBody, "initial", headers);
-            if (wireBody !== beforeEgress) outboundCopyRewritten = true;
         }
     }
     // #7587: make telemetry-bloat visible at the point where the final bytes
@@ -1296,7 +1211,7 @@ async function forwardCaptured(
                 const armedWindow = overflowInfo.window ?? (s.stats.lastInputTokensSource === "overflow-arm" ? Math.floor(s.stats.lastInputTokens * 0.9) : undefined);
                 // Keep the latest complete upstream verdict if recovery cannot continue.
                 const resendOverflow = async (retryBody: string | Buffer): Promise<ContextOverflowInfo | null> => {
-                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
+                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: finalizeEgress(retryBody) }, undefined, clientAbort.signal);
                     upstreamResult.clearTimer();
                     if (retried.response.ok) {
                         wireBody = retryBody; // #1900: the accepted body is the next wire base
@@ -1319,9 +1234,7 @@ async function forwardCaptured(
                     }
                     return inspectContextOverflow(retried.response.status, retryText);
                 };
-                // A user transform can change the input again on the retry stage,
-                // so the rejected token count cannot bound that send.
-                const mayRetryWithCap = !egressBaseFields;
+                const mayRetryWithCap = true;
                 const resendWithCap = async (recovery: { body: string; cap: number }): Promise<ContextOverflowInfo | null> => {
                     log("info", `[${s.id}] context overflow — retrying with output capped at ${recovery.cap} using upstream's measured input (#1195)`);
                     return resendOverflow(recovery.body);
@@ -1443,20 +1356,6 @@ async function forwardCaptured(
                 const win = typeof s.metadata.effectiveContextLimit === "number" && s.metadata.effectiveContextLimit > 0 ? s.metadata.effectiveContextLimit : 0;
                 const meterNote = est > 0 && win > 0 ? `; last settled input ~${Math.round(est)} vs effective window ${win}` : "";
                 log("warn", `[${s.id}] ← upstream ${upstream.status} carries no parseable overflow marker (an intermediate gateway rewrote the payload-size rejection body?) — bili's overflow self-heal (refold / emergency-shrink / window-learn) CANNOT engage from this rejection${meterNote}; repeated at similar size = calibration-starved route (#4452)`);
-            }
-            // #762: learn strict-echo on the MAIN request path too. The loop-only
-            // learner (src/loop/core.ts) never sees client-originated 400s, so a
-            // first post-fold rejection left strictReasoningEcho unset — #651 kept
-            // dropping reasoning and every following turn split again.
-            // #2169: match BOTH field spellings — the chat wire says
-            // reasoning_content, DeepSeek's Responses wire says reasoning_text.
-            // #5495: DeepSeek's Anthropic-wire endpoint spells it content[].thinking.
-            if (upstream.status === 400 && /reasoning_(?:content|text)|content\[\]\.thinking/i.test(errText)) {
-                if (s.metadata.strictReasoningEcho !== true) {
-                    s.metadata.strictReasoningEcho = true;
-                    markDirty(s);
-                    log("warn", `[${s.id}] upstream 400 mentions a reasoning echo field — learned strictReasoningEcho for this session (#684/#762/#2169); reasoning-drop disabled`);
-                }
             }
         }
         // #604: relay/gateway 5xx — no usage report will arrive, so arm the
@@ -1597,34 +1496,8 @@ async function forwardCaptured(
     let targetOrigin: string | undefined;
     try { targetOrigin = new URL(upstreamUrl).origin; } catch { targetOrigin = undefined; }
     let dumpRaw: Promise<void> | undefined;
-    // #371: detect + retry a fake completion for every non-plugin streaming
-    // response (any turn, not just compress-injected). Buffering is required:
-    // the retry re-requests before the client sees the fake completion.
     let responseBody: ReadableStream<Uint8Array> = upstream.body;
-    let clearFakeRetryTimer: (() => void) | undefined;
-    // #411: every body-consuming path below must clear the upstream idle timer
-    // even when it throws (client abort / upstream cut) — previously an abort
-    // skipped the trailing clearUpstreamTimer and leaked a live idle
-    // timer plus its socket for the full window.
     try {
-        // #1295: commandcode streams terminate with their own finish event —
-        // no fake-completion shape exists to buffer-and-retry (#371 off).
-        if (prepared !== null && prepared.stream && !prepared.sidePassthrough && maxFakeCompletionRetries() > 0) {
-            const resolved = await resolveFakeCompletion(upstream.body, {
-                protocol: prepared.protocol,
-                wireBody,
-                wrapBody: v1Active ? v1Wrap : undefined,
-                upstreamUrl,
-                reqHeaders: buildForwardHeaders(headers),
-                proxyUrl,
-                signal: clientAbort.signal,
-                session: prepared.session,
-                log,
-                model: prepared.model ?? prepared.google?.model,
-            });
-            responseBody = resolved.body;
-            clearFakeRetryTimer = resolved.clearTimer;
-        }
     // #2347: dump the FINAL upstream body for every prepared streaming turn,
     // regardless of rewriter branch — the previous tee sat INSIDE the useRewriter
     // branch, so non-injected turns never dumped (the plugin lane above has its
@@ -1705,18 +1578,14 @@ async function forwardCaptured(
             const reqHeaders = buildForwardHeaders(headers);
             const absorbBlock = config.absorb;
             const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool;
-            const blockOpsActive = blockOpsEnabled(config) && opts.compress.injectTool;
             const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
             const absorbSection = absorbActive
                 ? buildAbsorbSystemPrompt(absorbToolName(loopConfig))
                 : "";
-            const blockOpsSection = blockOpsActive
-                ? buildBlockOpsSystemPrompt("function")
-                : "";
             const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (parsedReq as { model?: string }).model ?? prepared.model, opts.compress).visibilityMarkers ?? true;
             const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
-            const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
-            const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
+            const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true));
+            const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "");
             const adapter = pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
             let foldCommittedInTurn = false;
             const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
@@ -1901,7 +1770,7 @@ async function forwardCaptured(
                 responseBody,
                 { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, absorbViewMode, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, sanctionedRewriteIds, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
                 parsedReq,
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,
@@ -2035,98 +1904,6 @@ async function forwardCaptured(
         // the full upstream tail, which the client may have stopped reading
         // early. Idempotent where the rewriter lane already awaited it in its
         // own finally; this covers the non-rewriter branch's throw paths too.
-        try { if (dumpRaw) await dumpRaw; }
-        finally { clearFakeRetryTimer?.(); }
+        if (dumpRaw) await dumpRaw;
     }
-}
-
-// #371: buffer the raw upstream response, detect a fake completion (tool-call
-// XML, no real tool block), and — bounded per turn and per session — re-request
-// upstream with a corrective hint. Returns the body to stream to the client
-// (the retry's response when a retry recovered, else the original). The session
-// streak (metadata.fakeCompletionStreak) counts consecutive fake-completion
-// turns: it gates retries (skip once >= cap) and resets to 0 on a clean turn.
-// #1900 contract: `wireBody` must be the EXACT bytes this request's main attempt
-// shipped upstream (post wireTransform — compat roles / output steering /
-// dropFields / chain stamp — and post any same-request re-send such as the #552
-// role hop or the #1195 overflow refold). The hinted retry derives from the base
-// upstream just accepted; pre-transform client bytes may have been rejected
-// earlier in the same session, which would 400 the hint and present the fake
-// completion to the user.
-async function resolveFakeCompletion(
-    stream: ReadableStream<Uint8Array>,
-    opts: {
-        protocol: WireProtocol;
-        wireBody: string | Buffer;
-        upstreamUrl: string;
-        reqHeaders: Record<string, string>;
-        proxyUrl?: string;
-        signal: AbortSignal;
-        session: Session;
-        log: (level: string, msg: string) => void;
-        /** #5390: target model name — lets the google-wire part-order normalize
-         *  skip the WC-018 text-first reorder for Claude models. */
-        model?: string;
-        /** #1884: re-sign the retry body before it hits the wire (armed
-         *  re-sign lane only; undefined on unsigned traffic). */
-        resign?: (headers: Record<string, string>, body: string | Buffer) => void;
-        /** #3280: v1internal egress re-wrap — wireBody above is the INNER
-         *  request (the hint needs top-level contents), so the hinted retry
-         *  must go back out inside the CloudCode envelope. */
-        wrapBody?: (body: string | Buffer) => string | Buffer;
-    },
-): Promise<{ body: ReadableStream<Uint8Array>; clearTimer?: () => void }> {
-    const buffered = await bufferStreamIfFits(stream, fakeBufCap());
-    // An incomplete inspection cannot classify this turn or change its streak.
-    if (!Buffer.isBuffer(buffered)) return { body: buffered };
-    let buffer = buffered;
-    const max = maxFakeCompletionRetries();
-    const sid = opts.session.id;
-    const priorStreak = (opts.session.metadata.fakeCompletionStreak as number | undefined) ?? 0;
-    if (max > 0 && priorStreak < max && isFakeCompletion(opts.protocol, buffer.toString("utf8"))) {
-        for (let attempt = 1; attempt <= max && !opts.signal.aborted; attempt++) {
-            const hinted = injectFakeCompletionHint(opts.protocol, opts.wireBody, opts.model);
-            if (hinted === null) break;
-            const wireHinted = opts.wrapBody ? opts.wrapBody(hinted) : hinted;
-            opts.log("warn", `[${sid}] fake completion (tool-call XML, no tool block); retry ${attempt}/${max} with corrective hint`);
-            let r: Awaited<ReturnType<typeof fetchWithTimeout>>;
-            try {
-                opts.resign?.(opts.reqHeaders, wireHinted);
-                r = await fetchWithTimeout(
-                    opts.upstreamUrl,
-                    {
-                        method: "POST",
-                        headers: opts.reqHeaders,
-                        body: wireHinted,
-                        ...(opts.proxyUrl ? { dispatcher: proxyDispatcher(opts.proxyUrl) } : {}),
-                    },
-                    undefined,
-                    opts.signal,
-                );
-            } catch (e) {
-                opts.log("warn", `[${sid}] fake-completion retry failed: ${String(e)}; presenting original`);
-                break;
-            }
-            let handedOff = false;
-            try {
-                if (!r.response.ok || !r.response.body) {
-                    opts.log("warn", `[${sid}] fake-completion retry rejected (HTTP ${r.response.status}); presenting original`);
-                    break;
-                }
-                const retried = await bufferStreamIfFits(r.response.body, fakeBufCap());
-                if (!Buffer.isBuffer(retried)) {
-                    handedOff = true;
-                    return { body: retried, clearTimer: r.clearTimer };
-                }
-                buffer = retried;
-            } finally {
-                if (!handedOff) r.clearTimer();
-            }
-            if (!isFakeCompletion(opts.protocol, buffer.toString("utf8"))) break;
-        }
-    }
-    const stillFake = isFakeCompletion(opts.protocol, buffer.toString("utf8"));
-    opts.session.metadata.fakeCompletionStreak = stillFake ? priorStreak + 1 : 0;
-    markDirty(opts.session);
-    return { body: bufferToStream(buffer) };
 }

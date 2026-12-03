@@ -44,16 +44,6 @@ test("#6958: a CC deferred announcement flips the MCP dialect (the field repro)"
     assert.equal(d.compressSurfaceOn, true);
 });
 
-test("#6958: the deferred announcement counts as reachability on a host-scoped profile", () => {
-    // zcode declares toolsHostScopedByDefault:true — reachability is OBSERVED,
-    // never assumed. Pre-fix a deferred-only CC-style request read unreachable
-    // here; the announcement must count as "the host has this tool".
-    const withAnnounce = resolveLaneDecisions({ protocol: "openai", pluginMode: true, pluginAgent: "zcode", parsed: ccParsed, shouldInject: true });
-    assert.equal(withAnnounce.toolsReachable.compress, true, "deferred announcement must satisfy the observed reachability gate");
-
-    const control = resolveLaneDecisions({ protocol: "openai", pluginMode: true, pluginAgent: "zcode", parsed: { model: "m", messages: [{ role: "user", content: "do the task" }], tools: [] }, shouldInject: true });
-    assert.equal(control.toolsReachable.compress, false, "control: nothing declared, nothing announced → unreachable (surface may go silent, #4344 discipline)");
-});
 
 test("#6958: a declared bare compress still wins over the deferred MCP name", () => {
     const d = resolveLaneDecisions({

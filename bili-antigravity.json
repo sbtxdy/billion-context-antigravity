@@ -30,11 +30,6 @@
         "find_by_name"
       ]
     },
-    "outputSteering": {
-      "enabled": false,
-      "verbosityLevel": 0,
-      "effortRouting": false
-    },
     "ingestClean": {
       "enabled": true,
       "redactSecrets": true

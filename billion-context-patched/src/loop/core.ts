@@ -9,7 +9,7 @@ import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
-import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
+import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../marker/status-body.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { activeAbsorbedToolCallIds, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
@@ -22,14 +22,11 @@ import {
     ABSORB_TOOL_NAME,
     COMPRESS_TOOL_NAME,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
-    RULE_TOOL_NAME,
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
-import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
@@ -40,11 +37,9 @@ import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
-import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, normalizeUpstreamOrigin, promptInputTotal, type WireProtocol } from "../util.js";
-import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
-import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
+import { DEGENERATE_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 
 export const MAX_LOOP_ROUNDS = 10;
@@ -329,12 +324,6 @@ export interface RequestOptions {
      *  re-sign lane only; undefined on unsigned traffic). Each round rebuilds
      *  the body, so a signature computed for an earlier round is stale. */
     resign?: (headers: Record<string, string>, body: string | Buffer) => void;
-    /** #6003 phase 2: user egress-transform pipeline hook for the compress-loop
-     *  lane's own re-requests / round-2+ rebuilds. Pre-bound by the host with the
-     *  session context (stage "loop"); returns the (possibly rewritten) outbound
-     *  body. Runs BEFORE resign so the signature covers
-     *  the shipped bytes. undefined when unconfigured — exact no-op. */
-    egress?: (body: string | Buffer) => Promise<string | Buffer>;
 }
 
 // #1960: one round's assistant message parts, in STREAM order. The rebuilt
@@ -497,28 +486,9 @@ export function executeProxyTool(
     if (toolName === "acp_cache") {
         return handleAcpCache(ctx.session, args);
     }
-    // #5765: block ops are opt-in (config.blockOps.enabled, default off) — a
-    // stray call (stale prompt / hallucinated tool) gets the model-facing
-    // "not enabled" receipt, never a silent state mutation.
-    const blockOpsOn = effectiveBlockOpsConfig(ctx.session, ctx.config)?.enabled === true;
-    if (toolName === "acp_retire") {
-        if (!blockOpsOn) return toolOk("acp_retire is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were retired.");
-        return executeAcpRetire(args, ctx.session);
-    }
-    if (toolName === "acp_restore") {
-        if (!blockOpsOn) return toolOk("acp_restore is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no blocks were restored.");
-        return executeAcpRestore(args, ctx.session);
-    }
-    if (toolName === "acp_rewrite") {
-        if (!blockOpsOn) return toolOk("acp_rewrite is not enabled on this bili proxy (compress.blockOps.enabled is not true) — no summary was rewritten.");
-        return executeAcpRewrite(args, ctx.session, ctx.config);
-    }
     const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
     if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
         return executeAbsorb(args, callId, absorb, { ...ctx, viewMode: ctx.absorbViewMode ?? "inline-summary" });
-    }
-    if (effectiveRulesEnabled(ctx.session, ctx.config) && toolName === RULE_TOOL_NAME) {
-        return executeRule(args, ctx);
     }
     if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
         return executeRetrieve(args, ctx.session);
@@ -616,21 +586,7 @@ export async function* runCompressLoop(
         // The stringify output cannot carry a real lone-half code unit
         // (well-formed JSON.stringify escapes each half), so the escape-only
         // JSON variant skips the dead character-level scan.
-        // #6003 phase 2: widened to Buffer because a user egress-transform may
-        // replace the serialized body with an opaque envelope; every downstream
-        // consumer below accepts string|Buffer except noteForwardedBody (coerced).
-        let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
-        let wireShedRewrote = false;
-        // #6003 phase 2: user egress-transform pipeline on the loop lane's own
-        // re-request bodies — before resign, so the
-        // signature covers the shipped bytes. A rewrite makes the body opaque to
-        // provenance / image-fact parsing, so mark it (raw-count fallback + skip
-        // the separator-index exemption).
-        if (requestOptions.egress) {
-            const beforeEgress = wireBodyStr;
-            wireBodyStr = await requestOptions.egress(wireBodyStr);
-            if (wireBodyStr !== beforeEgress) wireShedRewrote = true;
-        }
+        const wireBodyStr = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
         requestOptions.resign?.(requestOptions.headers, wireBodyStr);
         // v1internal wraps the standard Google payload under `{ project, ..., request: { contents, ... } }`.
         // Round 1 records the UNWRAPPED inner Google payload in noteForwardedBody / invariant-judge /
@@ -648,43 +604,11 @@ export async function* runCompressLoop(
                 Array.isArray((wireObj.request as Record<string, unknown>).input))
                 ? (wireObj.request as Record<string, unknown>)
                 : null;
-        let forensicsObj: Record<string, unknown> = v1InnerObj ?? wireObj;
-        let forensicsBodyStr: string | Buffer | null =
-            !wireShedRewrote && v1InnerObj !== null
+        const forensicsObj: Record<string, unknown> = v1InnerObj ?? wireObj;
+        const forensicsBodyStr: string =
+            v1InnerObj !== null
                 ? scrubLoneSurrogateEscapesOnJson(JSON.stringify(v1InnerObj))
                 : wireBodyStr;
-        if (wireShedRewrote && v1InnerObj !== null) {
-            // If an egress transform rewrote a v1internal envelope, try unwrapping
-            // the rewritten inner `request` so continuity / image counting still
-            // inspect standard Google JSON; if the transform emitted an opaque
-            // envelope, skip continuity judging rather than feeding outer JSON.
-            let unwrappedRewritten: Record<string, unknown> | null = null;
-            if (typeof wireBodyStr === "string") {
-                try {
-                    const parsedRw = JSON.parse(wireBodyStr) as Record<string, unknown> | null;
-                    if (
-                        parsedRw &&
-                        typeof parsedRw === "object" &&
-                        parsedRw.request &&
-                        typeof parsedRw.request === "object" &&
-                        !Array.isArray(parsedRw.request)
-                    ) {
-                        const inner = parsedRw.request as Record<string, unknown>;
-                        if (Array.isArray(inner.contents) || Array.isArray(inner.messages) || Array.isArray(inner.input)) {
-                            unwrappedRewritten = inner;
-                        }
-                    }
-                } catch {
-                    unwrappedRewritten = null;
-                }
-            }
-            if (unwrappedRewritten !== null) {
-                forensicsObj = unwrappedRewritten;
-                forensicsBodyStr = scrubLoneSurrogateEscapesOnJson(JSON.stringify(unwrappedRewritten));
-            } else {
-                forensicsBodyStr = null;
-            }
-        }
         // #2131 follow-up: the message array lives under `messages` (chat),
         // `input` (Responses) or `contents` (Google) depending on wire shape.
         const wireArr = [forensicsObj.messages, forensicsObj.input, forensicsObj.contents].find((v): v is unknown[] => Array.isArray(v));
@@ -701,42 +625,17 @@ export async function* runCompressLoop(
         const prevSentFull = prevSent?.full ?? null;
         // #3803: generation-parameter fingerprint from the full wire object (never the capped head) —
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
-        // noteForwardedBody is a string-only forensics sink; an opaque egress
-        // envelope (Buffer) is lossy-converted — advisory pairing only, and the
-        // provenance judge below already skips when the body was rewritten.
-        const noteBodyText = forensicsBodyStr !== null
-            ? (typeof forensicsBodyStr === "string" ? forensicsBodyStr : forensicsBodyStr.toString("utf8"))
-            : (typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"));
-        noteForwardedBody(ctx.session, noteBodyText, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), wireShedRewrote ? undefined : forensicsObj);
-        // #564/#2627: provenance is resolved against the array that belongs to
-        // `forensicsBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
-        // `wireArr` no longer describes it; rather than map stale indexes (which
-        // would exempt the wrong element), hand over NO array and let the judge
-        // skip the separator exemption for that round. The markers proven for the
-        // previous body are its entry-side ownership; the ones proven for this
-        // body ride its slot to the next round.
+        noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
         const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
-        const ownedSeparatorCores = forensicsBodyStr !== null
-            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites)
-            : undefined;
+        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites);
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
-        // #1843 L1: capture the round's image facts for the learning layer — the
-        // text side must mirror what outboundPayloadBreakdown bills (messages +
-        // wire overhead) so observed image mass = billed total - textSide.
         if (ctx.imageLearn && ctx.protocol) {
-            // Count from the exact object serialized into wireBodyStr instead
-            // of re-probing and re-parsing the string form — unless the bytes
-            // were rewritten after that serialization (user egress-transform), in
-            // which case the pre-rewrite object no longer describes what was sent.
-            const imgProbeBody = forensicsBodyStr ?? wireBodyStr;
-            const nImages = wireShedRewrote
-                ? countImagesInRawBody(ctx.protocol, imgProbeBody)
-                : countImagesInParsedBody(ctx.protocol, forensicsObj);
+            const nImages = countImagesInParsedBody(ctx.protocol, forensicsObj);
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,
-                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, imgProbeBody),
+                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, forensicsBodyStr),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
                 });
@@ -747,7 +646,7 @@ export async function* runCompressLoop(
         // shrunk wire body instead of Round 1's pre-fold bound, preventing false reportClipped
         // spikes on the next turn.
         if (ctx.protocol) {
-            const estimateInput: string | Record<string, unknown> = wireShedRewrote ? noteBodyText : forensicsObj;
+            const estimateInput = forensicsObj;
             const overhead = estimateWireOverhead(ctx.protocol, estimateInput);
             const imageTokens = ctx.imageTokensFor ? ctx.imageTokensFor(estimateInput) : 0;
             const upperBound = estimateCoreMessagesUpper(coreMessages) + overhead + imageTokens;
@@ -838,19 +737,6 @@ export async function* runCompressLoop(
     // receipt instead (see the failed-only handler below).
     const failedSigs = new Set<string>();
 
-    // #762,#1479: strict-echo origin for re-request normalization (the learned
-    // flag rides on ctx.session.metadata; mirrors prepareOpenai's static gate).
-    // EVERY body this loop sends upstream goes through it — main re-request AND
-    // the nudge/degenerate retries, which rebuild from the same core view.
-    let strictEchoOrigin: string | undefined;
-    try {
-        strictEchoOrigin = new URL(requestOptions.url).origin;
-    } catch {
-        strictEchoOrigin = undefined;
-    }
-    const withStrictEchoRepair = (body: Record<string, unknown>): Record<string, unknown> =>
-        normalizeStrictEchoBody(body, isStrictReasoningEcho(ctx.session, strictEchoOrigin, modelIdOf(requestBody)), (level, msg) => loggerLog(level, `[acp-loop] ${msg}`), ctx.session.id ?? "unknown");
-
     // #1766: accumulated across rounds — every upstream terminal frame is
     // replaced by the final synthetic completion, so each round's unmodeled
     // keys must survive into it (later rounds win on key collision).
@@ -924,18 +810,18 @@ export async function* runCompressLoop(
         threadInFlightLen = threadDelta.length;
         threadTailAtSend = tail;
         const messages = coreToAnthropic(await rescaleForEncode([...threadUnsent(), ...extra]), undefined);
-        return withStrictEchoRepair({
+        return {
             ...requestBody,
             thread: { ...(requestBody.thread as Record<string, unknown>), previous_message_id: tail },
             messages,
-        });
+        };
     };
     const buildLoopRequestBody = async (extra: CoreMessage[] = []): Promise<Record<string, unknown>> => {
         if (threadContinue) {
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
         }
-        return withStrictEchoRepair(adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody));
+        return adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody);
     };
     // The blind truncation retry re-sends roundBody byte-identical — on a
     // threads turn that re-continues the body's target. Allowed only while

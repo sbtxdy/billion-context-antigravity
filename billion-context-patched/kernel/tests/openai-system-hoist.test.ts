@@ -5,8 +5,6 @@ import {
   coreToOpenai,
   injectOpenaiSystem,
 } from "../src/wire/openai.js";
-import { mirrorOpenaiToCore } from "../src/wire/mirror.js";
-import type { MirrorMessage } from "../src/wire/mirror.js";
 
 const conv: Array<Record<string, unknown>> = [
   { role: "user", content: "hello" },
@@ -82,34 +80,6 @@ test("system content changes never shift conversation ids (restart regression)",
   assert.deepEqual(
     a.msgs.map((m) => m.id),
     b.msgs.map((m) => m.id),
-  );
-});
-
-test("mirrorOpenaiToCore converges with the live space regardless of systemText", () => {
-  const t = (text: string): MirrorMessage => ({
-    role: "user",
-    blocks: [{ type: "text", text }],
-  });
-  const a = (text: string): MirrorMessage => ({
-    role: "assistant",
-    blocks: [{ type: "text", text }],
-  });
-  const view: MirrorMessage[] = [
-    t("hello"),
-    a("hi there"),
-    t("what is 2+2"),
-    a("4"),
-  ];
-  const live = openaiToCore({ model: "m", messages: conv } as never);
-  const mirrorA = mirrorOpenaiToCore(view, "live 45k system");
-  const mirrorB = mirrorOpenaiToCore(view, "");
-  assert.deepEqual(
-    mirrorA.map((m) => m.id),
-    live.msgs.map((m) => m.id),
-  );
-  assert.deepEqual(
-    mirrorB.map((m) => m.id),
-    live.msgs.map((m) => m.id),
   );
 });
 

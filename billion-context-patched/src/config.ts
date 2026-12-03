@@ -1,4 +1,4 @@
-import { defaultConfig, DEFAULT_CCR_CONFIG, type Config, type Prompts } from "acp-kernel";
+import { defaultConfig, type Config, type Prompts } from "acp-kernel";
 import { parse as parseJsonc, printParseErrorCode, type ParseError } from "jsonc-parser";
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -8,15 +8,11 @@ import { log as loggerLog } from "./logger.js";
 import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
-import { parseModelEndpointPatterns, type ModelEndpointPattern } from "./model-endpoints.js";
-import { parseCompatDropFields } from "./compat-drop.js";
 import type { ImageBillingMode } from "./image-tokens.js";
-import type { OutputSteeringConfig } from "./output-steering.js";
 import type { IngestCleanConfig } from "./ingest-clean.js";
 import type { BatchPruneConfig } from "./batch-prune.js";
 import type { CompressAuditConfig } from "./compress-audit.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
-import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
 
 const VALID_CREDENTIAL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 function validSummaryCredentialName(name: string): boolean {
@@ -81,7 +77,7 @@ type ProviderRoute = {
      *  ADDITIVE union with the global list (a provider entry adds paths but
      *  cannot retract global ones): dot-separated plain-object key paths of
      *  client-sent fields this upstream's strict schema rejects. */
-    compat?: { roles?: Record<string, string>; dropFields?: string[] };
+    compat?: { roles?: Record<string, string> };
     /** Route-scoped passthrough (#661): same semantics as the global
      *  `passthrough` flag, but only for requests whose upstream URL matches
      *  this route — request body forwarded byte-for-byte (no kernel
@@ -703,7 +699,7 @@ export type CompressSettings = {
      *  kernel's resolveOutputSteeringConfig at resolution time (an out-of-range value
      *  falls back to its default with a warning rather than rejecting the whole block).
      *  Off unless enabled at some level. See src/output-steering.ts. */
-    outputSteering?: Partial<OutputSteeringConfig>;
+    outputSteering?: Record<string, unknown>;
     /** [#1279] Price profile for the session cache-economics report
      *  (`acp_cache` / `/acp-cache` / `GET /__bili/cache-report`). Normalized
      *  multipliers over the input-token unit (p_in = 1): `w` = cacheWrite/input,
@@ -781,7 +777,7 @@ export type CompressSettings = {
  *  api.openai.com on Responses); `"enabled"` injects/stamps wherever the code
  *  supports it. The #2645 A/B probe-and-remember ablation still withholds the
  *  key per origin+model once a real 400 proves rejection, in every mode. */
-export type PromptCacheRouting = "auto" | "enabled" | "disabled";
+type PromptCacheRouting = "auto" | "enabled" | "disabled";
 export type UpstreamProxyMode = "auto" | "manual" | "direct";
 
 /** Built-in context window for common model families, keyed by a lowercase
@@ -1068,16 +1064,6 @@ export type ProxyOptions = {
      *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
-    /** #1295: declared custom-wire model endpoints — the single source of
-     *  truth feeding BOTH the protocol classifier (proxy side) and the fetch
-     *  claim (client side). Empty = built-in path tables only. Optional so
-     *  inline test fixtures stay terse; consumers treat absent as empty. */
-    modelEndpoints?: ModelEndpointPattern[];
-    /** Named dialing recipes from the providers table (pi/opencode idiom) —
-     *  referenced by `compress.externalSummary.targets` ("glm/glm-4.9-flash").
-     *  Populated by loadOptions; optional so inline test fixtures (which
-     *  never reference chains) stay terse. Refreshed together with `routes`
-     *  on web Apply. */
     namedProviders?: Record<string, NamedProviderRecipe>;
     /** Global default upstream HTTP proxy. Per-URL `proxy` overrides this.
      *  Empty string explicitly disables environment/system proxy fallback. */
@@ -1091,11 +1077,6 @@ export type ProxyOptions = {
      *  traffic (MCP/web) regains the user's shell proxy, while model egress
      *  keeps the clean-env direct semantics (e1c6c92). */
     auxProxyFallback?: ProxyFallbackOptions;
-    /** #6003 phase 2: user-registerable egress body-rewrite pipeline, parsed
-     *  from the top-level `egressTransforms` config array (file-only). Runs after
-     *  session processing and before v1Wrap/re-sign/fetch on every outbound path.
-     *  Empty/absent = no-op (zero regression). Refreshed on config reload. */
-    egressTransforms?: EgressTransformEntry[];
     modelContextLimit: number;
     kernelConfig: Config;
     /** Global-level compression settings (level 1) — the tuning fields from the
@@ -1114,7 +1095,7 @@ export type ProxyOptions = {
      *  plain-object key paths of client-fixed fields to strip before forward
      *  for strict-schema gateways that 400 on unknown fields; per-provider
      *  lists union onto it additively. Empty = byte-for-byte transparent. */
-    compat?: { roles: Record<string, string>; dropFields?: string[] };
+    compat?: { roles: Record<string, string> };
     /** #1455: how upstream stream failures are presented to the client on the
      *  anthropic/openai wire — "protocol" (default) = protocol-native error
      *  frames; "completion" = legacy synthesized-completion shape for hosts
@@ -1224,68 +1205,8 @@ export type ProxyOptions = {
      *  back on the wire), and the derivedFrom lineage. Disable with
      *  `resumeInheritance: false` or env BILI_RESUME_INHERITANCE=0. */
     resumeInheritance?: boolean;
-    /** Body-content detection of the bili→bili chain awareness: when an inbound
-     *  request carries ACP artifacts / a `<bili-chain …/>` checkpoint in the
-     *  BODY but no x-bili-hop header, record an advisory observation and/or apply
-     *  first-processor-wins passthrough (#1086/#1421). OFF by default (#1683
-     *  follow-up): scanning the body can false-positive on CCR/file-introduced
-     *  text and model-echoed tags, so by default ONLY the x-bili-hop header drives
-     *  chain recognition. Re-enable via env BILI_CHAIN_CONTENT=1 or
-     *  `chainContentDetection: true` in the config file (env wins). The
-     *  x-bili-hop signal is unaffected by this switch. */
-    chainContentDetection?: boolean;
-    /** Egress emission of the model-visible `<bili-chain …/>` checkpoint
-     *  carrier (#1683): when set, every request THIS instance processes leaves
-     *  with a digest-bearing stamp so a downstream bili applies first-processor-
-     *  wins even if x-bili-hop was stripped in transit (#1421). The carrier
-     *  lands in a slot the terminal MODEL also reads (trailing user message on
-     *  openai/responses; trailing text part on anthropic/google), so models
-     *  treat it as phantom user input and burn tokens commenting on it — hence
-     *  OFF by default. Enable it for the narrow multi-bili + hop-header-
-     *  stripped-middlebox case via env BILI_CHAIN_STAMP=1 or
-     *  `chainEgressStamp: true` in the config file (env wins). Independent of
-     *  chainContentDetection (inbound body-detection is also default OFF); the
-     *  x-bili-hop passthrough is unaffected either way. */
-    chainEgressStamp?: boolean;
-    /** #1085: freeze the client's head-system text into a per-session sticky
-     *  anchor and append detected changes to the conversation as trailing
-     *  notes, keeping the forwarded prefix byte-stable for the provider's
-     *  prefix cache when instruction files (AGENTS.md & co.) change mid-
-     *  session. Default OFF; enable with env BILI_STABLE_SYSTEM_ANCHOR=1 or
-     *  `stableSystemAnchor: true` in the config file (env wins). */
-     stableSystemAnchor?: boolean;
- };
+};
 
-/** #2028/#3651/#3723: dsh client-lane settings namespace. The former
- *  `allowDshCompaction` escape hatch was REMOVED (#3651) — dsh native
- *  compaction is now refused unconditionally by the #1729 wire guard on every
- *  lane, and a landed checkpoint durably shadows the raw history
- *  (irreversible), so no opt-in remains. The one live key is
- *  `authoredCompaction` (#3723/#3901). Leftover removed keys still sit in old
- *  files: the section stays RECOGNIZED so they don't trip the unknown-key
- *  warning, and each is ignored with a once-per-process deprecation note
- *  (warnRemovedDshAllowKey). */
-interface DshFileSettings {
-    /** #3723/#3901: bili-authored compaction answers (ON by default since
-     *  the 0.1.203 dogfood window; `false` or env `BILI_DSH_AUTHORED_COMPACTION=0`
-     *  restores the #1729 refusal path). */
-    authoredCompaction?: boolean;
-    /** #4237: register the per-session Context tab (conversation.view slot)
-     *  in the official dsh client. ON by default (= today's behavior);
-     *  `false` (or env `BILI_DSH_CONTEXT_TAB=0`) hides the tab. Hiding only
-     *  removes the top-bar entry — compression is untouched, and the ledger
-     *  stays reachable through the settings section, the plugin bundle config
-     *  face, the Web UI and /acp. Resolved per page load by the host half and
-     *  shipped to the browser half through the __BILI__ snapshot /
-     *  /bili/origin route. */
-    contextTab?: boolean;
-    /** #4237: custom label for that tab (display preference, file-only per
-     *  #2030 — no env tier). Trimmed non-empty string wins over the built-in
-     *  localized "上下文"/"Context"; empty/absent/non-string keeps it. The
-     *  rename exists for machines where another plugin occupies the same name
-     *  (dsh-context ships its own "上下文"). */
-    contextTabLabel?: string;
-}
 
 /** The routing fields a provider entry can carry — exactly what
  *  {@link parseRouteEntry} consumes per route. When they sit on a non-URL key
@@ -1317,54 +1238,6 @@ function warnInertRoutingFields(key: string, obj: Record<string, unknown> | null
     );
 }
 
-/** #3632: does a resolved route carry any routing field the request path
- *  consumes? Bare marker entries (`{}` values) earn no inert-lane warnings —
- *  there is nothing for them to apply. */
-function routeCarriesFields(route: ProviderRoute | undefined): boolean {
-    if (!route) return false;
-    return Object.values(route).some((v) => v !== undefined);
-}
-
-/** #3632: does an already-configured `mitm://` key cover the same traffic as
- *  the https:// URL `target`? A pathless mitm://<host> lane covers every path
- *  on that host; a path-scoped one covers only its own prefix — mirroring
- *  findRouteKey's exact-or-`startsWith(key + "/")` matching. */
-function mitmTwinCovers(routes: ProviderRoutes, target: URL): boolean {
-    for (const key of Object.keys(routes)) {
-        if (!key.startsWith("mitm://")) continue;
-        let twin: URL;
-        try {
-            twin = new URL(key);
-        } catch {
-            continue;
-        }
-        if (twin.host !== target.host) continue;
-        const tp = twin.pathname;
-        if (tp === "" || tp === "/") return true;
-        const pp = target.pathname;
-        if (pp === tp || pp.startsWith(tp + "/")) return true;
-    }
-    return false;
-}
-
-/** #3632: on the CONNECT/MITM lane every lookup runs against a rewritten
- *  `mitm://<host>` URL (src/server.ts resolveUpstream), so a plain `https://`
- *  providers key can NEVER match MITM-lane traffic to its host. The scheme
- *  split is intentional (docs/configuration.md: one host can serve a login client
- *  over CONNECT and an API-key client over /bili/ with different settings),
- *  but a lone https:// entry on a MITM-whitelisted host sat silently inert
- *  until a per-request [window] fallback line much later — a 1M window
- *  degrading to the 2e5 default, emergency folds, ECONNRESET. Warn once per
- *  key at config load, same family as warnInertRoutingFields.
- *
- *  Whitelist scope: DEFAULT_MITM_DOMAINS ∪ explicit mitm.domains /
- *  BILI_MITM_DOMAINS. Auto-discovered hosts (discoverMitmDomains) are
- *  deliberately NOT checked here — keeping config load free of client-config
- *  file IO — and stay covered by the runtime [route] miss warning (#2317),
- *  which carries the same scheme-mismatch hint. */
-function warnInertMitmLaneKeys(_routes: ProviderRoutes, _env: NodeJS.ProcessEnv): void {
-    // MITM lane removed in Antigravity single-channel build.
-}
 
 /** #3675: compress-block keys written on the ROUTE ROOT (URL lane or named
  *  entry) are silently dropped by parseRouteEntry — the same silent-inert
@@ -1520,7 +1393,7 @@ function isNamedProviderRecipeShape(value: unknown): boolean {
     return obj.baseUrl !== undefined || obj.api !== undefined;
 }
 
-export function collectNamedProviders(providers: Record<string, unknown>): Record<string, NamedProviderRecipe> {
+function collectNamedProviders(providers: Record<string, unknown>): Record<string, NamedProviderRecipe> {
     const out: Record<string, NamedProviderRecipe> = {};
     for (const [key, value] of Object.entries(providers)) {
         if (isUrlLikeKey(key) || value === null || typeof value !== "object" || Array.isArray(value)) continue;
@@ -1606,7 +1479,6 @@ export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes
     for (const { target, route } of aliases) {
         routes[target] = fillRouteGaps(routes[target], route) as ProviderRoute;
     }
-    warnInertMitmLaneKeys(routes, env);
     return routes;
 }
 
@@ -1618,131 +1490,6 @@ export function passthroughState(env: NodeJS.ProcessEnv): { enabled: boolean; so
     return { enabled: filePassthrough, source: filePassthrough ? "file" : null };
 }
 
-// #1359: provider/model absorb.* overrides apply only to the proxy lane (plugin
-// lane follows the base block). Warn once per load so the divergence isn't silent.
-const ABSORB_DIVERGENCE_FIELDS = ["enabled", "toolName", "minToolTokens", "contextThresholdPct", "excludeTools", "mediaOnly"] as const;
-const seenAbsorbDivergenceWarnings = new Set<string>();
-
-function normAbsorbValue(field: string, v: unknown): unknown {
-    if (field === "contextThresholdPct" && typeof v === "string") {
-        const m = v.match(/^(-?\d+(?:\.\d+)?)\s*%$/);
-        if (m) return Number(m[1]) / 100;
-    }
-    return v;
-}
-
-function findAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: CompressSettings["absorb"]): string[] {
-    const out: string[] = [];
-    const check = (scope: string, level?: CompressSettings["absorb"]) => {
-        if (!level) return;
-        for (const field of ABSORB_DIVERGENCE_FIELDS) {
-            if (level[field] === undefined) continue;
-            if (JSON.stringify(normAbsorbValue(field, level[field])) !== JSON.stringify(normAbsorbValue(field, baseAbsorb?.[field]))) {
-                out.push(`${scope}.absorb.${field}=${JSON.stringify(level[field])} (base=${JSON.stringify(baseAbsorb?.[field])})`);
-            }
-        }
-    };
-    for (const [url, route] of Object.entries(routes)) {
-        check(url, route.compress?.absorb);
-        for (const [model, entry] of Object.entries(route.models ?? {})) check(`${url}/${model}`, entry.compress?.absorb);
-    }
-    return out;
-}
-
-function warnAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: CompressSettings["absorb"]): void {
-    const divs = findAbsorbPluginDivergences(routes, baseAbsorb);
-    if (divs.length === 0) return;
-    const sig = divs.join("\u0000");
-    if (seenAbsorbDivergenceWarnings.has(sig)) return;
-    seenAbsorbDivergenceWarnings.add(sig);
-    loggerLog("warn", `[acp-config] provider/model absorb override diverges from base [${divs.join("; ")}] — plugin-mode sessions follow the base value, proxy-mode sessions honor the override (#1359)`);
-}
-
-
-/** [#1345] A provider/model-level `ccr` field that diverges from what plugin
- *  sessions actually execute. In plugin mode the static manifest is the ONLY
- *  declaration of the retrieve surface, so the whole ccr block follows the base
- *  config; such overrides only take effect on proxy-mode sessions. */
-interface CcrOverrideDivergence {
-    /** Where the override lives, e.g. "provider https://api.x.com" or "provider https://api.x.com model gpt-4". */
-    level: string;
-    field:
-        | "enabled"
-        | "toolName"
-        | "minToolTokens"
-        | "excludeTools"
-        | "maxHeadChars"
-        | "exemptErrors"
-        | "previewMode"
-        | "maxPreviewChars"
-        | "maxPreviewLines";
-    value: unknown;
-    effective: unknown;
-}
-
-const CCR_FIELDS = [
-    "enabled",
-    "toolName",
-    "minToolTokens",
-    "excludeTools",
-    "maxHeadChars",
-    "exemptErrors",
-    "previewMode",
-    "maxPreviewChars",
-    "maxPreviewLines",
-] as const;
-
-const CCR_OPTIONAL_DEFAULTS = {
-    exemptErrors: false,
-    previewMode: "head" as const,
-    maxPreviewChars: 600,
-    maxPreviewLines: 12,
-};
-
-/** Pure: list every provider/model ccr field that would be ignored in plugin
- *  sessions (base config governs there). Empty when base ccr is not enabled —
- *  no plugin session can arm then, so nothing diverges (#1273 keeps
- *  route-scoped-only enablement proxy-mode-only by design). */
-function findCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): CcrOverrideDivergence[] {
-    const base = globalCompress?.ccr;
-    if (base?.enabled !== true) return [];
-    const out: CcrOverrideDivergence[] = [];
-    const report = (level: string, ccr?: CompressSettings["ccr"]): void => {
-        if (!ccr) return;
-        for (const f of CCR_FIELDS) {
-            if (!(f in ccr)) continue;
-            const value = ccr[f];
-            const fallback = f in DEFAULT_CCR_CONFIG
-                ? (DEFAULT_CCR_CONFIG as unknown as Record<string, unknown>)[f]
-                : (CCR_OPTIONAL_DEFAULTS as Record<string, unknown>)[f];
-            const effective = base[f] ?? fallback;
-            const differs = Array.isArray(value) && Array.isArray(effective)
-                ? JSON.stringify(value) !== JSON.stringify(effective)
-                : value !== effective;
-            if (differs) out.push({ level, field: f, value, effective });
-        }
-    };
-    for (const [url, route] of Object.entries(routes)) {
-        report(`provider ${url}`, route.compress?.ccr);
-        for (const [model, entry] of Object.entries(route.models ?? {})) {
-            report(`provider ${url} model ${model}`, entry.compress?.ccr);
-        }
-    }
-    return out;
-}
-
-function formatCcrValue(v: unknown): string {
-    return typeof v === "string" ? `"${v}"` : JSON.stringify(v);
-}
-
-/** Log every #1345 divergence once per config load (called from loadOptions;
- *  hot-reload funnels through it too — see handleConfigReload). */
-function warnCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): void {
-    for (const dv of findCcrPluginDivergences(routes, globalCompress)) {
-        loggerLog("warn", `[acp-config] ccr override ignored in plugin sessions: ${dv.level} ccr.${dv.field}=${formatCcrValue(dv.value)} — plugin sessions use ${formatCcrValue(dv.effective)} (base config governs the plugin manifest surface, #1345); proxy-mode sessions honor the override`);
-    }
-
-}
 
 // #2578: MCP-lane hosts (Kimi Code, Claude Code, zcode) expose bili tools
 // under mcp__bili__<name> — "bili" is the fixed shim server name (mcp.ts).
@@ -1807,9 +1554,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://daily-cloudcode-pa.googleapis.com").replace(/\/$/, "");
     const routes = loadRoutes(env);
     const namedProviders = loadNamedProviders(env);
-    warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
-    warnCcrPluginDivergences(routes, fileConfig.compress);
-    const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
     const passthrough = passthroughState(env);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
     const biliProxy = nonEmpty(env.BILI_UPSTREAM_PROXY);
@@ -1894,7 +1638,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         upstream,
         auxProxyFallback,
         routes,
-        modelEndpoints,
         namedProviders,
         proxy,
         proxyMode,
@@ -1912,7 +1655,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         promptCache: {
             routing: parsePromptCacheRouting(env.ACP_PROMPT_CACHE_ROUTING ?? fileConfig.promptCache?.routing),
         },
-        compat: { roles: {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
+        compat: { roles: {} },
         streamErrorShape: parseStreamErrorShape(env.BILI_STREAM_ERROR_SHAPE ?? fileConfig.compat?.streamErrorShape),
         degenerateTurn: parseDegenerateTurn(env.BILI_DEGENERATE_TURN ?? fileConfig.compat?.degenerateTurn),
         imageBilling: parseImageBilling(fileConfig.imageBilling),
@@ -1951,13 +1694,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         forkAdoption: (env.BILI_FORK_ADOPTION ?? (fileConfig.forkAdoption === true ? "1" : "0")) !== "0",
         affinitySimhash: (env.BILI_AFFINITY_SIMHASH ?? (fileConfig.affinitySimhash === false ? "0" : "1")) !== "0",
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
-        chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
-        chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
-        stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
-        // #6003 phase 2: file-only (not one of the six env categories); parsed +
-        // validated here so a malformed entry warns once at boot instead of at
-        // first request. Absent → [] → every call site short-circuits (no-op).
-        egressTransforms: parseEgressTransformEntries(fileConfig.egressTransforms),
     };
 }
 
@@ -1968,84 +1704,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
  *  two renames vs the deprecated acp.json keys: `prompt` replaces
  *  `delegatePrompt`, and `debug` is scoped to the sub-agent subsystem (the
  *  top-level `debug` key stays the proxy's own). See docs/configuration.md. */
-interface PiSubagentsFileConfig {
-    /** Master switch, default true. `false` (or the boolean shorthand
-     *  `"pi": {"subagents": false}`) removes the three tools, the
-     *  system-prompt section and the fleet shortcut (new session required). */
-    enabled?: boolean;
-    /** Keep acp_delegate active even when a pi-subagents install at either
-     *  scope is detected (#415 stand-down, widened to user-scope in #5637).
-     *  Default false. Env PI_ACP_DELEGATE_FORCE_ENABLE=true/false wins over
-     *  the file. */
-    forceEnable?: boolean;
-    /** "separate" (default) — delegate tokens tracked in their own
-     *  accumulator; "merged" — folded into the main session totals. */
-    displayUsage?: "merged" | "separate";
-    /** Max nesting depth (default 2: main → child → grandchild). Propagated
-     *  to children via PI_ACP_DELEGATE_MAX_DEPTH; env wins over the file. */
-    maxDepth?: number;
-    /** Hard timeout for synchronous delegates, minutes (default 5);
-     *  0/null disables. Env PI_ACP_DELEGATE_SYNC_TIMEOUT_MINUTES wins. */
-    syncTimeoutMinutes?: number | null;
-    /** Idle watchdog for async delegates, minutes (default 5); 0/null
-     *  disables (warns). Env PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES wins. */
-    idleTimeoutMinutes?: number | null;
-    /** Hard time limit for async delegates, minutes (default 30); 0/null
-     *  disables. Env PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES wins. */
-    asyncTimeoutMinutes?: number | null;
-    /** Cap on concurrent background delegates (default unlimited); extras
-     *  queue. Env PI_ACP_DELEGATE_MAX_CONCURRENT wins. */
-    maxConcurrent?: number;
-    /** Global default thinking level (off|minimal|low|medium|high|xhigh|max). */
-    thinkingLevel?: string;
-    /** Per-role defaults keyed by role (reviewer/researcher/worker/planner/
-     *  oracle or custom): { model: "provider/id", thinkingLevel: "…" }. */
-    agents?: Record<string, { model?: string; thinkingLevel?: string }>;
-    /** "skip" (default) — suppress the completion notification when the
-     *  model already read the result file; "always" — always inject. */
-    notifyIfRead?: "skip" | "always";
-    /** Deliver acp_delegate notifications as a typed custom message carrying a
-     *  versioned details envelope (run identity + launch provenance) alongside
-     *  the SAME model-visible text, so third-party UIs tie a notice to its
-     *  launching turn without parsing prose (#5750). Default false — plain
-     *  user-message delivery, byte-identical to before; hosts without
-     *  ExtensionAPI.sendMessage fall back to the plain path automatically. */
-    notifyStructured?: boolean;
-    /** TUI shortcut for the fleet inspector (default "ctrl+alt+d"); ""
-     *  disables keyboard registration (/acp-fleet still works). */
-    fleetShortcut?: string;
-    /** Replace (string) or remove (null) the ACP_DELEGATE NOTIFICATIONS
-     *  system-prompt appendix. acp.json name: `delegatePrompt`. */
-    prompt?: string | null;
-    /** Debug-level events in the shared ACP log (~/.pi/acp.log), scoped to
-     *  the sub-agent subsystem. */
-    debug?: boolean;
-}
-
-/** File shape of one feature's `rollout.features.<name>` override (#3062).
- *  All fields optional; each overrides the corresponding field of the
- *  version's baked-in plan — `enabled` (boolean) overrides ANY percentage,
- *  `percent` (0–100) re-scales the cohort, `salt` re-randomizes it, `base`
- *  re-scopes the nesting. */
-export interface RolloutFeatureOverride {
-    enabled?: boolean;
-    percent?: number;
-    salt?: string;
-    base?: string;
-}
-
-/** `rollout` config block (#3062): machine-wide rollout identity + per-feature
- *  overrides. See src/rollout.ts for the resolution contract. */
-export interface RolloutFileConfig {
-    /** Pins the bucketing identity (support/testing) instead of the persisted
-     *  state-dir UUID. */
-    installId?: string;
-    /** Per-feature overrides; shorthand forms are accepted and equivalent:
-     *  `"x": true/false` = {enabled: true/false} (force, beats any percent),
-     *  `"x": 20` = {percent: 20}. Wrong-typed fields ("enabled": "true") are
-     *  ignored (never widen a cohort) and named by the startup warning. */
-    features?: Record<string, RolloutFeatureOverride | boolean | number>;
-}
 
 /** Shape of the optional JSON config file. All fields optional — the file is a
  *  pure override layer; anything unset falls through to defaults. */
@@ -2167,7 +1825,7 @@ type FileConfig = {
      *  is `authoredCompaction` (#3723/#3901). Leftover removed keys stay
      *  recognized (no unknown-key warning) and are ignored with a deprecation
      *  note (warnRemovedDshAllowKey). */
-    dsh?: DshFileSettings;
+    dsh?: Record<string, unknown>;
     /** Global wire-compat block. `roles` maps message roles to the role name
      *  upstreams accept (e.g. `{"developer":"system"}`) — applied to the
      *  final forwarded body for openai/responses requests (#552).
@@ -2222,7 +1880,7 @@ type FileConfig = {
      *  `[]` or `false` registers none; unknown names log a console warning
      *  and are ignored. Takes effect on the next session (registration runs
      *  once per session start). */
-     pi?: { subagents?: PiSubagentsFileConfig | boolean; inline?: boolean; commands?: readonly string[] | boolean };
+    pi?: Record<string, unknown>;
     /** Built-in opencode-lane inline switch (#3278 port, OPT-IN — default
      *  stays the spawned proxy, per owner decision on #4687): run the
      *  opencode lane's compression IN-PROCESS — no proxy server spawned.
@@ -2237,7 +1895,7 @@ type FileConfig = {
      *  the auto-generated state-dir UUID (support/testing). Env
      *  BILI_ROLLOUT_<FEATURE>=0/1 (UPPER_SNAKE name) wins over everything,
      *  including `enabled`. */
-    rollout?: RolloutFileConfig;
+    rollout?: Record<string, unknown>;
     /** Per-model billing prices for the web panel's spend/savings display
      *  (#4899): `billing.prices["<model id>"] = {input, output?, cacheRead?,
      *  cacheWrite?}` in $/Mtok. Overrides the models.dev registry snapshot;
@@ -2671,7 +2329,7 @@ export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
     // (v1 #5471 + unreleased v2 #5949) — they parse nowhere and are inert at
     // every level. Named here (not in the generic unknown-key warning) with
     // the removal reason, like allowDshCompaction (#3651).
-    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
+    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && key !== "imageCompression" && key !== "compressAtFoldPoint" && key !== "compressAtFoldPointClearThinking");
     if (unknown.length === 0) return;
     const signature = [...unknown].sort().join("\u0000");
     if (seenUnknownTopLevelKeySignatures.has(signature)) return;
@@ -2741,13 +2399,8 @@ export function loadConfigFile(): FileConfig {
         const parsed: unknown = parseBiliConfig(raw);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
-            warnRemovedDshAllowKey(obj);
             warnUnknownTopLevelKeys(obj);
             warnInertResignPassthrough(obj);
-            warnInertStripImages(obj);
-            warnInertRemovedCompressKeys(obj);
-            warnInertRemovedCrushKey(obj);
-            warnInertRemovedNetworkKeys(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2794,27 +2447,7 @@ export function configFileEpoch(): string {
 // dsh.*); they are IGNORED — never relocated or rewritten (§7.3) — and named
 // once per distinct shape so the user knows why they do nothing. Deduped per
 // key set like warnUnknownTopLevelKeys: loadConfigFile() runs on every read.
-let removedDshAllowKeySignature = "";
 let removedDshEnvWarned = false;
-function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
-    const hits: string[] = [];
-    if (Object.prototype.hasOwnProperty.call(obj, "allowDshCompaction") && obj.allowDshCompaction !== null && obj.allowDshCompaction !== undefined) {
-        hits.push('top-level "allowDshCompaction"');
-    }
-    const d = obj.dsh;
-    if (d !== null && typeof d === "object" && !Array.isArray(d)) {
-        // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
-        for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
-    }
-    hits.sort();
-    const sig = hits.join(",");
-    if (sig === "" || sig === removedDshAllowKeySignature) return;
-    removedDshAllowKeySignature = sig;
-    loggerLog("warn", `[acp-config] ${hits.join(", ")} was removed (#3651, superseding #2028) — value(s) ignored: dsh native compaction is now refused unconditionally by the wire guard on every lane. Delete it from your config to silence this.`);
-}
 /** File shape of ONE scheme's `resign` block (see FileConfig.resign). */
 interface ResignFileSettings {
     enabled?: boolean;
@@ -2835,168 +2468,7 @@ const RESIGN_BUILTIN_SCHEME = "sdk-hmac-sha256";
  *  `passthrough` opt-in without opening the built-in one. */
 type ResignSchemeMap = Record<string, ResignFileSettings>;
 
-/** Resolved #1884 re-sign settings: env vars win over the config file, the
- *  file wins over the defaults (same precedence family as
- *  resolveClaudeNativePort / chainContentDetection). `credentialRef` stays
- *  undefined when neither env nor file sets it — the signer then falls back
- *  to account-pool discovery. The free-quota model knob is resolved
- *  separately at level 3 (ModelEntry.benefit). */
-interface ResignSettings {
-    enabled: boolean;
-    passthrough: boolean;
-    credentialRef?: string;
-}
-
-/** Per-field precedence: env var > provider-level block (`providers.<url>.resign`,
- *  level 2) > global file block > default. Provider resolution happens AFTER
- *  routing — the provider and its model filter are known before the re-sign
- *  action runs (the repo's route-first ordering; #1884). Host-side callers
- *  (native intercept, dsh lane) pass no provider — they run before any route
- *  exists and take the root cascade. `scheme` scopes the lookup to one
- *  signature: the built-in key resolves with defaults when the file says
- *  nothing about it (out-of-box), and a scheme the file only mentions under
- *  a different key never leaks into another key's policy. */
-function resolveResignSettings(env: NodeJS.ProcessEnv = process.env, provider: ResignSchemeMap = {}, scheme: string = RESIGN_BUILTIN_SCHEME): ResignSettings {
-    const key = scheme.trim().toLowerCase();
-    const file = loadConfigFile().resign?.[key] ?? {};
-    const providerBlock = provider?.[key] ?? {};
-    const enabled = env.BILI_RESIGN !== undefined ? env.BILI_RESIGN !== "0" : providerBlock.enabled !== undefined ? providerBlock.enabled : file.enabled !== false;
-    const passthrough = env.BILI_RESIGN_PASSTHROUGH !== undefined
-        ? env.BILI_RESIGN_PASSTHROUGH === "1" || env.BILI_RESIGN_PASSTHROUGH === "true"
-        : providerBlock.passthrough !== undefined
-            ? providerBlock.passthrough
-            : file.passthrough === true;
-    const credentialRef = env.BILI_CODEARTS_REF?.trim() || providerBlock.credentialRef || file.credentialRef || undefined;
-    return { enabled, passthrough, credentialRef };
-}
-
-// #2260(B)/#2090: pre-v0.1.186 configs may carry `passthrough: true` under a
-// NON-built-in scheme key. Since the compress-or-refuse contract the unsigned
-// pass-through exists ONLY for sdk-hmac-sha256 (both guard sites gate on it),
-// so such a key is inert while its requests stay refused — "my opt-in does
-// nothing". Name the dead key(s) at config load instead of letting the 403
-// body be the only signal. Dedup by dead-key signature (#1815 style): re-warn
-// when the set changes, stay quiet while it stays fixed or empty.
 let inertResignPassthroughSignature: string | null = null;
-/** #2607 follow-up: `compress.stripImages` was REMOVED — default media folding
- *  (#2640) replaced it, and the strip itself was a turn-over-turn prompt-cache
- *  breaker on three of four wires (sliding cutoff). Old configs that still set
- *  the keys get this one-time inert notice instead of silent no-op (the parse
- *  whitelist simply no longer carries the fields). */
-function warnInertStripImages(obj: Record<string, unknown>): void {
-    const compress = obj.compress;
-    if (!compress || typeof compress !== "object" || Array.isArray(compress)) return;
-    const hit = ["stripImages", "stripImagesKeepRecent"].filter((k) => (compress as Record<string, unknown>)[k] !== undefined);
-    const sig = hit.join(",");
-    if (sig === "" || sig === seenInertStripImagesSignature) return;
-    seenInertStripImagesSignature = sig;
-    loggerLog("warn", `[acp-config] compress.${hit.join("/compress.")} is INERT — compress.stripImages was removed: media now folds by default (#2640) and decompress({ imageRef }) recovers folded pixels; nothing is stripped from the wire anymore. Remove the key(s) from the config.`);
-}
-let seenInertStripImagesSignature = "";
-
-// #7693: the auto image-shed was REMOVED wholesale (owner ruling 2026-11-29 —
-// the shed machine was not good enough and ships deleted, to be redesigned). The
-// pre-send byte budgets network.wsOutboundBytes / network.httpOutboundBytes (+
-// BILI_WS_OUTBOUND_BYTES / BILI_HTTP_OUTBOUND_BYTES) existed ONLY to gate the shed,
-// so they parse nowhere now. Old configs that still set them get this one-time
-// inert notice instead of a silent no-op: an over-large frame now goes upstream
-// as-is and the proxy answers the upstream's own verdict (e.g. WS close 1009)
-// with a real-size diagnostic.
-const INERT_REMOVED_NETWORK_KEYS = ["wsOutboundBytes", "httpOutboundBytes"] as const;
-let seenInertRemovedNetworkKeysSignature = "";
-function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
-    const network = obj.network;
-    if (!network || typeof network !== "object" || Array.isArray(network)) return;
-    const hit = INERT_REMOVED_NETWORK_KEYS.filter((k) => (network as Record<string, unknown>)[k] !== undefined);
-    const sig = hit.join(",");
-    if (sig === "" || sig === seenInertRemovedNetworkKeysSignature) return;
-    seenInertRemovedNetworkKeysSignature = sig;
-    loggerLog("warn", `[acp-config] network.${hit.join("/network.")} is INERT — the auto image-shed was removed (#7693): oversized frames are no longer rewritten or re-sent, they go upstream as-is and the proxy reports the upstream's size verdict (e.g. WS close 1009) with a real-size diagnostic. Remove the key(s) from the config.`);
-}
-
-// #3344: compress.imageCompression was REMOVED wholesale (#3266, image
-// pre-compression + the image_full restore channel). Old configs that still set
-// it get a one-time inert notice instead of a silent no-op: the parse whitelist
-// (COMPRESS_SETTING_FIELDS) no longer carries the field, so it is dropped at
-// EVERY compress level it can appear (global / provider / model). (`absorb` was
-// removed by #3293 but REVIVED by #3402/#3422 — it parses again and is NOT inert.)
-// Dedup by dead-key path signature (#1815 style): re-warn when the set changes.
-// #6132 + #3266: removed `compress.*` keys that may still sit in old configs.
-// They parse nowhere and do nothing at any level — named once per distinct
-// shape (deduped like warnUnknownTopLevelKeys) with the removal reason.
-const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking"] as const;
-const INERT_REMOVED_COMPRESS_KEY_REASON: Record<(typeof INERT_REMOVED_COMPRESS_KEYS)[number], string> = {
-    imageCompression: "compress.imageCompression was removed and no longer does anything at any level (image pre-compression + image_full restore channel, #3266); images pass through byte-identical",
-    compressAtFoldPoint: "compress.compressAtFoldPoint (the experimental fold-point relocation, #5470) was removed in #6132 — the resent layout is the long-standing baseline and the flag no longer changes anything",
-    compressAtFoldPointClearThinking: "compress.compressAtFoldPointClearThinking (the companion opt-in of the removed fold-point relocation) was removed in #6132",
-};
-let seenInertRemovedCompressKeysSignature = "";
-function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
-    const hits: string[] = [];
-    const scanBlock = (block: unknown, pathPrefix: string): void => {
-        if (!block || typeof block !== "object" || Array.isArray(block)) return;
-        for (const key of INERT_REMOVED_COMPRESS_KEYS) {
-            if ((block as Record<string, unknown>)[key] !== undefined) hits.push(`${pathPrefix}.${key}`);
-        }
-    };
-    for (const key of INERT_REMOVED_COMPRESS_KEYS) {
-        if (obj[key] !== undefined) hits.push(`top-level ${key}`);
-    }
-    scanBlock(obj.compress, "compress");
-    const providers = obj.providers;
-    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
-        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-            const p = entry as Record<string, unknown>;
-            scanBlock(p.compress, `providers["${url}"].compress`);
-            const models = p.models;
-            if (models && typeof models === "object" && !Array.isArray(models)) {
-                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
-                    if (!mEntry || typeof mEntry !== "object" || Array.isArray(mEntry)) continue;
-                    scanBlock((mEntry as Record<string, unknown>).compress, `providers["${url}"].models["${model}"].compress`);
-                }
-            }
-        }
-    }
-    hits.sort();
-    const sig = hits.join(",");
-    if (sig === "" || sig === seenInertRemovedCompressKeysSignature) return;
-    seenInertRemovedCompressKeysSignature = sig;
-    const reasons = [...new Set(hits.map((h) => {
-        const key = h.split(".").pop();
-        return INERT_REMOVED_COMPRESS_KEY_REASON[key as keyof typeof INERT_REMOVED_COMPRESS_KEY_REASON] ?? `${h} was removed and is ignored`;
-    }))];
-    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — ${reasons.join("; ")}. Remove it from your config to silence this.`);
-}
-
-let seenInertRemovedCrushKey = false;
-/** The kernel crush tool-result rewriter (json-fold / code-trim / log-select,
- *  default OFF since #354) was removed wholesale — `crush` in the config is
- *  inert at every level and is ignored, with this one-time warning. */
-function warnInertRemovedCrushKey(obj: Record<string, unknown>): void {
-    if (seenInertRemovedCrushKey) return;
-    const hits: string[] = [];
-    if (obj.crush !== undefined) hits.push("top-level crush");
-    const providers = obj.providers;
-    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
-        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-            const p = entry as Record<string, unknown>;
-            if (p.crush !== undefined) hits.push(`providers["${url}"].crush`);
-            const models = p.models;
-            if (models && typeof models === "object" && !Array.isArray(models)) {
-                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
-                    if (mEntry && typeof mEntry === "object" && !Array.isArray(mEntry) && (mEntry as Record<string, unknown>).crush !== undefined) {
-                        hits.push(`providers["${url}"].models["${model}"].crush`);
-                    }
-                }
-            }
-        }
-    }
-    if (hits.length === 0) return;
-    seenInertRemovedCrushKey = true;
-    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — the kernel crush tool-result rewriter was removed (owner decision, model-facing byte churn) and no longer does anything. Remove it from your config to silence this.`);
-}
 
 function warnInertResignPassthrough(obj: Record<string, unknown>): void {
     const inert: string[] = [];
@@ -3053,21 +2525,6 @@ export function resolveZonePortBase(env: NodeJS.ProcessEnv = process.env): numbe
     return ZONE_PORT_BASE;
 }
 
-/** #1660: an explicit user override of the claude lane's port: env
- *  BILI_CLAUDE_NATIVE_PORT > config `claude.nativePort` > undefined. A
- *  DEFINED value means a strict-port launch (an EADDRINUSE at bind fails
- *  loud, #964); undefined means the lane's sticky zone port
- *  (instance.ts lanePreferredPort) with the +1 ladder absorbing collisions.
- *  The installer no longer persists this — zone drift is repaired by the
- *  SessionStart hook rewriting the managed block to the live origin every
- *  session. */
-function resolveClaudeNativePort(env: NodeJS.ProcessEnv = process.env): number | undefined {
-    const fromEnv = Number.parseInt(env.BILI_CLAUDE_NATIVE_PORT ?? "", 10);
-    if (Number.isInteger(fromEnv) && fromEnv > 0 && fromEnv < 65536) return fromEnv;
-    const fromFile = loadConfigFile().claude?.nativePort;
-    if (typeof fromFile === "number" && Number.isInteger(fromFile) && fromFile > 0 && fromFile < 65536) return fromFile;
-    return undefined;
-}
 
 /** #4313 (PR #5236; default-on follow-up): global message-timestamp display gate.
  *  BILI_MESSAGE_TIMESTAMPS follows BILI_RESIGN semantics — defined and not
@@ -3132,7 +2589,7 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
@@ -3164,10 +2621,6 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
             }
             if (clonedModels) route.models = clonedModels;
         }
-        const compat: ProviderRoute["compat"] = {};
-        const compatDrops = parseCompatDropFields(obj.compat?.dropFields);
-        if (compatDrops) compat.dropFields = compatDrops;
-        if (Object.keys(compat).length > 0) route.compat = compat;
         if (typeof obj.passthrough === "boolean") route.passthrough = obj.passthrough;
         if (typeof obj.direct === "boolean") route.direct = obj.direct;
         const imageBilling = parseImageBilling(obj.imageBilling);
@@ -3317,12 +2770,6 @@ export function parsePromptCacheRouting(value: string | undefined): PromptCacheR
     return value === "auto" || value === "enabled" || value === "disabled" ? value : "disabled";
 }
 
-export function effectivePromptCacheRouting(promptCache: { routing?: string } | undefined): PromptCacheRouting {
-    // Partial ServerOptions (hand-built test harnesses, sub-lane constructions) may omit the
-    // promptCache section entirely — fall back exactly like parsePromptCacheRouting(undefined);
-    // never crash on a missing section mid-request or at startup.
-    return parsePromptCacheRouting(promptCache?.routing);
-}
 
 export function parseUpstreamProxyMode(value: string | undefined): UpstreamProxyMode {
     return value === "manual" || value === "auto" ? value : "direct";
@@ -3661,7 +3108,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             // Shape-guard only: sub-field validation is the kernel resolver's job at
             // resolution time, so one out-of-range value can't nuke the whole block.
-            out.outputSteering = os as Partial<OutputSteeringConfig>;
+            out.outputSteering = os as Record<string, unknown>;
         }
     }
     if ("priceProfile" in obj && obj.priceProfile !== undefined) {

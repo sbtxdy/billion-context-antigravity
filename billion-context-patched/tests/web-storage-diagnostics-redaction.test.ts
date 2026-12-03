@@ -14,7 +14,6 @@ import os from "node:os";
 import * as path from "node:path";
 import { buildDiagnostics } from "../src/web/diagnostics.js";
 import { isMaskHostsEnabled, maskPathsForPublish, redactForPublish, setMaskHostsEnabled } from "../src/log-mask.js";
-import { bootstrapFailureMarkerPath } from "../src/storage/engine-bootstrap.js";
 
 const ENV_KEYS = ["BILI_CONFIG_FILE", "DSH_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] as const;
 type EnvSnap = Record<string, string | undefined>;
@@ -172,20 +171,3 @@ test("#4427 publish redaction holds even when local host-masking is disabled", a
     }
 });
 
-test("#4427 force-retry marker path keeps actionability while shedding the username", () => {
-    const home = mkdtempSync(path.join(os.tmpdir(), "bili-diag-marker-home-"));
-    try {
-        // cache root under $HOME → the absolute marker carries the user's home
-        // prefix; both the resolve and the redaction must run under the same
-        // pinned $HOME (os.homedir() is read live inside redactForPublish).
-        const published = withEnv(home, { XDG_CACHE_HOME: path.join(home, ".cache") }, () => {
-            const abs = bootstrapFailureMarkerPath();
-            assert.ok(abs.startsWith(`${home}${path.sep}.cache${path.sep}billion-context`), "marker resolves under the cache root");
-            return redactForPublish(abs);
-        });
-        assert.equal(published, `~${path.sep}.cache${path.sep}billion-context${path.sep}sqlite${path.sep}.bootstrap-failed.json`, "published marker is ~-anchored, not username-bearing");
-        assert.ok(!published.includes(home), "no absolute home dir survives into the public report");
-    } finally {
-        rmSync(home, { recursive: true, force: true });
-    }
-});

@@ -15,7 +15,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { StateStore, flatFileNameFor } from "../src/persist/store.js";
 import type { StateStoreCodec } from "../src/persist/store.js";
-import { mergeCompressionState } from "../src/persist/state-merge.js";
 import { createInitialState } from "../src/state.js";
 import type { CompressionState } from "../src/types.js";
 
@@ -474,34 +473,6 @@ test("a store on a missing dir loads empty and creates the dir on first write", 
   }
 });
 
-test("mergeCompressionState fills missing fields from a fresh state", () => {
-  const fresh = createInitialState();
-  const partial = { blocks: [] } as CompressionState;
-  const merged = mergeCompressionState(partial);
-  assert.deepEqual(merged.messageRefs, fresh.messageRefs);
-  assert.deepEqual(merged.nudge, fresh.nudge);
-  assert.deepEqual(merged.stats, fresh.stats);
-  assert.equal(merged.nextBlockId, fresh.nextBlockId);
-  assert.equal(merged.nextRunId, fresh.nextRunId);
-  assert.deepEqual(merged.tokenSnapshot, fresh.tokenSnapshot);
-});
-
-test("mergeCompressionState keeps parsed values over defaults", () => {
-  const parsed: CompressionState = {
-    ...createInitialState(),
-    nextBlockId: 41,
-    stats: { tokensCompressed: 1234, compressionCount: 7 },
-  };
-  const merged = mergeCompressionState(parsed);
-  assert.equal(merged.nextBlockId, 41);
-  assert.deepEqual(merged.stats, {
-    tokensCompressed: 1234,
-    compressionCount: 7,
-    absorbedTokens: 0,
-    storedCount: 0,
-    retrievalCount: 0,
-  });
-});
 
 test("legacy hook adopts pre-envelope records on loadAll and loadSync", async () => {
   const dir = tmpDir();

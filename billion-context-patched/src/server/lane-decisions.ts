@@ -24,17 +24,36 @@
 
 import { biliToolsDeclaredOnWire, declaredToolEntries } from "../session-self-heal.js";
 import { extractBillingAttributionBlock } from "../preflight.js";
-import { ANONYMOUS, hostProfileFor, type HostProfile } from "../host-profiles.js";
+interface HostProfile {
+    readonly identity: string;
+    readonly toolsHostScopedByDefault: boolean;
+    readonly wantsBillingBlock: boolean;
+    readonly stampsBodyPromptCacheKey: boolean;
+    readonly coworkTransportPossible: boolean;
+    readonly instructionsFingerprintKeyed: boolean;
+    readonly personaOrderKeyed: boolean;
+    readonly compactsClientSide: boolean;
+}
+
+const ANONYMOUS: HostProfile = {
+    identity: "",
+    toolsHostScopedByDefault: false,
+    wantsBillingBlock: false,
+    stampsBodyPromptCacheKey: false,
+    coworkTransportPossible: false,
+    instructionsFingerprintKeyed: false,
+    personaOrderKeyed: false,
+    compactsClientSide: false,
+};
+
+function hostProfileFor(agentName: string | undefined | null): HostProfile {
+    const key = typeof agentName === "string" ? agentName.trim().toLowerCase() : "";
+    return { ...ANONYMOUS, identity: key };
+}
 import { CODE_MODE_OMNIBUS_TOOL_NAMES, mcpBiliToolName } from "../compress-tool.js";
 
 type LaneProtocol = "anthropic" | "openai" | "google" | "responses";
 
-// ① HostProfile registry lives in ../host-profiles.ts — an import-free leaf
-// so host-side agent bundles can read declared defaults without dragging
-// this module's server dependencies (preflight → kernel) across the proxy
-// boundary (#3482 review). Re-exported for consumers already on this path.
-export { hostProfileFor } from "../host-profiles.js";
-export type { HostProfile } from "../host-profiles.js";
 
 // ② WireObservation — facts read off THIS request body.
 interface WireObservation {
@@ -383,20 +402,3 @@ function systemOf(parsed: unknown): string | Array<Record<string, unknown>> | un
     return undefined;
 }
 
-/** #5418 gate — is the full-resend-watermark fastpath allowed to engage for
- * this request? The fastpath (src/server/fastpath.ts) lets plugin-lane turns
- * assert the re-sent prefix is unchanged via a server-measured count
- * watermark; any miss degrades byte-identically to the legacy full-parse
- * path. Title-gen sidecars are never stamped (fresh conversations),
- * incremental-turn requests already send deltas, and the breaker holds the
- * lane after repeated verified misses. Row-driven truth table:
- * tests/lane-decisions-matrix.test.ts (watermarkGateAllowed rows). */
-function watermarkGateAllowed(input: {
-    featureOn: boolean;
-    pluginMode: boolean;
-    titleGen: boolean;
-    incrementalTurn: boolean;
-    breakerArmed: boolean;
-}): boolean {
-    return input.featureOn && input.pluginMode && !input.titleGen && !input.incrementalTurn && !input.breakerArmed;
-}

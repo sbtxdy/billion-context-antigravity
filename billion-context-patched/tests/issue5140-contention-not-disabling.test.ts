@@ -72,12 +72,12 @@ function fix(): LegacySessionLike {
  *  sits on getBlocks (not getMessages) because the #5198 batched verifier
  *  only fetches messages for the tail seqs it needs — this fixture carries
  *  none, while getBlocks is the verify leg's unconditional first read-back. */
-type SyncLike = { getBlocks: (id: string, opts?: { limit: number; offset?: number }) => unknown[] };
+type SyncLike = { ingestSession: (...args: unknown[]) => unknown };
 function installFault(shadow: UnifiedShadow, message: string): () => void {
     const sync = (shadow as unknown as { sync: SyncLike }).sync;
-    const orig = sync.getBlocks;
-    sync.getBlocks = () => { throw new Error(message); };
-    return () => { sync.getBlocks = orig; };
+    const orig = sync.ingestSession;
+    sync.ingestSession = () => { throw new Error(message); };
+    return () => { sync.ingestSession = orig; };
 }
 
 const BUSY = "SQLITE_BUSY: database is busy";

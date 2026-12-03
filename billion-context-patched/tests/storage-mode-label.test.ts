@@ -68,11 +68,6 @@ test("storage mode label: env matrix matches the store's effective resolution", 
             assert.equal(storageStatusLabel(), "storage: full (unified-first reads, dual-write)", `BILI_STORAGE_UNIFIED=${v}`);
         });
     }
-    // encryption is a hard opt-out: the label must show the downgrade, never
-    // claim the mode the sidecar refused to open in
-    withEnv({ BILI_STORAGE_UNIFIED: "full", BILI_ENCRYPTION_KEY: "00".repeat(32) }, () => {
-        assert.equal(storageStatusLabel(), "storage: full requested — blocked by BILI_ENCRYPTION_KEY, running legacy-only");
-    });
     });
 });
 

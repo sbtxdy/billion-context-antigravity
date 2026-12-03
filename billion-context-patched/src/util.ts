@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { AnthropicRequestBody } from "acp-kernel/wire";
 
 // #920: stamped per request by the opencode thin plugin for LEGACY
@@ -45,10 +44,6 @@ export const MIN_ASSUMED_WINDOW_TOKENS = 1_000_000;
  * explicit `store:true` would miss the common case. Returns null when there is
  * nothing to warn about (absent / empty / non-string id).
  */
-export function strippedResponseIdWarning(prevId: unknown): string | null {
-    if (typeof prevId !== "string" || prevId.length === 0) return null;
-    return `responses previous_response_id=${prevId} stripped without rebuilding referenced history (#1954): bili replays input as full history, so a Responses native-chaining (delta) continuation loses prior turns upstream yet still returns 200. Send full input/output history, or set ACP_KEEP_RESPONSE_ID=1 to preserve the id.`;
-}
 
 /** True if a socket remote address is loopback. Covers the IPv4 127.0.0.0/8
  *  block and IPv6 ::1, including the IPv4-mapped ::ffff:127.x.x.x form Node
@@ -628,40 +623,6 @@ export function systemToUser<T extends { role: string }>(messages: T[], should?:
     );
 }
 
-// #5432: index of the first entry of the trailing run of role:"system" entries
-// (== length when nothing trails). Shared by every host path that mutates an
-// ALREADY assembled anthropic body: the kernel heal keeps a client's legal
-// trailing system run verbatim at array end, so any post-assembly user insert
-// must land BEFORE it or the request 400s ("role 'system' must precede an
-// 'assistant' message or end the array").
-export function trailingSystemRunStart(messages: readonly unknown[]): number {
-    let i = messages.length;
-    while (i > 0) {
-        const m = messages[i - 1];
-        if (!m || typeof m !== "object" || Array.isArray(m) || (m as Record<string, unknown>).role !== "system") break;
-        i--;
-    }
-    return i;
-}
-
-/** #719: Some OpenAI-compatible backends (DeepSeek) reject assistant messages
- * whose `content` is null — they require a string content (possibly "") or
- * tool_calls ("Invalid assistant message: content or tool_calls must be set").
- * coreToOpenai emits `content: null` for reasoning-only assistant turns (an
- * upstream stream truncated before any completion event leaves 0 text chars +
- * N reasoning chars; openaiToCore drops empty text, so both `content:""` and
- * `content:null` inputs rebuild as null). Force an empty string so the rebuilt
- * wire payload is always accepted; no-op when content is already a string or
- * an array of parts. Deterministic across turns → prefix-cache stable.
- */
-export function hardenOpenaiAssistantContent<T extends { role: string }>(messages: T[]): T[] {
-    return messages.map((m) => {
-        if (m.role !== "assistant") return m;
-        const c = (m as { content?: unknown }).content;
-        if (c === null || c === undefined) return { ...m, content: "" } as T;
-        return m;
-    });
-}
 
 // #1876: rebuild the outbound Anthropic `system` by APPENDING bili's added
 // text (the compress prompt) instead of merging it into one block. The kernel's
