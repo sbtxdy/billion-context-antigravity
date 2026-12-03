@@ -114,17 +114,26 @@ try {
     }
 } catch {}
 
-# 2. Wait up to $GracefulTimeoutMs (default 15s = 50 x 300ms > server 10s drain window) and SQLite lock release
-$waitSteps = [Math]::Max(1, [int][Math]::Ceiling($GracefulTimeoutMs / 300.0))
+# 2. Wait up to $GracefulTimeoutMs (default 15s > server 10s drain window) using wall-clock timing
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
-    for ($i = 0; $i -lt $waitSteps; $i++) {
+    $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
         $remaining = @(Get-BiliProxyPids)
         $portBusy = Test-PortListening -ListenPort $Port
         if ($remaining.Count -eq 0 -and -not $portBusy) {
             break
         }
-        Start-Sleep -Milliseconds 300
+        $leftMs = $GracefulTimeoutMs - [int]$drainWatch.ElapsedMilliseconds
+        if ($leftMs -le 0) {
+            break
+        }
+        if ($leftMs -lt 300) {
+            Start-Sleep -Milliseconds $leftMs
+        } else {
+            Start-Sleep -Milliseconds 300
+        }
     }
+    $drainWatch.Stop()
 }
 
 # 3. Force-stop any lingering target PIDs, then poll up to 2s to confirm exit and port release

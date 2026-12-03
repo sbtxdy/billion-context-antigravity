@@ -5,15 +5,15 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { estimateCoreMessages } from "../preflight.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
-import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
-import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
+import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
 import {
@@ -41,7 +41,7 @@ import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../k
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
-import { inspectContextOverflow, promptInputTotal, type WireProtocol } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, normalizeUpstreamOrigin, promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
@@ -239,6 +239,8 @@ export interface LoopCtx {
     reply?: HandoffReply;
     log: (msg: string) => void;
     proxyUrl?: string;
+    /** Optional image-token estimator matching relay's outboundContextEstimates for Round 2+ refreshes. */
+    imageTokensFor?: (body: string | Record<string, unknown>) => number;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked
      *  while default-direct mode ran this session's upstream directly. Names
      *  itself in re-request transport-failure logs like the outer forward does. */
@@ -573,6 +575,7 @@ export async function* runCompressLoop(
     // in client-stored history (incoming-history stripping removes it next turn,
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
+    let pendingLoopEstimateSnapshot: OutboundEstimateSnapshot | undefined;
 
     const fetchUpstream = async (body: Record<string, unknown>) => {
         // #1592-family seam forensics: remember the body actually sent so the
@@ -710,6 +713,38 @@ export async function* runCompressLoop(
                     fp: ctx.imageLearn.fp,
                 });
             }
+        }
+        // Refresh outbound context estimates for Round 2+ re-requests (e.g. post-compress
+        // folded payloads) so localInputEstimate / lastUsagePayloadUpper reflect the actual
+        // shrunk wire body instead of Round 1's pre-fold bound, preventing false reportClipped
+        // spikes on the next turn.
+        if (ctx.protocol) {
+            const estimateInput: string | Record<string, unknown> = wireShedRewrote ? noteBodyText : forensicsObj;
+            const overhead = estimateWireOverhead(ctx.protocol, estimateInput);
+            const imageTokens = ctx.imageTokensFor ? ctx.imageTokensFor(estimateInput) : 0;
+            const upperBound = estimateCoreMessagesUpper(coreMessages) + overhead + imageTokens;
+            const textOverhead = estimateCoreMessages(coreMessages) + overhead;
+            const targetModel = requestModel ?? (typeof ctx.session.metadata?.lastModel === "string" && ctx.session.metadata.lastModel !== "" ? ctx.session.metadata.lastModel : undefined);
+            const kFactor = currentCalibrationFactor(ctx.session.stats, targetModel);
+            const targetOrigin = normalizeUpstreamOrigin(requestOptions.url) ?? ctx.upstreamOrigin;
+            const scaledText = applyEstimateCalibration(textOverhead, kFactor, ctx.session.stats.calibratedEstimateOrigin, targetOrigin);
+            // Preserve the last valid "usage" snapshot across multi-attempt retries
+            // before a new usage report settles; refresh whenever usage has settled again.
+            if (!pendingLoopEstimateSnapshot || ctx.session.stats.contextTokensSource === "usage") {
+                pendingLoopEstimateSnapshot = snapshotOutboundContextEstimates(ctx.session);
+            }
+            noteOutboundContextEstimates(ctx.session, {
+                upperBound,
+                scaledText,
+                imageTokens,
+                calibrated: scaledText !== textOverhead,
+            });
+            noteCalibrationPair(ctx.session, {
+                estimate: textOverhead,
+                imageTokens,
+                origin: targetOrigin,
+                model: targetModel,
+            });
         }
         // N3 (PR #4725 round-3 review): the loop lane's own sends (compression
         // re-requests, round-2+ rebuilds) were invisible to the 429 governor —
@@ -1412,7 +1447,7 @@ export async function* runCompressLoop(
                 usage.cachedTokens !== undefined
             ) {
                 recordUsage(ctx, usage, round);
-            } else {
+            } else if (!signal?.aborted) {
                 diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
                 releaseNudgeHold(ctx.session);
             }
@@ -2085,6 +2120,9 @@ export async function* runCompressLoop(
             roundBody = newBody;
         }
     } finally {
+        if (signal?.aborted && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
+            markDirty(ctx.session);
+        }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.
         void currentUpstream.cancel().catch(() => {});

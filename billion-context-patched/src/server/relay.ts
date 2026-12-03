@@ -8,7 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
-import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { stampOutbound } from "../chain-checkpoint.js";
 import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } from "../compat-drop.js";
@@ -54,7 +54,7 @@ import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADER
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 function extractModelFromBody(body: string | Buffer): string | undefined {
     try {
@@ -813,6 +813,7 @@ async function forwardCaptured(
     // the rewriter loop below so fetch and loop stop together.
     const clientAbort = new AbortController();
     let clientDisconnected = false;
+    let preSendEstimateSnapshot: OutboundEstimateSnapshot | undefined;
     registerRequestAbort(res, clientAbort);
     if (clientAbort.signal.aborted) return;
     res.on("close", () => {
@@ -825,7 +826,12 @@ async function forwardCaptured(
             log("info", `[${prepared?.session.id ?? "passthrough"}] client disconnected mid-stream after ${ageMs}ms (${clientBytes} bytes written to client)`);
             clientDisconnected = true;
             clientAbort.abort();
-            if (prepared?.session) noteClientAbort(prepared.session);
+            if (prepared?.session) {
+                noteClientAbort(prepared.session);
+                if (restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
+                    markDirty(prepared.session);
+                }
+            }
         }
     });
     // #1891: seam forensics for the MAIN send path — every lane (streaming,
@@ -862,6 +868,7 @@ async function forwardCaptured(
         // usageAnchorCycleStale reads) is testable.
         const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
         const scaledText = applyEstimateCalibration(est.textOverhead, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamUrl));
+        preSendEstimateSnapshot = snapshotOutboundContextEstimates(prepared.session);
         noteOutboundContextEstimates(prepared.session, {
             upperBound: est.upperBound,
             scaledText,
@@ -1703,7 +1710,7 @@ async function forwardCaptured(
                 : baseLoopMessages;
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,

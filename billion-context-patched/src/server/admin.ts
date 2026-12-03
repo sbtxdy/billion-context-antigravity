@@ -524,7 +524,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/shutdown") {
         ctx.requestShutdown?.("rotation-requested (#3544)");
         log("info", `[admin] POST /__bili/shutdown — graceful shutdown requested`);
-        res.writeHead(202, { "content-type": "application/json" });
+        res.writeHead(202, { "content-type": "application/json", "connection": "close" });
         res.end(JSON.stringify({ ok: true }));
         return;
     }

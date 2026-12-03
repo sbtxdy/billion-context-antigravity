@@ -79,6 +79,8 @@ export function mergeCompress(
         maxContextLimit: pick("maxContextLimit"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
+        nudgeMinUsage: pick("nudgeMinUsage"),
+        nudgeIgnoredBackoff: pick("nudgeIgnoredBackoff"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
         requireUsageSampleForPressure: pick("requireUsageSampleForPressure"),
         maxEstimateHoldRounds: pick("maxEstimateHoldRounds"),
@@ -375,6 +377,12 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
     if (s.nudgeGrowthTokens !== undefined && s.nudgeGrowthTokens > 0) {
         nudge.growthFloor = s.nudgeGrowthTokens;
         nudge.growthCap = s.nudgeGrowthTokens;
+    }
+    if (s.nudgeMinUsage !== undefined) {
+        nudge.minRoutineUsagePct = parsePercent(s.nudgeMinUsage);
+    }
+    if (s.nudgeIgnoredBackoff !== undefined) {
+        nudge.ignoredGrowthBackoffMultiplier = s.nudgeIgnoredBackoff;
     }
     // Experimental fold-point carrier relocation (#view-transform-A): the env
     // tier wins over every file level per knob doctrine (#2030), resolved

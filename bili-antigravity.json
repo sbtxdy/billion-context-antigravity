@@ -77,8 +77,10 @@
       "compress": {
         "maxContextLimit": "40%",
         "emergencyThresholdPercent": "46%",
-        "nudgeGrowthTokens": 120000,
-        "tierNudgeTokens": { "t1": 150000 },
+        "nudgeMinUsage": "35%",
+        "nudgeIgnoredBackoff": 2,
+        "nudgeGrowthTokens": 180000,
+        "tierNudgeTokens": { "t1": 220000 },
         "priceProfile": { "w": 1, "r": 0.1, "q": 5 },
         "batchPrune": {
           "idleColdMinutes": 0,

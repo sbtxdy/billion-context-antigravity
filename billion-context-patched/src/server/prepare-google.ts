@@ -6,7 +6,7 @@ import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMess
 import type { ProxyOptions } from "../config.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
-import { currentCalibrationFactor } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
 import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -36,7 +36,7 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger } from "../batch-prune.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -200,7 +200,8 @@ export async function prepareGoogle(
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "google", parsed, opts, upstreamOrigin));
+        const inboundImageTokens = imageReserveFor(session, "google", parsed, opts, upstreamOrigin);
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = config.absorb;
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
@@ -319,7 +320,7 @@ export async function prepareGoogle(
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, Math.max(loopConfig.nudge.growthFloor, (turn.nudge.breakdown?.ignoredBackoff ?? 1) > 1 ? (turn.nudge.breakdown?.growthFloor ?? 0) : 0), loopConfig.nudge.maxContextLimitPct)),
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -396,7 +397,17 @@ export async function prepareGoogle(
                     }
                     : undefined,
                 modelContextLimit: config.modelContextLimit,
-                currentTokens: tokenCount,
+                currentTokens: (() => {
+                    if (tokenCountSource === "usage") return tokenCount;
+                    // Estimate-grade tokenCount may be a 2.5x-3.5x char-count upper bound
+                    // (or pre-fold inbound bound); size emergency-snip against the current
+                    // post-fold egress payload (k-hat calibrated when provenance matches)
+                    // so low-water sessions never trigger false emergency-snip / hardCliff.
+                    const textOverhead = estimateCoreMessages(egressMessages) + estimateWireOverhead("google", parsed);
+                    const kFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
+                    const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
+                    return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
+                })(),
                 currentTokensReflectsReplay: tokenCountSource === "usage",
             });
             egressMessages = bpRes.messages;
@@ -593,6 +604,20 @@ export async function prepareGoogle(
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
+        }
+        // If the kernel stamped lastNudgeShownTokens during processTurn but the
+        // host never delivered the nudge to the main model (suppressed/skipped
+        // or first-time model-decided veto), do not leave a stale pending-nudge
+        // stamp that would falsely trigger ignoredGrowthBackoffMultiplier.
+        if (turn.nudge?.shouldInject && nudgeOutcome !== "injected" && nudgeStampsBefore) {
+            if (nudgeOutcome === "vetoed") {
+                if (nudgeStampsBefore.shown === 0) {
+                    session.state.nudge.lastPerMessageNudgeTokens = tokenCount;
+                    restoreNudgeStamps(session, nudgeStampsBefore);
+                }
+            } else {
+                restoreNudgeStamps(session, nudgeStampsBefore);
+            }
         }
     } catch (err) {
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);

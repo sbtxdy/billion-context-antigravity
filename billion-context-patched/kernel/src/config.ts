@@ -97,6 +97,23 @@ export function validateConfig(config: Config): string[] {
   ) {
     errors.push("nudge.minPressureBenefitTokens must be finite and >= 0");
   }
+  if (
+    config.nudge.minRoutineUsagePct !== undefined &&
+    (!Number.isFinite(config.nudge.minRoutineUsagePct) ||
+      config.nudge.minRoutineUsagePct < 0 ||
+      config.nudge.minRoutineUsagePct > 1)
+  ) {
+    errors.push("nudge.minRoutineUsagePct must be finite and in [0, 1]");
+  }
+  if (
+    config.nudge.ignoredGrowthBackoffMultiplier !== undefined &&
+    (!Number.isFinite(config.nudge.ignoredGrowthBackoffMultiplier) ||
+      config.nudge.ignoredGrowthBackoffMultiplier < 1)
+  ) {
+    errors.push(
+      "nudge.ignoredGrowthBackoffMultiplier must be finite and >= 1",
+    );
+  }
   if (config.promotionThreshold < 1) {
     errors.push("promotionThreshold must be >= 1");
   }

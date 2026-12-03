@@ -518,6 +518,18 @@ export interface NudgeConfig {
    *  Default true; set false to restore estimate-driven pressure injection.
    *  Non-pressure tiers (growth/cadence arms) are unaffected either way. */
   requireUsageSampleForPressure?: boolean;
+  /** Minimum context usage fraction `[0, 1]` required before non-pressure
+   *  routine nudges (growth-band T1/T2/T3) may inject. Unset or `0` keeps
+   *  legacy behavior (routine nudges depend only on growth and pending mass).
+   *  Never gates the pressure band (`maxContextLimitPct` /
+   *  `emergencyThresholdPct`) or `emergencyTruncate`. */
+  minRoutineUsagePct?: number;
+  /** Backoff multiplier `>= 1` applied to the non-pressure routine growth
+   *  floor while a previous nudge has not been answered by compression
+   *  (`state.nudge.lastNudgeShownTokens > 0`). Unset or `<= 1` keeps legacy
+   *  behavior. Resets automatically when `applyCompression` clears
+   *  `lastNudgeShownTokens`; never gates the pressure band. */
+  ignoredGrowthBackoffMultiplier?: number;
   /** #5865 ruling (estimate-hold backstop): while that guard is on, a run of
    *  consecutive ESTIMATE-grade readings is only held for at most
    *  `maxEstimateHoldRounds` rounds; from the following round onward the

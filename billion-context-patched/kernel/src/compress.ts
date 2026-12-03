@@ -2360,6 +2360,24 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     config.nudge.minGrowthFloor,
     config.nudge.minGrowthRatio * nudgeGrowthTokens,
   );
+  const minRoutineUsagePct =
+    config.nudge.minRoutineUsagePct !== undefined &&
+    Number.isFinite(config.nudge.minRoutineUsagePct) &&
+    config.nudge.minRoutineUsagePct > 0
+      ? config.nudge.minRoutineUsagePct
+      : 0;
+  const routineUsageHeld =
+    !pressure && minRoutineUsagePct > 0 && usage < minRoutineUsagePct;
+  const ignoredBackoff =
+    !pressure &&
+    hasPendingNudge &&
+    config.nudge.ignoredGrowthBackoffMultiplier !== undefined &&
+    Number.isFinite(config.nudge.ignoredGrowthBackoffMultiplier) &&
+    config.nudge.ignoredGrowthBackoffMultiplier > 1
+      ? config.nudge.ignoredGrowthBackoffMultiplier
+      : 1;
+  const effectiveGrowthFloor =
+    ignoredBackoff > 1 ? Math.round(growthFloor * ignoredBackoff) : growthFloor;
 
   const growthSinceReference = tokenCount - growthReference;
 
@@ -2459,9 +2477,10 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     Math.max(t1Eff, t2Pen, t3Pen) >= 2 * tierThresholds[1] &&
     usage >= config.nudge.minContextLimitPct;
   const growthReady =
-    firstSightMassReady ||
-    backlogDrainReady ||
-    growthSinceReference + payableDebt >= growthFloor;
+    !routineUsageHeld &&
+    (firstSightMassReady ||
+      backlogDrainReady ||
+      growthSinceReference + payableDebt >= effectiveGrowthFloor);
   const t2Count = tiers[2]?.targetBlocks.length ?? 0;
   const t3Count = tiers[3]?.targetBlocks.length ?? 0;
 
@@ -2525,7 +2544,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     if (t1HarvestStall && t3Pen >= tierThresholds[3] && t3Pen > t2Pen) {
       const lastShown = state.nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
+        lastShown === 0 || tokenCount - lastShown >= effectiveGrowthFloor;
       if (cadenceMet) {
         injectedTier = 3;
         stallEscalated = true;
@@ -2539,7 +2558,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     ) {
       const lastShown = state.nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
+        lastShown === 0 || tokenCount - lastShown >= effectiveGrowthFloor;
       if (cadenceMet) {
         injectedTier = 2;
         stallEscalated = true;
@@ -2556,7 +2575,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     ) {
       const lastShown = state.nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
+        lastShown === 0 || tokenCount - lastShown >= effectiveGrowthFloor;
       if (cadenceMet) {
         injectedTier = 2;
         injectedReason = t2CountReady
@@ -2571,7 +2590,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     ) {
       const lastShown = state.nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
+        lastShown === 0 || tokenCount - lastShown >= effectiveGrowthFloor;
       if (cadenceMet) {
         injectedTier = 3;
         injectedReason = t3CountReady
@@ -2626,40 +2645,58 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         (t) =>
           ((tiers[t]?.pending ?? 0) >= tierThresholds[t] || countReady(t)) &&
           (state.nudge.lastShownByTier[t] ?? 0) > 0 &&
-          tokenCount - (state.nudge.lastShownByTier[t] ?? 0) < growthFloor,
+          tokenCount - (state.nudge.lastShownByTier[t] ?? 0) <
+            effectiveGrowthFloor,
       )
       .map((t) => `T${t} (cadence)`);
     const blockedHint =
       blocked.length > 0 ? `, blocked: ${blocked.join(", ")}` : "";
-    // Report the ACTUAL blocking condition, not a fixed template. A session
-    // can have plenty to compress (pending >= threshold) but still not
-    // inject because growth/floor/cadence isn't met — the old fixed
-    // "< threshold" string lied in that case.
-    // The floor below which NO tier can fire by mass; with all tiers unset
-    // this is exactly nudgeGrowthTokens (the T1 threshold is the minimum).
-    const minTierThreshold = Math.min(
-      tierThresholds[1],
-      tierThresholds[2],
-      tierThresholds[3],
-    );
-    const pendingShort = maxPending < minTierThreshold;
-    const growthShort = growthSinceReference < growthFloor;
-    const parts: string[] = [];
-    if (pendingShort)
-      parts.push(`max compressible ${maxPending} < threshold ${minTierThreshold}`);
-    if (growthShort)
-      parts.push(
-        absorbedDebt > 0 && !repeatAbsorbs
-          ? `growth ${growthSinceReference} + absorbed ${absorbedDebt} held (single abort, #5293) < floor ${growthFloor}`
-          : payableDebt > 0
-            ? `growth ${growthSinceReference} + absorbed ${absorbedDebt} across ${absorbCount} aborts < floor ${growthFloor}`
-            : `growth ${growthSinceReference} < floor ${growthFloor}`,
+    if (routineUsageHeld) {
+      const uRound = Math.round(usage * 100);
+      const mRound = Math.round(minRoutineUsagePct * 100);
+      const uText =
+        uRound === mRound ? `${(usage * 100).toFixed(1)}%` : `${uRound}%`;
+      const mText =
+        uRound === mRound
+          ? `${(minRoutineUsagePct * 100).toFixed(1)}%`
+          : `${mRound}%`;
+      reason = `usage ${uText} < minRoutineUsagePct ${mText} (routine nudge held)${readyHint}`;
+    } else {
+      // Report the ACTUAL blocking condition, not a fixed template. A session
+      // can have plenty to compress (pending >= threshold) but still not
+      // inject because growth/floor/cadence isn't met — the old fixed
+      // "< threshold" string lied in that case.
+      // The floor below which NO tier can fire by mass; with all tiers unset
+      // this is exactly nudgeGrowthTokens (the T1 threshold is the minimum).
+      const minTierThreshold = Math.min(
+        tierThresholds[1],
+        tierThresholds[2],
+        tierThresholds[3],
       );
-    if (parts.length === 0)
-      parts.push(
-        `max compressible ${maxPending}, growth ${growthSinceReference}`,
-      );
-    reason = `${parts.join("; ")}${readyHint}${blockedHint}`;
+      const pendingShort = maxPending < minTierThreshold;
+      const growthShort =
+        growthSinceReference + payableDebt < effectiveGrowthFloor;
+      const floorSuffix =
+        ignoredBackoff > 1 ? ` (backoff ${ignoredBackoff}x)` : "";
+      const parts: string[] = [];
+      if (pendingShort)
+        parts.push(
+          `max compressible ${maxPending} < threshold ${minTierThreshold}`,
+        );
+      if (growthShort)
+        parts.push(
+          absorbedDebt > 0 && !repeatAbsorbs
+            ? `growth ${growthSinceReference} + absorbed ${absorbedDebt} held (single abort, #5293) < floor ${effectiveGrowthFloor}${floorSuffix}`
+            : payableDebt > 0
+              ? `growth ${growthSinceReference} + absorbed ${absorbedDebt} across ${absorbCount} aborts < floor ${effectiveGrowthFloor}${floorSuffix}`
+              : `growth ${growthSinceReference} < floor ${effectiveGrowthFloor}${floorSuffix}`,
+        );
+      if (parts.length === 0)
+        parts.push(
+          `max compressible ${maxPending}, growth ${growthSinceReference}`,
+        );
+      reason = `${parts.join("; ")}${readyHint}${blockedHint}`;
+    }
   }
 
   const ctxBreakdown = computeContextBreakdown(
@@ -2685,7 +2722,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       growthReference,
       effectiveThreshold,
       nudgeGrowthTokens,
-      growthFloor,
+      growthFloor: effectiveGrowthFloor,
+      routineUsageHeld: routineUsageHeld ? 1 : 0,
+      ignoredBackoff,
       hasPendingNudge: hasPendingNudge ? 1 : 0,
       overLimit: overLimit ? 1 : 0,
       emergencyOverride: emergencyOverride ? 1 : 0,

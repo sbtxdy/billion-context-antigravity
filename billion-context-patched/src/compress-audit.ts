@@ -422,6 +422,8 @@ function normalizeExtractedPath(raw: string): string | null {
         const parts = norm.slice(3).split("/").filter(Boolean);
         norm = parts.length > 3 ? parts.slice(-3).join("/") : parts.join("/");
     }
+    // Reject ellipsis / multi-dot pseudo-segments (e.g. `.../ndocs/REPO_MAP.md`)
+    if (/(?:^|\/)\.{3,}(?:\/|$)/.test(norm)) return null;
     if (!norm.includes("/") || norm.length < 4 || norm.length > 180) return null;
     return norm;
 }
@@ -435,7 +437,7 @@ const FULL_URL_RE = /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]]+/gi;
  *    real Windows paths (`C:\node\app.ts`, `src\tests/app.ts`, `D:\\repo\\tests/app.ts`).
  *  - Mask full URLs (GitHub links, file:// URIs) after splitting escapes so URL segments
  *    aren't mistaken for local files and trailing `\npath` isn't swallowed.
- *  - Unescape JSON double-backslashes (`d:\\repo\\a.ts` -> `d:\repo\a.ts`) for path matching. */
+ *  - Unescape JSON double/multi-backslashes (`d:\\repo\\a.ts` -> `d:\repo\a.ts`) for path matching. */
 function sanitizeTextForPathScan(text: string): string {
     return text
         // 1. Standalone JSON escapes (\n, \r, \t not followed by a path-word character) and escaped quotes
@@ -444,14 +446,21 @@ function sanitizeTextForPathScan(text: string): string {
         // 2. Boundary escapes before paths (anchored at run start so strictly O(N), zero backtracking)
         .replace(/(?<!\\)(\\+)([nrt])/g, (match, _slashes: string, _ch: string, offset: number, str: string) => {
             // Preserve genuine directory separators after plain directory names (e.g. `src\tests/app.ts`,
-            // `D:\\repo\\tests/app.ts`), but split when the preceding token already contains `/` or a
-            // file extension (e.g. `server/a.mjs\nserver/b.mjs` or `https://.../a.ts\nserver/b.ts`).
+            // `D:\\repo\\tests/app.ts`), but split when the preceding token already contains `/`, ends
+            // in `.` (ellipsis `...\ndocs/...`), or has a file extension (`a.mjs\nserver/b.mjs`).
             if (offset > 0 && /[A-Za-z0-9_.-]/.test(str[offset - 1]!)) {
                 let start = offset - 1;
                 const floor = Math.max(0, offset - 64);
                 while (start > floor && !/[\s"'<>|()\[\]{},;]/.test(str[start - 1]!)) start--;
                 const prevToken = str.slice(start, offset);
-                if (!prevToken.includes("/") && !/\.[A-Za-z0-9]{1,8}$/.test(prevToken)) {
+                // Keep genuine Windows dot-relative segments (`.`, `..`, `src\..`) intact while
+                // still splitting ellipses (`...\ndocs/...`) and sentence periods (`done.\ntests/...`).
+                const isDotRelative =
+                    prevToken === "." ||
+                    prevToken === ".." ||
+                    prevToken.endsWith("\\.") ||
+                    prevToken.endsWith("\\..");
+                if (!prevToken.includes("/") && (!prevToken.endsWith(".") || isDotRelative) && !/\.[A-Za-z0-9]{1,8}$/.test(prevToken)) {
                     return match;
                 }
                 return " ";
@@ -470,8 +479,8 @@ function sanitizeTextForPathScan(text: string): string {
         })
         // 3. Mask complete URLs after escape splitting so `https://...\nserver/a.ts` keeps `server/a.ts`
         .replace(FULL_URL_RE, " ")
-        // 4. Collapse JSON-escaped double backslashes inside Windows paths
-        .replace(/\\\\(?=[A-Za-z0-9_@.-])/g, "\\");
+        // 4. Collapse JSON-escaped double/multi backslashes inside Windows paths
+        .replace(/\\{2,}(?=[A-Za-z0-9_@.-])/g, "\\");
 }
 
 function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
@@ -520,6 +529,120 @@ function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
         .filter(([, score]) => score >= minScore)
         .slice(0, MAX_TOP_PATHS)
         .map(([p]) => p);
+}
+
+const MAX_BRACE_GROUP_LEN = 512;
+const MAX_BRACE_ITEMS = 64;
+const MAX_BRACE_ITEM_LEN = 96;
+const MAX_BRACE_PREFIX_LEN = 128;
+const MAX_BRACE_SUFFIX_LEN = 64;
+const MAX_BRACE_EXPANDED_CHARS = 16_384;
+
+function isPathChar(ch: string): boolean {
+    const c = ch.charCodeAt(0);
+    return (
+        (c >= 97 && c <= 122) || // a-z
+        (c >= 48 && c <= 57) ||  // 0-9
+        c === 95 ||              // _
+        c === 64 ||              // @
+        c === 46 ||              // .
+        c === 47 ||              // /
+        c === 45                 // -
+    );
+}
+
+/** Strictly O(N), bounded single-level brace-path expansion for summary path matching.
+ *  Turns compact notations like `specs/code/{a,b}.md` or `crates/{x,y}/readme.md`
+ *  into space-separated concrete paths appended to the search haystack. Non-recursive
+ *  and capped per group and overall so adversarial inputs cannot amplify time or RAM. */
+function expandBracePathsForMatch(summaryLower: string): string {
+    let pos = 0;
+    let cachedClose = -1;
+    const expanded: string[] = [];
+    let expandedChars = 0;
+
+    while (pos < summaryLower.length && expandedChars < MAX_BRACE_EXPANDED_CHARS) {
+        const open = summaryLower.indexOf("{", pos);
+        if (open === -1) break;
+        if (cachedClose <= open) {
+            cachedClose = summaryLower.indexOf("}", open + 1);
+            if (cachedClose === -1) break;
+        }
+        const close = cachedClose;
+
+        // If any inner `{` exists before `close`, none of the earlier `{` can form a
+        // non-nested `{...}` with `close` — jump straight to the innermost `{` before
+        // `close`, keeping the whole scan strictly O(N) even on `{`.repeat(100_000) + `}`.
+        const lastInnerOpen = summaryLower.lastIndexOf("{", close - 1);
+        if (lastInnerOpen > open) {
+            pos = lastInnerOpen;
+            continue;
+        }
+
+        const innerLen = close - open - 1;
+        if (innerLen < 3 || innerLen > MAX_BRACE_GROUP_LEN) {
+            pos = close + 1;
+            continue;
+        }
+        const inner = summaryLower.slice(open + 1, close);
+        if (!inner.includes(",") || inner.includes("\n") || inner.includes("\r")) {
+            pos = close + 1;
+            continue;
+        }
+
+        let pStart = open;
+        const pFloor = Math.max(0, open - MAX_BRACE_PREFIX_LEN);
+        while (pStart > pFloor && isPathChar(summaryLower[pStart - 1]!)) pStart--;
+        const prefix = summaryLower.slice(pStart, open);
+
+        let sEnd = close + 1;
+        const sCeil = Math.min(summaryLower.length, close + 1 + MAX_BRACE_SUFFIX_LEN);
+        while (sEnd < sCeil && isPathChar(summaryLower[sEnd]!)) sEnd++;
+        const suffix = summaryLower.slice(close + 1, sEnd);
+
+        // Require at least one path anchor (`/` or `.`) on prefix or suffix so
+        // non-path brace lists in prose or code blocks are left untouched.
+        if (!prefix.includes("/") && !suffix.includes("/") && !prefix.includes(".") && !suffix.includes(".")) {
+            pos = close + 1;
+            continue;
+        }
+
+        const rawItems = inner.split(",");
+        if (rawItems.length < 2 || rawItems.length > MAX_BRACE_ITEMS) {
+            pos = close + 1;
+            continue;
+        }
+
+        let allValid = true;
+        const items: string[] = [];
+        for (const raw of rawItems) {
+            const item = raw.trim();
+            if (item.length === 0 || item.length > MAX_BRACE_ITEM_LEN) {
+                allValid = false;
+                break;
+            }
+            for (let k = 0; k < item.length; k++) {
+                if (!isPathChar(item[k]!)) {
+                    allValid = false;
+                    break;
+                }
+            }
+            if (!allValid) break;
+            items.push(item);
+        }
+
+        if (allValid) {
+            for (const item of items) {
+                const candidate = `${prefix}${item}${suffix}`;
+                if (expandedChars + candidate.length + 1 > MAX_BRACE_EXPANDED_CHARS) break;
+                expanded.push(candidate);
+                expandedChars += candidate.length + 1;
+            }
+        }
+        pos = close + 1;
+    }
+
+    return expanded.length > 0 ? `${summaryLower}\n${expanded.join(" ")}` : summaryLower;
 }
 
 function summaryMentionsPath(normalizedSummaryLower: string, filePath: string): boolean {
@@ -630,7 +753,7 @@ export function auditCompressedBlock(
 
     // 3. Key file-path anchor retention check
     const topPaths = extractTopSourcePaths(coveredMessages);
-    const normalizedSummaryLower = summary.replace(/\\/g, "/").toLowerCase();
+    const normalizedSummaryLower = expandBracePathsForMatch(summary.replace(/\\/g, "/").toLowerCase());
     const missingPaths: string[] = [];
     let retainedPaths = 0;
     for (const p of topPaths) {

@@ -254,6 +254,18 @@ export type CompressSettings = {
      *  adaptive band to a fixed step (sets both `nudge.growthFloor` and
      *  `nudge.growthCap`). */
     nudgeGrowthTokens?: number;
+    /** Minimum context usage fraction (`0..1` or `"0%".."100%"`) required
+     *  before non-pressure routine nudges (growth-band T1/T2/T3) may inject.
+     *  Explicit `0` or `"0%"` disables the floor (deepest level wins). Never
+     *  gates `maxContextLimit` (`OVER-LIMIT`) or `emergencyThresholdPercent`
+     *  (`EMERGENCY`). Maps to kernel `nudge.minRoutineUsagePct`. */
+    nudgeMinUsage?: number | string;
+    /** Backoff multiplier (`>= 1`) applied to the non-pressure routine growth
+     *  floor while a prior nudge remains unanswered (`lastNudgeShownTokens > 0`).
+     *  Explicit `1` disables backoff (deepest level wins). Resets automatically
+     *  on compression; never gates pressure-band nudges. Maps to kernel
+     *  `nudge.ignoredGrowthBackoffMultiplier`. */
+    nudgeIgnoredBackoff?: number;
     /** #3211: minimum reclaimable tokens a pressure-band nudge must have to
      *  fire (usage already ≥ `maxContextLimit`). Default when unset at every
      *  level: `max(5000, context limit × 1%)`. On routes whose decision meter
@@ -2630,7 +2642,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 // level down under "compress". Keep in sync with parseCompressSettings.
 const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
-    "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
+    "nudgeGrowthTokens", "nudgeMinUsage", "nudgeIgnoredBackoff", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens",
     "minCompressRange", "minCompressRangeChars",
@@ -3126,15 +3138,31 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
         const declaredProtocol = parseDeclaredWireProtocol(obj.protocol);
         if (declaredProtocol !== undefined) route.protocol = declaredProtocol;
-        if (obj.compress) route.compress = obj.compress;
+        if (obj.compress !== undefined) {
+            const parsedCompress = parseCompressSettings(obj.compress);
+            if (!parsedCompress) throw new Error("invalid compress settings");
+            route.compress = parsedCompress;
+        }
         const cacheKeepalive = parseCacheKeepaliveSettings(obj.cacheKeepalive);
         if (cacheKeepalive) route.cacheKeepalive = cacheKeepalive;
-        // Per-model keepalive blocks share the same strict parser (#1909
-        // stance) — validation only; well-formed entries pass through as-is.
-        for (const raw of Object.values(obj.models ?? {})) {
-            if (raw && typeof raw === "object" && !Array.isArray(raw) && Object.prototype.hasOwnProperty.call(raw, "cacheKeepalive")) {
-                parseCacheKeepaliveSettings(raw.cacheKeepalive);
+        // Per-model keepalive and compress blocks share the same strict parser
+        // (#1909 stance) — validate every entry loudly so invalid overrides on
+        // provider/model lanes cannot silently erase outer valid guards.
+        if (obj.models && typeof obj.models === "object" && !Array.isArray(obj.models)) {
+            let clonedModels: Record<string, ModelEntry> | undefined;
+            for (const [modelName, raw] of Object.entries(obj.models)) {
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+                if (Object.prototype.hasOwnProperty.call(raw, "cacheKeepalive")) {
+                    parseCacheKeepaliveSettings((raw as { cacheKeepalive?: unknown }).cacheKeepalive);
+                }
+                if (Object.prototype.hasOwnProperty.call(raw, "compress") && raw.compress !== undefined) {
+                    const parsedModelCompress = parseCompressSettings(raw.compress);
+                    if (!parsedModelCompress) throw new Error(`invalid compress settings on model "${modelName}"`);
+                    if (!clonedModels) clonedModels = { ...obj.models };
+                    clonedModels[modelName] = { ...raw, compress: parsedModelCompress };
+                }
             }
+            if (clonedModels) route.models = clonedModels;
         }
         const compat: ProviderRoute["compat"] = {};
         const compatDrops = parseCompatDropFields(obj.compat?.dropFields);
@@ -3320,6 +3348,21 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     }
     for (const key of ["nudgeGrowthTokens", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
         takeNumber(key);
+    }
+    if ("nudgeMinUsage" in obj) {
+        const v = obj.nudgeMinUsage;
+        if (!numberOrPercent(v)) {
+            ok = false;
+        } else {
+            const pct = typeof v === "number" ? v : Number(v.trim().slice(0, -1)) / 100;
+            if (!Number.isFinite(pct) || pct < 0 || pct > 1) ok = false;
+            else out.nudgeMinUsage = typeof v === "string" ? v.trim() : v;
+        }
+    }
+    if ("nudgeIgnoredBackoff" in obj) {
+        const v = obj.nudgeIgnoredBackoff;
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 1) ok = false;
+        else out.nudgeIgnoredBackoff = v;
     }
     // #3635: summary-length caps map onto kernel compress.{max,min}SummaryLength.
     // 0 is meaningful (unbounded cap / disabled floor), negative is not — so

@@ -2220,6 +2220,52 @@ export function settleOverflowCalibration(
  *  "estimate" is the cycle-freshness mark that only a real usage settle
  *  flips back to "usage" (settleUsageReport) — usageAnchorCycleStale
  *  (session.ts) reads exactly that flip. */
+export interface OutboundEstimateSnapshot {
+    localInputEstimate: number | undefined;
+    contextEstimateTokens: number | undefined;
+    contextEstimateCalibrated: boolean | undefined;
+    contextTokens: number;
+    contextTokensSource: Session["stats"]["contextTokensSource"];
+    lastLocalTextEstimate: number | undefined;
+    lastLocalTextEstimateOrigin: string | undefined;
+    inputTokensTotal: number;
+}
+
+export function snapshotOutboundContextEstimates(session: Session): OutboundEstimateSnapshot {
+    return {
+        localInputEstimate: session.stats.localInputEstimate,
+        contextEstimateTokens: session.stats.contextEstimateTokens,
+        contextEstimateCalibrated: session.stats.contextEstimateCalibrated,
+        contextTokens: session.stats.contextTokens,
+        contextTokensSource: session.stats.contextTokensSource,
+        lastLocalTextEstimate: session.stats.lastLocalTextEstimate,
+        lastLocalTextEstimateOrigin: session.stats.lastLocalTextEstimateOrigin,
+        inputTokensTotal: session.stats.inputTokens,
+    };
+}
+
+/** Restore the prior usage-grade context estimates when a client disconnects
+ *  mid-request before any usage report settles for the aborted send. Never-
+ *  reporting upstreams (#4383) are unaffected because their pre-send source is
+ *  already "estimate". */
+export function restoreOutboundContextEstimatesOnAbort(
+    session: Session,
+    snapshot: OutboundEstimateSnapshot | undefined,
+): boolean {
+    if (!snapshot) return false;
+    if (session.stats.contextTokensSource !== "estimate") return false;
+    if (snapshot.contextTokensSource !== "usage") return false;
+    if (session.stats.inputTokens !== snapshot.inputTokensTotal) return false;
+    session.stats.localInputEstimate = snapshot.localInputEstimate;
+    session.stats.contextEstimateTokens = snapshot.contextEstimateTokens;
+    session.stats.contextEstimateCalibrated = snapshot.contextEstimateCalibrated;
+    session.stats.contextTokens = snapshot.contextTokens;
+    session.stats.contextTokensSource = snapshot.contextTokensSource;
+    session.stats.lastLocalTextEstimate = snapshot.lastLocalTextEstimate;
+    session.stats.lastLocalTextEstimateOrigin = snapshot.lastLocalTextEstimateOrigin;
+    return true;
+}
+
 export function noteOutboundContextEstimates(
     session: Session,
     est: { upperBound: number; scaledText: number; imageTokens: number; calibrated: boolean },

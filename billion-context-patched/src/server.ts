@@ -665,12 +665,63 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const engine = await createEngineContext(opts);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
 
+    let shuttingDown = false;
+    const scheduleShutdownSocketClose = (socket: net.Socket, rec: ConnRecord, graceMs = 250): void => {
+        if (socket.destroyed) return;
+        socket.end();
+        const t = setTimeout(() => {
+            if (!socket.destroyed) {
+                rec.restartForced = true;
+                socket.destroy();
+            }
+        }, graceMs);
+        t.unref?.();
+    };
+
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-        armRequestWatchdog(req, res, log);
         const connRec = connRecords.get(req.socket);
+        if (shuttingDown) {
+            if (connRec) connRec.requests++;
+            if (!res.headersSent) {
+                res.writeHead(503, {
+                    "content-type": "application/json",
+                    "connection": "close",
+                    "retry-after": "1",
+                });
+                res.end(JSON.stringify({
+                    error: {
+                        type: "server_shutting_down",
+                        message: "proxy is shutting down — retry once the new instance is ready",
+                        retryable: true,
+                    },
+                }));
+            } else {
+                res.end();
+            }
+            if (connRec) {
+                res.once("finish", () => {
+                    connRec.lastResponseEndAt = Date.now();
+                    if (connRec.inFlight === 0) scheduleShutdownSocketClose(req.socket, connRec, 250);
+                });
+            }
+            return;
+        }
+        armRequestWatchdog(req, res, log);
         if (connRec) {
             connRec.requests++;
-            res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
+            connRec.inFlight++;
+            let reqDone = false;
+            const markReqDone = (finished: boolean): void => {
+                if (reqDone) return;
+                reqDone = true;
+                connRec.inFlight = Math.max(0, connRec.inFlight - 1);
+                if (finished) connRec.lastResponseEndAt = Date.now();
+                if (shuttingDown && connRec.inFlight === 0) {
+                    scheduleShutdownSocketClose(req.socket, connRec, 250);
+                }
+            };
+            res.once("finish", () => markReqDone(true));
+            res.once("close", () => markReqDone(false));
         }
         try {
             await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
@@ -764,6 +815,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         kind: "tls" | "tcp";
         openedAt: number;
         requests: number;
+        inFlight: number;
         lastResponseEndAt: number | null;
         errored: string | null;
         serverEndAt: number | null;
@@ -808,6 +860,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // reaper on idle sockets — empty queues, already clean).
     const installPostResponseLinger = (socket: net.Socket, rec: ConnRecord): void => {
         let armed = false;
+        let armedBudgetMs = 0;
         let backstopTimer: ReturnType<typeof setTimeout> | undefined;
         const origDestroy = socket.destroy.bind(socket);
         // Node's end() overloads don't compose under .call; flatten to one
@@ -828,7 +881,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             if (socket.destroyed) return;
             if (why === "backstop") {
                 rec.lingerBackstopAt = performance.now();
-                log("warn", `[conn#${rec.id}] ${rec.kind} linger backstop: no peer close signal ${knobPostResponseLingerMs()}ms after post-response close — destroying (peer may see RST/ECONNRESET)`);
+                log("warn", `[conn#${rec.id}] ${rec.kind} linger backstop: no peer close signal ${armedBudgetMs}ms after post-response close — destroying (peer may see RST/ECONNRESET)`);
             } else if (why === "peer-fin") {
                 log("debug", `[conn#${rec.id}] ${rec.kind} linger complete: peer close signal received — closing cleanly`);
             }
@@ -858,7 +911,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 return origDestroy();
             }
             armed = true;
-            log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
+            armedBudgetMs = shuttingDown ? Math.min(knobPostResponseLingerMs(), 250) : knobPostResponseLingerMs();
+            log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${armedBudgetMs}ms)`);
             // http leaves the socket paused between requests; without resume()
             // the peer's EOF would never reach us and every linger would run
             // out on the backstop. Draining also removes unread recv residual
@@ -866,7 +920,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             socket.resume();
             socket.once("end", () => finishLinger("peer-fin"));
             socket.once("error", () => finishLinger("error"));
-            backstopTimer = setTimeout(() => finishLinger("backstop"), knobPostResponseLingerMs());
+            backstopTimer = setTimeout(() => finishLinger("backstop"), armedBudgetMs);
             backstopTimer.unref?.();
             return socket;
         };
@@ -878,6 +932,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             kind: socket instanceof tls.TLSSocket ? "tls" : "tcp",
             openedAt: Date.now(),
             requests: 0,
+            inFlight: 0,
             lastResponseEndAt: null,
             errored: null,
             serverEndAt: null,
@@ -1587,7 +1642,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // Graceful shutdown: flush all dirty sessions to disk so a restart does
     // not lose recent compression state. SIGKILL/power loss cannot flush, but
     // debounced writes keep disk within ~500ms of in-memory state.
-    let shuttingDown = false;
     const finishShutdown = (): void => {
         void (async () => {
             // #5753: affinity now settles into sqlite — await its queued
@@ -1626,6 +1680,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         server.close(() => {
             finishDrain();
         });
+        // Close idle post-response HTTP keep-alive sockets immediately so pooled
+        // clients do not pin server.close() until external force-kill, while
+        // preserving active in-flight requests (inFlight > 0) and bare held
+        // sockets/tunnels that never completed a response (requests === 0, #3890).
+        for (const [socket, rec] of [...connRecords]) {
+            if (rec.inFlight > 0) continue;
+            if (rec.requests === 0 || rec.lastResponseEndAt === null) continue;
+            scheduleShutdownSocketClose(socket, rec, 150);
+        }
         // #4982: the listener just stopped accepting — withdraw the port
         // ownership claim NOW instead of at process exit. The drain can outlive
         // the release by minutes (keep-alive pins), and a stale claim let a

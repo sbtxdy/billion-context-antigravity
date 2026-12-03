@@ -470,6 +470,19 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
     // cycle) — this early-advertising arm must not re-arm against the same
     // bad reading. Hand-built decisions without the bit keep pre-fix semantics.
     if ((nudge.breakdown?.pressureDeferredNoSample ?? 0) === 1) return false;
+    // Routine guard & ignored-backoff mirrors: when the kernel intentionally
+    // held a non-pressure nudge below minRoutineUsagePct or inside the
+    // ignoredGrowthBackoffMultiplier window (usage still below
+    // maxContextLimitPct), early host escalation must not bypass it.
+    if ((nudge.breakdown?.routineUsageHeld ?? 0) === 1) return false;
+    if (
+        (nudge.breakdown?.ignoredBackoff ?? 1) > 1 &&
+        (nudge.breakdown?.overLimit ?? 0) !== 1 &&
+        (nudge.breakdown?.emergencyOverride ?? 0) !== 1 &&
+        (nudge.breakdown?.growth ?? 0) < (nudge.breakdown?.growthFloor ?? 0)
+    ) {
+        return false;
+    }
     if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || (r.chars ?? r.tokens * 4) >= minCompressRange)) return false;
     const b = nudge.breakdown;
     const minBenefit = b?.minPressureBenefit;
