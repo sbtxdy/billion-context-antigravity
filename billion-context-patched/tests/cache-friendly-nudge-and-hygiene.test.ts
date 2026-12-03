@@ -32,6 +32,7 @@ import { prefixAffinity } from "../src/prefix-affinity.ts";
 import { startServer } from "../src/server.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { isNonOverflowTransient5xx, shouldArmFailureShrink } from "../src/server/relay.ts";
+import { evaluateSelfHealRound, nudgeSuppressed } from "../src/session-self-heal.ts";
 import { _resetSessionsForTest, closeSessionStorage, createSession, flushAllSessions, getSession, initSessions } from "../src/session.ts";
 import { _resetUpstreamCircuitsForTest } from "../src/upstream-alerts.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -977,4 +978,148 @@ test("AC-4: shouldArmFailureShrink skips transient capacity 503/529 and low-wate
         shouldArmFailureShrink({ est: 68_103, status: 502, bodyText: "" }),
         { arm: true },
     );
+});
+
+test("AC-R2-5: self-heal resets idleStreak across healthy fold->idle(<35%) cycles, and suppress-nudge blocks routine nudges while allowing OVER-LIMIT/EMERGENCY nudges", async () => {
+    const core = createCore({});
+    const cfg = defaultConfig(1_048_576);
+    cfg.nudge.growthFloor = 2_000;
+    cfg.nudge.tierGrowthTokens = { t1: 2_000 };
+    cfg.nudge.minRoutineUsagePct = 0.35;
+    cfg.nudge.ignoredGrowthBackoffMultiplier = 1;
+    const baseOpts = loadOptions({});
+    const opts = {
+        ...baseOpts,
+        compress: { ...baseOpts.compress, injectTool: true, injectNudge: true },
+    };
+
+    // Part 1: 6 consecutive healthy cycles of "nudge injected -> folded this turn -> next turn usage<35% idle (nudgeActive=false)".
+    // Before AC-R2-5, the idle round consumed lastReductionKey without resetting idleStreak, falsely arming suppress-nudge on cycle 5.
+    const healthy = createSession("ac-r2-5-self-heal-healthy-cycles");
+    const healthyLogs: string[] = [];
+    for (let cycle = 1; cycle <= 6; cycle++) {
+        evaluateSelfHealRound(
+            healthy,
+            {
+                pluginHeaderPresent: false,
+                biliToolsDeclared: false,
+                nudgeActive: true,
+                biliToolUses: 0,
+                degradeAvailable: true,
+            },
+            (_lvl, msg) => healthyLogs.push(msg),
+        );
+        assert.equal(nudgeSuppressed(healthy), false, `cycle ${cycle} nudged round must not suppress healthy session`);
+
+        // Model obeyed the nudge and folded -> nextBlockId & lastCompress advance; next turn drops <35% (nudgeActive=false).
+        healthy.state.nextBlockId += 1;
+        healthy.lastCompress = { at: Date.now() + cycle * 1_000, shrinkRatio: 0.5, foldPoint: "m00001", blocks: 1, tokensCompressed: 60_000 };
+        evaluateSelfHealRound(
+            healthy,
+            {
+                pluginHeaderPresent: false,
+                biliToolsDeclared: false,
+                nudgeActive: false,
+                biliToolUses: 0,
+                degradeAvailable: true,
+            },
+            (_lvl, msg) => healthyLogs.push(msg),
+        );
+        assert.equal(nudgeSuppressed(healthy), false, `cycle ${cycle} post-fold idle round must reset idleStreak and never suppress`);
+    }
+    assert.equal(healthy.metadata.selfHeal, undefined, "6 healthy fold->idle cycles must leave selfHeal unarmed");
+    assert.equal(healthyLogs.length, 0, `expected zero self-heal warnings on healthy session, got: ${JSON.stringify(healthyLogs)}`);
+
+    // Part 2: 5 genuinely ignored nudged rounds arm suppress-nudge -> routine nudge suppressed, OVER-LIMIT/EMERGENCY still passes through!
+    const stuck = createSession("ac-r2-5-self-heal-emergency-bypass");
+    stuck.metadata.effectiveContextLimit = 1_048_576;
+    const stuckLogs: string[] = [];
+    for (let round = 1; round <= 5; round++) {
+        evaluateSelfHealRound(
+            stuck,
+            {
+                pluginHeaderPresent: false,
+                biliToolsDeclared: false,
+                nudgeActive: true,
+                biliToolUses: 0,
+                degradeAvailable: true,
+            },
+            (_lvl, msg) => stuckLogs.push(msg),
+        );
+    }
+    assert.equal(nudgeSuppressed(stuck), true, "5 consecutive ignored nudged rounds must arm suppress-nudge");
+    assert.ok(stuckLogs.some((m) => m.includes("nudge suppressed")), "self-heal must log suppression arm");
+
+    const contents = makeToolLoopContents(16, 8_000);
+    // Routine pressure (~40% usage, above 35% minRoutineUsagePct, well below emergency/maxContextLimitPct) -> MUST be suppressed!
+    stuck.state.nudge.baselineTokens = 200_000;
+    stuck.state.nudge.lastNudgeShownTokens = 200_000;
+    stuck.state.nudge.lastShownByTier = { 1: 200_000 };
+    stuck.stats.lastInputTokens = 420_000;
+    stuck.stats.lastInputTokensSource = "usage";
+    stuck.stats.lastUsageGradeTokens = 420_000;
+    stuck.stats.contextTokens = 420_000;
+    stuck.stats.contextTokensSource = "usage";
+
+    const prepRoutine = await prepareGoogle(
+        { contents, systemInstruction: { parts: [{ text: "sys" }] } },
+        opts,
+        core,
+        cfg,
+        defaultPrompts,
+        {},
+        () => {},
+        stuck,
+        false,
+        1_048_576,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        true,
+        "https://daily-cloudcode-pa.googleapis.com",
+        fakeReq(),
+    );
+    assert.notEqual(prepRoutine.nudgeOutcome, "injected", "routine nudge must stay suppressed while self-heal suppress-nudge is active");
+
+    // Emergency / OVER-LIMIT pressure (~92% usage, >= maxContextLimitPct / emergencyThresholdPct) -> MUST bypass suppression!
+    stuck.stats.lastInputTokens = 960_000;
+    stuck.stats.lastInputTokensSource = "usage";
+    stuck.stats.lastUsageGradeTokens = 960_000;
+    stuck.stats.contextTokens = 960_000;
+    stuck.stats.contextTokensSource = "usage";
+
+    const prepEmergency = await prepareGoogle(
+        { contents, systemInstruction: { parts: [{ text: "sys" }] } },
+        opts,
+        core,
+        cfg,
+        defaultPrompts,
+        {},
+        () => {},
+        stuck,
+        false,
+        1_048_576,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        true,
+        "https://daily-cloudcode-pa.googleapis.com",
+        fakeReq(),
+    );
+    assert.equal(nudgeSuppressed(stuck), true, "suppression flag stays armed until real compression lands");
+    assert.equal(prepEmergency.nudgeOutcome, "injected", "OVER-LIMIT / EMERGENCY nudge must bypass self-heal suppression");
+
+    // Once real compression lands, even an idle post-fold round lifts suppression cleanly.
+    stuck.state.nextBlockId += 1;
+    stuck.lastCompress = { at: Date.now() + 9_000, shrinkRatio: 0.6, foldPoint: "m00001", blocks: 1, tokensCompressed: 300_000 };
+    evaluateSelfHealRound(
+        stuck,
+        {
+            pluginHeaderPresent: false,
+            biliToolsDeclared: false,
+            nudgeActive: false,
+            biliToolUses: 0,
+            degradeAvailable: true,
+        },
+        () => {},
+    );
+    assert.equal(nudgeSuppressed(stuck), false, "evidence of compression must lift suppress-nudge even on an idle round");
 });

@@ -1253,6 +1253,29 @@ const reconcileLiveIdsNode: PipelineNode = {
 // no-op — it mints nothing, backfills nothing and never touches tsStamps,
 // keeping flag-off sessions byte-identical to pre-#4313 masters (the render
 // side gates independently in render-refs.ts).
+/** Host-synthesized outbound-only message id prefixes that never appear in
+ *  the client's resent applyView and must never consume mNNNNN ref slots or
+ *  timestamps (never skips `acp_summary_`, which anchors block boundaries). */
+const OUTBOUND_SYNTHETIC_ID_PREFIXES = [
+  RETRIEVED_ID_PREFIX,
+  "acp_latched_nudge_",
+  "acp_tail_",
+  "acp_imgnote_",
+  "acp_deferred_",
+  "acp_loop_",
+  "acp_turn_sep_",
+  "acp_truncation_retry_",
+  "acp_degenerate_retry_",
+  "acp_draft_tail_retry_",
+] as const;
+
+function isOutboundSyntheticMessageId(id: string): boolean {
+  for (const prefix of OUTBOUND_SYNTHETIC_ID_PREFIXES) {
+    if (id.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 function createStampTimestampsNode(enabled: boolean): PipelineNode {
   if (!enabled) return { name: "stamp-timestamps", run(io) { return io; } };
   return {
@@ -1276,7 +1299,7 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
     // #5608-B: the host arms this one-shot from a fresh-child-from-parent path.
     const suppressed = io.state.suppressMintingOnce === true;
     const messages = io.messages.map((m) => {
-      if (!m.id || m.id.startsWith(RETRIEVED_ID_PREFIX)) return m;
+      if (!m.id || isOutboundSyntheticMessageId(m.id)) return m;
       const stamped = stamps[m.id];
       if (stamped !== undefined) {
         if (m.ts === stamped) return m;
@@ -1373,8 +1396,8 @@ const assignRefsNode: PipelineNode = {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot.
-      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
+      // Host-synthesized outbound-only messages never consume a ref slot.
+      shouldSkip: (m) => isOutboundSyntheticMessageId(m.id),
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
     // carrier's <acp> tag render is DEFERRED to the next fold boundary —

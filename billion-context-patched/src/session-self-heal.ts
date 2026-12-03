@@ -182,18 +182,18 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
     }
 
     const pluginBound = typeof session.metadata["pluginAgent"] === "string";
-    // Streaks advance only on rounds that actually carried a nudge — an idle
-    // session (no traffic, side requests) must not accumulate zombie credit,
-    // and a reduction or an agent-side tool use always resets both streaks.
-    if (inputs.nudgeActive) {
+    // A reduction or agent-side bili tool use ALWAYS resets both streaks even
+    // when this round did not inject a nudge (e.g. healthy post-fold turn back
+    // under minRoutineUsagePct) — otherwise lastReductionKey consumes the signal
+    // while idleStreak lingers and falsely trips SELF_HEAL_WINDOW after 5 healthy
+    // compress cycles. Streaks still advance only on nudgeActive rounds.
+    if (reduction || inputs.biliToolUses > 0) {
+        st.zombieStreak = 0;
+        st.idleStreak = 0;
+    } else if (inputs.nudgeActive) {
         const zombieSignal = pluginBound && !inputs.pluginHeaderPresent && !inputs.biliToolsDeclared;
-        if (reduction || inputs.biliToolUses > 0) {
-            st.zombieStreak = 0;
-            st.idleStreak = 0;
-        } else {
-            st.idleStreak += 1;
-            st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
-        }
+        st.idleStreak += 1;
+        st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 
     if (selfHealOf(session) !== undefined) return;

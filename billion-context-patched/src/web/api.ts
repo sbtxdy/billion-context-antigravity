@@ -13,14 +13,13 @@ import {
     parseUpstreamProxyMode,
     passthroughState,
     rejectLegacyRoute,
+    RESTART_REQUIRED_CONFIG_KEYS,
     type UpstreamProxyMode,
 } from "../config.js";
 import { log } from "../logger.js";
 import { validateHttpProxy } from "../upstream-proxy.js";
 import { billingOverrides, parseBillingSettings, resolveBillingPrice, type BillingPrice } from "../billing.js";
 import { listObservedSessionModels } from "./sessions-data.js";
-
-const RESTART_REQUIRED_CONFIG_KEYS = ["host", "port", "upstream", "logFile", "log", "sessionHeader", "mitm", "storage"] as const;
 
 type ConfigShape = Record<string, unknown> & {
     providers?: Record<string, unknown>;
@@ -192,9 +191,10 @@ export async function handleConfigPut(
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
         const prev = readConfig();
-        const restartRequired = RESTART_REQUIRED_CONFIG_KEYS.some(
+        const restartKeys = RESTART_REQUIRED_CONFIG_KEYS.filter(
             (k) => JSON.stringify(prev[k]) !== JSON.stringify(next[k]),
         );
+        const restartRequired = restartKeys.length > 0;
         try {
             atomicWriteConfig(next);
             onChanged?.({ restartRequired });
@@ -202,7 +202,7 @@ export async function handleConfigPut(
             return sendError(res, 500, `failed to apply config: ${String(error)}`);
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true } : {}) }, null, 2));
+        res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true, restartKeys } : {}) }, null, 2));
         return;
     }
 

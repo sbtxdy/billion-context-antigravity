@@ -398,8 +398,13 @@ export const WEB_CLIENT = `(function () {
     async function putCfg(btn, payload) {
         busy(btn, true);
         try {
-            await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
-            toast(t("cfg.saved"), "ok");
+            const res = await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+            if (res && res.restartRequired) {
+                const keys = Array.isArray(res.restartKeys) && res.restartKeys.length > 0 ? "（" + res.restartKeys.join("、") + "）" : "";
+                toast("配置已保存，修改项" + keys + "需重启代理后生效", "ok");
+            } else {
+                toast(t("cfg.saved"), "ok");
+            }
             loadConfig();
             return true;
         } catch (e) {
@@ -597,8 +602,13 @@ export const WEB_CLIENT = `(function () {
     function refreshDirtyFlag() {
         const el = $("cfg-file-edit");
         const dirty = Boolean(el && cfgSavedSnap !== null && canonCfgText(el.value) !== canonCfgText(cfgSavedSnap));
-        ["card-quick", "card-file"].forEach((id) => { const c = $(id); if (c) c.style.borderColor = dirty ? "#bf8700" : ""; });
-        document.querySelectorAll(".cfg-dirty-note").forEach((n) => { n.hidden = !dirty; });
+        ["card-quick", "card-file"].forEach((id) => {
+            const c = $(id);
+            if (!c) return;
+            c.style.borderColor = dirty ? "#bf8700" : "";
+            const n = c.querySelector(".cfg-dirty-note");
+            if (n) n.hidden = !dirty;
+        });
         refreshRelayWarn();
     }
     // #3816: the admin-relay warning rides every editor change and the initial
@@ -3688,44 +3698,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(md).then(done, fallback);
             else fallback();
         });
-        // #1426 web UI: "?" info marks (e.g. hit-rate miss split) - click opens a floating note
-        let qtipEl = null;
-        let qtipFor = null;
-        const hideQTip = () => { if (qtipEl) { qtipEl.remove(); qtipEl = null; qtipFor = null; } };
-        const showQTip = (el) => {
-            hideQTip();
-            const text = el.getAttribute("data-qtip") || "";
-            if (!text) return;
-            qtipEl = document.createElement("div");
-            qtipEl.className = "qtip";
-            qtipEl.textContent = text;
-            document.body.appendChild(qtipEl);
-            const r = el.getBoundingClientRect();
-            const w = qtipEl.offsetWidth;
-            const h = qtipEl.offsetHeight;
-            let left = r.right - 8;
-            if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 8);
-            let top = r.bottom + 6;
-            if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
-            qtipEl.style.left = left + "px";
-            qtipEl.style.top = top + "px";
-            qtipFor = el;
-        };
-        document.addEventListener("click", (ev) => {
-            const target = ev.target;
-            if (!target || !target.closest) return;
-            const q = target.closest(".qmark");
-            if (q) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                if (qtipFor === q) hideQTip();
-                else showQTip(q);
-                return;
-            }
-            hideQTip();
-        });
-        document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideQTip(); });
-        window.addEventListener("hashchange", hideQTip);
         if (dlBtn) dlBtn.addEventListener("click", () => {
             const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
             const a = document.createElement("a");
@@ -3819,7 +3791,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     function renderPricing() {
         const host = $("pricing-fields");
         if (!host) return;
-        if (!pricingModels.length) { host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>"; return; }
+        const note = host.parentElement ? host.parentElement.querySelector(".cfg-dirty-note") : null;
+        if (!pricingModels.length) {
+            host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>";
+            if (note) note.hidden = true;
+            return;
+        }
         host.innerHTML = pricingModels.map((m) =>
             '<div class="price-row" data-model="' + escapeHtml(m.model) + '" style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border,#e1e4e8)">'
             + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="mono small">' + escapeHtml(m.model) + "</span>" + priceBadge(m)
@@ -3830,7 +3807,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             + priceInput(m, "cacheRead", t("cfg.pricing_cacheread"))
             + priceInput(m, "cacheWrite", t("cfg.pricing_cachewrite"))
             + "</div></div>").join("");
-        const note = host.parentElement ? host.parentElement.querySelector(".cfg-dirty-note") : null;
         if (note) note.hidden = true;
     }
     async function loadPricing() {
@@ -4727,6 +4703,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const model = row.getAttribute("data-model") || "";
             pricingModels = pricingModels.filter((m) => m.model !== model);
             renderPricing();
+            const note = pf.parentElement && pf.parentElement.querySelector(".cfg-dirty-note");
+            if (note) note.hidden = false;
         });
         if (pf) pf.addEventListener("input", () => {
             const note = pf.parentElement.querySelector(".cfg-dirty-note");
@@ -4811,6 +4789,44 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
             else fallback();
         });
+        // #1426 / AC-R2-6: "?" info marks (overview + session details) — single global delegated handler
+        let qtipEl = null;
+        let qtipFor = null;
+        const hideQTip = () => { if (qtipEl) { qtipEl.remove(); qtipEl = null; qtipFor = null; } };
+        const showQTip = (el) => {
+            hideQTip();
+            const text = el.getAttribute("data-qtip") || "";
+            if (!text) return;
+            qtipEl = document.createElement("div");
+            qtipEl.className = "qtip";
+            qtipEl.textContent = text;
+            document.body.appendChild(qtipEl);
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, right: 0, bottom: 0 };
+            const w = qtipEl.offsetWidth || 0;
+            const h = qtipEl.offsetHeight || 0;
+            let left = r.right - 8;
+            if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 8);
+            let top = r.bottom + 6;
+            if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+            qtipEl.style.left = left + "px";
+            qtipEl.style.top = top + "px";
+            qtipFor = el;
+        };
+        document.addEventListener("click", (ev) => {
+            const target = ev.target;
+            if (!target || !target.closest) return;
+            const q = target.closest(".qmark");
+            if (q) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (qtipFor === q) hideQTip();
+                else showQTip(q);
+                return;
+            }
+            hideQTip();
+        });
+        document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideQTip(); });
+        window.addEventListener("hashchange", hideQTip);
     }
 
     // #4173: keep the in-pane tree panorama live while a session detail is open.

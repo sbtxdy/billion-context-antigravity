@@ -5,7 +5,8 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
+import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
+import { base64ImageCost } from "../image-tokens.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -259,6 +260,7 @@ export async function prepareGoogle(
         // already-redacted bytes while rawInboundMessages remains the judgeBaseline.
         const resolvedCfg = config as ResolvedKernelConfig;
         const newlyCleanedIds = new Set<string>();
+        let ingestCleanDirty = false;
         if (!isTitleGen && resolvedCfg.ingestClean?.enabled === true) {
             const prevLedger = normalizeIngestCleanLedger(session.metadata.ingestClean);
             const prevSeenCount = prevLedger.seenIds.length;
@@ -284,7 +286,9 @@ export async function prepareGoogle(
                 cleanRes.ledger.seenIds.length !== prevSeenCount ||
                 Object.keys(cleanRes.ledger.cleanedById).length !== prevCleanedKeys.size
             ) {
-                markDirty(session);
+                // Defer markDirty until after snapshotMessages so yieldToEventLoop()
+                // cannot flush the previous turn's folded lastMessages into SQLite.
+                ingestCleanDirty = true;
             }
             if (cleanRes.cleanedCount > 0) {
                 const redactNote = (cleanRes.redactedCount ?? 0) > 0 ? `, redacted ${cleanRes.redactedCount} secret(s)` : "";
@@ -330,7 +334,7 @@ export async function prepareGoogle(
             }
             if (prunedCcrDupes > 0) {
                 session.metadata.ingestClean = ledger;
-                markDirty(session);
+                ingestCleanDirty = true;
             }
         }
         // On subsequent turns, messages pruned from cleanedById above arrive raw
@@ -384,6 +388,7 @@ export async function prepareGoogle(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
+        if (ingestCleanDirty) markDirty(session);
         snapFlush = await SessionStore.flushOrSkip(session);
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -428,14 +433,24 @@ export async function prepareGoogle(
             if (t) session.meta.title = t;
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && !nudgeSuppressed(session) && !compressBreakerArmed(session);
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
+        const emergencyEscalation = !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
+        const isEmergencyPressureNudge =
+            !!turn.nudge && (
+                turn.nudge.breakdown?.overLimit === 1 ||
+                turn.nudge.breakdown?.emergencyOverride === 1 ||
+                turn.nudge.contextUsage >= loopConfig.nudge.maxContextLimitPct ||
+                turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct ||
+                emergencyEscalation
+            );
+        const suppressionBypassed = !nudgeSuppressed(session) || isEmergencyPressureNudge;
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && suppressionBypassed && !compressBreakerArmed(session);
+        const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session),
+            suppressionBypassed,
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
@@ -473,6 +488,8 @@ export async function prepareGoogle(
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
+            const imageBilling = imageBillingFor(opts, upstreamOrigin);
+            const imageCap = imageTokenCapFor(opts, upstreamOrigin);
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
@@ -510,6 +527,7 @@ export async function prepareGoogle(
                     return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
                 })(),
                 currentTokensReflectsReplay: tokenCountSource === "usage" || postRebuildAnchor === true,
+                estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (hasPendingFoldPrune) {
                 session.stats.pendingFoldPrune = false;

@@ -12,13 +12,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import http from "node:http";
 import type { CoreMessage } from "acp-kernel";
 import { assignRefs, createCore, createInitialState, defaultConfig, emptyRefMap } from "acp-kernel";
-import type { Session } from "../src/session.ts";
+import { dropSessionForGc, type Session } from "../src/session.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
+import { startServer } from "../src/server.ts";
+import { applyCompressSettings } from "../src/compress-settings.ts";
+import type { ProxyOptions } from "../src/config.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
 const SUMMARY = "summary ".repeat(20);
 
@@ -176,4 +183,167 @@ test("buildVisibilityMarker: acp_retrieve uses distinct 📄 icon, cleans header
     const counts = stripRawStage(googleBody, "google");
     assert.equal(counts.markerLines, 1, "📄 [ACP] marker line stripped on Google resend");
     assert.equal(googleBody.contents[1]!.parts[0]!.text, "\nreal answer");
+});
+
+test("AC-R2-5: streaming Google v1internal intercepts custom compress.ccr.toolName ('ccr_read'), emits 📄 [ACP], and completes Round 2 without leaking functionCall", async () => {
+    const convId = "88888888-1029-4000-8000-000000001029";
+    const model = "gemini-4-argon-high";
+    const secretNeedle = "CUSTOM_CCR_READ_ORIGINAL_LINE_42";
+    const hugeOutput = `${secretNeedle}\n` + "verbose command output line 0123456789\n".repeat(120);
+    const upstreamBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+
+    const sseFrame = (resp: Record<string, unknown>) =>
+        `data: ${JSON.stringify({ response: resp, traceId: "trace-ccr-custom", metadata: {} })}\n\n`;
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            upstreamBodies.push(parsed);
+            callNum += 1;
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (callNum === 1) {
+                const inner = parsed.request as { contents?: Array<{ parts?: Array<{ functionResponse?: { response?: { output?: string } } }> }> };
+                const placeholder = inner.contents?.[2]?.parts?.[0]?.functionResponse?.response?.output ?? "";
+                const ref = /#(m\d+)/.exec(placeholder)?.[1] ?? "m00003";
+                res.write(sseFrame({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: { id: "call_custom_ccr_1", name: "ccr_read", args: { ref } },
+                                thoughtSignature: "sig_custom_ccr",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 1500, cachedContentTokenCount: 1000, candidatesTokenCount: 25 },
+                }));
+            } else if (callNum === 2) {
+                res.write(sseFrame({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "Custom ccr_read retrieval succeeded." }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 2400, cachedContentTokenCount: 1500, candidatesTokenCount: 20 },
+                }));
+            } else {
+                // Turn 2: parallel real read_file + custom ccr_read -> only read_file should reach client SSE
+                const inner = parsed.request as { contents?: Array<{ parts?: Array<{ functionResponse?: { response?: { output?: string } } }> }> };
+                const placeholder = inner.contents?.[2]?.parts?.[0]?.functionResponse?.response?.output ?? "";
+                const ref = /#(m\d+)/.exec(placeholder)?.[1] ?? "m00003";
+                res.write(sseFrame({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [
+                                { functionCall: { id: "call_custom_ccr_par", name: "ccr_read", args: { ref } }, thoughtSignature: "sig_par_ccr" },
+                                { functionCall: { id: "call_real_read", name: "read_file", args: { Path: "src/index.ts" } } },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 2500, cachedContentTokenCount: 1500, candidatesTokenCount: 30 },
+                }));
+            }
+            res.end();
+        });
+    });
+
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upPort = (upstream.address() as { port: number }).port;
+
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const ccrCfg = { enabled: true, minToolTokens: 500, toolName: "ccr_read", previewMode: "structured" as const };
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: { [`http://127.0.0.1:${upPort}`]: { models: { [model]: { context: 200_000 } } } },
+        modelContextLimit: 200_000,
+        kernelConfig: applyCompressSettings(defaultConfig(200_000), 200_000, { ccr: ccrCfg }),
+        compress: { injectTool: true, injectNudge: false, ccr: ccrCfg },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    if (!proxy.listening) await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const payload = {
+        project: "aicode-consumers",
+        requestId: `agent/${convId}`,
+        model,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request: {
+            contents: [
+                { role: "user", parts: [{ text: "run diagnostics" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_run", name: "run_command", args: { CommandLine: "npm run check" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_run", name: "run_command", response: { output: hugeOutput } } }] },
+                { role: "model", parts: [{ text: "stored." }] },
+                { role: "user", parts: [{ text: "read the original output" }] },
+            ],
+            systemInstruction: {
+                parts: [{ text: `<user_information>\nConversation ID: ${convId}\n</user_information>` }],
+            },
+            tools: [{ functionDeclarations: [{ name: "run_command", description: "run" }, { name: "read_file", description: "read" }] }],
+            generationConfig: { maxOutputTokens: 4096 },
+            sessionId: -3750763034362895579,
+        },
+    };
+
+    try {
+        const r1 = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upPort}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        assert.equal(r1.status, 200);
+        const sseText = await r1.text();
+        assert.equal(upstreamBodies.length, 2, "custom ccr_read call must be handled in-loop (Round 1 + Round 2)");
+        assert.equal(sseText.includes('"functionCall"'), false, "custom ccr_read functionCall must NOT leak into client SSE");
+        assert.equal(sseText.includes("call_custom_ccr_1"), false, "custom ccr_read call id must NOT leak into client SSE");
+        assert.ok(sseText.includes("📄 [ACP]"), `client SSE must include 📄 [ACP] visibility marker, got: ${sseText}`);
+        assert.equal(sseText.includes("❌ [ACP]"), false, "successful custom ccr_read must not emit ❌ marker");
+        assert.ok(sseText.includes("Custom ccr_read retrieval succeeded."), "Round 2 final prose must reach client");
+
+        const r2InnerJson = JSON.stringify((upstreamBodies[1]!.request as Record<string, unknown>).contents);
+        assert.ok(r2InnerJson.includes(secretNeedle), "Round 2 must carry the retrieved original payload for ccr_read");
+
+        // Turn 2: parallel real read_file + custom ccr_read -> client receives read_file (with promoted signature), never ccr_read.
+        const r2 = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upPort}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        assert.equal(r2.status, 200);
+        const ssePar = await r2.text();
+        assert.ok(ssePar.includes('"read_file"'), "parallel real tool call must reach client SSE");
+        assert.ok(ssePar.includes("sig_par_ccr"), "stripped custom ccr_read leading thoughtSignature must promote onto surviving real tool call");
+        assert.equal(ssePar.includes('"ccr_read"'), false, "parallel custom ccr_read functionCall must be stripped from client SSE");
+    } finally {
+        proxy.closeAllConnections?.();
+        upstream.closeAllConnections?.();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        dropSessionForGc(convId);
+    }
 });

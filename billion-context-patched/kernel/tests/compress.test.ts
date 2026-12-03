@@ -1448,3 +1448,90 @@ test("gate error names the covering block when anchors stay consumed", () => {
     /retry with startId\/endId set to active block IDs/,
   );
 });
+
+test("AC-R2-3: host outbound synthetic acp_* messages skip mNNNNN assignment and never zero out screenRecommendedUnits against applyView", () => {
+  const core = createCore();
+  const state = createInitialState();
+  const pad = "context payload line for compression eligibility ".repeat(24);
+  const applyView: CoreMessage[] = [
+    msg("u1", `turn 1 user ${pad}`, "user"),
+    msg("a1", `turn 1 assistant ${pad}`, "assistant"),
+    msg("u2", `turn 2 user ${pad}`, "user"),
+    msg("a2", `turn 2 assistant ${pad}`, "assistant"),
+    msg("u3", `turn 3 user ${pad}`, "user"),
+    msg("a3", `turn 3 assistant ${pad}`, "assistant"),
+  ];
+  const syntheticIds = [
+    "acp_retrieved_m00001",
+    "acp_latched_nudge_0",
+    "acp_tail_ret_0",
+    "acp_imgnote_u2",
+    "acp_deferred_call_1",
+    "acp_loop_r1_asst",
+    "acp_turn_sep_0",
+    "acp_truncation_retry_r1",
+    "acp_degenerate_retry_r1",
+    "acp_draft_tail_retry_r1",
+  ];
+  const messages: CoreMessage[] = [
+    ...applyView,
+    ...syntheticIds.map((id, i) =>
+      msg(id, `synthetic outbound artifact ${i}`, i % 2 === 0 ? "user" : "assistant"),
+    ),
+  ];
+
+  const turn = core.processTurn({
+    messages,
+    applyView,
+    state,
+    config: config({
+      preserveRecentMessages: 0,
+      preserveRecentTokens: 0,
+      compress: { minCompressRange: 500, maxSummaryLength: 0, minSummaryLength: 0 },
+      nudge: {
+        ...config().nudge,
+        growthFloor: 100,
+        minGrowthFloor: 100,
+      },
+    }),
+    tokenCount: 50_000,
+    renderTags: "none",
+  });
+
+  // 1. None of the host outbound synthetic prefixes consume mNNNNN ref slots.
+  for (const id of syntheticIds) {
+    assert.equal(
+      turn.state.messageRefs.byRaw[id],
+      undefined,
+      `synthetic outbound message ${id} must not consume a ref slot`,
+    );
+  }
+  assert.deepEqual(
+    applyView.map((m) => turn.state.messageRefs.byRaw[m.id]),
+    ["m00001", "m00002", "m00003", "m00004", "m00005", "m00006"],
+    "real messages keep dense contiguous refs without synthetic gaps",
+  );
+
+  // 2. screenRecommendedUnits keeps valid ranges alive when applyView lacks synthetic messages.
+  assert.ok(turn.nudge, "nudge decision produced");
+  assert.ok(
+    turn.nudge.compressibleRanges.length > 0,
+    `valid compressible ranges must not be zeroed by trailing outbound synthetics: ${JSON.stringify(turn.nudge)}`,
+  );
+  assert.equal(turn.nudge.compressibleRanges[0]!.startRef, "m00001");
+  assert.equal(turn.nudge.compressibleRanges.at(-1)!.endRef, "m00006");
+
+  // 3. acp_summary_* is NEVER treated as an outbound synthetic (must remain assignable/anchorable).
+  const withSummary = core.processTurn({
+    messages: [...applyView, msg("acp_summary_b1", "summary block", "assistant")],
+    applyView: [...applyView, msg("acp_summary_b1", "summary block", "assistant")],
+    state: createInitialState(),
+    config: config(),
+    tokenCount: 10_000,
+    renderTags: "none",
+  });
+  assert.ok(
+    withSummary.state.messageRefs.byRaw["acp_summary_b1"] !== undefined,
+    "acp_summary_* must never be skipped by outbound synthetic filter",
+  );
+});

@@ -1125,3 +1125,137 @@ test("AC-H6: compress-audit compound dates, dotted Windows directories, and mult
     assert.ok(elapsed < 50, `combinatorial brace cap must keep scan fast (<50ms), took ${elapsed.toFixed(1)}ms`);
     assert.equal(bombReport.metrics.retainedPaths, bombReport.metrics.sourcePaths);
 });
+
+test("AC-R2-4 ingestClean Antigravity tool exclusion matrix preserves code/CRLF/repeated lines while still cleaning run_command and redacting secrets", () => {
+    const repeatedCode =
+        "const row = 0;\r\n".repeat(40) +
+        "\r\n\r\n\r\n\r\n" +
+        "export const padding = '" +
+        "x".repeat(1200) +
+        "';\r\n";
+
+    const excludedTools = [
+        "mcp_agyrs_agyrs_apply_edits",
+        "mcp_agyrs_agyrs_batch_search",
+        "mcp_fs_read_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "grep_search",
+        "find_by_name",
+    ];
+
+    // 1. All Antigravity code/edit/search tools and single-underscore MCP tools preserve CRLF + repeated lines verbatim
+    for (const toolName of excludedTools) {
+        const msg: BiliMessage = {
+            id: `m_excl_${toolName}`,
+            role: "tool",
+            contentType: "tool-result",
+            toolName,
+            text: repeatedCode,
+            rawGoogleParts: [
+                {
+                    functionResponse: {
+                        id: `call_${toolName}`,
+                        name: toolName,
+                        response: { output: repeatedCode },
+                    },
+                },
+            ],
+        };
+        const res = applyLiveZoneIngestClean([msg], {
+            config: { enabled: true, redactSecrets: true },
+            ledger: createIngestCleanLedger(),
+        });
+        assert.equal(res.cleanedCount, 0, `${toolName}: code/CRLF/repeated lines must NOT be rewritten by ingestClean`);
+        assert.equal(res.messages[0]?.text, repeatedCode, `${toolName}: text must stay byte-identical`);
+    }
+
+    // 2. Command execution tools (run_command, bash, mcp_agyrs_agyrs_exec) still clean ANSI/CRLF/repeated lines normally
+    for (const cmdTool of ["run_command", "bash", "mcp_agyrs_agyrs_exec"]) {
+        const noisy =
+            "\x1b[32mCompiling...\x1b[0m\r\n" +
+            "progress 10%\rprogress 50%\rprogress 100%\r\n" +
+            "waiting for worker...\r\n".repeat(30) +
+            "done " +
+            "ok ".repeat(400);
+        const cmdMsg: BiliMessage = {
+            id: `m_cmd_${cmdTool}`,
+            role: "tool",
+            contentType: "tool-result",
+            toolName: cmdTool,
+            text: noisy,
+            rawGoogleParts: [
+                {
+                    functionResponse: {
+                        id: `call_${cmdTool}`,
+                        name: cmdTool,
+                        response: { output: noisy },
+                    },
+                },
+            ],
+        };
+        const res = applyLiveZoneIngestClean([cmdMsg], {
+            config: { enabled: true, redactSecrets: true },
+            ledger: createIngestCleanLedger(),
+        });
+        assert.equal(res.cleanedCount, 1, `${cmdTool}: command output noise must still be cleaned`);
+        assert.ok(res.messages[0]!.text!.includes("... [repeated 29 more times]"), `${cmdTool}: repeated lines folded`);
+        assert.ok(!res.messages[0]!.text!.includes("\x1b["), `${cmdTool}: ANSI stripped`);
+    }
+
+    // 3. Excluded Antigravity tools MUST still redact secrets when redactSecrets=true while preserving CRLF/repeated lines
+    const fakeAws = "AKIA" + "IOSFODNN7EXAMPLE";
+    const secretCode = `const key = "${fakeAws}";\r\n` + repeatedCode;
+    for (const toolName of ["mcp_agyrs_agyrs_apply_edits", "mcp_agyrs_agyrs_batch_search", "replace_file_content", "grep_search"]) {
+        const msg: BiliMessage = {
+            id: `m_sec_${toolName}`,
+            role: "tool",
+            contentType: "tool-result",
+            toolName,
+            text: secretCode,
+            rawGoogleParts: [
+                {
+                    functionResponse: {
+                        id: `call_sec_${toolName}`,
+                        name: toolName,
+                        response: { output: secretCode },
+                    },
+                },
+            ],
+        };
+        const res = applyLiveZoneIngestClean([msg], {
+            config: { enabled: true, redactSecrets: true },
+            ledger: createIngestCleanLedger(),
+        });
+        assert.equal(res.cleanedCount, 1, `${toolName}: must still trigger redaction`);
+        assert.equal(res.redactedCount, 1, `${toolName}: must count redacted secret`);
+        assert.ok(!res.messages[0]!.text!.includes("IOSFODNN7EXAMPLE"), `${toolName}: raw secret must be scrubbed`);
+        assert.ok(res.messages[0]!.text!.includes("[REDACTED:aws_access_key:…MPLE]"), `${toolName}: redaction placeholder emitted`);
+        assert.ok(res.messages[0]!.text!.includes("const row = 0;\r\nconst row = 0;\r\n"), `${toolName}: CRLF and repeated code lines must remain intact during secret redaction`);
+    }
+});
+
+test("AC-R2-4 groundRelativeDates protects bare http(s)/ftp/file URLs while grounding surrounding EN/ZH relative dates", () => {
+    const input = [
+        "Checked https://ci.example.com/today/build and http://example.com/yesterday?q=1 yesterday.",
+        "Also reviewed file:///d:/today/log.txt and ftp://files.example.com/tomorrow/drop.tar.gz today.",
+        "Markdown link [build](https://ci.example.com/today/build) failed yesterday; 查看 https://ci.example.com/today/build，昨天修好了。",
+    ].join("\n");
+
+    const res = groundRelativeDates(input, "2026-12-02");
+    assert.equal(res.changed, true);
+    // All bare URLs remain strictly intact (no date annotation injected inside URLs)
+    assert.ok(res.text.includes("https://ci.example.com/today/build and"), `https URL corrupted: ${res.text}`);
+    assert.ok(res.text.includes("http://example.com/yesterday?q=1 yesterday (2026-12-01)."), `http URL or trailing yesterday wrong: ${res.text}`);
+    assert.ok(res.text.includes("file:///d:/today/log.txt and"), `file URL corrupted: ${res.text}`);
+    assert.ok(res.text.includes("ftp://files.example.com/tomorrow/drop.tar.gz today (2026-12-02)."), `ftp URL or trailing today wrong: ${res.text}`);
+    assert.ok(res.text.includes("[build](https://ci.example.com/today/build) failed yesterday (2026-12-01);"), `markdown URL corrupted: ${res.text}`);
+    assert.ok(res.text.includes("查看 https://ci.example.com/today/build，昨天 (2026-12-01)修好了。"), `CJK-punctuated URL or trailing 昨天 wrong: ${res.text}`);
+
+    // Strictly idempotent on second pass
+    const again = groundRelativeDates(res.text, "2026-12-02");
+    assert.equal(again.changed, false);
+    assert.equal(again.groundedCount, 0);
+    assert.equal(again.text, res.text);
+});

@@ -3,7 +3,8 @@ import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRang
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, liveCompressionRanges } from "./acp-status.js";
 import { prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf } from "./session.js";
+import { withoutOutboundSynthetics } from "./turn-separator.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { ONE_CALL_HINT } from "acp-kernel";
@@ -698,9 +699,10 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         let nudge: NudgeDecision | undefined;
         try {
             const turn = ctx.core.processTurn({
-                // #5139: same view-class fix as liveCompressionRanges — outbound-only
-                // markers must not endpoint ranges screened against the apply view.
-                messages: withoutTurnSeparators(ctx.messages),
+                // #5139 / AC-R2-3: same view-class fix as liveCompressionRanges —
+                // outbound-only synthetic messages must not split or endpoint
+                // ranges screened against the apply view.
+                messages: withoutOutboundSynthetics(ctx.messages),
                 state: ctx.session.state,
                 config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
                 tokenCount: statusInputBaseline(ctx.session),

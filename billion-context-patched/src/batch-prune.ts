@@ -23,6 +23,7 @@ import {
     type TokenCountFn,
 } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
+import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
 
 export interface BatchPruneConfig {
     enabled: boolean;
@@ -506,7 +507,10 @@ function b64DecodedBytes(b64: string): number {
 }
 
 function defaultEstimateImageTokens(info: ImageTokenEstimateInfo): number {
-    return Math.max(1024, Math.ceil(info.base64.length / 4));
+    if (decodeImageDims(info.base64)) {
+        return base64ImageCost(info.base64, "pixels");
+    }
+    return Math.min(16_384, Math.max(1024, Math.ceil(info.base64.length / 4)));
 }
 
 function extractGoogleInlineImage(
@@ -965,17 +969,130 @@ function extractLineRange(args: PlainRecord): LineRange {
     return { start, end, byteOffset, label };
 }
 
-function rangeSubsumes(newer: LineRange, older: LineRange): boolean {
+interface ReadResultCoverage {
+    shownStart?: number;
+    shownEnd?: number;
+    totalLines?: number;
+    hasTruncationNotice: boolean;
+}
+
+const READ_COVERAGE_RE = /(?:Showing\s+|Partial\s+read\s*\(\s*)?lines?\s+(\d+)\s*(?:-|–|to)\s*(\d+)(?:\s+of\s+(\d+))?/i;
+const READ_TRUNCATION_META_RE =
+    /^\s*truncated\b|\bpartial\s+read\b|\btruncated\s+at\b|\b(?:output|file|content|read)\s+(?:was\s+)?truncated\b|[\[(….]\s*truncated\b|\bbyteoffset\s*=|\bbyte_offset\s*=|does\s+not\s+show\s+the\s+entire\s+file|more\s+lines?\s+(?:omitted|not\s+shown|remaining)/i;
+
+function parseReadResultCoverage(rawText: string | undefined): ReadResultCoverage {
+    if (typeof rawText !== "string" || rawText.length === 0) {
+        return { hasTruncationNotice: false };
+    }
+    let text = rawText;
+    let hasTruncationNotice = false;
+    const trimmedStart = rawText.trimStart();
+    if (trimmedStart.startsWith("{")) {
+        const obj = tryParseJsonObject(trimmedStart);
+        if (obj) {
+            if (obj.truncated === true || obj.isTruncated === true || obj.partial === true) {
+                hasTruncationNotice = true;
+            }
+            for (const key of ["output", "content", "result", "text"] as const) {
+                if (typeof obj[key] === "string") {
+                    text = obj[key] as string;
+                    break;
+                }
+            }
+        }
+    }
+
+    const head = text.slice(0, 600);
+    const tail = text.length > 600 ? text.slice(-400) : "";
+    const metaLines: string[] = [];
+    for (const line of head.split(/\r?\n/).slice(0, 4)) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0) continue;
+        if (/^\d+\s*[:|\t]/.test(trimmed)) break;
+        metaLines.push(trimmed);
+    }
+    if (tail) {
+        for (const line of tail.split(/\r?\n/).slice(-3)) {
+            const trimmed = line.trim();
+            if (trimmed.length === 0) continue;
+            if (/^\d+\s*[:|\t]/.test(trimmed)) continue;
+            metaLines.push(trimmed);
+        }
+    }
+
+    let shownStart: number | undefined;
+    let shownEnd: number | undefined;
+    let totalLines: number | undefined;
+
+    for (const line of metaLines) {
+        if (shownStart === undefined) {
+            const m = READ_COVERAGE_RE.exec(line);
+            if (m) {
+                const s = Number.parseInt(m[1]!, 10);
+                const e = Number.parseInt(m[2]!, 10);
+                const t = m[3] !== undefined ? Number.parseInt(m[3]!, 10) : undefined;
+                if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
+                    shownStart = s;
+                    shownEnd = e;
+                    if (t !== undefined && Number.isFinite(t) && t >= 0) {
+                        totalLines = t;
+                    }
+                }
+            }
+        }
+        if (READ_TRUNCATION_META_RE.test(line)) {
+            hasTruncationNotice = true;
+        }
+    }
+
+    return { shownStart, shownEnd, totalLines, hasTruncationNotice };
+}
+
+function rangeSubsumes(newer: LineRange, older: LineRange, newerText?: string): boolean {
     // Different ByteOffset pages cover disjoint byte slices of a large file and
     // must never supersede one another (e.g. read_file L1-L800 + ByteOffset=46080).
     if ((newer.byteOffset ?? 0) !== (older.byteOffset ?? 0)) {
         return false;
     }
-    const newStart = newer.start ?? 0;
-    const newEnd = newer.end ?? Number.POSITIVE_INFINITY;
-    const oldStart = older.start ?? 0;
-    const oldEnd = older.end ?? Number.POSITIVE_INFINITY;
-    return newStart <= oldStart && newEnd >= oldEnd;
+    // Identical open-ended reads at the same ByteOffset (e.g. two bare read_file({ Path })
+    // calls) supersede one another.
+    if (newer.end === null && older.end === null && newer.start === older.start) {
+        return true;
+    }
+
+    const cov = parseReadResultCoverage(newerText);
+    if (cov.hasTruncationNotice) {
+        return false;
+    }
+
+    // When `newer` omitted EndLine, read tools may silently cap at 800 lines or 46KB.
+    // Never supersede an older explicit range unless `newer`'s result header proves
+    // complete untruncated coverage of `[oldStart, oldEnd]`.
+    if (newer.end === null) {
+        if (cov.shownStart === undefined || cov.shownEnd === undefined || cov.totalLines === undefined) {
+            return false;
+        }
+        if (cov.shownEnd < cov.totalLines) {
+            return false;
+        }
+        const oldStart = older.start ?? 1;
+        if (cov.shownStart > oldStart) {
+            return false;
+        }
+        if (older.end !== null && cov.shownEnd < older.end) {
+            return false;
+        }
+        return true;
+    }
+
+    if (older.end === null) {
+        return false;
+    }
+
+    const newStart = cov.shownStart !== undefined ? Math.max(newer.start ?? 1, cov.shownStart) : (newer.start ?? 1);
+    const newEnd = cov.shownEnd !== undefined ? Math.min(newer.end, cov.shownEnd) : newer.end;
+    const oldStart = older.start ?? 1;
+    return newStart <= oldStart && newEnd >= older.end;
 }
 
 function buildDedupReadStub(displayPath: string, rangeLabel: string, chars: number): string {
@@ -1225,7 +1342,7 @@ function scanBatchPruneCandidates(
 
                 let superseded = false;
                 for (let j = i + 1; j < list.length; j++) {
-                    if (rangeSubsumes(list[j]!.range, older.range)) {
+                    if (rangeSubsumes(list[j]!.range, older.range, list[j]!.result.text)) {
                         superseded = true;
                         break;
                     }

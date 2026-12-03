@@ -60,7 +60,7 @@ type V1Opts = {
     requestType?: string;
     model?: string;
     tools?: boolean;
-    contents?: { role: string; parts: { text: string }[] }[];
+    contents?: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
     maxOutputTokens?: number;
     requestId?: string;
     // Where the continuation token rides: envelope meta, inner root, or
@@ -842,5 +842,184 @@ test("AC-H1: v1internal continuation leg after Leg 1 in-loop compress rebuilds L
         assert.equal(leg2R2Json.includes("FOLDED_ORIGINAL_NEEDLE_6963_H1"), false, "Leg 2 Round 2 must NOT resurrect folded originals from stale pre-fold processedMessages");
     } finally {
         proxy.close(); upstream.close();
+    }
+});
+
+test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy-tool round rebuilds from refolded view", async () => {
+    const convRefold = "7a1d8f40-6963-4000-8000-000000000011";
+    const mainCalls: Call[] = [];
+    let preflightSummaryCalls = 0;
+    let mainIdx = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const parsed = JSON.parse(raw) as { request?: { contents?: unknown[] } };
+            const isPreflightSummary = (parsed.request?.contents?.length ?? 0) === 1;
+            if (isPreflightSummary) {
+                preflightSummaryCalls += 1;
+                res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{ text: "REFOLDED_PREFLIGHT_SUMMARY_6963: Diagnostics completed on module beta; bulky early output folded into a concise durable block summary." }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 30, totalTokenCount: 430 },
+                })));
+                res.end();
+                return;
+            }
+            mainCalls.push({ path: req.url ?? "", raw });
+            mainIdx += 1;
+            if (mainIdx === 1) {
+                // Call 1 (initial Leg 1): reject with context overflow 400 stating real window 7000 -> triggers same-request overflowRefold!
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                    error: {
+                        code: 400,
+                        message: "The input token count (8500) exceeds the maximum number of tokens allowed (7000).",
+                        status: "INVALID_ARGUMENT",
+                    },
+                }));
+                return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (mainIdx === 2) {
+                // Call 2 (same-request overflowRefold retry): upstream accepts refolded body and cuts off at MAX_TOKENS
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "partial leg 1 after overflowRefold" }] },
+                        finishReason: "MAX_TOKENS",
+                    }],
+                    usageMetadata: { promptTokenCount: 1600, candidatesTokenCount: 40, totalTokenCount: 1640 },
+                })));
+                res.end();
+                return;
+            }
+            if (mainIdx === 3) {
+                // Call 3 (Leg 2 Round 1 with continuationToken): model invokes proxy tool acp_status
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{ functionCall: { id: "call_refold_status", name: "acp_status", args: {} } }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 1650, candidatesTokenCount: 20, totalTokenCount: 1670 },
+                })));
+                res.end();
+                return;
+            }
+            // Call 4 (Leg 2 Round 2): final answer after acp_status
+            res.write(sse(envelope({
+                candidates: [{
+                    index: 0,
+                    content: { role: "model", parts: [{ text: "leg2-after-overflow-refold-ok" }] },
+                    finishReason: "STOP",
+                }],
+                usageMetadata: { promptTokenCount: 1750, candidatesTokenCount: 25, totalTokenCount: 1775 },
+            })));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(
+        upstreamPort,
+        {
+            preserveRecentMessages: 2,
+            preserveRecentTokens: 200,
+            ccr: { enabled: false },
+        },
+        {
+            preserveRecentMessages: 2,
+            preserveRecentTokens: 200,
+        },
+    );
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    // Early plain-text turns (~12K chars total, strictly before preserveRecentMessages=2)
+    // so initial send under declared 10_000 fits verbatim, while overflowRefold(7000) must
+    // run preflight summarization (cannot be short-circuited by tool-result truncation)
+    // and replace those turns with REFOLDED_PREFLIGHT_SUMMARY_6963 in refolded.prepared.
+    const earlyTextBlock = "OVERFLOW_REFOLD_DROPPED_MIDDLE_NEEDLE_6963 ".repeat(75); // ~3.2K chars per turn
+    const convContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+        { role: "user", parts: [{ text: "Anchor prompt: diagnose module beta." }] },
+        { role: "model", parts: [{ text: `Analysis part 1:\n${earlyTextBlock}` }] },
+        { role: "user", parts: [{ text: `Follow-up trace 2:\n${earlyTextBlock}` }] },
+        { role: "model", parts: [{ text: `Analysis part 2:\n${earlyTextBlock}` }] },
+        { role: "user", parts: [{ text: `Follow-up trace 3:\n${earlyTextBlock}` }] },
+        { role: "model", parts: [{ text: "Step 2 verified, checking step 3." }] },
+        { role: "user", parts: [{ text: "Proceed to step 3." }] },
+        { role: "model", parts: [{ text: "Step 3 verified, reviewing." }] },
+        { role: "user", parts: [{ text: "Continue with the fix." }] },
+    ];
+
+    try {
+        // Leg 1: initial send 400s -> same-request overflowRefold folds early range -> upstream 200 MAX_TOKENS
+        const leg1 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convRefold, tools: true, contents: convContents, requestId: `agent/${convRefold}/1` }),
+        );
+        assert.equal(leg1.status, 200, `Leg 1 must recover via same-request overflowRefold, got HTTP ${leg1.status}: ${leg1.text.slice(0, 300)}`);
+        assert.ok(preflightSummaryCalls >= 1, "overflowRefold must invoke preflight summarization");
+        assert.equal(mainCalls.length, 2, "Leg 1 must make initial attempt (400) + overflowRefold retry (200 MAX_TOKENS)");
+
+        const call1Inner = (JSON.parse(mainCalls[0]!.raw) as Record<string, unknown>).request as Record<string, unknown>;
+        const call2Inner = (JSON.parse(mainCalls[1]!.raw) as Record<string, unknown>).request as Record<string, unknown>;
+        const call1Str = JSON.stringify(call1Inner.contents);
+        const call2Str = JSON.stringify(call2Inner.contents);
+        const countNeedle = (haystack: string): number => haystack.split("OVERFLOW_REFOLD_DROPPED_MIDDLE_NEEDLE_6963").length - 1;
+        const call1Count = countNeedle(call1Str);
+        const call2Count = countNeedle(call2Str);
+        assert.ok(call1Count > 0, "initial Leg 1 carried un-folded early turns");
+        assert.ok(call2Str.includes("REFOLDED_PREFLIGHT_SUMMARY_6963"), "overflowRefold retry must carry folded summary");
+        assert.ok(call2Count < call1Count, `overflowRefold retry must drop folded original turns (${call2Count} < ${call1Count})`);
+
+        // Leg 2: continuation leg with token -> Round 1 invokes acp_status -> Round 2 MUST rebuild from refolded.prepared!
+        const leg2 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({
+                convId: convRefold,
+                tools: true,
+                contents: convContents,
+                maxOutputTokens: 8192,
+                requestId: `agent/${convRefold}/2`,
+                token: { location: "generationConfig", value: "tok-refold-6963" },
+            }),
+        );
+        assert.equal(leg2.status, 200);
+        assert.equal(mainCalls.length, 4, "Leg 1 (400 + refold retry) + Leg 2 (R1 acp_status + R2 final)");
+        assert.ok(leg2.text.includes("leg2-after-overflow-refold-ok"), "Leg 2 Round 2 final output must reach client");
+        assert.equal(leg2.text.includes("call_refold_status"), false, "proxy tool call must not leak to client");
+
+        const call3Inner = (JSON.parse(mainCalls[2]!.raw) as Record<string, unknown>).request as Record<string, unknown>;
+        assert.deepEqual(normalizeInner(call3Inner), normalizeInner(call2Inner), "Leg 2 Round 1 must replay refolded Leg 1 inner byte-identical");
+
+        const envCall4 = JSON.parse(mainCalls[3]!.raw) as Record<string, unknown>;
+        const call4Inner = envCall4.request as Record<string, unknown>;
+        assert.equal((call4Inner.generationConfig as Record<string, unknown>)?.continuationToken, undefined, "continuationToken stripped on Leg 2 Round 2");
+        const call4Str = JSON.stringify(call4Inner.contents);
+        const call4Count = countNeedle(call4Str);
+        assert.ok(call4Str.includes("acp_status"), "Leg 2 Round 2 must include acp_status tool result");
+        assert.ok(call4Str.includes("REFOLDED_PREFLIGHT_SUMMARY_6963"), "Leg 2 Round 2 must rebuild from refolded.prepared carrying folded summary");
+        assert.equal(call4Count, call2Count, `Leg 2 Round 2 must preserve refolded view without resurrecting pre-refold turns (call1=${call1Count}, call2=${call2Count}, call4=${call4Count})`);
+    } finally {
+        proxy.close();
+        upstream.close();
     }
 });

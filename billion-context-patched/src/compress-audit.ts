@@ -188,13 +188,15 @@ interface TextSegment {
     isCode: boolean;
 }
 
-/** Split text into non-code and fenced/inline code spans so code literals are never altered. */
+/** Split text into prose and protected spans (fenced/inline code and bare URLs)
+ *  so code literals and links are never altered by relative date grounding. */
 function splitCodeSegments(input: string): TextSegment[] {
     const segments: TextSegment[] = [];
-    const codeRe = /```[\s\S]*?```|`[^`\n]+`/g;
+    const protectedRe =
+        /```[\s\S]*?```|`[^`\n]+`|\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]，。；：！？（）【】《》、\u201c\u201d\u2018\u2019「」『』]+/gi;
     let cursor = 0;
     let match: RegExpExecArray | null;
-    while ((match = codeRe.exec(input)) !== null) {
+    while ((match = protectedRe.exec(input)) !== null) {
         if (match.index > cursor) {
             segments.push({ text: input.slice(cursor, match.index), isCode: false });
         }

@@ -1685,3 +1685,282 @@ test("dashboard overview renders cleanly against real renderPage() DOM IDs (no m
         rmrf(root);
     }
 });
+
+test("AC-R2-6: .qmark tooltip works on overview #/ and does not leak document click listeners across session detail switches", async () => {
+    interface QTipMockEl {
+        tagName: string;
+        innerHTML: string;
+        textContent: string;
+        value: string;
+        hidden: boolean;
+        style: Record<string, string>;
+        dataset: Record<string, string>;
+        className: string;
+        title: string;
+        offsetWidth: number;
+        offsetHeight: number;
+        children: QTipMockEl[];
+        parentElement: QTipMockEl | null;
+        disabled: boolean;
+        attrs: Map<string, string>;
+        classList: { add(): void; remove(): void; contains(): boolean; toggle(): void };
+        addEventListener(type: string, fn: (ev?: unknown) => void): void;
+        removeEventListener(): void;
+        appendChild(child: QTipMockEl): QTipMockEl;
+        remove(): void;
+        focus(): void;
+        blur(): void;
+        select(): void;
+        click(): void;
+        getAttribute(name: string): string | null;
+        setAttribute(name: string, v: string): void;
+        querySelector(): null;
+        querySelectorAll(): never[];
+        closest(sel: string): QTipMockEl | null;
+        getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number };
+        getContext(): null;
+    }
+
+    const makeEl = (tag: string, className = ""): QTipMockEl => {
+        const el: QTipMockEl = {
+            tagName: tag.toUpperCase(),
+            innerHTML: "",
+            textContent: "",
+            value: "",
+            hidden: false,
+            style: {},
+            dataset: {},
+            className,
+            title: "",
+            offsetWidth: 160,
+            offsetHeight: 32,
+            children: [],
+            parentElement: null,
+            disabled: false,
+            attrs: new Map<string, string>(),
+            classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
+            addEventListener() {},
+            removeEventListener() {},
+            appendChild(child: QTipMockEl) {
+                child.parentElement = el;
+                el.children.push(child);
+                return child;
+            },
+            remove() {
+                if (!el.parentElement) return;
+                const idx = el.parentElement.children.indexOf(el);
+                if (idx >= 0) el.parentElement.children.splice(idx, 1);
+                el.parentElement = null;
+            },
+            focus() {},
+            blur() {},
+            select() {},
+            click() {},
+            getAttribute(name: string) { return el.attrs.get(name) ?? null; },
+            setAttribute(name: string, v: string) { el.attrs.set(name, String(v)); },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            closest(sel: string) {
+                if (sel === ".qmark" && el.className.split(/\s+/).includes("qmark")) return el;
+                return null;
+            },
+            getBoundingClientRect() { return { left: 100, top: 80, right: 115, bottom: 95, width: 15, height: 15 }; },
+            getContext() { return null; },
+        };
+        return el;
+    };
+
+    const byId = new Map<string, QTipMockEl>();
+    const idEl = (id: string) => {
+        let e = byId.get(id);
+        if (!e) { e = makeEl("div"); byId.set(id, e); }
+        return e;
+    };
+    const body = makeEl("body");
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    const documentStub = {
+        hidden: false,
+        body,
+        documentElement: makeEl("html"),
+        getElementById: (id: string) => idEl(id),
+        createElement: (t: string) => makeEl(t),
+        createDocumentFragment: () => makeEl("fragment"),
+        querySelectorAll: () => [],
+        querySelector: () => null,
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+            const list = docListeners.get(type) ?? [];
+            list.push(fn);
+            docListeners.set(type, list);
+        },
+        removeEventListener() {},
+        execCommand() { return true; },
+    };
+
+    const detailFixtures: Record<string, Record<string, unknown>> = {
+        "sess-with-handoff-1": {
+            id: "sess-with-handoff-1",
+            title: "With Handoff 1",
+            protocol: "google",
+            live: true,
+            requests: 3,
+            inputTokens: 1000,
+            cachedTokens: 500,
+            outputTokens: 100,
+            tokensSaved: 200,
+            contextTokens: 800,
+            blockDetails: [],
+            handoffMd: "# Handoff 1\nBody text",
+            handoffHtml: "<h1>Handoff 1</h1>",
+            ledger: null,
+        },
+        "sess-no-handoff": {
+            id: "sess-no-handoff",
+            title: "No Handoff",
+            protocol: "google",
+            live: false,
+            requests: 2,
+            inputTokens: 600,
+            cachedTokens: 300,
+            outputTokens: 80,
+            tokensSaved: 0,
+            contextTokens: 400,
+            blockDetails: [],
+            handoffMd: "",
+            handoffHtml: "",
+            ledger: null,
+        },
+        "sess-with-handoff-2": {
+            id: "sess-with-handoff-2",
+            title: "With Handoff 2",
+            protocol: "google",
+            live: true,
+            requests: 5,
+            inputTokens: 2000,
+            cachedTokens: 1200,
+            outputTokens: 200,
+            tokensSaved: 400,
+            contextTokens: 900,
+            blockDetails: [],
+            handoffMd: "# Handoff 2\nMore text",
+            handoffHtml: "<h1>Handoff 2</h1>",
+            ledger: null,
+        },
+    };
+
+    const locationStub = { hash: "#/" };
+    const sandbox: Record<string, unknown> = {
+        console,
+        setTimeout, clearTimeout, clearInterval,
+        setInterval: () => 0,
+        fetch: async (url: string) => {
+            const m = /\/sessions\/([^/]+)\/detail$/.exec(url);
+            if (m) {
+                const payload = detailFixtures[decodeURIComponent(m[1]!)] ?? null;
+                return { ok: payload !== null, status: payload ? 200 : 404, json: async () => payload ?? { error: "not found" } };
+            }
+            if (url.endsWith("/overview")) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        overview: { sessions: 3, live: 2, requests: 10, inputTokens: 3600, cachedTokens: 2000, outputTokens: 380, tokensSaved: 600, hitPct: 56, byProtocol: [], recent: [] },
+                        version: "0.1.218",
+                        stale: false,
+                        inFlight: 0,
+                        blindTunnels: { total: 0 },
+                        passthrough: { enabled: false, source: null },
+                    }),
+                };
+            }
+            if (url.includes("/sessions")) {
+                return { ok: true, status: 200, json: async () => ({ sessions: [], total: 0, page: 1, pages: 1 }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+        },
+        document: documentStub,
+        window: {
+            addEventListener(type: string, fn: (ev: unknown) => void) {
+                const list = winListeners.get(type) ?? [];
+                list.push(fn);
+                winListeners.set(type, list);
+            },
+            innerWidth: 1440,
+            innerHeight: 900,
+        },
+        location: locationStub,
+        navigator: { language: "zh-CN" },
+        localStorage: { getItem: () => null, setItem() {} },
+    };
+
+    const flush = async () => {
+        for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    };
+    const emitDocClick = (target: QTipMockEl) => {
+        const ev = { target, preventDefault() {}, stopPropagation() {} };
+        for (const fn of [...(docListeners.get("click") ?? [])]) fn(ev);
+    };
+    const emitHashChange = (nextHash: string) => {
+        locationStub.hash = nextHash;
+        for (const fn of [...(winListeners.get("hashchange") ?? [])]) fn({});
+    };
+
+    vm.createContext(sandbox);
+    vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
+    await flush();
+
+    // 1. On overview `#/` (without ever entering session detail), clicking `.qmark` creates `.qtip`
+    const overviewQmark = makeEl("span", "qmark");
+    overviewQmark.setAttribute("data-qtip", "概览指标说明");
+    emitDocClick(overviewQmark);
+    const overviewTips = body.children.filter((c) => c.className === "qtip");
+    assert.equal(overviewTips.length, 1, "clicking .qmark on overview #/ must render a .qtip floating tooltip");
+    assert.equal(overviewTips[0]!.textContent, "概览指标说明");
+
+    // Pressing Escape dismisses the tooltip
+    for (const fn of [...(docListeners.get("keydown") ?? [])]) fn({ key: "Escape" });
+    assert.equal(body.children.filter((c) => c.className === "qtip").length, 0, "Escape must dismiss .qtip");
+
+    // Record global listener counts right after boot
+    const clickCountAfterBoot = (docListeners.get("click") ?? []).length;
+    const keydownCountAfterBoot = (docListeners.get("keydown") ?? []).length;
+    const hashchangeCountAfterBoot = (winListeners.get("hashchange") ?? []).length;
+
+    // 2. Navigate across multiple session details (with and without handoffMd)
+    for (const sid of ["sess-with-handoff-1", "sess-no-handoff", "sess-with-handoff-2", "sess-with-handoff-1"]) {
+        emitHashChange(`#/session/${sid}`);
+        await flush();
+        assert.ok(
+            byId.get("session-detail-view")!.innerHTML.includes(detailFixtures[sid]!.title as string),
+            `detail view must render for ${sid}`,
+        );
+    }
+
+    // Listener counts must remain strictly constant (zero linear leak across switches)
+    assert.equal(
+        (docListeners.get("click") ?? []).length,
+        clickCountAfterBoot,
+        "document click listener count must not grow across session detail switches",
+    );
+    assert.equal(
+        (docListeners.get("keydown") ?? []).length,
+        keydownCountAfterBoot,
+        "document keydown listener count must not grow across session detail switches",
+    );
+    assert.equal(
+        (winListeners.get("hashchange") ?? []).length,
+        hashchangeCountAfterBoot,
+        "window hashchange listener count must not grow across session detail switches",
+    );
+
+    // Clicking `.qmark` on a session detail without handoffMd also works and creates exactly ONE `.qtip`
+    emitHashChange("#/session/sess-no-handoff");
+    await flush();
+    const detailQmark = makeEl("span", "qmark");
+    detailQmark.setAttribute("data-qtip", "无交接文档详情说明");
+    emitDocClick(detailQmark);
+    const detailTips = body.children.filter((c) => c.className === "qtip");
+    assert.equal(detailTips.length, 1, "clicking .qmark after switches must create exactly 1 .qtip (no duplicates)");
+    assert.equal(detailTips[0]!.textContent, "无交接文档详情说明");
+});

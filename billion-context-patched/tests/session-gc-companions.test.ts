@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
-import { SessionStore } from "../src/persist.ts";
+import { createInitialState } from "acp-kernel";
+import { SessionStore, relPathFor } from "../src/persist.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
+import { restoreExportDirName } from "../src/image-restore.ts";
+import { createSession } from "../src/session.ts";
 
 const now = 1_800_000_000_000;
 const day = 86_400_000;
@@ -49,7 +53,14 @@ async function fixture(run: (f: {
                 state: { blocks: [] }, contextTokens: 12,
             }, old),
             companion: (name, value = { version: 1, byHash: { h: "original" }, byRef: {} }, old = true) => write(name, value, old),
-            sweep: () => gcSessionFiles({ dir, store, now, imgRoot: path.join(root, "images") }),
+            sweep: () => gcSessionFiles({
+                dir,
+                store,
+                now,
+                imgRoot: path.join(dir, "retrieve", "img"),
+                textRoot: path.join(dir, "retrieve", "text"),
+                legacyRetrieveRoot: path.join(dir, "retrieve"),
+            }),
         });
     } finally {
         store.closeQuietly();
@@ -152,4 +163,187 @@ test("each sweep rebuilds its lookup from the current filesystem snapshot", asyn
         assert.equal((await sweep()).companionsRemoved, 1);
         assert.equal(existsSync(content), false);
     });
+});
+
+test("AC-R2-1: GC co-deletes retrieve/text/<dir> (with twin guard), sweeps stale text dirs and legacy flat retrieve/*.txt without touching img/ or text/", async () => {
+    const caseDir = mkdtempSync(path.join(root, "r2-1-file-gc-"));
+    const sessionDir = path.join(caseDir, "sessions");
+    const retrieveRoot = path.join(caseDir, "retrieve");
+    const imgRoot = path.join(retrieveRoot, "img");
+    const textRoot = path.join(retrieveRoot, "text");
+    const store = new SessionStore({ dir: sessionDir });
+    const oldDate = new Date(now - 10 * day);
+    const freshDate = new Date(now);
+    const writeSessionFile = (id: string, protocol: string | undefined, old: boolean) => {
+        const file = path.join(sessionDir, relPathFor(id, protocol, "https://api.example.test"));
+        mkdirSync(path.dirname(file), { recursive: true });
+        const savedAt = old ? now - 10 * day : now;
+        writeFileSync(file, JSON.stringify({ version: 1, id, savedAt, state: { blocks: [] }, contextTokens: 12 }));
+        utimesSync(file, new Date(savedAt), new Date(savedAt));
+        return file;
+    };
+    const writeTextExport = (dirName: string, ref: string, old: boolean) => {
+        const folder = path.join(textRoot, dirName);
+        mkdirSync(folder, { recursive: true });
+        const file = path.join(folder, `${ref}.txt`);
+        writeFileSync(file, `export-${dirName}-${ref}`, "utf8");
+        const at = old ? oldDate : freshDate;
+        utimesSync(file, at, at);
+        utimesSync(folder, at, at);
+        return { folder, file };
+    };
+    try {
+        // 1. Expired single session with fresh text export dir → co-deleted
+        const deadId = "acct/dead-text-session";
+        const deadSessionFile = writeSessionFile(deadId, undefined, true);
+        const deadText = writeTextExport(restoreExportDirName(deadId), "m00003", false);
+
+        // 2. Migrated twin (stale _unknown + fresh anthropic) → stale session deleted, fresh text export kept
+        const twinId = "migrated-text-twin";
+        const twinStale = writeSessionFile(twinId, undefined, true);
+        const twinLive = writeSessionFile(twinId, "anthropic", false);
+        const twinText = writeTextExport(restoreExportDirName(twinId), "m00004", false);
+
+        // 3. Stale vs fresh orphan text export directories
+        const staleOrphanText = writeTextExport("orphan-stale-dir", "m00005", true);
+        const freshOrphanText = writeTextExport("orphan-fresh-dir", "m00006", false);
+
+        // 4. Legacy flat retrieve/*.txt (stale deleted, fresh kept, non-.txt kept, img/ & text/ untouched)
+        mkdirSync(path.join(imgRoot, "live-img-dir"), { recursive: true });
+        const liveImgFile = path.join(imgRoot, "live-img-dir", "m00001.png");
+        writeFileSync(liveImgFile, "png-bytes");
+        utimesSync(path.join(imgRoot, "live-img-dir"), freshDate, freshDate);
+        utimesSync(imgRoot, oldDate, oldDate);
+
+        const legacyOldTxt = path.join(retrieveRoot, "m00001.txt");
+        const legacyFreshTxt = path.join(retrieveRoot, "m00002.txt");
+        const legacyOtherFile = path.join(retrieveRoot, "keep-me.bin");
+        writeFileSync(legacyOldTxt, "old flat export");
+        writeFileSync(legacyFreshTxt, "fresh flat export");
+        writeFileSync(legacyOtherFile, "non-txt artifact");
+        utimesSync(legacyOldTxt, oldDate, oldDate);
+        utimesSync(legacyFreshTxt, freshDate, freshDate);
+        utimesSync(legacyOtherFile, oldDate, oldDate);
+
+        const res = await gcSessionFiles({
+            dir: sessionDir,
+            store,
+            now,
+            imgRoot,
+            textRoot,
+            legacyRetrieveRoot: retrieveRoot,
+        });
+
+        assert.equal(res.removed, 2, "expired single session + stale twin removed");
+        assert.equal(res.textDirsRemoved, 2, "1 co-deleted + 1 stale orphan text dir removed");
+        assert.equal(res.legacyRetrieveFilesRemoved, 1, "only stale legacy flat .txt removed");
+        assert.equal(existsSync(deadSessionFile), false);
+        assert.equal(existsSync(deadText.folder), false, "deleted session text export dir co-deleted");
+        assert.equal(existsSync(twinStale), false);
+        assert.equal(existsSync(twinLive), true);
+        assert.equal(existsSync(twinText.file), true, "surviving twin keeps fresh text export");
+        assert.equal(existsSync(staleOrphanText.folder), false, "stale orphan text dir swept");
+        assert.equal(existsSync(freshOrphanText.file), true, "fresh orphan text dir kept");
+        assert.equal(existsSync(legacyOldTxt), false, "stale legacy retrieve/*.txt swept");
+        assert.equal(existsSync(legacyFreshTxt), true, "fresh legacy retrieve/*.txt kept");
+        assert.equal(existsSync(legacyOtherFile), true, "non-.txt file in retrieve/ untouched");
+        assert.equal(existsSync(liveImgFile), true, "retrieve/img/ directory never touched by legacy .txt sweep");
+        assert.equal(existsSync(textRoot), true, "retrieve/text/ root never touched by legacy .txt sweep");
+    } finally {
+        store.closeQuietly();
+    }
+});
+
+test("AC-R2-1: pure-SQLite GC co-deletes retrieve/text/<dir> for removed unified sessions while preserving fresh/compressed sessions", async () => {
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    const caseDir = mkdtempSync(path.join(root, "r2-1-sqlite-gc-"));
+    const sessionDir = path.join(caseDir, "sessions");
+    const retrieveRoot = path.join(caseDir, "retrieve");
+    const imgRoot = path.join(retrieveRoot, "img");
+    const textRoot = path.join(retrieveRoot, "text");
+    mkdirSync(sessionDir, { recursive: true });
+    process.env.BILI_STORAGE_UNIFIED = "sqlite";
+    let store: SessionStore | null = null;
+    try {
+        store = new SessionStore({ dir: sessionDir, debounceMs: 0, enabled: true });
+        assert.equal(store.isUnifiedAuthoritative(), true);
+
+        const sqlNow = Date.now();
+        const oldTs = sqlNow - 10 * day;
+        const makeSqlSession = (id: string, lastSeen: number, compressed: boolean) => {
+            const s = createSession(id);
+            s.lastSeen = lastSeen;
+            s.state = createInitialState();
+            if (compressed) {
+                s.state.blocks.push({
+                    blockId: "b1",
+                    runId: "r1",
+                    tier: 1,
+                    topic: "kept",
+                    summary: "summary",
+                    directMessageIds: ["m1"],
+                    effectiveMessageIds: ["m1"],
+                    directBlockIds: [],
+                    createdAt: lastSeen,
+                    survivedCount: 0,
+                    generation: "young",
+                    active: true,
+                    compressedTokens: 100,
+                });
+            }
+            s.stats.contextTokens = 200;
+            return s;
+        };
+
+        const oldUncomp = makeSqlSession("sql/expired-uncomp", oldTs, false);
+        const oldComp = makeSqlSession("sql/expired-comp", oldTs, true);
+        const freshUncomp = makeSqlSession("sql/fresh-uncomp", sqlNow, false);
+        await store.writeNow(oldUncomp);
+        await store.writeNow(oldComp);
+        await store.writeNow(freshUncomp);
+        store.closeQuietly();
+        store = null;
+
+        const db = new DatabaseSync(path.join(sessionDir, "index.db"));
+        try {
+            db.prepare("UPDATE sessions SET updated_at = ? WHERE session_id IN (?, ?)").run(oldTs, oldUncomp.id, oldComp.id);
+        } finally {
+            db.close();
+        }
+
+        // Plant fresh text export dirs for all three sessions so only co-deletion (not age sweep) removes oldUncomp's dir
+        const plantText = (id: string) => {
+            const folder = path.join(textRoot, restoreExportDirName(id));
+            mkdirSync(folder, { recursive: true });
+            const file = path.join(folder, "m00003.txt");
+            writeFileSync(file, `text-${id}`, "utf8");
+            utimesSync(folder, new Date(sqlNow), new Date(sqlNow));
+            return { folder, file };
+        };
+        const oldUncompText = plantText(oldUncomp.id);
+        const oldCompText = plantText(oldComp.id);
+        const freshUncompText = plantText(freshUncomp.id);
+
+        store = new SessionStore({ dir: sessionDir, debounceMs: 0, enabled: true });
+        const res = await gcSessionFiles({
+            dir: sessionDir,
+            store,
+            now: sqlNow,
+            imgRoot,
+            textRoot,
+            legacyRetrieveRoot: retrieveRoot,
+            forceEnabled: true,
+            maxAgeDays: 7,
+        });
+
+        assert.equal(res.unifiedRemoved, 1, "only expired uncompressed unified session removed");
+        assert.equal(res.textDirsRemoved, 1, "expired unified session text export dir co-deleted");
+        assert.equal(existsSync(oldUncompText.folder), false, "removed SQLite session's text export dir deleted");
+        assert.equal(existsSync(oldCompText.file), true, "compressed SQLite session's text export preserved");
+        assert.equal(existsSync(freshUncompText.file), true, "fresh SQLite session's text export preserved");
+    } finally {
+        store?.closeQuietly();
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+    }
 });

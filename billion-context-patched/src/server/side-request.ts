@@ -440,13 +440,20 @@ export function restoreOutputBudget(
     outputCeiling?: number,
     /** #3438: true when this lane's host stamps the model-declared maxTokens onto every main turn by contract (dsh/pi-ai buildBaseOptions default) — see the doc above. */
     dshLane?: boolean,
+    /** Optional resolved model name for wires that carry model outside the body (e.g. Google/v1internal). */
+    modelHint?: string,
 ): void {
     const field = outputBudgetField(parsed);
     if (!field) return;
     const p = parsed as Record<string, unknown>;
     const value = readOutputBudget(p, field);
     if (value === undefined) return;
-    const modelName = typeof p.model === "string" && p.model.length > 0 ? p.model : "?";
+    const modelName =
+        typeof p.model === "string" && p.model.length > 0
+            ? p.model
+            : typeof modelHint === "string" && modelHint.length > 0
+                ? modelHint
+                : "?";
     // A usable ceiling is known from some source (runtime-info / launcher /
     // configured route / registry); a value at/below the side threshold is not usable.
     const ceiling = typeof outputCeiling === "number" && outputCeiling > SIDE_REQUEST_MAX_TOKENS ? outputCeiling : undefined;

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
     applyRetrieve,
@@ -20,12 +21,13 @@ import {
     evaluateBatchCommitGate,
     replayBatchPruneCommitted,
 } from "../src/batch-prune.js";
+import { base64ImageCost } from "../src/image-tokens.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
 import { loadOptions, parseCompressSettings, type CompressSettings } from "../src/config.js";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.js";
 import { parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/store.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
-import { _resetSessionsForTest, createSession, getSession, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";
+import { _resetSessionsForTest, acquireInFlight, createSession, getSession, markDirty, releaseInFlight, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 import { applyRanges } from "../src/stream.js";
 import { parseCompressInput } from "../src/compress-tool.js";
@@ -1124,4 +1126,511 @@ test("AC-H3: resetSessionCompression clears stale batchPrune ledger", () => {
 
     assert.equal(session.metadata.batchPrune, undefined, "resetSessionCompression must delete stale batchPrune ledger");
     assert.equal(session.stats.pendingFoldPrune, undefined, "resetSessionCompression must clear pendingFoldPrune");
+});
+
+function makePngBase64(width: number, height: number, totalBytes = 400 * 1024): string {
+    const buf = Buffer.alloc(Math.max(32, totalBytes));
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write("IHDR", 12, "ascii");
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    return buf.toString("base64");
+}
+
+test("AC-R2-4 shedOldMedia pixel estimation: 400KB 1920x1080 PNG never inflates savedTokens, never breaks hot 100K cache via cadoc-profitable, and never poisons prefix estimate", async () => {
+    const t0 = 1_700_000_000_000;
+    const pngB64 = makePngBase64(1920, 1080, 400 * 1024);
+    assert.ok(pngB64.length > 500_000, "test fixture must be a ~400KB PNG (~546K base64 chars)");
+    assert.ok(base64ImageCost(pngB64, "pixels") <= 2805, "1920x1080 pixel tile cost must be <= 2805");
+
+    const imgMsg: BiliMessage = {
+        id: "img_real_png",
+        role: "user",
+        contentType: "text",
+        text: "[image]",
+        imageBase64: pngB64,
+        imageMediaType: "image/png",
+        rawGoogleParts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }],
+    };
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "inspect screenshot"),
+        imgMsg,
+        makeUserMsg("u2", "turn 2"),
+        makeUserMsg("u3", "turn 3"),
+        makeUserMsg("u4", "turn 4"),
+        makeUserMsg("u5", "turn 5"),
+    ];
+
+    // Part A: defaultEstimateImageTokens AND explicit pixel base64ImageCost under 100K hot cache
+    for (const [label, estimator] of [
+        ["default pixel estimator", undefined],
+        ["explicit base64ImageCost(pixels)", (info: { base64: string }) => base64ImageCost(info.base64, "pixels")],
+    ] as const) {
+        const res = applyBatchPrunePass(messages, {
+            config: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: true,
+                keepRecentMediaTurns: 2,
+                preserveRecentMessages: 1,
+                minSavingsTokens: 100, // low floor so CADOC breakeven itself decides
+                minCooldownTurns: 0,
+                horizonTurns: 6,
+            },
+            ledger: createBatchPruneLedger(),
+            foldJustCommitted: false,
+            cachedPrefixTokens: 100_000,
+            nowMs: t0,
+            refByRawId: { img_real_png: "m00002" },
+            recoverableRefs: new Set(["m00002"]),
+            countTokens,
+            ...(estimator ? { estimateImageTokens: estimator } : {}),
+        });
+        assert.equal(res.committedNow, 0, `${label}: single aged PNG must NOT break 100K hot cache`);
+        assert.equal(res.gateReason, "cadoc-unprofitable", `${label}: must reject via cadoc-unprofitable, not cadoc-profitable`);
+        assert.equal(res.pendingCount, 1, `${label}: candidate still tracked as pending`);
+        assert.ok(res.pendingSavingsTokens > 0 && res.pendingSavingsTokens <= 2805, `${label}: savedTokens (${res.pendingSavingsTokens}) must be pixel-bounded <= 2805`);
+        assert.equal(res.messages[1]!.imageBase64, pngB64, `${label}: hot-cache image stays intact`);
+    }
+
+    // Part B: fallback estimatePrefixTokens (when cachedPrefixTokens & currentTokens omitted) must NOT poison emergency-snip watermark
+    const noPoison = applyBatchPrunePass(
+        [
+            makeUserMsg("u1", "start"),
+            imgMsg,
+            makeGoogleAssistantCall("c1", "id1", "bash", { cmd: "echo ok" }),
+            makeGoogleToolResult("r1", "id1", "bash", makeText("small-out", 2400)),
+            makeUserMsg("u2", "turn 2"),
+            makeUserMsg("u3", "turn 3"),
+            makeUserMsg("u4", "turn 4"),
+            makeUserMsg("u5", "turn 5"),
+        ],
+        {
+            config: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: true,
+                keepRecentMediaTurns: 2,
+                preserveRecentMessages: 1,
+                minSavingsTokens: 8000,
+                snipEnabled: true,
+                snipTriggerRatio: 0.44,
+                snipTargetRatio: 0.36,
+                snipKeepRecentMessages: 1,
+                snipMinToolTokens: 200,
+            },
+            ledger: createBatchPruneLedger(),
+            foldJustCommitted: false,
+            nowMs: t0,
+            contentStore: createContentStore(),
+            refByRawId: { img_real_png: "m00002", r1: "m00004" },
+            recoverableRefs: new Set(["m00002"]),
+            modelContextLimit: 100_000, // 44% trigger = 44K; old b64/4 (~136K) would poison baselineTokens and falsely fire snip
+            countTokens,
+        },
+    );
+    assert.equal(noPoison.snipCommittedCount, 0, "pixel image estimate must NOT poison fallback baselineTokens into false emergency-snip");
+    assert.equal(noPoison.committedNow, 0, "must stay deferred below minSavingsTokens");
+
+    // Part C: prepareGoogle wires pixel base64ImageCost into applyBatchPrunePass
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: false },
+            batchPrune: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: true,
+                keepRecentMediaTurns: 2,
+                preserveRecentMessages: 1,
+                minSavingsTokens: 100,
+                minCooldownTurns: 0,
+            },
+        }) as Config;
+        const session = getSession("ac-r2-4-prepare-google-pixel-shed");
+        const body = {
+            contents: [
+                { role: "user", parts: [{ text: "screenshot" }, { inlineData: { mimeType: "image/png", data: pngB64 } }] },
+                { role: "model", parts: [{ text: "ack 1" }] },
+                { role: "user", parts: [{ text: "turn 2" }] },
+                { role: "model", parts: [{ text: "ack 2" }] },
+                { role: "user", parts: [{ text: "turn 3" }] },
+                { role: "model", parts: [{ text: "ack 3" }] },
+                { role: "user", parts: [{ text: "turn 4" }] },
+                { role: "model", parts: [{ text: "ack 4" }] },
+                { role: "user", parts: [{ text: "turn 5" }] },
+            ],
+        };
+        // Prime refs first, then mark screenshot recoverable under a hot 100K usage cache
+        const prime = await prepareGoogle(structuredClone(body), baseOpts, core, applyCompressSettings(defaultConfig(200_000), 200_000, { ccr: { enabled: false } }) as Config, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "https://daily-cloudcode-pa.googleapis.com", fakeReq);
+        const imgMsgInSession = prime.originalMessages.find((m) => (m as BiliMessage).imageBase64 !== undefined)!;
+        assert.ok(imgMsgInSession, "googleToCore must extract image message");
+        const imgRef = session.state.messageRefs.byRaw[imgMsgInSession.id]!;
+        assert.ok(imgRef, "image message must have a canonical ref");
+        session.incomingImageIndex = new Map([[imgRef, [{ mediaType: "image/png", bytes: 400 * 1024, width: 1920, height: 1080, path: "fake.png" }]]]);
+        session.stats.lastInputTokens = 100_000;
+        session.stats.lastInputTokensSource = "usage";
+
+        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "https://daily-cloudcode-pa.googleapis.com", fakeReq);
+        const bpMeta = session.metadata.batchPrune as { commits?: number; committed?: Record<string, unknown> } | undefined;
+        assert.equal(bpMeta?.commits ?? 0, 0, "prepareGoogle must pass pixel estimateImageTokens so hot 100K cache does not falsely shed 400KB PNG");
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("AC-R2-4 dedupReads truncation guard: unbounded truncated read never deletes earlier L500-L800 slice, same unbounded reads dedup, and ingestClean(redactSecrets)+dedup-read composes safely", () => {
+    const t0 = 1_700_000_000_000;
+    const slice500To800 = "Showing lines 500-800 of 1200\n" + makeText("high-lines-500-800", 4000);
+    const truncatedUnbounded = "Showing lines 1-420 of 1200\n" + makeText("truncated-1-420", 4000);
+    const byteTruncatedUnbounded =
+        "Partial read (lines 1-794 of 794). Showing bytes 0-46080 of 56043 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46080.\n" +
+        makeText("byte-truncated-part", 4000);
+    const opaqueUnbounded = makeText("no-header-unbounded", 4000);
+    const completeSmall = "Showing lines 1-80 of 80\n" + makeText("complete-small-file", 4000);
+    const narrowSmall = "Showing lines 10-50 of 80\n" + makeText("narrow-small-file", 4000);
+    const wholeRead1 = makeText("whole-v1", 4000);
+    const wholeRead2 = makeText("whole-v2", 4000);
+
+    const messages: BiliMessage[] = [
+        makeUserMsg("u0", "inspect files"),
+        // 1. High-line slice L500-L800 followed by unbounded read truncated at line 420 -> MUST KEEP L500-L800
+        makeGoogleAssistantCall("c_hi1", "call_hi1", "read_file", { Path: "D:\\repo\\src\\big.ts", StartLine: 500, EndLine: 800 }),
+        makeGoogleToolResult("r_hi1", "call_hi1", "read_file", slice500To800),
+        makeGoogleAssistantCall("c_trunc1", "call_trunc1", "read_file", { Path: "D:\\repo\\src\\big.ts" }),
+        makeGoogleToolResult("r_trunc1", "call_trunc1", "read_file", truncatedUnbounded),
+        // 2. High-line slice L500-L800 followed by byte-truncated Partial read -> MUST KEEP L500-L800
+        makeGoogleAssistantCall("c_hi2", "call_hi2", "read_file", { Path: "D:\\repo\\src\\bytecap.ts", StartLine: 500, EndLine: 800 }),
+        makeGoogleToolResult("r_hi2", "call_hi2", "read_file", slice500To800),
+        makeGoogleAssistantCall("c_trunc2", "call_trunc2", "read_file", { Path: "D:\\repo\\src\\bytecap.ts" }),
+        makeGoogleToolResult("r_trunc2", "call_trunc2", "read_file", byteTruncatedUnbounded),
+        // 3. High-line slice L500-L800 followed by headerless unbounded read (unproven coverage) -> MUST KEEP L500-L800
+        makeGoogleAssistantCall("c_hi3", "call_hi3", "read_file", { Path: "D:\\repo\\src\\opaque.ts", StartLine: 500, EndLine: 800 }),
+        makeGoogleToolResult("r_hi3", "call_hi3", "read_file", slice500To800),
+        makeGoogleAssistantCall("c_trunc3", "call_trunc3", "read_file", { Path: "D:\\repo\\src\\opaque.ts" }),
+        makeGoogleToolResult("r_trunc3", "call_trunc3", "read_file", opaqueUnbounded),
+        // 4. Narrow L10-L50 followed by untruncated complete unbounded read (Showing lines 1-80 of 80) -> PRUNES L10-L50
+        makeGoogleAssistantCall("c_sm1", "call_sm1", "read_file", { Path: "D:\\repo\\src\\small.ts", StartLine: 10, EndLine: 50 }),
+        makeGoogleToolResult("r_sm1", "call_sm1", "read_file", narrowSmall),
+        makeGoogleAssistantCall("c_sm2", "call_sm2", "read_file", { Path: "D:\\repo\\src\\small.ts" }),
+        makeGoogleToolResult("r_sm2", "call_sm2", "read_file", completeSmall),
+        // 5. Same unbounded default reads at same ByteOffset -> older unbounded read IS superseded
+        makeGoogleAssistantCall("c_w1", "call_w1", "read_file", { Path: "D:\\repo\\src\\whole.ts" }),
+        makeGoogleToolResult("r_w1", "call_w1", "read_file", wholeRead1),
+        makeGoogleAssistantCall("c_w2", "call_w2", "read_file", { Path: "D:\\repo\\src\\whole.ts" }),
+        makeGoogleToolResult("r_w2", "call_w2", "read_file", wholeRead2),
+        makeUserMsg("u_tail", "done"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: true,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        countTokens,
+    });
+
+    assert.equal(res.messages[2]!.text, slice500To800, "Showing lines 1-420 of 1200 must NEVER supersede earlier L500-L800 read");
+    assert.equal(res.messages[6]!.text, slice500To800, "Partial byte-truncated read must NEVER supersede earlier L500-L800 read");
+    assert.equal(res.messages[10]!.text, slice500To800, "headerless unbounded read must NEVER supersede earlier L500-L800 read");
+    assert.ok(res.messages[14]!.text!.includes("[acp-pruned: superseded read"), "untruncated complete unbounded read (1-80 of 80) supersedes L10-L50");
+    assert.equal(res.messages[16]!.text, completeSmall);
+    assert.ok(res.messages[18]!.text!.includes("[acp-pruned: superseded read"), "same unbounded default read supersedes earlier unbounded default read");
+    assert.equal(res.messages[20]!.text, wholeRead2);
+
+    // 6. Composition: ingestClean(redactSecrets) followed by dedup-read + Turn 2 deterministic replay
+    const fakeAws = "AKIA" + "IOSFODNN7EXAMPLE";
+    const envRaw = `AWS_ACCESS_KEY_ID=${fakeAws}\n` + makeText("env-setting", 1200);
+    const buildEnvMsgs = (): BiliMessage[] => [
+        makeUserMsg("u_env", "check env twice"),
+        makeGoogleAssistantCall("c_env1", "call_env1", "read_file", { Path: ".env" }),
+        makeGoogleToolResult("r_env1", "call_env1", "read_file", envRaw),
+        makeGoogleAssistantCall("c_env2", "call_env2", "read_file", { Path: ".env" }),
+        makeGoogleToolResult("r_env2", "call_env2", "read_file", envRaw),
+        makeUserMsg("u_env_tail", "summarize"),
+    ];
+
+    const ic1 = applyLiveZoneIngestClean(buildEnvMsgs(), {
+        config: { enabled: true, redactSecrets: true },
+        ledger: createIngestCleanLedger(),
+    });
+    assert.equal(ic1.cleanedCount, 2);
+    assert.equal(ic1.redactedCount, 2);
+    const bp1 = applyBatchPrunePass(ic1.messages, {
+        config: { enabled: true, dedupReads: true, purgeErrorInputs: false, shedOldMedia: false, preserveRecentMessages: 1, minSavingsTokens: 100 },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        countTokens,
+    });
+    assert.ok(bp1.messages[2]!.text!.includes("[acp-pruned: superseded read"), "first .env read superseded by second");
+    assert.ok(!JSON.stringify(bp1.messages).includes("IOSFODNN7EXAMPLE"), "composed ingestClean + dedup-read must leak zero raw secrets");
+    assert.ok(bp1.messages[4]!.text!.includes("[REDACTED:aws_access_key:…MPLE]"), "surviving second .env read keeps redaction marker");
+
+    // Turn 2 replay from raw client resend stays byte-identical with zero secret leakage
+    const ic2 = applyLiveZoneIngestClean(buildEnvMsgs(), {
+        config: { enabled: true, redactSecrets: true },
+        ledger: ic1.ledger,
+    });
+    const bp2 = applyBatchPrunePass(ic2.messages, {
+        config: { enabled: true, dedupReads: true, purgeErrorInputs: false, shedOldMedia: false, preserveRecentMessages: 1, minSavingsTokens: 100 },
+        ledger: bp1.ledger,
+        foldJustCommitted: false,
+        nowMs: t0 + 1000,
+        countTokens,
+    });
+    assert.equal(bp2.replayedCount, 1);
+    assert.equal(JSON.stringify(coreToGoogle(bp2.messages)), JSON.stringify(coreToGoogle(bp1.messages)), "Turn 2 replay after ingestClean + dedup-read must be byte-identical");
+});
+
+test("AC-R2-5 prepareGoogle nudgeSuppressed suppresses routine nudges while exempting OVER-LIMIT and EMERGENCY pressure nudges", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const rawOpts = loadOptions({});
+        const baseOpts = { ...rawOpts, compress: { ...rawOpts.compress, injectTool: true, injectNudge: true } };
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const limit = 1_000_000;
+        const cfg = applyCompressSettings(defaultConfig(limit), limit, {
+            maxContextLimit: "40%",
+            emergencyThresholdPercent: "46%",
+            nudgeMinUsage: "35%",
+            nudgeGrowthTokens: 1000,
+            tierNudgeTokens: { t1: 1000 },
+            ccr: { enabled: false },
+        }) as Config;
+        cfg.compress.minCompressRange = 50;
+        cfg.preserveRecentMessages = 2;
+        cfg.preserveRecentTokens = 200;
+
+        const contents = Array.from({ length: 16 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `turn ${i} ` + "payload ".repeat(600) }],
+        }));
+
+        const runAtUsage = async (sid: string, usageTokens: number) => {
+            const session = createSession(sid);
+            session.metadata.selfHeal = { detected: "nudge-idle", action: "suppress-nudge", since: Date.now() };
+            session.state.nudge.lastPerMessageNudgeTokens = 10_000;
+            session.stats.lastInputTokens = usageTokens;
+            session.stats.lastInputTokensSource = "usage";
+            const prep = await prepareGoogle(
+                { contents: structuredClone(contents) },
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                limit,
+                "gemini-4-neon-xhigh",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            return { session, prep };
+        };
+
+        // 37% (< 40% maxContextLimitPct): routine nudge MUST remain suppressed by self-heal
+        const routine = await runAtUsage("ac-r2-5-routine-suppressed", 370_000);
+        assert.equal(routine.prep.nudge?.shouldInject, true, "kernel armed routine nudge at 37%");
+        assert.equal(routine.prep.nudge?.breakdown.overLimit, 0);
+        assert.equal(routine.prep.nudgeOutcome, undefined, "nudgeSuppressed must suppress routine nudge below maxContextLimitPct");
+        assert.equal(routine.session.state.nudge.lastNudgeShownTokens, 0, "suppressed routine nudge must roll back lastNudgeShownTokens");
+
+        // 42% (>= 40% maxContextLimitPct): OVER-LIMIT pressure nudge MUST bypass nudgeSuppressed
+        const overLimit = await runAtUsage("ac-r2-5-overlimit-exempt", 420_000);
+        assert.equal(overLimit.prep.nudge?.shouldInject, true, "kernel armed OVER-LIMIT nudge at 42%");
+        assert.equal(overLimit.prep.nudge?.breakdown.overLimit, 1);
+        assert.equal(overLimit.prep.nudgeOutcome, "injected", "nudgeSuppressed must NEVER block OVER-LIMIT pressure nudge");
+
+        // 48% (>= 46% emergencyThresholdPct): EMERGENCY pressure nudge MUST bypass nudgeSuppressed
+        const emergency = await runAtUsage("ac-r2-5-emergency-exempt", 480_000);
+        assert.equal(emergency.prep.nudge?.shouldInject, true, "kernel armed EMERGENCY nudge at 48%");
+        assert.equal(emergency.prep.nudge?.breakdown.emergencyOverride, 1);
+        assert.equal(emergency.prep.nudgeOutcome, "injected", "nudgeSuppressed must NEVER block EMERGENCY pressure nudge");
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("AC-R2-6 prepareGoogle pure SQLite writerOff + ingestClean keeps delta ingests on folded sessions without premature markDirty before snapshotMessages", async () => {
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    const prevPersist = process.env.BILI_PERSIST;
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-r2-6-sqlite-delta-"));
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
+    process.env.BILI_PERSIST = "1";
+
+    _resetSessionsForTest();
+    const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
+    _setStoreForTest(store);
+    try {
+        const shadow = (store as unknown as { shadow?: { stats: { ingests: number; deltaIngests: number } } }).shadow;
+        assert.ok(shadow, "unified full store must have an active SQLite shadow engine");
+
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: false },
+            ingestClean: { enabled: true, redactSecrets: true },
+        }) as Config;
+        cfg.compress.minCompressRange = 50;
+        cfg.preserveRecentMessages = 2;
+        cfg.preserveRecentTokens = 200;
+
+        const session = getSession("ac-r2-6-sqlite-folded-delta");
+        const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [
+            { role: "user", parts: [{ text: "opening goal" }] },
+            { role: "model", parts: [{ text: "opening reply" }] },
+            { role: "user", parts: [{ text: "early details " + "alpha ".repeat(240) }] },
+            { role: "model", parts: [{ text: "early analysis " + "beta ".repeat(240) }] },
+            { role: "user", parts: [{ text: "middle step " + "gamma ".repeat(120) }] },
+            { role: "model", parts: [{ text: "middle reply " + "delta ".repeat(120) }] },
+            { role: "user", parts: [{ text: "current turn 1" }] },
+        ];
+
+        // Turn 1: prime session & persist to SQLite (mirrors handle.ts acquireInFlight/releaseInFlight lifecycle)
+        acquireInFlight(session);
+        const p1 = await prepareGoogle(
+            { contents: structuredClone(contents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "https://daily-cloudcode-pa.googleapis.com",
+            fakeReq,
+        );
+        releaseInFlight(session);
+
+        // Fold early turns so foldResidentTail produces a short folded lastMessages after Turn 2
+        const rStart = session.state.messageRefs.byRaw[p1.processedMessages[2]!.id]!;
+        const rEnd = session.state.messageRefs.byRaw[p1.processedMessages[3]!.id]!;
+        const foldRes = applyRanges(
+            parseCompressInput({
+                content: [{ startId: rStart, endId: rEnd, summary: "Condensed early details and initial analysis baseline.", topic: "Early" }],
+            }),
+            { core, config: cfg, messages: p1.processedMessages, compressMessages: p1.originalMessages, session, log: () => {} },
+        );
+        assert.equal(foldRes.outcome, "applied");
+        assert.equal(foldRes.blocksCreated, 1);
+
+        // Turn 2: persist folded state while inFlight>0, then releaseInFlight + settle triggers foldResidentTail -> lastMessagesFolded=true
+        contents.push(
+            { role: "model", parts: [{ text: "reply 1" }] },
+            { role: "user", parts: [{ text: "turn 2 question" }] },
+        );
+        acquireInFlight(session);
+        await prepareGoogle(
+            { contents: structuredClone(contents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "https://daily-cloudcode-pa.googleapis.com",
+            fakeReq,
+        );
+        releaseInFlight(session);
+        markDirty(session);
+        await new Promise<void>((r) => setImmediate(r));
+        assert.equal(session.lastMessagesFolded, true, "post-turn resident tail should be folded in idle state");
+
+        // Turn 3 & Turn 4: every SQLite ingest during prepareGoogle MUST hit delta fast path (0 path=full fallbacks)
+        for (const turnNum of [3, 4]) {
+            contents.push(
+                { role: "model", parts: [{ text: `reply ${turnNum - 1}` }] },
+                { role: "user", parts: [{ text: `turn ${turnNum} follow-up` }] },
+            );
+            const ingestsBefore = shadow.stats.ingests;
+            const deltasBefore = shadow.stats.deltaIngests;
+            acquireInFlight(session);
+            await prepareGoogle(
+                { contents: structuredClone(contents) },
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-4-argon-high",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            const ingestsDuring: number = shadow.stats.ingests - ingestsBefore;
+            const deltasDuring: number = shadow.stats.deltaIngests - deltasBefore;
+            assert.ok(ingestsDuring > 0, `Turn ${turnNum}: prepareGoogle must persist to SQLite`);
+            assert.equal(
+                deltasDuring,
+                ingestsDuring,
+                `Turn ${turnNum}: every SQLite ingest during prepareGoogle with ingestClean must hit delta fast path (got ${deltasDuring}/${ingestsDuring}, implying path=full fallback)`,
+            );
+            releaseInFlight(session);
+            markDirty(session);
+            await new Promise<void>((r) => setImmediate(r));
+            assert.equal(session.lastMessagesFolded, true, `Turn ${turnNum}: post-turn idle tail re-folds cleanly`);
+        }
+    } finally {
+        store.cancelAll();
+        store.closeQuietly();
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
+        if (prevPersist === undefined) delete process.env.BILI_PERSIST;
+        else process.env.BILI_PERSIST = prevPersist;
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            /* best-effort cleanup on Windows */
+        }
+    }
 });

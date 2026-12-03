@@ -19,6 +19,28 @@ function validSummaryCredentialName(name: string): boolean {
     return VALID_CREDENTIAL_NAME_RE.test(name);
 }
 
+/** Single source of truth for top-level config keys whose edits only take
+ *  effect after restarting the proxy process. Consumed by both `web/api.ts`
+ *  (PUT /__bili/config response) and `server/admin.ts` (reload/health diff). */
+export const RESTART_REQUIRED_CONFIG_KEYS = [
+    "host",
+    "port",
+    "upstream",
+    "logFile",
+    "log",
+    "sessionHeader",
+    "mitm",
+    "storage",
+    "streamErrorShape",
+    "degenerateTurn",
+    "subagentSplit",
+    "personaSplit",
+    "forkAdoption",
+    "affinitySimhash",
+    "resumeInheritance",
+    "maskHosts",
+] as const;
+
 export function safeReadJson(path: string): unknown {
     try {
         // Strip a leading UTF-8 BOM: Windows Notepad saves UTF-8 "with BOM",

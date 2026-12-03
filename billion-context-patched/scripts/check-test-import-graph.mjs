@@ -41,20 +41,31 @@ const WHITELIST = new Map([
     ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
 ]);
 
-function trackedFiles(dir) {
+// `--others --exclude-standard` pulls in new, not-yet-staged source and test
+// files too so local runs match CI before `git add` (same discipline as
+// scripts/check-unused-exports.mjs).
+function repoFiles(dir) {
+    const prefix = dir.endsWith("/") ? dir : dir + "/";
     const out = [];
-    const walk = (d) => {
-        for (const name of execFileSync("git", ["ls-files", "--", d], { encoding: "utf8" }).split("\n")) {
-            if (!name || !existsSync(name)) continue;
-            if (name.startsWith(d.endsWith("/") ? d : d + "/") && name.endsWith(".ts") && !name.endsWith(".d.ts")) out.push(name);
+    const seen = new Set();
+    const raw = execFileSync(
+        "git",
+        ["ls-files", "--cached", "--others", "--exclude-standard", "--", dir],
+        { cwd: root, encoding: "utf8" },
+    );
+    for (const line of raw.split("\n")) {
+        const name = line.replace(/\r$/, "");
+        if (!name || seen.has(name) || !existsSync(path.join(root, name))) continue;
+        if (name.startsWith(prefix) && name.endsWith(".ts") && !name.endsWith(".d.ts")) {
+            seen.add(name);
+            out.push(name);
         }
-    };
-    walk(dir);
+    }
     return out;
 }
 
-const SRC_FILES = trackedFiles("src");
-const TEST_FILES = trackedFiles("tests");
+const SRC_FILES = repoFiles("src");
+const TEST_FILES = repoFiles("tests");
 
 // Relative import specifiers in a TS source: static `from "..."`, side-effect
 // `import "..."`, and dynamic `import("...")`. Textual on purpose (same

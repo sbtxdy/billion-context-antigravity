@@ -16,6 +16,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
+import { restoreExportDirName } from "./image-restore.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
@@ -203,13 +204,15 @@ export function parseRetrieveSliceArgs(args: Record<string, unknown>): {
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
  *  never as a host-synthesized system message). Originals at or above the
- *  inline threshold are exported to <stateDir>/retrieve/<ref>.txt and the
- *  tool result carries a file pointer the model reads with its file tool.
+ *  inline threshold are exported to
+ *  <stateDir>/retrieve/text/<sessionDir>/<ref>.txt and the tool result carries
+ *  a file pointer the model reads with its file tool.
  *  When slice parameters (lineStart/lineEnd/pattern) are given, returns a
  *  bounded inline slice directly. A hallucinated ref costs one tool call. */
-/** Number of hits on the same oversized ref at which sliced `acp_retrieve`
- *  also exports the full original to disk and appends a file pointer, breaking
- *  cross-turn amnesia paging loops and their prompt-cache resets. */
+/** Number of valid sliced hits on the same oversized ref at which sliced
+ *  `acp_retrieve` also exports the full original to disk and appends a file
+ *  pointer, breaking cross-turn amnesia paging loops and their prompt-cache
+ *  resets. */
 const REPEAT_SLICE_EXPORT_THRESHOLD = 3;
 
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
@@ -225,14 +228,15 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         sliceArgs.lineStart !== undefined
         || sliceArgs.lineEnd !== undefined
         || sliceArgs.pattern !== undefined;
-    const nextHitCount = (session.retrieveCountsByRef?.get(ref) ?? 0) + 1;
     const store = contentStoreOf(session);
+    const entryHash = store.byRef[ref]?.hash;
+    const nextSliceCount = hasSlice ? getSliceRetrieveHitCount(session, ref, entryHash) + 1 : 0;
     const result = applyRetrieve({
         store,
         ref,
-        exportDir: retrievalExportDir(),
-        ...(hasSlice && nextHitCount >= REPEAT_SLICE_EXPORT_THRESHOLD
-            ? { exportAlongsideSlice: true, repeatCount: nextHitCount }
+        exportDir: retrievalExportDir(session.id),
+        ...(hasSlice && nextSliceCount >= REPEAT_SLICE_EXPORT_THRESHOLD
+            ? { exportAlongsideSlice: true, repeatCount: nextSliceCount }
             : {}),
         ...sliceArgs,
     });
@@ -244,6 +248,22 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     session.stats.retrieveHits = (session.stats.retrieveHits ?? 0) + 1;
     session.state = noteRetrieval(session.state);
     recordRetrieveHit(session, ref);
+    const isOutOfRangeSlice =
+        hasSlice
+        && result.text === ""
+        && result.toolResultText.includes("· out of range:");
+    if (isOutOfRangeSlice) {
+        const plain = result.export !== undefined
+            ? applyRetrieve({ store, ref, ...sliceArgs })
+            : result;
+        const text = plain.ok ? plain.toolResultText : result.toolResultText;
+        session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
+        loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars, out-of-range slice)`);
+        return toolOk(text);
+    }
+    if (hasSlice) {
+        recordSliceRetrieveHit(session, ref, result.entry.hash);
+    }
     if (result.export !== undefined && !writeRetrievalExport(result.export)) {
         if (hasSlice) {
             // Degrade cleanly to the requested inline slice without a dead file pointer.
@@ -267,12 +287,13 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
 }
 
 /** Host side of the kernel RetrievalExport effect: exports land under
- *  <stateDir>/retrieve/<ref>.txt with 0600 (folded conversation content is
- *  not world-readable on multi-user hosts), parents created on demand.
- *  Content-addressed by ref, so a repeated retrieve rewrites identical
- *  bytes (idempotent; the kernel already deduped by content). */
-function retrievalExportDir(): string {
-    return join(stateDir(), "retrieve");
+ *  <stateDir>/retrieve/text/<sessionDir>/<ref>.txt with 0600 (folded
+ *  conversation content is not world-readable on multi-user hosts), parents
+ *  created on demand. mNNNNN refs are per-session sequence numbers (and reset
+ *  on rebase), so exports are partitioned by session id via restoreExportDirName
+ *  and overwritten on export. */
+function retrievalExportDir(sessionId: string): string {
+    return join(stateDir(), "retrieve", "text", restoreExportDirName(sessionId));
 }
 
 function writeRetrievalExport(exported: RetrievalExport): boolean {
@@ -513,4 +534,33 @@ function recordRetrieveHit(session: Session, ref: string): void {
         counts.delete(oldest);
     }
     session.retrieveCountsByRef = counts;
+}
+
+// Per-session valid-slice hit counts for REPEAT_SLICE_EXPORT_THRESHOLD. Kept
+// separate from session.retrieveCountsByRef (which feeds plan-aware search
+// steering across all retrieves) and bound to entry.hash so a cross-generation
+// rebase starts fresh for reused mNNNNN numbers.
+type SliceRetrieveEntry = { hash: string; count: number };
+const sliceRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
+
+function getSliceRetrieveHitCount(session: Session, ref: string, entryHash: string | undefined): number {
+    if (entryHash === undefined) return 0;
+    const entry = sliceRetrieveCountsBySession.get(session)?.get(ref);
+    return entry && entry.hash === entryHash ? entry.count : 0;
+}
+
+function recordSliceRetrieveHit(session: Session, ref: string, entryHash: string): void {
+    let counts = sliceRetrieveCountsBySession.get(session);
+    if (!counts) {
+        counts = new Map<string, SliceRetrieveEntry>();
+        sliceRetrieveCountsBySession.set(session, counts);
+    }
+    const prev = counts.get(ref);
+    const next = prev && prev.hash === entryHash ? prev.count + 1 : 1;
+    counts.set(ref, { hash: entryHash, count: next });
+    while (counts.size > RETRIEVE_COUNT_CAP) {
+        const oldest = counts.keys().next().value;
+        if (oldest === undefined) break;
+        counts.delete(oldest);
+    }
 }

@@ -6,7 +6,8 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { startServer } from "../src/server.ts";
+import { startServer, restoreOutputBudget, _resetNoOutputCeilingWarningsForTest } from "../src/server.ts";
+import { decodeImageDims, pixelTileEstimate } from "../src/image-tokens.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -62,7 +63,7 @@ function systemInstruction(): Record<string, unknown> {
     return { parts: [{ text: head + "\n</user_information>" }] };
 }
 
-function v1Request(contents: { role: string; parts: { text: string }[] }[]): Record<string, unknown> {
+function v1Request(contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>): Record<string, unknown> {
     return {
         project: "aicode-consumers",
         requestId: `checkpoint/${CONV_ID}`,
@@ -315,4 +316,156 @@ test("#6457 D (AC-P4): truncateV1ContentsForBudget signs ALL surviving unsigned 
         const fcPart = (mt.parts as Array<Record<string, unknown>>).find((p) => p.functionCall !== undefined);
         assert.equal(fcPart?.thoughtSignature, undefined, "Claude model must not be stamped with Gemini thoughtSignature");
     }
+});
+
+function makeLargeValidPngBase64(width: number, height: number, rawBytes = 48_000): string {
+    const buf = Buffer.alloc(rawBytes, 0x41);
+    // PNG signature + 13-byte IHDR chunk carrying real width/height
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write("IHDR", 12, "ascii");
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    return buf.toString("base64");
+}
+
+function makeLargeValidJpegBase64(width: number, height: number, rawBytes = 48_000): string {
+    const buf = Buffer.alloc(rawBytes, 0x42);
+    // SOI + SOF0 carrying real height/width (offsets: marker @2, len @4, precision @6, h @7, w @9)
+    buf[0] = 0xff;
+    buf[1] = 0xd8;
+    buf[2] = 0xff;
+    buf[3] = 0xc0;
+    buf.writeUInt16BE(17, 4);
+    buf[6] = 8;
+    buf.writeUInt16BE(height, 7);
+    buf.writeUInt16BE(width, 9);
+    return buf.toString("base64");
+}
+
+test("AC-R2-5: v1internal checkpoint pixel-bills PNG/JPEG screenshots verbatim and passes reGuard after over-window truncation", async () => {
+    const pngB64 = makeLargeValidPngBase64(1024, 768, 48_000); // ~64K b64 chars (~16,000 bytes-tok > 11,500 guard wall, only 765 pixel-tok)
+    const jpegB64 = makeLargeValidJpegBase64(1280, 720, 48_000); // ~64K b64 chars (~16,000 bytes-tok > 11,500 guard wall, only 1105 pixel-tok)
+    const tailPngB64 = makeLargeValidPngBase64(1024, 768, 20_000); // ~26.7K b64 chars (~6,667 bytes-tok, 765 pixel-tok)
+
+    assert.deepEqual(decodeImageDims(pngB64), { w: 1024, h: 768 }, "test PNG must decode real pixel dimensions");
+    assert.deepEqual(decodeImageDims(jpegB64), { w: 1280, h: 720 }, "test JPEG must decode real pixel dimensions");
+    assert.ok(pixelTileEstimate(1024, 768) < 2_000 && Math.ceil(pngB64.length / 4) > 12_000);
+    assert.ok(pixelTileEstimate(1280, 720) < 2_000 && Math.ceil(jpegB64.length / 4) > 12_000);
+
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        // Matrix 1 & 2: small text + large PNG / JPEG screenshot passes through verbatim under pixel billing (no false truncation, no false 413).
+        for (const [label, mimeType, data] of [
+            ["PNG", "image/png", pngB64],
+            ["JPEG", "image/jpeg", jpegB64],
+        ] as const) {
+            const idxBefore = calls.length;
+            const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                { role: "user", parts: [{ text: `Inspect this ${label} screenshot` }, { inlineData: { mimeType, data } }] },
+                { role: "model", parts: [{ text: "Looking at it now." }] },
+                { role: "user", parts: [{ text: "Summarize what you see." }] },
+            ];
+            const res = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(contents));
+            assert.equal(res.status, 200, `${label} checkpoint must pass through verbatim under pixel billing, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.equal(calls.length, idxBefore + 1, `${label} checkpoint must be forwarded upstream`);
+            const seen = JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>;
+            const inner = seen.request as Record<string, unknown>;
+            assert.deepEqual(inner.contents, contents, `${label} checkpoint under pixel window must forward byte-identical (untruncated)`);
+        }
+
+        // Matrix 3: genuinely over-window text + retained tail PNG -> truncated to anchor + tail (keeping tail PNG), reGuard passes under pixel billing.
+        {
+            const idxBefore = calls.length;
+            const overContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                ...bigContents(28, 2_000), // ~14,000 text tokens > 10,000 window
+                { role: "user", parts: [{ text: "TAIL-SCREENSHOT-TURN" }, { inlineData: { mimeType: "image/png", data: tailPngB64 } }] },
+            ];
+            const res = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(overContents));
+            assert.equal(res.status, 200, `over-window checkpoint with tail PNG must truncate and pass reGuard, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.equal(calls.length, idxBefore + 1);
+            const inner = (JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>).request as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+            assert.ok(inner.contents.length < overContents.length, `expected truncated contents, got ${inner.contents.length}`);
+            const lastParts = inner.contents[inner.contents.length - 1]!.parts;
+            assert.ok(lastParts.some((p) => p.text === "TAIL-SCREENSHOT-TURN"), "tail turn text preserved");
+            assert.ok(lastParts.some((p) => (p.inlineData as { data?: string } | undefined)?.data === tailPngB64), "tail PNG preserved through truncation + reGuard");
+        }
+
+        // Matrix 4: over-window text + anchor carrying 48KB PNG (> bytes budget, < pixel window) -> reGuard passes under pixel billing (NOT false 413).
+        {
+            const idxBefore = calls.length;
+            const anchorImgContents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+                { role: "user", parts: [{ text: "ANCHOR-WITH-LARGE-PNG" }, { inlineData: { mimeType: "image/png", data: pngB64 } }] },
+                ...bigContents(28, 2_000).slice(1), // ~13,500 text tokens > 10,000 window
+            ];
+            const res = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(anchorImgContents));
+            assert.equal(res.status, 200, `over-window checkpoint with large anchor PNG must pass pixel-billed reGuard instead of false 413, got HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+            assert.equal(calls.length, idxBefore + 1);
+            const inner = (JSON.parse(calls[idxBefore]!.raw) as Record<string, unknown>).request as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+            assert.ok(inner.contents.length < anchorImgContents.length);
+            assert.ok(inner.contents[0]!.parts.some((p) => (p.inlineData as { data?: string } | undefined)?.data === pngB64), "anchor PNG preserved");
+        }
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
+
+test("AC-R2-5: restoreOutputBudget uses modelHint for model-less Google/v1internal bodies instead of colliding on '?'", () => {
+    _resetNoOutputCeilingWarningsForTest();
+    const logs: Array<{ level: string; msg: string }> = [];
+    const sess = { id: "v1-budget-hint-sess", metadata: {} as Record<string, unknown> };
+
+    // Google/v1internal inner payload carries no top-level `model` key.
+    const starvedGoogleBody: Record<string, unknown> = {
+        generationConfig: { maxOutputTokens: 128 },
+        tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+    };
+    restoreOutputBudget(starvedGoogleBody, sess, (level, msg) => logs.push({ level, msg }), undefined, false, "gemini-4-argon-high");
+    assert.equal((starvedGoogleBody.generationConfig as { maxOutputTokens: number }).maxOutputTokens, 32768);
+    assert.equal(
+        (sess.metadata.outputBudgetDegraded as { model?: string } | undefined)?.model,
+        "gemini-4-argon-high",
+        "degraded marker must record real modelHint instead of '?'",
+    );
+    assert.ok(
+        logs.some((l) => l.level === "warn" && l.msg.includes("model=gemini-4-argon-high")),
+        `no-ceiling warning must name modelHint, got: ${JSON.stringify(logs)}`,
+    );
+    assert.ok(
+        !logs.some((l) => l.msg.includes("model=?")),
+        "warning must not fall back to model=? when modelHint is provided",
+    );
+
+    // Healthy turn on a DIFFERENT model does not clear gemini-4-argon-high's marker;
+    // healthy turn on the SAME modelHint clears it cleanly.
+    restoreOutputBudget(
+        { generationConfig: { maxOutputTokens: 8192 }, tools: [{ functionDeclarations: [{ name: "read_file" }] }] },
+        sess,
+        () => {},
+        undefined,
+        false,
+        "claude-opus-4-6",
+    );
+    assert.equal(
+        (sess.metadata.outputBudgetDegraded as { model?: string } | undefined)?.model,
+        "gemini-4-argon-high",
+        "other modelHint must not collide and clear gemini's degraded marker",
+    );
+    restoreOutputBudget(
+        { generationConfig: { maxOutputTokens: 8192 }, tools: [{ functionDeclarations: [{ name: "read_file" }] }] },
+        sess,
+        () => {},
+        undefined,
+        false,
+        "gemini-4-argon-high",
+    );
+    assert.equal(sess.metadata.outputBudgetDegraded, undefined, "matching modelHint clears degraded marker on recovery");
 });

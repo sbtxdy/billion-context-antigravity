@@ -18,13 +18,13 @@ import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generatio
 import { type ProxyOptions } from "../config.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
-import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
+import { base64ImageCost, countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
 import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
-import { pickAdapter, runCompressLoop } from "../loop/index.js";
+import { createGoogleAdapter, pickAdapter, runCompressLoop, type LoopCtx } from "../loop/index.js";
 import { containsToolCallXmlFragment, createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
@@ -1250,13 +1250,25 @@ async function forwardCaptured(
                         const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
                         if (refolded) {
                             const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
-                            rejection = await resendOverflow(retryBody);
-                            if (mayRetryWithCap && rejection?.isOverflow && !clientAbort.signal.aborted) {
-                                const foldedCap = capOverflowOutput(retryBody, rejection);
-                                if (foldedCap !== null) rejection = await resendWithCap(foldedCap);
+                            const prevPrepared = prepared;
+                            const prevReplay = prevPrepared?.session.transient?.v1ContinuationReplay;
+                            prepared = refolded.prepared;
+                            try {
+                                rejection = await resendOverflow(retryBody);
+                                if (mayRetryWithCap && rejection?.isOverflow && !clientAbort.signal.aborted) {
+                                    const foldedCap = capOverflowOutput(retryBody, rejection);
+                                    if (foldedCap !== null) rejection = await resendWithCap(foldedCap);
+                                }
+                            } finally {
+                                if (rejection !== null) {
+                                    prepared = prevPrepared;
+                                    if (prevPrepared?.session.transient) {
+                                        if (prevReplay !== undefined) prevPrepared.session.transient.v1ContinuationReplay = prevReplay;
+                                        else delete prevPrepared.session.transient.v1ContinuationReplay;
+                                    }
+                                }
                             }
                             if (rejection === null) {
-                                prepared = refolded.prepared;
                                 log("info", `[${s.id}] context overflow — refolded and re-sent within the same request, upstream accepted (#1195)`);
                             }
                         }
@@ -1574,7 +1586,7 @@ async function forwardCaptured(
         // emitStreamError sends a protocol-appropriate error + finish so the
         // client ends cleanly instead of seeing a bare truncated stream.
         try {
-            const parsedReq = JSON.parse(typeof body === "string" ? body : body.toString("utf8"));
+            const parsedReq = JSON.parse(typeof wireBody === "string" ? wireBody : wireBody.toString("utf8"));
             const reqHeaders = buildForwardHeaders(headers);
             const absorbBlock = config.absorb;
             const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool;
@@ -1586,7 +1598,12 @@ async function forwardCaptured(
             const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
             const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true));
             const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "");
-            const adapter = pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
+            const activeAbsorbName = absorbActive ? absorbToolName(loopConfig) : undefined;
+            const activeRetrieveName = ccrEnabled(prepared.session) ? retrieveToolName(prepared.session) : undefined;
+            const adapter = prepared.protocol === "google"
+                ? createGoogleAdapter(parsedReq, prepared.google?.system, activeAbsorbName, prepared.google?.model, prepared.systemNotes, prepared.google?.systemParts, activeRetrieveName)
+                : pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, activeAbsorbName, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
+            const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             let foldCommittedInTurn = false;
             const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
             const loopSanctionedRewriteIds = new Set<string>(prepared.sanctionedRewrittenIds ?? []);
@@ -1632,6 +1649,9 @@ async function forwardCaptured(
                                 const cachedPrefix =
                                     usageGradeInputBaseline(prepared.session) ||
                                     effectiveTokenCount(prepared.session, out).tokens;
+                                const bpImageTarget = loopBillingUpstream ?? targetOrigin;
+                                const bpImageBilling = imageBillingFor(opts, bpImageTarget);
+                                const bpImageCap = imageTokenCapFor(opts, bpImageTarget);
                                 const bpRes = applyBatchPrunePass(out, {
                                     config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0 },
                                     ledger: bpLedger,
@@ -1653,6 +1673,7 @@ async function forwardCaptured(
                                               maxPreviewLines: resolvedLoopCfg.ccr.maxPreviewLines,
                                           }
                                         : undefined,
+                                    estimateImageTokens: (info) => base64ImageCost(info.base64, bpImageBilling, bpImageCap),
                                 });
                                 prepared.session.stats.pendingFoldPrune = false;
                                 out = bpRes.messages;
@@ -1720,7 +1741,6 @@ async function forwardCaptured(
                 });
             };
             const loopDumpDir = opts.dumpSse;
-            const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             let baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
             let pendingInitNudgeTail: BiliMessage[] = [];
             if (prepared.protocol === "google") {
@@ -1766,9 +1786,33 @@ async function forwardCaptured(
                     }
                 }
             };
+            const loopCtx: LoopCtx & Pick<RewriteCtx, "lastNudge"> = {
+                core,
+                config,
+                messages: loopMessages,
+                compressMessages: prepared.originalMessages,
+                absorbViewMode,
+                session: prepared.session,
+                reply,
+                log: ctx.log,
+                lastNudge: prepared.nudge,
+                proxyUrl,
+                skippedProxy,
+                upstreamOrigin: targetOrigin,
+                protocol: prepared.protocol,
+                textProtocol: false,
+                debug: opts.debug,
+                refreshFolded,
+                sanctionedRewriteIds,
+                onTurnCleanComplete,
+                visibilityMarkers,
+                dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined,
+                imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` },
+                imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream),
+            };
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, absorbViewMode, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, sanctionedRewriteIds, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
+                loopCtx,
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,

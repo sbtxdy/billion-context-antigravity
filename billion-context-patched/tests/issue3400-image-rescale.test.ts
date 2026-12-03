@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { Jimp } from "jimp";
-import { type BiliMessage } from "acp-kernel/wire";
+import { coreToGoogle, googleToCore, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
 
 // #3400: egress image rescale (simplified re-do of #3295's removal). Contract:
@@ -22,7 +22,8 @@ const {
     buildRescaleNote, clearRescaleEncodeCache,
 } = await import("../src/image-rescale.js");
 const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/store.js");
-const { defaultConfig } = await import("acp-kernel");
+const { assignRefs, defaultConfig } = await import("acp-kernel");
+const { judgeInboundOutbound } = await import("../src/invariant-judge.js");
 const { startServer } = await import("../src/server.js");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.js");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.js");
@@ -620,4 +621,129 @@ test("AC-H4 (reviewer P1): Responses split multi-image user cores rescale own im
     assert.notEqual(out2.rawResponseImagePart?.image_url, url2, "core2 rawResponseImagePart must reflect rescaled bytes");
     assert.equal(out1.rawResponseImagePart?.image_url, `data:image/png;base64,${out1.imageBase64}`);
     assert.equal(out2.rawResponseImagePart?.image_url, `data:image/png;base64,${out2.imageBase64}`);
+});
+
+test("AC-R2-2: googleToCore -> applyImageRescalePass -> coreToGoogle preserves [bili][resized] + exact handles and passes invariant-judge across user inlineData, snake_case inline_data, model inlineData, and functionResponse.parts", async () => {
+    const BIG_USER_CAMEL = await makePng(2100, 1500);
+    const BIG_MODEL = await makePng(2000, 1450);
+    const BIG_USER_SNAKE = await makePng(1950, 1400);
+    const BIG_FR = await makePng(1900, 1350);
+
+    const body: GoogleRequestBody = {
+        contents: [
+            {
+                role: "user",
+                parts: [
+                    { text: "inspect camelCase user screenshot" },
+                    { inlineData: { mimeType: "image/png", data: BIG_USER_CAMEL.b64 } },
+                ],
+            },
+            {
+                role: "model",
+                parts: [
+                    { text: "here is the generated diagram" },
+                    { inlineData: { mimeType: "image/png", data: BIG_MODEL.b64 } },
+                ],
+            },
+            {
+                role: "user",
+                parts: [
+                    { text: "inspect snake_case user screenshot" },
+                    { inline_data: { mime_type: "image/png", data: BIG_USER_SNAKE.b64 } },
+                ],
+            },
+            {
+                role: "model",
+                parts: [
+                    { functionCall: { id: "call_cap_1", name: "capture_view", args: { tab: 1 } } },
+                ],
+            },
+            {
+                role: "user",
+                parts: [
+                    {
+                        functionResponse: {
+                            id: "call_cap_1",
+                            name: "capture_view",
+                            response: { output: "captured viewport" },
+                            parts: [{ inlineData: { mimeType: "image/png", data: BIG_FR.b64 } }],
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+
+    const { msgs: inbound } = googleToCore(body);
+    const inlineCores = inbound.filter((m) => m.imagePart === true);
+    assert.equal(inlineCores.length, 3, "googleToCore marks all three inlineData/inline_data cores with imagePart: true");
+    assert.deepEqual(inlineCores.map((m) => m.role), ["user", "assistant", "user"]);
+
+    const { session, ctx } = ctxFor("s-ac-r2-2-google-roundtrip", true);
+    session.state.messageRefs = assignRefs(inbound, {
+        existing: session.state.messageRefs,
+        nextIndex: 1,
+    }).map;
+
+    const userCamelCore = inlineCores[0]!;
+    const modelImgCore = inlineCores[1]!;
+    const userSnakeCore = inlineCores[2]!;
+    const frCore = inbound.find((m) => m.contentType === "tool-result")!;
+    const refUserCamel = session.state.messageRefs.byRaw[userCamelCore.id]!;
+    const refModelImg = session.state.messageRefs.byRaw[modelImgCore.id]!;
+    const refUserSnake = session.state.messageRefs.byRaw[userSnakeCore.id]!;
+    const refFr = session.state.messageRefs.byRaw[frCore.id]!;
+    assert.match(refUserCamel, /^m\d{5}$/);
+    assert.match(refModelImg, /^m\d{5}$/);
+    assert.match(refUserSnake, /^m\d{5}$/);
+    assert.match(refFr, /^m\d{5}$/);
+
+    const rescaled = await applyImageRescalePass(inbound, ctx);
+    const imgNotes = rescaled.filter((m) => m.id.startsWith("acp_imgnote_"));
+    assert.equal(imgNotes.length, 4, "all four rescaled Google image cores emit adjacent acp_imgnote_* messages");
+    assert.deepEqual(
+        imgNotes.map((m) => m.role),
+        ["user", "assistant", "user", "user"],
+        "adjacent note preserves m.role for user/model inline images and uses user for functionResponse",
+    );
+
+    const outboundContents = coreToGoogle(rescaled, { model: "gemini-2.5-pro" });
+    assert.deepEqual(
+        outboundContents.map((c) => c.role),
+        ["user", "model", "user", "model", "user"],
+        "coreToGoogle merges adjacent same-role note messages without breaking role alternation",
+    );
+
+    // 1. User camelCase inlineData shrunk + [bili][resized] note with exact handle
+    const c0Img = outboundContents[0]!.parts.find((p) => p.inlineData?.data);
+    const c0Note = outboundContents[0]!.parts.find((p) => typeof p.text === "string" && p.text.includes("[bili][resized]"));
+    assert.ok(c0Img?.inlineData?.data && c0Img.inlineData.data.length < BIG_USER_CAMEL.b64.length, "user inlineData bytes shrunk");
+    assert.ok(c0Note?.text?.includes(`acp_read_original_image("${refUserCamel}")`), `user camelCase note missing handle ${refUserCamel}: ${c0Note?.text}`);
+
+    // 2. Model inlineData shrunk + [bili][resized] note with exact handle inside role:"model"
+    const c1Img = outboundContents[1]!.parts.find((p) => p.inlineData?.data);
+    const c1Note = outboundContents[1]!.parts.find((p) => typeof p.text === "string" && p.text.includes("[bili][resized]"));
+    assert.ok(c1Img?.inlineData?.data && c1Img.inlineData.data.length < BIG_MODEL.b64.length, "model inlineData bytes shrunk");
+    assert.ok(c1Note?.text?.includes(`acp_read_original_image("${refModelImg}")`), `model note missing handle ${refModelImg}: ${c1Note?.text}`);
+
+    // 3. User snake_case inline_data shrunk + [bili][resized] note with exact handle
+    const c2Img = outboundContents[2]!.parts.find((p) => p.inline_data?.data);
+    const c2Note = outboundContents[2]!.parts.find((p) => typeof p.text === "string" && p.text.includes("[bili][resized]"));
+    assert.ok(c2Img?.inline_data?.data && c2Img.inline_data.data.length < BIG_USER_SNAKE.b64.length, "user snake_case inline_data bytes shrunk");
+    assert.ok(c2Note?.text?.includes(`acp_read_original_image("${refUserSnake}")`), `user snake_case note missing handle ${refUserSnake}: ${c2Note?.text}`);
+
+    // 4. functionResponse.parts inlineData shrunk + [bili][resized] note ordered safely before functionResponse
+    const c4Parts = outboundContents[4]!.parts;
+    const c4NoteIdx = c4Parts.findIndex((p) => typeof p.text === "string" && p.text.includes("[bili][resized]"));
+    const c4FrIdx = c4Parts.findIndex((p) => p.functionResponse !== undefined);
+    assert.ok(c4NoteIdx >= 0 && c4FrIdx >= 0 && c4NoteIdx < c4FrIdx, "Gemini user part order places note before functionResponse");
+    const c4FrImg = c4Parts[c4FrIdx]!.functionResponse?.parts?.[0]?.inlineData?.data;
+    assert.ok(c4FrImg && c4FrImg.length < BIG_FR.b64.length, "functionResponse.parts inlineData bytes shrunk");
+    assert.ok(c4Parts[c4NoteIdx]!.text?.includes(`acp_read_original_image("${refFr}")`), `functionResponse note missing handle ${refFr}: ${c4Parts[c4NoteIdx]!.text}`);
+
+    // 5. Full inbound vs re-parsed outbound invariant-judge verification (including assistant rescale note)
+    const { msgs: outboundCore } = googleToCore({ contents: outboundContents });
+    const verdict = judgeInboundOutbound(inbound, outboundCore);
+    assert.equal(verdict.ok, true, `invariant-judge must pass cleanly: ${JSON.stringify(verdict.violations)}`);
+    assert.deepEqual(verdict.violations, []);
 });

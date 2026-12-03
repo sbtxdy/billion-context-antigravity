@@ -4,7 +4,7 @@ import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadOptions } from "../config.js";
+import { loadConfigFile, loadOptions, RESTART_REQUIRED_CONFIG_KEYS } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
@@ -167,25 +167,6 @@ function cachedStorageDiskSummary(store: ReturnType<typeof getStore>, forceRefre
     diskSummaryCache = { store, at: now, value };
     return value;
 }
-
-const RESTART_REQUIRED_CONFIG_KEYS = [
-    "host",
-    "port",
-    "upstream",
-    "logFile",
-    "log",
-    "sessionHeader",
-    "mitm",
-    "storage",
-    "streamErrorShape",
-    "degenerateTurn",
-    "subagentSplit",
-    "personaSplit",
-    "forkAdoption",
-    "affinitySimhash",
-    "resumeInheritance",
-    "maskHosts",
-] as const;
 
 interface ConfigReloadState {
     lastConfigReloadedAt: number | null;

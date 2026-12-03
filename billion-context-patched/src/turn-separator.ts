@@ -20,6 +20,35 @@ export function isResponsesTurnSeparatorId(id: string): boolean {
     return id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX);
 }
 
+const OUTBOUND_SYNTHETIC_ID_PREFIXES = [
+    "acp_retrieved_",
+    "acp_latched_nudge_",
+    "acp_tail_",
+    "acp_imgnote_",
+    "acp_deferred_",
+    "acp_loop_",
+    RESPONSES_TURN_SEPARATOR_ID_PREFIX,
+    "acp_truncation_retry_",
+    "acp_degenerate_retry_",
+    "acp_draft_tail_retry_",
+] as const;
+
+function isOutboundSyntheticId(id: string): boolean {
+    for (const prefix of OUTBOUND_SYNTHETIC_ID_PREFIXES) {
+        if (id.startsWith(prefix)) return true;
+    }
+    return false;
+}
+
+/** #5139 + AC-R2-3: host-synthesized outbound messages exist ONLY in the send
+ *  view — the apply view has none of these ids, so any analysis pass screened
+ *  against the apply view must strip them first or range endpoints/gaps can
+ *  silently drop valid units. No-op when absent. */
+export function withoutOutboundSynthetics<T extends { id?: string }>(messages: T[]): T[] {
+    const isSynthetic = (m: T): boolean => typeof m.id === "string" && isOutboundSyntheticId(m.id);
+    return messages.some(isSynthetic) ? messages.filter((m) => !isSynthetic(m)) : messages;
+}
+
 /** #5139: the markers exist ONLY in the send view — the apply view has none of
  *  these ids, so any analysis pass screened against the apply view must run on
  *  the send view minus them, or range endpoints landing on a marker ref vanish

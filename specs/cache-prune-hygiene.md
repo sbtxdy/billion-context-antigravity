@@ -45,6 +45,9 @@
 - **AC-11 跨阶段端到端凭证脱敏、嵌套 JSON 清洗与 `batchPrune` 零反转保护**：① `ingestClean` 支持递归清洗/脱敏 Google `functionResponse.response` 嵌套对象/数组字符串与非媒体 `fr.parts[].text`（V2 补丁确定性重放并兼容旧版 V1 账本），且前置到 `core.processTurn` 之前执行；CCR 归档、折叠归档（`storeCoveredOriginals`/`collectBlockContent`）、`preflightCompress`、Turn 2+ 重发 `rawGoogleParts`/`session.lastMessages` SQLite 快照、`acp_retrieve` 与分段 `decompress` 全链路零明文泄露并保持出站字节级缓存稳定。② `batchPrune` 的 `shed-old-media` 剥离 CCR 占位符携带的旧图时不复活原始大文本；`pendingFoldPrune` 单次消费且 Round 2 失败/非流式/旁路后不残留跨轮强拆热缓存；同回合 `preflight` 重建与 400 `overflowRefold` 抑制重复推进 `turnCounter`（`overflowRefold` 同步回退 `requests`）；`postRebuildAnchor` 下 `emergency-snip` 不二次扣减重放节省；`resetSessionCompression` 清理失效 `batchPrune` 账本。③ `compress-audit` 覆盖中文时间复合词变体（`本周报`/`上周末`/`下周会`/`3天前后`/`第2天前`）、带点号 Windows 目录名与多组花括号路径笛卡尔展开。
   - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `AC-H2: redactSecrets holds end-to-end across CCR arrival, compress fold archival, acp_retrieve, range decompress, and nested JSON`、`AC-H6: compress-audit compound dates, dotted Windows directories, and multi-group brace paths`；`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `AC-H3: shed-old-media strips aged screenshot from CCR-stored functionResponse without resurrecting raw text`、`AC-H3: pendingFoldPrune is single-use and failed Round 2 cannot trigger phantom fold-piggyback on next turn`、`AC-H3: internalRebuild suppresses batchPrune.turnCounter increment`、`AC-H3: postRebuildAnchor sets currentTokensReflectsReplay=true without double-subtracting`、`AC-H3: resetSessionCompression clears stale batchPrune ledger`
 
+- **AC-12 Antigravity 工具排除增强、`dedupReads` 截断护栏、`shedOldMedia` 像素计图与裸 URL 日期豁免**：① `ingestClean` 默认排除 Antigravity 内置编辑/搜索工具（`replace_file_content`、`multi_replace_file_content`、`write_to_file`、`grep_search`、`find_by_name`、`batch_search`）并支持单下划线 MCP 尾缀识别（覆盖 `mcp_agyrs_agyrs_apply_edits`/`mcp_agyrs_agyrs_batch_search`，不误排 `run_command`/`exec`，且密钥脱敏照常生效）。② `dedupReads` 对含截断标志或省略 `EndLine` 且无法由输出头证明完整覆盖 `[oldStart, oldEnd]` 的新读取拒绝覆盖早先显式范围（同起点的无行号重读仍正常去重）。③ `prepareGoogle`、`refreshFolded` 与 `batchPrune` 默认估图统一采用像素口径（`base64ImageCost(..., "pixels")`，无头假数据封顶 `16_384`），杜绝单张 PNG 高估冲破热缓存或毒化估算水位。④ `compressAudit.groundRelativeDates` 跳过裸 `http(s)://`/`ftp://`/`file://` URL（遇中文标点截断）。
+  - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `AC-R2-4 shedOldMedia pixel estimation: 400KB 1920x1080 PNG never inflates savedTokens, never breaks hot 100K cache via cadoc-profitable, and never poisons prefix estimate`、`AC-R2-4 dedupReads truncation guard: unbounded truncated read never deletes earlier L500-L800 slice, same unbounded reads dedup, and ingestClean(redactSecrets)+dedup-read composes safely`；`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `AC-R2-4 ingestClean Antigravity tool exclusion matrix preserves code/CRLF/repeated lines while still cleaning run_command and redacting secrets`、`AC-R2-4 groundRelativeDates protects bare http(s)/ftp/file URLs while grounding surrounding EN/ZH relative dates`
+
 ## 5. 明确不做什么（Non-Goals）
 
 - 不在裁剪、脱敏或摘要质检中调用任何外部 LLM 或网络服务。
@@ -53,6 +56,8 @@
 - 不保留已下线的 `outputSteering` / `effortRouting`、`blockOps`（`acp_retire`/`acp_restore`/`acp_rewrite`）运行期模块（历史配置残留键静默忽略以保向后兼容）。
 - 不裁剪仍在近期保护窗口内的最新工具输出、思考分片或未闭合的工具调用对。
 - 不针对“无冒号 JSON 换行”引入高复杂度词法路径拆分（`compressAudit` 默认为非阻塞 `warn` 模式）。
+- 不针对中文相对日期做穷举单字白名单军备竞赛（仅豁免裸 URL 与既有常见复合词，`compressAudit` 默认仍为非阻塞 `warn` 模式）。
+- 不为 `batchPrune.purgeErrorInputs` 引入深层嵌套数组/对象编辑入参改写逻辑。
 
 ## 6. 技术约束（Constraints）
 

@@ -33,6 +33,12 @@ const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> = Objec
         "write_file",
         "multi_edit",
         "apply_edits",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "grep_search",
+        "find_by_name",
+        "batch_search",
     ],
     maxLedgerEntries: 4000,
     redactSecrets: false,
@@ -236,6 +242,9 @@ function isToolExcludedFromIngestClean(
             full.startsWith(`${pat}.`) ||
             full.startsWith(`${pat}__`)
         ) {
+            return true;
+        }
+        if (/^[a-z0-9][a-z0-9_-]*$/.test(pat) && (full.endsWith(`_${pat}`) || base.endsWith(`_${pat}`))) {
             return true;
         }
     }

@@ -422,7 +422,10 @@ async function handleRequest(
                 resolveContextLimit(opts.routes, upstreamOrigin, v1Model)
                 ?? (v1Model ? capRegistryWindowByStandard(v1Model, peekRegistryContext(v1Model, v1Host), hasV1TierEvidence) : undefined)
                 ?? config.modelContextLimit;
-            const guard = sideRequestGuard(unwrapped.inner, "google", window);
+            const v1ImageTarget = route?.rewrittenUrl ?? upstreamOrigin;
+            const v1ImageBilling = imageBillingFor(opts, v1ImageTarget);
+            const v1ImageCap = imageTokenCapFor(opts, v1ImageTarget);
+            const guard = sideRequestGuard(unwrapped.inner, "google", window, v1ImageBilling, v1ImageCap);
             const requestTypeLabel = typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro";
             if (!guard.blocked) {
                 log("info", `v1internal background utility call (requestType=${requestTypeLabel}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
@@ -436,7 +439,7 @@ async function handleRequest(
             const budget = guard.limit - overhead;
             const truncated = truncateV1ContentsForBudget(unwrapped.inner.contents, budget, { model: v1Model });
             const truncatedInner = { ...unwrapped.inner, contents: truncated.contents };
-            const reGuard = sideRequestGuard(truncatedInner, "google", window);
+            const reGuard = sideRequestGuard(truncatedInner, "google", window, v1ImageBilling, v1ImageCap);
             if (truncated.contents.length > 0 && !reGuard.blocked) {
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
@@ -1041,7 +1044,7 @@ async function handleRequest(
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
         if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), false);
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), false, requestModel);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).

@@ -10,23 +10,29 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import type { CoreMessage } from "acp-kernel";
+import { createCore, defaultConfig, resolvePrompts, type Config, type CoreMessage } from "acp-kernel";
+import type { GoogleContent } from "acp-kernel/wire";
 import {
     _resetAffinityPersistForTest,
     flushPrefixAffinity,
     hydrateAffinityUnified,
 } from "../src/affinity-persist.ts";
 import { auditCompressedBlock } from "../src/compress-audit.ts";
-import { loadOptions } from "../src/config.ts";
+import { applyCompressSettings } from "../src/compress-settings.ts";
+import { parseCompressInput } from "../src/compress-tool.ts";
+import { RESTART_REQUIRED_CONFIG_KEYS, loadOptions } from "../src/config.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { prefixAffinity } from "../src/prefix-affinity.ts";
 import { deriveTitle, startServer } from "../src/server.ts";
+import { prepareGoogle } from "../src/server/prepare-google.ts";
 import {
     _resetSessionsForTest,
     closeSessionStorage,
     flushAllSessions,
+    getSession,
     initSessions,
 } from "../src/session.ts";
+import { applyRanges } from "../src/stream.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
 import {
     displaySessionTitle,
@@ -1708,4 +1714,412 @@ test("AC-H5: PUT /__bili/config and POST /__bili/config/reload synchronize ident
         else process.env.BILI_CONFIG_FILE = prevCfg;
         rmrf(dir);
     }
+});
+
+test("AC-R2-6: pure SQLite + ingestClean folded session stays on deltaIngests across turns instead of falling back to path=full", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-r2-6-sqlite-delta-"));
+    const prevStateDir = process.env.BILI_STATE_DIR;
+    const prevSessionsDir = process.env.BILI_SESSIONS_DIR;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    const prevJsonWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    let store: SessionStore | null = null;
+    try {
+        const sessionsDir = path.join(dir, "sessions");
+        mkdirSync(sessionsDir, { recursive: true });
+        process.env.BILI_STATE_DIR = dir;
+        process.env.BILI_SESSIONS_DIR = sessionsDir;
+        process.env.BILI_STORAGE_UNIFIED = "sqlite";
+        process.env.BILI_STORAGE_JSON_WRITER = "off";
+        _resetSessionsForTest();
+        store = new SessionStore({ dir: sessionsDir, enabled: true, debounceMs: 0 });
+        _setStoreForTest(store);
+        assert.equal(store.replicasAvailable(), true, "pure SQLite store must be active");
+
+        const shadowStats = (store as unknown as {
+            shadow: { stats: { ingests: number; deltaIngests: number } };
+        }).shadow.stats;
+
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as http.IncomingMessage;
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: false },
+            ingestClean: { enabled: true },
+        }) as Config;
+        cfg.compress.minCompressRange = 50;
+        cfg.preserveRecentMessages = 2;
+        cfg.preserveRecentTokens = 100;
+
+        const session = getSession("ac-r2-6-sqlite-delta-sess", {
+            protocol: "google",
+            upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com",
+        });
+
+        const contents: GoogleContent[] = [
+            { role: "user", parts: [{ text: "opening task request" }] },
+            { role: "model", parts: [{ text: "opening reply" }] },
+            { role: "user", parts: [{ text: "early turn " + "alpha detail ".repeat(120) }] },
+            { role: "model", parts: [{ text: "early reply " + "beta answer ".repeat(120) }] },
+            { role: "user", parts: [{ text: "continue step 1" }] },
+        ];
+
+        // Turn 1: establish session & commit an active compression block so resident folding shrinks lastMessages
+        session.inFlight = 1;
+        const prep1 = await prepareGoogle(
+            { contents: structuredClone(contents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-2.5-pro",
+            true,
+            false,
+            "https://daily-cloudcode-pa.googleapis.com",
+            fakeReq,
+        );
+        const r0 = session.state.messageRefs.byRaw[prep1.processedMessages[2]!.id]!;
+        const r1 = session.state.messageRefs.byRaw[prep1.processedMessages[3]!.id]!;
+        const foldRes = applyRanges(
+            parseCompressInput({
+                content: [{
+                    startId: r0,
+                    endId: r1,
+                    summary: "Compressed early alpha/beta investigation details for AC-R2-6 delta persistence test.",
+                    topic: "Early details",
+                }],
+            }),
+            {
+                core,
+                config: cfg,
+                messages: prep1.processedMessages,
+                compressMessages: prep1.originalMessages,
+                session,
+                log: () => {},
+            },
+        );
+        assert.equal(foldRes.outcome, "applied");
+        assert.equal(foldRes.blocksCreated, 1);
+        session.inFlight = 0;
+        await store.writeNow(session);
+
+        // Turn 2: settle post-fold raw watermark, then go idle so foldResidentTail sets lastMessagesFolded = true
+        contents.push(
+            { role: "model", parts: [{ text: "step 1 done" }] },
+            { role: "user", parts: [{ text: "run command for step 2" }] },
+        );
+        session.inFlight = 1;
+        await prepareGoogle(
+            { contents: structuredClone(contents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-2.5-pro",
+            true,
+            false,
+            "https://daily-cloudcode-pa.googleapis.com",
+            fakeReq,
+        );
+        session.inFlight = 0;
+        await store.writeNow(session);
+        await new Promise((r) => setImmediate(r));
+        assert.equal(session.lastMessagesFolded, true, "precondition: idle folded session must hold folded resident view");
+        assert.ok(session.state.blocks.some((b) => b.active), "precondition: session has an active fold block");
+
+        // Turns 3 & 4: append new cleanable tool results while session enters prepareGoogle with lastMessagesFolded=true.
+        // Without deferring ingestClean's markDirty past snapshotMessages, the writerOff microtask fires during
+        // yieldToEventLoop() with the short folded snapshot and forces every turn onto path=full.
+        const ingestsBefore = shadowStats.ingests;
+        const deltaBefore = shadowStats.deltaIngests;
+        for (let turnIdx = 3; turnIdx <= 4; turnIdx++) {
+            const callId = `call_cmd_${turnIdx}`;
+            contents.push(
+                { role: "model", parts: [{ functionCall: { id: callId, name: "run_command", args: { CommandLine: `echo turn-${turnIdx}` } } }] },
+                { role: "user", parts: [{ functionResponse: { id: callId, name: "run_command", response: { output: `\u001b[32mPASS turn ${turnIdx}\u001b[0m\n${"ok-line ".repeat(20)}` } } }] },
+                { role: "model", parts: [{ text: `completed turn ${turnIdx}` }] },
+                { role: "user", parts: [{ text: `proceed after turn ${turnIdx}` }] },
+            );
+            assert.equal(session.lastMessagesFolded, true, `turn ${turnIdx} precondition: session starts folded`);
+            session.inFlight = 1;
+            await prepareGoogle(
+                { contents: structuredClone(contents) },
+                baseOpts,
+                core,
+                cfg,
+                prompts,
+                {},
+                () => {},
+                session,
+                false,
+                200_000,
+                "gemini-2.5-pro",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            session.inFlight = 0;
+            await store.writeNow(session);
+            await new Promise((r) => setImmediate(r));
+        }
+
+        const ingestsAdded = shadowStats.ingests - ingestsBefore;
+        const deltaAdded = shadowStats.deltaIngests - deltaBefore;
+        assert.ok(ingestsAdded >= 2, `expected >=2 ingests across turns 3-4, got ${ingestsAdded}`);
+        assert.equal(
+            deltaAdded,
+            ingestsAdded,
+            `folded pure-SQLite + ingestClean turns must stay 100% on deltaIngests (ingests=+${ingestsAdded}, delta=+${deltaAdded})`,
+        );
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        store?.closeQuietly();
+        if (prevStateDir === undefined) delete process.env.BILI_STATE_DIR;
+        else process.env.BILI_STATE_DIR = prevStateDir;
+        if (prevSessionsDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessionsDir;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        if (prevJsonWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevJsonWriter;
+        rmrf(dir);
+    }
+});
+
+test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts and dashboard putCfg displays restart toast", async () => {
+    // Part A: verify single source of truth list and PUT /__bili/config response for newly unified keys
+    assert.equal(RESTART_REQUIRED_CONFIG_KEYS.length, 16);
+    for (const k of ["forkAdoption", "maskHosts", "subagentSplit", "personaSplit", "affinitySimhash", "resumeInheritance", "streamErrorShape", "degenerateTurn"] as const) {
+        assert.ok(RESTART_REQUIRED_CONFIG_KEYS.includes(k), `RESTART_REQUIRED_CONFIG_KEYS must include ${k}`);
+    }
+
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-r2-6-restart-keys-"));
+    const cfgPath = path.join(dir, "config.json");
+    writeFileSync(cfgPath, JSON.stringify({ forkAdoption: true, maskHosts: false, debug: false }, null, 2), "utf8");
+    const prevCfg = process.env.BILI_CONFIG_FILE;
+    let proxy: http.Server | null = null;
+    try {
+        process.env.BILI_CONFIG_FILE = cfgPath;
+        const upstreamPort = await freePort();
+        proxy = await startServer({
+            ...loadOptions({}),
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upstreamPort}`,
+            logFile: "off",
+        });
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+
+        const putRes = await rawHttpRequest({
+            port,
+            method: "PUT",
+            path: "/__bili/config",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ file: JSON.stringify({ forkAdoption: false, maskHosts: true, debug: false }, null, 2) }),
+        });
+        assert.equal(putRes.status, 200, `PUT /__bili/config failed: ${putRes.body}`);
+        const putJson = JSON.parse(putRes.body) as { ok: boolean; restartRequired?: boolean; restartKeys?: string[] };
+        assert.equal(putJson.ok, true);
+        assert.equal(putJson.restartRequired, true, "modifying forkAdoption/maskHosts must return restartRequired: true");
+        assert.ok(putJson.restartKeys?.includes("forkAdoption"), `restartKeys should include forkAdoption: ${JSON.stringify(putJson)}`);
+        assert.ok(putJson.restartKeys?.includes("maskHosts"), `restartKeys should include maskHosts: ${JSON.stringify(putJson)}`);
+
+        let hRes = await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` });
+        const deadline = Date.now() + 5_000;
+        while (hRes.status === 503 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 25));
+            hRes = await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` });
+        }
+        assert.equal(hRes.status, 200);
+        const health = JSON.parse(hRes.body) as { configRestartRequired: boolean };
+        assert.equal(health.configRestartRequired, true, "/__bili/health must agree that restart is required");
+    } finally {
+        if (proxy) await closeServer(proxy);
+        if (prevCfg === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = prevCfg;
+        rmrf(dir);
+    }
+
+    // Part B: real dashboard JS in VM — putCfg receiving restartRequired: true emits a toast containing "重启"
+    const html = renderPage("http://127.0.0.1:8787", "0.1.218");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch, "renderPage must include inline <script>");
+    const scriptCode = scriptMatch![1]!;
+
+    class SimpleEl {
+        private _id = "";
+        get id(): string { return this._id; }
+        set id(v: string) {
+            this._id = String(v);
+            if (this._id) byId.set(this._id, this);
+        }
+        tagName: string;
+        hidden = false;
+        disabled = false;
+        checked = false;
+        type = "";
+        value = "";
+        textContent = "";
+        innerHTML = "";
+        className = "";
+        style: Record<string, string> = {};
+        dataset: Record<string, string> = {};
+        children: SimpleEl[] = [];
+        parentElement: SimpleEl | null = null;
+        listeners = new Map<string, Array<(ev: unknown) => void>>();
+        attrs = new Map<string, string>();
+        classList = {
+            set: new Set<string>(),
+            add: (...c: string[]) => c.forEach((x) => this.classList.set.add(x)),
+            remove: (...c: string[]) => c.forEach((x) => this.classList.set.delete(x)),
+            toggle: (c: string, f?: boolean) => { if (f === undefined ? !this.classList.set.has(c) : f) this.classList.set.add(c); else this.classList.set.delete(c); },
+            contains: (c: string) => this.classList.set.has(c),
+        };
+        constructor(tag = "div") { this.tagName = tag.toUpperCase(); }
+        setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); if (k === "id") { this.id = String(v); byId.set(this.id, this); } }
+        getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+        removeAttribute(k: string) { this.attrs.delete(k); }
+        appendChild(ch: SimpleEl) { ch.parentElement = this; this.children.push(ch); if (ch.id) byId.set(ch.id, ch); return ch; }
+        get options(): SimpleEl[] { return this.children; }
+        get lastChild(): SimpleEl | null { return this.children[this.children.length - 1] ?? null; }
+        removeChild(ch: SimpleEl | null) {
+            if (!ch) return null;
+            const idx = this.children.indexOf(ch);
+            if (idx >= 0) this.children.splice(idx, 1);
+            return ch;
+        }
+        append(...nodes: Array<SimpleEl | string>) {
+            for (const n of nodes) {
+                if (typeof n === "string") {
+                    const t = new SimpleEl("#text");
+                    t.textContent = n;
+                    this.appendChild(t);
+                } else {
+                    this.appendChild(n);
+                }
+            }
+        }
+        replaceChildren(...nodes: SimpleEl[]) {
+            this.children = [];
+            for (const n of nodes) this.appendChild(n);
+        }
+        remove() {
+            if (this.parentElement) {
+                const idx = this.parentElement.children.indexOf(this);
+                if (idx >= 0) this.parentElement.children.splice(idx, 1);
+            }
+        }
+        focus() {}
+        blur() {}
+        scrollIntoView() {}
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+            const list = this.listeners.get(type) ?? [];
+            list.push(fn);
+            this.listeners.set(type, list);
+        }
+        dispatchEvent(ev: { type: string }) {
+            for (const fn of this.listeners.get(ev.type) ?? []) fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...ev });
+        }
+        querySelector() { return null; }
+        querySelectorAll() { return []; }
+        closest() { return null; }
+        getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+    }
+
+    const byId = new Map<string, SimpleEl>();
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+        const el = new SimpleEl();
+        el.id = m[1]!;
+        byId.set(el.id, el);
+    }
+
+    const storageMap = new Map<string, string>();
+    const mockDoc = {
+        hidden: false,
+        documentElement: new SimpleEl("html"),
+        body: new SimpleEl("body"),
+        getElementById: (id: string) => byId.get(id) ?? null,
+        createElement: (tag: string) => new SimpleEl(tag),
+        createTextNode: (txt: string) => { const e = new SimpleEl("#text"); e.textContent = txt; return e; },
+        querySelector: (sel: string) => (sel.startsWith("#") ? byId.get(sel.slice(1)) ?? null : null),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+    };
+    const mockWindow: Record<string, unknown> = {
+        document: mockDoc,
+        location: { hash: "#/config", href: "http://127.0.0.1:8787/#/config", origin: "http://127.0.0.1:8787", pathname: "/" },
+        navigator: { language: "zh-CN", clipboard: { writeText: async () => {} } },
+        localStorage: {
+            getItem: (k: string) => storageMap.get(k) ?? null,
+            setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+            removeItem: (k: string) => { storageMap.delete(k); },
+        },
+        addEventListener: () => {},
+        history: { replaceState: () => {}, pushState: () => {} },
+        matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+        requestAnimationFrame: (fn: () => void) => { fn(); return 1; },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        fetch: async (url: string, init?: { method?: string }) => {
+            if (url.endsWith("/config") && init?.method === "PUT") {
+                const body = { ok: true, applied: ["config file"], restartRequired: true, restartKeys: ["forkAdoption", "maskHosts"] };
+                return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+            }
+            if (url.endsWith("/config")) {
+                const body = { path: "D:\\demo\\bili-antigravity.json", raw: JSON.stringify({ forkAdoption: false, maskHosts: true }, null, 2), passthrough: { enabled: false, source: null }, providers: {} };
+                return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+            }
+            if (url.endsWith("/pricing")) {
+                return { ok: true, status: 200, json: async () => ({ models: [] }), text: async () => '{"models":[]}' };
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+        },
+        URLSearchParams,
+        AbortController,
+        Event: class { type: string; constructor(t: string) { this.type = t; } },
+        console, Date, Math, JSON, Promise, Set, Map, RegExp, Error, Object, Array, Number, String, Boolean, encodeURIComponent, decodeURIComponent,
+    };
+    mockWindow.window = mockWindow;
+    mockWindow.self = mockWindow;
+    mockWindow.globalThis = mockWindow;
+
+    const flushMicrotasks = async () => {
+        for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    vm.runInNewContext(scriptCode, mockWindow, { timeout: 5000 });
+    await flushMicrotasks();
+
+    const saveFileBtn = byId.get("save-file");
+    assert.ok(saveFileBtn, "#save-file button must exist");
+    byId.get("cfg-file-edit")!.value = JSON.stringify({ forkAdoption: false, maskHosts: true }, null, 2);
+    saveFileBtn!.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const toastHost = byId.get("toast-host")!;
+    const messages = toastHost.children.map((el) => el.textContent);
+    assert.equal(
+        toastHost.children.some((el) => el.className.includes("err")),
+        false,
+        `expected no error toast during config load/save, got ${JSON.stringify(messages)}`,
+    );
+    assert.ok(
+        messages.some((m) => m.includes("重启") && m.includes("forkAdoption")),
+        `expected restart-required toast containing "重启" and changed keys, got ${JSON.stringify(messages)}`,
+    );
 });

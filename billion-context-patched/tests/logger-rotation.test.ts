@@ -230,3 +230,104 @@ test("internal 10MB rotation: post-rotation line lands in the fresh file", async
         rmrf(dir);
     }
 });
+
+test("AC-R2-7: failed sealActiveLog applies exponential backoff, skips syscall storm during cooldown, and resets after recovery", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-logger-backoff-"));
+    const file = path.join(dir, "bili.log");
+    const archivePath = `${file}.archive`;
+    const origDateNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+
+    configureLogRetention({ segmentBytes: 256, budgetBytes: 1024 * 1024 });
+    configureLogger(file);
+    try {
+        // Seed active file past segmentBytes while blocking archive directory creation
+        // with a regular file so sealActiveLog() deterministically returns { sealed: null }.
+        fs.writeFileSync(archivePath, "lock-blocker");
+        log("info", "seed-" + "a".repeat(300));
+
+        // Failure #1 at t=0 -> enters 5s backoff window
+        log("info", "rot-fail-1");
+        assert.equal(fs.statSync(archivePath).isFile(), true);
+
+        // Remove blocker immediately: if log() retried sealActiveLog on every line,
+        // archivePath would be created as a directory right away.
+        fs.unlinkSync(archivePath);
+        fakeNow += 4_999;
+        for (let i = 0; i < 20; i++) {
+            log("info", `cooling-1-${i}-${"b".repeat(80)}`);
+        }
+        assert.equal(fs.existsSync(archivePath), false, "must skip sealActiveLog throughout the 5s backoff window");
+
+        // Failure #2 at t=5000ms -> doubles backoff to 10s
+        fs.writeFileSync(archivePath, "lock-blocker-2");
+        fakeNow += 1;
+        log("info", "rot-fail-2");
+        fs.unlinkSync(archivePath);
+
+        fakeNow += 9_999;
+        for (let i = 0; i < 10; i++) {
+            log("info", `cooling-2-${i}-${"c".repeat(80)}`);
+        }
+        assert.equal(fs.existsSync(archivePath), false, "second consecutive failure must double backoff to 10s");
+
+        // Recovery at t=15000ms -> retries, seals successfully, and resets failure streak
+        fakeNow += 1;
+        log("info", "rot-recover-1");
+        assert.ok(fs.existsSync(archivePath) && fs.statSync(archivePath).isDirectory(), "must retry and seal once cooldown expires");
+        const gensAfterRecovery = logGenerations(file).filter((g) => !g.active);
+        assert.equal(gensAfterRecovery.length, 1, "first successful recovery seals one generation");
+        // Wait briefly for the replaced WriteStream's async end() buffer to drain to the sealed file.
+        let firstSealed = "";
+        for (let attempt = 0; attempt < 50; attempt++) {
+            firstSealed = fs.readFileSync(gensAfterRecovery[0]!.path, "utf8");
+            if (firstSealed.includes("cooling-1-19-")) break;
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.match(firstSealed, /cooling-1-19-/, "lines logged during backoff must stay durable inside the sealed generation");
+
+        // Reset verification: remove archive dir and put blocker back, cross segmentBytes again,
+        // fail once, and verify cooldown starts back at 5s (not 20s).
+        rmrf(archivePath);
+        fs.writeFileSync(archivePath, "lock-blocker-reset");
+        log("info", "seed-reset-" + "d".repeat(300));
+        log("info", "rot-fail-after-reset");
+        fs.unlinkSync(archivePath);
+
+        fakeNow += 4_999;
+        log("info", "cooling-after-reset");
+        assert.equal(fs.existsSync(archivePath), false, "fresh failure after reset still enforces 5s cooldown");
+        fakeNow += 1;
+        log("info", "rot-recover-after-reset");
+        assert.ok(fs.existsSync(archivePath) && fs.statSync(archivePath).isDirectory(), "backoff reset to 5s after prior recovery");
+
+        // Cap verification: consecutive failures double (5s, 10s, 20s, 40s) and cap at 60s.
+        rmrf(archivePath);
+        fs.writeFileSync(archivePath, "lock-blocker-cap");
+        log("info", "seed-cap-" + "e".repeat(300));
+        for (const stepMs of [0, 5_000, 10_000, 20_000, 40_000]) {
+            fakeNow += stepMs;
+            log("info", `rot-cap-fail-${stepMs}`);
+        }
+        fs.unlinkSync(archivePath);
+        fakeNow += 59_999;
+        log("info", "cooling-at-cap");
+        assert.equal(fs.existsSync(archivePath), false, "5th consecutive failure must back off up to 60s cap");
+        fakeNow += 1;
+        log("info", "rot-recover-after-cap");
+        assert.ok(fs.existsSync(archivePath) && fs.statSync(archivePath).isDirectory(), "must retry once 60s capped backoff elapses");
+
+        // All lines logged while blocked remained durable in active/sealed files.
+        Date.now = origDateNow;
+        await closeLogger();
+        const combined = logGenerations(file).map((g) => fs.readFileSync(g.path, "utf8")).join("");
+        assert.match(combined, /cooling-at-cap/);
+        assert.match(combined, /rot-recover-after-cap/);
+    } finally {
+        Date.now = origDateNow;
+        await closeLogger();
+        configureLogRetention(defaultLogRetentionPolicy());
+        rmrf(dir);
+    }
+});

@@ -17,7 +17,8 @@ import { parseCompressSettings } from "../src/config.ts";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
 import { adoptContentStore, drainPendingRetrievals, executeRetrieve, retrieveToolName, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes } from "../src/store.ts";
 import { RETRIEVE_TOOL_NAME } from "../src/compress-tool.ts";
-import { getSession } from "../src/session.ts";
+import { restoreExportDirName } from "../src/image-restore.ts";
+import { getSession, resetSessionCompression } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -210,7 +211,7 @@ test("executeRetrieve: 3rd+ sliced hit on oversized ref auto-exports full origin
         storeEffectiveCcr(session, { enabled: true, minToolTokens: 1000 });
         adoptContentStore(session, turn.contentStore);
         const ref = Object.keys(session.contentStore!.byRef)[0]!;
-        const expectedExportPath = path.join(stateTmp, "billion-context", "retrieve", `${ref}.txt`);
+        const expectedExportPath = path.join(stateTmp, "billion-context", "retrieve", "text", restoreExportDirName(session.id), `${ref}.txt`);
 
         // 1st and 2nd sliced hits: inline only, no disk export
         const hit1 = executeRetrieve({ ref, lineStart: 1, lineEnd: 10 }, session);
@@ -246,6 +247,135 @@ test("executeRetrieve: 3rd+ sliced hit on oversized ref auto-exports full origin
         const fullFail = executeRetrieve({ ref }, session);
         assert.equal(fullFail.outcome, "failure");
         assert.match(fullFail.text, /FAILED: could not write/);
+    } finally {
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdgState;
+        rmrf(stateTmp);
+    }
+});
+
+test("AC-R2-1: concurrent sessions isolate same-ref text exports, cross-generation rebase overwrites safely, and non-slice/invalid/out-of-range calls never advance slice auto-export count", () => {
+    const stateTmp = mkdtempSync(path.join(tmpdir(), "bili-ccr-r2-1-"));
+    const prevXdgState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateTmp;
+    try {
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: true, minToolTokens: 1000 },
+        });
+        const makeOversizedStore = (label: string) => {
+            const lines = Array.from({ length: 420 }, (_, i) => `${label}-row-${i + 1}: ${"payload-segment-".repeat(12)}`);
+            const fullText = lines.join("\n");
+            const turn = createCore().processTurn({
+                messages: [
+                    { id: "u1", role: "user", contentType: "text", text: `dump ${label}` },
+                    { id: "a-tc", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_1", text: JSON.stringify({ command: label }) },
+                    { id: "t-res", role: "tool", contentType: "tool-result", toolCallId: "call_1", toolName: "bash", text: fullText },
+                ],
+                state: createInitialState(),
+                config: cfg,
+                tokenCount: 0,
+                renderTags: "text-only",
+            });
+            const ref = Object.keys(turn.contentStore.byRef)[0]!;
+            return { store: turn.contentStore, ref, fullText };
+        };
+
+        // 1. Two sessions whose raw IDs sanitize to the same prefix ("acct/team-a" vs "acct-team-a")
+        //    both land on the same mNNNNN ref and export concurrently without clobbering each other.
+        const genA1 = makeOversizedStore("session-A-gen1");
+        const genB1 = makeOversizedStore("session-B-gen1");
+        assert.equal(genA1.ref, genB1.ref, "both sessions start at the same per-session mNNNNN ref");
+        const sharedRef = genA1.ref;
+
+        const sessionA = getSession(`acct/team-a-${Math.random().toString(36).slice(2)}`);
+        const sessionB = getSession(sessionA.id.replace("/", "-"));
+        storeEffectiveCcr(sessionA, { enabled: true, minToolTokens: 1000 });
+        storeEffectiveCcr(sessionB, { enabled: true, minToolTokens: 1000 });
+        adoptContentStore(sessionA, genA1.store);
+        adoptContentStore(sessionB, genB1.store);
+
+        const pathA = path.join(stateTmp, "billion-context", "retrieve", "text", restoreExportDirName(sessionA.id), `${sharedRef}.txt`);
+        const pathB = path.join(stateTmp, "billion-context", "retrieve", "text", restoreExportDirName(sessionB.id), `${sharedRef}.txt`);
+        assert.notEqual(pathA, pathB, "collision-salted session directories must never overlap");
+
+        const expA1 = executeRetrieve({ ref: sharedRef }, sessionA);
+        const expB1 = executeRetrieve({ ref: sharedRef }, sessionB);
+        assert.equal(expA1.outcome, "success");
+        assert.equal(expB1.outcome, "success");
+        assert.ok(expA1.text.includes(pathA));
+        assert.ok(expB1.text.includes(pathB));
+        assert.equal(readFileSync(pathA, "utf8"), genA1.fullText, "session A export keeps session A bytes");
+        assert.equal(readFileSync(pathB, "utf8"), genB1.fullText, "session B export keeps session B bytes");
+
+        // 2. Cross-generation rebase on sessionA: two Gen-1 slices must NOT leak into Gen-2's slice
+        //    count, and Gen-2 export overwrites sessionA's file while leaving sessionB untouched.
+        assert.equal(executeRetrieve({ ref: sharedRef, lineStart: 1, lineEnd: 5 }, sessionA).outcome, "success");
+        assert.equal(executeRetrieve({ ref: sharedRef, lineStart: 6, lineEnd: 10 }, sessionA).outcome, "success");
+        resetSessionCompression(sessionA);
+        const genA2 = makeOversizedStore("session-A-gen2");
+        assert.equal(genA2.ref, sharedRef);
+        adoptContentStore(sessionA, genA2.store);
+
+        const gen2Slice1 = executeRetrieve({ ref: sharedRef, lineStart: 1, lineEnd: 5 }, sessionA);
+        assert.equal(gen2Slice1.outcome, "success");
+        assert.ok(gen2Slice1.text.includes("session-A-gen2-row-1"));
+        assert.ok(!gen2Slice1.text.includes("<acp-retrieved-file"), "Gen 2 1st slice must not inherit Gen 1 slice count");
+
+        const expA2 = executeRetrieve({ ref: sharedRef }, sessionA);
+        assert.equal(expA2.outcome, "success");
+        assert.equal(readFileSync(pathA, "utf8"), genA2.fullText, "Gen 2 export overwrites stale Gen 1 file");
+        assert.equal(readFileSync(pathB, "utf8"), genB1.fullText, "session B file remains untouched");
+
+        // 3. Mixed sequence: non-slice + invalid regex + out-of-range slices must NOT push
+        //    valid slice auto-export threshold below 3 valid sliced hits.
+        const genC = makeOversizedStore("session-C-mixed");
+        const sessionC = getSession(`t-ccr-mixed-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(sessionC, { enabled: true, minToolTokens: 1000 });
+        adoptContentStore(sessionC, genC.store);
+        const pathC = path.join(stateTmp, "billion-context", "retrieve", "text", restoreExportDirName(sessionC.id), `${genC.ref}.txt`);
+
+        // Non-sliced hit exports full file and increments general retrieveCountsByRef, NOT slice counter
+        const fullC = executeRetrieve({ ref: genC.ref }, sessionC);
+        assert.equal(fullC.outcome, "success");
+        assert.equal(sessionC.retrieveCountsByRef?.get(genC.ref), 1);
+        rmSync(pathC, { force: true });
+
+        // Invalid regex slice fails and does not increment either counter
+        const badRegex = executeRetrieve({ ref: genC.ref, pattern: "[unclosed" }, sessionC);
+        assert.equal(badRegex.outcome, "failure");
+        assert.equal(existsSync(pathC), false);
+
+        // Out-of-range slice does not advance slice counter or write export
+        const oor1 = executeRetrieve({ ref: genC.ref, lineStart: 99999 }, sessionC);
+        assert.equal(oor1.outcome, "success");
+        assert.ok(oor1.text.includes("out of range"));
+        assert.ok(!oor1.text.includes("<acp-retrieved-file"));
+        assert.equal(existsSync(pathC), false);
+
+        // 1st and 2nd valid slices stay inline-only
+        const s1 = executeRetrieve({ ref: genC.ref, lineStart: 1, lineEnd: 10 }, sessionC);
+        assert.equal(s1.outcome, "success");
+        assert.ok(!s1.text.includes("<acp-retrieved-file"), "1st valid slice after non-slice/bad/oor stays inline-only");
+        assert.equal(existsSync(pathC), false);
+
+        const s2 = executeRetrieve({ ref: genC.ref, lineStart: 11, lineEnd: 20 }, sessionC);
+        assert.equal(s2.outcome, "success");
+        assert.ok(!s2.text.includes("<acp-retrieved-file"), "2nd valid slice stays inline-only");
+        assert.equal(existsSync(pathC), false);
+
+        // Out-of-range slice when prior valid slice count is 2 must STILL not export
+        const oor2 = executeRetrieve({ ref: genC.ref, lineStart: 99999 }, sessionC);
+        assert.equal(oor2.outcome, "success");
+        assert.ok(oor2.text.includes("out of range"));
+        assert.ok(!oor2.text.includes("<acp-retrieved-file"), "out-of-range slice must not trigger repeat-slice export");
+        assert.equal(existsSync(pathC), false);
+
+        // 3rd valid slice triggers auto-export with exact (3× this session) repeat count
+        const s3 = executeRetrieve({ ref: genC.ref, lineStart: 21, lineEnd: 30 }, sessionC);
+        assert.equal(s3.outcome, "success");
+        assert.ok(s3.text.includes(`<acp-retrieved-file ref="${genC.ref}"`), "3rd valid slice exports full original");
+        assert.ok(s3.text.includes("(3× this session)"), "repeat count reflects valid slices only");
+        assert.equal(readFileSync(pathC, "utf8"), genC.fullText);
     } finally {
         if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdgState;

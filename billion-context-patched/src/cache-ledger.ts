@@ -482,6 +482,15 @@ export interface SeamSlot {
     msgFps?: string[];
     /** Short SHA-256 (16 hex) of outbound system + tools prefix surface. */
     sysToolsFp?: string;
+    /** True when this settled body came from an in-loop Round 2+ re-request
+     *  carrying ephemeral acp_loop_* tail frames past the Round-1 prefix. */
+    endedWithLoopFrames?: boolean;
+    /** Exact outbound message count of the pre-loop prefix (before Round 2+
+     *  appended ephemeral acp_loop_* frames). */
+    preLoopMsgs?: number;
+    /** Round 1's inbound fingerprint baseline carried across same-request
+     *  internal loop rounds so the next client turn keeps #3023 attribution. */
+    carriedInBody?: InboundSlot;
 }
 
 // #3023: message-count ceiling for the inbound pair. The per-message
@@ -547,6 +556,10 @@ type Capture = {
     round: number;
     sentBody?: SeamSlot;
     inBody?: InboundSlot;
+    requestInBody?: InboundSlot;
+    round1Msgs?: number;
+    round1MsgFps?: string[];
+    round1SysToolsFp?: string;
     imageFacts?: ForwardedImageFacts;
     // #5952: the calibration pair for THIS send — final wire text estimate
     // (no image reserve) + the image reserve of the same body, noted at the
@@ -569,6 +582,10 @@ export async function withCacheCapture<T>(session: Session | undefined, fn: () =
             if (capture) {
                 delete capture.sentBody;
                 delete capture.inBody;
+                delete capture.requestInBody;
+                delete capture.round1Msgs;
+                delete capture.round1MsgFps;
+                delete capture.round1SysToolsFp;
                 delete capture.imageFacts;
                 delete capture.calibration;
             }
@@ -612,7 +629,9 @@ export function noteInboundMessages(session: Session, msgs: CoreMessage[]): void
         // settle-side guard can decline) but drop any stale slot from a
         // previous request — a mismatched pair must never be compared.
         delete transient.inBody;
-        transient.inBody = { msgs: msgs.length, fps: [], meta: [] };
+        const slot: InboundSlot = { msgs: msgs.length, fps: [], meta: [] };
+        transient.inBody = slot;
+        if ("requestId" in transient) transient.requestInBody = slot;
         return;
     }
     const fps: string[] = [];
@@ -622,7 +641,9 @@ export function noteInboundMessages(session: Session, msgs: CoreMessage[]): void
         fps.push(createHash("sha256").update(j).digest("hex").slice(0, 16));
         meta.push({ role: String((m as { role?: unknown }).role ?? "?"), len: j.length, cls: inboundMessageClass(m) });
     }
-    transient.inBody = { msgs: msgs.length, fps, meta };
+    const slot: InboundSlot = { msgs: msgs.length, fps, meta };
+    transient.inBody = slot;
+    if ("requestId" in transient) transient.requestInBody = slot;
 }
 
 function inboundMessageClass(m: CoreMessage): string {
@@ -814,6 +835,39 @@ function captureWireFingerprints(
     return { msgFps, sysToolsFp };
 }
 
+const LOOP_PROXY_TOOL_NAMES = new Set([
+    "compress", "decompress", "search_context", "acp_status",
+    "acp_cache", "acp_retrieve", "acp_read_original_image", "absorb",
+]);
+
+function countMessagesInBuffer(buf: Buffer): number | null {
+    if (buf.byteLength > SEAM_BODY_CAP) return null;
+    try {
+        const p = JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
+        const env = extractWireEnvelope(p);
+        const arr = env ? (env.messages ?? env.input ?? env.contents) : undefined;
+        return Array.isArray(arr) ? arr.length : null;
+    } catch {
+        return null;
+    }
+}
+
+function isGoogleProxyLoopPair(modelItem: unknown, userItem: unknown): boolean {
+    if (!modelItem || typeof modelItem !== "object" || !userItem || typeof userItem !== "object") return false;
+    const m = modelItem as { role?: unknown; parts?: unknown };
+    const u = userItem as { role?: unknown; parts?: unknown };
+    if (m.role !== "model" || u.role !== "user" || !Array.isArray(m.parts) || !Array.isArray(u.parts)) return false;
+    const hasProxyFc = m.parts.some((p) => {
+        const name = (p as { functionCall?: { name?: unknown } } | null)?.functionCall?.name;
+        return typeof name === "string" && (LOOP_PROXY_TOOL_NAMES.has(name) || name.startsWith("bili_"));
+    });
+    const hasProxyFr = u.parts.some((p) => {
+        const name = (p as { functionResponse?: { name?: unknown } } | null)?.functionResponse?.name;
+        return typeof name === "string" && (LOOP_PROXY_TOOL_NAMES.has(name) || name.startsWith("bili_"));
+    });
+    return hasProxyFc && hasProxyFr;
+}
+
 export function noteForwardedBody(
     session: Session,
     body: string,
@@ -850,13 +904,57 @@ export function noteForwardedBody(
         : parsed !== undefined
           ? captureWireFingerprints(parsed)
           : {};
+    const nextRound = "round" in transient ? ++transient.round : undefined;
+    const resolvedMsgs =
+        msgs
+        ?? wireFps.msgFps?.length
+        ?? (samePayload ? prior.msgs : null)
+        ?? (nextRound !== undefined ? countMessagesInBuffer(buf) : null);
+    let endedWithLoopFrames: boolean | undefined;
+    let preLoopMsgs: number | undefined;
+    if ("round" in transient && nextRound !== undefined) {
+        if (nextRound === 1) {
+            if (resolvedMsgs !== null && resolvedMsgs > 0) transient.round1Msgs = resolvedMsgs;
+            if (wireFps.msgFps !== undefined) transient.round1MsgFps = wireFps.msgFps;
+            if (wireFps.sysToolsFp !== undefined) transient.round1SysToolsFp = wireFps.sysToolsFp;
+        } else if (nextRound > 1) {
+            endedWithLoopFrames = true;
+            const r1Fps = transient.round1MsgFps;
+            const curFps = wireFps.msgFps;
+            if (
+                r1Fps !== undefined &&
+                curFps !== undefined &&
+                r1Fps.length > 0 &&
+                r1Fps.length < curFps.length &&
+                transient.round1SysToolsFp === wireFps.sysToolsFp &&
+                r1Fps.every((fp, i) => curFps[i] === fp)
+            ) {
+                preLoopMsgs = r1Fps.length;
+            } else if (
+                transient.round1Msgs !== undefined &&
+                resolvedMsgs !== null &&
+                transient.round1Msgs > 0 &&
+                transient.round1Msgs < resolvedMsgs
+            ) {
+                preLoopMsgs = transient.round1Msgs;
+            } else if (parsed !== undefined && resolvedMsgs !== null && resolvedMsgs > 0) {
+                const env = extractWireEnvelope(parsed);
+                const arr = env ? (env.contents ?? env.messages ?? env.input) : undefined;
+                if (Array.isArray(arr)) {
+                    let tail = arr.length;
+                    while (tail >= 2 && isGoogleProxyLoopPair(arr[tail - 2], arr[tail - 1])) tail -= 2;
+                    if (tail < arr.length && tail > 0) preLoopMsgs = tail;
+                }
+            }
+        }
+    }
     transient.sentBody = {
         order: ++captureOrder,
         requestId: "requestId" in transient ? transient.requestId : undefined,
-        round: "round" in transient ? ++transient.round : undefined,
+        round: nextRound,
         head: buf.byteLength > SEAM_BODY_CAP ? Buffer.from(buf.subarray(0, SEAM_BODY_CAP)) : buf,
         bytes: buf.byteLength,
-        msgs: msgs ?? (samePayload ? prior.msgs : null),
+        msgs: resolvedMsgs,
         digest,
         full: buf.byteLength <= BODY_FULL_CAP ? buf : samePayload ? prior.full : null,
         keyFp: keyFp ?? (samePayload ? prior.keyFp : undefined),
@@ -864,10 +962,11 @@ export function noteForwardedBody(
         ownedSeparatorCores: samePayload ? prior.ownedSeparatorCores : undefined,
         ...(wireFps.msgFps !== undefined ? { msgFps: wireFps.msgFps } : {}),
         ...(wireFps.sysToolsFp !== undefined ? { sysToolsFp: wireFps.sysToolsFp } : {}),
+        ...(endedWithLoopFrames ? { endedWithLoopFrames: true } : {}),
+        ...(preLoopMsgs !== undefined ? { preLoopMsgs } : {}),
     };
     if ("round" in transient && transient.round > 1) {
         delete transient.imageFacts;
-        delete transient.inBody;
     }
     // prepare may reuse a measured baseline; this new payload is not measured yet.
     if (session.stats.contextTokensSource !== undefined) recordContextObservation(session, session.stats.contextTokens, "estimate");
@@ -1235,6 +1334,34 @@ function detectSeam(session: Session, led: CacheLedger): void {
                 };
             }
         }
+        // Expected ephemeral loop-frame replacement: when the previous settled body
+        // ended with Round 2+ temporary acp_loop_* tail frames past preLoopMsgs, and
+        // the next client turn keeps [0..preLoopMsgs-1] + system/tools byte-identical
+        // while only replacing those trailing loop frames (including equal message
+        // counts like 9->9), do not flag a false mid-history prefix break.
+        if (prev.endedWithLoopFrames === true && prev.preLoopMsgs !== undefined && prev.preLoopMsgs > 0) {
+            let loopSysToolsChanged = sysToolsChanged;
+            if (!hasFpPair && !prevCapped && !curCapped) {
+                try {
+                    const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>);
+                    const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>);
+                    if (pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp) {
+                        loopSysToolsChanged = true;
+                    }
+                } catch { /* ignore unparseable */ }
+            }
+            const loopDivIdx = hasFpPair ? fpDivIdx : (!prevCapped && !curCapped ? f.msgIndex : null);
+            const loopPrevMsgs = hasFpPair ? prev.msgFps!.length : (!prevCapped && !curCapped ? f.prevMsgs : null);
+            if (
+                !loopSysToolsChanged &&
+                loopDivIdx !== null &&
+                loopPrevMsgs !== null &&
+                loopDivIdx >= prev.preLoopMsgs &&
+                loopDivIdx < loopPrevMsgs
+            ) {
+                return;
+            }
+        }
         // When both sides carry per-message fingerprints past SEAM_BODY_CAP, decide
         // rewind / pure-append / mid-history-break directly from those exact hashes
         // instead of blindly trusting the 512 KiB truncated head.
@@ -1328,7 +1455,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
     // (msgs <= INBOUND_MSG_CAP — an above-cap list cannot prove where it
     // broke, and a missing lane capture must keep the legacy bucket).
     const curIn = pendingCapture(session).inBody;
-    const prevIn = session.transient?.settledInBody;
+    const prevIn = session.transient?.settledInBody ?? session.transient?.settledBody?.carriedInBody;
     if (curIn !== undefined && prevIn !== undefined && curIn.msgs <= INBOUND_MSG_CAP && prevIn.msgs <= INBOUND_MSG_CAP) {
         const k = firstDivergentInboundMsg(prevIn, curIn);
         if (k !== null && k < Math.min(prevIn.msgs, curIn.msgs)) {
@@ -1644,7 +1771,7 @@ export function recordCacheSample(
             const { sentBody: curB, inBody: curIn } = pendingEvidencePair(session);
             const prevB = session.transient?.settledBody;
             if (curB !== undefined && prevB !== undefined && curB.bytes <= SEAM_BODY_CAP && prevB.bytes <= SEAM_BODY_CAP) {
-                const prevIn = session.transient?.settledInBody;
+                const prevIn = session.transient?.settledInBody ?? session.transient?.settledBody?.carriedInBody;
                 const clientBreak = curIn !== undefined && prevIn !== undefined && curIn.msgs <= INBOUND_MSG_CAP && prevIn.msgs <= INBOUND_MSG_CAP && (() => {
                     const k = firstDivergentInboundMsg(prevIn, curIn);
                     return k !== null && k < Math.min(prevIn.msgs, curIn.msgs);
@@ -2426,16 +2553,20 @@ export function settleUsageReport(
     const settled = session.transient ??= {};
     const seamBody = pending.sentBody;
     const backwards = seamBody?.order !== undefined && settled.settledBody?.order !== undefined && seamBody.order <= settled.settledBody.order;
-    if (seamBody !== undefined && !backwards) settled.settledBody = seamBody;
-    else delete settled.settledBody;
-    delete pending.sentBody;
     const seamIn = pending.inBody;
-    // #4731: noteForwardedBody deletes pending.inBody on round>1 of a capture,
-    // so a same-request retry settles without inbound evidence and drops the
-    // settledInBody baseline (the round-2 delete-then-miss). That conservative
-    // behavior stays BY DESIGN: #3023 attribution is diagnostic-only (nothing
-    // bills on settledInBody), and the pair accessor cannot cheaply recover
-    // the evidence here because the delete removes it from the capture itself.
+    const requestIn = "requestInBody" in pending ? pending.requestInBody : undefined;
+    if (seamBody !== undefined && !backwards) {
+        // Carry Round 1's inbound fingerprint baseline onto Round 2+'s settledBody so
+        // the next client turn retains #3023 client-rewrite attribution even when
+        // Round 2 itself had no new client inbound.
+        if (seamIn === undefined && seamBody.round !== undefined && seamBody.round > 1 && requestIn !== undefined) {
+            seamBody.carriedInBody = requestIn;
+        }
+        settled.settledBody = seamBody;
+    } else {
+        delete settled.settledBody;
+    }
+    delete pending.sentBody;
     if (seamBody !== undefined && seamIn !== undefined && !backwards) settled.settledInBody = seamIn;
     else delete settled.settledInBody;
     delete pending.inBody;

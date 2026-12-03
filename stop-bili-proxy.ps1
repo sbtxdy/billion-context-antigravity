@@ -6,9 +6,68 @@
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+function Resolve-BiliConfigEndpoint {
+    param(
+        [string]$Path,
+        [int]$DefaultPort = 8787
+    )
+    $bindHost = '127.0.0.1'
+    $urlHost = '127.0.0.1'
+    $resolvedPort = $DefaultPort
+    if (-not $Path -or -not (Test-Path $Path)) {
+        return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
+    }
+    try {
+        $q = [string][char]34
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $noComments = [regex]::Replace(
+            $raw,
+            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
+            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+        )
+        $clean = [regex]::Replace(
+            $noComments,
+            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
+            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+        )
+        $cfg = ConvertFrom-Json $clean
+        if ($null -ne $cfg) {
+            if ($cfg.PSObject.Properties['host'] -and $null -ne $cfg.host) {
+                $h = ([string]$cfg.host).Trim().ToLowerInvariant()
+                if ($h -in @('127.0.0.1', 'localhost')) {
+                    $bindHost = $h
+                    $urlHost = $h
+                } elseif ($h -eq '::1') {
+                    $bindHost = '::1'
+                    $urlHost = '[::1]'
+                }
+            }
+            if ($cfg.PSObject.Properties['port'] -and $null -ne $cfg.port) {
+                $parsedPort = 0
+                if ([int]::TryParse(
+                        ([string]$cfg.port).Trim(),
+                        [System.Globalization.NumberStyles]::None,
+                        [System.Globalization.CultureInfo]::InvariantCulture,
+                        [ref]$parsedPort
+                    ) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                    $resolvedPort = $parsedPort
+                }
+            }
+        }
+    } catch {}
+    return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
+}
+
 $LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ConfigFile  = Join-Path $LauncherDir 'bili-antigravity.json'
 $PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
-$ShutdownUrl = "http://127.0.0.1:$Port/__bili/shutdown"
+
+$ConfigEndpoint = Resolve-BiliConfigEndpoint -Path $ConfigFile
+$UrlHost = $ConfigEndpoint.UrlHost
+if (-not $PSBoundParameters.ContainsKey('Port')) {
+    $Port = $ConfigEndpoint.Port
+}
+$ShutdownUrl = "http://${UrlHost}:$Port/__bili/shutdown"
 
 function Test-IsBiliCommandLine {
     param([string]$CommandLine)
@@ -61,28 +120,30 @@ function Get-BiliProxyPids {
         }
     }
 
-    # 3. Processes listening on 127.0.0.1:$Port (node only, command line must contain billion-context or bili)
-    try {
-        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-        foreach ($conn in $listeners) {
-            $ownerPid = [int]$conn.OwningProcess
-            if ($ownerPid -le 0) { continue }
-            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-            if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+    # 3. Processes listening on loopback:$Port (node only, command line must contain billion-context or bili)
+    foreach ($addr in @('127.0.0.1', '::1')) {
+        try {
+            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+            foreach ($conn in $listeners) {
+                $ownerPid = [int]$conn.OwningProcess
+                if ($ownerPid -le 0) { continue }
+                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
 
-            $cmdLine = $null
-            if ($nodeCimByPid.ContainsKey($ownerPid)) {
-                $cmdLine = $nodeCimByPid[$ownerPid].CommandLine
-            } else {
-                $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-                if ($cimOne) { $cmdLine = $cimOne.CommandLine }
-            }
+                $cmdLine = $null
+                if ($nodeCimByPid.ContainsKey($ownerPid)) {
+                    $cmdLine = $nodeCimByPid[$ownerPid].CommandLine
+                } else {
+                    $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                    if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+                }
 
-            if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
-                $null = $pidSet.Add($ownerPid)
+                if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
+                    $null = $pidSet.Add($ownerPid)
+                }
             }
-        }
-    } catch {}
+        } catch {}
+    }
 
     $result = [System.Collections.Generic.List[int]]::new()
     foreach ($item in $pidSet) {
@@ -93,12 +154,15 @@ function Get-BiliProxyPids {
 
 function Test-PortListening {
     param([int]$ListenPort)
-    try {
-        $conns = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-        return ($conns.Count -gt 0)
-    } catch {
-        return $false
+    foreach ($addr in @('127.0.0.1', '::1')) {
+        try {
+            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+            if ($conns.Count -gt 0) {
+                return $true
+            }
+        } catch {}
     }
+    return $false
 }
 
 $stopped = $false

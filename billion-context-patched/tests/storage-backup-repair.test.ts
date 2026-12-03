@@ -91,8 +91,8 @@ function listQuarantined(dir: string): string[] {
 }
 
 function freshDeadPid(): number {
-    // spawn + wait: guaranteed-dead pid for the stale-lock facet.
-    const r = spawnSync("true");
+    // spawn + wait: guaranteed-dead pid for the stale-lock facet (cross-platform, no POSIX `true` binary).
+    const r = spawnSync(process.execPath, ["-e", ""]);
     return (r.pid as number) > 0 ? (r.pid as number) : 1;
 }
 
@@ -236,6 +236,13 @@ test("repair (no --from): salvage extracts what survived into a fresh schema", {
         assert.equal(data.mode, "salvage");
         assert.ok(Array.isArray(data.tables) && data.tables.length > 0, "per-table report");
         assert.ok(Array.isArray(data.skippedTables), "skippedTables in the JSON report");
+        for (const emptyTbl of ["dead_refs", "checkpoints", "message_media", "session_ext"]) {
+            assert.equal(
+                data.skippedTables.includes(emptyTbl),
+                false,
+                `intentionally empty table ${emptyTbl} must never be misclassified as skipped: ${JSON.stringify(data.skippedTables)}`,
+            );
+        }
         const sessions = data.tables.find((t) => t.table === "sessions");
         assert.ok(sessions && sessions.salvaged === 3, `small tables survive intact (got ${JSON.stringify(sessions)})`);
         assert.ok(data.quarantined.length >= 1 && data.quarantined.some((f) => f.includes("index.db.corrupt-")), `the corrupt original is quarantined in place (${JSON.stringify(data.quarantined)})`);
@@ -325,6 +332,163 @@ test("repair refuses while another live process holds index.db.lock", { skip: SK
         // backup stays online-safe even with a live writer present.
         const b = await runStorageBackupCommand({ dir });
         assert.equal(b.code, 0, `backup must not refuse a live writer (online VACUUM INTO): ${b.text}`);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("AC-R2-6: repair (no --from) recognizes empty tables and exits 0 with zero skippedTables when all tables are intact", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        // Corrupt ONLY a secondary index root page (`idx_conversations_session`) so
+        // PRAGMA quick_check fails while every table b-tree (both populated and
+        // intentionally empty tables like dead_refs, checkpoints, message_media,
+        // session_ext) stays 100% intact and readable.
+        const { db } = openSqliteDatabase(dbPath);
+        const idxRoot = db
+            .prepare("SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_conversations_session'")
+            .get() as { rootpage: number } | undefined;
+        const ps = db.prepare("PRAGMA page_size").get() as { page_size: number };
+        db.close();
+        assert.ok(idxRoot && idxRoot.rootpage > 1, "expected valid secondary index rootpage");
+        const buf = readFileSync(dbPath);
+        const off = (idxRoot.rootpage - 1) * ps.page_size;
+        for (let i = 0; i < ps.page_size; i++) buf[off + i] ^= 0xff;
+        writeFileSync(dbPath, buf);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: corrupted index page must fail quick_check");
+
+        const r = await runStorageRepairCommand({ dir, json: true });
+        const data = JSON.parse(r.text) as {
+            ok: boolean;
+            mode: string;
+            rowsLost: number;
+            skippedTables: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; note?: string }>;
+        };
+        assert.equal(r.code, 0, `all-intact schema with empty tables must exit 0, got: ${r.text}`);
+        assert.equal(data.ok, true);
+        assert.equal(data.mode, "salvage");
+        assert.equal(data.rowsLost, 0);
+        assert.equal(data.skippedTables.length, 0, `expected zero skippedTables, got ${JSON.stringify(data.skippedTables)}`);
+        for (const emptyTbl of ["dead_refs", "checkpoints", "blocks", "refs", "ccr_entries", "message_media", "session_ext"]) {
+            const entry = data.tables.find((t) => t.table === emptyTbl);
+            assert.ok(entry, `empty table ${emptyTbl} must appear in salvage report`);
+            assert.equal(entry!.total, 0, `${emptyTbl} total must be 0`);
+            assert.equal(entry!.salvaged, 0, `${emptyTbl} salvaged must be 0`);
+            assert.equal(entry!.note, undefined, `${emptyTbl} must not carry a skip note`);
+        }
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "salvaged db must pass quick_check");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("AC-R2-6: repair (no --from) falls back to per-row salvage on child FK failures without aborting", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = join(dir, "index.db");
+        const { db } = openSqliteDatabase(dbPath);
+        migrateSchema(db);
+        const now = Date.now();
+        db.prepare(
+            "INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, ?, 'active', ?, ?, '{}', ?)",
+        ).run("s-fk", "google", now, now, "{}");
+
+        const good1 = Buffer.from("good-content-1");
+        const good2 = Buffer.from("good-content-2");
+        const marker = Buffer.from("AC_R2_6_FK_CORRUPT_OVERFLOW_PAGE"); // 32 bytes
+        const badBig = Buffer.alloc(64 * 1024);
+        for (let pos = 0; pos < badBig.length; pos += marker.length) {
+            marker.copy(badBig, pos);
+        }
+        const insContent = db.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)");
+        insContent.run("hash-good-1", good1.length, good1);
+        insContent.run("hash-bad-big", badBig.length, badBig);
+        insContent.run("hash-good-2", good2.length, good2);
+
+        const insMsg = db.prepare(
+            "INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash) VALUES ('s-fk', ?, ?, NULL, NULL, 'user', 'message', ?)",
+        );
+        insMsg.run(0, "m-good-1", "hash-good-1");
+        insMsg.run(1, "m-orphan-bad", "hash-bad-big");
+        insMsg.run(2, "m-good-2", "hash-good-2");
+
+        // Also seed WITHOUT ROWID child table `message_media` with 1 intact row + 1 orphan FK row
+        const insMedia = db.prepare("INSERT INTO message_media (session_id, seq, media_hash) VALUES ('s-fk', ?, ?)");
+        insMedia.run(0, "hash-good-1");
+        insMedia.run(1, "hash-bad-big");
+
+        const ps = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
+        const rootPages = new Set(
+            (db.prepare("SELECT rootpage FROM sqlite_master WHERE rootpage > 0").all() as Array<{ rootpage: number }>).map((r) => r.rootpage),
+        );
+        db.close();
+
+        // Deterministically corrupt one overflow page belonging exclusively to `hash-bad-big`
+        // (never any table/index rootpage): SQLite overflow pages start with a 4-byte next-page
+        // pointer (1..totalPages for non-final pages) followed by payload bytes.
+        const raw = readFileSync(dbPath);
+        const totalPages = Math.floor(raw.length / ps);
+        let hitPage = -1;
+        for (let p = 1; p < totalPages; p++) {
+            const pageNo = p + 1; // SQLite page numbers are 1-based
+            if (rootPages.has(pageNo)) continue;
+            const pageStart = p * ps;
+            const pageEnd = pageStart + ps;
+            const nextPtr = raw.readUInt32BE(pageStart);
+            if (nextPtr < 1 || nextPtr > totalPages) continue;
+            const firstHit = raw.indexOf(marker, pageStart + 4);
+            const secondHit = raw.indexOf(marker, pageStart + Math.floor(ps / 2));
+            if (firstHit >= pageStart + 4 && firstHit < pageEnd && secondHit >= pageStart + Math.floor(ps / 2) && secondHit < pageEnd) {
+                hitPage = p;
+                break;
+            }
+        }
+        assert.ok(hitPage >= 1, "must locate an overflow page of hash-bad-big");
+        // Corrupt the 4-byte next-overflow-page pointer to an out-of-range page number so SQLite
+        // raises SQLITE_CORRUPT whenever `bytes` of `hash-bad-big` is read.
+        raw.writeUInt32BE(0x7fffffff, hitPage * ps);
+        writeFileSync(dbPath, raw);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: corrupted overflow pointer must fail quick_check");
+
+        const r = await runStorageRepairCommand({ dir, json: true });
+        const data = JSON.parse(r.text) as {
+            ok: boolean;
+            mode: string;
+            rowsLost: number;
+            skippedTables: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; note?: string }>;
+        };
+        assert.equal(data.mode, "salvage", `salvage must complete rather than abort on FK failure: ${r.text}`);
+        assert.equal(r.code, 1, "lost rows must still report partial salvage (exit 1)");
+        assert.equal(data.skippedTables.length, 0, `no table should be skipped: ${JSON.stringify(data.skippedTables)}`);
+
+        const contentRep = data.tables.find((t) => t.table === "content");
+        assert.ok(contentRep, "content report present");
+        assert.equal(contentRep!.salvaged, 2, `2 good content rows must survive: ${JSON.stringify(contentRep)}`);
+        assert.equal(contentRep!.lost, 1, `1 corrupt content row must be counted as lost: ${JSON.stringify(contentRep)}`);
+
+        const msgRep = data.tables.find((t) => t.table === "messages");
+        assert.ok(msgRep, "messages report present");
+        assert.equal(msgRep!.salvaged, 2, `per-row FK fallback must rescue both good messages: ${JSON.stringify(msgRep)}`);
+        assert.equal(msgRep!.lost, 1, `orphan child message must be counted in rowsLost: ${JSON.stringify(msgRep)}`);
+
+        const mediaRep = data.tables.find((t) => t.table === "message_media");
+        assert.ok(mediaRep, "message_media report present");
+        assert.equal(mediaRep!.salvaged, 1, `per-row FK fallback must rescue good message_media row: ${JSON.stringify(mediaRep)}`);
+        assert.equal(mediaRep!.lost, 1, `orphan message_media row must be counted in rowsLost: ${JSON.stringify(mediaRep)}`);
+
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "salvaged db must pass quick_check");
+        const verify = openSqliteDatabase(dbPath);
+        try {
+            const msgIds = (verify.db.prepare("SELECT msg_id FROM messages WHERE session_id = 's-fk' ORDER BY seq").all() as Array<{ msg_id: string }>).map((x) => x.msg_id);
+            assert.deepEqual(msgIds, ["m-good-1", "m-good-2"], "intact sibling messages must survive in salvaged DB");
+            const mediaHashes = (verify.db.prepare("SELECT media_hash FROM message_media WHERE session_id = 's-fk'").all() as Array<{ media_hash: string }>).map((x) => x.media_hash);
+            assert.deepEqual(mediaHashes, ["hash-good-1"], "intact sibling message_media row must survive in salvaged DB");
+        } finally {
+            verify.db.close();
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

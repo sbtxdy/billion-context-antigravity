@@ -28,15 +28,75 @@ function Fail-Exit {
     exit 1
 }
 
+function Resolve-BiliConfigEndpoint {
+    param(
+        [string]$Path,
+        [int]$DefaultPort = 8787
+    )
+    $bindHost = '127.0.0.1'
+    $urlHost = '127.0.0.1'
+    $resolvedPort = $DefaultPort
+    if (-not $Path -or -not (Test-Path $Path)) {
+        return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
+    }
+    try {
+        $q = [string][char]34
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $noComments = [regex]::Replace(
+            $raw,
+            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
+            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+        )
+        $clean = [regex]::Replace(
+            $noComments,
+            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
+            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+        )
+        $cfg = ConvertFrom-Json $clean
+        if ($null -ne $cfg) {
+            if ($cfg.PSObject.Properties['host'] -and $null -ne $cfg.host) {
+                $h = ([string]$cfg.host).Trim().ToLowerInvariant()
+                if ($h -in @('127.0.0.1', 'localhost')) {
+                    $bindHost = $h
+                    $urlHost = $h
+                } elseif ($h -eq '::1') {
+                    $bindHost = '::1'
+                    $urlHost = '[::1]'
+                }
+            }
+            if ($cfg.PSObject.Properties['port'] -and $null -ne $cfg.port) {
+                $parsedPort = 0
+                if ([int]::TryParse(
+                        ([string]$cfg.port).Trim(),
+                        [System.Globalization.NumberStyles]::None,
+                        [System.Globalization.CultureInfo]::InvariantCulture,
+                        [ref]$parsedPort
+                    ) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                    $resolvedPort = $parsedPort
+                }
+            }
+        }
+    } catch {}
+    return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
+}
+
 $LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir     = Join-Path $LauncherDir 'billion-context-patched'
 $EntryJs     = Join-Path $RepoDir 'dist\index.js'
 $ConfigFile  = Join-Path $LauncherDir 'bili-antigravity.json'
 $PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
 $StopScript  = Join-Path $LauncherDir 'stop-bili-proxy.ps1'
-$HealthUrl   = "http://127.0.0.1:$Port/__bili/health"
-$DashboardUrl = "http://127.0.0.1:$Port/__bili/"
-$CloudCodeUrl = "http://127.0.0.1:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
+
+$ConfigEndpoint = Resolve-BiliConfigEndpoint -Path $ConfigFile
+$BindHost = $ConfigEndpoint.Host
+$UrlHost  = $ConfigEndpoint.UrlHost
+if (-not $PSBoundParameters.ContainsKey('Port')) {
+    $Port = $ConfigEndpoint.Port
+}
+
+$HealthUrl    = "http://${UrlHost}:$Port/__bili/health"
+$DashboardUrl = "http://${UrlHost}:$Port/__bili/"
+$CloudCodeUrl = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
 $AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
 
 function Test-ProxyHealthy {
@@ -89,24 +149,26 @@ function Test-IsBiliNodeProcess {
 }
 
 function Get-PortListenerNodeProcess {
-    try {
-        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-        foreach ($conn in $listeners) {
-            $ownerPid = [int]$conn.OwningProcess
-            if ($ownerPid -le 0) { continue }
-            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-            if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
-                # When CIM CommandLine is readable, reject unrelated node servers on this port.
-                # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
-                # still allow returning the listener process.
-                $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
-                    continue
+    foreach ($addr in @('127.0.0.1', '::1')) {
+        try {
+            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+            foreach ($conn in $listeners) {
+                $ownerPid = [int]$conn.OwningProcess
+                if ($ownerPid -le 0) { continue }
+                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
+                    # When CIM CommandLine is readable, reject unrelated node servers on this port.
+                    # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
+                    # still allow returning the listener process.
+                    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
+                        continue
+                    }
+                    return $ownerProc
                 }
-                return $ownerProc
             }
-        }
-    } catch {}
+        } catch {}
+    }
     return $null
 }
 
@@ -240,20 +302,59 @@ function Test-HasResidualProxy {
             return $true
         }
     } catch {}
-    try {
-        $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-        foreach ($conn in $listeners) {
-            $ownerPid = [int]$conn.OwningProcess
-            if ($ownerPid -le 0) { continue }
-            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-            if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
-            $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-            if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
-                return $true
+    foreach ($addr in @('127.0.0.1', '::1')) {
+        try {
+            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+            foreach ($conn in $listeners) {
+                $ownerPid = [int]$conn.OwningProcess
+                if ($ownerPid -le 0) { continue }
+                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+                $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
+                    return $true
+                }
             }
-        }
-    } catch {}
+        } catch {}
+    }
     return $false
+}
+
+function Read-StartupErrorTail {
+    param(
+        [string]$Path,
+        [int]$MaxLines = 10,
+        [int]$MaxChars = 600
+    )
+    if (-not $Path -or -not (Test-Path $Path)) { return '' }
+    try {
+        $fs = [System.IO.FileStream]::new(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8)
+            try {
+                $raw = $sr.ReadToEnd()
+            } finally {
+                $sr.Dispose()
+            }
+        } finally {
+            $fs.Dispose()
+        }
+        if (-not $raw) { return '' }
+        $lines = @($raw -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+        if ($lines.Count -eq 0) { return '' }
+        $tail = @($lines | Select-Object -Last $MaxLines) -join "`n"
+        if ($tail.Length -gt $MaxChars) {
+            $tail = $tail.Substring($tail.Length - $MaxChars)
+        }
+        return $tail.Trim()
+    } catch {
+        return ''
+    }
 }
 
 function Stop-ProxyClean {
@@ -267,29 +368,64 @@ function Stop-ProxyClean {
 }
 
 function Start-BiliProxy {
-    Write-Host "[1/2] 正在后台启动打补丁版 billion-context 代理 (127.0.0.1:$Port)..." -ForegroundColor Cyan
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = 'node'
-    $psi.Arguments = "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update"
-    $psi.WorkingDirectory = $RepoDir
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $false
-    $psi.RedirectStandardError = $false
-    $psi.Environment['ACP_AUTO_UPDATE'] = '0'
-    $psi.Environment['BILI_AUTO_UPDATE'] = '0'
+    Write-Host "[1/2] 正在后台启动打补丁版 billion-context 代理 (${UrlHost}:$Port)..." -ForegroundColor Cyan
+    $tempDir = [System.IO.Path]::GetTempPath()
+    Get-ChildItem -Path $tempDir -Filter "bili-proxy-startup-$Port-*.err.log" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    $startupErrFile = Join-Path $tempDir "bili-proxy-startup-$Port-$PID.err.log"
+    if (Test-Path $startupErrFile) {
+        Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
+    }
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
+    $prevAcpAutoUpdate = $env:ACP_AUTO_UPDATE
+    $prevBiliAutoUpdate = $env:BILI_AUTO_UPDATE
+    $proc = $null
+    try {
+        $env:ACP_AUTO_UPDATE = '0'
+        $env:BILI_AUTO_UPDATE = '0'
+        $proc = Start-Process -FilePath 'node' `
+            -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
+            -WorkingDirectory $RepoDir `
+            -WindowStyle Hidden `
+            -RedirectStandardError $startupErrFile `
+            -PassThru
+    } finally {
+        if ($null -eq $prevAcpAutoUpdate) {
+            Remove-Item Env:ACP_AUTO_UPDATE -ErrorAction SilentlyContinue
+        } else {
+            $env:ACP_AUTO_UPDATE = $prevAcpAutoUpdate
+        }
+        if ($null -eq $prevBiliAutoUpdate) {
+            Remove-Item Env:BILI_AUTO_UPDATE -ErrorAction SilentlyContinue
+        } else {
+            $env:BILI_AUTO_UPDATE = $prevBiliAutoUpdate
+        }
+    }
+
     if (-not $proc) {
+        Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
         Fail-Exit "启动 node 代理进程失败。"
     }
+    # Cache process handle early so ExitCode/HasExited stay reliable under Windows PowerShell 5.1.
+    try { $null = $proc.Handle } catch {}
     [System.IO.File]::WriteAllText($PidFile, "$($proc.Id)`n", [System.Text.UTF8Encoding]::new($false))
 
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 500
+        try { $proc.Refresh() } catch {}
         if ($proc.HasExited) {
-            Fail-Exit "代理进程提前退出 (ExitCode=$($proc.ExitCode))，请检查日志: $LauncherDir\bili.log"
+            try { $null = $proc.WaitForExit(500) } catch {}
+            $errSnippet = Read-StartupErrorTail -Path $startupErrFile
+            Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
+            if (Test-Path $PidFile) {
+                Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+            }
+            $msg = "代理进程提前退出 (ExitCode=$($proc.ExitCode))，请检查日志: $LauncherDir\bili.log"
+            if ($errSnippet) {
+                $msg += "`n早期错误输出:`n$errSnippet"
+            }
+            Fail-Exit $msg
         }
         if (Test-ProxyHealthy) {
             $ready = $true
@@ -298,7 +434,28 @@ function Start-BiliProxy {
     }
 
     if (-not $ready) {
-        Fail-Exit "等待代理就绪超时 (15s)，请检查日志: $LauncherDir\bili.log"
+        try {
+            $proc.Refresh()
+            if (-not $proc.HasExited) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                $null = $proc.WaitForExit(2000)
+                $proc.Refresh()
+            }
+        } catch {}
+        $errSnippet = Read-StartupErrorTail -Path $startupErrFile
+        Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
+        if ($proc.HasExited -and (Test-Path $PidFile)) {
+            Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+        }
+        $msg = if ($proc.HasExited) {
+            "等待代理就绪超时 (15s)，已清理未就绪进程，请检查日志: $LauncherDir\bili.log"
+        } else {
+            "等待代理就绪超时 (15s)，进程 (PID=$($proc.Id)) 仍未退出，已保留 PID 文件以便人工排查，请检查日志: $LauncherDir\bili.log"
+        }
+        if ($errSnippet) {
+            $msg += "`n早期错误输出:`n$errSnippet"
+        }
+        Fail-Exit $msg
     }
     Write-Host "[OK] 代理已就绪 (PID=$($proc.Id))，控制台: $DashboardUrl" -ForegroundColor Green
 }
@@ -392,7 +549,7 @@ if ($null -ne $healthInfo) {
         Stop-ProxyClean
         Start-BiliProxy
     } else {
-        Write-Host "[OK] 本地 billion-context 代理已在端口 $Port 运行。" -ForegroundColor Green
+        Write-Host "[OK] 本地 billion-context 代理已在 ${UrlHost}:$Port 运行。" -ForegroundColor Green
         if ($proxyStale) {
             Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但当前仍有 Antigravity 在运行，未强杀正在服役的代理。" -ForegroundColor Yellow
             Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow

@@ -416,34 +416,80 @@ function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["d
         report.note = "column list unreadable (table header corrupt) — skipped";
         return report;
     }
+    let maxRowidThrew = false;
+    let maxRowid: number | null = null;
     try {
-        const r = src.prepare(`SELECT max(rowid) AS m FROM ${quoteId(table)}`).get() as { m?: number | null };
-        if (typeof r?.m === "number") report.rowsTotal = r.m;
+        const r = src.prepare(`SELECT max(rowid) AS m FROM ${quoteId(table)}`).get() as { m?: number | null } | undefined;
+        if (typeof r?.m === "number") {
+            maxRowid = r.m;
+            report.rowsTotal = r.m;
+        } else if (r && r.m === null) {
+            maxRowid = null;
+        } else {
+            maxRowidThrew = true;
+        }
     } catch {
+        maxRowidThrew = true;
         report.rowsTotal = null;
     }
-    const max = report.rowsTotal;
+    const max = maxRowid;
     if (max === null) {
+        // SQLite returns { m: null } (without throwing) for SELECT max(rowid) on any
+        // legitimate 0-row table. Confirm via SELECT 1 ... LIMIT 1 so healthy empty
+        // tables are not misreported as corrupt/skipped.
+        if (!maxRowidThrew) {
+            try {
+                const probe = src.prepare(`SELECT 1 FROM ${quoteId(table)} LIMIT 1`).get() as unknown;
+                if (probe === undefined) {
+                    report.rowsTotal = 0;
+                    report.rowsSalvaged = 0;
+                    return report;
+                }
+            } catch {
+                // Probe threw — fall through to corrupt/skip handling below.
+            }
+        }
         if (isWithoutRowid(src, table)) {
             // No rowid to bisect over: copy the whole table. The read runs
-            // on the read-only src handle (a corrupt page throws mid-scan)
-            // and the write is one transaction on the fresh db — a fault
-            // rolls back with zero partial rows, so either every row lands
-            // or none do. (A cross-connection INSERT...SELECT is not an
-            // option: without ATTACH the SELECT side resolves to the fresh
-            // db's own empty table and "succeeds" with 0 rows.)
+            // on the read-only src handle (a corrupt page throws mid-scan).
+            // Writes try one transaction on fresh first, then fall back to
+            // per-row inserts so FK constraint misses from lost parent rows
+            // only drop orphan children rather than aborting the whole table.
+            const colList = cols.map(quoteId).join(", ");
+            const ph = cols.map(() => "?").join(", ");
+            let rows: Array<Record<string, unknown>>;
             try {
-                const colList = cols.map(quoteId).join(", ");
-                const ph = cols.map(() => "?").join(", ");
-                const rows = src.prepare(`SELECT ${colList} FROM ${quoteId(table)}`).all() as Array<Record<string, unknown>>;
-                const stmt = fresh.prepare(`INSERT INTO ${quoteId(table)} (${colList}) VALUES (${ph})`);
+                rows = src.prepare(`SELECT ${colList} FROM ${quoteId(table)}`).all() as Array<Record<string, unknown>>;
+            } catch {
+                report.note = "WITHOUT ROWID table unreadable (corrupt) — skipped";
+                return report;
+            }
+            report.rowsTotal = rows.length;
+            if (rows.length === 0) {
+                report.rowsSalvaged = 0;
+                return report;
+            }
+            let stmt: ReturnType<typeof fresh.prepare>;
+            try {
+                stmt = fresh.prepare(`INSERT INTO ${quoteId(table)} (${colList}) VALUES (${ph})`);
+            } catch {
+                report.note = "WITHOUT ROWID table unreadable (corrupt) — skipped";
+                return report;
+            }
+            try {
                 fresh.transaction(() => {
                     for (const row of rows) stmt.run(...cols.map((c) => row[c]));
                 });
-                report.rowsTotal = rows.length;
                 report.rowsSalvaged = rows.length;
             } catch {
-                report.note = "WITHOUT ROWID table unreadable (corrupt) — skipped";
+                for (const row of rows) {
+                    try {
+                        stmt.run(...cols.map((c) => row[c]));
+                        report.rowsSalvaged++;
+                    } catch {
+                        report.rowsLost++;
+                    }
+                }
             }
             return report;
         }
@@ -481,8 +527,22 @@ function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["d
         // Rows came back as a batch: every value in them is known-good.
         // Rowids are dense per insert but deletions leave gaps; the walk
         // uses (lo, hi] BOUNDS, not counts, so gaps are skipped for free.
-        insertRows(fresh, table, cols, rows);
-        report.rowsSalvaged += rows.length;
+        // If batch insert fails (e.g. FOREIGN KEY constraint failed because a
+        // parent content row was lost to corruption), fall back to per-row
+        // inserts so intact sibling rows survive instead of aborting salvage.
+        try {
+            insertRows(fresh, table, cols, rows);
+            report.rowsSalvaged += rows.length;
+        } catch {
+            for (const row of rows) {
+                try {
+                    insertRows(fresh, table, cols, [row]);
+                    report.rowsSalvaged++;
+                } catch {
+                    report.rowsLost++;
+                }
+            }
+        }
         if (hi >= max) break;
         stack.push([hi, Math.min(max, hi + SALVAGE_CHUNK)]);
     }

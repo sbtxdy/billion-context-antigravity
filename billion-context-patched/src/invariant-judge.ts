@@ -188,7 +188,7 @@ const BILI_RESIZED_LINE_RE = /^\[bili\]\[resized\] 本图已降采样\/downsampl
 const BILI_RESIZED_SUFFIX_RE = /(?:\n\n|\n)?\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+KB\), original \d+×\d+ \(\d+KB\)[^\n]*/g;
 
 function isRescaleNote(m: CoreMessage): boolean {
-  if (m.role !== "user" || m.contentType !== "text") return false;
+  if ((m.role !== "user" && m.role !== "assistant") || m.contentType !== "text") return false;
   const lines = (m.text ?? "").trim().split("\n").map((l) => l.trim()).filter(Boolean);
   return lines.length > 0 && lines.every((l) => BILI_RESIZED_LINE_RE.test(l));
 }

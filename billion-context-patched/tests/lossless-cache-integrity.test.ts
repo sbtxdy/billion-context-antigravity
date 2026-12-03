@@ -27,7 +27,9 @@ import {
     getCacheLedger,
     lastForwardedBody,
     noteForwardedBody,
+    noteInboundMessages,
     settleUsageReport,
+    withCacheCapture,
 } from "../src/cache-ledger.ts";
 import {
     activeSanctionedRewriteIds,
@@ -1428,6 +1430,359 @@ test("AC-H3 (relay/loop): Round 2 upstream error, non-streaming, and non-rewrite
     } finally {
         await closeServer(proxy);
         await closeServer(proxyNoInject);
+        await closeServer(upstream);
+        dropSessionForGc(convId);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// AC-R2-6: Loop Round 2 equal-length replacement (9->9) suppresses false
+//          [cache-seam], preserves #3023 client baseline across Round 2, and
+//          still flags genuine mid-history rewrites inside Round 1's prefix.
+// ---------------------------------------------------------------------------
+test("AC-R2-6: R1 acp_retrieve -> R2 parallel real+deferred acp_retrieve -> Turn 2 equal-length 9->9 produces 0 seam suspects, keeps #3023 baseline, and catches real mid-history rewrites", async () => {
+    const convNormal = "77777777-1111-4222-8333-000000000001";
+    const convClientRewrite = "77777777-1111-4222-8333-000000000002";
+    const hugeOut1 = "NEEDLE_R1_RETRIEVE_AAA\n" + makeText("stored-out-1", 3_600);
+    const hugeOut2 = "NEEDLE_R2_DEFERRED_BBB\n" + makeText("stored-out-2", 3_600);
+
+    const upstreamBodies = new Map<string, Array<Record<string, unknown>>>();
+    const callCounter = new Map<string, number>();
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            const inner = parsed.request as {
+                contents?: Array<{ parts?: Array<{ functionResponse?: { response?: { output?: string } } }> }>;
+                systemInstruction?: { parts?: Array<{ text?: string }> };
+            };
+            const sysText = (inner.systemInstruction?.parts ?? []).map((p) => p.text ?? "").join("\n");
+            const conv = sysText.includes(convClientRewrite) ? convClientRewrite : convNormal;
+            const list = upstreamBodies.get(conv) ?? [];
+            list.push(parsed);
+            upstreamBodies.set(conv, list);
+            const n = (callCounter.get(conv) ?? 0) + 1;
+            callCounter.set(conv, n);
+
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (n === 1) {
+                // Turn 1 Round 1 (7 contents): pure acp_retrieve(ref1) -> triggers in-loop Round 2 (9 contents)
+                const ph1 = inner.contents?.[2]?.parts?.[0]?.functionResponse?.response?.output ?? "";
+                const ref1 = /#(m\d+)/.exec(ph1)?.[1] ?? "m00003";
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{ functionCall: { id: "call_ret_r1", name: "acp_retrieve", args: { ref: ref1 } }, thoughtSignature: "sig_r1" }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 100_000, cachedContentTokenCount: 95_000, candidatesTokenCount: 25 },
+                })));
+            } else if (n === 2) {
+                // Turn 1 Round 2 (9 contents): parallel real read_file + deferred acp_retrieve(ref2)
+                const ph2 = inner.contents?.[4]?.parts?.[0]?.functionResponse?.response?.output ?? "";
+                const ref2 = /#(m\d+)/.exec(ph2)?.[1] ?? "m00005";
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [
+                                { functionCall: { id: "call_ret_r2_def", name: "acp_retrieve", args: { ref: ref2 } }, thoughtSignature: "sig_r2" },
+                                { functionCall: { id: "call_real_read", name: "read_file", args: { Path: "src/app.ts" } } },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 120_000, cachedContentTokenCount: 100_000, candidatesTokenCount: 30 },
+                })));
+            } else {
+                // Turn 2 (9 contents -> equal-length 9->9 replacement!) with large unexplained miss (>30% & >8192) so detectSeam runs
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "Turn 2 complete." }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 120_000, cachedContentTokenCount: 55_000, candidatesTokenCount: 20 },
+                })));
+            }
+            res.end();
+        });
+    });
+
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    const upPort = (upstream.address() as { port: number }).port;
+    const proxy = await startV1Proxy(upPort, {
+        ccr: { enabled: true, minToolTokens: 500, previewMode: "structured" },
+    });
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const makeBase7 = (firstText: string) => [
+        { role: "user", parts: [{ text: firstText }] },
+        { role: "model", parts: [{ functionCall: { id: "c1", name: "run_command", args: { CommandLine: "cmd1" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c1", name: "run_command", response: { output: hugeOut1 } } }] },
+        { role: "model", parts: [{ functionCall: { id: "c2", name: "run_command", args: { CommandLine: "cmd2" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c2", name: "run_command", response: { output: hugeOut2 } } }] },
+        { role: "model", parts: [{ text: "both commands finished" }] },
+        { role: "user", parts: [{ text: "inspect both outputs and read src/app.ts" }] },
+    ];
+    const mkPayload = (convId: string, contents: unknown[]) => ({
+        project: "aicode-consumers",
+        requestId: `agent/${convId}`,
+        model: MODEL,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request: {
+            contents,
+            systemInstruction: v1SystemInstruction(convId),
+            tools: [{ functionDeclarations: [{ name: "run_command", description: "run" }, { name: "read_file", description: "read" }] }],
+            generationConfig: { maxOutputTokens: 4096 },
+            sessionId: -3750763034362895579,
+        },
+    });
+
+    try {
+        // --- Case 1: Normal Turn 1 (R1=7 -> R2=9) -> Turn 2 (9->9 equal-length replacement) ---
+        const base7 = makeBase7("run two diagnostic commands");
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(convNormal, base7))).status, 200);
+        const sessNormal = peekSession(convNormal)!;
+        assert.ok(sessNormal, "session must exist after Turn 1");
+        assert.equal(sessNormal.transient?.settledBody?.endedWithLoopFrames, true, "Round 2 settle must mark endedWithLoopFrames");
+        assert.equal(sessNormal.transient?.settledBody?.preLoopMsgs, 7, "Round 2 settle must record preLoopMsgs=7");
+        assert.ok(
+            sessNormal.transient?.settledInBody ?? sessNormal.transient?.settledBody?.carriedInBody,
+            "Round 2 settle must preserve #3023 client inbound baseline for next turn",
+        );
+
+        const turn2Normal = [
+            ...base7,
+            { role: "model", parts: [{ functionCall: { id: "call_real_read", name: "read_file", args: { Path: "src/app.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "call_real_read", name: "read_file", response: { output: "export const ok = true;" } } }] },
+        ];
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(convNormal, turn2Normal))).status, 200);
+
+        const bodiesNormal = upstreamBodies.get(convNormal) ?? [];
+        assert.equal(bodiesNormal.length, 3, "Turn 1 R1 + Turn 1 R2 + Turn 2");
+        assert.equal(((bodiesNormal[0]!.request as { contents: unknown[] }).contents).length, 7, "Turn 1 R1 = 7 msgs");
+        assert.equal(((bodiesNormal[1]!.request as { contents: unknown[] }).contents).length, 9, "Turn 1 R2 = 9 msgs");
+        assert.equal(((bodiesNormal[2]!.request as { contents: unknown[] }).contents).length, 9, "Turn 2 = 9 msgs (equal-length 9->9)");
+        assert.ok(JSON.stringify(bodiesNormal[2]!).includes("NEEDLE_R2_DEFERRED_BBB"), "Turn 2 must deliver deferred R2 retrieval");
+
+        const repNormal = buildSessionCacheReport(sessNormal);
+        assert.equal(repNormal.seam.suspects, 0, "equal-length 9->9 loop-frame replacement must produce 0 seam suspects");
+
+        // --- Case 2: Client mid-history rewrite right after Turn 1 Round 2 still attributes to #3023 client ---
+        const base7Client = makeBase7("original client prompt");
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(convClientRewrite, base7Client))).status, 200);
+        const turn2ClientMutated = [
+            ...makeBase7("CLIENT MUTATED FIRST MESSAGE MID-HISTORY"),
+            { role: "model", parts: [{ functionCall: { id: "call_real_read", name: "read_file", args: { Path: "src/app.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "call_real_read", name: "read_file", response: { output: "export const ok = true;" } } }] },
+        ];
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(convClientRewrite, turn2ClientMutated))).status, 200);
+        const sessClient = peekSession(convClientRewrite)!;
+        const repClient = buildSessionCacheReport(sessClient);
+        assert.equal(repClient.seam.client.count, 1, "Turn 2 client mid-history rewrite after Round 2 must still attribute to #3023 client");
+        assert.equal(repClient.seam.suspects, 0, "client-owned rewrite must not increment seamSuspects");
+
+        // --- Case 3: Negative control — genuine proxy-side mid-history rewrite (< preLoopMsgs) STILL triggers seamSuspects > 0 ---
+        const sNeg = createSession("lci-r2-neg-mid-break");
+        const r1Msgs = Array.from({ length: 7 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `prefix-${i}` }],
+        }));
+        const r2Msgs = [
+            ...r1Msgs,
+            { role: "model", parts: [{ functionCall: { id: "lp1", name: "acp_retrieve", args: { ref: "m00003" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "lp1", name: "acp_retrieve", response: { output: "retrieved" } } }] },
+        ];
+        const t2MutatedMsgs = [
+            r1Msgs[0]!,
+            r1Msgs[1]!,
+            { role: "user", parts: [{ text: "PROXY-CORRUPTED-PREFIX-2" }] }, // index 2 < preLoopMsgs (7)
+            ...r1Msgs.slice(3),
+            { role: "model", parts: [{ functionCall: { id: "real1", name: "read_file", args: { Path: "a.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "real1", name: "read_file", response: { output: "ok" } } }] },
+        ];
+        const inboundBase = Array.from({ length: 7 }, (_, i) => ({
+            id: `in_${i}`,
+            role: i % 2 === 0 ? "user" : "assistant",
+            contentType: "text",
+            text: `prefix-${i}`,
+        })) as CoreMessage[];
+        const inboundTurn2 = [
+            ...inboundBase,
+            { id: "in_7", role: "assistant", contentType: "text", text: "real call" },
+            { id: "in_8", role: "user", contentType: "text", text: "real result" },
+        ] as CoreMessage[];
+
+        await withCacheCapture(sNeg, async () => {
+            const p1 = { contents: r1Msgs };
+            noteForwardedBody(sNeg, JSON.stringify(p1), 7, undefined, undefined, p1);
+            noteInboundMessages(sNeg, inboundBase);
+            settleUsageReport(sNeg, { total: 100_000, reportedCached: 95_000, output: 20, protocol: "google", upstream: "http://u" });
+            const p2 = { contents: r2Msgs };
+            noteForwardedBody(sNeg, JSON.stringify(p2), 9, undefined, undefined, p2);
+            settleUsageReport(sNeg, { total: 120_000, reportedCached: 100_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        await withCacheCapture(sNeg, async () => {
+            const p3 = { contents: t2MutatedMsgs };
+            noteForwardedBody(sNeg, JSON.stringify(p3), 9, undefined, undefined, p3);
+            noteInboundMessages(sNeg, inboundTurn2); // client inbound 0..6 unchanged!
+            settleUsageReport(sNeg, { total: 120_000, reportedCached: 20_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        const repNeg = buildSessionCacheReport(sNeg);
+        assert.equal(repNeg.seam.suspects, 1, "genuine mid-history break inside preLoopMsgs must still trip seamSuspects");
+        assert.equal(getCacheLedger(sNeg).seamEvents?.[0]?.msgIndex, 2, "must pinpoint exact mid-history divergence index 2");
+    } finally {
+        await closeServer(proxy);
+        await closeServer(upstream);
+        dropSessionForGc(convNormal);
+        dropSessionForGc(convClientRewrite);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// AC-R2-3: Google streaming runCompressLoop receives prepared.nudge as lastNudge
+//          so postCompressTail lists remaining prepare-time offered ranges
+//          (instead of falling back to post-fold zero-growth live recompute)
+// ---------------------------------------------------------------------------
+test("AC-R2-3: Google streaming loopCtx passes lastNudge: prepared.nudge to postCompressTail", async () => {
+    const convId = "77777777-2222-4333-8444-000000000003";
+    const upstreamBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            upstreamBodies.push(parsed);
+            callNum += 1;
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (callNum === 1) {
+                // Turn 1 Round 1: compress middle m00004-m00005 so Turn 2's offer has TWO separate ranges (m00001-m00003 and m00006-m00008).
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "call_cmp_mid",
+                                    name: "compress",
+                                    args: {
+                                        content: "m00004–m00005 Mid split\nMiddle discussion summarized to split early and late ranges.",
+                                    },
+                                },
+                                thoughtSignature: "sig_mid",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 400_000, cachedContentTokenCount: 350_000, candidatesTokenCount: 25 },
+                })));
+            } else if (callNum === 2) {
+                res.write(sse(envelope({
+                    candidates: [{ index: 0, content: { role: "model", parts: [{ text: "turn 1 done" }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 390_000, cachedContentTokenCount: 200_000, candidatesTokenCount: 15 },
+                })));
+            } else if (callNum === 3) {
+                // Turn 2 Round 1: compress ONLY the first offered range (m00001-m00003), leaving the second range (m00006-m00008) in prepared.nudge.
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "call_cmp_first_half",
+                                    name: "compress",
+                                    args: {
+                                        content: "m00001–m00003 First half\nCondensed summary of the first three messages before later work.",
+                                    },
+                                },
+                                thoughtSignature: "sig_first_half",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 420_000, cachedContentTokenCount: 380_000, candidatesTokenCount: 30 },
+                })));
+            } else {
+                res.write(sse(envelope({
+                    candidates: [{ index: 0, content: { role: "model", parts: [{ text: "done after partial fold" }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 410_000, cachedContentTokenCount: 200_000, candidatesTokenCount: 15 },
+                })));
+            }
+            res.end();
+        });
+    });
+
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    const upPort = (upstream.address() as { port: number }).port;
+    const proxy = await startV1Proxy(upPort, {
+        injectNudge: true,
+        postComPressTail: true,
+        preserveRecentMessages: 2,
+        preserveRecentTokens: 200,
+        ccr: { enabled: false },
+    });
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const mkContents = (count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: makeText(`turn-${i}`, 3_000) }],
+        }));
+
+    const mkPayload = (contents: unknown[]) => ({
+        project: "aicode-consumers",
+        requestId: `agent/${convId}`,
+        model: MODEL,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request: {
+            contents,
+            systemInstruction: v1SystemInstruction(convId),
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+            generationConfig: { maxOutputTokens: 4096 },
+            sessionId: -3750763034362895579,
+        },
+    });
+
+    try {
+        // Turn 1: create middle block b1 covering m00004-m00005.
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(mkContents(11)))).status, 200);
+        const sess = peekSession(convId)!;
+        assert.ok(sess && sess.state.blocks.some((b) => b.active), "Turn 1 must create active middle block");
+        sess.state.nudge.baselineTokens = 200_000;
+        sess.state.nudge.lastNudgeShownTokens = 0;
+
+        // Turn 2: fires T1 nudge offering [m00001-m00003] and [m00006-m00009]; model compresses only m00001-m00003.
+        assert.equal((await postV1(proxyPort, upPort, mkPayload(mkContents(11)))).status, 200);
+        assert.equal(upstreamBodies.length, 4, "Turn 1 (2 rounds) + Turn 2 (2 rounds)");
+        const r2Contents = (upstreamBodies[3]!.request as { contents: Array<{ role?: string; parts?: GooglePart[] }> }).contents;
+        const compressReceipt = r2Contents
+            .flatMap((c) => c.parts ?? [])
+            .map((p) => (p.functionResponse?.response as { result?: string; output?: string } | undefined))
+            .filter(Boolean)
+            .map((r) => String(r?.result ?? r?.output ?? ""))
+            .join("\n");
+        assert.ok(compressReceipt.includes("[Compressed m00001"), `expected compress success receipt, got: ${compressReceipt}`);
+        // Without loopCtx.lastNudge, postCompressTail falls back to live processTurn which sees zero growth
+        // post-fold (baselineTokens just reset) and wrongly claims "No more compressible ranges remain"!
+        assert.ok(
+            compressReceipt.includes("Current compressible ranges (use these refs exactly as listed):") && compressReceipt.includes("m00007–m00009"),
+            `compress receipt must advertise remaining prepare-time range m00007–m00009 via loopCtx.lastNudge, got: ${compressReceipt}`,
+        );
+    } finally {
+        await closeServer(proxy);
         await closeServer(upstream);
         dropSessionForGc(convId);
     }

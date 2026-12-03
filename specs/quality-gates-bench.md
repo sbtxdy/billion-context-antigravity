@@ -36,7 +36,7 @@
   - 校验：在 `billion-context-patched/` 运行 `npm run bench -- --assert`
 - **AC-4 构建指纹与版本输出契约**：`BUILD_COMMIT` 正确解析短哈希或显式 `unknown`，`--version` 及健康/总览接口暴露 commit 且在非 git 目录静默不污染终端。
   - 校验：`billion-context-patched/tests/build-info.test.ts` → `BUILD_COMMIT resolves to a short hash (dev checkout) or explicit unknown`、`git fallback probe is silent when the dir is not a git checkout (#2834)`、`health and overview endpoints expose the commit`
-- **AC-5 静态导出与测试可达图防错门禁通过**：不存在死导出或仅内部使用却导出的符号；Windows 下路径规范化后所有 `src/` 模块 100% 从 `src/index.ts` 可达。
+- **AC-5 静态导出与测试可达图防错门禁通过**：不存在死导出或仅内部使用却导出的符号；Windows 下路径规范化后所有 `src/` 模块（含本地新建未 `git add` 的未跟踪源码与测试文件）100% 从 `src/index.ts` 可达。
   - 校验：在 `billion-context-patched/` 运行 `npm run check:unused-exports` 与 `npm run check:test-import-graph`
 - **AC-6 根目录 Windows 脚本纳入测试套件自动化门禁**：随主测试套件自动校验根目录 PowerShell 双引擎语法、`bili-antigravity.json` 安全基线与沙箱启停逻辑。
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines`、`root Windows launcher entry scripts and isolation invariants hold`

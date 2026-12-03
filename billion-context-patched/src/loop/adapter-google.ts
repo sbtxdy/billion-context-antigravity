@@ -464,6 +464,7 @@ export function createGoogleAdapter(
     model?: string,
     notes?: string[],
     systemParts?: string[],
+    retrieveName?: string,
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -660,10 +661,15 @@ export function createGoogleAdapter(
             const settleToolCalls = function* (): Generator<ParsedStreamEvent> {
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    // absorb joins PROXY_TOOL_SET dynamically: its name is
-                    // configurable per session, and misclassifying it as real
-                    // would raw-replay its part to the client.
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    // absorb and ccr.toolName join PROXY_TOOL_SET dynamically: their
+                    // names are configurable per session, and misclassifying them as
+                    // real would raw-replay their parts to the client.
+                    if (
+                        tc.name.length > 0 &&
+                        !PROXY_TOOL_SET.has(tc.name) &&
+                        tc.name !== absorbName &&
+                        tc.name !== retrieveName
+                    ) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 if (!sawRealToolCall) {

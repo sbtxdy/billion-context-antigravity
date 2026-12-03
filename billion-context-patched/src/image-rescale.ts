@@ -548,6 +548,18 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
         const noteMsg: BiliMessage = { id: `acp_imgnote_${m.id}`, role: "user", contentType: "text", text: notes.join("\n") };
         return [copy, noteMsg];
     }
+    if (m.imagePart === true) {
+        // #3642 / AC-R2-2: googleToCore sets imagePart: true on inlineData /
+        // inline_data cores and coreToGoogle's contentParts intentionally skips
+        // m.text when imagePart is true (preventing "<acp>" ref tags from
+        // rendering as text parts). Ride the note on an adjacent core of the
+        // same role (matching rescaleAnthropic / rescaleResponsesItem);
+        // coreToGoogle merges same-role runs into one user or model content
+        // without breaking role alternation.
+        const copy: BiliMessage = { ...m, rawGoogleParts: changed };
+        const noteMsg: BiliMessage = { id: `acp_imgnote_${m.id}`, role: m.role, contentType: "text", text: notes.join("\n") };
+        return [copy, noteMsg];
+    }
     // The note appends to the core TEXT (never as a raw text part): the
     // codec's re-render path drops raw text parts whose joined value diverges
     // from m.text, but a changed m.text re-renders cleanly with every

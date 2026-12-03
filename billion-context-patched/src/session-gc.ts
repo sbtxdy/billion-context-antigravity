@@ -214,14 +214,49 @@ interface GcResult {
     companionsRemoved: number;
     /** #1995: image-spill directories removed (co-deletions + stale-mtime sweep) */
     imgDirsRemoved: number;
+    /** AC-R2-1: per-session CCR text-export directories removed (co-deletions + stale-mtime sweep) */
+    textDirsRemoved: number;
+    /** AC-R2-1: legacy flat retrieve/*.txt files removed by stale-mtime sweep */
+    legacyRetrieveFilesRemoved: number;
     /** Pure-SQLite expired never-compressed sessions removed. */
     unifiedRemoved: number;
     /** Orphan zero-ref CAS rows swept during unified maintenance. */
     zeroRefDeleted: number;
 }
 
-export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore; now?: number; imgRoot?: string; forceEnabled?: boolean; maxAgeDays?: number }): Promise<GcResult> {
-    const result: GcResult = { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
+async function removeExportDirIfExists(dirPath: string): Promise<boolean> {
+    try {
+        const st = await stat(dirPath);
+        if (!st.isDirectory()) return false;
+        await rm(dirPath, { recursive: true, force: true });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function gcSessionFiles(opts?: {
+    dir?: string;
+    store?: SessionStore;
+    now?: number;
+    imgRoot?: string;
+    textRoot?: string;
+    legacyRetrieveRoot?: string;
+    forceEnabled?: boolean;
+    maxAgeDays?: number;
+}): Promise<GcResult> {
+    const result: GcResult = {
+        removed: 0,
+        kept: 0,
+        unreadable: 0,
+        bytesFreed: 0,
+        companionsRemoved: 0,
+        imgDirsRemoved: 0,
+        textDirsRemoved: 0,
+        legacyRetrieveFilesRemoved: 0,
+        unifiedRemoved: 0,
+        zeroRefDeleted: 0,
+    };
     const envCfg = gcConfigFromEnv();
     const cfg: GcConfig = {
         ...envCfg,
@@ -235,6 +270,8 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
     if (!store.enabled) return result;
     const dir = opts?.dir ?? sessionsDir();
     const now = opts?.now ?? Date.now();
+    const textRoot = opts?.textRoot ?? path.join(stateDir(), "retrieve", "text");
+    const legacyRetrieveRoot = opts?.legacyRetrieveRoot ?? path.join(stateDir(), "retrieve");
     let files: string[] = [];
     try {
         files = await walkSessionFiles(dir);
@@ -384,6 +421,11 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
                 loggerLog("info", `[gc] removed image spills for session ${view.id}: ${path.relative(stateDir(), imgDir)}`);
                 result.imgDirsRemoved++;
             } catch { /* mtime pass retries next sweep */ }
+            const textDir = path.join(textRoot, restoreExportDirName(view.id));
+            if (await removeExportDirIfExists(textDir)) {
+                loggerLog("info", `[gc] removed text exports for session ${view.id}: ${path.relative(stateDir(), textDir)}`);
+                result.textDirsRemoved++;
+            }
         }
         if (compSt) {
             // Co-delete the companion so the sweep never leaves orphans. On
@@ -503,6 +545,52 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             result.imgDirsRemoved++;
         }
     } catch { /* no spill tree yet — nothing to sweep */ }
+    // AC-R2-1: stale per-session CCR text-export directories (<state>/retrieve/text/<dir>/).
+    // Mirrors the image-spill age sweep: text exports are re-materialized on demand
+    // from the session's content store, so age-eligible dirs are safe to reclaim.
+    try {
+        for (const e of await readdir(textRoot, { withFileTypes: true })) {
+            if (!e.isDirectory()) continue;
+            const full = path.join(textRoot, e.name);
+            let tst;
+            try {
+                tst = await stat(full);
+            } catch {
+                continue;
+            }
+            if (!tst.isDirectory() || now - tst.mtimeMs < cfg.maxAgeMs) continue;
+            try {
+                await rm(full, { recursive: true, force: true });
+            } catch {
+                continue;
+            }
+            loggerLog("info", `[gc] removed stale text export dir ${path.relative(stateDir(), full)}`);
+            result.textDirsRemoved++;
+        }
+    } catch { /* no text export tree yet — nothing to sweep */ }
+    // AC-R2-1: legacy flat retrieve/*.txt exports left behind by pre-isolation
+    // builds. Sweep ONLY regular .txt files past maxAgeMs; never touch img/ or text/.
+    try {
+        for (const e of await readdir(legacyRetrieveRoot, { withFileTypes: true })) {
+            if (!e.isFile() || !e.name.endsWith(".txt")) continue;
+            const full = path.join(legacyRetrieveRoot, e.name);
+            let fst;
+            try {
+                fst = await stat(full);
+            } catch {
+                continue;
+            }
+            if (!fst.isFile() || now - fst.mtimeMs < cfg.maxAgeMs) continue;
+            try {
+                await rm(full, { force: true });
+            } catch {
+                continue;
+            }
+            loggerLog("info", `[gc] removed stale legacy retrieve export ${path.relative(stateDir(), full)} (${fst.size} B)`);
+            result.legacyRetrieveFilesRemoved++;
+            result.bytesFreed += fst.size;
+        }
+    } catch { /* no legacy retrieve dir yet — nothing to sweep */ }
     // Pure-SQLite safe sweep: runs ONLY when SQLite is authoritative (full/sqlite mode,
     // never shadow-only) and skips any session backed by a legacy .json file on disk so
     // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
@@ -553,6 +641,11 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
                 result.unifiedRemoved++;
                 result.bytesFreed += freed;
                 loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${Math.round((now - c.updatedAt) / DAY_MS)}d, blocks=0)`);
+                const textDir = path.join(textRoot, restoreExportDirName(c.sessionId));
+                if (await removeExportDirIfExists(textDir)) {
+                    loggerLog("info", `[gc] removed text exports for unified session ${c.sessionId}: ${path.relative(stateDir(), textDir)}`);
+                    result.textDirsRemoved++;
+                }
             }
         }
         if (result.unifiedRemoved > 0 || opts?.forceEnabled === true) {
@@ -562,9 +655,9 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             }
         }
     }
-    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.zeroRefDeleted > 0) {
+    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }

@@ -106,6 +106,28 @@ let bytesWritten = 0;
 let reopenWarned = false;
 let capture: ((level: string, msg: string) => void) | null = null;
 
+// Exponential backoff when sealing an oversized active log fails (e.g. locked
+// on Windows by an external reader): avoids a synchronous rename syscall storm
+// on every log line while still retrying automatically once the lock clears.
+const ROTATION_BACKOFF_INITIAL_MS = 5_000;
+const ROTATION_BACKOFF_MAX_MS = 60_000;
+let rotationFailures = 0;
+let rotationRetryAfterMs = 0;
+
+function resetRotationBackoff(): void {
+    rotationFailures = 0;
+    rotationRetryAfterMs = 0;
+}
+
+function recordRotationFailure(now: number): void {
+    const backoffMs = Math.min(
+        ROTATION_BACKOFF_MAX_MS,
+        ROTATION_BACKOFF_INITIAL_MS * (2 ** Math.min(rotationFailures, 10)),
+    );
+    rotationFailures++;
+    rotationRetryAfterMs = now + backoffMs;
+}
+
 let stderrDead = false;
 
 // #2864: launcher-spawned children have their stderr redirected to
@@ -224,7 +246,17 @@ function openStream(file: string, deferRetention = false): WriteStream {
         // from rotation: a chmod failure must not skip sealing.
         chmodPrivateFile(file);
         if (existingSize >= MAX_BYTES()) {
-            if (sealActiveLog(file).sealed !== null) existingSize = 0;
+            const now = Date.now();
+            if (now >= rotationRetryAfterMs) {
+                if (sealActiveLog(file, now).sealed !== null) {
+                    existingSize = 0;
+                    resetRotationBackoff();
+                } else {
+                    recordRotationFailure(now);
+                }
+            }
+        } else {
+            resetRotationBackoff();
         }
     } catch {
         // file doesn't exist yet — fine
@@ -360,6 +392,7 @@ function getStream(): WriteStream | undefined {
  * called earlier at the same startup boundary from the resolved knobs.
  */
 export function configureLogger(file?: string): string | undefined {
+    resetRotationBackoff();
     if (!file || file === "off") {
         logPath = undefined;
         stream = undefined;
@@ -462,8 +495,15 @@ export const log: Logger = (level, msg) => {
         // seal the oversized file, then let getStream close the old stream and
         // reopen. Its byte-budget pass waits until every replaced stream drains.
         if (bytesWritten >= MAX_BYTES()) {
-            sealActiveLog(logPath!);
-            s = getStream();
+            const now = Date.now();
+            if (now >= rotationRetryAfterMs) {
+                if (sealActiveLog(logPath!, now).sealed !== null) {
+                    resetRotationBackoff();
+                    s = getStream();
+                } else {
+                    recordRotationFailure(now);
+                }
+            }
         }
         if (s) {
             const w = s;
@@ -487,6 +527,7 @@ export function closeLogger(): Promise<void> {
     streamFd = undefined;
     writeProven = false;
     bytesWritten = 0;
+    resetRotationBackoff();
     if (!s) return Promise.resolve();
     return new Promise((resolve) => {
         let done = false;
