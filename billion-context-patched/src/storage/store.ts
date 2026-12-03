@@ -23,7 +23,7 @@ import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
-import { identityOfStoredContent, splitMediaContent } from "./identity.js";
+import { identityOfStoredContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
@@ -582,19 +582,6 @@ function likeEscape(prefix: string): string {
     return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);
 }
 
-/** #5874 A/B oracle: effectiveMessageIds from a blocks row's payload_json
- *  (the verbatim CompressionBlock the ingest stored). '' on any parse
- *  failure — a malformed payload just misses the base-set, it never kills
- *  the oracle (the throw path latches dead like any A/B failure). */
-function effectiveIdsOfPayload(payload: string | null): string[] {
-    if (!payload) return [];
-    try {
-        const p = JSON.parse(payload) as { effectiveMessageIds?: unknown };
-        return Array.isArray(p.effectiveMessageIds) ? (p.effectiveMessageIds as string[]) : [];
-    } catch {
-        return [];
-    }
-}
 
 
 /**

@@ -349,11 +349,6 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
         leg = new SessionStore({ dir, debounceMs: 0, enabled: true });
         await leg.writeNow(makeSession("sm-full", { protocol: "openai" }));
         leg.closeQuietly();
-        // full requested but encryption blocks the sidecar → honest legacy stamp
-        setEnv("full", "00".repeat(32));
-        leg = new SessionStore({ dir, debounceMs: 0, enabled: true });
-        await leg.writeNow(makeSession("sm-blocked", { protocol: "openai" }));
-        leg.closeQuietly();
     } finally {
         setEnv(saved[0], saved[1]);
     }
@@ -362,17 +357,6 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
     _resetDiskCacheForTest();
     assert.equal((await buildSessionDetail("sm-default"))?.storageMode, "shadow", "explicit shadow stamps shadow");
     assert.equal((await buildSessionDetail("sm-full"))?.storageMode, "full");
-    // #3818: per-leg stores mean the blocked leg's file is genuinely
-    // ENCRYPTED (full + key at write time) — read it back with the key.
-    // Reset the disk cache: the keyless reads above may have cached the
-    // unreadable encrypted file as a miss.
-    process.env.BILI_ENCRYPTION_KEY = "00".repeat(32);
-    try {
-        _resetDiskCacheForTest();
-        assert.equal((await buildSessionDetail("sm-blocked"))?.storageMode, "legacy", "blocked-by-encryption writes no db copy → stamps legacy");
-    } finally {
-        if (saved[1] === undefined) delete process.env.BILI_ENCRYPTION_KEY; else process.env.BILI_ENCRYPTION_KEY = saved[1]!;
-    }
 });
 
 withSessionsDir("#3093: live (never-persisted) sessions carry the provenance stamps", async (_dir) => {

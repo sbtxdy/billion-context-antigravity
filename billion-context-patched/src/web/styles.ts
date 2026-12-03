@@ -190,11 +190,6 @@ body {
 .topbar .actions { display: flex; gap: 8px; align-items: center; }
 .fork-link { font-size: 12px; color: var(--text-muted); text-decoration: none; white-space: nowrap; }
 .fork-link:hover { color: var(--accent); }
-.lang-btn {
-    border: 1px solid var(--border); background: var(--bg); color: var(--text-muted);
-    border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
-}
-.lang-btn:hover { border-color: var(--accent); color: var(--accent); }
 
 .banner { display: none; margin: 14px 20px 0; padding: 10px 14px; border-radius: var(--radius); font-size: 13px; border: 1px solid; }
 .banner.show { display: block; }
@@ -203,8 +198,6 @@ body {
 .banner.info { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .banner.ok { background: var(--green-soft); border-color: var(--green); color: var(--green); }
 .banner .banner-title { font-weight: 600; margin-bottom: 6px; }
-.banner .banner-upgrade-now { display: block; margin-top: 8px; padding: 4px 12px; border: 1px solid currentColor; border-radius: var(--radius); background: transparent; color: inherit; font-size: 12.5px; cursor: pointer; }
-.banner .banner-upgrade-now:disabled { opacity: 0.55; cursor: default; }
 .banner .alert-row, .card .alert-row { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
 .banner .alert-row > span, .card .alert-row > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
@@ -307,16 +300,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-fam
 .chart-legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-muted); margin-top: 8px; flex-wrap: wrap; }
 .chart-legend .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
 
-.blocks-list { max-height: 420px; overflow-y: auto; }
 .block-item .body.md p, .bd-panel .body.md p { margin: 6px 0; }
-
-/* Changelog section (#3719): collapsible releases inside the overview card */
-.cl-card summary { list-style: none; cursor: pointer; padding: 12px 16px; font-weight: 600; font-size: 13px; display: flex; gap: 8px; align-items: center; }
-.cl-card summary::-webkit-details-marker { display: none; }
-.cl-card summary::before { content: "\25B8"; color: var(--text-muted); font-size: 11px; transition: transform .12s; }
-.cl-card[open] summary::before { transform: rotate(90deg); }
-.cl-card summary:hover { background: var(--bg-muted); }
-.cl-item { border-bottom: 1px solid var(--border-soft); }
 .ag-sw-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ag-sw-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-muted); color: var(--text-muted); }
 .ag-sw-chip.on { background: var(--green-soft); color: var(--green); border-color: var(--green); }
@@ -483,9 +467,6 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-fam
     .ses-toolbar .search { flex: 1 1 220px; max-width: none; }
     .ses-filter { flex: 1 1 140px; max-width: none; }
 }
-.route-block { padding: 10px 0; border-bottom: 1px solid var(--border); }
-.route-block:last-child { border-bottom: none; padding-bottom: 0; }
-.route-key { font-weight: 600; font-size: 13px; margin-bottom: 6px; word-break: break-all; }
 table.mini { width: 100%; border-collapse: collapse; margin: 2px 0 6px; font-size: 12px; }
 table.mini th, table.mini td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--border); }
 table.mini th { color: var(--text-muted); font-weight: 500; }
@@ -501,7 +482,6 @@ tr[title] { cursor: pointer; }
 .bar-fill { height: 100%; background: var(--accent); border-radius: 4px; transition: width 0.3s; }
 .bar-fill.warn { background: #d29922; }
 .bar-fill.danger { background: #cf222e; }
-pre.small-pre { max-height: 220px; overflow: auto; }
 .modes { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; }
 .modes label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-muted); cursor: pointer; user-select: none; }
 .field-input { width: 100%; border: 1px solid var(--border); background: var(--bg-muted); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; }
@@ -627,17 +607,6 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
 /* Log view rows (filtered mode): actual hits vs context / time-window lines. */
 .lm-ctx { opacity: 0.55; }
 .lm-hit { background: rgba(94, 164, 255, 0.14); border-radius: 3px; }
-#summary-settings { margin-top: 16px; }
-.summary-target { min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid var(--border); border-radius: 4px; }
-.summary-target legend { max-width: 100%; overflow-wrap: anywhere; font-size: 13px; }
-.summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-bottom: 12px; }
-.summary-grid label { display: grid; gap: 5px; min-width: 0; font-size: 12px; }
-#summary-settings .field-input { width: 100%; min-width: 0; box-sizing: border-box; }
-.summary-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
-.summary-creds { margin: 14px 0; }
-.summary-creds h4 { margin: 0 0 8px; font-size: 13px; }
-.summary-actions label:has(input[type="password"]) { display: grid; gap: 5px; flex: 1 1 200px; min-width: 0; font-size: 12px; }
-.summary-actions .btn { min-height: 32px; }
 
 /* #2321: embeddable face (?embed=1) — framed inside a host settings page
    (dsh). The host draws its own chrome and tab bar, so ours hides; tokens

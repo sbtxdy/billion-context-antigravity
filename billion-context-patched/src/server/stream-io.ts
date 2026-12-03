@@ -88,14 +88,6 @@ export async function bufferStreamIfFits(stream: ReadableStream<Uint8Array>, max
     }
 }
 
-export function bufferToStream(buf: Buffer): ReadableStream<Uint8Array> {
-    return new ReadableStream<Uint8Array>({
-        start(controller) {
-            controller.enqueue(new Uint8Array(buf));
-            controller.close();
-        },
-    });
-}
 
 /** Minimal writable surface {@link awaitDrain} needs — satisfied by
  *  http.ServerResponse and by test recording sinks alike. */

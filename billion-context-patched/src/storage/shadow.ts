@@ -38,7 +38,6 @@ import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSu
 import path from "node:path";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
-import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
 

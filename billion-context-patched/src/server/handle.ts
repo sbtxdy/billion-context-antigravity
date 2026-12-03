@@ -66,10 +66,6 @@ function withoutDshClientExtensions(parsed: unknown): unknown {
     return out;
 }
 
-// #5243: warn-once per model when the live codex model table is unavailable and
-// window sizing falls back to config.toml model_context_window.
-const codexConfigWindowWarned = new Set<string>();
-
 // #6220: BILI_PLUGIN_BYPASS forces the bypass decision for EVERY request, and
 // both forced states carry an approved risk that must not be silent (decision
 // thread #6220): force-on with the in-process compressor absent sends all
@@ -90,12 +86,6 @@ let bypassOverrideOffWarned = false;
 // truncated subviews never adopt weakly regardless of ratio.
 const WEAK_ADOPT_MIN_PREFIX_RATIO = 0.8;
 
-// #6088: warn-once per (pre-fork) session when a request negotiates Anthropic
-// message threads — every turn then carries only the newest message(s), so the
-// session silently never compresses. Keyed by the base id so `|sub:` forks of
-// the same conversation do not repeat the line.
-const messageThreadsWarned = new Set<string>();
-
 // #2986: the derivedFromSessionId link is what keeps a kind child session
 // reachable along its parent chain after a restart — without it the shared
 // prefix is re-sent whole and over-window requests 503 (the #2985 failure). It
@@ -112,14 +102,6 @@ function persistLineageLinkNow(session: Session): void {
         loggerLog("warn", `[${session.id}] [lineage] immediate lineage persist failed (${String(err)}); the debounced save will retry (#2986)`);
     });
 }
-
-/** Vertex model ids are mixed-convention — `claude-haiku-5-5` is bare while
- *  others carry an `@YYYYMMDD` tag — so the path-derived id is normalised before
- *  any model-keyed lookup. Logged once per raw id: a silent rewrite would make a
- *  lookup miss read as "compression chose not to", and a line per request would
- *  be noise on a stream that re-sends the same id every turn. */
-const vertexModelNormalised = new Set<string>();
-const VERTEX_MODEL_LOG_CAP = 64;
 
 export async function handle(
     req: http.IncomingMessage,
@@ -159,17 +141,6 @@ function memProbe(debug: boolean, log: (level: string, msg: string) => void, ses
     log("debug", `[${sessionId}] mem-probe ${stage}: heap=${mi(mu.heapUsed)} external=${mi(mu.external)} rss=${mi(mu.rss)}${payloadBytes !== undefined ? ` payload=${payloadBytes}B` : ""}`);
 }
 
-// #6884: non-empty header presence, proto-agnostically over Node's header map
-// (string values, string[] tolerated for folded multi-values; anything else
-// counts as absent). Lane evidence for the wire-client sidecar clauses in
-// handleRequest — same trust tier as the verbatim session-id roster
-// (src/session-id.ts): the header is client-stamped, not bili-derived.
-function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
-    const v = h[name];
-    if (typeof v === "string") return v.length > 0;
-    if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
-    return false;
-}
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,

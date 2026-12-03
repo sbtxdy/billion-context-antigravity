@@ -185,15 +185,6 @@ export interface DemoteGateSignals {
     publicForkPrefix: boolean;
 }
 // Heuristic demotion eligibility — every conjunct is cheap (no request-body
-// scan). `publicForkPrefix` deliberately vetoes: a public-fork child's EARLY
-// mainline turns (raw inherited prefix, no artifacts yet, no agent header)
-// false-positive the leak-shape heuristic; once anchored, the fork's side
-// requests enter the lane via `sideIntent` instead (which resolves without
-// any fork input — the #2164 fix).
-export function demoteGate(s: DemoteGateSignals): boolean {
-    return !s.countTokens && !s.responsesCompact && s.protocol !== null && s.pluginMode
-        && s.requestAgent !== "main" && !s.wsLaneEnvelope && !s.publicForkPrefix;
-}
 
 export interface SideLaneSignals {
     countTokens: boolean;
@@ -292,7 +283,7 @@ function biliToolNamesIn(parsed: Record<string, unknown>): string[] | null {
  *  no mutation. Lets callers (the persona-lane bypass in server.ts) ask
  *  "would this request be demoted via #1897?" before any decision point that
  *  must not pay the mutation or re-run the check. */
-export function hasLeakedBiliToolsOnly(parsed: unknown): boolean {
+function hasLeakedBiliToolsOnly(parsed: unknown): boolean {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     const p = parsed as Record<string, unknown>;
     const names = biliToolNamesIn(p);

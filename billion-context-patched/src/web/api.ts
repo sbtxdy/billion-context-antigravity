@@ -4,9 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { configFile } from "../paths.js";
 import {
-    collectNamedProviders,
     isUrlLikeKey,
-    loadNamedProviders,
     parseBiliConfig,
     parseCacheKeepaliveSettings,
     parseCompressSettings,

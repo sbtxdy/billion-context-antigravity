@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -1789,18 +1789,6 @@ function canonicalIdOf(session: Session): string {
     return derivedLegacyCanonicalId(session.id);
 }
 
-/** Materialize + persist the session's canonical id (idempotent) and return it.
- *  Called where the id is surfaced to the model (wire notes) so the exact value
- *  shown is the one persisted and routable. Anonymous sessions are a no-op
- *  (canonical id already equals session.id). */
-export function ensureCanonicalId(session: Session): string {
-    const id = canonicalIdOf(session);
-    if (!session.id.startsWith("pfa-") && session.metadata.canonicalId !== id) {
-        session.metadata.canonicalId = id;
-        markDirty(session);
-    }
-    return id;
-}
 
 /** Read-only reverse lookup: the resident session whose canonical id matches.
  *  Scans the in-memory pool (≤ MAX_SESSIONS); always consistent with the live

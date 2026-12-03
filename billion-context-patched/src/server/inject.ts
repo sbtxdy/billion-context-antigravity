@@ -5,7 +5,7 @@ import { type AnthropicRequestBody, type GoogleFunctionDeclaration, type GoogleT
 import { appendSystemText } from "../util.js";
 import { absorbEnabled, absorbToolName } from "../absorb.js";
 import { BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, packOwnsDescription, ptcNoteMode, withAcpNotes, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
-import { forceTextProtocol as knobForceTextProtocol, renderNone as knobRenderNone } from "../knobs.js";
+import { renderNone as knobRenderNone } from "../knobs.js";
 import { GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 
 export function injectSystem(
@@ -88,4 +88,3 @@ export function injectGoogleTool(tools: GoogleTool[] | undefined, extra?: { name
     return [...tools, { functionDeclarations: missing as GoogleFunctionDeclaration[] }];
 }
 
-export const FORCE_TEXT_PROTOCOL = knobForceTextProtocol();

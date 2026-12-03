@@ -1,33 +1,72 @@
 import http from "node:http";
 import fs from "node:fs";
-import path from "node:path";
 import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, defaultPrompts, deactivateBlock } from "acp-kernel";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
+import { resolveCompress } from "./compress-settings.js";
 import type { ProxyOptions } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
-import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps } from "./config.js";
-import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
-import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
-import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
+import { findRoute, findRouteKey, resolveConfiguredOutputLimit, resolveMessageTimestamps } from "./config.js";
+import { loadRegistry, peekRegistryOutputLimit } from "./registry.js";
+import { upstreamTimeoutMs } from "./fetch-util.js";
+import { resolveProxyDecision, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { extractAntigravityTaskMessage, stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
-// Protocol codecs + the historical-image strip primitive live in the kernel now
-// (single source of truth shared with the omp/pi adapters): import from
-// "acp-kernel/wire" (kernel #215).
-import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
-import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
-import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
-import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, totalInFlight, postRebuildAnchorTokens, setPostRebuildAnchor, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
+import { learnedImageReserve, noteClientAbort } from "./cache-ledger.js";
+import { preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
+import { epochConfirmPending } from "./fold-reconcile.js";
+import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
+import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
+import { reapOrphanBlocks } from "./orphan-gc.js";
+import { recordConflict } from "./conflict-watch.js";
+import { getStore, setGlobalSessionCommitListener } from "./persist.js";
+import { log as loggerLog, configureLogger, closeLogger, isStreamWriteError, isBenignSocketRaceError, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { kernelWarnSink } from "./kernel-warn-channel.js";
+import { configureLogRetention } from "./log-retention.js";
+import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
+import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type SameLanePeer } from "./instance.js";
+import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
+import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
+import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
+import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
+import { tcpConnectable } from "./liveness.js";
+import { conversationHeaderSource } from "./session-id.js";
+import { reconcileDerivedLineage } from "./fork-adoption.js";
+import { flushPrefixAffinity, hydratePrefixAffinity } from "./affinity-persist.js";
+import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
+import type { BiliMessage } from "acp-kernel/wire";
+import { applyEstimateCalibration, currentCalibrationFactor, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, type WireProtocol } from "./util.js";
+import { BILI_TUNNEL_HEADER, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
+import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
+import { handle } from "./server/handle.js";
+import { bodyDumpEnabled } from "./server/observability.js";
+import {
+    clientErrorBackstopMs as knobClientErrorBackstopMs,
+    countTokensPassthrough as knobCountTokensPassthrough,
+    exposureLogIntervalMs as knobExposureLogIntervalMs,
+    keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
+    limitsReceiveBytes as knobLimitsReceiveBytes,
+    limitsMaxMessages,
+    logRetentionPolicy as knobLogRetentionPolicy,
+    postResponseLingerMs as knobPostResponseLingerMs,
+    preflightHoldGraceMs as knobPreflightHoldGraceMs,
+    requestWatchdogBudgetMs as knobRequestWatchdogBudgetMs,
+    streamKeepAliveMs as knobStreamKeepAliveMs,
+} from "./knobs.js";
+import { BILI_HOP_HEADER, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherMaxOutput } from "./server/context-window.js";
+import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
+import { outputBudgetField } from "./server/side-request.js";
+import { estimateWireOverhead, readOutputBudget } from "./server/budget.js";
+export { forward } from "./server/relay.js";
 
 function isVersionNewer(candidate: string, current: string): boolean {
     const parse = (v: string) => v.replace(/^v/, "").split("-")[0]!.split(".").map((n) => Number(n) || 0);
@@ -37,95 +76,6 @@ function isVersionNewer(candidate: string, current: string): boolean {
     }
     return false;
 }
-import {
-    coreToGoogle,
-    googleToCore,
-    googleSystemText,
-    injectGoogleSystem,
-    conversationSignalGoogle,
-    type GoogleContent,
-    type GoogleFunctionDeclaration,
-    type GoogleRequestBody,
-    type GoogleSystemInstruction,
-    type GoogleTool,
-} from "acp-kernel/wire";
-import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, absorbToolsFor, retrieveToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
-import { absorbEnabled, storeEffectiveAbsorb } from "./absorb.js";
-import { ccrEnabled, ccrLoopConfig, ccrPluginWireOk, contentStoreOf, executeRetrieve, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes, storeEffectiveCcr, type CcrSettings } from "./store.js";
-import { buildIncomingImageIndex, pruneRetrieveImgExports } from "./image-restore.js";
-import { storeEffectiveSearchPlanAware } from "./decompress-shared.js";
-import { applyRanges } from "./stream.js";
-import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
-import { epochConfirmPending } from "./fold-reconcile.js";
-import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
-import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
-import { renderUI, handleConfigGet, handleConfigPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
-import { reapOrphanBlocks } from "./orphan-gc.js";
-import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
-import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
-import { kernelWarnSink } from "./kernel-warn-channel.js";
-import { configureLogRetention } from "./log-retention.js";
-import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
-import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
-import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
-import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
-import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
-import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
-import { tcpConnectable } from "./liveness.js";
-import { emitPreflightError } from "./stream-error.js";
-import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
-import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
-import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "./fork-adoption.js";
-import { flushPrefixAffinity, hydratePrefixAffinity, scheduleAffinityPersist } from "./affinity-persist.js";
-import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
-import type { BiliMessage } from "acp-kernel/wire";
-import { appendSystemText, applyEstimateCalibration, currentCalibrationFactor, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
-
-import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
-
-import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
-import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
-import { handle } from "./server/handle.js";
-import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
-import {
-    clientErrorBackstopMs as knobClientErrorBackstopMs,
-    countTokensPassthrough as knobCountTokensPassthrough,
-    exposureLogIntervalMs as knobExposureLogIntervalMs,
-    forceTextProtocol as knobForceTextProtocol,
-    keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
-    keepResponseId as knobKeepResponseId,
-    limitsReceiveBytes as knobLimitsReceiveBytes,
-    limitsMaxMessages,
-    limitsIngestBytes as knobLimitsIngestBytes,
-    logRetentionPolicy as knobLogRetentionPolicy,
-    noCompressPrompt as knobNoCompressPrompt,
-    noInjectTool as knobNoInjectTool,
-    postResponseLingerMs as knobPostResponseLingerMs,
-    preflightHoldGraceMs as knobPreflightHoldGraceMs,
-    renderNone as knobRenderNone,
-    requestWatchdogBudgetMs as knobRequestWatchdogBudgetMs,
-    streamKeepAliveMs as knobStreamKeepAliveMs,
-} from "./knobs.js";
-import { BILI_HOP_HEADER, anthropicBetaContextWindow, capRegistryWindowByStandard, expandedContextSuffixWindow, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherContextWindow, launcherMaxOutput, parseLauncherModelWindows, windowSourceLogged } from "./server/context-window.js";
-import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
-import { pipeThrough } from "./server/stream-io.js";
-export { forward } from "./server/relay.js";
-
-
-// #1284: upstream targets already warned about a "not a model conversation →
-// relaying verbatim" verdict — misrouted third-party endpoints can retry in
-// tight loops. Bounded FIFO, same shape as warnedWireDropKeys.
-const NON_CONVERSATION_RELAY_WARN_CAP = 4096;
-const nonConversationRelayWarned = new Set<string>();
-
-// #1295 review F4: (declaration, URL-pinned protocol) pairs already warned
-// about a modelEndpointPatterns/explicitProtocol conflict — a misconfigured
-// client retries in tight loops, so one warn per pair per process suffices.
-// Bounded FIFO, same shape as nonConversationRelayWarned.
 
 // #1073/#3245: a forward-proxy-style (absolute-form) request whose authority IS
 // this instance's own listening endpoint is a fetch of us, not a tunnel — e.g.

@@ -36,9 +36,8 @@
  * broken log file or an unbuilt store degrades the blob, not the endpoint.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import os from "node:os";
-import * as path from "node:path";
 import { summarizeConflicts } from "../conflict-watch.js";
 import { safeReadJson } from "../config.js";
 import { recentClientUas } from "../client-ua-registry.js";
@@ -61,10 +60,6 @@ const STORAGE_LOG_TAIL_LINES = 12;
 const CONFIG_SECTION_MAX_CHARS = 1600;
 const CONFLICT_LOG_TAIL_LINES = 20;
 const LOG_LINE_MAX_CHARS = 240;
-// #3581: the attribution error is a single host-supplied error message (the
-// primary diagnostic evidence for a `threw` episode); bound it so a pathological
-// message cannot outgrow the pasteable blob budget.
-const ATTRIBUTION_ERROR_MAX_CHARS = 500;
 // #4649: display budget for the observed-UA lines (the registry itself is
 // bounded tighter — 24 families × 8 UAs — so the blob stays pasteable).
 const OBSERVED_UA_LINES = 12;

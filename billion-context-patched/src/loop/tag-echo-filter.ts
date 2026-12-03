@@ -632,17 +632,6 @@ export function containsEchoResidue(s: string): boolean {
 
 // #468: some upstreams stream a model-imitated render tag in tokenizer-sized
 // fragments ("\x3cac", "p tokens", ...) so no single chunk ever trips
-// RENDER_TAG_DETECT. Per-chunk gates must also engage when the chunk contains
-// or ends with the head of a render tag, so the streaming state machine can
-// stitch it back together. Pure-prose chunks still skip the machine
-// (byte-identical passthrough); only chunks with a tag-head tail ("\x3c", "\x3c/",
-// "\x3ca", "\x3cac", "\x3cacp ...attrs", "\x3c/acp ...") engage it.
-function mayStartRenderTag(s: string): boolean {
-    // MANGLED_OPEN carries its own ">" (PARTIAL_TAIL only sees unterminated
-    // tails), so it is tested directly: a chunk with a complete mangled open
-    // must engage the machine to drop it.
-    return RENDER_TAG_DETECT.test(s) || MANGLED_OPEN.test(s) || PARTIAL_TAIL.test(s);
-}
 
 // #2190: a BROADER ambiguous head, used by the streaming gate and the filter's
 // hold decision only. Degenerate imitations drift the name beyond the acplike
@@ -825,14 +814,7 @@ const HEAD_PREFIX_TAIL = new RegExp("(?:^|\n)(" + [...new Set([
     ...prefixAlts(FORGED_SUMMARY_HEADER, 1),
 ])].join("|") + ")$");
 
-function mayStartBiliInternal(s: string): boolean {
-    return containsBiliInternalText(s) || HEAD_PREFIX_TAIL.test(s);
-}
 
-const TAG_PARTIAL_TAIL = new RegExp("(\x3c" + NAME + "\\s[^<>]*|\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?|\x3c\\/?[aAcCpPiI]*(?:\/)?)$");
-function isOrphanMarkupText(s: string): boolean {
-    return RENDER_TAG_DETECT.test(s) || TAG_PARTIAL_TAIL.test(s) || containsMarkerLineText(s) || mayStartBiliInternal(s);
-}
 
 function tailHoldLen(s: string): number {
     const h = HEAD_PREFIX_TAIL.exec(s);
@@ -1585,21 +1567,6 @@ function stripParts(content: unknown, drop: boolean, requestText?: string): unkn
     });
 }
 
-function stripItemContent(it: unknown, drop: boolean, requestText?: string): unknown {
-    if (!it || typeof it !== "object") return it;
-    const io = it as Record<string, unknown>;
-    let out: Record<string, unknown> | undefined;
-    const set = (k: string, v: unknown): void => {
-        out ??= { ...io };
-        out[k] = v;
-    };
-    if (Array.isArray(io.content)) set("content", stripParts(io.content, drop, requestText));
-    // Unified ACP invariant: reasoning summaries are the thinking channel —
-    // byte-verbatim, never rewritten (matches stripOpenaiChatText leaving
-    // reasoning_content alone and the adapters' identity filters).
-    // `content` on a message item is visible prose and stays strippable.
-    return out ?? it;
-}
 
 function stripIfString(v: unknown, drop: boolean, requestText?: string): unknown {
     return typeof v === "string" ? stripAcpTags(v, drop, requestText) : v;
@@ -1642,34 +1609,6 @@ export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestTex
 
 // Strip render tags from the text fields of a Responses-API event/response
 // object (mutates in place). Handles the shapes that carry literal text:
-// output_text.done `.text`, content_part.done `.part.text`,
-// output_item.done `.item.content[].text`, and `.response.output[].content[]`
-// on response.completed. Tool-call arguments (`.arguments`, the `.delta`
-// fragment carriers) are deliberately untouched (#1039): they carry user
-// intent that hosts execute/persist, so a shape-based false positive would
-// silently corrupt data — only model prose is stripped.
-function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string): T {
-    if (!obj || typeof obj !== "object") return obj;
-    const o = obj as Record<string, unknown>;
-    if (typeof o.text === "string") o.text = stripAcpTags(o.text, drop, requestText);
-    if (o.part && typeof o.part === "object" && typeof (o.part as Record<string, unknown>).text === "string") {
-        o.part = { ...(o.part as Record<string, unknown>), text: stripAcpTags((o.part as Record<string, unknown>).text as string, drop, requestText) };
-    }
-    if (o.item && typeof o.item === "object") {
-        o.item = stripItemContent(o.item, drop, requestText);
-    }
-    if (o.response && typeof o.response === "object") {
-        const resp = { ...(o.response as Record<string, unknown>) };
-        if (Array.isArray(resp.output)) {
-            resp.output = (resp.output as unknown[]).map((it) => stripItemContent(it, drop, requestText));
-        }
-        o.response = resp;
-    }
-    if (Array.isArray(o.output)) {
-        o.output = (o.output as unknown[]).map((it) => stripItemContent(it, drop, requestText));
-    }
-    return obj;
-}
 
 // #717 streaming counterpart of stripMarkerLines. Same contract as
 // createTagEchoFilter: push deltas, emit clean text, hold back at most the

@@ -1,7 +1,6 @@
 import { resolveWireClientProfile } from "./server/lane-decisions.js";
-import type { PromptCacheRouting } from "./config.js";
 
-export type ConversationIdentity = {
+type ConversationIdentity = {
     value: string;
     source: "header" | "body-session" | "metadata-session" | "previous-response" | "prompt-cache-key" | "zed-thread-id" | "content-fingerprint" | "generated";
     clientProvided: boolean;
@@ -106,16 +105,6 @@ export function conversationHeaderSource(headers: Record<string, string | string
     return undefined;
 }
 
-/** Memory workers replay the parent history but keep their tool tail private. */
-function zcodeMemoryConversation(parent: string, headers: Record<string, string | string[] | undefined>): string | undefined {
-    if (headers["x-zcode-query-source"] !== "project_memory_extract"
-        || headers["x-zcode-session-type"] !== "other"
-        || headers["x-session-id"] !== parent) return undefined;
-    const query = headers["x-query-id"];
-    if (typeof query !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(query)) return undefined;
-    // |sub: descendants can take over host-stamped management calls; workers cannot.
-    return `${parent}|aux:zcode-memory:${query}`;
-}
 
 /** #7439 worklist — Qoder side tasks (agent summary / webfetch summary / hook
  *  prompt) reuse the parent `x-session-id` and carry their task type only in the
@@ -207,29 +196,6 @@ export function instructionsFingerprintApplies(headers: Record<string, string | 
     return resolveWireClientProfile(wireClientSignals(headers, personaSplitOff)).instructionsFingerprintKeyed;
 }
 
-/** #4352: whether THIS request's claude-code-over-Anthropic traffic should
- * ride the continuity-aware order resolver (personaConversationOrder) for
- * persona separation when the #970 two-signal header gate
- * (claudeSubagentAgentId) misses.
- *
- * Evidence (v0.1.204 field report, #4352): Claude Code stamps ONE session id
- * on every model request of a session INCLUDING Task-tool subagents, and the
- * VS Code extension build's subagent requests carry no agent-id headers at
- * all — so claudeSubagentAgentId misses and those subagents ride the raw
- * parent id, where their disjoint short histories accumulate fold-reconcile
- * drop events until epoch confirmation fires substrate-destruction and the
- * parent's refs go permanently DEAD (compress rejected for the rest of the
- * session). Routing such traffic through the order resolver separates exactly
- * those disjoint rides onto |sub:<fp> lanes while a continuing main
- * conversation keeps the raw key on order+content evidence (#2944) — the same
- * mechanism the dsh lane uses (#1916).
- *
- * Detection only — the client-identity DECISION lives in the lane-decisions
- * wire-client registry (#3482 site 4), same shape as
- * instructionsFingerprintApplies above. */
-function claudeAnthropicPersonaOrderApplies(headers: Record<string, string | string[] | undefined>): boolean {
-    return resolveWireClientProfile(wireClientSignals(headers)).personaOrderKeyed;
-}
 
 /** #5095 (D1-C): extract the bili SubagentStart lane token from an Anthropic
  *  request's messages. The hook injects the token into the dispatch's FIRST
@@ -287,35 +253,6 @@ function claudeAnthropicPersonaOrderApplies(headers: Record<string, string | str
  *  enabled wholesale — #1106: for everyone else, system drift mid-id means
  *  "same conversation, evolved", and forking there resets compression for
  *  no defending bug. */
-export function dshPersonaFingerprintApplies(headers: Record<string, string | string[] | undefined>): boolean {
-    const agent = headers["x-bili-plugin"];
-    return typeof agent === "string" && agent.trim() === "dsh";
-}
-
-/** Persona text for the openai chat wire: the concatenation of every
- *  system-role message's text (string content or text parts). Empty string
- *  when the request carries no system message — subagentNamespace treats
- *  that as non-anchoring (verbatim key, no anchor claim), so system-less
- *  auxiliary calls keep riding the main session. */
-export function openaiSystemTextForPersona(body: { messages?: unknown }): string {
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    const texts: string[] = [];
-    for (const m of msgs) {
-        if (m === null || typeof m !== "object" || (m as { role?: unknown }).role !== "system") continue;
-        const content = (m as { content?: unknown }).content;
-        if (typeof content === "string") {
-            if (content.length > 0) texts.push(content);
-        } else if (Array.isArray(content)) {
-            for (const part of content) {
-                if (part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-                    const t = (part as { text: string }).text;
-                    if (t.length > 0) texts.push(t);
-                }
-            }
-        }
-    }
-    return texts.join("\n\n");
-}
 
 /**
  * Return only an identity the client already supplied. Generated identities
@@ -511,10 +448,3 @@ export function claudeSubagentAgentId(
     return agentId ?? parentId;
 }
 
-/** Derive the subagent session id `<id>|sub:<agent-id>`; unchanged when the
- *  request is not a Claude Code subagent (no agent header, or main-turn
- *  system prefixes present). */
-export function claudeSubagentSplit(id: string, headers: Record<string, string | string[] | undefined>, systemBlocks: string[]): string {
-    const agent = claudeSubagentAgentId(headers, systemBlocks);
-    return agent ? `${id}|sub:${agent}` : id;
-}

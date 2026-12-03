@@ -361,60 +361,6 @@ export const WEB_CLIENT = `(function () {
         return html;
     }
     window.bili_conflictHintBlock = conflictHintBlock;
-    // #2462: high-cost plugin notice (NOT a compression conflict). Pure builder
-    // taking pre-translated strings so the test seam needs only escapeHtml;
-    // name/url are user/plugin data -> escaped.
-    function bili_pluginAdvisoryBanner(advs, s) {
-        let html = '<div class="banner-title">' + escapeHtml(s.on) + "</div>";
-        for (const a of advs) {
-            const url = typeof a.issueUrl === "string" ? a.issueUrl : "";
-            html += '<div class="alert-row"><span><strong>' + escapeHtml(a.name || a.id) + "</strong> " + escapeHtml(s.desc) + "</span>";
-            if (url) html += '<a class="mono" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">' + escapeHtml(url) + "</a>";
-            html += "</div>";
-        }
-        html += '<div class="dim small" style="margin-top:6px">' + escapeHtml(s.hint) + "</div>";
-        return html;
-    }
-    window.bili_pluginAdvisoryBanner = bili_pluginAdvisoryBanner;
-    // #2861: host-side metering plugin notice (pre-compression local caliber).
-    // Pure builder taking pre-translated strings; name/id are data -> escaped.
-    function bili_hostPluginBanner(notices, s) {
-        let html = '<div class="banner-title">' + escapeHtml(s.on) + "</div>";
-        for (const n of notices) {
-            html += '<div class="alert-row"><span><strong>' + escapeHtml(n.name || n.id) + "</strong> " + escapeHtml(s.desc) + '</span><button class="btn sm host-plugin-dismiss" data-hpid="' + escapeHtml(n.id) + '">' + escapeHtml(s.dismiss) + "</button></div>";
-        }
-        html += '<div class="dim small" style="margin-top:6px">' + escapeHtml(s.hint) + "</div>";
-        return html;
-    }
-    window.bili_hostPluginBanner = bili_hostPluginBanner;
-    // #5548: single renderer for every built-in notice — tone carries the
-    // color (banner ok|warn); adding a notice never adds a builder again.
-    // #5548 P2: local announcements ship their own localized copy on the wire
-    // ({"zh-CN": …, "en": …} or a plain string) — pick the UI locale with the
-    // same fallback chain t() uses.
-    function bili_pickLoc(v) {
-        if (typeof v === "string") return v;
-        if (v && typeof v === "object") {
-            if (v[locale] !== undefined && typeof v[locale] === "string") return v[locale];
-            if (locale === "ko" && typeof v.en === "string") return v.en;
-            if (v["zh-CN"] !== undefined && typeof v["zh-CN"] === "string") return v["zh-CN"];
-            if (v.en !== undefined && typeof v.en === "string") return v.en;
-            const vals = Object.values(v);
-            const first = vals.find((x) => typeof x === "string");
-            if (first !== undefined) return first;
-        }
-        return "";
-    }
-    function bili_noticeBanner(s) {
-        let html = '<div class="banner-title">' + escapeHtml(s.on) + "</div>";
-        let row = '<div class="alert-row"><span>' + escapeHtml(s.desc) + "</span>";
-        if (s.cta && s.cta.url) row += '<a class="btn sm notice-cta" href="' + escapeHtml(s.cta.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(s.cta.label) + "</a>";
-        if (!s.hideDismiss) row += '<button class="btn sm notice-dismiss">' + escapeHtml(s.dismiss) + "</button>";
-        html += row + "</div>";
-        html += '<div class="dim small" style="margin-top:6px">' + escapeHtml(s.hint) + "</div>";
-        return html;
-    }
-    window.bili_noticeBanner = bili_noticeBanner;
     function $(id) { return document.getElementById(id); }
     function toast(message, kind) {
         const host = $("toast-host");
@@ -949,35 +895,6 @@ export const WEB_CLIENT = `(function () {
         }
     }
     function renderBanners(d) {
-        // #3581/#3651: takeover-attribution failure notice.
-        const attEl = $("attribution-banner");
-        if (attEl) {
-            const att = d.attribution;
-            const degraded = att && typeof att === "object"
-                ? Object.entries(att).filter(([, a]) => a && typeof a === "object" && a.state !== "ok" && (a.refusals || 0) > 0)
-                : [];
-            // #3581: only meaningful while nothing runs — with live sessions the
-            // takeover is demonstrably working for them.
-            const show = degraded.length > 0 && ((d.overview || {}).live || 0) === 0;
-            if (show) {
-                const [agent, entry] = degraded[0];
-                const sinceText = entry.since > 0 ? new Date(entry.since).toLocaleString() : "?";
-                attEl.hidden = false;
-                attEl.classList.add("show");
-                attEl.innerHTML = "<strong>" + escapeHtml(t("sys.attribution_broken", { agent: agent, n: entry.refusals })) + "</strong>"
-                    + (entry.error ? '<div class="mono">' + escapeHtml(t("sys.attribution_error", { err: String(entry.error) })) + "</div>" : "")
-                    + "<div>" + escapeHtml(t("sys.attribution_impact", { since: sinceText })) + "</div>"
-                    + '<div style="margin-top:8px;display:flex;gap:8px">'
-                    + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
-                    + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
-                    + "</div>";
-                attachReportButtons("attribution", attEl);
-            } else {
-                attEl.hidden = true;
-                attEl.classList.remove("show");
-                attEl.innerHTML = "";
-            }
-        }
         const sb = $("storage-degraded-banner");
         if (sb) {
             const sg = d.storage;
@@ -994,25 +911,6 @@ export const WEB_CLIENT = `(function () {
                 sb.hidden = true;
                 sb.classList.remove("show");
                 sb.innerHTML = "";
-            }
-        }
-        const sh = $("snapshot-shadow-banner");
-        if (sh) {
-            const sw = d.snapshotShadow;
-            if (sw && sw.enabled && sw.errors > 0) {
-                sh.hidden = false;
-                sh.classList.add("show");
-                const worstTxt = sw.worst ? "（" + (sw.worst.label ?? sw.worst.sessionId) + "）" : "";
-                sh.innerHTML = "<strong>" + t("sys.snapshot_shadow_title") + "</strong> " + escapeHtml(t("sys.snapshot_shadow", { n: String(sw.errors), worst: worstTxt }))
-                    + '<div style="margin-top:8px;display:flex;gap:8px">'
-                    + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
-                    + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
-                    + "</div>";
-                attachReportButtons("snapshot-shadow", sh);
-            } else {
-                sh.hidden = true;
-                sh.classList.remove("show");
-                sh.innerHTML = "";
             }
         }
         const spb = $("storage-second-process-banner");
@@ -1150,23 +1048,6 @@ export const WEB_CLIENT = `(function () {
                 cb.innerHTML = "";
             }
         }
-        const ab = $("advisory-banner");
-        if (ab) {
-            const a = d.advisory;
-            if (a && a.id) {
-                ab.hidden = false;
-                ab.classList.add("show");
-                if (a.pendingRestart) {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.restartDesc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.restartHint");
-                } else {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.desc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + (a.targetFailed ? "latest" : a.target || "latest") + "</span>";
-                }
-            } else {
-                ab.hidden = true;
-                ab.classList.remove("show");
-                ab.innerHTML = "";
-            }
-        }
         // #5221 phase 2 (owner ruling 2026-10-31): persistent local-resolver
         // wedge — detection-only alarm banner beside the defect advisory.
         const wb = $("resolver-wedge-banner");
@@ -1180,19 +1061,6 @@ export const WEB_CLIENT = `(function () {
                 wb.hidden = true;
                 wb.classList.remove("show");
                 wb.innerHTML = "";
-            }
-        }
-        const pb = $("plugin-advisory-banner");
-        if (pb) {
-            const advs = Array.isArray(d.pluginAdvisories) ? d.pluginAdvisories : [];
-            if (advs.length > 0) {
-                pb.hidden = false;
-                pb.classList.add("show");
-                pb.innerHTML = bili_pluginAdvisoryBanner(advs, { on: t("pluginadv.on"), desc: t("pluginadv.desc"), hint: t("pluginadv.hint") });
-            } else {
-                pb.hidden = true;
-                pb.classList.remove("show");
-                pb.innerHTML = "";
             }
         }
         // #2645: the key-hostile upstream pairs learned by A/B this process
@@ -3337,9 +3205,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         } finally {
             busy(copyBtn, false);
         }
-    }
-    function refRangeOf(b) {
-        return b.startRef ? (b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : b.startRef) : null;
     }
     function buildBlockMd(b) {
         const rr = refRangeOf(b);

@@ -563,15 +563,7 @@ export function judgeInboundOutbound(
   // #564/#2627: indexes the PRODUCER owns. Empty ⇒ legacy behavior everywhere
   // below, so non-Responses wires and separator-free turns are byte-identical.
   const ownedSep = opts.separatorProvenance;
-  const ownershipUnknown = opts.separatorOwnershipUnknown === true;
-  // #564/#2627 unknown-ownership: when an opaque host rewrite destroyed the
-  // provenance proof, a separator-shaped element cannot be attributed to bili OR
-  // to the client. Skipping it here suppresses exactly the ownership verdict
-  // (insertion / carrier-drift for a marker), while every other element keeps
-  // being judged — and it grants no exemption to anything.
-  const isUnattributableSeparator = (_k: number): boolean => false;
-  const isProvenOrUnattributableSeparator = (k: number): boolean =>
-    (ownedSep !== undefined && ownedSep.has(k)) || isUnattributableSeparator(k);
+  const isProvenSep = (k: number): boolean => ownedSep !== undefined && ownedSep.has(k);
   // #564/#2627 continuity: an entry marker the producer proved it owned last
   // round is bili's, not the client's. It consumes the NEXT comparable outbound
   // element only when byte-equal — no gap scan, so a lookalike further down can
@@ -688,7 +680,6 @@ export function judgeInboundOutbound(
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
         if (stableEqual(e, x, sanctionedRewrittenIds, sanctionedAbsorbedToolCallIds, sanctionedAbsorbedResultIds)) { found = k; break; }
-        if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
         if (x.role === e.role && x.contentType === e.contentType && (!e.toolCallId || !x.toolCallId || x.toolCallId === e.toolCallId)) nearTwin = true;
@@ -703,7 +694,7 @@ export function judgeInboundOutbound(
       if (located) {
         for (let k = j; k < found; k++) {
           const x = exit[k];
-          if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
+          if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenSep(k)) continue;
           violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before tail inbound[${i}]: ${fp(x)}` });
         }
       }
@@ -743,7 +734,6 @@ export function judgeInboundOutbound(
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
         if (stableEqual(e, x, sanctionedRewrittenIds, sanctionedAbsorbedToolCallIds, sanctionedAbsorbedResultIds)) { found = k; break; }
-        if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;
         if (x.role === e.role && x.contentType === e.contentType && (!e.toolCallId || !x.toolCallId || x.toolCallId === e.toolCallId)) nearTwin = true;
@@ -769,7 +759,7 @@ export function judgeInboundOutbound(
 
       for (let k = j; k < found; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || isSanctionedTailMsg(x) || consumeSanctionedLatchedAt(k, x) || isProvenSep(k)) continue;
         violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before inbound[${i}]: ${fp(x)}` });
       }
       matched++;
@@ -786,7 +776,7 @@ export function judgeInboundOutbound(
     if (folded && sumIdx > j) {
       for (let k = j; k < sumIdx; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || consumeSanctionedLatchedAt(k, x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isRescaleNote(x) || consumeSanctionedLatchedAt(k, x) || isProvenSep(k)) continue;
         violations.push({ kind: "carrier-drift", index: -1, detail: `element before fold carrier at outbound[${k}]: ${fp(x)}` });
         break;
       }
