@@ -36,7 +36,7 @@
 - **停机与数据安全**：重启或停止本地代理必须优先调用 `/__bili/shutdown` 优雅排空并等待 SQLite 锁释放，严禁无保护直接强杀导致双实例（split-brain）或数据库损坏；禁止使用破坏性命令清空用户会话库。
 
 ### 平台兼容与构建顺序
-- 兼容 **Windows 10/11**（`pwsh` 与 Windows PowerShell 5.1 双兼容）及 **Node.js `>= 20`**。
+- 兼容 **Windows 10/11**（`pwsh` 与 Windows PowerShell 5.1 双兼容）及 **Node.js `>= 22.13`**（原生内置 `node:sqlite`）。
 - 源码与 Markdown 文档默认采用 `UTF-8`（无 BOM）+ `LF` 换行；PowerShell 脚本输出统一设为 UTF-8 避免中文乱码。
 - 修改 `billion-context-patched/kernel/src/` 后，必须先重编内核子包（或运行主目录 `npm run build`），避免主程序与类型检查读到陈旧产物；构建完 `dist/index.js` 后需安全重启后台代理才能生效。
 
@@ -104,6 +104,6 @@
 | Windows 启动与进程管理 | [specs/windows-launcher.md](specs/windows-launcher.md) | 根目录 `launch-antigravity.ps1`、`launch-antigravity.cmd`、`launch-antigravity-silent.vbs`、`stop-bili-proxy.ps1`、`stop-bili-proxy.cmd`、`open-bili-dashboard.cmd`、`bili-antigravity.json` | `tests/windows-launcher.test.ts`、`tests/batch-prune-idle-snip.test.ts`、`tests/listen-policy.test.ts`、`tests/port-owner.test.ts` |
 | 代理转发与模型协议适配 | [specs/proxy-routing-v1internal.md](specs/proxy-routing-v1internal.md) | `src/server/`、`src/loop/`、`src/v1internal.ts`、`src/stream*.ts`、`src/registry.ts`、`src/config.ts`、`src/runaway-guard.ts` | `tests/issue3129-v1internal.test.ts`、`tests/issue6457-v1internal-checkpoint.test.ts`、`tests/issue6842-google-signed-ordinary-text.test.ts`、`tests/issue6963-v1internal-continuation.test.ts`、`tests/issue6964-401-strip-retry.test.ts`、`tests/wire-contract.test.ts`、`tests/routing.test.ts`、`tests/runaway-guard.test.ts`、`kernel/tests/issue7913-gemini-unsigned-sibling.test.ts` |
 | 核心压缩内核与大内容存取（CCR） | [specs/compression-kernel-ccr.md](specs/compression-kernel-ccr.md) | `kernel/src/`、`src/absorb.ts`、`src/acp-status.ts`、`src/image-rescale.ts`、`src/image-restore.ts` | `npm --prefix kernel test`、`tests/ccr-v2.test.ts`、`tests/absorb.test.ts`、`tests/image-restore.test.ts`、`tests/issue3400-image-rescale.test.ts` |
-| 省费裁剪、脱敏与摘要质检 | [specs/cache-prune-hygiene.md](specs/cache-prune-hygiene.md) | `src/batch-prune.ts`、`src/ingest-clean.ts`、`src/secret-redact.ts`、`src/compress-audit.ts`、`src/output-steering.ts` | `tests/batch-prune-idle-snip.test.ts`、`tests/compress-audit-and-redact.test.ts`、`tests/output-steering.test.ts`、`npm run bench -- --assert` |
+| 省费裁剪、脱敏与摘要质检 | [specs/cache-prune-hygiene.md](specs/cache-prune-hygiene.md) | `src/batch-prune.ts`、`src/ingest-clean.ts`、`src/secret-redact.ts`、`src/compress-audit.ts` | `tests/batch-prune-idle-snip.test.ts`、`tests/compress-audit-and-redact.test.ts`、`npm run bench -- --assert` |
 | 本地存储、会话自愈与监控看板 | [specs/storage-sessions-dashboard.md](specs/storage-sessions-dashboard.md) | `src/storage/`、`src/web/`、`src/server/admin.ts`、`src/session*.ts`、`src/cache-ledger.ts`、`src/store.ts` | `tests/storage-ccr.test.ts`、`tests/storage-backup-repair.test.ts`、`tests/issue7156-storage-corruption.test.ts`、`tests/issue7574-storage-rollback-selfheal.test.ts`、`tests/admin-origin.test.ts`、`tests/billing-web.test.ts`、`tests/cache-ledger.test.ts`、`tests/web-sessions.test.ts` |
 | 打包构建、离线压测与发布门禁 | [specs/quality-gates-bench.md](specs/quality-gates-bench.md) | `benchmarks/`、`scripts/`、`package.json`、`tsup.config.ts` | `npm run build`、`npm run typecheck`、`npm run bench -- --assert`、`npm run check:unused-exports`、`npm run check:test-import-graph` |

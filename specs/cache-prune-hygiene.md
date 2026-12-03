@@ -1,11 +1,11 @@
 # 模块规格：省费裁剪、脱敏与摘要质检（cache-prune-hygiene）
 
 - **状态**：现状基准（Baseline）
-- **管辖范围**：`billion-context-patched/src/batch-prune.ts`、`billion-context-patched/src/ingest-clean.ts`、`billion-context-patched/src/secret-redact.ts`、`billion-context-patched/src/compress-audit.ts`、`billion-context-patched/src/output-steering.ts`、`billion-context-patched/kernel/src/output-steering.ts`。
+- **管辖范围**：`billion-context-patched/src/batch-prune.ts`、`billion-context-patched/src/ingest-clean.ts`、`billion-context-patched/src/secret-redact.ts`、`billion-context-patched/src/compress-audit.ts`。
 
 ## 1. 解决什么问题（Problem）
 
-在不增加任何额外 LLM 调用成本的前提下，通过批量边界裁剪、入站噪声清洗、敏感凭证脱敏、提交前摘要质检、相对日期锚定与输出精简引导，最大限度降低长会话 Token 消耗、守住上游 Prompt Cache 命中率，并防止密钥泄露或劣质压缩摘要污染后续对话。
+在不增加任何额外 LLM 调用成本的前提下，通过批量边界裁剪、入站噪声清洗、敏感凭证脱敏、提交前摘要质检与相对日期锚定，最大限度降低长会话 Token 消耗、守住上游 Prompt Cache 命中率，并防止密钥泄露或劣质压缩摘要污染后续对话。
 
 ## 2. 可量化达标标准（Quantifiable Metrics）
 
@@ -21,7 +21,6 @@
 2. **高水位无损 Emergency Snip**：Antigravity 会话膨胀逼近 `46%` 硬截断线前，到达 `44%` 自动把较旧的大工具输出无损转存进 CCR 并保留思考分片、工具调用和尾部近期消息，拉回到 `36%`。
 3. **空闲冷缓存批量清理**：在启用 `idleColdMinutes > 0` 的通道中，缓存自然冷却后一次性归档可省量超过 `minSavingsTokens` 的旧大工具输出，零缓存损失完成瘦身。
 4. **压缩提交前质检与日期锚定**：模型提交 `compress` 摘要前，自动脱敏残余凭证、把“昨天/上周/yesterday”等锚定为显式 ISO 日期，并运行 4 维审计（`warn` 模式附带非阻塞提示，`strict` 模式拦截严重缺陷）。
-5. **输出精简引导（Output Steering）**：按配置的 `verbosityLevel` 与 `effortRouting` 在各协议安全位置追加精简输出指令，不破坏 Anthropic `cache_control` 断点。
 
 ## 4. 验收条件（Acceptance Criteria）
 
@@ -33,8 +32,6 @@
   - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `redactSecretsInText scrubs major credential families deterministically and is idempotent`、`redactSecretsInText does not corrupt placeholders, code identifiers, or malformed PEM headers`、`applyLiveZoneIngestClean redacts short read_file/.env Google functionResponse and freezes replay`、`AC-H2: url_password redaction stays inside authority and never corrupts port+@ path URLs`、`AC-H4: enabling ingestClean mid-session protects already-sent history via knownRefsBefore`
 - **AC-4 相对日期锚定、4 维摘要审计闭环与 Antigravity 路径降噪**：跨年中英文相对日期正确锚定、跳过行内代码并守卫中文复合词与多位数边界（不误拆 `版本周期`/`当前天数`/`线上周期`/`以上月份`/`107天前`）；4 维审计准确识别 4 类缺陷，自动排除 Antigravity 内部路径（`.gemini/`、`.system_generated/`、`SKILL.md`、`brain/*/scratch|steps/`、`agent-transcripts/`、`browser_sandbox/`）与完整 URL（`http(s)://`/`ftp://`/`file://`），以严格 O(N) 线性扫描拆解 JSON 转义边界（`\n`/`\r`/`\t`/`\"`）避免产生 `nserver/...` 幽灵路径且不误切合法 Windows/混合斜杠路径，并在长对话中按单条配额均衡扫描、单条消息同路径去重计次及过滤远低于高频主文件的尾部噪音；仅在 `blockOps` 开启时于审计回执提示 `acp_rewrite`；`billion-context-patched/src/stream.ts` 压缩提交链路串联脱敏、`warn` 回执和 `strict` 拦截，且配置校验严格。
   - 校验：`billion-context-patched/tests/compress-audit-and-redact.test.ts` → `groundRelativeDates anchors ZH/EN relative dates across year boundary, skips code, and is idempotent`、`AC-H3: Chinese relative date grounding guards compound technical words and multi-digit counts`、`auditCompressedBlock detects missing paths, swallowed errors, hallucinated refs, and degenerate text`、`stream.ts applyRanges runs pre-commit sanitization, warn-mode audit receipts, and strict-mode blocking`、`parseCompressSettings validates ingestClean.redactSecrets and compressAudit strictly`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-3: compress-audit ignores Antigravity system paths and gates acp_rewrite receipt hint on blockOps`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-3: compress-audit avoids JSON escape fused paths, URLs, and front-loaded directory-dump dominance`
-- **AC-5 输出引导协议安全追加与轮次分类**：L0 为空、L1–L4 哨兵隔离；Anthropic 阵列系统提示在 `cache_control` 断点后追加；内核正确区分新用户提问与机械工具回传。
-  - 校验：`billion-context-patched/tests/output-steering.test.ts` → `steeringText: L0 is none, L1-L4 are sentinel-wrapped and distinct`、`anthropic: appends AFTER an array system, preserving cache_control breakpoints`；`billion-context-patched/kernel/tests/output-steering.test.ts` → `classifyTurn: any user-signal block short-circuits to new_user_ask`
 - **AC-6 端到端离线确定性压测门禁**：`debug-crash-loop`、`security-and-time-hygiene` 与 `compress-audit-adversarial` 三个场景全绿达标。
   - 校验：在 `billion-context-patched/` 运行 `npm run bench -- --assert`
 - **AC-7 常规去重与裁剪三大策略整类边界单测**：`dedupReads` 区分 `ByteOffset`/`byteOffset`/`byte_offset` 字节分片并准确处理行区间包含与 Windows 路径归一；`purgeErrorInputs`（含 `idle-tool-fold`/`snip` 报错判定）对齐 `detectErrorToolResult` 并豁免 `0 failed` 与含 `Error` 标识符的正常源码读取；`shedOldMedia` 严守无恢复引用图片禁删红线并按轮龄安全裁剪旧图。
@@ -53,8 +50,7 @@
 - 不在裁剪、脱敏或摘要质检中调用任何外部 LLM 或网络服务。
 - 不在 `warn` 模式下强行拒绝用户的 `compress` 请求（仅附加诊断提醒；拦截仅在显式配置 `mode: "strict"` 时生效）。
 - 不篡改已经被 CCR 替换的占位符文本，也不修改行内代码（反引号包裹内容）中的日期字面量。
-- 不在 `blockOps` 未开启时在审计回执中向模型推荐不可用的 `acp_rewrite` 工具。
-- 不在 Antigravity 默认预设中开启 `outputSteering.effortRouting`（保留手动在看板开启的能力，但不默认强压工具轮思考档位）。
+- 不保留已下线的 `outputSteering` / `effortRouting`、`blockOps`（`acp_retire`/`acp_restore`/`acp_rewrite`）运行期模块（历史配置残留键静默忽略以保向后兼容）。
 - 不裁剪仍在近期保护窗口内的最新工具输出、思考分片或未闭合的工具调用对。
 - 不针对“无冒号 JSON 换行”引入高复杂度词法路径拆分（`compressAudit` 默认为非阻塞 `warn` 模式）。
 

@@ -1,7 +1,7 @@
 # 模块规格：核心压缩内核与大内容存取（compression-kernel-ccr）
 
 - **状态**：现状基准（Baseline）
-- **管辖范围**：`billion-context-patched/kernel/src/`（`compress.ts`、`decompress.ts`、`ccr.ts`、`ccr-preview.ts`、`content-store.ts`、`absorb.ts`、`compression-rules.ts`、`prompts.ts`、`rules.ts` 等）、`billion-context-patched/src/absorb.ts`、`billion-context-patched/src/acp-status.ts`、`billion-context-patched/src/image-rescale.ts`、`billion-context-patched/src/image-restore.ts`。
+- **管辖范围**：`billion-context-patched/kernel/src/`（`compress.ts`、`decompress.ts`、`ccr.ts`、`ccr-preview.ts`、`content-store.ts`、`absorb.ts`、`compression-rules.ts`、`prompts.ts` 等）、`billion-context-patched/src/absorb.ts`、`billion-context-patched/src/acp-status.ts`、`billion-context-patched/src/image-rescale.ts`、`billion-context-patched/src/image-restore.ts`。
 
 ## 1. 解决什么问题（Problem）
 
@@ -34,8 +34,8 @@
   - 校验：`billion-context-patched/kernel/tests/absorb.test.ts` → `appendAbsorbPrompts: skips ACP tools, protected tools, and excluded tools`、`appendAbsorbPrompts: never double-appends (idempotent marker check)`；`billion-context-patched/tests/absorb.test.ts` → `executeAbsorb: success records absorption, credits net exactly once`
 - **AC-5 图片重缩放收益门槛、字节稳定与原图恢复**：收益 `< 20%` 保持原图、多轮出站字节一致；入站图片跨四协议按 `mNNNNN` 建索引，指定 `imageRef` 路由至原图恢复模式。
   - 校验：`billion-context-patched/tests/issue3400-image-rescale.test.ts` → `low-benefit image kept (re-encode saves <20% → keep-smaller)`、`byte-stable: same history → identical outbound bytes across cache states`；`billion-context-patched/tests/image-restore.test.ts` → `buildIncomingImageIndex: indexes carried images by mNNNNN ref (all protocols)`；`billion-context-patched/tests/decompress-image-ref-dispatch.test.ts` → `#2626: a concrete mNNNNN imageRef still routes to image mode (no index → image failure, not text)`
-- **AC-6 基础提示词与规则注册契约**：默认规则常量一致、语言保留默认关闭按需开启；`acp_rule` 去重且强制条目数与长度上限。
-  - 校验：`billion-context-patched/kernel/tests/prompts.test.ts` → `defaultPrompts mirrors the verbatim rule constants`、`languagePreservation: true appends the rule to all canonical rules (#493)`；`billion-context-patched/kernel/tests/rules.test.ts` → `addRule deduplicates identical content and points at the existing id`、`addRule enforces the count cap`
+- **AC-6 基础提示词与常量契约**：默认规则常量一致、语言保留默认关闭按需开启。
+  - 校验：`billion-context-patched/kernel/tests/prompts.test.ts` → `defaultPrompts mirrors the verbatim rule constants`、`languagePreservation: true appends the rule to all canonical rules (#493)`
 - **AC-7 锚点槽位增量摘要与自压缩触发准绳开关**：`anchoredSummary` 与 `selfCompactRubric` 启用/关闭及三级配置合并时分别按配置注入或省略对应压缩指导段。
   - 校验：`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `AC-C2: anchoredSummary and selfCompactRubric toggles inject/omit sections across merge levels`
 - **AC-8 并发真实工具与代理检索结果的下一轮可靠投递**：单轮模型同时发起真实工具调用与 `acp_retrieve`/`search_context`/`decompress`/`acp_read_original_image` 等代理工具调用时，代理不丢弃待投递正文与原图，而是延迟并按 Google `WC-018` 顺序挂载到下一轮尾部用户消息（保留延迟原图 `toolName` 防止 Round 2 重压缩时被二次缩略）；若下一轮 Round 1 紧接着触发 `compress`/`absorb` 重渲染仍完整保留；可重试上游故障（`429`/`5xx`/断网/熔断）保队待重试，不可重试 `4xx`/超 TTL/满队驱逐则记录告警、递增丢弃计数并区分真实 `mNNNNN` CCR 引用与内部合成延迟引用生成纠错提示。
@@ -52,7 +52,8 @@
 ## 5. 明确不做什么（Non-Goals）
 
 - `acp-kernel` 保持纯内核形态，不直接依赖具体宿主进程、文件系统 I/O、数据库驱动或网络请求。
-- 不对受保护工具（`acp_rule` 等）和显式 `excludeTools`（如 `bili-antigravity.json` 中的 `read_file`/`edit_file` 等）执行默认入站 CCR 替换。
+- 不对显式 `excludeTools`（如 `bili-antigravity.json` 中的 `read_file`/`edit_file` 等）执行默认入站 CCR 替换。
+- 不保留零引用的 `kernel/src/filter/*`、`rebuild.ts`、`transform-channel.ts`、`wire/{mirror,compress-detect,formats}.ts`、`persist/state-merge.ts`、`rules.ts`、`block-ops.ts` 与未启用的 `bm25`/`fuzzy`/`hybrid`/`semantic` 搜索算法（`search_context` 默认并固定使用 `substring` 算法）。
 - 不在无 `imageRef` 或非法参数时静默降级为列出全部图片。
 - 不在没有压缩收益的情况下强行重编码破坏清晰度。
 

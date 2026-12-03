@@ -50,7 +50,7 @@
   - 校验：`billion-context-patched/tests/fix-estimate-shutdown-audit.test.ts` → `AC-F1: in-loop Round 2 compress refreshes outbound estimate so post-fold turn never triggers false reportClipped`、`AC-F2: client mid-stream abort preserves prior usage anchor and estimate-grade snip uses post-fold size`、`AC-F3: graceful shutdown closes idle keep-alive sockets promptly and rejects new keep-alive requests with 503 + Connection: close`；`billion-context-patched/tests/issue3890-parent-gone-confirm-drain.test.ts` → `#3890 shutdown backstop extends while a connection is alive, then exits when it drains`
 - **AC-12 常规提醒护栏配置透传、严格路由校验与宿主防绕过保护**：
   - `CompressSettings` 与 `COMPRESS_SETTING_FIELDS` 支持 `nudgeMinUsage`（百分比或 `[0, 1]` 数值，支持下层 `0`/`"0%"` 显式关闭）与 `nudgeIgnoredBackoff`（有限数值 `≥ 1`，支持下层 `1` 显式关闭），经 `global → provider → model` 最深覆盖并透传至内核；`parseRouteEntry` 对 `provider` 与 `model` 级 `compress` 同样执行严格 `parseCompressSettings` 校验，拒绝非法值覆盖上层合法护栏。
-  - 宿主侧 `emergencyNudge` / `emergencyNudgeArmed` 同步遵守内核 `routineUsageHeld` 与非压力 `ignoredBackoff` 窗口；`prepareGoogle` 在宿主抑制投递（未发送至主模型）或首次 `nudgeModelDecided` veto 时回滚 `lastNudgeShownTokens`，防止未达主模型的提醒误触忽略退避。
+  - 宿主侧 `emergencyNudge` / `emergencyNudgeArmed` 同步遵守内核 `routineUsageHeld` 与非压力 `ignoredBackoff` 窗口；`prepareGoogle` 在宿主抑制投递（未发送至主模型）时回滚 `lastNudgeShownTokens`，防止未达主模型的提醒误触忽略退避。
   - 校验：`billion-context-patched/tests/routine-nudge-guard.test.ts` → `AC-3: parseCompressSettings validates nudgeMinUsage and nudgeIgnoredBackoff and rejects invalid values`、`AC-3: mergeCompress and applyCompressSettings enforce deepest-wins and explicit 0/0%/1 disable`、`Review P1-1: emergencyNudge and emergencyNudgeArmed respect routineUsageHeld and ignoredBackoff below maxContextLimitPct`、`Review P1-2: parseRouteEntry rejects invalid provider/model compress and resolveRequestConfig cascades cleanly`、`Review P1-3: prepareGoogle rolls back lastNudgeShownTokens when host suppresses nudge delivery`
 - **AC-13 Google 通道提醒留存保缓存、续传/内循环闭环与非超窗 503/低水位防误武装**：
   - Google / `v1internal` 通道常规提醒在 Turn `T` 干净结算且当轮未发生真实折叠（由 `[Compressed ` 正匹配及按 `(blockId, runId)` 计算的 `compressFoldSignature` 双重判定，涵盖新建块与原地 `applyRefolds`，排除 `[Compression no-op]`/`refused` 与纯 `decompress`）时，以稀疏结构 `session.metadata.latchedNudges`（上限 `MAX_LATCHED_NUDGES = 8`，达上限不淘汰历史旧条，空时删键）锚定原尾部 user/tool 消息 `CoreMessage.id`；续轮回放保持 `contents[0..prevLast]` 在 Gemini（`WC-018`）与 Claude（`#5390`）两种分片顺序下均与 Turn `T` 逐字节一致，并同步透传 `v1internal` `MAX_TOKENS` 续传 leg 与内循环 Round 2；非 2xx、流截断、客户端取消或当轮折叠均不落账，后续折叠覆盖锚点或客户端撤回锚点时自动清理；`invariant-judge` 对历史留存提醒实行独立的按文本频次预算豁免（重复复制或当轮错位尾注仍触发红灯）。
@@ -66,7 +66,7 @@
 ## 5. 明确不做什么（Non-Goals）
 
 - 不代管或缓存用户的 Google/Anthropic 登录凭据与 OAuth 刷新流程（认证失败交还客户端处理）。
-- 不承接 OpenAI / Anthropic 直连 / Responses / CommandCode / WebSocket / HTTPS MITM 证书拦截等非 Antigravity 协议与外部客户端通道。
+- 不承接 OpenAI / Anthropic 直连 / Responses / CommandCode / WebSocket / HTTPS MITM 证书拦截、DSH/Host-Profiles 插件模式、Snapshot 影子平面、Rollout 灰度、LLM 裁决提醒（`nudge-decide`）或假补全（`fake-completion`）等非 Antigravity 协议与已下线外围模块。
 - 不为后台 side-request 注入压缩工具或篡改其 `requestType`。
 - 不在代理层替模型伪造缺失的 `thoughtSignature`。
 - 不修改或跳过上游安全策略响应（Google safety feedback 保持为终止策略响应）。
