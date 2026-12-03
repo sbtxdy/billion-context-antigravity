@@ -71,13 +71,43 @@ interface ApplyIngestCleanResult<T extends BiliMessage = BiliMessage> {
 
 type PlainRecord = Record<string, unknown>;
 
-interface GoogleResponsePatch {
+type GooglePathSegment = string | number;
+
+interface GoogleNestedStringPatch {
+    path: GooglePathSegment[];
+    value: string;
+}
+
+interface GooglePartPatchV2 {
+    responseFields?: Record<string, string>;
+    nestedResponse?: GoogleNestedStringPatch[];
+    frPartTexts?: Record<string, string>;
+}
+
+interface GoogleResponsePatchV1 {
     __acpIngestCleanV1: "google-fr";
     parts: Record<string, Record<string, string>>;
     text: string;
 }
 
+interface GoogleResponsePatchV2 {
+    __acpIngestCleanV2: "google-fr";
+    parts: Record<string, GooglePartPatchV2>;
+    text: string;
+}
+
+type GoogleResponsePatch = GoogleResponsePatchV1 | GoogleResponsePatchV2;
+
 const PRIORITY_RESPONSE_FIELDS = ["output", "result", "stdout", "stderr", "content", "text"] as const;
+const SKIPPED_MEDIA_AND_SIG_KEYS = new Set([
+    "inlineData",
+    "inline_data",
+    "fileData",
+    "file_data",
+    "thoughtSignature",
+    "thought_signature",
+]);
+const MAX_JSON_WALK_DEPTH = 32;
 
 // Match multi-byte OSC / CSI / charset sequences before single-character ESC sequences.
 const ANSI_ESCAPE_RE =
@@ -367,20 +397,32 @@ function effectiveToolName(m: BiliMessage): string | undefined {
     return undefined;
 }
 
-function orderedStringKeys(obj: PlainRecord): string[] {
+function orderedRecordKeys(obj: PlainRecord, prioritizeResponseFields: boolean): string[] {
+    if (!prioritizeResponseFields) {
+        return Object.keys(obj).sort();
+    }
     const seen = new Set<string>();
     const out: string[] = [];
     for (const k of PRIORITY_RESPONSE_FIELDS) {
-        if (hasOwn(obj, k) && typeof obj[k] === "string") {
+        if (hasOwn(obj, k)) {
             seen.add(k);
             out.push(k);
         }
     }
     const rest = Object.keys(obj)
-        .filter((k) => !seen.has(k) && typeof obj[k] === "string")
+        .filter((k) => !seen.has(k))
         .sort();
     out.push(...rest);
     return out;
+}
+
+function isGoogleMediaFrPart(part: PlainRecord): boolean {
+    return (
+        part.inlineData !== undefined ||
+        part.inline_data !== undefined ||
+        part.fileData !== undefined ||
+        part.file_data !== undefined
+    );
 }
 
 function projectGoogleResponseText(
@@ -425,22 +467,88 @@ function hasGoogleFunctionResponse(m: BiliMessage): boolean {
     return m.rawGoogleParts.some((p) => isPlainRecord(p) && isPlainRecord(p.functionResponse));
 }
 
+function isValidPathSegmentArray(v: unknown): v is GooglePathSegment[] {
+    if (!Array.isArray(v) || v.length === 0 || v.length > MAX_JSON_WALK_DEPTH) return false;
+    return v.every(
+        (seg) =>
+            (typeof seg === "string" && seg.length > 0) ||
+            (typeof seg === "number" && Number.isInteger(seg) && seg >= 0),
+    );
+}
+
 function parseGooglePatch(stored: string): GoogleResponsePatch | undefined {
     if (!stored.startsWith("{")) return undefined;
     try {
         const parsed: unknown = JSON.parse(stored);
-        if (
-            isPlainRecord(parsed) &&
-            parsed.__acpIngestCleanV1 === "google-fr" &&
-            isPlainRecord(parsed.parts) &&
-            typeof parsed.text === "string"
-        ) {
-            return parsed as unknown as GoogleResponsePatch;
+        if (!isPlainRecord(parsed) || !isPlainRecord(parsed.parts) || typeof parsed.text !== "string") {
+            return undefined;
+        }
+        if (parsed.__acpIngestCleanV1 === "google-fr") {
+            return parsed as unknown as GoogleResponsePatchV1;
+        }
+        if (parsed.__acpIngestCleanV2 === "google-fr") {
+            for (const entry of Object.values(parsed.parts)) {
+                if (!isPlainRecord(entry)) return undefined;
+                if (entry.responseFields !== undefined && !isPlainRecord(entry.responseFields)) {
+                    return undefined;
+                }
+                if (entry.frPartTexts !== undefined && !isPlainRecord(entry.frPartTexts)) {
+                    return undefined;
+                }
+                if (entry.nestedResponse !== undefined) {
+                    if (!Array.isArray(entry.nestedResponse)) return undefined;
+                    for (const item of entry.nestedResponse) {
+                        if (
+                            !isPlainRecord(item) ||
+                            !isValidPathSegmentArray(item.path) ||
+                            typeof item.value !== "string"
+                        ) {
+                            return undefined;
+                        }
+                    }
+                }
+            }
+            return parsed as unknown as GoogleResponsePatchV2;
         }
     } catch {
         return undefined;
     }
     return undefined;
+}
+
+function applyNestedStringPatch(
+    root: PlainRecord,
+    path: readonly GooglePathSegment[],
+    nextVal: string,
+): PlainRecord {
+    if (path.length === 0) return root;
+    let cur: unknown = root;
+    for (const seg of path) {
+        if (typeof seg === "number") {
+            if (!Array.isArray(cur) || seg < 0 || seg >= cur.length) return root;
+            cur = cur[seg];
+        } else {
+            if (!isPlainRecord(cur) || !hasOwn(cur, seg) || SKIPPED_MEDIA_AND_SIG_KEYS.has(seg)) {
+                return root;
+            }
+            cur = cur[seg];
+        }
+    }
+    if (typeof cur !== "string") return root;
+
+    const setAt = (node: unknown, idx: number): unknown => {
+        if (idx === path.length) return nextVal;
+        const seg = path[idx]!;
+        if (typeof seg === "number") {
+            const arr = (node as unknown[]).slice();
+            arr[seg] = setAt(arr[seg], idx + 1);
+            return arr;
+        }
+        const obj: PlainRecord = { ...(node as PlainRecord) };
+        obj[seg] = setAt(obj[seg], idx + 1);
+        return obj;
+    };
+    return setAt(root, 0) as PlainRecord;
 }
 
 const ABSORB_PROMPT_TAIL_ANCHOR = "\n\n[ACP absorb] This tool result (";
@@ -458,29 +566,104 @@ function applyGooglePatchToMessage<T extends BiliMessage>(m: T, patch: GoogleRes
     if (!Array.isArray(m.rawGoogleParts)) {
         return withUpdatedText(m, replayedText);
     }
+    if ("__acpIngestCleanV1" in patch) {
+        const nextParts = m.rawGoogleParts.map((raw, idx) => {
+            const fieldMap = patch.parts[String(idx)];
+            if (!fieldMap || !isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) {
+                return raw;
+            }
+            const fr = raw.functionResponse;
+            const resp = fr.response;
+            if (!isPlainRecord(resp)) return raw;
+            const nextResp: PlainRecord = { ...resp };
+            for (const [key, cleanedVal] of Object.entries(fieldMap)) {
+                if (hasOwn(nextResp, key) && typeof nextResp[key] === "string") {
+                    nextResp[key] = cleanedVal;
+                }
+            }
+            // Preserve thoughtSignature, id, name, parts (inlineData/fileData), and all other fields.
+            const nextPart: GooglePart = {
+                ...(raw as GooglePart),
+                functionResponse: {
+                    ...(fr as NonNullable<GooglePart["functionResponse"]>),
+                    response: nextResp,
+                },
+            };
+            return nextPart;
+        });
+        return withUpdatedText(m, replayedText, { rawGoogleParts: nextParts });
+    }
+
     const nextParts = m.rawGoogleParts.map((raw, idx) => {
-        const fieldMap = patch.parts[String(idx)];
-        if (!fieldMap || !isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) {
+        const partPatch = patch.parts[String(idx)];
+        if (!partPatch || !isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) {
             return raw;
         }
         const fr = raw.functionResponse;
-        const resp = fr.response;
-        if (!isPlainRecord(resp)) return raw;
-        const nextResp: PlainRecord = { ...resp };
-        for (const [key, cleanedVal] of Object.entries(fieldMap)) {
-            if (hasOwn(nextResp, key) && typeof nextResp[key] === "string") {
-                nextResp[key] = cleanedVal;
+        let nextResp = fr.response;
+        let changed = false;
+
+        if (isPlainRecord(nextResp)) {
+            let workingResp: PlainRecord = nextResp;
+            if (partPatch.responseFields) {
+                let topCloned = false;
+                for (const [key, cleanedVal] of Object.entries(partPatch.responseFields)) {
+                    if (
+                        typeof cleanedVal === "string" &&
+                        hasOwn(workingResp, key) &&
+                        typeof workingResp[key] === "string"
+                    ) {
+                        if (!topCloned) {
+                            workingResp = { ...workingResp };
+                            topCloned = true;
+                        }
+                        workingResp[key] = cleanedVal;
+                        changed = true;
+                    }
+                }
             }
+            if (partPatch.nestedResponse) {
+                for (const nested of partPatch.nestedResponse) {
+                    const updated = applyNestedStringPatch(workingResp, nested.path, nested.value);
+                    if (updated !== workingResp) {
+                        workingResp = updated;
+                        changed = true;
+                    }
+                }
+            }
+            nextResp = workingResp;
         }
-        // Preserve thoughtSignature, id, name, parts (inlineData/fileData), and all other fields.
-        const nextPart: GooglePart = {
-            ...(raw as GooglePart),
-            functionResponse: {
-                ...(fr as NonNullable<GooglePart["functionResponse"]>),
-                response: nextResp,
-            },
+
+        let nextFrParts = fr.parts;
+        if (partPatch.frPartTexts && Array.isArray(fr.parts)) {
+            let frPartsCloned: unknown[] | undefined;
+            for (const [subIdxKey, cleanedVal] of Object.entries(partPatch.frPartTexts)) {
+                if (typeof cleanedVal !== "string") continue;
+                const subIdx = Number(subIdxKey);
+                if (!Number.isInteger(subIdx) || subIdx < 0 || subIdx >= fr.parts.length) continue;
+                const sub = fr.parts[subIdx];
+                if (!isPlainRecord(sub) || isGoogleMediaFrPart(sub) || typeof sub.text !== "string") {
+                    continue;
+                }
+                if (!frPartsCloned) frPartsCloned = fr.parts.slice();
+                frPartsCloned[subIdx] = { ...sub, text: cleanedVal };
+                changed = true;
+            }
+            if (frPartsCloned) nextFrParts = frPartsCloned;
+        }
+
+        if (!changed) return raw;
+        const nextFr: PlainRecord = {
+            ...fr,
+            response: nextResp,
         };
-        return nextPart;
+        if (nextFrParts !== fr.parts) {
+            nextFr.parts = nextFrParts;
+        }
+        return {
+            ...(raw as GooglePart),
+            functionResponse: nextFr as NonNullable<GooglePart["functionResponse"]>,
+        };
     });
     return withUpdatedText(m, replayedText, { rawGoogleParts: nextParts });
 }
@@ -491,7 +674,9 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
     noiseClean: boolean,
 ): { message: T; storedValue: string; savedChars: number; redactedCount: number } | undefined {
     if (!Array.isArray(m.rawGoogleParts)) return undefined;
-    const partPatches: Record<string, Record<string, string>> = {};
+    const partPatchesV1: Record<string, Record<string, string>> = {};
+    const partPatchesV2: Record<string, GooglePartPatchV2> = {};
+    let needsV2 = false;
     let totalSaved = 0;
     let totalRedacted = 0;
     let changedFieldCount = 0;
@@ -503,56 +688,158 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
             return raw;
         }
         const fr = raw.functionResponse;
-        const resp = fr.response;
-        if (!isPlainRecord(resp)) return raw;
-        const keys = orderedStringKeys(resp);
-        if (keys.length === 0) return raw;
-
         let partChanged = false;
-        let nextResp: PlainRecord | undefined;
-        const fieldMap: Record<string, string> = {};
+        const topFieldMap: Record<string, string> = {};
+        const nestedPatches: GoogleNestedStringPatch[] = [];
+        const frPartTexts: Record<string, string> = {};
 
-        for (const key of keys) {
-            const val = resp[key];
-            if (typeof val !== "string") continue;
-            const res = cleanToolOutputText(val, cfg, { noiseClean });
-            if (!res.changed) continue;
-            if (!nextResp) nextResp = { ...resp };
-            nextResp[key] = res.text;
-            fieldMap[key] = res.text;
-            totalSaved += res.savedChars;
-            totalRedacted += res.redactedCount ?? 0;
-            changedFieldCount++;
-            singleOrig = val;
-            singleCleaned = res.text;
-            partChanged = true;
+        let nextResp: unknown = fr.response;
+        if (isPlainRecord(fr.response)) {
+            const visited = new Set<object>();
+            const walk = (
+                node: unknown,
+                path: GooglePathSegment[],
+                depth: number,
+            ): { value: unknown; changed: boolean } => {
+                if (typeof node === "string") {
+                    const res = cleanToolOutputText(node, cfg, { noiseClean });
+                    if (!res.changed) return { value: node, changed: false };
+                    if (path.length === 1 && typeof path[0] === "string") {
+                        topFieldMap[path[0]] = res.text;
+                    } else {
+                        nestedPatches.push({ path: [...path], value: res.text });
+                        needsV2 = true;
+                    }
+                    totalSaved += res.savedChars;
+                    totalRedacted += res.redactedCount ?? 0;
+                    changedFieldCount++;
+                    singleOrig = node;
+                    singleCleaned = res.text;
+                    return { value: res.text, changed: true };
+                }
+                if (depth >= MAX_JSON_WALK_DEPTH || node === null || typeof node !== "object") {
+                    return { value: node, changed: false };
+                }
+                if (visited.has(node)) return { value: node, changed: false };
+                visited.add(node);
+                try {
+                    if (Array.isArray(node)) {
+                        let cloned: unknown[] | undefined;
+                        for (let i = 0; i < node.length; i++) {
+                            path.push(i);
+                            const child = walk(node[i], path, depth + 1);
+                            path.pop();
+                            if (child.changed) {
+                                if (!cloned) cloned = node.slice();
+                                cloned[i] = child.value;
+                            }
+                        }
+                        return cloned ? { value: cloned, changed: true } : { value: node, changed: false };
+                    }
+                    if (isPlainRecord(node)) {
+                        const keys = orderedRecordKeys(node, depth === 0);
+                        let cloned: PlainRecord | undefined;
+                        for (const key of keys) {
+                            if (SKIPPED_MEDIA_AND_SIG_KEYS.has(key)) continue;
+                            path.push(key);
+                            const child = walk(node[key], path, depth + 1);
+                            path.pop();
+                            if (child.changed) {
+                                if (!cloned) cloned = { ...node };
+                                cloned[key] = child.value;
+                            }
+                        }
+                        return cloned ? { value: cloned, changed: true } : { value: node, changed: false };
+                    }
+                    return { value: node, changed: false };
+                } finally {
+                    visited.delete(node);
+                }
+            };
+
+            const walked = walk(fr.response, [], 0);
+            if (walked.changed) {
+                nextResp = walked.value;
+                partChanged = true;
+            }
         }
 
-        if (!partChanged || !nextResp) return raw;
-        partPatches[String(idx)] = fieldMap;
+        let nextFrParts: unknown = fr.parts;
+        if (Array.isArray(fr.parts)) {
+            let clonedFrParts: unknown[] | undefined;
+            for (let subIdx = 0; subIdx < fr.parts.length; subIdx++) {
+                const sub = fr.parts[subIdx];
+                if (!isPlainRecord(sub) || isGoogleMediaFrPart(sub) || typeof sub.text !== "string") {
+                    continue;
+                }
+                const res = cleanToolOutputText(sub.text, cfg, { noiseClean });
+                if (!res.changed) continue;
+                if (!clonedFrParts) clonedFrParts = fr.parts.slice();
+                clonedFrParts[subIdx] = { ...sub, text: res.text };
+                frPartTexts[String(subIdx)] = res.text;
+                needsV2 = true;
+                totalSaved += res.savedChars;
+                totalRedacted += res.redactedCount ?? 0;
+                changedFieldCount++;
+                singleOrig = sub.text;
+                singleCleaned = res.text;
+                partChanged = true;
+            }
+            if (clonedFrParts) nextFrParts = clonedFrParts;
+        }
+
+        if (!partChanged) return raw;
+        const idxKey = String(idx);
+        const hasTop = Object.keys(topFieldMap).length > 0;
+        const hasNested = nestedPatches.length > 0;
+        const hasFrParts = Object.keys(frPartTexts).length > 0;
+        if (hasTop) partPatchesV1[idxKey] = topFieldMap;
+        partPatchesV2[idxKey] = {
+            ...(hasTop ? { responseFields: topFieldMap } : {}),
+            ...(hasNested ? { nestedResponse: nestedPatches } : {}),
+            ...(hasFrParts ? { frPartTexts } : {}),
+        };
+
+        const nextFr: PlainRecord = {
+            ...fr,
+            response: nextResp,
+        };
+        if (nextFrParts !== fr.parts) {
+            nextFr.parts = nextFrParts;
+        }
         return {
             ...(raw as GooglePart),
-            functionResponse: {
-                ...(fr as NonNullable<GooglePart["functionResponse"]>),
-                response: nextResp,
-            },
+            functionResponse: nextFr as NonNullable<GooglePart["functionResponse"]>,
         };
     });
 
     if (changedFieldCount === 0) return undefined;
 
     const { base: baseText, tail: absorbTail } = splitTrailingAbsorbPrompt(readMessageText(m));
-    const nextText = projectGoogleResponseText(
+    let nextText = projectGoogleResponseText(
         nextParts,
         baseText,
         changedFieldCount === 1 ? singleOrig : undefined,
         changedFieldCount === 1 ? singleCleaned : undefined,
     );
-    const patch: GoogleResponsePatch = {
-        __acpIngestCleanV1: "google-fr",
-        parts: partPatches,
-        text: nextText,
-    };
+    // Multi-functionResponse fallback: if projection fell back to raw baseText,
+    // still clean/redact baseText so no secret leaks via m.text.
+    if (nextText === baseText && cfg.redactSecrets) {
+        const cleanedBase = cleanToolOutputText(baseText, cfg, { noiseClean: false });
+        if (cleanedBase.changed) nextText = cleanedBase.text;
+    }
+
+    const patch: GoogleResponsePatch = needsV2
+        ? {
+              __acpIngestCleanV2: "google-fr",
+              parts: partPatchesV2,
+              text: nextText,
+          }
+        : {
+              __acpIngestCleanV1: "google-fr",
+              parts: partPatchesV1,
+              text: nextText,
+          };
     return {
         message: withUpdatedText(m, absorbTail ? `${nextText}${absorbTail}` : nextText, { rawGoogleParts: nextParts }),
         storedValue: JSON.stringify(patch),

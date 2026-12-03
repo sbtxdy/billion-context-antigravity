@@ -1033,6 +1033,7 @@ export function maybeJudgeContinuity(
   _bodyArr?: readonly unknown[],
   prevSeparatorProvenance?: ReadonlySet<number>,
   sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
+  sanctionedRewrittenIds?: ReadonlySet<string>,
 ): ReadonlySet<number> | undefined {
   if (!armed() || !prev) return undefined;
   try {
@@ -1044,6 +1045,7 @@ export function maybeJudgeContinuity(
     const v = judgeInboundOutbound(entry, exitCores, {
       ...(prevSeparatorProvenance !== undefined && prevSeparatorProvenance.size > 0 ? { entrySeparatorProvenance: prevSeparatorProvenance } : {}),
       ...(sanctionedAbsorbedToolCallIds !== undefined && sanctionedAbsorbedToolCallIds.size > 0 ? { sanctionedAbsorbedToolCallIds } : {}),
+      ...(sanctionedRewrittenIds !== undefined && sanctionedRewrittenIds.size > 0 ? { sanctionedRewrittenIds } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
     return undefined;

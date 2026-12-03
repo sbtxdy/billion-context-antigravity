@@ -33,7 +33,7 @@ import {
     extractAntigravityTaskMessage,
     stripAntigravityTitleEnvelope,
 } from "../src/session-title.ts";
-import { UnifiedStore, sha256Hex, type StorageCompactResult } from "../src/storage/store.ts";
+import { UnifiedStore, sha256Hex, verifySqliteBackupQuickCheck, type StorageCompactResult } from "../src/storage/store.ts";
 import { runStorageBackupCommand } from "../src/storage-backup-repair.ts";
 import { renderPage } from "../src/web/page.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -1282,6 +1282,434 @@ test("AC-S4: webSummaryRows tolerates every corrupted payload_json, stats_json, 
             u2.close();
         }
     } finally {
+        rmrf(dir);
+    }
+});
+
+test("AC-H5: compactStorageAsync aborts cleanly on shutdown before VACUUM and sweeps zero-ref rows in batches", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-h5-compact-abort-"));
+    const prevStateDir = process.env.BILI_STATE_DIR;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    let store: SessionStore | null = null;
+    try {
+        process.env.BILI_STATE_DIR = dir;
+        process.env.BILI_STORAGE_UNIFIED = "sqlite";
+        const sessionsDir = path.join(dir, "sessions");
+        mkdirSync(sessionsDir, { recursive: true });
+        const dbPath = path.join(sessionsDir, "index.db");
+
+        // 1. Direct UnifiedStore test: mid-flight abort skips VACUUM & batched zero-ref sweep works in sync + async modes
+        const u = UnifiedStore.open(dbPath);
+        try {
+            u.ingestSession({
+                session: {
+                    sessionId: "s-abort",
+                    createdAt: 1000,
+                    updatedAt: 2000,
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                    metaJson: "{}",
+                    statsJson: "{}",
+                    metadataJson: "{}",
+                    kstateJson: "{}",
+                    tailJson: "{}",
+                    ccrJson: null,
+                    orphansJson: null,
+                },
+                messages: [],
+                refs: [],
+                deadRefs: [],
+                ccrEntries: [],
+                orphansJson: null,
+                blocks: [],
+            });
+            const raw = new DatabaseSync(dbPath);
+            try {
+                for (let i = 0; i < 35; i++) {
+                    const body = `abort-compressible-row-${i}-`.repeat(150);
+                    const buf = Buffer.from(body, "utf8");
+                    const h = sha256Hex(body);
+                    raw.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)").run(h, buf.byteLength, buf);
+                    raw.prepare("INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash) VALUES ('s-abort', ?, ?, NULL, NULL, 'tool', 'message', ?)").run(i, `ab-${i}`, h);
+                }
+                for (let i = 0; i < 45; i++) {
+                    const body = `orphan-zero-ref-${i}-`.repeat(30);
+                    const buf = Buffer.from(body, "utf8");
+                    const h = sha256Hex(body);
+                    raw.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 0, 'sha256', ?)").run(h, buf.byteLength, buf);
+                }
+            } finally {
+                raw.close();
+            }
+
+            let checks = 0;
+            const abortedRes = await u.compactStorageAsync({
+                batchSize: 10,
+                vacuum: "full",
+                shouldAbort: () => {
+                    checks += 1;
+                    return checks >= 3;
+                },
+            });
+            assert.equal(abortedRes.aborted, true, "compactStorageAsync must report aborted=true when shouldAbort triggers");
+            assert.equal(abortedRes.vacuumed, "none", "aborted compact must NEVER launch synchronous VACUUM");
+            assert.ok(abortedRes.contentCompressed < 35, `expected early abort before compressing all 35 rows, got ${abortedRes.contentCompressed}`);
+
+            // Complete without abort: sweeps all 45 zero-ref orphans across multiple batches of 10
+            const fullRes = await u.compactStorageAsync({ batchSize: 10, vacuum: "none" });
+            assert.equal(fullRes.aborted, undefined);
+            assert.equal(fullRes.zeroRefDeleted, 45, "async batched zero-ref sweep must collect all 45 orphan rows");
+
+            // Sync compactStorage also sweeps zero-ref rows in batches
+            const raw2 = new DatabaseSync(dbPath);
+            try {
+                for (let i = 0; i < 25; i++) {
+                    const body = `sync-orphan-zero-ref-${i}-`.repeat(20);
+                    const buf = Buffer.from(body, "utf8");
+                    const h = sha256Hex(body);
+                    raw2.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 0, 'sha256', ?)").run(h, buf.byteLength, buf);
+                }
+            } finally {
+                raw2.close();
+            }
+            const syncRes = u.compactStorage({ batchSize: 10, vacuum: "none" });
+            assert.equal(syncRes.zeroRefDeleted, 25, "sync batched zero-ref sweep must collect all 25 orphan rows");
+        } finally {
+            u.close();
+        }
+
+        // 2. SessionStore shutdown coordination: requestCompactAbortAndWait settles in-flight compact before closeStorage
+        const raw3 = new DatabaseSync(dbPath);
+        try {
+            for (let i = 0; i < 260; i++) {
+                const body = `shutdown-race-row-${i}-`.repeat(140);
+                const buf = Buffer.from(body, "utf8");
+                const h = sha256Hex(body);
+                raw3.prepare("INSERT OR IGNORE INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)").run(h, buf.byteLength, buf);
+                raw3.prepare("INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash) VALUES ('s-abort', ?, ?, NULL, NULL, 'tool', 'message', ?)").run(100 + i, `sr-${i}`, h);
+            }
+        } finally {
+            raw3.close();
+        }
+
+        store = new SessionStore({ dir: sessionsDir, enabled: true, debounceMs: 0 });
+        _setStoreForTest(store);
+        const compactPromise = store.unifiedCompactAsync({ batchSize: 10, vacuum: "full" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await store.requestCompactAbortAndWait(5_000);
+        store.closeStorage();
+        const compactOut = await compactPromise;
+        assert.ok(
+            (compactOut.ok && compactOut.result?.aborted === true && compactOut.result.vacuumed === "none")
+            || (!compactOut.ok && String(compactOut.error ?? "").includes("shutdown")),
+            `expected clean shutdown abort without touching closed DB, got ${JSON.stringify(compactOut)}`,
+        );
+
+        const postCheck = verifySqliteBackupQuickCheck(dbPath);
+        assert.equal(postCheck.ok, true, `index.db must stay intact after aborted compact + close: ${postCheck.detail}`);
+    } finally {
+        _resetStoreForTest();
+        store?.closeQuietly();
+        if (prevStateDir === undefined) delete process.env.BILI_STATE_DIR;
+        else process.env.BILI_STATE_DIR = prevStateDir;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        rmrf(dir);
+    }
+});
+
+test("AC-H5: POST /__bili/storage/backup rejects corrupt backup before pruning older healthy backups and invalidates disk summary cache", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-h5-backup-check-"));
+    const prevStateDir = process.env.BILI_STATE_DIR;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    let store: SessionStore | null = null;
+    let proxy: http.Server | null = null;
+    try {
+        process.env.BILI_STATE_DIR = dir;
+        process.env.BILI_STORAGE_UNIFIED = "sqlite";
+        const sessionsDir = path.join(dir, "sessions");
+        mkdirSync(sessionsDir, { recursive: true });
+        const dbPath = path.join(sessionsDir, "index.db");
+
+        store = new SessionStore({ dir: sessionsDir, enabled: true, debounceMs: 0 });
+        _setStoreForTest(store);
+        assert.ok(store.replicasAvailable());
+
+        // Seed 3 healthy backups (keep=3 full)
+        const backupsDir = path.join(sessionsDir, "backups");
+        const healthyPaths: string[] = [];
+        for (let i = 0; i < 3; i++) {
+            await new Promise((r) => setTimeout(r, 15));
+            const b: { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string } = store.unifiedBackup(undefined, { keep: 3 });
+            assert.equal(b.ok, true, `healthy backup #${i} failed: ${b.error}`);
+            assert.ok(b.path && existsSync(b.path));
+            healthyPaths.push(b.path!);
+        }
+
+        const upstreamPort = await freePort();
+        proxy = await startServer({
+            ...loadOptions({}),
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upstreamPort}`,
+            debug: false,
+            passthrough: false,
+            logFile: "off",
+        });
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+
+        // Warm 15s disk summary cache
+        const h1 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/dashboard-health", hostHeader: `127.0.0.1:${port}` })).body) as { storage: { contentRows: number } };
+        const initialRows = h1.storage.contentRows;
+
+        // Insert a row directly into SQLite while cache is warm
+        const raw = new DatabaseSync(dbPath);
+        try {
+            const body = "cache-invalidation-probe-row-1";
+            raw.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)")
+                .run(sha256Hex(body), Buffer.byteLength(body, "utf8"), Buffer.from(body, "utf8"));
+        } finally {
+            raw.close();
+        }
+        const hCached = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/dashboard-health", hostHeader: `127.0.0.1:${port}` })).body) as { storage: { contentRows: number } };
+        assert.equal(hCached.storage.contentRows, initialRows, "disk summary cache should still serve warm snapshot before mutation endpoint");
+
+        // Force one corrupt backup output from shadow.backupInto and call POST /__bili/storage/backup
+        const shadowObj = (store as unknown as { shadow: { backupInto: (dst: string, opts?: { verify?: boolean }) => number } }).shadow;
+        const origBackupInto = shadowObj.backupInto.bind(shadowObj);
+        let corruptTarget = "";
+        shadowObj.backupInto = (dst: string) => {
+            corruptTarget = dst;
+            mkdirSync(path.dirname(dst), { recursive: true });
+            const junk = Buffer.from("NOT_A_VALID_SQLITE_DATABASE_HEADER_BYTES", "utf8");
+            writeFileSync(dst, junk);
+            return junk.byteLength;
+        };
+        try {
+            const badRes = await rawHttpRequest({
+                port,
+                method: "POST",
+                path: "/__bili/storage/backup",
+                hostHeader: `127.0.0.1:${port}`,
+                body: "{}",
+            });
+            assert.equal(badRes.status, 409, `corrupt backup must be rejected with 409, got ${badRes.status}: ${badRes.body}`);
+            const badJson = JSON.parse(badRes.body) as { ok: boolean; error?: string };
+            assert.equal(badJson.ok, false);
+            assert.match(String(badJson.error), /quick_check/i);
+            assert.equal(existsSync(corruptTarget), false, "corrupt backup file must be deleted immediately");
+            for (const p of healthyPaths) {
+                assert.equal(existsSync(p), true, `older healthy backup MUST survive when new backup fails quick_check: ${p}`);
+            }
+        } finally {
+            shadowObj.backupInto = origBackupInto;
+        }
+
+        // Now run a healthy POST /__bili/storage/backup -> passes quick_check, rotates to <=3, and invalidates disk summary cache
+        await new Promise((r) => setTimeout(r, 15));
+        const okRes = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/backup",
+            hostHeader: `127.0.0.1:${port}`,
+            body: "{}",
+        });
+        assert.equal(okRes.status, 200, `healthy backup failed: ${okRes.body}`);
+        const okJson = JSON.parse(okRes.body) as { ok: boolean; path: string };
+        assert.equal(okJson.ok, true);
+        assert.equal(verifySqliteBackupQuickCheck(okJson.path).ok, true);
+        const filesAfterBackup = readdirSync(backupsDir).filter((f) => /^index-.*\.db$/.test(f));
+        assert.ok(filesAfterBackup.length <= 3, `expected <=3 backups after healthy rotation, got ${filesAfterBackup.length}`);
+
+        const hAfterBackup = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/dashboard-health", hostHeader: `127.0.0.1:${port}` })).body) as { storage: { contentRows: number } };
+        assert.equal(hAfterBackup.storage.contentRows, initialRows + 1, "POST /__bili/storage/backup must invalidate 15s disk summary cache");
+
+        // Also verify non-vacuum POST /__bili/storage/gc invalidates 15s disk summary cache
+        const raw2 = new DatabaseSync(dbPath);
+        try {
+            const body2 = "cache-invalidation-probe-row-2";
+            raw2.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)")
+                .run(sha256Hex(body2), Buffer.byteLength(body2, "utf8"), Buffer.from(body2, "utf8"));
+        } finally {
+            raw2.close();
+        }
+        const gcRes = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/gc",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ archiveAfterDays: 999 }),
+        });
+        assert.equal(gcRes.status, 200, `non-vacuum gc failed: ${gcRes.body}`);
+        const hAfterGc = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/dashboard-health", hostHeader: `127.0.0.1:${port}` })).body) as { storage: { contentRows: number } };
+        assert.equal(hAfterGc.storage.contentRows, initialRows + 2, "non-vacuum POST /__bili/storage/gc must invalidate 15s disk summary cache");
+    } finally {
+        if (proxy) await closeServer(proxy);
+        _resetStoreForTest();
+        store?.closeQuietly();
+        if (prevStateDir === undefined) delete process.env.BILI_STATE_DIR;
+        else process.env.BILI_STATE_DIR = prevStateDir;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        rmrf(dir);
+    }
+});
+
+test("AC-H5: PUT /__bili/config and POST /__bili/config/reload synchronize identical hot-reloadable ProxyOptions fields and report lastConfigReloadedAt", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-h5-reload-sym-"));
+    const cfgPath = path.join(dir, "config.json");
+    const initialCfg = {
+        host: "127.0.0.1",
+        port: 8787,
+        debug: false,
+        upstreamProxyMode: "direct",
+        promptCache: { routing: "disabled" },
+        imageBilling: "auto",
+        imageTokenCap: 1024,
+        egressTransforms: [],
+        providers: {},
+    };
+    writeFileSync(cfgPath, JSON.stringify(initialCfg, null, 2), "utf8");
+    const prevCfg = process.env.BILI_CONFIG_FILE;
+    let proxy: http.Server | null = null;
+    try {
+        process.env.BILI_CONFIG_FILE = cfgPath;
+        const upstreamPort = await freePort();
+        const liveOpts = {
+            ...loadOptions({}),
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upstreamPort}`,
+            logFile: "off",
+        };
+        proxy = await startServer(liveOpts);
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+
+        // Wait for async startup registration (bootReady -> HTTP 200) then assert initial reload metadata
+        let h0Res = await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` });
+        const readyDeadline = Date.now() + 5_000;
+        while (h0Res.status === 503 && Date.now() < readyDeadline) {
+            await new Promise((r) => setTimeout(r, 25));
+            h0Res = await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` });
+        }
+        assert.equal(h0Res.status, 200, `expected /__bili/health to reach 200, got ${h0Res.status}: ${h0Res.body}`);
+        const h0 = JSON.parse(h0Res.body) as {
+            lastConfigReloadedAt: number | null;
+            configRestartRequired: boolean;
+        };
+        assert.equal(h0.lastConfigReloadedAt, null);
+        assert.equal(h0.configRestartRequired, false);
+
+        // 1. PUT /__bili/config must hot-sync ALL hot-reloadable fields (including imageBilling, imageTokenCap, egressTransforms, promptCache, proxy)
+        const putCfg = {
+            host: "127.0.0.1",
+            port: 8787,
+            debug: true,
+            upstreamProxyMode: "manual",
+            upstreamProxy: "http://127.0.0.1:19991",
+            promptCache: { routing: "enabled" },
+            imageBilling: "bytes",
+            imageTokenCap: 4096,
+            egressTransforms: [{ id: "put-xform", module: "./put-xform.mjs", enabled: true }],
+            providers: {
+                "https://put-provider.example": { contextLimit: 128000 },
+            },
+        };
+        const putRes = await rawHttpRequest({
+            port,
+            method: "PUT",
+            path: "/__bili/config",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ file: JSON.stringify(putCfg, null, 2) }),
+        });
+        assert.equal(putRes.status, 200, `PUT /__bili/config failed: ${putRes.body}`);
+        assert.equal(liveOpts.debug, true);
+        assert.equal(liveOpts.proxyMode, "manual");
+        assert.equal(liveOpts.proxy, "http://127.0.0.1:19991");
+        assert.equal(liveOpts.proxySource, "web-manual");
+        assert.equal(liveOpts.promptCache.routing, "enabled");
+        assert.equal(liveOpts.imageBilling, "bytes");
+        assert.equal(liveOpts.imageTokenCap, 4096);
+        assert.equal(liveOpts.egressTransforms?.length, 1);
+        assert.equal(liveOpts.egressTransforms?.[0]?.id, "put-xform");
+        assert.ok(liveOpts.routes["https://put-provider.example"], "PUT must sync routes");
+
+        const h1 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` })).body) as {
+            lastConfigReloadedAt: number | null;
+            configRestartRequired: boolean;
+        };
+        assert.ok(typeof h1.lastConfigReloadedAt === "number" && h1.lastConfigReloadedAt > 0, "PUT must update lastConfigReloadedAt");
+        assert.equal(h1.configRestartRequired, false, "hot-only PUT must keep configRestartRequired=false");
+
+        // 2. POST /__bili/config/reload must hot-sync the EXACT same field set (including proxy, proxyMode, proxySource, promptCache)
+        const reloadCfg = {
+            host: "127.0.0.1",
+            port: 8787,
+            debug: false,
+            upstreamProxyMode: "direct",
+            promptCache: { routing: "auto" },
+            imageBilling: "pixels",
+            imageTokenCap: 2048,
+            egressTransforms: [{ id: "reload-xform", module: "./reload-xform.mjs", enabled: true }],
+            providers: {
+                "https://reload-provider.example": { contextLimit: 64000 },
+            },
+        };
+        writeFileSync(cfgPath, JSON.stringify(reloadCfg, null, 2), "utf8");
+        const reloadRes = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/config/reload",
+            hostHeader: `127.0.0.1:${port}`,
+            body: "{}",
+        });
+        assert.equal(reloadRes.status, 200, `POST /__bili/config/reload failed: ${reloadRes.body}`);
+        assert.equal(liveOpts.debug, false);
+        assert.equal(liveOpts.proxyMode, "direct");
+        assert.equal(liveOpts.proxy, "");
+        assert.equal(liveOpts.proxySource, "direct");
+        assert.equal(liveOpts.promptCache.routing, "auto");
+        assert.equal(liveOpts.imageBilling, "pixels");
+        assert.equal(liveOpts.imageTokenCap, 2048);
+        assert.equal(liveOpts.egressTransforms?.length, 1);
+        assert.equal(liveOpts.egressTransforms?.[0]?.id, "reload-xform");
+        assert.equal(liveOpts.routes["https://put-provider.example"], undefined);
+        assert.ok(liveOpts.routes["https://reload-provider.example"], "reload must sync routes");
+
+        const h2 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` })).body) as {
+            lastConfigReloadedAt: number | null;
+            configRestartRequired: boolean;
+        };
+        assert.ok(typeof h2.lastConfigReloadedAt === "number" && h2.lastConfigReloadedAt >= h1.lastConfigReloadedAt!);
+        assert.equal(h2.configRestartRequired, false);
+
+        // 3. Modifying a restart-required field (port) via PUT flags configRestartRequired=true on /health & /dashboard-health
+        const portChangedCfg = { ...reloadCfg, port: 8899 };
+        const putPortRes = await rawHttpRequest({
+            port,
+            method: "PUT",
+            path: "/__bili/config",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ file: JSON.stringify(portChangedCfg, null, 2) }),
+        });
+        assert.equal(putPortRes.status, 200);
+        const h3 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` })).body) as {
+            lastConfigReloadedAt: number | null;
+            configRestartRequired: boolean;
+        };
+        const dh3 = JSON.parse((await rawHttpRequest({ port, method: "GET", path: "/__bili/dashboard-health", hostHeader: `127.0.0.1:${port}` })).body) as {
+            lastConfigReloadedAt: number | null;
+            configRestartRequired: boolean;
+        };
+        assert.equal(h3.configRestartRequired, true);
+        assert.equal(dh3.configRestartRequired, true);
+        assert.equal(dh3.lastConfigReloadedAt, h3.lastConfigReloadedAt);
+    } finally {
+        if (proxy) await closeServer(proxy);
+        if (prevCfg === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = prevCfg;
         rmrf(dir);
     }
 });

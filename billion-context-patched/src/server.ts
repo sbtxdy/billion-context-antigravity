@@ -95,7 +95,7 @@ import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps
 
 import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
 import { dropCompatFieldsJson } from "./compat-drop.js";
-import { handleAdminRoute } from "./server/admin.js";
+import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
 import {
@@ -532,6 +532,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // as the context-window source for zero-config `/p/` routes that have no
     // per-model config. A miss falls back to the prefix table + default.
     void loadRegistry();
+    const bootConfigSnapshot = captureRestartConfigSnapshot();
     const adminCtx = {
         opts,
         core,
@@ -542,6 +543,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
+        bootConfigSnapshot,
         // #3544: indirect so the route can be built before startServer wires
         // the real shutdown (which lives in its closure).
         requestShutdown: (reason: string) => { lifecycleHooks.requestShutdown?.(reason); },
@@ -1581,6 +1583,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             server.close();
             void (async () => {
                 await withExitDeadline("busy-port storage flushes", (async () => {
+                    await getStore().requestCompactAbortAndWait();
                     await flushAllSessions({ closeStorage: false });
                     await flushPrefixAffinity();
                 })());
@@ -1596,6 +1599,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             server.close();
             void (async () => {
                 await withExitDeadline("crash-path storage flushes", (async () => {
+                    await getStore().requestCompactAbortAndWait();
                     await flushAllSessions({ closeStorage: false });
                     await flushPrefixAffinity();
                 })());
@@ -1664,6 +1668,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (drainStarted) return;
         drainStarted = true;
         void (async () => {
+            await withExitDeadline("storage compact abort", getStore().requestCompactAbortAndWait());
             await withExitDeadline("session flushes", flushAllSessions({ closeStorage: false }));
             finishShutdown();
         })();
@@ -1672,6 +1677,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (shuttingDown) return;
         shuttingDown = true;
         log("info", `${sig} received — flushing sessions…`);
+        // Signal any in-flight online storage compaction to abort at its next
+        // batch boundary immediately so it releases its HTTP connection and
+        // never starts a full VACUUM or touches a closing SQLite handle.
+        void getStore().requestCompactAbortAndWait();
         // Stop accepting new requests BEFORE flushing, otherwise a late request
         // could mutate state after its snapshot is taken and be lost.
         // server.close(cb) waits for all keep-alive connections to drain
@@ -2443,7 +2452,7 @@ const CLIPPED_REPORT_MIN_RATIO = 16;
 // shrinks → the next estimate drops). Turn 1 of a fresh explicit session
 // still feeds 0 (nothing measured yet; nothing pending either), so
 // first-turn behavior is byte-identical to pre-#728.
-export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" } {
+export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate"; postRebuildAnchor?: boolean } {
     // #4383: branch 1's usage grade describes the cycle that PRODUCED it — it
     // says nothing about whether reports are still arriving. When the anchor
     // is cycle-stale (the last send's relay estimate outranks the last settle
@@ -2531,7 +2540,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // gate checked); setPostRebuildAnchor bounds the lifetime so never-
     // reporting upstreams fall back to legacy sizing rather than a frozen meter.
     const anchored = postRebuildAnchorTokens(session);
-    if (anchored > 0) return { tokens: anchored, source: "estimate" };
+    if (anchored > 0) return { tokens: anchored, source: "estimate", postRebuildAnchor: true };
     const raw = payloadUpperNow;
     // #1569/#1839: while the latest baseline is not usage-grade (the transient
     // window right after a failed turn), sizing on ANY re-derived view is how
@@ -3324,7 +3333,7 @@ export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?:
 
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
-    runPrepare: () => Promise<Prepared>,
+    runPrepare: (internalRebuild?: boolean) => Promise<Prepared>,
     req: http.IncomingMessage,
     inboundBody: Buffer,
     res: http.ServerResponse,
@@ -3908,7 +3917,7 @@ export async function preflightCompressIfNeeded(
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            const probe = await runPrepare();
+            const probe = await runPrepare(true);
             session.stats.requests -= 1;
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
@@ -3972,7 +3981,7 @@ export async function preflightCompressIfNeeded(
     if (result.compressedRanges > 0) {
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await runPrepare();
+        const rebuilt = pendingRebuild ?? await runPrepare(true);
         if (pendingRebuild === undefined) {
             // runPrepare re-incremented stats.requests; the rebuild is internal
             // to this single client request.

@@ -1626,7 +1626,7 @@ async function handleRequest(
                     }
                     log("warn", `[${session.id}] v1internal continuation leg without usable cached egress inner (restart?) — running full pipeline; upstream may reject the leg`);
                 }
-                const runPrepareInner = async (): Promise<Prepared> => {
+                const runPrepareInner = async (internalRebuild?: boolean): Promise<Prepared> => {
                     // #1820: this prepare consumes one unit of post-rebuild anchor
                     // validity (the last one deletes it — see session.ts).
                     tickPostRebuildAnchor(session);
@@ -1718,12 +1718,12 @@ async function handleRequest(
                     if (countTokens) {
                         return prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model);
                     }
-                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
+                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, internalRebuild);
                     preparedOut.model = requestModel;
                     return preparedOut;
                 };
-                const runPrepare = async (): Promise<Prepared> => {
-                    const p = await runPrepareInner();
+                const runPrepare = async (internalRebuild?: boolean): Promise<Prepared> => {
+                    const p = await runPrepareInner(internalRebuild);
                     noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
                     return p;
                 };
@@ -1738,7 +1738,11 @@ async function handleRequest(
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
                 }
-                prepared = await runPrepare();
+                const initialAttempt = respondFailFast;
+                prepared = await runPrepare(!initialAttempt);
+                if (!initialAttempt && !countTokens) {
+                    session.stats.requests = Math.max(0, session.stats.requests - 1);
+                }
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained

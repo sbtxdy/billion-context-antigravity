@@ -4,7 +4,7 @@ import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes } from "../config.js";
+import { loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
@@ -25,6 +25,7 @@ import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport 
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
+import { listObservedSessionModels } from "../web/sessions-data.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
@@ -54,6 +55,9 @@ interface AdminCtx {
      *  completed — the bind precedes it, so health must not claim readiness
      *  before discovery can find this instance. */
     bootReady: () => boolean;
+    /** Startup snapshot of restart-required config keys (host/port/upstream/...)
+     *  so hot-reload endpoints can detect whether a restart is genuinely needed. */
+    bootConfigSnapshot?: Record<string, string>;
 }
 
 // #1537: reduce a Host-header value or a URL hostname to its bare lowercase
@@ -153,6 +157,10 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
 let diskSummaryCache: { store: unknown; at: number; value: ReturnType<ReturnType<typeof getStore>["unifiedStorageDiskSummary"]> } | null = null;
 const DISK_SUMMARY_CACHE_MS = 15_000;
 
+function invalidateStorageDiskSummaryCache(): void {
+    diskSummaryCache = null;
+}
+
 function cachedStorageDiskSummary(store: ReturnType<typeof getStore>, forceRefresh = false) {
     const now = Date.now();
     if (!forceRefresh && diskSummaryCache && diskSummaryCache.store === store && now - diskSummaryCache.at < DISK_SUMMARY_CACHE_MS) {
@@ -161,6 +169,108 @@ function cachedStorageDiskSummary(store: ReturnType<typeof getStore>, forceRefre
     const value = store.unifiedStorageDiskSummary();
     diskSummaryCache = { store, at: now, value };
     return value;
+}
+
+const RESTART_REQUIRED_CONFIG_KEYS = [
+    "host",
+    "port",
+    "upstream",
+    "logFile",
+    "log",
+    "sessionHeader",
+    "mitm",
+    "storage",
+    "stableSystemAnchor",
+    "modelEndpoints",
+    "streamErrorShape",
+    "degenerateTurn",
+    "subagentSplit",
+    "personaSplit",
+    "forkAdoption",
+    "affinitySimhash",
+    "resumeInheritance",
+    "chainContentDetection",
+    "chainEgressStamp",
+    "maskHosts",
+] as const;
+
+interface ConfigReloadState {
+    lastConfigReloadedAt: number | null;
+    configRestartRequired: boolean;
+    bootRestartSnapshot: Record<string, string>;
+}
+
+const configReloadStateByOpts = new WeakMap<ProxyOptions, ConfigReloadState>();
+
+export function captureRestartConfigSnapshot(): Record<string, string> {
+    const raw = loadConfigFile() as Record<string, unknown>;
+    const out: Record<string, string> = {};
+    for (const k of RESTART_REQUIRED_CONFIG_KEYS) {
+        out[k] = raw[k] === undefined ? "__undefined__" : JSON.stringify(raw[k]);
+    }
+    return out;
+}
+
+function restartSnapshotsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
+    for (const k of RESTART_REQUIRED_CONFIG_KEYS) {
+        if (a[k] !== b[k]) return true;
+    }
+    return false;
+}
+
+function getConfigReloadState(opts: ProxyOptions, bootSnapshot?: Record<string, string>): ConfigReloadState {
+    let state = configReloadStateByOpts.get(opts);
+    if (!state) {
+        state = {
+            lastConfigReloadedAt: null,
+            configRestartRequired: false,
+            bootRestartSnapshot: bootSnapshot ?? captureRestartConfigSnapshot(),
+        };
+        configReloadStateByOpts.set(opts, state);
+    }
+    return state;
+}
+
+/** Single shared hot-reload sink used by both PUT /__bili/config and
+ *  POST /__bili/config/reload so both paths refresh the exact same ProxyOptions
+ *  fields, clear module/proxy caches, and update reload health metadata. */
+function applyHotReloadedOptions(
+    opts: ProxyOptions,
+    log: (level: string, msg: string) => void,
+    state: ConfigReloadState,
+    source: "web config" | "config reload",
+): { routeNames: string[] } {
+    const fresh = loadOptions();
+    if (fresh.passthrough !== opts.passthrough) {
+        log(
+            fresh.passthrough ? "warn" : "info",
+            `[passthrough] ${fresh.passthrough ? `compression turned OFF via ${source} — forwarding verbatim` : `compression re-enabled via ${source}`}`,
+        );
+    }
+    opts.debug = fresh.debug;
+    opts.passthrough = fresh.passthrough;
+    opts.passthroughSource = fresh.passthroughSource;
+    opts.proxy = fresh.proxy;
+    opts.proxyMode = fresh.proxyMode;
+    opts.proxySource = fresh.proxySource;
+    opts.proxyFallback = fresh.proxyFallback;
+    opts.auxProxyFallback = fresh.auxProxyFallback;
+    opts.compress = fresh.compress;
+    opts.compat = fresh.compat;
+    opts.promptCache = fresh.promptCache;
+    opts.imageBilling = fresh.imageBilling;
+    opts.imageTokenCap = fresh.imageTokenCap;
+    opts.egressTransforms = fresh.egressTransforms;
+    resetEgressModuleCache();
+    resetProxyCache();
+    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+    Object.assign(opts.routes, fresh.routes);
+    opts.namedProviders ??= {};
+    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+    Object.assign(opts.namedProviders, fresh.namedProviders ?? {});
+    state.lastConfigReloadedAt = Date.now();
+    state.configRestartRequired = restartSnapshotsDiffer(state.bootRestartSnapshot, captureRestartConfigSnapshot());
+    return { routeNames: Object.keys(opts.routes) };
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
@@ -274,13 +384,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, lastConfigReloadedAt: reloadState.lastConfigReloadedAt, configRestartRequired: reloadState.configRestartRequired, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     if (req.method === "GET" && req.url === "/__bili/dashboard-health") {
         const store = getStore();
         const storageDisk = cachedStorageDiskSummary(store);
         const storageWire = storageStatusWire();
+        const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
         const fileCfg = loadConfigFile();
         const agOrigin = "https://daily-cloudcode-pa.googleapis.com";
         const agProvEntry = fileCfg.providers?.[agOrigin] as { compress?: typeof fileCfg.compress } | undefined;
@@ -298,9 +410,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         const effMaxContext = agProvCompress?.maxContextLimit ?? topCompress?.maxContextLimit ?? "75%";
         const effNudgeGrowth = agProvCompress?.nudgeGrowthTokens ?? topCompress?.nudgeGrowthTokens ?? null;
         const gcCfg = gcConfigFromEnv();
-        const overview = await buildOverview();
+        const observedModels = await listObservedSessionModels();
         const seenModels = new Map<string, string | undefined>();
-        for (const s of overview.recent) {
+        for (const s of observedModels) {
             if (!s.model || seenModels.has(s.model)) continue;
             let host: string | undefined;
             if (s.upstreamOrigin) {
@@ -321,6 +433,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             commit: BUILD_COMMIT,
             pid: process.pid,
             startedAt: instanceStartedAt,
+            lastConfigReloadedAt: reloadState.lastConfigReloadedAt,
+            configRestartRequired: reloadState.configRestartRequired,
             uptimeSec: Math.max(0, Math.floor((Date.now() - instanceStartedAt) / 1000)),
             upstream: opts.upstream,
             configPath: configFile(),
@@ -398,35 +512,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // models.dev snapshot) for the panel's billing settings card. Read-only.
     if (req.method === "GET" && req.url === "/__bili/pricing") return handlePricingGet(res);
     if (req.method === "PUT" && req.url === "/__bili/config") {
+        // Ensure boot baseline is captured before handleConfigPut writes the file.
+        const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
         return handleConfigPut(req, res, () => {
-            const fresh = loadOptions();
-            if (fresh.passthrough !== opts.passthrough) {
-                log(
-                    fresh.passthrough ? "warn" : "info",
-                    `[passthrough] ${fresh.passthrough ? "compression turned OFF via web config — forwarding verbatim" : "compression re-enabled via web config"}`,
-                );
-            }
-            opts.debug = fresh.debug;
-            opts.passthrough = fresh.passthrough;
-            opts.passthroughSource = fresh.passthroughSource;
-            opts.proxy = fresh.proxy;
-            opts.proxyMode = fresh.proxyMode;
-            opts.proxySource = fresh.proxySource;
-            opts.proxyFallback = fresh.proxyFallback;
-            opts.auxProxyFallback = fresh.auxProxyFallback;
-            opts.compress = fresh.compress;
-            opts.compat = fresh.compat;
-            // #5079: routing must hot-apply too — the web switch changes it live.
-            opts.promptCache = fresh.promptCache;
-            resetProxyCache();
-            for (const k of Object.keys(opts.routes)) delete opts.routes[k];
-            Object.assign(opts.routes, loadRoutes());
-            opts.namedProviders ??= {};
-            for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
-            Object.assign(opts.namedProviders, loadNamedProviders());
+            applyHotReloadedOptions(opts, log, reloadState, "web config");
         }, opts.port);
     }
-    if (req.method === "POST" && req.url === "/__bili/config/reload") return handleConfigReload(opts, res, log);
+    if (req.method === "POST" && req.url === "/__bili/config/reload") {
+        return handleConfigReload(opts, res, log, getConfigReloadState(opts, ctx.bootConfigSnapshot));
+    }
     // #2102: wipe the diagnostic conflict ledgers (global, or one session via
     // ?session=<id>). Loopback + trusted-origin gated like every /__bili/ path.
     if (req.method === "POST" && req.url?.startsWith("/__bili/conflicts/clear")) return handleConflictsClear(req.url, res, log);
@@ -551,6 +645,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                     : undefined;
                 const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays });
                 const after = cachedStorageDiskSummary(store, true);
+                invalidateStorageDiskSummaryCache();
                 log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
@@ -586,6 +681,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "unified store unavailable mid-call" }));
                 return;
             }
+            invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, ...result }));
@@ -610,6 +706,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
             const result = store.unifiedBackup(dst);
+            if (result.ok) invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}`);
             res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
             res.end(JSON.stringify(result));
@@ -643,7 +740,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
             const out = await store.unifiedCompactAsync({ vacuum, batchSize });
-            cachedStorageDiskSummary(store, true);
+            invalidateStorageDiskSummaryCache();
             if (!out.ok) {
                 const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
                 res.writeHead(status, { "content-type": "application/json" });
@@ -681,6 +778,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             const result = await store.unifiedRestoreArchived(parsed.sessionId, typeof parsed.archiveDir === "string" && parsed.archiveDir ? parsed.archiveDir : undefined);
+            if (result?.ok) invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/restore ${parsed.sessionId} → ${JSON.stringify(result)}`);
             res.writeHead(result?.ok ? 200 : 404, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") }));
@@ -858,41 +956,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
 }
 
-function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
-    // Hot-reload routes from the config file into the running process — no
-    // restart needed. Routes and the global compress block are re-read;
-    // port/host/upstream stay as-is (the listen socket is already bound).
-    // Mutates opts.routes in place so all in-flight handle() closures that
-    // captured `opts` see the new routes.
-    const fresh = loadRoutes();
-    // Clear and refill the SAME object reference so resolveUpstream/resolveContextLimit
-    // (which read opts.routes) pick up the new entries without needing reassignment.
-    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
-    Object.assign(opts.routes, fresh);
-    opts.namedProviders ??= {};
-    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
-    Object.assign(opts.namedProviders, loadNamedProviders());
-    const reloaded = loadOptions();
-    opts.debug = reloaded.debug;
-    opts.passthrough = reloaded.passthrough;
-    opts.passthroughSource = reloaded.passthroughSource;
-    opts.compress = reloaded.compress;
-    opts.compat = reloaded.compat;
-    opts.imageBilling = reloaded.imageBilling;
-    opts.imageTokenCap = reloaded.imageTokenCap;
-    // #6003 phase 2: egress transforms are file-only, so pull them off the fresh
-    // loadOptions() result (already parsed/validated) and drop the loaded-module
-    // cache so a plugin's code + any added/removed entry take effect next request.
-    opts.egressTransforms = reloaded.egressTransforms;
-    resetEgressModuleCache();
-    // Release cached ProxyAgents so agents for proxy URLs that were
-    // removed/changed don't leak for the process lifetime. The next request
-    // re-creates the needed agent lazily via proxyDispatcher().
-    resetProxyCache();
-    const names = Object.keys(fresh);
-    log("info", `[acp-web] routes hot-reloaded (${names.length} providers): ${names.join(", ") || "(none)"}`);
+function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void, reloadState: ConfigReloadState): void {
+    // Hot-reload config from disk into the running process via the single
+    // shared applyHotReloadedOptions sink (identical field set to PUT /__bili/config).
+    const { routeNames } = applyHotReloadedOptions(opts, log, reloadState, "config reload");
+    log("info", `[acp-web] routes hot-reloaded (${routeNames.length} providers): ${routeNames.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, count: names.length, routes: names }));
+    res.end(JSON.stringify({
+        ok: true,
+        count: routeNames.length,
+        routes: routeNames,
+        lastConfigReloadedAt: reloadState.lastConfigReloadedAt,
+        configRestartRequired: reloadState.configRestartRequired,
+    }));
 }
 
 function sendCacheReport(res: http.ServerResponse, url: string): void {

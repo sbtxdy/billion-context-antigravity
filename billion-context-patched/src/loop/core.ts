@@ -12,7 +12,7 @@ import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
-import { activeAbsorbedToolCallIds, maybeJudgeContinuity } from "../invariant-judge.js";
+import { activeAbsorbedToolCallIds, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
@@ -274,6 +274,11 @@ export interface LoopCtx {
      *  minted here rather than by prepare; without this the continuity judge
      *  would read a newly added marker as a mid-insertion. */
     separatorSlots?: () => readonly unknown[] | undefined;
+    /** Producer-proven message ids deterministically transformed by ingestClean /
+     *  batchPrune (including in-loop refreshFolded piggyback commits), read fresh
+     *  for each Round 2+ continuity verdict so legitimate rewrites before a fold
+     *  summary anchor never false-positive I2 mid-history-rewrite. */
+    sanctionedRewriteIds?: () => ReadonlySet<string> | undefined;
     /** #564/#2627: the core list `separatorSlots` indexes into, as rendered into
      *  this round's wire. Read together with the slots so the judge maps producer
      *  identity to a final wire index instead of searching the array. */
@@ -313,7 +318,7 @@ export interface RequestOptions {
      *  Applied to every outgoing body this loop re-sends — truncation retry,
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
      *  compat the initial forward() applied. Returns the body to serialize. */
-    wireTransform?: (body: Record<string, unknown>) => Record<string, unknown>;
+    wireTransform?: (body: Record<string, unknown>, coreMessages?: CoreMessage[]) => Record<string, unknown>;
     /** #3280: ingress counterpart of wireTransform — applied to every
      *  loop-originated response stream at the single adoption point
      *  (adoptUpstream) so round-2+ consumers parse the STANDARD wire shape
@@ -589,13 +594,18 @@ export async function* runCompressLoop(
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
     let pendingLoopEstimateSnapshot: OutboundEstimateSnapshot | undefined;
+    const hadPendingFoldUsageAtStart = ctx.session.stats.pendingFoldUsage === true;
+    const hadPendingFoldPruneAtStart = ctx.session.stats.pendingFoldPrune === true;
+    let inLoopFoldMaterialized = false;
+    let reachedLaterRound = false;
+    let deferredFoldForNextTurn = false;
 
-    const fetchUpstream = async (body: Record<string, unknown>) => {
+    const fetchUpstream = async (body: Record<string, unknown>, sentCoreMessages: CoreMessage[] = coreMessages) => {
         // #1592-family seam forensics: remember the body actually sent so the
         // next usage settle can pair it with the previous one (LCP on miss).
         // #2131: also hand over the exact message count — bodies above the
         // forensics cap are stored clipped and parse to zero messages.
-        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body) : body;
+        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body, sentCoreMessages) : body;
         const requestModel = requestOptions.model ?? (typeof wireObj.model === "string" ? wireObj.model : undefined);
         // #816 family: a lone surrogate anywhere in the body (model-authored
         // text, pre-#816 persisted state) serializes as an unpaired \uXXXX
@@ -683,7 +693,11 @@ export async function* runCompressLoop(
         // overwrites the slot; clipped/oversized bodies retain no full copy and
         // the continuity check silently skips (no false positives from partial
         // forensics). Advisory; never blocks.
-        const prevSent = lastForwardedBody(ctx.session);
+        // Round 1 settles usage before Round 2 builds its re-request, moving
+        // pending.sentBody into session.transient.settledBody — fall back to
+        // settledBody so Round 2+ continuity checks actually run on usage-
+        // reporting upstreams.
+        const prevSent = lastForwardedBody(ctx.session) ?? ctx.session.transient?.settledBody;
         const prevSentFull = prevSent?.full ?? null;
         // #3803: generation-parameter fingerprint from the full wire object (never the capped head) —
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
@@ -701,8 +715,9 @@ export async function* runCompressLoop(
         // skip the separator exemption for that round. The markers proven for the
         // previous body are its entry-side ownership; the ones proven for this
         // body ride its slot to the next round.
+        const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
         const ownedSeparatorCores = forensicsBodyStr !== null
-            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state))
+            ? maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites)
             : undefined;
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
@@ -934,6 +949,7 @@ export async function* runCompressLoop(
     try {
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
+            if (round > 1) reachedLaterRound = true;
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
@@ -1281,7 +1297,7 @@ export async function* runCompressLoop(
                     };
                     try {
                         const retryBody = await buildLoopRequestBody([nudge]);
-                        const respResult = await fetchUpstream(retryBody);
+                        const respResult = await fetchUpstream(retryBody, [...coreMessages, nudge]);
                         if (!respResult.response.body) {
                             respResult.clearTimer();
                             throw new UpstreamHttpError(respResult.response.status, "(empty response body)", 1);
@@ -1330,7 +1346,7 @@ export async function* runCompressLoop(
                     };
                     try {
                         const retryBody = await buildLoopRequestBody([nudge]);
-                        const respResult = await fetchUpstream(retryBody);
+                        const respResult = await fetchUpstream(retryBody, [...coreMessages, nudge]);
                         if (!respResult.response.body) {
                             respResult.clearTimer();
                             throw new UpstreamHttpError(respResult.response.status, "(empty response body)", 1);
@@ -1411,7 +1427,7 @@ export async function* runCompressLoop(
                     };
                     try {
                         const retryBody = await buildLoopRequestBody([nudge]);
-                        const respResult = await fetchUpstream(retryBody);
+                        const respResult = await fetchUpstream(retryBody, [...coreMessages, nudge]);
                         if (!respResult.response.body) {
                             respResult.clearTimer();
                             throw new UpstreamHttpError(respResult.response.status, "(empty response body)", 1);
@@ -1844,8 +1860,33 @@ export async function* runCompressLoop(
                 if (!ctx.textProtocol && !anyCompressFailed) {
                     const hidden = hideConsumedCompressCalls(ctx.session.state, coreMessages, ctx.config.isCompressTool);
                     if (hidden.hidden > 0) {
-                        ctx.log(`[acp-loop] round ${round} hideConsumed hid ${hidden.hidden} compress record(s)`);
-                        replaceMessages(coreMessages, hidden.messages);
+                        // hideConsumedCompressCalls drops any compress tool-call with an empty
+                        // toolCallId while keeping its sibling tool-result, stranding an
+                        // orphaned id-less Gemini functionResponse on Round 2+ (#4862 I3).
+                        // Keep any id-less in-loop call whose paired result survived.
+                        const survivingIds = new Set(hidden.messages.map((m) => m.id));
+                        const nextMessages: CoreMessage[] = [];
+                        let restoredCount = 0;
+                        let hi = 0;
+                        for (const orig of coreMessages) {
+                            if (hi < hidden.messages.length && hidden.messages[hi]!.id === orig.id) {
+                                nextMessages.push(hidden.messages[hi++]!);
+                            } else if (
+                                orig.contentType === "tool-call" &&
+                                !orig.toolCallId &&
+                                typeof orig.id === "string" &&
+                                orig.id.startsWith("acp_loop_") &&
+                                survivingIds.has(orig.id.replace("_asst_tc_", "_tool_"))
+                            ) {
+                                nextMessages.push(orig);
+                                restoredCount++;
+                            }
+                        }
+                        const effectiveHidden = Math.max(0, hidden.hidden - restoredCount);
+                        if (effectiveHidden > 0) {
+                            ctx.log(`[acp-loop] round ${round} hideConsumed hid ${effectiveHidden} compress record(s)`);
+                        }
+                        replaceMessages(coreMessages, nextMessages);
                     }
                 }
                 // #422: a successful compress changed the session state — refresh
@@ -1856,15 +1897,24 @@ export async function* runCompressLoop(
                 // its refresh is a harmless identical-view re-fold. Falls back
                 // to the pre-compress view (previous behavior) if the host hook
                 // is absent or throws.
+                const roundCommittedFold = proxyResults.some(
+                    (pr) => pr.name === "compress" && compressResultCommitted(pr.result),
+                );
+                if (roundCommittedFold) {
+                    if (willReRequest) {
+                        inLoopFoldMaterialized = true;
+                        deferredFoldForNextTurn = false;
+                    } else {
+                        deferredFoldForNextTurn = true;
+                    }
+                }
                 if (
                     willReRequest &&
                     ctx.refreshFolded &&
-                    proxyResults.some((pr) =>
-                        (pr.name === "compress" && compressResultCommitted(pr.result)) ||
-                        (pr.name === absorbName && !proxyToolResultFailed(pr.result)),
-                    )
+                    (roundCommittedFold ||
+                        proxyResults.some((pr) => pr.name === absorbName && !proxyToolResultFailed(pr.result)))
                 ) {
-                    const foldCommitted = proxyResults.some((pr) => pr.name === "compress" && compressResultCommitted(pr.result));
+                    const foldCommitted = roundCommittedFold;
                     try {
                         const refreshed = await ctx.refreshFolded(coreMessages, { foldCommitted });
                         if (refreshed.length > 0) {
@@ -2011,6 +2061,14 @@ export async function* runCompressLoop(
                     // MAX_LOOP_ROUNDS bound any resulting ping-pong.
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; all markers deduped (nothing new reached the client), re-requesting without a receipt (#5220)`);
                 }
+                if (ctx.protocol === "google" && coreMessages.length > 0 && coreMessages[coreMessages.length - 1]?.role === "assistant") {
+                    coreMessages.push({
+                        id: `acp_loop_r${round}_rcpt_cont`,
+                        role: "user",
+                        contentType: "text",
+                        text: "Continue your task without retrying the failed compression.",
+                    });
+                }
             }
 
             ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting so the model sees the result`);
@@ -2139,6 +2197,17 @@ export async function* runCompressLoop(
             roundBody = newBody;
         }
     } finally {
+        if (
+            !deferredFoldForNextTurn &&
+            (inLoopFoldMaterialized || reachedLaterRound || hadPendingFoldUsageAtStart || hadPendingFoldPruneAtStart)
+        ) {
+            if (ctx.session.stats.pendingFoldPrune === true) {
+                ctx.session.stats.pendingFoldPrune = false;
+            }
+            if (ctx.session.stats.pendingFoldUsage === true) {
+                ctx.session.stats.pendingFoldUsage = false;
+            }
+        }
         if (signal?.aborted && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
             markDirty(ctx.session);
         }

@@ -4,12 +4,16 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
     applyRetrieve,
+    buildStoredPlaceholder,
     createContentStore,
+    createCore,
     defaultConfig,
     isStoredPlaceholderText,
     parseStoredPlaceholder,
+    resolvePrompts,
+    type Config,
 } from "acp-kernel";
-import type { BiliMessage, GooglePart } from "acp-kernel/wire";
+import { coreToGoogle, type BiliMessage, type GooglePart } from "acp-kernel/wire";
 import {
     applyBatchPrunePass,
     createBatchPruneLedger,
@@ -17,9 +21,14 @@ import {
     replayBatchPruneCommitted,
 } from "../src/batch-prune.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
-import { parseCompressSettings, type CompressSettings } from "../src/config.js";
+import { loadOptions, parseCompressSettings, type CompressSettings } from "../src/config.js";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.js";
-import { parseRetrieveSliceArgs } from "../src/store.js";
+import { parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/store.js";
+import { prepareGoogle } from "../src/server/prepare-google.js";
+import { _resetSessionsForTest, createSession, getSession, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
+import { applyRanges } from "../src/stream.js";
+import { parseCompressInput } from "../src/compress-tool.js";
 
 const countTokens = (text: string) => Math.ceil(text.length / 4);
 
@@ -719,4 +728,400 @@ test("AC-C2: anchoredSummary and selfCompactRubric config parsing, 3-level merge
     });
     assert.ok(pBoth.howToCompressRules.includes("ANCHORED SUMMARY STRUCTURE"));
     assert.ok(pBoth.compressPhilosophy.includes("Self-Compact Trigger Rubric"));
+});
+
+test("AC-H3: shed-old-media strips aged screenshot from CCR-stored functionResponse without resurrecting raw text", () => {
+    const t0 = 1_700_000_000_000;
+    const raw20k = "RAW_UNARCHIVED_TOOL_PAYLOAD_SENTINEL_" + "z".repeat(24_000);
+    const bigB64 = "B".repeat(20_000);
+    const placeholder = buildStoredPlaceholder({
+        ref: "m00003",
+        kind: "tool output",
+        tokens: 6000,
+        head: "screenshot command summary",
+        lines: 120,
+        preview: "   │ summary line",
+        retrieveToolName: "acp_retrieve",
+    });
+    assert.equal(isStoredPlaceholderText(placeholder), true);
+
+    for (const inlineKey of ["inlineData", "inline_data"] as const) {
+        const imgPart = inlineKey === "inlineData"
+            ? { inlineData: { mimeType: "image/png", data: bigB64 } }
+            : { inline_data: { mime_type: "image/png", data: bigB64 } };
+        const buildMsgs = (): BiliMessage[] => [
+            makeUserMsg("u1", "take screenshot"),
+            makeGoogleAssistantCall("c1", "call_shot", "browser_shot", { url: "http://local" }),
+            {
+                id: "r_ccr_media",
+                role: "tool",
+                contentType: "tool-result",
+                toolName: "browser_shot",
+                toolCallId: "call_shot",
+                text: placeholder,
+                rawGoogleParts: [
+                    {
+                        functionResponse: {
+                            id: "call_shot",
+                            name: "browser_shot",
+                            response: { output: raw20k },
+                            parts: [imgPart] as unknown as Array<{ inlineData?: { mimeType: string; data: string } }>,
+                        },
+                    },
+                ],
+            },
+            makeUserMsg("u2", "turn 2"),
+            makeUserMsg("u3", "turn 3"),
+            makeUserMsg("u4", "turn 4"),
+            makeUserMsg("u5", "turn 5"),
+        ];
+
+        const first = applyBatchPrunePass(buildMsgs(), {
+            config: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: true,
+                keepRecentMediaTurns: 2,
+                preserveRecentMessages: 1,
+                minSavingsTokens: 100,
+            },
+            ledger: createBatchPruneLedger(),
+            foldJustCommitted: true,
+            nowMs: t0,
+            refByRawId: { r_ccr_media: "m00003" },
+            recoverableRefs: new Set(["m00003"]),
+            countTokens,
+        });
+
+        const outTool = first.messages[2]!;
+        assert.equal(first.committedNow, 1, `${inlineKey}: should commit shed-old-media`);
+        assert.ok(outTool.text!.includes("[acp-stored #m00003"), `${inlineKey}: must preserve CCR placeholder`);
+        assert.ok(outTool.text!.includes("[acp-pruned: aged image"), `${inlineKey}: must include aged-media stub`);
+        assert.ok(!outTool.text!.includes("RAW_UNARCHIVED_TOOL_PAYLOAD_SENTINEL_"), `${inlineKey}: must NEVER resurrect raw fr.response text`);
+        const wireJson = JSON.stringify(coreToGoogle(first.messages));
+        assert.ok(!wireJson.includes("RAW_UNARCHIVED_TOOL_PAYLOAD_SENTINEL_"), `${inlineKey}: wire output must NEVER contain resurrected raw text`);
+        assert.ok(!wireJson.includes(bigB64), `${inlineKey}: wire output must strip aged screenshot bytes`);
+
+        // Turn N+1 deterministic replay from raw client resend + CCR placeholder must stay byte-identical
+        const replay = applyBatchPrunePass(buildMsgs(), {
+            config: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: true,
+                keepRecentMediaTurns: 2,
+                preserveRecentMessages: 1,
+                minSavingsTokens: 100,
+            },
+            ledger: first.ledger,
+            foldJustCommitted: false,
+            nowMs: t0 + 1000,
+            refByRawId: { r_ccr_media: "m00003" },
+            recoverableRefs: new Set(["m00003"]),
+            countTokens,
+        });
+        assert.equal(replay.replayedCount, 1);
+        assert.equal(replay.messages[2]!.text, outTool.text, `${inlineKey}: replay must stay byte-identical`);
+        assert.equal(JSON.stringify(coreToGoogle(replay.messages)), wireJson, `${inlineKey}: replayed wire output must stay byte-identical`);
+    }
+});
+
+test("AC-H3: pendingFoldPrune is single-use and failed Round 2 cannot trigger phantom fold-piggyback on next turn", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: false },
+            batchPrune: {
+                enabled: true,
+                dedupReads: true,
+                purgeErrorInputs: false,
+                shedOldMedia: false,
+                preserveRecentMessages: 1,
+                // High minSavingsTokens + cooldown so ONLY fold-piggyback can commit this small dedup-read
+                minSavingsTokens: 50_000,
+                minCooldownTurns: 10,
+            },
+        }) as Config;
+        cfg.compress.minCompressRange = 50;
+        cfg.preserveRecentMessages = 2;
+        cfg.preserveRecentTokens = 200;
+
+        // Part A: verify applyRanges arms BOTH pendingFoldUsage and pendingFoldPrune, and prepareGoogle consumes pendingFoldPrune once.
+        const s1 = getSession("ac-h3-fold-prune-single-use");
+        const dupContent = "line of source code ".repeat(60); // ~1200 chars -> ~300 tok (< 50k minSavingsTokens)
+        const baseContents = [
+            { role: "user", parts: [{ text: "session opening goal" }] },
+            { role: "model", parts: [{ text: "opening reply" }] },
+            { role: "user", parts: [{ text: "early turn " + "detail ".repeat(240) }] },
+            { role: "model", parts: [{ text: "early reply " + "answer ".repeat(240) }] },
+            { role: "model", parts: [{ functionCall: { id: "c_r1", name: "read_file", args: { Path: "src/foo.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_r1", name: "read_file", response: { output: dupContent } } }] },
+            { role: "model", parts: [{ functionCall: { id: "c_r2", name: "read_file", args: { Path: "src/foo.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_r2", name: "read_file", response: { output: dupContent } } }] },
+            { role: "model", parts: [{ text: "middle reply" }] },
+            { role: "user", parts: [{ text: "latest" }] },
+        ];
+        const prepInit = await prepareGoogle(
+            { contents: structuredClone(baseContents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            s1,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        const bp0 = s1.metadata.batchPrune as { commits?: number };
+        assert.equal(bp0?.commits ?? 0, 0, "without fold, small dedup-read stays deferred");
+
+        // Commit a fold via applyRanges -> both pendingFoldUsage & pendingFoldPrune must be armed
+        const r0 = s1.state.messageRefs.byRaw[prepInit.processedMessages[2]!.id]!;
+        const r1 = s1.state.messageRefs.byRaw[prepInit.processedMessages[3]!.id]!;
+        const foldRes = applyRanges(
+            parseCompressInput({ content: [{ startId: r0, endId: r1, summary: "Early discussion summary covering initial setup details and baseline context.", topic: "Early" }] }),
+            { core, config: cfg, messages: prepInit.processedMessages, compressMessages: prepInit.originalMessages, session: s1, log: () => {} },
+        );
+        assert.equal(foldRes.outcome, "applied");
+        assert.equal(foldRes.blocksCreated, 1, `expected real fold block: ${foldRes.text}`);
+        assert.equal(s1.stats.pendingFoldUsage, true);
+        assert.equal(s1.stats.pendingFoldPrune, true);
+
+        // Next prepareGoogle consumes pendingFoldPrune ONCE and commits the pending dedup-read
+        await prepareGoogle(
+            { contents: structuredClone(baseContents) },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            s1,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assert.equal(s1.stats.pendingFoldPrune, false, "pendingFoldPrune must be cleared after single use");
+        assert.equal((s1.metadata.batchPrune as { commits?: number })?.commits, 1, "fold-piggyback committed once");
+
+        // Next turn WITHOUT a new fold (even if pendingFoldUsage is still true) must NOT fire phantom fold-piggyback
+        assert.equal(s1.stats.pendingFoldUsage, true, "simulating unsettled usage from failed Round 2");
+        const turn3Contents = [
+            ...structuredClone(baseContents),
+            { role: "model", parts: [{ functionCall: { id: "c_b1", name: "read_file", args: { Path: "src/bar.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_b1", name: "read_file", response: { output: dupContent } } }] },
+            { role: "model", parts: [{ functionCall: { id: "c_b2", name: "read_file", args: { Path: "src/bar.ts" } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_b2", name: "read_file", response: { output: dupContent } } }] },
+            { role: "user", parts: [{ text: "turn 3" }] },
+        ];
+        await prepareGoogle(
+            { contents: turn3Contents },
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            s1,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assert.equal((s1.metadata.batchPrune as { commits?: number })?.commits, 1, "stale pendingFoldUsage with pendingFoldPrune=false must NOT trigger phantom fold-piggyback");
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("AC-H3: internalRebuild suppresses batchPrune.turnCounter increment", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ccr: { enabled: false },
+            batchPrune: { enabled: true },
+        }) as Config;
+        const session = getSession("ac-h3-internal-rebuild-turn-counter");
+        const body = { contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+
+        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);
+        assert.equal((session.metadata.batchPrune as { turnCounter: number }).turnCounter, 1, "normal turn increments turnCounter to 1");
+
+        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq, undefined, true);
+        assert.equal((session.metadata.batchPrune as { turnCounter: number }).turnCounter, 1, "internalRebuild=true must NOT advance turnCounter");
+
+        await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 200_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);
+        assert.equal((session.metadata.batchPrune as { turnCounter: number }).turnCounter, 2, "next normal turn increments turnCounter to 2");
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("AC-H3: postRebuildAnchor sets currentTokensReflectsReplay=true without double-subtracting", async () => {
+    // Part A: unit proof on applyBatchPrunePass
+    const t0 = 1_700_000_000_000;
+    const bigTool = makeText("log", 28_000); // ~7000 tok
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleToolResult("r_already_pruned", "call_old", "read_file", makeText("old", 1000)),
+        makeGoogleAssistantCall("c_big", "call_big", "bash", { cmd: "run" }),
+        makeGoogleToolResult("r_big", "call_big", "bash", bigTool),
+        makeUserMsg("u2", "tail 1"),
+        makeUserMsg("u3", "tail 2"),
+    ];
+    const seededLedger = {
+        ...createBatchPruneLedger(),
+        turnCounter: 5,
+        committed: {
+            r_already_pruned: {
+                kind: "dedup-read" as const,
+                stubText: "[acp-pruned: superseded read]",
+                savedTokens: 15_000,
+                committedAtTurn: 1,
+            },
+        },
+    };
+    const commonOpts = {
+        config: {
+            enabled: true,
+            dedupReads: false,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            snipEnabled: true,
+            snipTriggerRatio: 0.8,
+            snipTargetRatio: 0.6,
+            snipKeepRecentMessages: 2,
+            snipMinToolTokens: 250,
+            minSavingsTokens: 1000,
+            minCooldownTurns: 0,
+        },
+        ledger: seededLedger,
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        refByRawId: { r_already_pruned: "m00002", r_big: "m00004" },
+        modelContextLimit: 100_000,
+        currentTokens: 82_000, // already post-replay (>= 80k trigger, but 82k - 15k = 67k < 80k if double-subtracted!)
+        cachedPrefixTokens: 82_000,
+        countTokens,
+    };
+
+    const doubleSub = applyBatchPrunePass(messages, { ...commonOpts, currentTokensReflectsReplay: false });
+    assert.equal(doubleSub.snipCommittedCount, 0, "currentTokensReflectsReplay=false deducts 15k replay savings to 67k (<80k)");
+
+    const accurate = applyBatchPrunePass(messages, { ...commonOpts, currentTokensReflectsReplay: true });
+    assert.equal(accurate.snipCommittedCount, 1, "currentTokensReflectsReplay=true must NOT double-subtract replay savings and triggers snip at 82k");
+
+    // Part B: prepareGoogle integration with postRebuildAnchor
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const ccrCfg = { enabled: true, minToolTokens: 50_000 };
+        const cfg = applyCompressSettings(defaultConfig(100_000), 100_000, {
+            ccr: ccrCfg,
+            batchPrune: {
+                enabled: true,
+                dedupReads: false,
+                purgeErrorInputs: false,
+                shedOldMedia: false,
+                snipEnabled: true,
+                snipTriggerRatio: 0.8,
+                snipTargetRatio: 0.6,
+                snipKeepRecentMessages: 2,
+                snipMinToolTokens: 250,
+                minSavingsTokens: 1000,
+                minCooldownTurns: 0,
+            },
+        }) as Config;
+        const session = getSession("ac-h3-post-rebuild-anchor");
+        storeEffectiveCcr(session, ccrCfg);
+        const body = {
+            contents: [
+                { role: "user", parts: [{ text: "start" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_old", name: "read_file", args: { Path: "a.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_old", name: "read_file", response: { output: "old read content ".repeat(100) } } }] },
+                { role: "model", parts: [{ functionCall: { id: "c_big", name: "bash", args: { cmd: "run" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_big", name: "bash", response: { output: bigTool } } }] },
+                { role: "model", parts: [{ text: "mid" }] },
+                { role: "user", parts: [{ text: "tail" }] },
+            ],
+        };
+        // Prime refs first, then seed a pre-existing committed prune entry (15k saved) + postRebuildAnchor (82k)
+        const prime = await prepareGoogle(structuredClone(body), baseOpts, core, applyCompressSettings(defaultConfig(100_000), 100_000, { ccr: ccrCfg }) as Config, prompts, {}, () => {}, session, false, 100_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);
+        const oldToolId = prime.processedMessages.find((m) => m.role === "tool" && m.toolName === "read_file")!.id;
+        session.metadata.batchPrune = {
+            ...createBatchPruneLedger(),
+            turnCounter: 5,
+            committed: {
+                [oldToolId]: {
+                    kind: "dedup-read",
+                    stubText: "[acp-pruned: superseded read]",
+                    savedTokens: 15_000,
+                    committedAtTurn: 1,
+                },
+            },
+        };
+        setPostRebuildAnchor(session, 82_000);
+
+        const prep = await prepareGoogle(structuredClone(body), baseOpts, core, cfg, prompts, {}, () => {}, session, false, 100_000, "gemini-4-argon-high", true, false, "http://127.0.0.1:9999", fakeReq);
+        const bpAfter = prep.session.metadata.batchPrune as { lastSnipTurn?: number; committed?: Record<string, { kind: string }> };
+        assert.ok(bpAfter.lastSnipTurn !== undefined, "postRebuildAnchor must set currentTokensReflectsReplay=true so emergency-snip fires at 82k without double-subtracting 15k");
+        assert.ok(Object.values(bpAfter.committed ?? {}).some((e) => e.kind === "emergency-snip"));
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("AC-H3: resetSessionCompression clears stale batchPrune ledger", () => {
+    const session = createSession("ac-h3-reset-clears-bp");
+    session.metadata.batchPrune = {
+        ...createBatchPruneLedger(),
+        turnCounter: 12,
+        commits: 3,
+        committed: {
+            old_msg: {
+                kind: "emergency-snip",
+                stubText: "[acp-stored #m00003]",
+                savedTokens: 4000,
+                committedAtTurn: 10,
+            },
+        },
+    };
+    session.stats.pendingFoldPrune = true;
+
+    resetSessionCompression(session);
+
+    assert.equal(session.metadata.batchPrune, undefined, "resetSessionCompression must delete stale batchPrune ledger");
+    assert.equal(session.stats.pendingFoldPrune, undefined, "resetSessionCompression must clear pendingFoldPrune");
 });

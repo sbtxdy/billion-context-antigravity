@@ -484,18 +484,24 @@ async function forwardCaptured(
     // wins, in-memory only) for the continuation leg to replay. countTokens
     // egress never mints continuation tokens and must not clobber the cache.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
-    const noteV1EgressInner = (innerJson: string): void => {
+    const noteV1EgressInner = (innerJson: string, updatedCoreMessages?: CoreMessage[]): void => {
         if (v1CountTokensEgress) return;
         const s = prepared;
         if (s === null) return;
         const t = s.session.transient ??= {};
         const prev = t.v1ContinuationReplay;
-        const hasMsgs = s.processedMessages.length > 0 || s.originalMessages.length > 0;
+        const nextProcessed =
+            updatedCoreMessages && updatedCoreMessages.length > 0
+                ? [...updatedCoreMessages]
+                : s.processedMessages.length > 0
+                    ? s.processedMessages
+                    : prev?.processedMessages;
+        const hasMsgs = (nextProcessed !== undefined && nextProcessed.length > 0) || s.originalMessages.length > 0;
         t.v1ContinuationReplay = {
             body: innerJson,
             at: Date.now(),
             compressInjected: hasMsgs ? s.compressInjected : (s.compressInjected || prev?.compressInjected || false),
-            processedMessages: s.processedMessages.length > 0 ? s.processedMessages : prev?.processedMessages,
+            processedMessages: nextProcessed,
             originalMessages: s.originalMessages.length > 0 ? s.originalMessages : prev?.originalMessages,
             judgeBaseline: s.judgeBaseline ?? prev?.judgeBaseline,
             google: s.google ?? prev?.google,
@@ -596,17 +602,17 @@ async function forwardCaptured(
     }
     if (res.destroyed || res.writableEnded) return;
     const wireTransform = (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active
-        ? (b: Record<string, unknown>): Record<string, unknown> => {
+        ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[]): Record<string, unknown> => {
             let out = b;
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
             if (v1Active) {
                 if (prepared?.continuationReplay) {
                     const stripped = stripV1ContinuationTokens(out, v1Meta);
-                    noteV1EgressInner(JSON.stringify(stripped.inner));
+                    noteV1EgressInner(JSON.stringify(stripped.inner), loopCoreMessages);
                     out = wrapV1Internal(stripped.inner, stripped.meta);
                 } else {
-                    noteV1EgressInner(JSON.stringify(out));
+                    noteV1EgressInner(JSON.stringify(out), loopCoreMessages);
                     out = wrapV1Internal(out, v1Meta);
                 }
             }
@@ -1649,7 +1655,18 @@ async function forwardCaptured(
         prepared !== null &&
         prepared.compressInjected &&
         prepared.processedMessages.length > 0;
+    const isCountTokensReq =
+        v1CountTokensEgress ||
+        (typeof req.url === "string" && googlePathKind(req.url.split("?", 2)[0] ?? "") === "count-tokens");
     if (!useRewriter || prepared === null) {
+        if (prepared !== null && !prepared.sidePassthrough && !isCountTokensReq) {
+            if (prepared.session.stats.pendingFoldUsage === true) {
+                prepared.session.stats.pendingFoldUsage = false;
+            }
+            if (prepared.session.stats.pendingFoldPrune === true) {
+                prepared.session.stats.pendingFoldPrune = false;
+            }
+        }
         if (prepared !== null && responseBody) {
             await pipeGoogleWithTagStrip(responseBody, res, prepared.stream, (msg) => log("info", `[${prepared.session.id}] ${msg}`));
         } else {
@@ -1703,6 +1720,7 @@ async function forwardCaptured(
             const adapter = pickAdapter(prepared.protocol, parsedReq, false, undefined, undefined, undefined, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, undefined, undefined, absorbActive);
             let foldCommittedInTurn = false;
             const foldSigBeforeTurn = compressFoldSignature(prepared.session.state);
+            const loopSanctionedRewriteIds = new Set<string>(prepared.sanctionedRewrittenIds ?? []);
             const refreshFolded = async (current: CoreMessage[], refreshOpts?: { foldCommitted?: boolean }): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
                     const absorbViewMode = prepared.pluginMode ? "drop-pair" : "inline-summary";
@@ -1767,7 +1785,11 @@ async function forwardCaptured(
                                           }
                                         : undefined,
                                 });
+                                prepared.session.stats.pendingFoldPrune = false;
                                 out = bpRes.messages;
+                                for (const id of Object.keys(bpRes.ledger.committed)) {
+                                    if (id.length > 0) loopSanctionedRewriteIds.add(id);
+                                }
                                 if (bpRes.committedNow > 0 || prepared.session.metadata.batchPrune !== undefined) {
                                     prepared.session.metadata.batchPrune = bpRes.ledger;
                                 }
@@ -1838,13 +1860,25 @@ async function forwardCaptured(
                     baseLoopMessages = replayLatchedNudgesToMessages(baseLoopMessages, initLatched).messages as BiliMessage[];
                 }
                 if (prepared.pendingNudgeLatch) {
-                    pendingInitNudgeTail = [{ id: "acp_latched_nudge_pending", role: "user", contentType: "text", text: prepared.pendingNudgeLatch.text }];
+                    const alreadyPresent = baseLoopMessages.some((m) => m.id === "acp_latched_nudge_pending");
+                    if (!alreadyPresent) {
+                        pendingInitNudgeTail = [{ id: "acp_latched_nudge_pending", role: "user", contentType: "text", text: prepared.pendingNudgeLatch.text }];
+                    }
                 }
             }
+            const missingTailMessages = (prepared.attachedTailMessages ?? []).filter(
+                (tm) => !baseLoopMessages.some((m) => m.id === tm.id),
+            );
             const loopMessages =
-                (prepared.attachedTailMessages && prepared.attachedTailMessages.length > 0) || pendingInitNudgeTail.length > 0
-                    ? [...baseLoopMessages, ...(prepared.attachedTailMessages ?? []), ...pendingInitNudgeTail]
+                missingTailMessages.length > 0 || pendingInitNudgeTail.length > 0
+                    ? [...baseLoopMessages, ...missingTailMessages, ...pendingInitNudgeTail]
                     : baseLoopMessages;
+            const sanctionedRewriteIds = (): ReadonlySet<string> | undefined => {
+                const fromMeta = activeSanctionedRewriteIds(prepared.session.metadata);
+                if (loopSanctionedRewriteIds.size === 0) return fromMeta;
+                if (!fromMeta || fromMeta.size === 0) return loopSanctionedRewriteIds;
+                return new Set([...fromMeta, ...loopSanctionedRewriteIds]);
+            };
             const onTurnCleanComplete = (): void => {
                 if (prepared.protocol !== "google") return;
                 const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
@@ -1865,7 +1899,7 @@ async function forwardCaptured(
             };
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, absorbViewMode, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
+                { core, config, messages: loopMessages, compressMessages: prepared.originalMessages, absorbViewMode, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol: false, debug: opts.debug, refreshFolded, sanctionedRewriteIds, onTurnCleanComplete, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, imageTokensFor: (body) => imageReserveFor(prepared.session, prepared.protocol, body, opts, loopBillingUpstream) },
                 parsedReq,
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
@@ -1908,6 +1942,9 @@ async function forwardCaptured(
         // this, a thrown arrayBuffer() leaks the timeout and skips markDirty(),
         // losing the persistence of any block this turn's compress created.
         try {
+            const foldNew = prepared.session.stats.pendingFoldUsage === true;
+            if (foldNew) prepared.session.stats.pendingFoldUsage = false;
+            if (prepared.session.stats.pendingFoldPrune === true) prepared.session.stats.pendingFoldPrune = false;
             // #3280: read responseBody, not upstream — in v1 mode the Round-1
             // unwrap above replaced responseBody with a TransformStream that
             // LOCKS upstream.body, so upstream.arrayBuffer() threw "Body is
@@ -1935,7 +1972,7 @@ async function forwardCaptured(
                     settleUsageReport(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
                     if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached);
                     const hitPct = reportedCached !== null && billed > 0 ? Math.round((100 * reportedCached) / billed) : undefined;
-                    loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
+                    loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${foldNew ? " fold=new" : ""}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
                 } else {
                     diagnoseSuccessWithoutUsage(prepared.session, "proxy-json");
                     releaseNudgeHold(prepared.session);

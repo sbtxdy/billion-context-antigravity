@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,6 +31,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession } from "../src/session.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { loadOptions } from "../src/config.ts";
+import { startServer } from "../src/server.ts";
 import { resolveBillingPrice, setBillingOverrides } from "../src/billing.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -552,4 +554,67 @@ test("#4899 v3 payback: a fold whose one-time cost outruns its avoidance reads N
     // v5: single-session fleet → fold count + rate triple both printable.
     assert.equal(ov.foldsTotal, 1);
     assert.deepEqual(ov.moneyRates, { w: 3.75, r: 0.3, q: 15 });
+});
+
+test("AC-H5: /__bili/pricing and /__bili/dashboard-health discover unpriced models beyond the 8 most recent sessions", async () => {
+    resetState();
+    const baseTs = Date.now();
+    // Seed 10 newest sessions with a priced model so they completely occupy overview.recent (cap 8)
+    for (let i = 0; i < 10; i++) {
+        const s = getSession(`recent-priced-${i}`, { protocol: "anthropic", upstreamOrigin: "http://api.somehost.com" });
+        s.metadata.lastModel = "claude-bill";
+        s.stats.requests = 3;
+        s.lastSeen = baseTs - i * 1_000;
+    }
+    // Seed 2 older sessions (positions 11 & 12, strictly beyond recent.slice(0, 8)) carrying unpriced models
+    const old1 = getSession("older-unpriced-11", { protocol: "google", upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com" });
+    old1.metadata.lastModel = "unpriced-deep-model-alpha";
+    old1.stats.requests = 3;
+    old1.lastSeen = baseTs - 20_000;
+
+    const old2 = getSession("older-unpriced-12", { protocol: "google", upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com" });
+    old2.metadata.lastModel = "unpriced-deep-model-beta";
+    old2.stats.requests = 3;
+    old2.lastSeen = baseTs - 30_000;
+
+    // Confirm overview.recent still enforces the 8-row UI contract and excludes the older models
+    const overview = await buildOverview();
+    assert.equal(overview.recent.length, 8, "overview.recent must keep its 8-row UI contract");
+    assert.equal(overview.recent.some((s) => s.model === "unpriced-deep-model-alpha" || s.model === "unpriced-deep-model-beta"), false);
+
+    // 1. /__bili/pricing must surface both older unpriced models
+    const { status, payload } = await getPricing();
+    assert.equal(status, 200);
+    const models = payload.models as Array<{ model: string; price: unknown; host?: string }>;
+    const alpha = models.find((m) => m.model === "unpriced-deep-model-alpha");
+    const beta = models.find((m) => m.model === "unpriced-deep-model-beta");
+    assert.ok(alpha, "/__bili/pricing must discover unpriced model in 11th session");
+    assert.equal(alpha!.price, null);
+    assert.equal(alpha!.host, "daily-cloudcode-pa.googleapis.com");
+    assert.ok(beta, "/__bili/pricing must discover unpriced model in 12th session");
+    assert.equal(beta!.price, null);
+
+    // 2. /__bili/dashboard-health must also report both older unpriced models
+    const srv = await startServer({
+        ...loadOptions({}),
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1:9",
+        debug: false,
+        passthrough: false,
+        logFile: "off",
+    });
+    try {
+        await once(srv, "listening");
+        const port = (srv.address() as { port: number }).port;
+        const resp = await fetch(`http://127.0.0.1:${port}/__bili/dashboard-health`);
+        assert.equal(resp.status, 200);
+        const health = await resp.json() as { pricing: { totalModels: number; unpricedCount: number; unpricedModels: string[] } };
+        assert.ok(health.pricing.unpricedModels.includes("unpriced-deep-model-alpha"), "dashboard-health must include 11th session unpriced model");
+        assert.ok(health.pricing.unpricedModels.includes("unpriced-deep-model-beta"), "dashboard-health must include 12th session unpriced model");
+        assert.ok(health.pricing.unpricedCount >= 2);
+        assert.ok(health.pricing.totalModels >= 3);
+    } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
 });

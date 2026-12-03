@@ -1349,7 +1349,9 @@ function scanBatchPruneCandidates(
                 continue;
             }
 
-            const stubs = mediaInfos.map((info) => buildAgedMediaStub(info.mimeType, info.bytes, ref));
+            const stubs = mediaInfos.map((info, idx) =>
+                buildAgedMediaStub(info.mimeType, info.bytes, idx > 0 ? `${ref}[-${idx}]` : ref),
+            );
             const stubText = stubs.join("\n");
             const mediaTokens = mediaInfos.reduce((sum, info) => sum + estimateImageTokens(info), 0);
             const stubTokens = countTokens(stubText);
@@ -1566,6 +1568,8 @@ function applyPurgeErrorInputEntry<T extends BiliMessage>(m: T, entry: Committed
 }
 
 function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): T {
+    const existingText = readMessageText(m);
+    const isCcrPlaceholder = isStoredPlaceholderText(existingText);
     const stubLines = stubText.split("\n");
     let stubCursor = 0;
     const nextStub = (): string => {
@@ -1606,7 +1610,13 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
                 if (removedStubs.length > 0) {
                     modifiedFunctionResponse = true;
                     const mergedStub = removedStubs.join("\n");
-                    const nextResp = attachMediaStubToFunctionResponse(fr.response, mergedStub);
+                    // When CCR has already replaced this tool response with a stored
+                    // placeholder, NEVER read raw `fr.response` (which still holds the
+                    // unarchived multi-KB payload) — keep the placeholder and append the
+                    // aged-media stub so raw text is never resurrected on egress or replay.
+                    const nextResp = isCcrPlaceholder
+                        ? { output: `${existingText}\n${mergedStub}` }
+                        : attachMediaStubToFunctionResponse(fr.response, mergedStub);
                     lastProjectedFrText = projectSingleResponseText(nextResp);
                     const nextFr: PlainRecord = { ...fr, response: nextResp };
                     if (keptParts.length > 0) {
@@ -1627,6 +1637,8 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
         let nextText: string;
         if (modifiedFunctionResponse && lastProjectedFrText !== undefined) {
             nextText = lastProjectedFrText;
+        } else if (isCcrPlaceholder) {
+            nextText = `${existingText}\n${stubText}`;
         } else {
             const visibleTexts = nextParts
                 .filter((p): p is GooglePart => isPlainRecord(p) && typeof p.text === "string" && p.thought !== true)
@@ -1641,8 +1653,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
         return copy;
     }
 
-    const existing = readMessageText(m);
-    const nextText = !existing || existing === "[image]" ? stubText : `${existing}\n${stubText}`;
+    const nextText = !existingText || existingText === "[image]" ? stubText : `${existingText}\n${stubText}`;
     const copy = withUpdatedText(m, nextText);
     delete copy.imagePart;
     delete copy.imageBase64;

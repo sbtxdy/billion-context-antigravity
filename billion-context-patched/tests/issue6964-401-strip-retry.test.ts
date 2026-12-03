@@ -241,4 +241,148 @@ test("AC-P1: failed-only id-less mutating compress call strips ephemeral noid_0 
     const leakedFr = sent.contents.flatMap((c) => c.parts).filter((p) => p.functionResponse !== undefined);
     assert.equal(leakedFc.length, 0, "failed id-less compress functionCall must be stripped from Round 2");
     assert.equal(leakedFr.length, 0, "failed id-less compress functionResponse must be stripped from Round 2");
+    assert.equal(sent.contents.at(-1)?.role, "user", "Round 2 recovery request must end with role=user, never role=model");
+});
+
+test("AC-H1: Google/Vertex Round 2 recovery never ends with role=model (failed compress, failed decompress, signed reasoning + failed compress)", async () => {
+    type SentBody = { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> };
+
+    async function runRecoveryCase(
+        id: string,
+        initialMessages: CoreMessage[],
+        round1Sse: string,
+    ): Promise<{ out: string; calls: number; sent: SentBody }> {
+        const round2Final = [
+            sse(candidateFrame([{ text: `recovered-${id}` }])),
+            sse(candidateFrame([], { finishReason: "STOP" })),
+        ].join("");
+        let n = 0;
+        const bodies: string[] = [];
+        const orig = globalThis.fetch;
+        globalThis.fetch = (async (_input: unknown, init?: { body?: unknown }) => {
+            n += 1;
+            if (typeof init?.body === "string") bodies.push(init.body);
+            return new Response(round2Final, { status: 200 });
+        }) as typeof fetch;
+        const chunks: Buffer[] = [];
+        const ctx = makeCtx(id);
+        ctx.messages = initialMessages;
+        (ctx as Record<string, unknown>).protocol = "google";
+        try {
+            for await (const c of runCompressLoop(
+                streamOf(round1Sse),
+                ctx,
+                GOOGLE_BODY,
+                { url: "http://mock", headers: {} },
+                createGoogleAdapter(GOOGLE_BODY, undefined, undefined, "gemini-3-pro-preview"),
+                buildCompressSystemPrompt(),
+            )) {
+                chunks.push(c);
+            }
+        } finally {
+            globalThis.fetch = orig;
+        }
+        assert.equal(n, 1, `${id}: expected exactly 1 Round 2 recovery request`);
+        const sent = JSON.parse(bodies[0]!) as SentBody;
+        return { out: Buffer.concat(chunks).toString("utf8"), calls: n, sent };
+    }
+
+    const assertStrictAlternatingUserEnd = (label: string, sent: SentBody): void => {
+        assert.ok(sent.contents.length > 0, `${label}: contents must be non-empty`);
+        assert.equal(
+            sent.contents.at(-1)?.role,
+            "user",
+            `${label}: Round 2 recovery must end with role=user, got ${sent.contents.at(-1)?.role}`,
+        );
+        for (let i = 1; i < sent.contents.length; i++) {
+            assert.notEqual(
+                sent.contents[i]!.role,
+                sent.contents[i - 1]!.role,
+                `${label}: adjacent roles must strictly alternate at index ${i} (${JSON.stringify(sent.contents.map((c) => c.role))})`,
+            );
+        }
+        const allParts = sent.contents.flatMap((c) => c.parts);
+        assert.equal(
+            allParts.filter((p) => p.functionCall !== undefined).length,
+            0,
+            `${label}: no orphaned functionCall may leak into Round 2`,
+        );
+        assert.equal(
+            allParts.filter((p) => p.functionResponse !== undefined).length,
+            0,
+            `${label}: no orphaned functionResponse may leak into Round 2`,
+        );
+    };
+
+    const userHistory: CoreMessage[] = [
+        { id: "h1_u1", role: "user", contentType: "text", text: "Please inspect the repo and continue." },
+    ];
+
+    // 1. Empty history + failed compress (explicit callId)
+    const emptyRes = await runRecoveryCase(
+        "ac-h1-empty-compress",
+        [],
+        [
+            sse(candidateFrame([
+                { functionCall: { id: "call_cmp_bad", name: "compress", args: { content: "m99990-m99999 invalid\nbad range" } }, thoughtSignature: "sig-h1-empty" },
+            ])),
+            sse(candidateFrame([], { finishReason: "STOP" })),
+        ].join(""),
+    );
+    assert.ok(emptyRes.out.includes("recovered-ac-h1-empty-compress"));
+    assertStrictAlternatingUserEnd("empty-history failed compress", emptyRes.sent);
+
+    // 2. Signed reasoning + failed compress with existing user history
+    const signedReasoningRes = await runRecoveryCase(
+        "ac-h1-signed-reasoning-compress",
+        userHistory,
+        [
+            sse(candidateFrame([
+                { thought: true, text: "thinking about compression range", thoughtSignature: "sig-h1-thought" },
+            ])),
+            sse(candidateFrame([
+                { functionCall: { name: "compress", args: { content: "m99990-m99999 invalid\nbad range" } }, thoughtSignature: "sig-h1-fc" },
+            ])),
+            sse(candidateFrame([], { finishReason: "STOP" })),
+        ].join(""),
+    );
+    assert.ok(signedReasoningRes.out.includes("recovered-ac-h1-signed-reasoning-compress"));
+    assertStrictAlternatingUserEnd("signed-reasoning failed compress", signedReasoningRes.sent);
+    assert.equal(signedReasoningRes.sent.contents.length, 3, "expected user -> model(thought+receipt) -> user(continuation)");
+    const modelParts = signedReasoningRes.sent.contents[1]!.parts;
+    assert.ok(
+        modelParts.some((p) => p.thought === true && p.thoughtSignature === "sig-h1-thought"),
+        "signed reasoning must stay intact on the model turn",
+    );
+    assert.equal(
+        signedReasoningRes.sent.contents[2]!.parts[0]?.text,
+        "Continue your task without retrying the failed compression.",
+    );
+
+    // 3. Failed decompress (missing blockId -> "[decompress FAILED: blockId is required]")
+    const failedDecompressRes = await runRecoveryCase(
+        "ac-h1-failed-decompress",
+        userHistory,
+        [
+            sse(candidateFrame([
+                { functionCall: { id: "call_dec_bad", name: "decompress", args: {} }, thoughtSignature: "sig-h1-dec" },
+            ])),
+            sse(candidateFrame([], { finishReason: "STOP" })),
+        ].join(""),
+    );
+    assert.ok(failedDecompressRes.out.includes("recovered-ac-h1-failed-decompress"));
+    assertStrictAlternatingUserEnd("failed decompress", failedDecompressRes.sent);
+
+    // 4. Protocol-level structural guard in createGoogleAdapter.buildRequest
+    const adapter = createGoogleAdapter(GOOGLE_BODY, undefined, undefined, "gemini-3-pro-preview");
+    const built = adapter.buildRequest(
+        [
+            { id: "g_u1", role: "user", contentType: "text", text: "hi" },
+            { id: "g_a1", role: "assistant", contentType: "text", text: "partial model turn" },
+        ],
+        "",
+        GOOGLE_BODY,
+    ) as SentBody;
+    assertStrictAlternatingUserEnd("adapter.buildRequest trailing-model guard", built);
+    assert.equal(built.contents.at(-1)?.parts[0]?.text, "Continue.");
 });

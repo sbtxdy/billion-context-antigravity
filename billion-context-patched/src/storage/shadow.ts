@@ -1115,9 +1115,9 @@ export class UnifiedShadow {
      *  message JSON in seq order — exactly what planIngest interned). */
     /** #3901/#3463: pass-through GC + restore (see UnifiedStore.gc). */
     /** #4175: online consistent snapshot (sqlite only — VACUUM INTO). */
-    backupInto(dstPath: string): number {
+    backupInto(dstPath: string, opts?: { verify?: boolean }): number {
         if (this.sync === null) throw new Error("backup is a sqlite-store operation (VACUUM INTO)");
-        return this.sync.backupInto(dstPath);
+        return this.sync.backupInto(dstPath, opts);
     }
 
     gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
@@ -1260,7 +1260,7 @@ export class UnifiedShadow {
         return this.sync.compactStorage(opts);
     }
 
-    async compactStorageAsync(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none" }): Promise<import("./store.ts").StorageCompactResult | null> {
+    async compactStorageAsync(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean }): Promise<import("./store.ts").StorageCompactResult | null> {
         if (this.sync === null) return null;
         return await this.sync.compactStorageAsync(opts);
     }

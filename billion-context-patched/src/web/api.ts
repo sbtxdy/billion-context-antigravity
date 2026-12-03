@@ -20,7 +20,9 @@ import {
 import { log } from "../logger.js";
 import { validateHttpProxy } from "../upstream-proxy.js";
 import { billingOverrides, parseBillingSettings, resolveBillingPrice, type BillingPrice } from "../billing.js";
-import { buildOverview } from "./sessions-data.js";
+import { listObservedSessionModels } from "./sessions-data.js";
+
+const RESTART_REQUIRED_CONFIG_KEYS = ["host", "port", "upstream", "logFile", "log", "sessionHeader", "mitm", "storage"] as const;
 
 type ConfigShape = Record<string, unknown> & {
     providers?: Record<string, unknown>;
@@ -118,7 +120,7 @@ export async function handleConfigGet(res: ServerResponse): Promise<void> {
 export async function handleConfigPut(
     req: IncomingMessage,
     res: ServerResponse,
-    onChanged?: () => void,
+    onChanged?: (meta?: { restartRequired?: boolean }) => void,
     biliPort: number = 8787,
 ): Promise<void> {
     const raw = await readJsonBody(req);
@@ -191,14 +193,18 @@ export async function handleConfigPut(
         // #3666: dsh.* settings were removed — whole-file saves preserve any
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
+        const prev = readConfig();
+        const restartRequired = RESTART_REQUIRED_CONFIG_KEYS.some(
+            (k) => JSON.stringify(prev[k]) !== JSON.stringify(next[k]),
+        );
         try {
             atomicWriteConfig(next);
-            onChanged?.();
+            onChanged?.({ restartRequired });
         } catch (error) {
             return sendError(res, 500, `failed to apply config: ${String(error)}`);
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, applied: ["config file"] }, null, 2));
+        res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true } : {}) }, null, 2));
         return;
     }
 
@@ -304,7 +310,7 @@ export async function handleConfigPut(
     }
     try {
         atomicWriteConfig(config);
-        onChanged?.();
+        onChanged?.({ restartRequired: false });
     } catch (error) {
         return sendError(res, 500, `failed to apply config: ${String(error)}`);
     }
@@ -329,10 +335,9 @@ function sendError(res: ServerResponse, status: number, message: string): void {
  *  models.dev registry snapshot. `price: null` means unpriced: the UI shows
  *  tokens only and offers manual entry, never fabricated dollars. */
 export async function handlePricingGet(res: ServerResponse): Promise<void> {
-    const recent = await buildOverview();
+    const observed = await listObservedSessionModels();
     const seen = new Map<string, string | undefined>();
-    for (const s of recent.recent) {
-        if (!s.model) continue;
+    for (const s of observed) {
         let host: string | undefined;
         if (s.upstreamOrigin) {
             try { host = new URL(s.upstreamOrigin).host; } catch { host = undefined; }

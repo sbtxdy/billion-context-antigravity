@@ -1327,6 +1327,23 @@ export async function buildOverview(): Promise<WebOverview> {
     };
 }
 
+/** Unique models observed across ALL non-empty sessions (live + disk/SQLite),
+ *  not truncated to overview.recent's 8-row UI window. Preserves newest-first
+ *  ordering and upgrades missing upstreamOrigin when an older row carries one. */
+export async function listObservedSessionModels(): Promise<Array<{ model: string; upstreamOrigin?: string }>> {
+    const all = (await mergedSummaries()).filter((s) => !isEmptyStub(s));
+    const seen = new Map<string, string | undefined>();
+    for (const s of all) {
+        if (!s.model) continue;
+        if (!seen.has(s.model) || (seen.get(s.model) === undefined && s.upstreamOrigin !== undefined)) {
+            seen.set(s.model, s.upstreamOrigin);
+        }
+    }
+    return [...seen.entries()].map(([model, upstreamOrigin]) => (
+        upstreamOrigin ? { model, upstreamOrigin } : { model }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Detail (lazy single-file load)
 // ---------------------------------------------------------------------------

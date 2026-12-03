@@ -552,6 +552,10 @@ export type Session = {
          *  lands — marks THE request whose prompt first materialized the fold
          *  (the one whose prefix-cache hit is expected to cliff). #695. */
         pendingFoldUsage?: boolean;
+        /** Single-use fold-piggyback signal for batchPrune — cleared on first
+         *  fold-boundary prune or Round 2 exit so a failed Round 2 cannot leave
+         *  a phantom fold-piggyback armed for a later un-folded turn. */
+        pendingFoldPrune?: boolean;
         /** Current effective in-context token count at last processTurn — for usage-grade sources this is the post-fold wire footprint (provenance in contextTokensSource), never the unfolded local history size and never cumulative billing (#2837). */
         contextTokens: number;
         /** #1839: provenance of contextTokens — "usage" = billing-grade
@@ -1865,6 +1869,8 @@ export function resetSessionCompression(session: Session): void {
     session.pendingRetrievals.length = 0;
     delete session.metadata.ccrUndelivered;
     delete session.metadata.ccrDropNotes;
+    delete session.metadata.batchPrune;
+    delete session.stats.pendingFoldPrune;
     session.ccrReconcilePending = false;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.

@@ -6,7 +6,9 @@ import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { assignRefs, createInitialState, emptyRefMap, type CoreMessage } from "acp-kernel";
+import { mergeCompress } from "../src/compress-settings.ts";
 import { auditCompressedBlock, formatAuditReceipt } from "../src/compress-audit.ts";
 import { clientFamilyOf } from "../src/client-ua-registry.ts";
 import { loadOptions } from "../src/config.ts";
@@ -412,4 +414,291 @@ test("AC-5 & AC-6: title cleaning, Antigravity UA detection, default upstream, h
         if (prevUp === undefined) delete process.env.ACP_UPSTREAM; else process.env.ACP_UPSTREAM = prevUp;
         rmrf(dir);
     }
+});
+
+test("AC-H5: dashboard Quick Config reads and writes all compress controls consistently under Antigravity provider override", async () => {
+    const html = renderPage("http://127.0.0.1:8787", "0.1.218");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch, "renderPage must include inline <script>");
+    const scriptCode = scriptMatch![1]!;
+
+    const AG_KEY = "https://daily-cloudcode-pa.googleapis.com";
+
+    async function runDashboardConfigVm(initialDoc: Record<string, unknown>) {
+        class MockEl {
+            private _id = "";
+            get id(): string { return this._id; }
+            set id(v: string) {
+                this._id = String(v);
+                if (this._id) byId.set(this._id, this);
+            }
+            tagName: string;
+            hidden = false;
+            disabled = false;
+            checked = false;
+            value = "";
+            type = "";
+            textContent = "";
+            innerHTML = "";
+            className = "";
+            style: Record<string, string> = {};
+            dataset: Record<string, string> = {};
+            children: MockEl[] = [];
+            listeners = new Map<string, Array<(ev: unknown) => void>>();
+            parentElement: MockEl | null = null;
+            classList = {
+                set: new Set<string>(),
+                add: (...cls: string[]) => cls.forEach((c) => this.classList.set.add(c)),
+                remove: (...cls: string[]) => cls.forEach((c) => this.classList.set.delete(c)),
+                toggle: (c: string, force?: boolean) => {
+                    if (force === undefined) {
+                        if (this.classList.set.has(c)) this.classList.set.delete(c);
+                        else this.classList.set.add(c);
+                    } else if (force) this.classList.set.add(c);
+                    else this.classList.set.delete(c);
+                },
+                contains: (c: string) => this.classList.set.has(c),
+            };
+            constructor(tag = "div") { this.tagName = tag.toUpperCase(); }
+            setAttribute(k: string, v: string) { if (k === "id") this.id = String(v); }
+            getAttribute() { return null; }
+            removeAttribute() {}
+            appendChild(child: MockEl) {
+                child.parentElement = this;
+                this.children.push(child);
+                if (child.id) byId.set(child.id, child);
+                return child;
+            }
+            get options(): MockEl[] { return this.children; }
+            get lastChild(): MockEl | null { return this.children[this.children.length - 1] ?? null; }
+            removeChild(child: MockEl | null) {
+                if (!child) return null;
+                const idx = this.children.indexOf(child);
+                if (idx >= 0) this.children.splice(idx, 1);
+                return child;
+            }
+            append(...nodes: Array<MockEl | string>) {
+                for (const n of nodes) {
+                    if (typeof n === "string") {
+                        const t = new MockEl("#text");
+                        t.textContent = n;
+                        this.appendChild(t);
+                    } else {
+                        this.appendChild(n);
+                    }
+                }
+            }
+            replaceChildren(...nodes: MockEl[]) {
+                this.children = [];
+                for (const n of nodes) this.appendChild(n);
+            }
+            addEventListener(type: string, fn: (ev: unknown) => void) {
+                const list = this.listeners.get(type) ?? [];
+                list.push(fn);
+                this.listeners.set(type, list);
+            }
+            dispatchEvent(ev: { type: string }) {
+                const eventObj = { target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...ev };
+                for (const fn of this.listeners.get(ev.type) ?? []) fn(eventObj);
+            }
+            querySelector(sel: string) { return sel.startsWith("#") ? byId.get(sel.slice(1)) ?? null : null; }
+            querySelectorAll(sel: string) {
+                if (sel.startsWith("#")) {
+                    const el = byId.get(sel.slice(1));
+                    return el ? [el] : [];
+                }
+                return [];
+            }
+            closest() { return null; }
+            focus() {}
+            blur() {}
+        }
+
+        const byId = new Map<string, MockEl>();
+        for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+            const el = new MockEl();
+            el.id = m[1]!;
+            byId.set(el.id, el);
+        }
+        const cfgPayload = {
+            path: "D:\\demo\\bili-antigravity.json",
+            raw: JSON.stringify(initialDoc, null, 2),
+            passthrough: { enabled: false, source: null },
+            compress: initialDoc.compress ?? null,
+            providers: initialDoc.providers ?? {},
+        };
+        const storage = new Map<string, string>();
+        const mockDoc = {
+            hidden: false,
+            documentElement: new MockEl("html"),
+            body: new MockEl("body"),
+            getElementById: (id: string) => byId.get(id) ?? null,
+            createElement: (tag: string) => new MockEl(tag),
+            createTextNode: (text: string) => { const e = new MockEl("#text"); e.textContent = text; return e; },
+            querySelector: (sel: string) => (sel.startsWith("#") ? byId.get(sel.slice(1)) ?? null : null),
+            querySelectorAll: () => [],
+            addEventListener: () => {},
+        };
+        const mockWin: Record<string, unknown> = {
+            document: mockDoc,
+            location: { hash: "#/config", href: "http://127.0.0.1:8787/#/config", origin: "http://127.0.0.1:8787", pathname: "/" },
+            navigator: { language: "zh-CN", clipboard: { writeText: async () => {} } },
+            localStorage: {
+                getItem: (k: string) => storage.get(k) ?? null,
+                setItem: (k: string, v: string) => { storage.set(k, String(v)); },
+                removeItem: (k: string) => { storage.delete(k); },
+            },
+            addEventListener: () => {},
+            history: { replaceState: () => {}, pushState: () => {} },
+            matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+            requestAnimationFrame: (fn: () => void) => { fn(); return 1; },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            fetch: async (url: string) => {
+                if (url.endsWith("/config")) {
+                    return { ok: true, status: 200, json: async () => cfgPayload, text: async () => JSON.stringify(cfgPayload) };
+                }
+                if (url.endsWith("/pricing")) {
+                    return { ok: true, status: 200, json: async () => ({ models: [] }), text: async () => '{"models":[]}' };
+                }
+                return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
+            },
+            URLSearchParams,
+            AbortController,
+            Event: class { type: string; constructor(t: string) { this.type = t; } },
+            console,
+            Date,
+            Math,
+            JSON,
+            Promise,
+            Set,
+            Map,
+            RegExp,
+            Error,
+            Object,
+            Array,
+            Number,
+            String,
+            Boolean,
+            encodeURIComponent,
+            decodeURIComponent,
+        };
+        mockWin.window = mockWin;
+        mockWin.self = mockWin;
+        mockWin.globalThis = mockWin;
+
+        vm.runInNewContext(scriptCode, mockWin, { timeout: 5000 });
+        for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+        return byId;
+    }
+
+    // Part A: Antigravity provider present -> read agCp ?? cp, write into agCp consistently with mergeCompress
+    const agDoc = {
+        compress: {
+            absorb: { enabled: true, mediaOnly: true },
+            requireNudge: true,
+            requireRecommendation: false,
+            messageTimestamps: true,
+            preserveRecentMessages: 4,
+            minSummaryLength: 80,
+            protectedTools: ["top_tool"],
+            neverPreserveRecentTools: ["read"],
+            nudgeGrowthTokens: 60000,
+            promptPack: "lean",
+        },
+        providers: {
+            [AG_KEY]: {
+                compress: {
+                    absorb: { enabled: false },
+                    requireRecommendation: true,
+                    messageTimestamps: false,
+                    preserveRecentMessages: 6,
+                    minSummaryLength: 120,
+                    protectedTools: ["ag_tool_1", "ag_tool_2"],
+                    neverPreserveRecentTools: ["search_context"],
+                    nudgeGrowthTokens: 180000,
+                    tierNudgeTokens: { t1: 220000 },
+                },
+            },
+        },
+    };
+    const byId = await runDashboardConfigVm(agDoc);
+    assert.equal(byId.get("quick-ag-scope")!.hidden, false, "Antigravity scope notice must be shown");
+    assert.equal(byId.get("quick-absorb")!.checked, false, "provider absorb.enabled=false overrides top-level true");
+    assert.equal(byId.get("quick-require-nudge")!.checked, true, "inherits top-level requireNudge=true when provider omits it");
+    assert.equal(byId.get("quick-require-rec")!.checked, true, "reads provider requireRecommendation=true");
+    assert.equal(byId.get("quick-message-ts")!.checked, false, "reads provider messageTimestamps=false");
+    assert.equal(byId.get("quick-pack")!.value, "lean", "inherits top-level promptPack when provider omits it");
+    assert.equal(byId.get("quick-prm")!.value, "6");
+    assert.equal(byId.get("quick-sumfloor")!.value, "120");
+    assert.equal(byId.get("quick-ptools")!.value, "ag_tool_1, ag_tool_2");
+    assert.equal(byId.get("quick-never")!.value, "search_context");
+    assert.equal(byId.get("quick-nudge")!.value, "180000");
+    assert.equal(byId.get("quick-tiers-t1")!.value, "220000");
+
+    // Mutate all compress.* controls and verify writes land on providers[AG].compress and match runtime mergeCompress
+    byId.get("quick-absorb")!.checked = true;
+    byId.get("quick-absorb")!.dispatchEvent({ type: "change" });
+    byId.get("quick-require-nudge")!.checked = false;
+    byId.get("quick-require-nudge")!.dispatchEvent({ type: "change" });
+    byId.get("quick-require-rec")!.checked = false;
+    byId.get("quick-require-rec")!.dispatchEvent({ type: "change" });
+    byId.get("quick-message-ts")!.checked = true;
+    byId.get("quick-message-ts")!.dispatchEvent({ type: "change" });
+    byId.get("quick-pack")!.value = "default";
+    byId.get("quick-pack")!.dispatchEvent({ type: "change" });
+    byId.get("quick-prm")!.value = "8";
+    byId.get("quick-prm")!.dispatchEvent({ type: "change" });
+    byId.get("quick-sumfloor")!.value = "95";
+    byId.get("quick-sumfloor")!.dispatchEvent({ type: "change" });
+    byId.get("quick-ptools")!.value = "read_file, edit_file";
+    byId.get("quick-ptools")!.dispatchEvent({ type: "change" });
+    byId.get("quick-never")!.value = "bash, grep";
+    byId.get("quick-never")!.dispatchEvent({ type: "change" });
+    byId.get("quick-degen-max")!.value = "3";
+    byId.get("quick-degen-max")!.dispatchEvent({ type: "change" });
+
+    const edited = JSON.parse(byId.get("cfg-file-edit")!.value) as {
+        compress: Record<string, unknown>;
+        providers: Record<string, { compress: Record<string, unknown> }>;
+    };
+    const agAfter = edited.providers[AG_KEY]!.compress;
+    assert.equal((agAfter.absorb as { enabled?: boolean })?.enabled, true);
+    assert.equal(agAfter.requireNudge, false, "unchecking requireNudge with top-level=true must write explicit provider false");
+    assert.equal(agAfter.promptPack, "default", "switching pack to default with top-level=lean must write explicit provider default");
+    assert.equal(agAfter.preserveRecentMessages, 8);
+    assert.equal(agAfter.minSummaryLength, 95);
+    assert.deepEqual(agAfter.protectedTools, ["read_file", "edit_file"]);
+    assert.deepEqual(agAfter.neverPreserveRecentTools, ["bash", "grep"]);
+    assert.equal((agAfter.degenerateRetry as { maxAttempts?: number })?.maxAttempts, 3);
+    // Top-level compress stays intact for other routes
+    assert.equal(edited.compress.preserveRecentMessages, 4);
+    assert.deepEqual(edited.compress.protectedTools, ["top_tool"]);
+
+    // Runtime mergeCompress agrees 100% with the UI state
+    const merged = mergeCompress(edited.compress as never, agAfter as never);
+    assert.equal(merged.absorb?.enabled, true);
+    assert.equal(merged.absorb?.mediaOnly, true);
+    assert.equal(merged.requireNudge, false);
+    assert.equal(merged.requireRecommendation, false);
+    assert.equal(merged.messageTimestamps, true);
+    assert.equal(merged.promptPack, "default");
+    assert.equal(merged.preserveRecentMessages, 8);
+    assert.equal(merged.minSummaryLength, 95);
+    assert.deepEqual(merged.protectedTools, ["read_file", "edit_file"]);
+    assert.deepEqual(merged.neverPreserveRecentTools, ["bash", "grep"]);
+    assert.equal(merged.degenerateRetry?.maxAttempts, 3);
+
+    // Part B: No Antigravity provider -> writes go cleanly to top-level compress
+    const plainById = await runDashboardConfigVm({ compress: {} });
+    assert.equal(plainById.get("quick-ag-scope")!.hidden, true);
+    plainById.get("quick-require-nudge")!.checked = true;
+    plainById.get("quick-require-nudge")!.dispatchEvent({ type: "change" });
+    plainById.get("quick-prm")!.value = "5";
+    plainById.get("quick-prm")!.dispatchEvent({ type: "change" });
+    const plainEdited = JSON.parse(plainById.get("cfg-file-edit")!.value) as { compress?: Record<string, unknown> };
+    assert.equal(plainEdited.compress?.requireNudge, true);
+    assert.equal(plainEdited.compress?.preserveRecentMessages, 5);
 });

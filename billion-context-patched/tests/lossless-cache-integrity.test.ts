@@ -32,6 +32,7 @@ import {
 import {
     activeSanctionedRewriteIds,
     judgeInboundOutbound,
+    maybeJudgeContinuity,
     _setInvariantJudgeForTest,
     type JudgeVerdict,
 } from "../src/invariant-judge.ts";
@@ -120,7 +121,7 @@ function v1SystemInstruction(convId: string): Record<string, unknown> {
     };
 }
 
-async function startV1Proxy(upstreamPort: number, compressSettings: CompressSettings): Promise<http.Server> {
+async function startV1Proxy(upstreamPort: number, compressSettings: CompressSettings & { injectTool?: boolean; injectNudge?: boolean }): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const kernelConfig = applyCompressSettings(defaultConfig(1_000_000), 1_000_000, compressSettings);
@@ -1122,4 +1123,312 @@ test("P0 #2 & P1 #5/#7: deferredProxy retry/drop observability, pre-upgrade batc
     });
     assert.equal(tinyRes.snipCommittedCount, 0, "even when reachesTarget is true, tiny snip <5% of hot prefix must be refused");
     assert.equal(tinyRes.gateReason, "below-min-savings");
+});
+
+// ---------------------------------------------------------------------------
+// AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prune
+//        rewrites positioned BEFORE the fold summary anchor (no false I2)
+// ---------------------------------------------------------------------------
+test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prune rewrites before summary anchor", async () => {
+    const convId = "55555555-6666-4777-8888-999999999995";
+    const upstreamBodies: Record<string, unknown>[] = [];
+    const judgeVerdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, (v) => judgeVerdicts.push(v));
+
+    let callNum = 0;
+    const fileContentV1 = makeText("pre-anchor-dup-v1", 12_000);
+    const fileContentV2 = makeText("pre-anchor-dup-v2", 12_000);
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            upstreamBodies.push(parsed);
+            callNum += 1;
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (callNum === 1) {
+                // Fold m00006-m00009 (located AFTER duplicate read_file calls r1/r2 at m00002-m00005),
+                // so refreshFolded piggyback dedup-read rewrites m00003 STRICTLY BEFORE sumIdx!
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "call_cmp_h1",
+                                    name: "compress",
+                                    args: {
+                                        content: "m00006–m00009 Mid analysis\nMid-session analysis reviewed src/app.ts findings across two follow-up exchanges before recent work.",
+                                    },
+                                },
+                                thoughtSignature: "sig_cmp_h1",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 18_000, cachedContentTokenCount: 16_000, candidatesTokenCount: 40, totalTokenCount: 18_040 },
+                })));
+            } else {
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "Compressed with pre-anchor dedup clean." }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 12_000, cachedContentTokenCount: 4_000, candidatesTokenCount: 20, totalTokenCount: 12_020 },
+                })));
+            }
+            res.end();
+        });
+    });
+
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    const upPort = (upstream.address() as { port: number }).port;
+    const proxy = await startV1Proxy(upPort, {
+        batchPrune: {
+            enabled: true,
+            dedupReads: true,
+            minCooldownTurns: 20,
+            minSavingsTokens: 50_000, // defer on Round 1, commit via fold-piggyback in refreshFolded
+            preserveRecentMessages: 2,
+            snipEnabled: false,
+            idleColdMinutes: 0,
+        },
+        ccr: { enabled: false },
+    });
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+        const payload = {
+            project: "aicode-consumers",
+            requestId: `agent/${convId}`,
+            model: MODEL,
+            userAgent: "antigravity",
+            requestType: "agent",
+            request: {
+                contents: [
+                    { role: "user", parts: [{ text: "inspect src/app.ts twice first" }] },
+                    { role: "model", parts: [{ functionCall: { id: "r1", name: "read_file", args: { Path: "src/app.ts" } } }] },
+                    { role: "user", parts: [{ functionResponse: { id: "r1", name: "read_file", response: { output: fileContentV1 } } }] },
+                    { role: "model", parts: [{ functionCall: { id: "r2", name: "read_file", args: { Path: "src/app.ts" } } }] },
+                    { role: "user", parts: [{ functionResponse: { id: "r2", name: "read_file", response: { output: fileContentV2 } } }] },
+                    { role: "model", parts: [{ text: makeText("mid-analysis-1", 2000) }] },
+                    { role: "user", parts: [{ text: makeText("mid-question-2", 2000) }] },
+                    { role: "model", parts: [{ text: makeText("mid-analysis-2", 2000) }] },
+                    { role: "user", parts: [{ text: makeText("mid-question-3", 2000) }] },
+                    { role: "model", parts: [{ text: makeText("recent-tail-a", 12_000) }] },
+                    { role: "user", parts: [{ text: makeText("recent-tail-q", 12_000) }] },
+                ],
+                systemInstruction: v1SystemInstruction(convId),
+                tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+                generationConfig: { maxOutputTokens: 4096 },
+                sessionId: -3750763034362895579,
+            },
+        };
+
+        const resp = await postV1(proxyPort, upPort, payload);
+        assert.equal(resp.status, 200);
+        assert.equal(upstreamBodies.length, 2, "must execute Round 1 + Round 2 after compress");
+
+        const r1Inner = upstreamBodies[0]!.request as Record<string, unknown>;
+        const r2Inner = upstreamBodies[1]!.request as Record<string, unknown>;
+        const r1Json = JSON.stringify(r1Inner.contents);
+        const r2Json = JSON.stringify(r2Inner.contents);
+
+        assert.equal(r1Json.includes("[acp-pruned: superseded read"), false, "Round 1 must defer dedup-read");
+        const prunedIdx = r2Json.indexOf("[acp-pruned: superseded read");
+        const summaryIdx = r2Json.indexOf("[Compressed conversation section]");
+        assert.ok(prunedIdx >= 0, "Round 2 must commit dedup-read via fold-piggyback");
+        assert.ok(summaryIdx > prunedIdx, "dedup-read rewrite must occur BEFORE the fold summary anchor (sumIdx)");
+
+        const loopVerdicts = judgeVerdicts.filter((v) => v.lane === "loop");
+        assert.equal(loopVerdicts.length, 1, "Round 2 must execute loop continuity judge");
+        assert.equal(loopVerdicts[0]!.folded, true, "Round 2 continuity judge must run in folded (I2) regime");
+        assert.equal(
+            loopVerdicts[0]!.ok,
+            true,
+            `Round 2 continuity judge must exempt sanctioned batch-prune rewrite before sumIdx, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
+        );
+        for (const v of judgeVerdicts) {
+            assert.equal(v.ok, true, `unexpected invariant-judge violation: ${JSON.stringify(v.violations)}`);
+        }
+
+        // Negative control: omitting sanctionedRewrittenIds on the exact same Round 1 -> Round 2 pair must fail I2!
+        const negVerdicts: JudgeVerdict[] = [];
+        _setInvariantJudgeForTest(true, (v) => negVerdicts.push(v));
+        maybeJudgeContinuity(JSON.stringify(r1Inner), JSON.stringify(r2Inner), "google", "neg-unsanctioned");
+        assert.equal(negVerdicts.length, 1);
+        assert.equal(negVerdicts[0]!.ok, false, "without sanctionedRewrittenIds, pre-anchor rewrite must still trip I2");
+        assert.ok(negVerdicts[0]!.violations.some((v) => v.kind === "mid-history-rewrite"));
+    } finally {
+        _setInvariantJudgeForTest(false);
+        await closeServer(proxy);
+        await closeServer(upstream);
+        dropSessionForGc(convId);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// AC-H3 (relay/loop): stale pendingFoldUsage / pendingFoldPrune cleanup across
+//        Round 2 failure, non-streaming, and !useRewriter bypass (countTokens intact)
+// ---------------------------------------------------------------------------
+test("AC-H3 (relay/loop): Round 2 upstream error, non-streaming, and non-rewriter bypass clear stale pendingFold flags while countTokens preserves them", async () => {
+    const convId = "66666666-7777-4888-8999-aaaaaaaaaaa6";
+    let mode: "fail-r2" | "non-stream" | "bypass" = "fail-r2";
+    let callNum = 0;
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const url = req.url ?? "";
+            if (url.includes(":countTokens")) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(envelope({ totalTokens: 123 })));
+                return;
+            }
+            callNum += 1;
+            if (mode === "fail-r2") {
+                if (callNum === 1) {
+                    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+                    res.write(sse(envelope({
+                        candidates: [{
+                            index: 0,
+                            content: {
+                                role: "model",
+                                parts: [{
+                                    functionCall: {
+                                        id: "call_cmp_failr2",
+                                        name: "compress",
+                                        args: {
+                                            content: "m00001–m00004 Early\nSummary of the early discussion turns prior to recent work.",
+                                        },
+                                    },
+                                    thoughtSignature: "sig_failr2",
+                                }],
+                            },
+                            finishReason: "STOP",
+                        }],
+                        usageMetadata: { promptTokenCount: 8000, candidatesTokenCount: 30, totalTokenCount: 8030 },
+                    })));
+                    res.end();
+                    return;
+                }
+                // Round 2 fails immediately with 403 (no backoff retries, no recordUsage!)
+                res.writeHead(403, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: { code: 403, message: "PERMISSION_DENIED" } }));
+                return;
+            }
+            if (mode === "non-stream") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "non-stream plain reply" }] },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 2000, candidatesTokenCount: 15, totalTokenCount: 4015 },
+                })));
+                return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            res.write(sse(envelope({
+                candidates: [{
+                    index: 0,
+                    content: { role: "model", parts: [{ text: "bypass plain reply" }] },
+                    finishReason: "STOP",
+                }],
+            })));
+            res.end();
+        });
+    });
+
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+    const upPort = (upstream.address() as { port: number }).port;
+    const proxy = await startV1Proxy(upPort, {
+        preserveRecentMessages: 2,
+        preserveRecentTokens: 200,
+        batchPrune: { enabled: true, dedupReads: true, snipEnabled: false, idleColdMinutes: 0 },
+        ccr: { enabled: false },
+    });
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const proxyNoInject = await startV1Proxy(upPort, {
+        injectTool: false,
+        ccr: { enabled: false },
+    });
+    const proxyNoInjectPort = (proxyNoInject.address() as { port: number }).port;
+
+    const mkPayload = (id: string) => ({
+        project: "aicode-consumers",
+        requestId: `agent/${id}`,
+        model: MODEL,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request: {
+            contents: [
+                { role: "user", parts: [{ text: makeText("f-q1", 2000) }] },
+                { role: "model", parts: [{ text: makeText("f-a1", 2000) }] },
+                { role: "user", parts: [{ text: makeText("f-q2", 2000) }] },
+                { role: "model", parts: [{ text: makeText("f-a2", 2000) }] },
+                { role: "user", parts: [{ text: makeText("f-recent-q", 1200) }] },
+                { role: "model", parts: [{ text: makeText("f-recent-a", 1200) }] },
+                { role: "user", parts: [{ text: makeText("f-latest", 1200) }] },
+            ],
+            systemInstruction: v1SystemInstruction(id),
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+            generationConfig: { maxOutputTokens: 4096 },
+            sessionId: -3750763034362895579,
+        },
+    });
+
+    try {
+        // 1. Round 1 compress -> Round 2 fails with 403 -> pendingFoldUsage & pendingFoldPrune must be cleared!
+        const r1 = await postV1(proxyPort, upPort, mkPayload(convId));
+        assert.equal(r1.status, 200);
+        const sess = peekSession(convId);
+        assert.ok(sess, "session must exist");
+        assert.equal(sess.state.blocks.some((b) => b.active), true, "compress must have committed in Round 1");
+        assert.equal(sess.stats.pendingFoldUsage, false, "Round 2 error must clear pendingFoldUsage");
+        assert.notEqual(sess.stats.pendingFoldPrune, true, "Round 2 error must clear pendingFoldPrune");
+
+        // 2. countTokens side request must NOT clear legitimate pending fold flags
+        sess.stats.pendingFoldUsage = true;
+        sess.stats.pendingFoldPrune = true;
+        const ctRes = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upPort}/v1internal:countTokens`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(mkPayload(convId)),
+        });
+        assert.equal(ctRes.status, 200);
+        assert.equal(sess.stats.pendingFoldUsage, true, "countTokens must preserve pendingFoldUsage");
+        assert.equal(sess.stats.pendingFoldPrune, true, "countTokens must preserve pendingFoldPrune");
+
+        // 3. Non-streaming :generateContent must clear stale pendingFoldUsage & pendingFoldPrune
+        mode = "non-stream";
+        const nsRes = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upPort}/v1internal:generateContent`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(mkPayload(convId)),
+        });
+        assert.equal(nsRes.status, 200);
+        assert.equal(sess.stats.pendingFoldUsage, false, "non-streaming path must clear stale pendingFoldUsage");
+        assert.equal(sess.stats.pendingFoldPrune, false, "non-streaming path must clear stale pendingFoldPrune");
+
+        // 4. !useRewriter bypass (injectTool: false) must clear stale pendingFoldUsage & pendingFoldPrune
+        mode = "bypass";
+        sess.stats.pendingFoldUsage = true;
+        sess.stats.pendingFoldPrune = true;
+        const bpRes = await postV1(proxyNoInjectPort, upPort, mkPayload(convId));
+        assert.equal(bpRes.status, 200);
+        assert.equal(sess.stats.pendingFoldUsage, false, "!useRewriter bypass must clear stale pendingFoldUsage");
+        assert.equal(sess.stats.pendingFoldPrune, false, "!useRewriter bypass must clear stale pendingFoldPrune");
+    } finally {
+        await closeServer(proxy);
+        await closeServer(proxyNoInject);
+        await closeServer(upstream);
+        dropSessionForGc(convId);
+    }
 });

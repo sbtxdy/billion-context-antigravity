@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
-import { ABSORB_PROMPT_MARKER, renderNudgeText, viableRanges } from "acp-kernel";
+import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
@@ -34,6 +34,7 @@ import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
+import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger } from "../batch-prune.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead } from "./budget.js";
@@ -41,6 +42,74 @@ import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { findGoogleNudgeAnchorId, hasLatchedNudgeAt, pruneLatchedNudges, readLatchedNudges, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
+
+function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
+    if (!Array.isArray(msg.rawGoogleParts)) return false;
+    for (const part of msg.rawGoogleParts) {
+        if (!part || typeof part !== "object" || Array.isArray(part)) continue;
+        const fr = (part as Record<string, unknown>).functionResponse;
+        if (!fr || typeof fr !== "object" || Array.isArray(fr)) continue;
+        const frParts = (fr as Record<string, unknown>).parts;
+        if (!Array.isArray(frParts)) continue;
+        for (const sub of frParts) {
+            if (sub && typeof sub === "object" && !Array.isArray(sub) && typeof (sub as Record<string, unknown>).text === "string") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function sanitizeGooglePartsForCcrSync(
+    rawParts: unknown[] | undefined,
+    responseOutput: string,
+): { parts: unknown[]; changed: boolean } {
+    if (!Array.isArray(rawParts)) return { parts: [], changed: false };
+    let changed = false;
+    const out = rawParts.map((part) => {
+        if (!part || typeof part !== "object" || Array.isArray(part)) return part;
+        const rec = part as Record<string, unknown>;
+        const fr = rec.functionResponse;
+        if (!fr || typeof fr !== "object" || Array.isArray(fr)) return part;
+        const frRec = fr as Record<string, unknown>;
+        const prevResp = frRec.response;
+        let frChanged = false;
+        let nextResp: unknown = prevResp;
+        if (
+            !prevResp ||
+            typeof prevResp !== "object" ||
+            Array.isArray(prevResp) ||
+            Object.keys(prevResp as Record<string, unknown>).length !== 1 ||
+            (prevResp as Record<string, unknown>).output !== responseOutput
+        ) {
+            nextResp = { output: responseOutput };
+            frChanged = true;
+        }
+        let nextFrParts: unknown = frRec.parts;
+        if (Array.isArray(frRec.parts)) {
+            let partsChanged = false;
+            const mappedParts = frRec.parts.map((sub) => {
+                if (!sub || typeof sub !== "object" || Array.isArray(sub)) return sub;
+                const subRec = sub as Record<string, unknown>;
+                if (typeof subRec.text !== "string") return sub;
+                const red = redactSecretsInText(subRec.text);
+                if (!red.changed) return sub;
+                partsChanged = true;
+                return { ...subRec, text: red.text };
+            });
+            if (partsChanged) {
+                nextFrParts = mappedParts;
+                frChanged = true;
+            }
+        }
+        if (!frChanged) return part;
+        changed = true;
+        const nextFr: Record<string, unknown> = { ...frRec, response: nextResp };
+        if (nextFrParts !== undefined) nextFr.parts = nextFrParts;
+        return { ...rec, functionResponse: nextFr };
+    });
+    return { parts: out, changed };
+}
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -87,6 +156,7 @@ export async function prepareGoogle(
     upstreamOrigin: string,
     req: http.IncomingMessage,
     decide?: DecideConfig,
+    internalRebuild?: boolean,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -199,13 +269,14 @@ export async function prepareGoogle(
         // (#651 keeps reasoning-drop off this wire — Gemini validates
         // thoughtSignature — so only tokenCount + processTurn consume the
         // render view, unlike the openai/responses lanes' third consumer.)
+        const rawInboundMessages = msgs;
         let renderMsgs = msgs;
         judgeBaseline = undefined;
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const inboundImageTokens = imageReserveFor(session, "google", parsed, opts, upstreamOrigin);
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
+        const { tokens: tokenCount, source: tokenCountSource, postRebuildAnchor } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = config.absorb;
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
@@ -250,6 +321,44 @@ export async function prepareGoogle(
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
             ? coveredRealHistoryIds(session.state.blocks)
             : null;
+        // Live-zone deterministic tool-output cleaning & secret redaction runs
+        // BEFORE core.processTurn so CCR arrival archival, structured previews,
+        // preflight summarization, and fold-time storeCoveredOriginals all consume
+        // already-redacted bytes while rawInboundMessages remains the judgeBaseline.
+        const resolvedCfg = config as ResolvedKernelConfig;
+        const newlyCleanedIds = new Set<string>();
+        if (!isTitleGen && resolvedCfg.ingestClean?.enabled === true) {
+            const prevLedger = normalizeIngestCleanLedger(session.metadata.ingestClean);
+            const prevSeenCount = prevLedger.seenIds.length;
+            const prevCleanedKeys = new Set(Object.keys(prevLedger.cleanedById));
+            const cleanRes = applyLiveZoneIngestClean(renderMsgs as BiliMessage[], {
+                config: resolvedCfg.ingestClean,
+                ledger: prevLedger,
+                alreadySentIds: knownRefsBefore,
+            });
+            renderMsgs = cleanRes.messages;
+            msgs = cleanRes.messages;
+            originalMessages = cleanRes.messages;
+            if (cleanRes.cleanedCount > 0 || cleanRes.replayedCount > 0) {
+                judgeBaseline = rawInboundMessages;
+            }
+            for (const id of Object.keys(cleanRes.ledger.cleanedById)) {
+                sanctionedRewrittenIds.push(id);
+                if (!prevCleanedKeys.has(id)) newlyCleanedIds.add(id);
+            }
+            session.metadata.ingestClean = cleanRes.ledger;
+            if (
+                cleanRes.cleanedCount > 0 ||
+                cleanRes.ledger.seenIds.length !== prevSeenCount ||
+                Object.keys(cleanRes.ledger.cleanedById).length !== prevCleanedKeys.size
+            ) {
+                markDirty(session);
+            }
+            if (cleanRes.cleanedCount > 0) {
+                const redactNote = (cleanRes.redactedCount ?? 0) > 0 ? `, redacted ${cleanRes.redactedCount} secret(s)` : "";
+                log("info", `[${sessionId}] [ingest-clean] cleaned ${cleanRes.cleanedCount} live tool result(s), saved ${cleanRes.savedChars} chars${redactNote} (replayed ${cleanRes.replayedCount})`);
+            }
+        }
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -267,6 +376,75 @@ export async function prepareGoogle(
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
+        // Avoid session.metadata bloat: once CCR has archived a newly cleaned
+        // tool result into contentStore, drop its large body from cleanedById
+        // (keeping it in seenIds) while retaining non-CCR cleaned items (e.g.
+        // short read_file/.env) and items carrying cleaned fr.parts[].text for
+        // deterministic Turn 2+ replay and fold archival.
+        if (newlyCleanedIds.size > 0 && session.metadata.ingestClean) {
+            const ledger = normalizeIngestCleanLedger(session.metadata.ingestClean);
+            let prunedCcrDupes = 0;
+            for (const m of turn.messages) {
+                if (
+                    newlyCleanedIds.has(m.id) &&
+                    typeof m.text === "string" &&
+                    isStoredPlaceholderText(m.text) &&
+                    !hasGoogleFunctionResponseTextParts(m as BiliMessage) &&
+                    Object.prototype.hasOwnProperty.call(ledger.cleanedById, m.id)
+                ) {
+                    delete ledger.cleanedById[m.id];
+                    prunedCcrDupes++;
+                }
+            }
+            if (prunedCcrDupes > 0) {
+                session.metadata.ingestClean = ledger;
+                markDirty(session);
+            }
+        }
+        // On subsequent turns, messages pruned from cleanedById above arrive raw
+        // from the client while contentStore holds their redacted canonical copy;
+        // sync BOTH originalMessages (text + rawGoogleParts) and turn.messages
+        // (rawGoogleParts on CCR placeholders) so SQLite snapshots, preflight,
+        // fold archival, and outbound fr.parts never carry raw secrets.
+        if (!isTitleGen && resolvedCfg.ingestClean?.enabled === true && resolvedCfg.ingestClean.redactSecrets === true && turn.contentStore) {
+            const byRaw = turn.state.messageRefs.byRaw;
+            const ccrStore = turn.contentStore;
+            let syncedOriginal: CoreMessage[] | undefined;
+            for (let i = 0; i < originalMessages.length; i++) {
+                const m = originalMessages[i] as BiliMessage;
+                const ref = byRaw[m.id];
+                if (!ref || !ccrStore.byRef[ref]) continue;
+                const stored = retrieveByRef(ccrStore, ref);
+                if (!stored.ok || stored.entry.rawId !== m.id) continue;
+                const textChanged = stored.text !== m.text;
+                const partsSync = sanitizeGooglePartsForCcrSync(m.rawGoogleParts, stored.text);
+                if (textChanged || partsSync.changed) {
+                    if (!syncedOriginal) syncedOriginal = originalMessages.slice();
+                    syncedOriginal[i] = {
+                        ...m,
+                        text: stored.text,
+                        ...(partsSync.changed ? { rawGoogleParts: partsSync.parts } : {}),
+                    } as CoreMessage;
+                }
+            }
+            if (syncedOriginal) {
+                originalMessages = syncedOriginal;
+                judgeBaseline = rawInboundMessages;
+            }
+            let syncedTurn: CoreMessage[] | undefined;
+            for (let i = 0; i < turn.messages.length; i++) {
+                const pm = turn.messages[i] as BiliMessage;
+                if (typeof pm.text !== "string" || !isStoredPlaceholderText(pm.text)) continue;
+                const partsSync = sanitizeGooglePartsForCcrSync(pm.rawGoogleParts, pm.text);
+                if (partsSync.changed) {
+                    if (!syncedTurn) syncedTurn = turn.messages.slice();
+                    syncedTurn[i] = { ...pm, rawGoogleParts: partsSync.parts } as CoreMessage;
+                }
+            }
+            if (syncedTurn) {
+                turn.messages = syncedTurn;
+            }
+        }
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
@@ -364,39 +542,21 @@ export async function prepareGoogle(
         }
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         reapOrphansLogged(session, msgs, log, sessionId);
-        // Live-zone deterministic tool-output cleaning (prefix-cache safe: never
-        // retroactively mutates already-sent history; replays frozen cleaned bytes).
-        const resolvedCfg = config as ResolvedKernelConfig;
         let egressMessages = processedMessages as BiliMessage[];
-        if (!isTitleGen && resolvedCfg.ingestClean?.enabled === true) {
-            const prevLedger = normalizeIngestCleanLedger(session.metadata.ingestClean);
-            const prevSeenCount = prevLedger.seenIds.length;
-            const prevCleanedCount = Object.keys(prevLedger.cleanedById).length;
-            const cleanRes = applyLiveZoneIngestClean(egressMessages, {
-                config: resolvedCfg.ingestClean,
-                ledger: prevLedger,
-                alreadySentIds: knownRefsBefore,
-            });
-            egressMessages = cleanRes.messages;
-            session.metadata.ingestClean = cleanRes.ledger;
-            if (cleanRes.cleanedCount > 0 || cleanRes.ledger.seenIds.length !== prevSeenCount || Object.keys(cleanRes.ledger.cleanedById).length !== prevCleanedCount) {
-                markDirty(session);
-            }
-            if (cleanRes.cleanedCount > 0) {
-                const redactNote = (cleanRes.redactedCount ?? 0) > 0 ? `, redacted ${cleanRes.redactedCount} secret(s)` : "";
-                log("info", `[${sessionId}] [ingest-clean] cleaned ${cleanRes.cleanedCount} live tool result(s), saved ${cleanRes.savedChars} chars${redactNote} (replayed ${cleanRes.replayedCount})`);
-            }
-        }
         // Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs,
         // recoverable old images, idle cold-cache archiving, and lossless emergency snip)
         // gated by fold piggyback, idle cold-cache window, or CADOC economic breakeven.
+        const hasPendingFoldPrune =
+            session.stats.pendingFoldPrune === true ||
+            (session.stats.pendingFoldPrune === undefined && session.stats.pendingFoldUsage === true);
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
-                foldJustCommitted: foldCoveredBefore !== null,
+                foldJustCommitted: hasPendingFoldPrune,
+                advanceTurn: internalRebuild !== true,
                 cachedPrefixTokens:
                     session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0
                         ? session.stats.lastInputTokens
@@ -418,7 +578,7 @@ export async function prepareGoogle(
                     : undefined,
                 modelContextLimit: config.modelContextLimit,
                 currentTokens: (() => {
-                    if (tokenCountSource === "usage") return tokenCount;
+                    if (tokenCountSource === "usage" || postRebuildAnchor === true) return tokenCount;
                     // Estimate-grade tokenCount may be a 2.5x-3.5x char-count upper bound
                     // (or pre-fold inbound bound); size emergency-snip against the current
                     // post-fold egress payload (k-hat calibrated when provenance matches)
@@ -428,8 +588,11 @@ export async function prepareGoogle(
                     const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
                     return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
                 })(),
-                currentTokensReflectsReplay: tokenCountSource === "usage",
+                currentTokensReflectsReplay: tokenCountSource === "usage" || postRebuildAnchor === true,
             });
+            if (hasPendingFoldPrune) {
+                session.stats.pendingFoldPrune = false;
+            }
             egressMessages = bpRes.messages;
             session.metadata.batchPrune = bpRes.ledger;
             if (bpRes.contentStoreChanged && bpRes.contentStore) {
@@ -444,6 +607,8 @@ export async function prepareGoogle(
             } else if (bpRes.pendingCount > 0) {
                 log("debug", `[${sessionId}] [batch-prune] deferred ${bpRes.pendingCount} candidate(s) (~${bpRes.pendingSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
             }
+        } else if (!isTitleGen && hasPendingFoldPrune) {
+            session.stats.pendingFoldPrune = false;
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.

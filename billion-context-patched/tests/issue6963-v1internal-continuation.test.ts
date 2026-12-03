@@ -116,7 +116,7 @@ function makeUpstream(calls: Call[]): http.Server {
     });
 }
 
-function startProxy(upstreamPort: number, extraCompress?: Record<string, unknown>): Promise<http.Server> {
+function startProxy(upstreamPort: number, extraCompress?: Record<string, unknown>, kernelOverrides?: Partial<ReturnType<typeof defaultConfig>>): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     return startServer({
@@ -125,7 +125,7 @@ function startProxy(upstreamPort: number, extraCompress?: Record<string, unknown
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { [MODEL]: { context: 10_000 } } } },
         modelContextLimit: 10_000,
-        kernelConfig: defaultConfig(10_000),
+        kernelConfig: defaultConfig(10_000, kernelOverrides),
         compress: { injectTool: true, injectNudge: true, ...extraCompress },
         sessionHeader: "x-acp-session",
         log: false,
@@ -674,6 +674,172 @@ test("#6963 I (AC-P4): v1internal overflow 400 learns unwrapped model ceiling wi
         assert.equal(sess!.stats.lastInputTokensSource, "overflow-arm", "overflow 400 must arm overflow-arm");
         assert.equal(sess!.stats.overflowArmTokens, 10_000, "overflow 400 must record upstream-stated window");
         assert.equal(sess!.stats.lastInputTokensModel, MODEL, "overflow 400 must record unwrapped v1internal model");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("AC-H1: v1internal continuation leg after Leg 1 in-loop compress rebuilds Leg 2 proxy-tool round from folded view", async () => {
+    const convH1 = "7a1d8f40-6963-4000-8000-000000000010";
+    const calls: Call[] = [];
+    let reqIdx = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            calls.push({ path: req.url ?? "", raw });
+            reqIdx += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (reqIdx === 1) {
+                // Leg 1 Round 1: invoke compress on m00001-m00004
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{
+                                functionCall: {
+                                    id: "call_h1_cmp",
+                                    name: "compress",
+                                    args: {
+                                        content: "m00002–m00005 Early setup\nFOLDED_SUMMARY_ANCHOR_6963_H1: Early turns covered initial project bootstrap, configuration flags, and verification checklist before recent work.",
+                                    },
+                                },
+                                thoughtSignature: "sig-h1-cmp",
+                            }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 40, totalTokenCount: 2440 },
+                })));
+                res.end();
+                return;
+            }
+            if (reqIdx === 2) {
+                // Leg 1 Round 2 (post-fold): hits MAX_TOKENS so Antigravity issues continuation Leg 2
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: { role: "model", parts: [{ text: "partial leg 1 output after fold" }] },
+                        finishReason: "MAX_TOKENS",
+                    }],
+                    usageMetadata: { promptTokenCount: 1100, candidatesTokenCount: 60, totalTokenCount: 1160 },
+                })));
+                res.end();
+                return;
+            }
+            if (reqIdx === 3) {
+                // Leg 2 Round 1 (continuation leg): model invokes proxy tool acp_status
+                res.write(sse(envelope({
+                    candidates: [{
+                        index: 0,
+                        content: {
+                            role: "model",
+                            parts: [{ functionCall: { id: "call_h1_status", name: "acp_status", args: {} } }],
+                        },
+                        finishReason: "STOP",
+                    }],
+                    usageMetadata: { promptTokenCount: 1150, candidatesTokenCount: 20, totalTokenCount: 1170 },
+                })));
+                res.end();
+                return;
+            }
+            // Leg 2 Round 2: final prose answer after acp_status
+            res.write(sse(envelope({
+                candidates: [{
+                    index: 0,
+                    content: { role: "model", parts: [{ text: "leg2-folded-rebuilt-ok" }] },
+                    finishReason: "STOP",
+                }],
+                usageMetadata: { promptTokenCount: 1250, candidatesTokenCount: 25, totalTokenCount: 1275 },
+            })));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(
+        upstreamPort,
+        {
+            preserveRecentMessages: 2,
+            preserveRecentTokens: 200,
+            ccr: { enabled: false },
+        },
+        {
+            preserveRecentMessages: 2,
+            preserveRecentTokens: 200,
+        },
+    );
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const earlyLine = "FOLDED_ORIGINAL_NEEDLE_6963_H1 bootstrap detail line 0123456789\n".repeat(32);
+    const recentLine = "RECENT_TAIL_NEEDLE_6963_H1 active implementation work 0123456789\n".repeat(12);
+    const convContents = [
+        { role: "user", parts: [{ text: "Session anchor prompt: help me ship module alpha." }] },
+        { role: "model", parts: [{ text: `Early A1:\n${earlyLine}` }] },
+        { role: "user", parts: [{ text: `Early Q2:\n${earlyLine}` }] },
+        { role: "model", parts: [{ text: `Early A2:\n${earlyLine}` }] },
+        { role: "user", parts: [{ text: `Early Q3:\n${earlyLine}` }] },
+        { role: "model", parts: [{ text: `Mid A3:\n${recentLine}` }] },
+        { role: "user", parts: [{ text: `Recent Q4:\n${recentLine}` }] },
+        { role: "model", parts: [{ text: `Recent A4:\n${recentLine}` }] },
+        { role: "user", parts: [{ text: `Latest task:\n${recentLine}` }] },
+    ];
+
+    try {
+        // Leg 1: Round 1 compresses m00001-m00004 -> Round 2 returns MAX_TOKENS
+        const leg1 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convH1, tools: true, contents: convContents, requestId: `agent/${convH1}/1` }),
+        );
+        assert.equal(leg1.status, 200);
+        assert.equal(calls.length, 2, "Leg 1 must execute Round 1 (compress) + Round 2 (MAX_TOKENS)");
+
+        const leg1R2Inner = (JSON.parse(calls[1]!.raw) as Record<string, unknown>).request as Record<string, unknown>;
+        const leg1R2Json = JSON.stringify(leg1R2Inner.contents);
+        assert.ok(leg1R2Json.includes("[Compressed conversation section]"), "Leg 1 Round 2 must carry kernel fold summary anchor");
+        assert.ok(leg1R2Json.includes("FOLDED_SUMMARY_ANCHOR_6963_H1"), "Leg 1 Round 2 must reflect folded summary");
+        assert.equal(leg1R2Json.includes("FOLDED_ORIGINAL_NEEDLE_6963_H1"), false, "Leg 1 Round 2 must drop folded originals");
+
+        // Leg 2: continuation leg with token -> Round 1 calls acp_status -> Round 2 rebuilds from folded processedMessages
+        const leg2 = await drive(
+            proxyPort,
+            upstreamPort,
+            "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({
+                convId: convH1,
+                tools: true,
+                contents: convContents,
+                maxOutputTokens: 8192,
+                requestId: `agent/${convH1}/2`,
+                token: { location: "generationConfig", value: "tok-h1-6963" },
+            }),
+        );
+        assert.equal(leg2.status, 200);
+        assert.equal(calls.length, 4, "Leg 1 (2 rounds) + Leg 2 Round 1 (acp_status) + Leg 2 Round 2 (final answer)");
+        assert.ok(leg2.text.includes("leg2-folded-rebuilt-ok"), "Leg 2 Round 2 final answer must reach client");
+        assert.equal(leg2.text.includes("call_h1_status"), false, "proxy tool call must not leak to client");
+
+        const leg2R1Inner = (JSON.parse(calls[2]!.raw) as Record<string, unknown>).request as Record<string, unknown>;
+        assert.deepEqual(normalizeInner(leg2R1Inner), normalizeInner(leg1R2Inner), "Leg 2 Round 1 must replay Leg 1 Round 2 inner byte-identical");
+
+        const envLeg2R2 = JSON.parse(calls[3]!.raw) as Record<string, unknown>;
+        const innerLeg2R2 = envLeg2R2.request as Record<string, unknown>;
+        assert.equal(envLeg2R2.continuationToken, undefined, "meta continuationToken must be stripped on Leg 2 Round 2");
+        assert.equal(innerLeg2R2.continuationToken, undefined, "inner continuationToken must be stripped on Leg 2 Round 2");
+        assert.equal((innerLeg2R2.generationConfig as Record<string, unknown>)?.continuationToken, undefined, "generationConfig continuationToken must be stripped on Leg 2 Round 2");
+
+        const leg2R2Json = JSON.stringify(innerLeg2R2.contents);
+        assert.ok(leg2R2Json.includes("acp_status"), "Leg 2 Round 2 must include acp_status tool result");
+        assert.ok(leg2R2Json.includes("[Compressed conversation section]"), "Leg 2 Round 2 must carry kernel fold summary anchor");
+        assert.ok(leg2R2Json.includes("FOLDED_SUMMARY_ANCHOR_6963_H1"), "Leg 2 Round 2 must rebuild from folded summary view");
+        assert.ok(leg2R2Json.includes("RECENT_TAIL_NEEDLE_6963_H1"), "Leg 2 Round 2 must retain live recent tail");
+        assert.equal(leg2R2Json.includes("FOLDED_ORIGINAL_NEEDLE_6963_H1"), false, "Leg 2 Round 2 must NOT resurrect folded originals from stale pre-fold processedMessages");
     } finally {
         proxy.close(); upstream.close();
     }

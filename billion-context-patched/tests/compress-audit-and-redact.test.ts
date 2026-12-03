@@ -7,12 +7,15 @@ import { join } from "node:path";
 process.env.BILI_PERSIST = "0";
 process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "bili-audit-redact-"));
 
-import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
-import type { BiliMessage } from "acp-kernel/wire";
+import { createCore, defaultConfig, retrieveByRef, applyRetrieve, type Config, type CoreMessage } from "acp-kernel";
+import { googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
 import { parseCompressSettings } from "../src/config.ts";
 import { getSession } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
+import { resolveDecompress } from "../src/decompress-shared.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { activeSanctionedRewriteIds, judgeInboundOutbound } from "../src/invariant-judge.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { redactSecretsInText } from "../src/secret-redact.ts";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.ts";
@@ -559,4 +562,566 @@ test("AC-H4: enabling ingestClean mid-session protects already-sent history via 
     assert.ok(sent2.includes(oldSecret), "already-sent Turn 1 message must NOT be retroactively rewritten (preserves Prompt Cache)");
     assert.ok(!sent2.includes("IOSFODNN7EXAMPL2"), "newly arrived Turn 2 tool result must be redacted");
     assert.ok(sent2.includes("[REDACTED:aws_access_key:…MPL2]"), "Turn 2 redaction marker must be present");
+});
+
+test("AC-H2: redactSecrets holds end-to-end across CCR arrival, compress fold archival, acp_retrieve, range decompress, and nested JSON", async () => {
+    const { prepareGoogle } = await import("../src/server/prepare-google.ts");
+    const { loadOptions } = await import("../src/config.ts");
+    const { resolvePrompts, isStoredPlaceholderText } = await import("acp-kernel");
+
+    const baseOpts = loadOptions({});
+    const prompts = resolvePrompts(undefined);
+    const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+
+    const secretOpenAi = ["sk", "proj", "SuperSecretKey0123456789abcdefGHIJ"].join("-");
+    const secretJwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJwcm9kIn0", "RealJwtSignature987654"].join(".");
+    const secretAws = "AKIA" + "IOSFODNN7EXAMPL9";
+    const secretGh = ["ghp", "LiveGitHubSecretToken0123456789wxyz"].join("_");
+
+    // Part 1: >=4000 tok bash output containing credentials -> CCR arrival preview + contentStore + acp_retrieve
+    // must hold ZERO plaintext, cleanedById must NOT retain the huge archived payload, and Turn 2 stays clean.
+    {
+        const core = createCore();
+        const ccrCfg = {
+            enabled: true,
+            minToolTokens: 4000,
+            excludeTools: ["read_file"],
+        };
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ingestClean: { enabled: true, redactSecrets: true },
+            ccr: ccrCfg,
+        }) as Config;
+        const session = getSession(`ac-h2-ccr-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, ccrCfg);
+        const longOutput = [
+            `OPENAI_API_KEY=${secretOpenAi}`,
+            `Authorization: Bearer ${secretJwt}`,
+            ...Array.from({ length: 240 }, (_, i) => `log line ${i}: normal telemetry payload ${"x".repeat(64)}`),
+        ].join("\n");
+        const reqBody = {
+            contents: [
+                { role: "user", parts: [{ text: "run deploy diagnostics" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_big", name: "bash", args: { cmd: "env && cat log" } } }] },
+                {
+                    role: "user",
+                    parts: [
+                        {
+                            functionResponse: {
+                                id: "c_big",
+                                name: "bash",
+                                response: { output: longOutput, token: secretOpenAi },
+                            },
+                        },
+                    ],
+                },
+                { role: "model", parts: [{ text: "received" }] },
+                { role: "user", parts: [{ text: "check status" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "bash", description: "run" }] }],
+        };
+
+        const p1 = await prepareGoogle(
+            structuredClone(reqBody),
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+
+        const outbound1 = String(p1.body);
+        assert.ok(!outbound1.includes("SuperSecretKey0123456789"), "CCR arrival placeholder preview must not leak OpenAI key");
+        assert.ok(!outbound1.includes("RealJwtSignature987654"), "CCR arrival placeholder preview must not leak Bearer JWT");
+        assert.ok(outbound1.includes("[acp-stored #"), "large output should be archived by CCR");
+
+        const toolMsg = p1.processedMessages.find((m) => m.role === "tool");
+        assert.ok(toolMsg && isStoredPlaceholderText(toolMsg.text ?? ""), "processed tool message must be a CCR placeholder");
+        const toolRef = session.state.messageRefs.byRaw[toolMsg!.id]!;
+        assert.ok(toolRef, "archived tool result must have a canonical ref");
+
+        const store = contentStoreOf(session);
+        const rawRetrieved = retrieveByRef(store, toolRef);
+        assert.equal(rawRetrieved.ok, true);
+        if (rawRetrieved.ok) {
+            assert.ok(!rawRetrieved.text.includes("SuperSecretKey0123456789"), "contentStore must not contain raw OpenAI key");
+            assert.ok(!rawRetrieved.text.includes("RealJwtSignature987654"), "contentStore must not contain raw JWT");
+            assert.ok(rawRetrieved.text.includes("[REDACTED:openai_key:…GHIJ]"));
+            assert.ok(rawRetrieved.text.includes("[REDACTED:bearer_jwt:…87654]") || rawRetrieved.text.includes("[REDACTED:bearer_jwt:…7654]"));
+        }
+
+        const retRes = applyRetrieve({ store, ref: toolRef, lineStart: 1, lineEnd: 5 });
+        assert.equal(retRes.ok, true);
+        assert.ok(!retRes.toolResultText.includes("SuperSecretKey0123456789"), "acp_retrieve must not leak raw OpenAI key");
+        assert.ok(!retRes.toolResultText.includes("RealJwtSignature987654"), "acp_retrieve must not leak raw JWT");
+
+        // Ledger bloat guard: CCR-archived large payload must be pruned from cleanedById while kept in seenIds
+        const icLedger = session.metadata.ingestClean as { cleanedById: Record<string, string>; seenIds: string[] };
+        assert.equal(Object.prototype.hasOwnProperty.call(icLedger.cleanedById, toolMsg!.id), false, "CCR-archived tool output must be pruned from ingestClean.cleanedById");
+        assert.ok(icLedger.seenIds.includes(toolMsg!.id), "CCR-archived tool output id must remain in seenIds");
+
+        // Invariant-judge must pass with zero violations against rawInboundMessages baseline
+        const exit1 = googleToCore(JSON.parse(outbound1)).msgs;
+        const sanctioned1 = new Set([
+            ...(activeSanctionedRewriteIds(session.metadata) ?? []),
+            ...(p1.sanctionedRewrittenIds ?? []),
+        ]);
+        const verdict1 = judgeInboundOutbound(p1.judgeBaseline ?? p1.originalMessages, exit1, {
+            sanctionedRewrittenIds: sanctioned1,
+        });
+        assert.equal(verdict1.ok, true, `Turn 1 invariant-judge must pass cleanly: ${JSON.stringify(verdict1.violations)}`);
+
+        // Turn 2: client resends raw payload -> originalMessages & outbound stay redacted with zero invariant violations
+        const reqBody2 = {
+            ...structuredClone(reqBody),
+            contents: [
+                ...structuredClone(reqBody.contents),
+                { role: "model", parts: [{ text: "ok" }] },
+                { role: "user", parts: [{ text: "next step" }] },
+            ],
+        };
+        const p2 = await prepareGoogle(
+            reqBody2,
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assert.ok(!String(p2.body).includes("SuperSecretKey0123456789"), "Turn 2 outbound must not leak secret");
+        assert.ok(!String(p2.body).includes("RealJwtSignature987654"), "Turn 2 outbound fr.parts must not leak Bearer JWT");
+        assert.ok(!JSON.stringify(p2.originalMessages).includes("SuperSecretKey0123456789"), "Turn 2 originalMessages (including rawGoogleParts) must not hold raw OpenAI key");
+        assert.ok(!JSON.stringify(p2.originalMessages).includes("RealJwtSignature987654"), "Turn 2 originalMessages (including rawGoogleParts.fr.parts) must not hold raw Bearer JWT");
+        assert.ok(!JSON.stringify(session.lastMessages ?? []).includes("SuperSecretKey0123456789"), "Turn 2 SQLite snapshot source (session.lastMessages) must not hold raw OpenAI key");
+        assert.ok(!JSON.stringify(session.lastMessages ?? []).includes("RealJwtSignature987654"), "Turn 2 SQLite snapshot source (session.lastMessages) must not hold raw Bearer JWT");
+        const parsedOut1 = JSON.parse(outbound1) as { contents: Array<{ parts?: Array<{ functionResponse?: unknown }> }> };
+        const parsedOut2 = JSON.parse(String(p2.body)) as { contents: Array<{ parts?: Array<{ functionResponse?: unknown }> }> };
+        const frOut1 = parsedOut1.contents.flatMap((c) => c.parts ?? []).find((p) => p.functionResponse !== undefined)?.functionResponse;
+        const frOut2 = parsedOut2.contents.flatMap((c) => c.parts ?? []).find((p) => p.functionResponse !== undefined)?.functionResponse;
+        assert.deepEqual(frOut2, frOut1, "Turn 2 outbound CCR functionResponse (response + fr.parts) must stay byte-identical to Turn 1");
+        const exit2 = googleToCore(JSON.parse(String(p2.body))).msgs;
+        const verdict2 = judgeInboundOutbound(p2.judgeBaseline ?? p2.originalMessages, exit2, {
+            sanctionedRewrittenIds: new Set([
+                ...(activeSanctionedRewriteIds(session.metadata) ?? []),
+                ...(p2.sanctionedRewrittenIds ?? []),
+            ]),
+        });
+        assert.equal(verdict2.ok, true, `Turn 2 invariant-judge must pass cleanly: ${JSON.stringify(verdict2.violations)}`);
+
+        // Part 1b: CCR-archived functionResponse that ALSO carries fr.parts[].text with a secret ->
+        // Turn 1 and Turn 2 outbound fr.parts stay byte-identical and leak zero plaintext to upstream or SQLite.
+        const sessionParts = getSession(`ac-h2-ccr-parts-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(sessionParts, ccrCfg);
+        const reqParts1 = {
+            contents: [
+                { role: "user", parts: [{ text: "inspect sidecar log" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_parts", name: "bash", args: { cmd: "cat log" } } }] },
+                {
+                    role: "user",
+                    parts: [
+                        {
+                            functionResponse: {
+                                id: "c_parts",
+                                name: "bash",
+                                response: { output: longOutput, token: secretOpenAi },
+                                parts: [{ text: `Sidecar caption: Authorization: Bearer ${secretJwt}` }],
+                            },
+                        },
+                    ],
+                },
+                { role: "model", parts: [{ text: "received" }] },
+                { role: "user", parts: [{ text: "next" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "bash", description: "run" }] }],
+        };
+        const pp1 = await prepareGoogle(
+            structuredClone(reqParts1),
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            sessionParts,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        const reqParts2 = {
+            ...structuredClone(reqParts1),
+            contents: [
+                ...structuredClone(reqParts1.contents),
+                { role: "model", parts: [{ text: "ok" }] },
+                { role: "user", parts: [{ text: "follow up" }] },
+            ],
+        };
+        const pp2 = await prepareGoogle(
+            reqParts2,
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            sessionParts,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assert.ok(!String(pp1.body).includes("RealJwtSignature987654"), "Turn 1 fr.parts[].text must redact JWT");
+        assert.ok(!String(pp2.body).includes("RealJwtSignature987654"), "Turn 2 fr.parts[].text must redact JWT");
+        assert.ok(!String(pp2.body).includes("SuperSecretKey0123456789"), "Turn 2 response must redact OpenAI key");
+        assert.ok(!JSON.stringify(pp2.originalMessages).includes("RealJwtSignature987654"), "Turn 2 originalMessages fr.parts must not hold raw JWT");
+        assert.ok(!JSON.stringify(sessionParts.lastMessages ?? []).includes("RealJwtSignature987654"), "Turn 2 SQLite snapshot must not hold raw JWT");
+        assert.ok(!JSON.stringify(sessionParts.lastMessages ?? []).includes("SuperSecretKey0123456789"), "Turn 2 SQLite snapshot must not hold raw OpenAI key");
+        const pFr1 = (JSON.parse(String(pp1.body)) as { contents: Array<{ parts?: Array<{ functionResponse?: unknown }> }> }).contents
+            .flatMap((c) => c.parts ?? [])
+            .find((p) => p.functionResponse !== undefined)?.functionResponse;
+        const pFr2 = (JSON.parse(String(pp2.body)) as { contents: Array<{ parts?: Array<{ functionResponse?: unknown }> }> }).contents
+            .flatMap((c) => c.parts ?? [])
+            .find((p) => p.functionResponse !== undefined)?.functionResponse;
+        assert.deepEqual(pFr2, pFr1, "Turn 2 outbound CCR functionResponse with fr.parts must stay byte-identical to Turn 1");
+    }
+
+    // Part 2: Short read_file .env (excluded from CCR arrival) -> Turn 1 redacts & keeps in cleanedById;
+    // compress fold archival -> contentStore, blockContents, acp_retrieve, and range decompress all hold ZERO plaintext.
+    {
+        const core = createCore();
+        const ccrCfg = { enabled: true, minToolTokens: 4000, excludeTools: ["read_file"] };
+        const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {
+            ingestClean: { enabled: true, redactSecrets: true },
+            ccr: ccrCfg,
+        }) as Config;
+        cfg.compress.minCompressRange = 50;
+        cfg.preserveRecentMessages = 2;
+        cfg.preserveRecentTokens = 200;
+        const session = getSession(`ac-h2-fold-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, ccrCfg);
+        const envText = `AWS_ACCESS_KEY_ID=${secretAws}\nGITHUB_TOKEN=${secretGh}\nAPP_ENV=staging`;
+        const reqBody = {
+            contents: [
+                { role: "user", parts: [{ text: "session opening goal" }] },
+                { role: "model", parts: [{ text: "acknowledged opening goal" }] },
+                { role: "user", parts: [{ text: "read .env and inspect setup " + "detail ".repeat(80) }] },
+                { role: "model", parts: [{ functionCall: { id: "c_env", name: "read_file", args: { Path: ".env" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_env", name: "read_file", response: { output: envText } } }] },
+                { role: "model", parts: [{ text: "Checked env config and noted staging settings. " + "notes ".repeat(100) }] },
+                { role: "user", parts: [{ text: "continue with unrelated task " + "more ".repeat(80) }] },
+                { role: "model", parts: [{ text: "working on it " + "more ".repeat(80) }] },
+                { role: "user", parts: [{ text: "another step" }] },
+                { role: "model", parts: [{ text: "another reply" }] },
+                { role: "user", parts: [{ text: "latest question" }] },
+            ],
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
+        };
+
+        const p1 = await prepareGoogle(
+            structuredClone(reqBody),
+            baseOpts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-argon-high",
+            true,
+            false,
+            "http://127.0.0.1:9999",
+            fakeReq,
+        );
+        assert.ok(!String(p1.body).includes("IOSFODNN7EXAMPL9"), "Turn 1 outbound must redact .env AWS key");
+        assert.ok(!String(p1.body).includes("LiveGitHubSecretToken"), "Turn 1 outbound must redact .env GitHub token");
+        const envMsg = p1.processedMessages.find((m) => m.role === "tool")!;
+        assert.ok(envMsg, "env tool result present");
+        const envRef = session.state.messageRefs.byRaw[envMsg.id]!;
+        const icLedger = session.metadata.ingestClean as { cleanedById: Record<string, string> };
+        assert.ok(Object.prototype.hasOwnProperty.call(icLedger.cleanedById, envMsg.id), "non-CCR short .env must stay in cleanedById for replay");
+
+        const foldStartRef = session.state.messageRefs.byRaw[p1.processedMessages[2]!.id]!;
+        const foldEndRef = session.state.messageRefs.byRaw[p1.processedMessages[5]!.id]!;
+        const foldCtx = {
+            core,
+            config: cfg,
+            messages: p1.processedMessages,
+            compressMessages: p1.originalMessages,
+            session,
+            log: () => {},
+        };
+        const foldRes = applyRanges(
+            parseCompressInput({
+                content: [{
+                    startId: foldStartRef,
+                    endId: foldEndRef,
+                    summary: "Read .env staging configuration and confirmed environment setup.",
+                    topic: "Env check",
+                }],
+            }),
+            foldCtx,
+        );
+        assert.equal(foldRes.outcome, "applied", `compress fold should succeed: ${foldRes.text}`);
+        assert.equal(foldRes.blocksCreated, 1, `expected real fold block: ${foldRes.text}`);
+
+        // Verify contentStore + acp_retrieve hold redacted .env (never raw secret)
+        const store = contentStoreOf(session);
+        const storedEnv = retrieveByRef(store, envRef);
+        assert.equal(storedEnv.ok, true);
+        if (storedEnv.ok) {
+            assert.ok(!storedEnv.text.includes("IOSFODNN7EXAMPL9"), "fold-archived contentStore must not contain raw AWS key");
+            assert.ok(!storedEnv.text.includes("LiveGitHubSecretToken"), "fold-archived contentStore must not contain raw GitHub token");
+            assert.ok(storedEnv.text.includes("[REDACTED:aws_access_key:…MPL9]"));
+            assert.ok(storedEnv.text.includes("[REDACTED:github_token:…wxyz]"));
+        }
+
+        // Verify range decompress returns redacted content without leaking raw secrets
+        const createdBlock = session.state.blocks.find((b) => b.active)!;
+        assert.ok(createdBlock);
+        const cachedBlock = session.blockContents.get(createdBlock.blockId);
+        assert.ok(cachedBlock && !cachedBlock.full.text.includes("IOSFODNN7EXAMPL9") && !cachedBlock.full.text.includes("LiveGitHubSecretToken"));
+        const rangeRes = resolveDecompress(
+            { blockId: createdBlock.blockId, startId: envRef, endId: envRef },
+            foldCtx,
+        );
+        assert.equal(rangeRes.outcome, "success", `range decompress should succeed: ${rangeRes.text}`);
+        const inj = session.pendingRetrievals.find((p) => p.injection.text?.includes(createdBlock.blockId));
+        assert.ok(inj && inj.injection.text, "range decompress must queue ephemeral injection");
+        assert.ok(!inj!.injection.text!.includes("IOSFODNN7EXAMPL9"), "range decompress must not leak raw AWS key");
+        assert.ok(!inj!.injection.text!.includes("LiveGitHubSecretToken"), "range decompress must not leak raw GitHub token");
+        assert.ok(inj!.injection.text!.includes("[REDACTED:aws_access_key:…MPL9]"));
+    }
+
+    // Part 3: Nested JSON objects/arrays + fr.parts[].text + media/signature preservation + byte-stable replay + v1 compat
+    {
+        const b64Img = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        const nestedResponse = {
+            ok: true,
+            result: { stdout: `Authorization: Bearer ${secretJwt}` },
+            content: [
+                { type: "text", text: `KEY=${secretOpenAi}` },
+                { type: "meta", items: [`GH=${secretGh}`, "safe-item"] },
+            ],
+        };
+        const nestedMsg: BiliMessage = {
+            id: "m_nested_1",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "mcp_exec",
+            text: JSON.stringify(nestedResponse),
+            rawGoogleParts: [
+                {
+                    thoughtSignature: "sig_preserve_me",
+                    functionResponse: {
+                        id: "call_nested",
+                        name: "mcp_exec",
+                        response: structuredClone(nestedResponse),
+                        parts: [
+                            { text: `inline note AWS=${secretAws}` },
+                            { inlineData: { mimeType: "image/png", data: b64Img } },
+                        ] as unknown as Array<{ inlineData?: { mimeType: string; data: string } }>,
+                    },
+                },
+            ],
+        };
+
+        const first = applyLiveZoneIngestClean([nestedMsg], {
+            config: { enabled: true, redactSecrets: true, minChars: 1200 },
+            ledger: createIngestCleanLedger(),
+        });
+        assert.equal(first.cleanedCount, 1);
+        assert.equal(first.redactedCount, 4);
+        const outMsg1 = first.messages[0]!;
+        const serialized1 = JSON.stringify(outMsg1);
+        assert.ok(!serialized1.includes("RealJwtSignature987654"), "nested result.stdout must be redacted");
+        assert.ok(!serialized1.includes("SuperSecretKey0123456789"), "nested content[0].text must be redacted");
+        assert.ok(!serialized1.includes("LiveGitHubSecretToken"), "deeply nested array string must be redacted");
+        assert.ok(!serialized1.includes("IOSFODNN7EXAMPL9"), "fr.parts[].text must be redacted");
+        assert.ok(serialized1.includes(b64Img), "fr.parts[].inlineData must remain untouched");
+        assert.equal((outMsg1.rawGoogleParts?.[0] as { thoughtSignature?: string })?.thoughtSignature, "sig_preserve_me", "thoughtSignature must remain untouched");
+        assert.ok(!outMsg1.text!.includes("RealJwtSignature987654") && !outMsg1.text!.includes("SuperSecretKey0123456789"), "projected m.text must reflect redacted nested JSON");
+
+        // Turn 2 deterministic replay must be byte-identical
+        const second = applyLiveZoneIngestClean([nestedMsg], {
+            config: { enabled: true, redactSecrets: true, minChars: 1200 },
+            ledger: first.ledger,
+        });
+        assert.equal(second.replayedCount, 1);
+        assert.equal(JSON.stringify(second.messages[0]), serialized1, "nested JSON v2 patch replay must be byte-identical");
+
+        // Legacy v1 patch compatibility check
+        const v1Msg: BiliMessage = {
+            id: "m_legacy_v1",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "read_file",
+            text: `AWS=${secretAws}`,
+            rawGoogleParts: [{ functionResponse: { id: "c_v1", name: "read_file", response: { output: `AWS=${secretAws}` } } }],
+        };
+        const legacyLedger = {
+            cleanedById: {
+                m_legacy_v1: JSON.stringify({
+                    __acpIngestCleanV1: "google-fr",
+                    parts: { "0": { output: "AWS=[REDACTED:aws_access_key:…MPL9]" } },
+                    text: "AWS=[REDACTED:aws_access_key:…MPL9]",
+                }),
+            },
+            seenIds: ["m_legacy_v1"],
+        };
+        const v1Replay = applyLiveZoneIngestClean([v1Msg], {
+            config: { enabled: true, redactSecrets: true },
+            ledger: legacyLedger,
+        });
+        assert.equal(v1Replay.replayedCount, 1);
+        assert.equal(v1Replay.messages[0]!.text, "AWS=[REDACTED:aws_access_key:…MPL9]");
+    }
+});
+
+test("AC-H6: compress-audit compound dates, dotted Windows directories, and multi-group brace paths", () => {
+    // 1. Parameterized Chinese compound date guards & N天前 prefix/suffix guards
+    const guardedCases = [
+        "本周报已发",
+        "本周末维护",
+        "本周会纪要",
+        "本周刊第3期",
+        "本周记汇总",
+        "上周末压测",
+        "上周报复盘",
+        "上周会结论",
+        "下周会安排",
+        "下周末发布",
+        "下周刊选题",
+        "3天前后波动",
+        "3天前内生效",
+        "3天前夕回归",
+        "第2天前完成",
+        "第12天前检查",
+    ];
+    for (const phrase of guardedCases) {
+        const res = groundRelativeDates(phrase, "2026-12-02");
+        assert.equal(res.changed, false, `compound/guarded phrase "${phrase}" must NOT be rewritten, got: ${res.text}`);
+        assert.equal(res.text, phrase);
+    }
+    const positiveCases: Array<[string, string]> = [
+        ["本周完成修复", "本周 (2026-11-30..2026-12-06)完成修复"],
+        ["上周发布新版本", "上周 (2026-11-23..2026-11-29)发布新版本"],
+        ["下周上线灰度", "下周 (2026-12-07..2026-12-13)上线灰度"],
+        ["3天前修复崩溃", "3天前 (2026-11-29)修复崩溃"],
+        ["14天前提交基准", "14天前 (2026-11-18)提交基准"],
+    ];
+    for (const [input, expected] of positiveCases) {
+        const res = groundRelativeDates(input, "2026-12-02");
+        assert.equal(res.text, expected, `genuine relative date "${input}" should anchor`);
+    }
+
+    // 2. Parameterized dotted Windows directories vs JSON-escaped newlines
+    const dottedMsgs: CoreMessage[] = [
+        {
+            id: "d1",
+            role: "tool",
+            contentType: "tool-result",
+            text: [
+                "src\\api.v1\\tests\\auth.ts",
+                "pkg\\foo.bar\\runtime\\init.ts",
+                "d:\\\\repo\\\\v2.0\\\\node\\\\index.ts",
+                "src\\api.v1\\notes.md",
+                "a.mjs\\nserver/b.mjs",
+                "done.\\ntests/ok.ts",
+                "...\\ndocs/REPO_MAP.md",
+            ].join("\n") + "\n" + "pad ".repeat(800),
+        },
+        {
+            id: "d2",
+            role: "assistant",
+            contentType: "text",
+            text: "Touched src\\api.v1\\tests\\auth.ts, pkg\\foo.bar\\runtime\\init.ts, d:\\\\repo\\\\v2.0\\\\node\\\\index.ts, and src\\api.v1\\notes.md.",
+        },
+    ];
+    const dottedSummary = [
+        "Updated src/api.v1/tests/auth.ts, pkg/foo.bar/runtime/init.ts, v2.0/node/index.ts, src/api.v1/notes.md,",
+        "server/b.mjs, tests/ok.ts, and docs/REPO_MAP.md.",
+    ].join(" ");
+    const dottedReport = auditCompressedBlock("b_dot", dottedSummary, dottedMsgs, {
+        config: { enabled: true, mode: "warn", minSourceTokens: 100 },
+        sourceTokens: 4_000,
+    });
+    assert.equal(dottedReport.findings.filter((f) => f.code === "missing_paths").length, 0, `dotted Windows paths must extract intact: ${JSON.stringify(dottedReport.findings)}`);
+    assert.ok(dottedReport.metrics.sourcePaths >= 4, `expected dotted Windows paths extracted, got ${dottedReport.metrics.sourcePaths}`);
+
+    // Sparse summary must report real dotted paths (and NEVER phantom nserver/... or ests/...)
+    const sparseDotted = auditCompressedBlock("b_dot_miss", "Reviewed several files and made adjustments without listing filenames.", dottedMsgs, {
+        config: { enabled: true, mode: "warn", minSourceTokens: 100, maxReportedPaths: 10 },
+        sourceTokens: 4_000,
+    });
+    const missDetails = sparseDotted.findings.find((f) => f.code === "missing_paths")?.details ?? [];
+    assert.ok(missDetails.some((p) => p.includes("src/api.v1/tests/auth.ts")), `expected intact dotted dir path in details: ${JSON.stringify(missDetails)}`);
+    assert.ok(missDetails.some((p) => p.includes("pkg/foo.bar/runtime/init.ts")), `expected intact pkg/foo.bar/runtime/init.ts in details: ${JSON.stringify(missDetails)}`);
+    assert.ok(
+        !missDetails.some((p) => p.includes("nserver/") || p.startsWith("ests/") || p.includes("/ests/") || p.startsWith("untime/") || p.includes("/untime/") || p.includes(".../")),
+        `must not emit mangled or phantom paths: ${JSON.stringify(missDetails)}`,
+    );
+
+    // 3. Multi-group Cartesian brace expansion (capped at 32)
+    const braceMsgs: CoreMessage[] = [
+        {
+            id: "br1",
+            role: "tool",
+            contentType: "tool-result",
+            text: [
+                "src/batch-prune.ts",
+                "src/batch-prune.test.ts",
+                "tests/batch-prune.ts",
+                "tests/batch-prune.test.ts",
+            ].join("\n") + "\n" + "pad ".repeat(800),
+        },
+        {
+            id: "br2",
+            role: "assistant",
+            contentType: "text",
+            text: "Updated src/batch-prune.ts, src/batch-prune.test.ts, tests/batch-prune.ts, tests/batch-prune.test.ts.",
+        },
+    ];
+    const multiBraceSummary = "Refactored `{src,tests}/batch-prune.{ts,test.ts}` with full regression coverage.";
+    const braceReport = auditCompressedBlock("b_brace", multiBraceSummary, braceMsgs, {
+        config: { enabled: true, mode: "warn", minSourceTokens: 100 },
+        sourceTokens: 3_000,
+    });
+    assert.equal(braceReport.findings.filter((f) => f.code === "missing_paths").length, 0, `multi-group brace expansion must match all 4 paths: ${JSON.stringify(braceReport.findings)}`);
+    assert.equal(braceReport.metrics.retainedPaths, braceReport.metrics.sourcePaths);
+
+    // Combinatorial blow-up guard: 4x4x4 = 64 candidates must stay bounded (<= 32) and strictly fast
+    const t0 = performance.now();
+    const bombSummary = "Checked `{a,b,c,d}/{e,f,g,h}/{i,j,k,l}.ts` and `{src,tests}/batch-prune.{ts,test.ts}`.";
+    const bombReport = auditCompressedBlock("b_bomb", bombSummary, braceMsgs, {
+        config: { enabled: true, mode: "warn", minSourceTokens: 100 },
+        sourceTokens: 3_000,
+    });
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 50, `combinatorial brace cap must keep scan fast (<50ms), took ${elapsed.toFixed(1)}ms`);
+    assert.equal(bombReport.metrics.retainedPaths, bombReport.metrics.sourcePaths);
 });

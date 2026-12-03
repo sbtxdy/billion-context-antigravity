@@ -208,16 +208,16 @@ function splitCodeSegments(input: string): TextSegment[] {
 }
 
 // Single-pass ordered matcher: longer phrases precede shorter ones so "大前天" wins over "前天".
-// Guard digits before `N天前` so `107天前` never partially matches `07天前`.
+// Guard digits and ordinal `第` before `N天前` so `107天前` / `第2天前` never falsely match.
 const RELATIVE_DATE_RE =
-    /(大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上周|本周|下周|上个月|上月|下个月|下月|(?<![\d.])(\d{1,2})\s*天前|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b)/gi;
+    /(大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上周|本周|下周|上个月|上月|下个月|下月|(?<![\d.第])(\d{1,2})\s*天前|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b)/gi;
 
 /** Compound-word boundary guards preventing Chinese technical/common phrases
- *  (e.g. 版本周期, 当前天数, 线上周期, 以上月份) from being split mid-word. */
+ *  (e.g. 版本周期, 当前天数, 线上周期, 以上月份, 本周报, 上周末, 下周会) from being split mid-word. */
 const ZH_DATE_COMPOUND_GUARDS: Readonly<Record<string, { before?: RegExp; after?: RegExp }>> = {
-    本周: { before: /[版样脚基成文原副]/, after: /[期边围]/ },
-    上周: { before: /[线网以马赶跟加往向楼桌盘链云]/, after: /[期边围转密全详到]/ },
-    下周: { before: /[线网以留剩落写记按在底旗名屏手脚眼私]/, after: /[期边围转密全详到]/ },
+    本周: { before: /[版样脚基成文原副]/, after: /[期边围转密全详到报末会刊记]/ },
+    上周: { before: /[线网以马赶跟加往向楼桌盘链云]/, after: /[期边围转密全详到报末会刊记]/ },
+    下周: { before: /[线网以留剩落写记按在底旗名屏手脚眼私]/, after: /[期边围转密全详到报末会刊记]/ },
     上月: { before: /[线网以桌盘云链]/, after: /[份度薪刊台饼光亮球历租卡费结报均]/ },
     下月: { before: /[线网以桌盘云链私眼]/, after: /[份度薪刊台饼光亮球历租卡费结报均]/ },
     前天: { before: /[当之提目先以面眼早从空向]/, after: /[数线窗梯井堂平花空桥台棚然赋使才地下]/ },
@@ -226,7 +226,19 @@ const ZH_DATE_COMPOUND_GUARDS: Readonly<Record<string, { before?: RegExp; after?
     今天: { before: /[古至迄]/, after: /[数]/ },
 };
 
-function isFalsePositiveZhDateMatch(phrase: string, beforeChar: string, afterChar: string): boolean {
+const ZH_DAYS_AGO_AFTER_GUARD = /[后内夕]/;
+
+function isFalsePositiveZhDateMatch(
+    phrase: string,
+    beforeChar: string,
+    afterChar: string,
+    zhDays?: string,
+): boolean {
+    if (zhDays !== undefined) {
+        if (beforeChar === "第") return true;
+        if (afterChar && ZH_DAYS_AGO_AFTER_GUARD.test(afterChar)) return true;
+        return false;
+    }
     const guard = ZH_DATE_COMPOUND_GUARDS[phrase];
     if (!guard) return false;
     if (guard.before && beforeChar && guard.before.test(beforeChar)) return true;
@@ -328,7 +340,7 @@ export function groundRelativeDates(
             (match, _g1, zhDays: string | undefined, enDays: string | undefined, offset: number, full: string) => {
                 const beforeChar = offset > 0 ? full.slice(offset - 1, offset) : "";
                 const afterChar = full.slice(offset + match.length, offset + match.length + 1);
-                if (isFalsePositiveZhDateMatch(match, beforeChar, afterChar)) return match;
+                if (isFalsePositiveZhDateMatch(match, beforeChar, afterChar, zhDays)) return match;
                 const after = full.slice(offset + match.length, offset + match.length + 28);
                 if (ALREADY_DATED_AHEAD_RE.test(after)) return match;
                 const resolved = resolveRelativePhrase(match, zhDays, enDays, base);
@@ -429,12 +441,14 @@ function normalizeExtractedPath(raw: string): string | null {
 }
 
 const FULL_URL_RE = /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]]+/gi;
+const KNOWN_FILE_EXT_RE = new RegExp(`\\.(?:${PATH_EXTENSIONS})$`, "i");
 
 /** Preprocess raw message text before path extraction in strict O(N) linear time:
  *  - Split standalone JSON escape tokens (`\n`, `\r`, `\t`, `\"`, `\'`) and boundary-escaped
  *    `\n`/`\r`/`\t` before relative paths so escaped text like `modified:\nserver\\a.mjs`
  *    or `line1\n\tserver/a.ts` never fuses into phantom `nserver/...`, while preserving
- *    real Windows paths (`C:\node\app.ts`, `src\tests/app.ts`, `D:\\repo\\tests/app.ts`).
+ *    real Windows paths (`C:\node\app.ts`, `src\tests/app.ts`, `D:\\repo\\tests/app.ts`,
+ *    and dotted directories like `src\api.v1\tests\auth.ts`, `pkg\foo.bar\runtime\init.ts`).
  *  - Mask full URLs (GitHub links, file:// URIs) after splitting escapes so URL segments
  *    aren't mistaken for local files and trailing `\npath` isn't swallowed.
  *  - Unescape JSON double/multi-backslashes (`d:\\repo\\a.ts` -> `d:\repo\a.ts`) for path matching. */
@@ -444,10 +458,11 @@ function sanitizeTextForPathScan(text: string): string {
         .replace(/(?<!\\)\\+[nrt](?![A-Za-z0-9_@.-])/g, " ")
         .replace(/(?<!\\)\\+["']/g, " ")
         // 2. Boundary escapes before paths (anchored at run start so strictly O(N), zero backtracking)
-        .replace(/(?<!\\)(\\+)([nrt])/g, (match, _slashes: string, _ch: string, offset: number, str: string) => {
+        .replace(/(?<!\\)(\\+)([nrt])/g, (match, slashes: string, _ch: string, offset: number, str: string) => {
             // Preserve genuine directory separators after plain directory names (e.g. `src\tests/app.ts`,
-            // `D:\\repo\\tests/app.ts`), but split when the preceding token already contains `/`, ends
-            // in `.` (ellipsis `...\ndocs/...`), or has a file extension (`a.mjs\nserver/b.mjs`).
+            // `D:\\repo\\tests/app.ts`) and dotted Windows directories (`src\api.v1\tests\auth.ts`),
+            // while splitting when the preceding token already contains `/`, ends in `.` (ellipsis
+            // `...\ndocs/...`, sentence `done.\ntests/...`), or has a known file extension (`a.mjs\nserver/b.mjs`).
             if (offset > 0 && /[A-Za-z0-9_.-]/.test(str[offset - 1]!)) {
                 let start = offset - 1;
                 const floor = Math.max(0, offset - 64);
@@ -460,7 +475,23 @@ function sanitizeTextForPathScan(text: string): string {
                     prevToken === ".." ||
                     prevToken.endsWith("\\.") ||
                     prevToken.endsWith("\\..");
-                if (!prevToken.includes("/") && (!prevToken.endsWith(".") || isDotRelative) && !/\.[A-Za-z0-9]{1,8}$/.test(prevToken)) {
+                if (prevToken.includes("/") || (prevToken.endsWith(".") && !isDotRelative)) {
+                    return " ";
+                }
+                if (!/\.[A-Za-z0-9]{1,8}$/.test(prevToken)) {
+                    return match;
+                }
+                if (KNOWN_FILE_EXT_RE.test(prevToken)) {
+                    return " ";
+                }
+                // Dotted Windows directory segment (e.g. `src\api.v1\tests\auth.ts`,
+                // `pkg\foo.bar\runtime\init.ts`, `d:\\repo\\v2.0\\node\\index.ts`):
+                // preserve when followed by a Windows path segment (`\...` or leaf file after `\`).
+                const afterSlashes = str.slice(offset + slashes.length, offset + slashes.length + 64);
+                if (
+                    /^[A-Za-z0-9_.-]+\\/.test(afterSlashes) ||
+                    (prevToken.includes("\\") && /^[A-Za-z0-9_.-]+\.[A-Za-z0-9]+/.test(afterSlashes))
+                ) {
                     return match;
                 }
                 return " ";
@@ -536,6 +567,8 @@ const MAX_BRACE_ITEMS = 64;
 const MAX_BRACE_ITEM_LEN = 96;
 const MAX_BRACE_PREFIX_LEN = 128;
 const MAX_BRACE_SUFFIX_LEN = 64;
+const MAX_BRACE_GROUPS_PER_EXPR = 4;
+const MAX_BRACE_CARTESIAN_CAP = 32;
 const MAX_BRACE_EXPANDED_CHARS = 16_384;
 
 function isPathChar(ch: string): boolean {
@@ -551,10 +584,28 @@ function isPathChar(ch: string): boolean {
     );
 }
 
-/** Strictly O(N), bounded single-level brace-path expansion for summary path matching.
- *  Turns compact notations like `specs/code/{a,b}.md` or `crates/{x,y}/readme.md`
- *  into space-separated concrete paths appended to the search haystack. Non-recursive
- *  and capped per group and overall so adversarial inputs cannot amplify time or RAM. */
+function parseBraceItems(inner: string): string[] | null {
+    if (inner.length < 3 || inner.length > MAX_BRACE_GROUP_LEN) return null;
+    if (!inner.includes(",") || inner.includes("\n") || inner.includes("\r")) return null;
+    const rawItems = inner.split(",");
+    if (rawItems.length < 2 || rawItems.length > MAX_BRACE_ITEMS) return null;
+    const items: string[] = [];
+    for (const raw of rawItems) {
+        const item = raw.trim();
+        if (item.length === 0 || item.length > MAX_BRACE_ITEM_LEN) return null;
+        for (let k = 0; k < item.length; k++) {
+            if (!isPathChar(item[k]!)) return null;
+        }
+        items.push(item);
+    }
+    return items;
+}
+
+/** Strictly O(N), bounded single-level & chained multi-group brace-path expansion
+ *  for summary path matching. Turns compact notations like `specs/code/{a,b}.md`
+ *  or `{src,tests}/batch-prune.{ts,test.ts}` into space-separated concrete paths
+ *  appended to the search haystack. Non-recursive and capped (multi-group Cartesian
+ *  product <= 32) so adversarial inputs cannot amplify time or RAM. */
 function expandBracePathsForMatch(summaryLower: string): string {
     let pos = 0;
     let cachedClose = -1;
@@ -579,13 +630,8 @@ function expandBracePathsForMatch(summaryLower: string): string {
             continue;
         }
 
-        const innerLen = close - open - 1;
-        if (innerLen < 3 || innerLen > MAX_BRACE_GROUP_LEN) {
-            pos = close + 1;
-            continue;
-        }
-        const inner = summaryLower.slice(open + 1, close);
-        if (!inner.includes(",") || inner.includes("\n") || inner.includes("\r")) {
+        const firstItems = parseBraceItems(summaryLower.slice(open + 1, close));
+        if (!firstItems) {
             pos = close + 1;
             continue;
         }
@@ -595,51 +641,67 @@ function expandBracePathsForMatch(summaryLower: string): string {
         while (pStart > pFloor && isPathChar(summaryLower[pStart - 1]!)) pStart--;
         const prefix = summaryLower.slice(pStart, open);
 
-        let sEnd = close + 1;
-        const sCeil = Math.min(summaryLower.length, close + 1 + MAX_BRACE_SUFFIX_LEN);
-        while (sEnd < sCeil && isPathChar(summaryLower[sEnd]!)) sEnd++;
-        const suffix = summaryLower.slice(close + 1, sEnd);
+        const segments: Array<string | string[]> = [];
+        if (prefix.length > 0) segments.push(prefix);
+        segments.push(firstItems);
+        let groupCount = 1;
+        let hasPathAnchor = prefix.includes("/") || prefix.includes(".");
 
-        // Require at least one path anchor (`/` or `.`) on prefix or suffix so
-        // non-path brace lists in prose or code blocks are left untouched.
-        if (!prefix.includes("/") && !suffix.includes("/") && !prefix.includes(".") && !suffix.includes(".")) {
-            pos = close + 1;
-            continue;
-        }
-
-        const rawItems = inner.split(",");
-        if (rawItems.length < 2 || rawItems.length > MAX_BRACE_ITEMS) {
-            pos = close + 1;
-            continue;
-        }
-
-        let allValid = true;
-        const items: string[] = [];
-        for (const raw of rawItems) {
-            const item = raw.trim();
-            if (item.length === 0 || item.length > MAX_BRACE_ITEM_LEN) {
-                allValid = false;
+        let cursor = close + 1;
+        while (cursor < summaryLower.length) {
+            let sEnd = cursor;
+            const sCeil = Math.min(summaryLower.length, cursor + MAX_BRACE_SUFFIX_LEN);
+            while (sEnd < sCeil && isPathChar(summaryLower[sEnd]!)) sEnd++;
+            if (sEnd > cursor) {
+                const lit = summaryLower.slice(cursor, sEnd);
+                segments.push(lit);
+                if (lit.includes("/") || lit.includes(".")) hasPathAnchor = true;
+                cursor = sEnd;
+            }
+            if (
+                groupCount >= MAX_BRACE_GROUPS_PER_EXPR ||
+                cursor >= summaryLower.length ||
+                summaryLower[cursor] !== "{"
+            ) {
                 break;
             }
-            for (let k = 0; k < item.length; k++) {
-                if (!isPathChar(item[k]!)) {
-                    allValid = false;
-                    break;
-                }
-            }
-            if (!allValid) break;
-            items.push(item);
+            const nextClose = summaryLower.indexOf("}", cursor + 1);
+            if (nextClose === -1) break;
+            const nestedOpen = summaryLower.indexOf("{", cursor + 1);
+            if (nestedOpen !== -1 && nestedOpen < nextClose) break;
+            const nextItems = parseBraceItems(summaryLower.slice(cursor + 1, nextClose));
+            if (!nextItems) break;
+            segments.push(nextItems);
+            groupCount++;
+            cursor = nextClose + 1;
         }
 
-        if (allValid) {
-            for (const item of items) {
-                const candidate = `${prefix}${item}${suffix}`;
+        // Require at least one path anchor (`/` or `.`) on literal segments so
+        // non-path brace lists in prose or code blocks are left untouched.
+        if (hasPathAnchor) {
+            const cap = groupCount > 1 ? MAX_BRACE_CARTESIAN_CAP : MAX_BRACE_ITEMS;
+            let acc: string[] = [""];
+            for (const seg of segments) {
+                if (typeof seg === "string") {
+                    for (let i = 0; i < acc.length; i++) acc[i] += seg;
+                } else {
+                    const next: string[] = [];
+                    outer: for (const base of acc) {
+                        for (const item of seg) {
+                            next.push(base + item);
+                            if (next.length >= cap) break outer;
+                        }
+                    }
+                    acc = next;
+                }
+            }
+            for (const candidate of acc) {
                 if (expandedChars + candidate.length + 1 > MAX_BRACE_EXPANDED_CHARS) break;
                 expanded.push(candidate);
                 expandedChars += candidate.length + 1;
             }
         }
-        pos = close + 1;
+        pos = cursor;
     }
 
     return expanded.length > 0 ? `${summaryLower}\n${expanded.join(" ")}` : summaryLower;

@@ -501,6 +501,9 @@ export function createGoogleAdapter(
             if (notes && notes.length > 0) {
                 for (const text of notes) contents.push({ role: "user", parts: [{ text }] });
             }
+            if (contents.length > 0 && contents[contents.length - 1]?.role === "model") {
+                contents.push({ role: "user", parts: [{ text: "Continue." }] });
+            }
             const rebuilt: Record<string, unknown> = { ...body, contents };
             // The model lives in the URL path, `alt=sse` in the query, and the
             // output cap in generationConfig.maxOutputTokens — a body carrying

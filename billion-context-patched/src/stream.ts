@@ -16,6 +16,8 @@ import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import type { BiliMessage } from "acp-kernel/wire";
+import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "./ingest-clean.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import {
@@ -1629,7 +1631,19 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const replayIngestCleanForArchive = (msgs: CoreMessage[]): CoreMessage[] => {
+            const icCfg = (ctx.config as ResolvedKernelConfig).ingestClean;
+            const rawLedger = ctx.session.metadata.ingestClean;
+            if (icCfg?.enabled !== true || !rawLedger) return msgs;
+            const ledger = normalizeIngestCleanLedger(rawLedger);
+            if (Object.keys(ledger.cleanedById).length === 0) return msgs;
+            return applyLiveZoneIngestClean(msgs as BiliMessage[], {
+                config: icCfg,
+                ledger,
+                alreadySentIds: new Set(msgs.map((m) => m.id)),
+            }).messages;
+        };
+        const contentSource = ctx.messages.length > 0 ? ctx.messages : replayIngestCleanForArchive(ctx.compressMessages ?? ctx.messages);
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -1652,7 +1666,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         if (ccrEnabled(ctx.session)) {
             const newBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
             if (newBlocks.length > 0) {
-                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), ctx.compressMessages ?? ctx.messages, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
+                const archiveSource = replayIngestCleanForArchive(ctx.compressMessages ?? ctx.messages);
+                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), archiveSource, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
             }
         }
         // #1995 review ④ host-side image-note footer + the #2748 net-benefit
@@ -1824,6 +1839,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const foldPoint = [...ranges].sort((a, b) => refNum(a.startRef) - refNum(b.startRef))[0]?.startRef ?? "unknown";
         ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: r.tokensCompressed };
         ctx.session.stats.pendingFoldUsage = true;
+        ctx.session.stats.pendingFoldPrune = true;
         // Context analysis: pair this commit with the recent nudge offer so the
         // acceptance rate (offered vs folded) is measurable (#session-aedc188c).
         recordCompressCommit(ctx.session.id, r.tokensCompressed, r.blocksCreated);

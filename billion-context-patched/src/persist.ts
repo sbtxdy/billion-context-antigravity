@@ -26,7 +26,7 @@ import {
     fileStorageBackend,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
-import { recordRequestedMode } from "./storage/runtime-status.js";
+import { recordBackupOutcome, recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
 import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
@@ -41,7 +41,7 @@ import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickChe
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, verifySqliteBackupQuickCheck, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
@@ -2354,11 +2354,24 @@ export class SessionStore {
      *  `keep` (default 3) while never deleting the freshly created snapshot. */
     unifiedBackup(dst?: string, opts: { keep?: number } = {}): { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string } {
         if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+        const backupsDir = join(this.sessionsDir, "backups");
+        const defaultTarget = dst === undefined;
+        const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
+        const existedBefore = existsSync(target);
         try {
-            const backupsDir = join(this.sessionsDir, "backups");
-            const defaultTarget = dst === undefined;
-            const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
-            const bytes = this.shadow.backupInto(target);
+            const bytes = this.shadow.backupInto(target, { verify: false });
+            const verdict = verifySqliteBackupQuickCheck(target);
+            if (!verdict.ok) {
+                if (!existedBefore) {
+                    try { unlinkSync(target); } catch { /* best-effort cleanup */ }
+                    try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
+                    try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
+                }
+                const error = `backup failed PRAGMA quick_check(1): ${verdict.detail}`;
+                this.log("warn", `[persist] unified backup rejected (${target}): ${error}`);
+                return { ok: false, error };
+            }
+            recordBackupOutcome(target, bytes);
             let pruned = 0;
             if (defaultTarget) {
                 const keep = Math.max(1, typeof opts.keep === "number" && Number.isFinite(opts.keep) ? Math.floor(opts.keep) : 3);
@@ -2385,6 +2398,11 @@ export class SessionStore {
             this.log("info", `[persist] unified backup written: ${target} (${bytes} bytes${pruned > 0 ? `, rotated ${pruned} old backup(s)` : ""})`);
             return { ok: true, path: target, bytes, pruned };
         } catch (err) {
+            if (!existedBefore && existsSync(target)) {
+                try { unlinkSync(target); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
+            }
             const error = String(err);
             this.log("warn", `[persist] unified backup failed: ${error}`);
             return { ok: false, error };
@@ -2424,6 +2442,30 @@ export class SessionStore {
     }
 
     private compactInProgress = false;
+    private compactAbortRequested = false;
+    private compactPromise: Promise<unknown> | null = null;
+
+    /** Signal any in-flight async storage compaction to abort at its next safe
+     *  batch boundary and await its completion (bounded by timeoutMs) before
+     *  graceful shutdown flushes and closes SQLite handles. */
+    async requestCompactAbortAndWait(timeoutMs = 5_000): Promise<void> {
+        this.compactAbortRequested = true;
+        const inflight = this.compactPromise;
+        if (!inflight) return;
+        const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await Promise.race([
+                inflight.then(() => undefined, () => undefined),
+                new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, waitMs);
+                    timer.unref?.();
+                }),
+            ]);
+        } finally {
+            if (timer !== undefined) clearTimeout(timer);
+        }
+    }
 
     /** Losslessly compact legacy uncompressed content + inline block summary blobs,
      *  ALWAYS taking a consistent online backup first. Refuses if another compact
@@ -2485,7 +2527,8 @@ export class SessionStore {
     }
 
     /** Event-loop-cooperative async variant of unifiedCompact with in-process
-     *  reentrancy lock and automatic backup rotation (used by POST /__bili/storage/compact). */
+     *  reentrancy lock, shutdown abort coordination, and automatic backup
+     *  rotation (used by POST /__bili/storage/compact). */
     async unifiedCompactAsync(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): Promise<{
         ok: boolean;
         backupPath?: string;
@@ -2496,6 +2539,9 @@ export class SessionStore {
         error?: string;
     }> {
         if (!this.shadow || this.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+        if (this.compactAbortRequested) {
+            return { ok: false, error: "storage compact aborted: shutdown in progress" };
+        }
         if (this.compactInProgress) {
             return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
         }
@@ -2511,19 +2557,45 @@ export class SessionStore {
             }
         }
         this.compactInProgress = true;
-        try {
+        const run = (async () => {
             await new Promise<void>((resolve) => setImmediate(resolve));
+            if (this.compactAbortRequested) {
+                return { ok: false, error: "storage compact aborted: shutdown in progress" };
+            }
             const backup = this.unifiedBackup(undefined, { keep: opts.keepBackups });
             if (!backup.ok) {
                 return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
             }
             await new Promise<void>((resolve) => setImmediate(resolve));
+            if (this.compactAbortRequested) {
+                return {
+                    ok: true,
+                    backupPath: backup.path,
+                    backupBytes: backup.bytes,
+                    result: {
+                        contentCompressed: 0,
+                        contentSavedBytes: 0,
+                        blocksCompressed: 0,
+                        blocksSavedBytes: 0,
+                        zeroRefDeleted: 0,
+                        vacuumed: "none" as const,
+                        aborted: true,
+                        bytesBefore: 0,
+                        bytesAfter: 0,
+                        durationMs: 0,
+                    },
+                };
+            }
             try {
-                const result = await this.shadow.compactStorageAsync({ vacuum, batchSize: opts.batchSize });
+                const result = await this.shadow!.compactStorageAsync({
+                    vacuum,
+                    batchSize: opts.batchSize,
+                    shouldAbort: () => this.compactAbortRequested,
+                });
                 if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
                 this.log(
                     "info",
-                    `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+                    `[persist] unified compact ${result.aborted ? "aborted for shutdown" : "complete"}: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
                 );
                 return {
                     ok: true,
@@ -2538,8 +2610,13 @@ export class SessionStore {
                 const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
                 return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
             }
+        })();
+        this.compactPromise = run;
+        try {
+            return await run;
         } finally {
             this.compactInProgress = false;
+            if (this.compactPromise === run) this.compactPromise = null;
         }
     }
 
@@ -4284,6 +4361,7 @@ export class SessionStore {
 
     /** Close the unified SQLite handle after all shutdown-time kv flushes settle. */
     closeStorage(): void {
+        this.compactAbortRequested = true;
         this.shadow?.close();
     }
 

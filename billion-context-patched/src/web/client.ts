@@ -3987,28 +3987,47 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const fe = $("cfg-file-edit");
         let draft = {};
         try { const p = parseConfigDraft(fe && fe.value ? fe.value : "{}"); draft = p && typeof p === "object" && !Array.isArray(p) ? p : {}; } catch (e) { return; }
-        function compressOf(d) { return (d.compress && typeof d.compress === "object" && !Array.isArray(d.compress)) ? d.compress : null; }
+        function objOf(v) { return (v && typeof v === "object" && !Array.isArray(v)) ? v : null; }
+        function compressOf(d) { return objOf(d.compress); }
         function agProviderOf(d) {
-            const p = d.providers && typeof d.providers === "object" && !Array.isArray(d.providers) ? d.providers[AG_PROVIDER_KEY] : null;
-            return p && typeof p === "object" && !Array.isArray(p) ? p : null;
+            const ps = objOf(d.providers);
+            return ps ? objOf(ps[AG_PROVIDER_KEY]) : null;
         }
-        function agCompressOf(d) {
+        function agOnlyCompressOf(d) {
             const p = agProviderOf(d);
-            if (p && p.compress && typeof p.compress === "object" && !Array.isArray(p.compress)) return p.compress;
-            return compressOf(d);
+            return p ? objOf(p.compress) : null;
         }
         function ensureAgCompress(d) {
             const p = agProviderOf(d);
             if (p) {
-                if (!p.compress || typeof p.compress !== "object" || Array.isArray(p.compress)) p.compress = {};
+                if (!objOf(p.compress)) p.compress = {};
                 return p.compress;
             }
-            if (!compressOf(d)) d.compress = {};
+            if (!objOf(d.compress)) d.compress = {};
             return d.compress;
         }
+        function effectiveCompressVal(d, key) {
+            const ag = agOnlyCompressOf(d);
+            if (ag && ag[key] !== undefined) return ag[key];
+            const top = compressOf(d);
+            return top ? top[key] : undefined;
+        }
+        function effectiveCompressObj(d, key) {
+            const top = compressOf(d);
+            const ag = agOnlyCompressOf(d);
+            const topObj = top ? objOf(top[key]) : null;
+            const agObj = ag ? objOf(ag[key]) : null;
+            if (!topObj && !agObj) return null;
+            return Object.assign({}, topObj || {}, agObj || {});
+        }
+        function cleanupEmptyCompress(d) {
+            const p = agProviderOf(d);
+            if (p && objOf(p.compress) && Object.keys(p.compress).length === 0) delete p.compress;
+            if (objOf(d.compress) && Object.keys(d.compress).length === 0) delete d.compress;
+        }
         function sessionsGcOf(d) {
-            const s = d.sessions && typeof d.sessions === "object" && !Array.isArray(d.sessions) ? d.sessions : null;
-            return s && s.gc && typeof s.gc === "object" && !Array.isArray(s.gc) ? s.gc : null;
+            const s = objOf(d.sessions);
+            return s ? objOf(s.gc) : null;
         }
         const NUDGE_DEFAULT = 50000, NUDGE_STEP = 5000, NUDGE_LOW = 20000, NUDGE_HIGH = 100000;
         const PRM_KERNEL_DEFAULT = 3;
@@ -4036,31 +4055,28 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             } catch (e) { quickBroken(true); return null; }
         }
         function syncAll() {
-            const cp = compressOf(draft);
-            const agCp = agCompressOf(draft);
             const hasAgProv = Boolean(agProviderOf(draft));
             scopeNote.hidden = !hasAgProv;
             scopeNote.classList.toggle("show", hasAgProv);
             dbg.inp.checked = draft.debug === true;
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
-            tsRow.inp.checked = cp ? cp.messageTimestamps !== false : true;
-            const topOs = (cp && cp.outputSteering && typeof cp.outputSteering === "object" && !Array.isArray(cp.outputSteering)) ? cp.outputSteering : {};
-            const provOs = (agCp && agCp.outputSteering && typeof agCp.outputSteering === "object" && !Array.isArray(agCp.outputSteering)) ? agCp.outputSteering : {};
-            const mergedOs = Object.assign({}, topOs, provOs);
+            tsRow.inp.checked = effectiveCompressVal(draft, "messageTimestamps") !== false;
+            const mergedOs = effectiveCompressObj(draft, "outputSteering") || {};
             effortRow.inp.checked = Boolean(mergedOs.enabled !== false && mergedOs.effortRouting === true);
             const gcObj = sessionsGcOf(draft);
             gcRow.inp.checked = Boolean(gcObj && gcObj.enabled === true);
             gcDaysInp.value = String(gcObj && typeof gcObj.maxAgeDays === "number" && gcObj.maxAgeDays > 0 ? gcObj.maxAgeDays : 7);
-            const ab = (cp && cp.absorb && typeof cp.absorb === "object" && !Array.isArray(cp.absorb)) ? cp.absorb : null;
+            const ab = effectiveCompressObj(draft, "absorb");
             abRow.inp.checked = ab ? ab.enabled === true : false;
             // #7666: degenerate-retry budget + nudge sentences.
-            const dr = (cp && cp.degenerateRetry && typeof cp.degenerateRetry === "object" && !Array.isArray(cp.degenerateRetry)) ? cp.degenerateRetry : null;
+            const dr = effectiveCompressObj(draft, "degenerateRetry");
             degenMax.value = dr && typeof dr.maxAttempts === "number" ? String(dr.maxAttempts) : "";
             degenNudges.value = dr && Array.isArray(dr.nudges) ? dr.nudges.join("\\n") : "";
-            rnRow.inp.checked = cp ? cp.requireNudge === true : false;
-            rrRow.inp.checked = cp ? cp.requireRecommendation === true : false;
-            const pv = (agCp && typeof agCp.promptPack === "string") ? agCp.promptPack : (cp && typeof cp.promptPack === "string" ? cp.promptPack : "default");
+            rnRow.inp.checked = effectiveCompressVal(draft, "requireNudge") === true;
+            rrRow.inp.checked = effectiveCompressVal(draft, "requireRecommendation") === true;
+            const rawPack = effectiveCompressVal(draft, "promptPack");
+            const pv = typeof rawPack === "string" ? rawPack : "default";
             while (packSel.options.length > 0) packSel.removeChild(packSel.lastChild);
             ["default", "lean"].forEach((name) => {
                 const o = document.createElement("option");
@@ -4076,17 +4092,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             }
             packSel.value = pv;
             updatePackNote();
-            const effNudge = (agCp && typeof agCp.nudgeGrowthTokens === "number")
-                ? agCp.nudgeGrowthTokens
-                : (cp && typeof cp.nudgeGrowthTokens === "number" ? cp.nudgeGrowthTokens : NUDGE_DEFAULT);
+            const rawNudge = effectiveCompressVal(draft, "nudgeGrowthTokens");
+            const effNudge = typeof rawNudge === "number" ? rawNudge : NUDGE_DEFAULT;
             nudge.value = String(effNudge);
             updateNudgeNote();
             refreshTierInputs();
-            prm.value = String(cp && typeof cp.preserveRecentMessages === "number" ? cp.preserveRecentMessages : PRM_KERNEL_DEFAULT);
-            sumfloor.value = String(cp && typeof cp.minSummaryLength === "number" ? cp.minSummaryLength : SUMFLOOR_DEFAULT);
-            ptInp.value = (cp && Array.isArray(cp.protectedTools)) ? cp.protectedTools.join(", ") : "";
-            const nv = (cp && Array.isArray(cp.neverPreserveRecentTools)) ? cp.neverPreserveRecentTools : null;
-            neInp.value = nv ? nv.filter((x) => typeof x === "string").join(", ") : "";
+            const rawPrm = effectiveCompressVal(draft, "preserveRecentMessages");
+            prm.value = String(typeof rawPrm === "number" ? rawPrm : PRM_KERNEL_DEFAULT);
+            const rawSum = effectiveCompressVal(draft, "minSummaryLength");
+            sumfloor.value = String(typeof rawSum === "number" ? rawSum : SUMFLOOR_DEFAULT);
+            const rawPt = effectiveCompressVal(draft, "protectedTools");
+            ptInp.value = Array.isArray(rawPt) ? rawPt.join(", ") : "";
+            const nv = effectiveCompressVal(draft, "neverPreserveRecentTools");
+            neInp.value = Array.isArray(nv) ? nv.filter((x) => typeof x === "string").join(", ") : "";
         }
         function commit(mutate) {
             const fresh = freshDraft();
@@ -4196,22 +4214,26 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const abRow = row("quick-absorb", t("cfg.q_absorb"));
         qCtrls.push(abRow.inp);
         abRow.inp.addEventListener("change", () => commit((d) => {
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topAb = (topC && topC !== target) ? objOf(topC.absorb) : null;
             if (abRow.inp.checked) {
-                if (!compressOf(d)) d.compress = {};
-                const a = d.compress.absorb;
-                d.compress.absorb = (a && typeof a === "object" && !Array.isArray(a)) ? a : {};
-                d.compress.absorb.enabled = true;
+                const a = objOf(target.absorb) || {};
+                target.absorb = { ...a, enabled: true };
             } else {
-                const c = compressOf(d);
-                if (c && c.absorb && typeof c.absorb === "object" && !Array.isArray(c.absorb)) {
-                    const otherKeys = Object.keys(c.absorb).filter((k) => k !== "enabled");
-                    if (otherKeys.length > 0) {
-                        c.absorb.enabled = false;
+                const a = objOf(target.absorb);
+                const topEnabled = Boolean(topAb && topAb.enabled === true);
+                if (a) {
+                    const otherKeys = Object.keys(a).filter((k) => k !== "enabled");
+                    if (otherKeys.length > 0 || topEnabled) {
+                        a.enabled = false;
                     } else {
-                        delete c.absorb;
-                        if (Object.keys(c).length === 0) delete d.compress;
+                        delete target.absorb;
                     }
+                } else if (topEnabled) {
+                    target.absorb = { enabled: false };
                 }
+                cleanupEmptyCompress(d);
             }
         }));
         const abHint = document.createElement("span");
@@ -4222,15 +4244,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const rnRow = row("quick-require-nudge", t("cfg.q_require_nudge"));
         qCtrls.push(rnRow.inp);
         rnRow.inp.addEventListener("change", () => commit((d) => {
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topOn = Boolean(topC && topC !== target && topC.requireNudge === true);
             if (rnRow.inp.checked) {
-                if (!compressOf(d)) d.compress = {};
-                d.compress.requireNudge = true;
+                target.requireNudge = true;
             } else {
-                const c = compressOf(d);
-                if (c) {
-                    delete c.requireNudge;
-                    if (Object.keys(c).length === 0) delete d.compress;
-                }
+                if (topOn) target.requireNudge = false;
+                else delete target.requireNudge;
+                cleanupEmptyCompress(d);
             }
         }));
         const rnHint = document.createElement("span");
@@ -4240,15 +4262,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const rrRow = row("quick-require-rec", t("cfg.q_require_rec"));
         qCtrls.push(rrRow.inp);
         rrRow.inp.addEventListener("change", () => commit((d) => {
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topOn = Boolean(topC && topC !== target && topC.requireRecommendation === true);
             if (rrRow.inp.checked) {
-                if (!compressOf(d)) d.compress = {};
-                d.compress.requireRecommendation = true;
+                target.requireRecommendation = true;
             } else {
-                const c = compressOf(d);
-                if (c) {
-                    delete c.requireRecommendation;
-                    if (Object.keys(c).length === 0) delete d.compress;
-                }
+                if (topOn) target.requireRecommendation = false;
+                else delete target.requireRecommendation;
+                cleanupEmptyCompress(d);
             }
         }));
         const rrHint = document.createElement("span");
@@ -4266,21 +4288,25 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         qCtrls.push(degenMax);
         degenMax.addEventListener("change", () => commit((d) => {
             const v = degenMax.value.trim();
-            const c = compressOf(d);
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topDr = (topC && topC !== target) ? objOf(topC.degenerateRetry) : null;
             if (v === "" || v === "1") {
-                if (c) {
-                    const dr = (c.degenerateRetry && typeof c.degenerateRetry === "object" && !Array.isArray(c.degenerateRetry)) ? c.degenerateRetry : null;
-                    if (dr) { delete dr.maxAttempts; if (Object.keys(dr).length === 0) delete c.degenerateRetry; }
-                    if (Object.keys(c).length === 0) delete d.compress;
+                const dr = objOf(target.degenerateRetry);
+                if (topDr && typeof topDr.maxAttempts === "number" && topDr.maxAttempts !== 1) {
+                    target.degenerateRetry = { ...(dr || {}), maxAttempts: 1 };
+                } else if (dr) {
+                    delete dr.maxAttempts;
+                    if (Object.keys(dr).length === 0) delete target.degenerateRetry;
                 }
+                cleanupEmptyCompress(d);
                 return;
             }
             const n = Number(v);
-            if (!Number.isInteger(n) || n < 0 || n > 5) { degenMax.value = ""; return; }
-            if (!c) d.compress = {};
-            const dr = (d.compress.degenerateRetry && typeof d.compress.degenerateRetry === "object" && !Array.isArray(d.compress.degenerateRetry)) ? d.compress.degenerateRetry : {};
+            if (!Number.isInteger(n) || n < 0 || n > 5) { degenMax.value = ""; cleanupEmptyCompress(d); return; }
+            const dr = objOf(target.degenerateRetry) || {};
             dr.maxAttempts = n;
-            d.compress.degenerateRetry = dr;
+            target.degenerateRetry = dr;
         }));
         const degenNudgesRow = document.createElement("div");
         degenNudgesRow.style.cssText = "display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap";
@@ -4301,19 +4327,23 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         qCtrls.push(degenNudges);
         degenNudges.addEventListener("change", () => commit((d) => {
             const lines = degenNudges.value.split("\\n").map((s) => s.trim()).filter((s) => s.length > 0);
-            const c = compressOf(d);
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topDr = (topC && topC !== target) ? objOf(topC.degenerateRetry) : null;
             if (lines.length === 0) {
-                if (c) {
-                    const dr = (c.degenerateRetry && typeof c.degenerateRetry === "object" && !Array.isArray(c.degenerateRetry)) ? c.degenerateRetry : null;
-                    if (dr) { delete dr.nudges; if (Object.keys(dr).length === 0) delete c.degenerateRetry; }
-                    if (Object.keys(c).length === 0) delete d.compress;
+                const dr = objOf(target.degenerateRetry);
+                if (topDr && Array.isArray(topDr.nudges) && topDr.nudges.length > 0) {
+                    target.degenerateRetry = { ...(dr || {}), nudges: [] };
+                } else if (dr) {
+                    delete dr.nudges;
+                    if (Object.keys(dr).length === 0) delete target.degenerateRetry;
                 }
+                cleanupEmptyCompress(d);
                 return;
             }
-            if (!c) d.compress = {};
-            const dr = (d.compress.degenerateRetry && typeof d.compress.degenerateRetry === "object" && !Array.isArray(d.compress.degenerateRetry)) ? d.compress.degenerateRetry : {};
+            const dr = objOf(target.degenerateRetry) || {};
             dr.nudges = lines.slice(0, 8);
-            d.compress.degenerateRetry = dr;
+            target.degenerateRetry = dr;
         }));
         const packSel = document.createElement("select");
         packSel.className = "field-input mono";
@@ -4324,17 +4354,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const tsRow = row("quick-message-ts", t("cfg.q_message_ts"));
         qCtrls.push(tsRow.inp);
         tsRow.inp.addEventListener("change", () => commit((d) => {
-            const c = compressOf(d);
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topFalse = Boolean(topC && topC !== target && topC.messageTimestamps === false);
             if (tsRow.inp.checked) {
-                if (!c) return;
-                delete c.messageTimestamps;
-                // never leave a phantom empty container: an uncheck→recheck
-                // cycle must round-trip byte-identical to the saved config,
-                // or the dirty flag lints forever on a no-op
-                if (Object.keys(c).length === 0) delete d.compress;
+                if (topFalse) target.messageTimestamps = true;
+                else delete target.messageTimestamps;
+                cleanupEmptyCompress(d);
             } else {
-                if (typeof c !== "object" || c === null || Array.isArray(c)) d.compress = {};
-                d.compress.messageTimestamps = false;
+                target.messageTimestamps = false;
             }
         }));
         void tsRow.ctl;
@@ -4358,7 +4386,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         box.appendChild(packNote);
         packSel.addEventListener("change", () => commit((d) => {
             const target = ensureAgCompress(d);
-            if (packSel.value === "default") delete target.promptPack; else target.promptPack = packSel.value;
+            const topC = compressOf(d);
+            const topPack = (topC && topC !== target && typeof topC.promptPack === "string") ? topC.promptPack : null;
+            if (packSel.value === "default") {
+                if (topPack && topPack !== "default") target.promptPack = "default";
+                else delete target.promptPack;
+                cleanupEmptyCompress(d);
+            } else {
+                target.promptPack = packSel.value;
+            }
         }));
         const nudge = document.createElement("input");
         nudge.type = "number";
@@ -4387,7 +4423,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 const topCp = compressOf(d);
                 const topHasNudge = Boolean(topCp && target !== topCp && typeof topCp.nudgeGrowthTokens === "number");
                 const v = parseInt(nudge.value, 10);
-                if (!isNaN(v) && v > 0 && (v !== NUDGE_DEFAULT || topHasNudge)) target.nudgeGrowthTokens = v; else delete target.nudgeGrowthTokens;
+                if (!isNaN(v) && v > 0 && (v !== NUDGE_DEFAULT || topHasNudge)) target.nudgeGrowthTokens = v;
+                else { delete target.nudgeGrowthTokens; cleanupEmptyCompress(d); }
             });
             refreshTierInputs();
         }
@@ -4419,15 +4456,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         nwrap.appendChild(nnote);
         box.appendChild(nwrap);
         nudge.addEventListener("change", syncNudge);
-        function tierDerivedOf(cp) {
-            const base = (cp && typeof cp.nudgeGrowthTokens === "number") ? cp.nudgeGrowthTokens : NUDGE_DEFAULT;
+        function tierDerivedOf(d) {
+            const raw = effectiveCompressVal(d, "nudgeGrowthTokens");
+            const base = typeof raw === "number" ? raw : NUDGE_DEFAULT;
             const m = Math.round(base * 1.5);
             return { t1: base, t2: m, t3: m };
         }
         function refreshTierInputs() {
-            const cp = agCompressOf(draft);
-            const tt = (cp && cp.tierNudgeTokens && typeof cp.tierNudgeTokens === "object" && !Array.isArray(cp.tierNudgeTokens)) ? cp.tierNudgeTokens : null;
-            const dv = tierDerivedOf(cp);
+            const tt = effectiveCompressObj(draft, "tierNudgeTokens");
+            const dv = tierDerivedOf(draft);
             ["t1", "t2", "t3"].forEach((k) => { tierInps[k].value = String((tt && typeof tt[k] === "number") ? tt[k] : dv[k]); });
         }
         const tierInps = {};
@@ -4451,17 +4488,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             commit((d) => {
                 const target = ensureAgCompress(d);
                 const topCp = compressOf(d);
-                const topTiers = (topCp && target !== topCp && topCp.tierNudgeTokens && typeof topCp.tierNudgeTokens === "object" && !Array.isArray(topCp.tierNudgeTokens))
-                    ? topCp.tierNudgeTokens
-                    : null;
-                const dv = tierDerivedOf(target);
+                const topTiers = (topCp && target !== topCp) ? objOf(topCp.tierNudgeTokens) : null;
+                const dv = tierDerivedOf(d);
                 const next = {};
                 ["t1", "t2", "t3"].forEach((k) => {
                     const v = parseInt(tierInps[k].value, 10);
                     if (isNaN(v) || v < 1) { tierInps[k].value = String(dv[k]); return; }
                     if (v !== dv[k] || (topTiers && typeof topTiers[k] === "number")) next[k] = v;
                 });
-                if (Object.keys(next).length === 0) delete target.tierNudgeTokens; else target.tierNudgeTokens = next;
+                if (Object.keys(next).length === 0) { delete target.tierNudgeTokens; cleanupEmptyCompress(d); }
+                else target.tierNudgeTokens = next;
             });
         }
         function tierBtn(k, delta) {
@@ -4470,7 +4506,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             b.className = "btn sm";
             b.textContent = delta > 0 ? "+" : "\u2212";
             b.title = t("cfg.q_tiers_step");
-            b.addEventListener("click", () => { const cur = parseInt(tierInps[k].value, 10); const base = isNaN(cur) ? tierDerivedOf(agCompressOf(draft))[k] : cur; tierInps[k].value = String(Math.max(1, base + delta)); syncTiers(); });
+            b.addEventListener("click", () => { const cur = parseInt(tierInps[k].value, 10); const base = isNaN(cur) ? tierDerivedOf(draft)[k] : cur; tierInps[k].value = String(Math.max(1, base + delta)); syncTiers(); });
             return b;
         }
         const trow = document.createElement("div");
@@ -4510,8 +4546,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         ptInp.parentElement.appendChild(ptWarn);
         ptInp.addEventListener("change", () => commit((d) => {
             const list = ptInp.value.split(",").map((s) => s.trim()).filter(Boolean);
-            if (!compressOf(d)) d.compress = {};
-            if (list.length === 0) delete d.compress.protectedTools; else d.compress.protectedTools = list;
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topHas = Boolean(topC && topC !== target && Array.isArray(topC.protectedTools) && topC.protectedTools.length > 0);
+            if (list.length === 0) {
+                if (topHas) target.protectedTools = [];
+                else delete target.protectedTools;
+                cleanupEmptyCompress(d);
+            } else {
+                target.protectedTools = list;
+            }
         }));
         const prm = textRow("quick-prm", t("cfg.q_prm"), t("cfg.q_prm_ph"));
         prm.type = "number";
@@ -4519,10 +4563,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         prm.style.flex = "0 0 140px";
         qCtrls.push(prm);
         prm.addEventListener("change", () => commit((d) => {
-            if (!compressOf(d)) d.compress = {};
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topHas = Boolean(topC && topC !== target && typeof topC.preserveRecentMessages === "number");
             const v = parseInt(prm.value, 10);
-            if (!isNaN(v) && v > 0 && v !== PRM_KERNEL_DEFAULT) d.compress.preserveRecentMessages = v;
-            else { delete d.compress.preserveRecentMessages; prm.value = String(PRM_KERNEL_DEFAULT); }
+            if (!isNaN(v) && v > 0 && (v !== PRM_KERNEL_DEFAULT || topHas)) {
+                target.preserveRecentMessages = v;
+            } else {
+                delete target.preserveRecentMessages;
+                prm.value = String(PRM_KERNEL_DEFAULT);
+                cleanupEmptyCompress(d);
+            }
         }));
         const sumfloor = textRow("quick-sumfloor", t("cfg.q_sumfloor"), t("cfg.q_sumfloor_ph"));
         sumfloor.type = "number";
@@ -4530,10 +4581,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         sumfloor.style.flex = "0 0 140px";
         qCtrls.push(sumfloor);
         sumfloor.addEventListener("change", () => commit((d) => {
-            if (!compressOf(d)) d.compress = {};
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topHas = Boolean(topC && topC !== target && typeof topC.minSummaryLength === "number");
             const v = parseInt(sumfloor.value, 10);
-            if (!isNaN(v) && v >= 0 && v !== SUMFLOOR_DEFAULT) d.compress.minSummaryLength = v;
-            else { delete d.compress.minSummaryLength; sumfloor.value = String(SUMFLOOR_DEFAULT); }
+            if (!isNaN(v) && v >= 0 && (v !== SUMFLOOR_DEFAULT || topHas)) {
+                target.minSummaryLength = v;
+            } else {
+                delete target.minSummaryLength;
+                sumfloor.value = String(SUMFLOOR_DEFAULT);
+                cleanupEmptyCompress(d);
+            }
         }));
         const NEVER_DEFAULT = ["decompress", "search_context", "read", "bash"];
         const neInp = textRow("quick-never", t("cfg.q_never"), t("cfg.q_never_ph"));
@@ -4545,8 +4603,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         neInp.addEventListener("change", () => commit((d) => {
             const list = neInp.value.split(",").map((s) => s.trim()).filter(Boolean);
             const sameAsDefault = list.length === NEVER_DEFAULT.length && NEVER_DEFAULT.every((x) => list.indexOf(x) >= 0);
-            if (!compressOf(d)) d.compress = {};
-            if (list.length === 0 || sameAsDefault) delete d.compress.neverPreserveRecentTools; else d.compress.neverPreserveRecentTools = list;
+            const target = ensureAgCompress(d);
+            const topC = compressOf(d);
+            const topHas = Boolean(topC && topC !== target && Array.isArray(topC.neverPreserveRecentTools) && topC.neverPreserveRecentTools.length > 0);
+            if (list.length === 0 || sameAsDefault) {
+                if (topHas) target.neverPreserveRecentTools = list.length === 0 ? [] : NEVER_DEFAULT.slice();
+                else delete target.neverPreserveRecentTools;
+                cleanupEmptyCompress(d);
+            } else {
+                target.neverPreserveRecentTools = list;
+            }
         }));
         const moreA = document.createElement("a");
         moreA.href = t("cfg.q_more_url");

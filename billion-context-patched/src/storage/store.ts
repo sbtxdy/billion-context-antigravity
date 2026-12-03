@@ -100,6 +100,41 @@ function rewriteArchiveLog(file: string, text: string): void {
  *  historical log. */
 export const messageRowReads = { count: 0 };
 
+/** Verify a SQLite backup file via a dedicated read-only query_only handle
+ *  running `PRAGMA quick_check(1)`. Compatible with node:sqlite, bun:sqlite,
+ *  and better-sqlite3 via openSqliteDatabase. Never creates a missing file. */
+export function verifySqliteBackupQuickCheck(filePath: string): { ok: boolean; detail: string } {
+    if (!existsSync(filePath)) return { ok: false, detail: "backup file does not exist" };
+    let size = 0;
+    try {
+        size = statSync(filePath).size;
+    } catch (err) {
+        return { ok: false, detail: String(err) };
+    }
+    if (size <= 0) return { ok: false, detail: "backup file is empty" };
+    let opened: ReturnType<typeof openSqliteDatabase> | null = null;
+    try {
+        opened = openSqliteDatabase(filePath);
+        opened.db.exec("PRAGMA query_only = ON");
+        opened.db.exec("PRAGMA busy_timeout = 5000");
+        const rows = opened.db.prepare("PRAGMA quick_check(1)").all() as Array<Record<string, unknown>>;
+        const values = rows
+            .map((row) => (row && typeof row === "object" ? String(Object.values(row)[0] ?? "") : String(row ?? "")))
+            .map((v) => v.trim())
+            .filter((v) => v.length > 0);
+        const detail = values.join("; ");
+        if (values.length === 1 && values[0]!.toLowerCase() === "ok") {
+            return { ok: true, detail: "ok" };
+        }
+        return { ok: false, detail: detail || "empty quick_check verdict" };
+    } catch (err) {
+        return { ok: false, detail: String((err as Error)?.message ?? err) };
+    } finally {
+        try {
+            opened?.db.close();
+        } catch { /* already closed */ }
+    }
+}
 export function sha256Hex(bytes: string | Buffer): string {
     return createHash("sha256").update(bytes).digest("hex");
 }
@@ -484,6 +519,7 @@ export interface StorageCompactResult {
     blocksSavedBytes: number;
     zeroRefDeleted: number;
     vacuumed: "full" | "incremental" | "none";
+    aborted?: boolean;
     bytesBefore: number;
     bytesAfter: number;
     durationMs: number;
@@ -1134,18 +1170,31 @@ export class UnifiedStore {
      * #4175: online consistent snapshot via SQLite's native VACUUM INTO —
      * safe while WAL writers are active (it reads a consistent snapshot and
      * never blocks them). Refuses an existing target (atomicity discipline:
-     * a backup path is produced exactly once). Returns the produced byte
-     * length.
+     * a backup path is produced exactly once). Runs PRAGMA quick_check(1)
+     * before returning (unless verify=false for callers that run their own
+     * single-pass verification). Returns the produced byte length.
      */
-    backupInto(dstPath: string): number {
+    backupInto(dstPath: string, opts: { verify?: boolean } = {}): number {
         if (existsSync(dstPath)) {
             throw new Error(`[storage] backup target already exists: ${dstPath}`);
         }
         mkdirSync(dirname(dstPath), { recursive: true });
         const quoted = dstPath.replace(/'/g, "''");
         this.db.exec(`VACUUM INTO '${quoted}'`);
-        recordBackupOutcome(dstPath, statSync(dstPath).size);
-        return statSync(dstPath).size;
+        if (opts.verify !== false) {
+            const verdict = verifySqliteBackupQuickCheck(dstPath);
+            if (!verdict.ok) {
+                try { unlinkSync(dstPath); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${dstPath}-wal`); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${dstPath}-shm`); } catch { /* best-effort cleanup */ }
+                throw new Error(`[storage] backup failed PRAGMA quick_check(1): ${verdict.detail}`);
+            }
+        }
+        const bytes = statSync(dstPath).size;
+        if (opts.verify !== false) {
+            recordBackupOutcome(dstPath, bytes);
+        }
+        return bytes;
     }
 
     /** #3049: O(1) ownership probe for the persist stale-guard. Reads only
@@ -3802,31 +3851,61 @@ export class UnifiedStore {
         return { done: false, nextSessCursor: last.session_id, nextIdCursor: last.block_id, compressed, savedBytes };
     }
 
+    private collectZeroRefContentBatch(batchSize: number, cursor: string | null): { done: boolean; nextCursor: string | null; deleted: number } {
+        const hashes = (cursor === null
+            ? this.db.prepare("SELECT hash FROM content WHERE refcount <= 0 ORDER BY hash LIMIT ?").all(batchSize)
+            : this.db.prepare("SELECT hash FROM content WHERE refcount <= 0 AND hash > ? ORDER BY hash LIMIT ?").all(cursor, batchSize)) as Array<{ hash: string }>;
+        if (hashes.length === 0) return { done: true, nextCursor: cursor, deleted: 0 };
+        const ph = hashes.map(() => "?").join(", ");
+        const r = this.db
+            .prepare(`DELETE FROM content WHERE refcount <= 0 AND hash IN (${ph})`)
+            .run(...hashes.map((h) => h.hash));
+        const deleted = Number(r.changes ?? 0);
+        try {
+            this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+        } catch { /* best-effort */ }
+        return {
+            done: hashes.length < batchSize,
+            nextCursor: hashes[hashes.length - 1]!.hash,
+            deleted,
+        };
+    }
+
+    private sweepZeroRefBatchedSync(batchSize: number): number {
+        let deleted = 0;
+        let cursor: string | null = null;
+        for (;;) {
+            const step = this.collectZeroRefContentBatch(batchSize, cursor);
+            deleted += step.deleted;
+            if (step.done) break;
+            cursor = step.nextCursor;
+        }
+        return deleted;
+    }
+
     private finalizeCompactStorage(
         requestedVacuum: "full" | "incremental" | "none",
         contentCompressed: number,
         contentSavedBytes: number,
         blocksCompressed: number,
         blocksSavedBytes: number,
+        zeroRefDeleted: number,
         bytesBefore: number,
         startedAt: number,
+        aborted = false,
     ): StorageCompactResult {
-        // 3. Sweep zero-ref orphan content rows
-        const zeroRefDeleted = this.db.transaction(() => {
-            const res = this.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
-            return Number(res.changes ?? 0);
-        });
-
         // 4. Reclaim physical pages when compaction or existing free pages warrant it
-        let freelistCount = 0;
-        try {
-            const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
-            freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
-        } catch { /* ignore */ }
         let vacuumed: "full" | "incremental" | "none" = "none";
-        if (requestedVacuum !== "none" && (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256)) {
-            this.vacuum(requestedVacuum);
-            vacuumed = requestedVacuum;
+        if (!aborted && requestedVacuum !== "none") {
+            let freelistCount = 0;
+            try {
+                const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
+                freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
+            } catch { /* ignore */ }
+            if (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256) {
+                this.vacuum(requestedVacuum);
+                vacuumed = requestedVacuum;
+            }
         }
 
         const bytesAfter = this.measureCompactTotalBytes();
@@ -3837,6 +3916,7 @@ export class UnifiedStore {
             blocksSavedBytes,
             zeroRefDeleted,
             vacuumed,
+            ...(aborted ? { aborted: true } : {}),
             bytesBefore,
             bytesAfter,
             durationMs: Date.now() - startedAt,
@@ -3845,8 +3925,8 @@ export class UnifiedStore {
 
     /** Losslessly re-compress legacy uncompressed CAS content rows and inline
      *  blocks.summary_bytes blobs in small bounded transactions, verifying byte-exact
-     *  round-trip inflation before each write, then collect zero-ref orphans and
-     *  reclaim freed disk pages. Never deletes sessions, messages, or blocks. */
+     *  round-trip inflation before each write, then collect zero-ref orphans in
+     *  batches and reclaim freed disk pages. Never deletes sessions, messages, or blocks. */
     compactStorage(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none" } = {}): StorageCompactResult {
         const startedAt = Date.now();
         const rawBatchSize = typeof opts.batchSize === "number" && Number.isFinite(opts.batchSize) ? opts.batchSize : 200;
@@ -3916,17 +3996,20 @@ export class UnifiedStore {
             blocksSavedBytes += step.savedBytes;
         }
 
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, bytesBefore, startedAt);
+        const zeroRefDeleted = this.sweepZeroRefBatchedSync(batchSize);
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, false);
     }
 
     /** Event-loop-cooperative async variant of compactStorage for online HTTP
      *  management calls: yields to the event loop between bounded batches so
-     *  in-flight proxy streams and heartbeats are never starved on large DBs. */
-    async compactStorageAsync(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none" } = {}): Promise<StorageCompactResult> {
+     *  in-flight proxy streams and heartbeats are never starved on large DBs,
+     *  and honors shouldAbort() before every batch and before VACUUM. */
+    async compactStorageAsync(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean } = {}): Promise<StorageCompactResult> {
         const startedAt = Date.now();
         const rawBatchSize = typeof opts.batchSize === "number" && Number.isFinite(opts.batchSize) ? opts.batchSize : 200;
         const batchSize = Math.max(10, Math.min(500, Math.floor(rawBatchSize)));
         const requestedVacuum = opts.vacuum ?? "full";
+        const isAborted = () => !this.db.open || opts.shouldAbort?.() === true;
         if (requestedVacuum === "full") {
             const writer = this.activeForeignWriter();
             if (writer !== null) {
@@ -3942,6 +4025,7 @@ export class UnifiedStore {
                 blocksSavedBytes: 0,
                 zeroRefDeleted: 0,
                 vacuumed: "none",
+                ...(isAborted() ? { aborted: true } : {}),
                 bytesBefore,
                 bytesAfter: bytesBefore,
                 durationMs: Date.now() - startedAt,
@@ -3953,6 +4037,11 @@ export class UnifiedStore {
         let contentSavedBytes = 0;
         let blocksCompressed = 0;
         let blocksSavedBytes = 0;
+        let zeroRefDeleted = 0;
+
+        if (isAborted()) {
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+        }
 
         const selectContent = this.db.prepare(
             `SELECT hash, algo, bytes FROM content
@@ -3964,12 +4053,19 @@ export class UnifiedStore {
         );
         let contentCursor = "";
         while (true) {
+            if (isAborted()) {
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            }
             const step = this.compactContentBatch(selectContent, updateContent, contentCursor, batchSize);
             if (step.done) break;
             contentCursor = step.nextCursor;
             contentCompressed += step.compressed;
             contentSavedBytes += step.savedBytes;
             await yieldLoop();
+        }
+
+        if (isAborted()) {
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
         }
 
         const selectBlocks = this.db.prepare(
@@ -3985,6 +4081,9 @@ export class UnifiedStore {
         let blkSessCursor = "";
         let blkIdCursor = "";
         while (true) {
+            if (isAborted()) {
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            }
             const step = this.compactBlocksBatch(selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
             if (step.done) break;
             blkSessCursor = step.nextSessCursor;
@@ -3994,8 +4093,23 @@ export class UnifiedStore {
             await yieldLoop();
         }
 
+        let zeroCursor: string | null = null;
+        while (true) {
+            if (isAborted()) {
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            }
+            const step = this.collectZeroRefContentBatch(batchSize, zeroCursor);
+            zeroRefDeleted += step.deleted;
+            if (step.done) break;
+            zeroCursor = step.nextCursor;
+            await yieldLoop();
+        }
+
         await yieldLoop();
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, bytesBefore, startedAt);
+        if (isAborted()) {
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+        }
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, false);
     }
 
     /** Freezes one session record as a checkpoint row + CAS blob. The row
