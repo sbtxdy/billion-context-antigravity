@@ -37,6 +37,8 @@
   - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `root Windows launcher entry scripts and isolation invariants hold`
 - **AC-7 Google 通道常规提醒预设契约**：根目录 `bili-antigravity.json` 对 `https://daily-cloudcode-pa.googleapis.com` 预设 `nudgeMinUsage: "35%"`、`nudgeIgnoredBackoff: 2`、`nudgeGrowthTokens: 180000`、`tierNudgeTokens.t1: 220000`，同时保持 `maxContextLimit: "40%"`、`emergencyThresholdPercent: "46%"` 及既有 `batchPrune` `44%/36%` 策略不变，解析合并与 `validateConfig` 零报错。
   - 校验：`billion-context-patched/tests/routine-nudge-guard.test.ts` → `AC-3: bili-antigravity.json Google preset applies routine guard and keeps 40%/46% limits and 44%/36% batchPrune`
+- **AC-8 热重载防陈旧误报、`language_server` 路径归属保护、残留 PID 留痕与看板动态端口解析**：① `launch-antigravity.ps1` 结合 `/__bili/health` 的 `lastConfigReloadedAt` 与 `configRestartRequired` 判断配置陈旧度：看板热重载且无需重启时不误报陈旧，修改需重启键或手动晚于热重载编辑文件时正常触发重启提示；检测与查杀 `language_server` 时核验进程路径归属 `antigravity` 防误杀其他 IDE 同名进程。② `stop-bili-proxy.ps1` 仅在确认无残留代理进程时才删除 `bili-proxy.pid`，仍有存活进程时保留/回写残留 PID 并发出 `[WARN]`。③ `open-bili-dashboard.cmd` 动态解析同目录 `bili-antigravity.json`（兼容 JSONC `//` 与 `/*...*/` 注释及字符串内 URL）中的回环 `host` 与 `port`，损坏或缺失时安全回退 `http://127.0.0.1:8787/__bili/`。
+  - 校验：`billion-context-patched/tests/windows-launcher.test.ts` → `AC-H5: launch-antigravity.ps1 suppresses false stale-config alarm after hot reload, preserves alarm when configRestartRequired or file edited later, and guards language_server by path`、`AC-H5: stop-bili-proxy.ps1 retains bili-proxy.pid when residual proxy processes survive, and open-bili-dashboard.cmd honors custom port from bili-antigravity.json`
 
 ## 5. 明确不做什么（Non-Goals）
 
