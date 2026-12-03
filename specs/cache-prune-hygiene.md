@@ -43,6 +43,8 @@
   - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-3a: emergency-snip refuses unprofitable hot-cache break (e356fcd3 replay), enforces cooldown, and allows hard-cliff rescue`、`AC-3b: in-loop compress refreshes view and commits pending dedup-read via fold-piggyback`、`P0 #2 & P1 #5/#7: deferredProxy retry/drop observability, pre-upgrade batchPrune baseline, and reachesTarget floor`；`billion-context-patched/tests/fix-estimate-shutdown-audit.test.ts` → `AC-F2: client mid-stream abort preserves prior usage anchor and estimate-grade snip uses post-fold size`
 - **AC-9 摘要路径质检花括号分组展开与省略号/相对路径精准过滤**：摘要路径匹配以严格 `O(N)` 有界单层花括号展开识别紧凑分组写法（如 `specs/code/{a,b}.md`、`src/audit/{x,y}.rs`）；源文本路径预处理正确拆分省略号后转义换行与多重 JSON 转义反斜杠、过滤含全点非法段（如 `...`）的伪路径，同时保留 Windows 点相对路径（`..\`、`.\`、`src\..\`）不截断且不削弱真实遗漏路径检出。
   - 校验：`billion-context-patched/tests/fix-estimate-shutdown-audit.test.ts` → `AC-F5: compress-audit expands brace-grouped summary paths, rejects ellipsis phantoms, and stays O(N) without missing true omissions`
+- **AC-10 `ingestClean` 与 `batchPrune` 对代理态 `absorb` 提示与就地摘要的无损互操作**：`ingestClean` 在首轮清洗与后续冻结重放时无损保留内核追加的尾部 `[ACP absorb]` 提示且不将该瞬时提示固化进 `cleanedById`；`ingestClean` 与 `batchPrune`（`dedup-read`、可归档判定及 `replayBatchPruneCommitted`）均豁免 `ABSORBED_SUMMARY_PREFIX` 就地摘要，避免陈旧账本覆写已吸收摘要或将其误判为可替代的完整读文件输出。
+  - 校验：`billion-context-patched/tests/absorb.test.ts` → `AC-2 & AC-3: proxy inline-summary executeAbsorb credits net media savings without false warning and survives ingestClean/batchPrune`、`Review regressions: ingestClean preserves [ACP absorb], inline-summary status/uncovered stays aligned, rescale-note continuity passes, secret summary redacts, and strict absorbed judge enforces media strip`
 
 ## 5. 明确不做什么（Non-Goals）
 
