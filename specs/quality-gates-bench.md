@@ -15,7 +15,7 @@
    - `npm run check:test-import-graph`（`scripts/check-test-import-graph.mjs`）：Windows 路径规范化后，所有 `src/` 模块（含未 `git add` 文件）100% 从 `src/index.ts` 可达，0 未标明 `retired-module pin` 的死模块测试引用。
    - `npm run check:repo-hygiene`（`scripts/check-repo-hygiene.mjs`）：强制全仓源码/文档 UTF-8 无 BOM + LF、文档路径引用真实有效、根目录文件白名单与双 `LICENSE` 上游署名条款完整。
 4. **测试互斥与根目录脚本门禁**：
-   - `npm test` 经 `scripts/test-suite-lock.mjs` 阻止同机并发双份全量测试踩踏（不强杀存活进程，仅清理死锁或超时锁）；根目录 Windows 脚本与 `bili-antigravity.json` 基线由 `tests/windows-launcher.test.ts` 在可用 PowerShell 双引擎下自动化门禁。
+   - `npm test` 经 `scripts/test-suite-lock.mjs`（递归扫描 `tests/**/*.test.ts`）阻止同机并发双份全量测试踩踏（不强杀存活进程，仅清理死锁或超时锁）；测试守门严禁静默早退或未 await 异步落盘制造空跑假绿；根目录 Windows 脚本与 `bili-antigravity.json` 基线由 `tests/windows-launcher.test.ts` 在可用 PowerShell 双引擎下自动化门禁。
 
 ## 明确不做什么（Non-Goals）
 
@@ -28,5 +28,7 @@
 - `npm run build` / `npm run typecheck` / `npm run bench -- --assert`（工作目录：`billion-context-patched/`）
 - `npm run check:unused-exports` / `npm run check:test-import-graph` / `npm run check:repo-hygiene`
 - `billion-context-patched/tests/build-info.test.ts`
+- `billion-context-patched/tests/test-suite-lock.test.ts`
+- `billion-context-patched/tests/audit-round6-regressions.test.ts`
 - `billion-context-patched/tests/windows-launcher.test.ts`
 - `billion-context-patched/tests/repo-hygiene.test.ts`

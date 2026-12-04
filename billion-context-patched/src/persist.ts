@@ -572,7 +572,21 @@ export class SessionStore {
      *  (armed from enqueue until settle). afterNextFlush must treat these as
      *  pending — otherwise a waiter armed AFTER the debounce arm was consumed
      *  would see "nothing queued" even though its proof is mid-write. */
-    private readonly saveWritesInFlight = new Set<string>();
+    private readonly saveWritesInFlight = new Map<string, number>();
+
+    private beginSaveWrite(id: string): void {
+        this.saveWritesInFlight.set(id, (this.saveWritesInFlight.get(id) ?? 0) + 1);
+    }
+
+    private endSaveWrite(id: string): number {
+        const next = (this.saveWritesInFlight.get(id) ?? 0) - 1;
+        if (next <= 0) {
+            this.saveWritesInFlight.delete(id);
+            return 0;
+        }
+        this.saveWritesInFlight.set(id, next);
+        return next;
+    }
     /** #4788 D2/D1-A: revisionEpoch covered by a durable DISK copy per id —
      *  stamped only by (a) successful save settles and (b) cold loads (a load
      *  IS a disk proof; a fresh stamp also retires any stamp belonging to a
@@ -3319,7 +3333,7 @@ export class SessionStore {
             const proofRevision = peekSession(id)?.revisionEpoch;
             // Errors are logged inside the kernel write chain; swallowing here
             // keeps a failed timer write from becoming an unhandledRejection.
-            this.saveWritesInFlight.add(id);
+            this.beginSaveWrite(id);
             void this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, armed.build)).then(() => {
                 this.stampOwnWrite(id); // #3406: the write LANDED — prove our bytes are on disk
                 if (armed.rec) this.noteMetaFp(id, armed.rec.metadata ?? {}); // #5506: debounced save landed
@@ -3335,12 +3349,13 @@ export class SessionStore {
             }).catch(() => {
                 this.lastSaveLanded.set(id, false);
             }).finally(() => {
-                this.saveWritesInFlight.delete(id);
-                // #5155/#4788 D2: settle waiters even on failure — waiting on a
-                // flush must never wedge a caller past a failed write (the next
-                // turn re-arms the whole path anyway). The verdict tells spill
-                // callers whether a landing proof actually exists.
-                this.drainFlushWaiters(id, this.lastSaveLanded.get(id) === true);
+                if (this.endSaveWrite(id) === 0) {
+                    // #5155/#4788 D2: settle waiters even on failure — waiting on a
+                    // flush must never wedge a caller past a failed write (the next
+                    // turn re-arms the whole path anyway). The verdict tells spill
+                    // callers whether a landing proof actually exists.
+                    this.drainFlushWaiters(id, this.lastSaveLanded.get(id) === true);
+                }
             });
         }, this.debounceMs);
         // #4788: the debounce timer is host-owned periodic upkeep and must not
@@ -3499,7 +3514,16 @@ export class SessionStore {
             // sync build subsumes it; later mutations re-arm on their own.
             this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
-            const rec = this.guardedBuild(session)();
+            let rec: PersistedSession;
+            try {
+                rec = this.guardedBuild(session)();
+            } catch (err) {
+                this.lastSaveLanded.set(session.id, false);
+                if (!this.saveWritesInFlight.has(session.id)) {
+                    this.drainFlushWaiters(session.id, false);
+                }
+                throw err;
+            }
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
             this.noteDurable(session.id, proofRevision); // #4788 D2: index-only build landed
@@ -3508,20 +3532,26 @@ export class SessionStore {
             this.dropResidentBlockContents(session);
             this.dropResidentMetadata(session);
             this.dropResidentContentStore(session);
+            if (!this.saveWritesInFlight.has(session.id)) {
+                this.drainFlushWaiters(session.id, true);
+            }
             return;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
         // durability arm — clear it so it cannot pin state after eviction.
         this.durabilityArms.delete(session.id);
         const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the chain builds
-        this.saveWritesInFlight.add(session.id);
+        this.beginSaveWrite(session.id);
         const rec: { v: PersistedSession | null } = { v: null };
         try {
             await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
         } catch (err) {
-            this.saveWritesInFlight.delete(session.id);
+            if (this.endSaveWrite(session.id) === 0) {
+                this.drainFlushWaiters(session.id, false);
+            }
             throw err;
         }
+        const remainingWrites = this.endSaveWrite(session.id);
         this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
         if (rec.v) this.noteMetaFp(session.id, rec.v.metadata ?? {}); // #5506: immediate save landed
         this.maybeCutForkBase(session);
@@ -3531,7 +3561,9 @@ export class SessionStore {
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
-        this.drainFlushWaiters(session.id, true);
+        if (remainingWrites === 0) {
+            this.drainFlushWaiters(session.id, true);
+        }
     }
 
     /** #5874 P2-final: the IN-REQUEST snapshot application — persist the
@@ -3574,7 +3606,8 @@ export class SessionStore {
                 this.saveTimers.delete(session.id);
             }
             this.saveBuilders.delete(session.id);
-            this.writerOffPending.delete(session.id);
+            const hadWriterOffPending = this.writerOffPending.delete(session.id);
+            if (hadWriterOffPending) this.drainFlushWaiters(session.id, true);
             this.runIdleSpillIfIdle(session.id);
         }
         return { ok: true, epoch };
@@ -3799,11 +3832,17 @@ export class SessionStore {
      *  failure for a never-persisted session or it is lost permanently). */
     flushSync(session: Session): boolean {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
-        if (!this.saveContentStore(session)) return false;
+        if (!this.saveContentStore(session)) {
+            this.lastSaveLanded.set(session.id, false);
+            if (!this.saveWritesInFlight.has(session.id)) {
+                this.drainFlushWaiters(session.id, false);
+            }
+            return false;
+        }
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
         if (this.writerOffActive()) {
             // #3133: same subsume rule as writeNow.
-            this.writerOffPending.delete(session.id);
+            const hadWriterOffPending = this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             let rec: PersistedSession | null = null;
             try {
@@ -3814,6 +3853,7 @@ export class SessionStore {
                 // error boundary and relies on false to keep the session
                 // resident — a throw would escape the sync eviction path.
                 this.log("error", `[persist] writerOff flushSync build failed for ${session.id}: ${String(err)}`);
+                if (hadWriterOffPending) this.drainFlushWaiters(session.id, false);
                 return false;
             }
             this.maybeCutForkBase(session);
@@ -3824,6 +3864,7 @@ export class SessionStore {
             this.dropResidentBlockContents(session);
             this.dropResidentMetadata(session);
             this.dropResidentContentStore(session);
+            if (hadWriterOffPending) this.drainFlushWaiters(session.id, true);
             return true;
         }
         // Mirror the kernel flushSync contract: a sync commit supersedes any
@@ -3847,6 +3888,10 @@ export class SessionStore {
             this.dropResidentBlockContents(session);
             this.dropResidentMetadata(session);
             this.dropResidentContentStore(session);
+        }
+        this.lastSaveLanded.set(session.id, ok);
+        if (!this.saveWritesInFlight.has(session.id)) {
+            this.drainFlushWaiters(session.id, ok);
         }
         return ok;
     }
@@ -3938,14 +3983,21 @@ export class SessionStore {
             if (slot) armed.set(id, slot);
             this.saveBuilders.delete(id);
         }
-        await Promise.all([...armed.entries()].map(([id, slot]) =>
-            this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, slot.build)).then(() => {
+        await Promise.all([...armed.entries()].map(([id, slot]) => {
+            this.beginSaveWrite(id);
+            return this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, slot.build)).then(() => {
                 this.stampOwnWrite(id);
                 if (slot.rec) this.noteMetaFp(id, slot.rec.metadata ?? {}); // #5506: shutdown flush landed
+                this.lastSaveLanded.set(id, true);
             }).catch((e) => {
+                this.lastSaveLanded.set(id, false);
                 this.log("error", `[persist] shutdown flush failed for ${id}: ${String(e)}`);
-            }),
-        ));
+            }).finally(() => {
+                if (this.endSaveWrite(id) === 0) {
+                    this.drainFlushWaiters(id, this.lastSaveLanded.get(id) === true);
+                }
+            });
+        }));
     }
 
     /** #3135 ③/#3818: the honest per-instance mode stamp — the mode that is
@@ -3978,9 +4030,9 @@ export class SessionStore {
         this.closeQuietly();
     }
 
-    /** Whether a write is currently pending (debounce timer armed) for a id. */
+    /** Whether a write is currently pending (debounce timer armed or in-flight write) for an id. */
     hasPending(id: string): boolean {
-        return this.saveTimers.has(id) || this.writerOffPending.has(id);
+        return this.saveTimers.has(id) || this.writerOffPending.has(id) || this.saveWritesInFlight.has(id);
     }
 
     /** Phase 3 (#2960): the JSON envelope is skipped while the operator asked
@@ -4000,6 +4052,11 @@ export class SessionStore {
         this.saveBuilders.clear();
         this.store.cancelAll();
         this.writerOffPending.clear();
+        for (const id of [...this.flushWaiters.keys()]) {
+            if (!this.saveWritesInFlight.has(id)) {
+                this.drainFlushWaiters(id, false);
+            }
+        }
     }
 
     /** #3133: run and clear armed writerOff builds now (shutdown path). */

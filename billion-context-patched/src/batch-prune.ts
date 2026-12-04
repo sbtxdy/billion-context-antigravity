@@ -248,6 +248,8 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     idleColdTriggered: boolean;
     snipCommittedCount: number;
     snipSavingsTokens: number;
+    /** Newly committed entries from this pass (excludes replayed prior commits). */
+    newlyCommitted: Array<{ messageId: string; savedTokens: number }>;
 }
 
 type PlainRecord = Record<string, unknown>;
@@ -472,6 +474,7 @@ function isSyntheticAcpMessage(m: BiliMessage): boolean {
         m.id.startsWith("acp_summary_") ||
         m.id.startsWith("acp_imgnote_") ||
         m.id.startsWith("acp_loop_") ||
+        m.id.startsWith("acp_latched_nudge_") ||
         m.id.startsWith("acp_tail_") ||
         m.id.startsWith("acp_retrieved_") ||
         m.id.startsWith("acp_deferred_") ||
@@ -1720,6 +1723,9 @@ function applyPurgeErrorInputEntry<T extends BiliMessage>(m: T, entry: Committed
 
 function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): T {
     const existingText = readMessageText(m);
+    if (!m.imageBase64 && !m.imagePart && collectMediaInfos(m).length === 0 && existingText.includes(stubText)) {
+        return m;
+    }
     const isCcrPlaceholder = isStoredPlaceholderText(existingText);
     const stubLines = stubText.split("\n");
     let stubCursor = 0;
@@ -1731,6 +1737,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
 
     if (Array.isArray(m.rawGoogleParts)) {
         let modifiedFunctionResponse = false;
+        let modifiedTopImage = false;
         let lastProjectedFrText: string | undefined;
 
         const nextParts = m.rawGoogleParts.map((raw) => {
@@ -1739,6 +1746,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
             // Top-level inlineData / inline_data image part
             const topImg = extractGoogleInlineImage(raw);
             if (topImg) {
+                modifiedTopImage = true;
                 const replacement: GooglePart = { text: nextStub() };
                 if (typeof raw.thoughtSignature === "string") {
                     replacement.thoughtSignature = raw.thoughtSignature;
@@ -1784,6 +1792,34 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
 
             return raw;
         });
+
+        if (!modifiedFunctionResponse && !modifiedTopImage) {
+            if (isCcrPlaceholder && !existingText.includes(stubText) && m.rawGoogleParts.some((raw) => isPlainRecord(raw) && isPlainRecord(raw.functionResponse))) {
+                const nextText = `${existingText}\n${stubText}`;
+                const updatedParts = m.rawGoogleParts.map((raw) => {
+                    if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) return raw;
+                    const fr = raw.functionResponse;
+                    return {
+                        ...(raw as GooglePart),
+                        functionResponse: {
+                            ...(fr as NonNullable<GooglePart["functionResponse"]>),
+                            response: { output: nextText },
+                        },
+                    };
+                });
+                const copy = withUpdatedText(m, nextText, { rawGoogleParts: updatedParts });
+                delete copy.imagePart;
+                delete copy.imageBase64;
+                delete copy.imageMediaType;
+                return copy;
+            }
+            if (!m.imageBase64 && !m.imagePart) return m;
+            const copy = { ...m };
+            delete copy.imagePart;
+            delete copy.imageBase64;
+            delete copy.imageMediaType;
+            return copy;
+        }
 
         let nextText: string;
         if (modifiedFunctionResponse && lastProjectedFrText !== undefined) {
@@ -1958,6 +1994,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             idleColdTriggered: false,
             snipCommittedCount: 0,
             snipSavingsTokens: 0,
+            newlyCommitted: [],
         };
     }
 
@@ -2039,6 +2076,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
     let lastSnipTurn = baseLedger.lastSnipTurn;
+    const newlyCommitted: Array<{ messageId: string; savedTokens: number }> = [];
 
     const commitCandidate = (c: BatchPruneCandidate) => {
         if (c.storeSpec && nextStore) {
@@ -2054,6 +2092,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         out[c.messageIndex] = applyCommittedEntry(out[c.messageIndex]!, committedEntry);
         committedNow += 1;
         committedSavingsTokens += c.savedTokens;
+        newlyCommitted.push({ messageId: c.messageId, savedTokens: c.savedTokens });
     };
 
     if (gate.allow) {
@@ -2246,5 +2285,6 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         idleColdTriggered: isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache",
         snipCommittedCount,
         snipSavingsTokens,
+        newlyCommitted,
     };
 }

@@ -15,7 +15,7 @@ import {
 } from "acp-kernel";
 import { parseCompressSettings } from "../src/config.ts";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
-import { adoptContentStore, drainPendingRetrievals, executeRetrieve, retrieveToolName, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes, type CcrSettings } from "../src/store.ts";
+import { adoptContentStore, commitRetrievalsWithRollback, drainPendingRetrievals, executeRetrieve, retrieveToolName, rollbackCommittedRetrievals, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes, type CcrSettings } from "../src/store.ts";
 import { RETRIEVE_TOOL_NAME } from "../src/compress-tool.ts";
 import { restoreExportDirName } from "../src/image-restore.ts";
 import { getSession, resetSessionCompression } from "../src/session.ts";
@@ -975,4 +975,55 @@ test("AC-R3-K3: ccr.retrieveInlineTokens merges across levels, propagates throug
     const defaultRun = runWithText("t-k3-default", largeText, cfgDefault);
     assert.equal(defaultRun.res.outcome, "success");
     assert.ok(defaultRun.res.text.includes("<acp-retrieved-file"), "unset retrieveInlineTokens must preserve 4000-tok default export");
+});
+
+test("commitRetrievalsWithRollback + rollbackCommittedRetrievals restores deferredProxy, ccrDropNotes, and lost CCR refs", () => {
+    const { session, ref } = seedCCR();
+    seedLegacyCarrier(session, ref);
+    session.pendingRetrievals.push({
+        ref: "acp_deferred_rb_1",
+        tokens: 25,
+        chars: 100,
+        queuedAt: Date.now(),
+        ccr: false,
+        deferredProxy: true,
+        injection: { id: "acp_deferred_rb_1", role: "user", contentType: "text", text: "[bili · acp_status result]\nfirst" },
+    });
+    session.metadata.ccrDropNotes = [
+        { id: "note-old", refs: ["m00099"], reason: "earlier failure", createdAt: 100 },
+    ];
+
+    assert.equal(commitRetrievalsWithRollback(session, ["nonexistent"], ["no-such-note"]), undefined);
+
+    const rb = commitRetrievalsWithRollback(session, ["acp_deferred_rb_1", ref], ["note-old"]);
+    assert.ok(rb !== undefined, "matching commit must produce a rollback snapshot");
+    assert.equal(session.pendingRetrievals.length, 0);
+    assert.equal(session.metadata.ccrDropNotes, undefined);
+    assert.equal(session.stats.retrieveDelivered, 1);
+
+    // Concurrent new deferred item + new drop note arrive while response is streaming.
+    session.pendingRetrievals.push({
+        ref: "acp_deferred_new",
+        tokens: 10,
+        chars: 40,
+        queuedAt: Date.now(),
+        ccr: false,
+        deferredProxy: true,
+        injection: { id: "acp_deferred_new", role: "user", contentType: "text", text: "[bili · acp_status result]\nsecond" },
+    });
+
+    const rolledBack = rollbackCommittedRetrievals(session, rb!, "upstream stream truncated");
+    assert.equal(rolledBack, true);
+    assert.deepEqual(
+        session.pendingRetrievals.map((p) => p.ref),
+        ["acp_deferred_rb_1", "acp_deferred_new"],
+        "restored deferredProxy item must prepend ahead of concurrent entries without duplication",
+    );
+    assert.equal(session.stats.retrieveDelivered, 0, "CCR delivered count must roll back");
+    assert.equal(session.stats.retrieveDropped, 1, "lost CCR item must count as dropped");
+    const notes = snapshotRetrievalNotes(session);
+    assert.equal(notes.length, 2, "both old restored note and new CCR drop note must exist");
+    assert.equal(notes[0]!.id, "note-old");
+    assert.ok(notes[1]!.refs.includes(ref));
+    assert.equal(notes[1]!.reason, "upstream stream truncated");
 });

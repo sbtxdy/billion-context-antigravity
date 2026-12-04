@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
-import { judgeInboundOutbound, maybeRunInvariantJudge, maybeJudgeContinuity, _setInvariantJudgeForTest, activeBlockCoveredIds, type JudgeVerdict } from "../src/invariant-judge.js";
+import { judgeInboundOutbound, maybeRunInvariantJudge, maybeJudgeContinuity, _setInvariantJudgeForTest, activeBlockCoveredIds, activeCcrStoredRefs, type JudgeVerdict } from "../src/invariant-judge.js";
 import { setLogCapture } from "../src/logger.js";
 import { createInitialState, type CompressionBlock } from "acp-kernel";
 
@@ -891,4 +891,116 @@ test("#4401/#5866 NEG: exit call quoting a range the inbound call never had stay
   const v = judgeInboundOutbound([head, c1, c2, ...pairIn, tail], [head, ...pairOut, tail], { coveredIds: new Set([c1.id, c2.id]) });
   assert.equal(v.ok, false);
   assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"), JSON.stringify(v.violations));
+});
+
+test("ccr ceiling: >128 distinct host-backed CCR placeholders pass with storedCcrRefs while unbacked/duplicate still trip exemption-overflow", () => {
+  const head = mk("user", "text", "preamble");
+  const tail = mk("user", "text", "new question");
+  const entry: CoreMessage[] = [head];
+  const exit: CoreMessage[] = [head];
+  const storedCcrRefs = new Set<string>();
+  const fullOutput = "verbose tool output ".repeat(300);
+
+  for (let k = 1; k <= 150; k++) {
+    const ref = `m${String(k).padStart(5, "0")}`;
+    const callId = `call_ccr_${k}`;
+    const tc = mk("assistant", "tool-call", "{}", { toolName: "shell", toolCallId: callId });
+    entry.push(tc, mk("tool", "tool-result", fullOutput, { toolName: "shell", toolCallId: callId }));
+    exit.push(tc, mk("tool", "tool-result", ccrPlaceholder(ref, "shell output", "4,000", `cmd ${k}`), { toolName: "shell", toolCallId: callId }));
+    storedCcrRefs.add(ref);
+  }
+  entry.push(tail);
+  exit.push(tail);
+
+  // 1. Host-proven storedCcrRefs bounds all 150 distinct CCR placeholders.
+  const backed = judgeInboundOutbound(entry, exit, { storedCcrRefs });
+  assert.equal(backed.ok, true, JSON.stringify(backed.violations));
+  assert.equal(backed.exempt?.ccr, 150);
+
+  // 2. Without storedCcrRefs (no host state), full ccr volume counts -> exemption-overflow.
+  const unbackedNoState = judgeInboundOutbound(entry, exit);
+  assert.equal(unbackedNoState.ok, false);
+  assert.ok(unbackedNoState.violations.some((x) => x.kind === "exemption-overflow"));
+
+  // 3. With unrelated storedCcrRefs, unbacked fake CCR placeholders still trip exemption-overflow.
+  const wrongRefs = new Set(Array.from({ length: 150 }, (_, i) => `m${String(90001 + i).padStart(5, "0")}`));
+  const unbackedWrong = judgeInboundOutbound(entry, exit, { storedCcrRefs: wrongRefs });
+  assert.equal(unbackedWrong.ok, false);
+  assert.ok(unbackedWrong.violations.some((x) => x.kind === "exemption-overflow"));
+
+  // 4. Per-ref deduplication teeth: 150 duplicate placeholders all referencing one backed ref still trip exemption-overflow.
+  const dupEntry: CoreMessage[] = [head];
+  const dupExit: CoreMessage[] = [head];
+  for (let k = 1; k <= 150; k++) {
+    const callId = `call_dup_${k}`;
+    const tc = mk("assistant", "tool-call", "{}", { toolName: "shell", toolCallId: callId });
+    dupEntry.push(tc, mk("tool", "tool-result", fullOutput, { toolName: "shell", toolCallId: callId }));
+    dupExit.push(tc, mk("tool", "tool-result", ccrPlaceholder("m00001", "shell output", "4,000", "dup"), { toolName: "shell", toolCallId: callId }));
+  }
+  dupEntry.push(tail);
+  dupExit.push(tail);
+  const dupVerdict = judgeInboundOutbound(dupEntry, dupExit, { storedCcrRefs: new Set(["m00001"]) });
+  assert.equal(dupVerdict.ok, false);
+  assert.ok(dupVerdict.violations.some((x) => x.kind === "exemption-overflow"));
+});
+
+test("activeCcrStoredRefs: returns undefined for absent/empty/throwing proxies and exact refs for populated stores", () => {
+  assert.equal(activeCcrStoredRefs(undefined), undefined);
+  assert.equal(activeCcrStoredRefs(null), undefined);
+  assert.equal(activeCcrStoredRefs({}), undefined);
+  assert.equal(activeCcrStoredRefs({ byRef: {} }), undefined);
+  const throwingProxy = {
+    get byRef(): Record<string, unknown> {
+      throw new Error("corrupt lazy store");
+    },
+  };
+  assert.equal(activeCcrStoredRefs(throwingProxy), undefined);
+  const refs = activeCcrStoredRefs({ byRef: { m00001: {}, m00002: {} } });
+  assert.deepEqual(refs, new Set(["m00001", "m00002"]));
+});
+
+test("maybeRunInvariantJudge + maybeJudgeContinuity thread storedCcrRefs on >128 Google CCR placeholders", () => {
+  const seen: JudgeVerdict[] = [];
+  _setInvariantJudgeForTest(true, (v) => seen.push(v));
+  try {
+    const entry: CoreMessage[] = [mk("user", "text", "start")];
+    const contents: Array<Record<string, unknown>> = [{ role: "user", parts: [{ text: "start" }] }];
+    const storedCcrRefs = new Set<string>();
+    const fullOutput = "verbose tool output ".repeat(300);
+
+    for (let k = 1; k <= 140; k++) {
+      const ref = `m${String(k).padStart(5, "0")}`;
+      const callId = `call_g_${k}`;
+      entry.push(
+        mk("assistant", "tool-call", "{}", { toolName: "shell", toolCallId: callId }),
+        mk("tool", "tool-result", fullOutput, { toolName: "shell", toolCallId: callId }),
+      );
+      contents.push(
+        { role: "model", parts: [{ functionCall: { name: "shell", id: callId, args: {} } }] },
+        { role: "user", parts: [{ functionResponse: { name: "shell", id: callId, response: { output: ccrPlaceholder(ref, "shell output", "4,000") } } }] },
+      );
+      storedCcrRefs.add(ref);
+    }
+    entry.push(mk("user", "text", "next"));
+    contents.push({ role: "user", parts: [{ text: "next" }] });
+
+    const googleBody = JSON.stringify({ contents });
+    maybeRunInvariantJudge({ originalMessages: entry, body: googleBody, protocol: "google", sessionId: "s-ccr-google", storedCcrRefs });
+    assert.equal(seen.at(-1)?.ok, true, JSON.stringify(seen.at(-1)?.violations));
+    assert.equal(seen.at(-1)?.exempt?.ccr, 140);
+
+    const googleBodyGrow = JSON.stringify({
+      contents: [
+        ...contents,
+        { role: "model", parts: [{ text: "answer" }] },
+        { role: "user", parts: [{ text: "follow-up" }] },
+      ],
+    });
+    maybeJudgeContinuity(googleBody, googleBodyGrow, "google", "s-ccr-google", undefined, undefined, undefined, undefined, undefined, storedCcrRefs);
+    assert.equal(seen.at(-1)?.ok, true, JSON.stringify(seen.at(-1)?.violations));
+    assert.equal(seen.at(-1)?.lane, "loop");
+    assert.equal(seen.at(-1)?.exempt?.ccr, 140);
+  } finally {
+    _setInvariantJudgeForTest(false);
+  }
 });

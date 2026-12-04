@@ -47,12 +47,12 @@ test("importSnapshot drops malformed entries; aged chains stay permanent (#1724)
     assert.equal(r.importSnapshot([{ sessionId: "ok", depth: 3, tailHash: "t", itemHashes: ["h1", "h2"], lastSeen: Date.now() - 400 * 24 * 60 * 60 * 1000 }]), 1, "permanent chains import regardless of age");
 });
 
-test("flush writes the snapshot file; hydrate reattaches after a restart", () => {
+test("flush writes the snapshot file; hydrate reattaches after a restart", async () => {
     const m = messages(6);
     const aff = prefixAffinity.resolve(m);
     assert.ok(aff && aff.via === "new");
     prefixAffinity.note(aff.sessionId, aff.incomingDepth, aff.tailHash, aff.itemHashes);
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
 
     const file = path.join(tmp, "billion-context", "prefix-affinity.json");
     assert.ok(fs.existsSync(file));
@@ -132,7 +132,7 @@ test("sustained mutations cannot starve the write — max-delay budget (#1834)",
     try {
         assert.ok(sawFile, "re-armed debounce must still flush within the 5s max-delay budget (#1834)");
     } finally {
-        flushPrefixAffinity(); // settle any pending timer from the churn
+        await flushPrefixAffinity(); // settle any pending timer from the churn
     }
 });
 
@@ -153,7 +153,7 @@ test("persist.debounceMs knob is honored — a larger window defers the write (#
         assert.ok(fs.existsSync(file), "the write still lands after the 1500ms knob window");
     } finally {
         delete process.env.BILI_PERSIST_DEBOUNCE_MS;
-        flushPrefixAffinity();
+        await flushPrefixAffinity();
     }
 });
 
@@ -179,11 +179,11 @@ test("persist.maxDelayMs knob is honored — a small cap beats a huge debounce u
     } finally {
         delete process.env.BILI_PERSIST_DEBOUNCE_MS;
         delete process.env.BILI_PERSIST_MAX_DELAY_MS;
-        flushPrefixAffinity();
+        await flushPrefixAffinity();
     }
 });
 
-test("writeSnapshot unions with on-disk chains instead of clobbering a sibling instance's (#1724)", () => {
+test("writeSnapshot unions with on-disk chains instead of clobbering a sibling instance's (#1724)", async () => {
     const m6 = messages(6);
     const a = prefixAffinity.resolve(m6);
     assert.ok(a);
@@ -198,14 +198,14 @@ test("writeSnapshot unions with on-disk chains instead of clobbering a sibling i
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ version: 1, entries: [...sib.exportSnapshot(), ...prefixAffinity.exportSnapshot()] }));
 
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { entries: { sessionId: string }[] };
     const ids = parsed.entries.map((e) => e.sessionId);
     assert.ok(ids.includes(a.sessionId), "our own chain survives our own write");
     assert.ok(ids.includes(b.sessionId), "sibling chain preserved across our write (#1724)");
 });
 
-test("merge keeps the deeper disk copy when our in-memory snapshot is stale (#1724)", () => {
+test("merge keeps the deeper disk copy when our in-memory snapshot is stale (#1724)", async () => {
     const a = prefixAffinity.resolve(messages(6));
     assert.ok(a);
     prefixAffinity.note(a.sessionId, a.incomingDepth, a.tailHash, a.itemHashes);
@@ -216,12 +216,12 @@ test("merge keeps the deeper disk copy when our in-memory snapshot is stale (#17
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ version: 1, entries: [deeper] }));
 
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { entries: { depth: number }[] };
     assert.equal(parsed.entries[0].depth, mine.depth + 2, "fresher disk copy not rolled back by our stale write");
 });
 
-test("writeSnapshot re-applies the store's bounds to the union (LRU cap; chains are permanent) (#1724)", () => {
+test("writeSnapshot re-applies the store's bounds to the union (LRU cap; chains are permanent) (#1724)", async () => {
     const a = prefixAffinity.resolve(messages(7));
     assert.ok(a);
     prefixAffinity.note(a.sessionId, a.incomingDepth, a.tailHash, a.itemHashes);
@@ -236,7 +236,7 @@ test("writeSnapshot re-applies the store's bounds to the union (LRU cap; chains 
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ version: 1, entries: pads }));
 
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { entries: { sessionId: string }[] };
     const ids = new Set(parsed.entries.map((e) => e.sessionId));
     assert.ok(ids.has(a.sessionId), "our own chain survives the capped write");
@@ -245,7 +245,7 @@ test("writeSnapshot re-applies the store's bounds to the union (LRU cap; chains 
     assert.equal(parsed.entries.length, MAX_TRACKED_SESSIONS, "file stays bounded at the tracked-chain cap instead of growing per churned chain");
 });
 
-test("chains are permanent at write time — age alone never prunes (#1724)", () => {
+test("chains are permanent at write time — age alone never prunes (#1724)", async () => {
     const now = Date.now();
     const file = path.join(tmp, "billion-context", "prefix-affinity.json");
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -254,14 +254,14 @@ test("chains are permanent at write time — age alone never prunes (#1724)", ()
         { sessionId: "pfa-fresh", depth: 2, tailHash: "tf", itemHashes: ["h"], lastSeen: now },
     ] }));
 
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { entries: { sessionId: string }[] };
     const ids = new Set(parsed.entries.map((e) => e.sessionId));
     assert.ok(ids.has("pfa-year-old"), "a 400-day-old chain survives the write — permanence means only the LRU cap, never age");
     assert.ok(ids.has("pfa-fresh"), "fresh entry untouched");
 });
 
-test("a malformed disk entry cannot win a same-depth merge or persist (#1724)", () => {
+test("a malformed disk entry cannot win a same-depth merge or persist (#1724)", async () => {
     const a = prefixAffinity.resolve(messages(6));
     assert.ok(a);
     prefixAffinity.note(a.sessionId, a.incomingDepth, a.tailHash, a.itemHashes);
@@ -269,7 +269,7 @@ test("a malformed disk entry cannot win a same-depth merge or persist (#1724)", 
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ version: 1, entries: [{ sessionId: a.sessionId, depth: a.incomingDepth, tailHash: "deadbeef" }] }));
 
-    flushPrefixAffinity();
+    await flushPrefixAffinity();
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { entries: { tailHash: string; itemHashes: string[] }[] };
     const ours = parsed.entries.find((e) => e.tailHash === a.tailHash);
     assert.ok(ours, "the corrupt same-depth copy is rejected, our valid chain is written back");

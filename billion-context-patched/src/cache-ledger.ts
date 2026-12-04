@@ -1727,7 +1727,7 @@ function recordFoldRecovery(led: CacheLedger, at: number, S: number, seq: number
 /** Record compression folds materialized as new kernel blocks. Proxy mode
  *  calls this eagerly at the applyCompression site; plugin mode folds are
  *  caught lazily by detectNewFolds() via the blockId high-water mark. */
-export function recordCacheFoldsFromBlocks(session: Session, blocks: CompressionBlock[], geo?: { V?: number; Vp?: number }): void {
+export function recordCacheFoldsFromBlocks(session: Session, blocks: CompressionBlock[], geo?: { V?: number; Vp?: number; liveSavingsByBlockId?: ReadonlyMap<string, number> }): void {
     if (blocks.length === 0) return;
     const led = getCacheLedger(session);
     let closeFrom = 0;
@@ -1736,7 +1736,7 @@ export function recordCacheFoldsFromBlocks(session: Session, blocks: Compression
         if (id <= led.lastBlockId) continue;
         const foldRow: UsageForkRow = {
             at: b.createdAt || Date.now(),
-            S: b.compressedTokens,
+            S: geo?.liveSavingsByBlockId?.get(b.blockId) ?? b.compressedTokens,
             sigma: Math.ceil(b.summary.length / 4),
             X: b.startRef ? prefixTokensBeforeRef(session, b.startRef) : undefined,
             V: geo?.V,
@@ -2417,9 +2417,10 @@ export interface OutboundEstimateSnapshot {
     lastLocalTextEstimate: number | undefined;
     lastLocalTextEstimateOrigin: string | undefined;
     inputTokensTotal: number;
+    sendSeq?: number;
 }
 
-export function snapshotOutboundContextEstimates(session: Session): OutboundEstimateSnapshot {
+export function snapshotOutboundContextEstimates(session: Session, sendSeqOverride?: number): OutboundEstimateSnapshot {
     return {
         localInputEstimate: session.stats.localInputEstimate,
         contextEstimateTokens: session.stats.contextEstimateTokens,
@@ -2429,6 +2430,7 @@ export function snapshotOutboundContextEstimates(session: Session): OutboundEsti
         lastLocalTextEstimate: session.stats.lastLocalTextEstimate,
         lastLocalTextEstimateOrigin: session.stats.lastLocalTextEstimateOrigin,
         inputTokensTotal: session.stats.inputTokens,
+        sendSeq: sendSeqOverride ?? session.transient?.sendSeq,
     };
 }
 
@@ -2441,6 +2443,9 @@ export function restoreOutboundContextEstimatesOnAbort(
     snapshot: OutboundEstimateSnapshot | undefined,
 ): boolean {
     if (!snapshot) return false;
+    if (snapshot.sendSeq !== undefined && session.transient?.sendSeq !== undefined && session.transient.sendSeq !== snapshot.sendSeq) {
+        return false;
+    }
     if (session.stats.contextTokensSource !== "estimate") return false;
     if (snapshot.contextTokensSource !== "usage") return false;
     if (session.stats.inputTokens !== snapshot.inputTokensTotal) return false;
@@ -2505,6 +2510,9 @@ export function settleUsageReport(
         session.stats.lastUsageGradeTokens = session.stats.lastInputTokens;
         session.stats.lastUsagePayloadUpper = session.stats.localInputEstimate ?? 0;
         session.stats.lastInputTokensSource = "usage";
+        if (session.transient?.unsettledArchiveSavingsByRawId) {
+            delete session.transient.unsettledArchiveSavingsByRawId;
+        }
         // #3148: a real usage report supersedes the failed-round arm — drop the
         // visibility marker so acp_status stops advertising a stale emergency state.
         delete session.stats.emergencyShrinkAt;

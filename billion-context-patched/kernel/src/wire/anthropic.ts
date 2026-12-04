@@ -72,12 +72,6 @@ export type AnthropicRequestBody = {
   [key: string]: unknown;
 };
 
-export function extractSystem(system: AnthropicRequestBody["system"]): string {
-  if (!system) return "";
-  if (typeof system === "string") return system;
-  return system.map((b) => b.text).join("\n\n");
-}
-
 export function buildSystem(
   text: string,
   original: AnthropicRequestBody["system"],

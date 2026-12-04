@@ -17,7 +17,7 @@ import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { redactSecretsInText } from "./secret-redact.js";
 import { ccrEnabled, retrieveToolName } from "./store.js";
 import { log as loggerLog } from "./logger.js";
-import type { Session } from "./session.js";
+import { bumpFoldEpoch, type Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
 const EFFECTIVE_ABSORB_KEY = "effectiveAbsorb";
@@ -135,6 +135,7 @@ export function executeAbsorb(args: unknown, callId: string | undefined, absorb:
         // prepare hides the pair.
         ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + record.tokensReclaimed;
         ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - record.tokensReclaimed);
+        bumpFoldEpoch(ctx.session);
         log(`[acp-absorb] ${outcome.resultText} (credit -${record.tokensReclaimed} tok)`);
     } else {
         log(`[acp-absorb] ${outcome.resultText}`);

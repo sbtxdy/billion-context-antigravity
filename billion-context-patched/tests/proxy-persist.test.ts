@@ -249,7 +249,7 @@ await withTempStore("hasPending reflects the debounce timer", async (store) => {
     assert.equal(store.hasPending(s.id), false);
     store.scheduleSave(s);
     assert.equal(store.hasPending(s.id), true);
-    await settle();
+    assert.equal(await store.afterNextFlush(s.id), true);
     assert.equal(store.hasPending(s.id), false);
 });
 

@@ -1840,6 +1840,8 @@ export type Prepared = {
      *  avoiding duplicate inbound capture/judge churn and stripping stale
      *  continuationToken on any loop Round-2 re-send. */
     continuationReplay?: boolean;
+    /** Read-only token probe (`:countTokens`): skip mainSend accounting and shrink arms. */
+    countTokensProbe?: boolean;
     /** True when the session is driven by a cooperative agent-side plugin
      *  (x-bili-plugin header, see src/plugin.ts): tools are native, the
      *  response must pass through verbatim, and usage is sniffed instead of
@@ -1902,6 +1904,10 @@ export type Prepared = {
      *  session.metadata.latchedNudges only when upstream completes cleanly
      *  without a fold covering the turn. */
     pendingNudgeLatch?: { anchorId: string; text: string };
+    /** Plain-text deferred retrieval / drop-note tails injected on THIS Google
+     *  turn, committed to session.metadata.latchedTails on clean completion
+     *  when their anchorId survives (preserves prefix KV cache & model recall). */
+    pendingTailLatches?: { anchorId: string; text: string }[];
     /** Ephemeral user-side tail messages (deferred retrievals + corrective
      *  drop notes) attached to Round 1 on the Google wire; preserved into
      *  in-loop Round 2+ re-requests and refreshFolded so an in-turn compress/
@@ -3184,6 +3190,7 @@ export async function preflightCompressIfNeeded(
     log: (level: string, msg: string) => void,
     instanceId: string,
     v1Meta?: Record<string, unknown>,
+    isOverflowRefold = false,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #3450: when an upstream-stated overflow proved this provider bills the
@@ -3438,7 +3445,7 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    if (!isOverflowRefold && (compressionCommitted || preflightSpent)) {
         if (!preflightGateBlockedLogged.has(session.id)) {
             preflightGateBlockedLogged.add(session.id);
             log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted by a client disconnect"}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
@@ -3489,7 +3496,7 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    const probeForEvidence = !isOverflowRefold && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has

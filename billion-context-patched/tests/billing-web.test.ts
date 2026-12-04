@@ -14,17 +14,17 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // Hermetic config + legacy storage baseline (same discipline as
 // tests/issue3199-overview-cold-scan.test.ts): a developer machine's real
 // billion-context.json and unified store must not leak into these rows.
-process.env.BILI_CONFIG_FILE = path.join(
-    mkdtempSync(path.join(tmpdir(), "bili-billing-web-")),
-    "no-config.json",
-);
+const billingWebConfigDir = mkdtempSync(path.join(tmpdir(), "bili-billing-web-"));
+const billingWebStateDir = mkdtempSync(path.join(tmpdir(), "bili-billing-web-state-"));
+const billingWebSessionsDir = mkdtempSync(path.join(tmpdir(), "bili-billing-web-sessions-"));
+process.env.BILI_CONFIG_FILE = path.join(billingWebConfigDir, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
-process.env.XDG_STATE_HOME = `${import.meta.dirname ?? "."}/.billing-web-state-${process.pid}`;
+process.env.XDG_STATE_HOME = billingWebStateDir;
 // Isolate the disk index from the real machine corpus (same discipline as
 // tests/issue3199-overview-cold-scan.test.ts): buildOverview walks the
 // sessions dir when no index row exists, and this suite asserts exact USD
 // totals — a real session with priced folds would break them.
-process.env.BILI_SESSIONS_DIR = mkdtempSync(path.join(tmpdir(), "bili-billing-web-sessions-"));
+process.env.BILI_SESSIONS_DIR = billingWebSessionsDir;
 
 import { handleConfigPut, handlePricingGet } from "../src/web/api.js";
 import { buildOverview, buildSessionList, _resetDiskCacheForTest, _diskScanStatsForTest } from "../src/web/sessions-data.ts";
@@ -37,6 +37,11 @@ import { resolveBillingPrice, setBillingOverrides } from "../src/billing.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { renderPage } from "../src/web/page.ts";
 import { rmrf } from "./tmp-rm.ts";
+process.once("exit", () => {
+    rmrf(billingWebConfigDir);
+    rmrf(billingWebStateDir);
+    rmrf(billingWebSessionsDir);
+});
 
 function resetState(): void {
     setRegistryForTest({}, { "somehost/claude-bill": { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 } });

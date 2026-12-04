@@ -12,10 +12,6 @@ export function defaultCountTokens(text: string): number {
   return cjkCount + Math.ceil((text.length - cjkCount) / 4);
 }
 
-export function estimateMessageTokens(text: string | undefined): number {
-  return defaultCountTokens(text ?? "");
-}
-
 /** Guarded contribution of a host-projected thinking payload to the metered
  *  message size. Non-finite or non-positive values are treated as absent (0),
  *  so a bad host value can never poison the accounting. */

@@ -2,7 +2,7 @@ import { BLOCKED_REF } from "./refs.js";
 import { RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { resolveAbsorbConfig } from "./absorb.js";
 import { resolveCcrConfig } from "./ccr.js";
-import type { CompressionState, CoreMessage, ViewLatchEntry } from "./types.js";
+import type { CoreMessage, ViewLatchEntry } from "./types.js";
 import type { NodeIO, PipelineNode, PipelineContext } from "./pipeline.js";
 
 /** Stash the post-prune, pre-transform view (#3939 ⑤). The view-latch node
@@ -158,10 +158,4 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
       ...(digest !== undefined ? { viewLatchConfigDigest: digest } : {}),
     },
   };
-}
-
-/** #3939 ⑤: a successful fold rewrote history — the latch refresh rides it. */
-export function resetViewLatches(state: CompressionState): CompressionState {
-  if (state.viewLatches === undefined) return state;
-  return { ...state, viewLatches: undefined };
 }

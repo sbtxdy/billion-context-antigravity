@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { configFile } from "../paths.js";
 import {
+    diffRestartRequiredKeys,
     isUrlLikeKey,
     parseBiliConfig,
     parseCacheKeepaliveSettings,
@@ -13,7 +14,6 @@ import {
     parseUpstreamProxyMode,
     passthroughState,
     rejectLegacyRoute,
-    RESTART_REQUIRED_CONFIG_KEYS,
     type UpstreamProxyMode,
 } from "../config.js";
 import { log } from "../logger.js";
@@ -191,9 +191,7 @@ export async function handleConfigPut(
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
         const prev = readConfig();
-        const restartKeys = RESTART_REQUIRED_CONFIG_KEYS.filter(
-            (k) => JSON.stringify(prev[k]) !== JSON.stringify(next[k]),
-        );
+        const restartKeys = diffRestartRequiredKeys(prev, next);
         const restartRequired = restartKeys.length > 0;
         try {
             atomicWriteConfig(next);
@@ -287,7 +285,8 @@ export async function handleConfigPut(
         return sendError(res, 400, "dsh.* settings were removed (#3651): dsh native compaction is refused unconditionally — delete the key(s) from your config");
     }
 
-    const config = readConfig();
+    const prev = readConfig();
+    const config = structuredClone(prev);
     if (hasProviders) config.providers = rawProviders;
     if (hasProxy) {
         if (proxy) config.upstreamProxy = proxy;
@@ -306,9 +305,11 @@ export async function handleConfigPut(
         if (billing && Object.keys(billing.prices).length > 0) config.billing = billing;
         else delete config.billing;
     }
+    const restartKeys = diffRestartRequiredKeys(prev, config);
+    const restartRequired = restartKeys.length > 0;
     try {
         atomicWriteConfig(config);
-        onChanged?.({ restartRequired: false });
+        onChanged?.({ restartRequired });
     } catch (error) {
         return sendError(res, 500, `failed to apply config: ${String(error)}`);
     }
@@ -320,7 +321,11 @@ export async function handleConfigPut(
     if (hasPassthrough) changed.push("passthrough");
     log("info", `[acp-web] configuration updated (${changed.join(", ") || "none"})`);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, providers: hasProviders && rawProviders ? Object.keys(rawProviders).length : undefined }));
+    res.end(JSON.stringify({
+        ok: true,
+        providers: hasProviders && rawProviders ? Object.keys(rawProviders).length : undefined,
+        ...(restartRequired ? { restartRequired: true, restartKeys } : {}),
+    }));
 }
 
 function sendError(res: ServerResponse, status: number, message: string): void {

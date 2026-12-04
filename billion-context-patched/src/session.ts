@@ -365,6 +365,12 @@ export type Session = {
          *  system-prompt fingerprint jump: set when a turn actually defers, and
          *  cleared only once a subsequent turn arrives with a stable system prompt. */
         sysPromptNudgeDeferred?: boolean;
+        /** Unsettled lossless archive savings (newly committed batch-prune entries
+         *  plus newly CCR-archived prior-turn outputs) already active on the wire
+         *  since the last settled upstream usage report. Keyed by raw message id so
+         *  repeated 503/abort retries stay idempotent and never trigger secondary
+         *  lossy truncation; cleared by settleUsageReport & resetSessionCompression. */
+        unsettledArchiveSavingsByRawId?: Map<string, number>;
         /** #5683/#5943: the conversation's live nudge CREDIT plus the policy
          *  flags, for the unprompted/out-of-bounds gates (src/unprompted-gate.ts).
          *  Re-stamped on every prepare (injected rounds re-mint the window,
@@ -389,6 +395,12 @@ export type Session = {
          *  the TTL lapses. In-memory only — a restart replants nothing, and a
          *  restart also drops the truncated stream it described. */
         truncatedUpstream?: { at: number; protocol: string; cause: "eof" | "read-error" };
+        /** Monotonic outbound request sequence for this session (guards out-of-lock abort/replay races). */
+        sendSeq?: number;
+        /** Monotonic compression-fold epoch for this session (guards out-of-lock pendingFold* cleanup). */
+        foldEpoch?: number;
+        /** Guards concurrent first-turn fork/resume adoption before stats.requests increments. */
+        firstTurnInitDone?: boolean;
         /** #6963: the exact inner request bytes the last v1internal egress
          *  carried — what upstream minted any continuationToken for. A
          *  continuation leg replays them byte-identical (splicing back only
@@ -399,6 +411,7 @@ export type Session = {
         v1ContinuationReplay?: {
             body: string;
             at: number;
+            sendSeq?: number;
             compressInjected?: boolean;
             processedMessages?: CoreMessage[];
             originalMessages?: CoreMessage[];
@@ -413,6 +426,7 @@ export type Session = {
             attachedTailMessages?: CoreMessage[];
             sanctionedLatchedTexts?: string[];
             pendingNudgeLatch?: { anchorId: string; text: string };
+            pendingTailLatches?: { anchorId: string; text: string }[];
         };
     };
     id: string;
@@ -1672,6 +1686,22 @@ export function totalInFlight(): number {
     return n;
 }
 
+/** Allocate the next monotonic outbound request sequence for out-of-lock race guards. */
+export function nextSendSeq(session: Session): number {
+    const t = (session.transient ??= {});
+    const seq = (t.sendSeq ?? 0) + 1;
+    t.sendSeq = seq;
+    return seq;
+}
+
+/** Advance the fold epoch when new pending fold/prune flags or credits are armed. */
+export function bumpFoldEpoch(session: Session): number {
+    const t = (session.transient ??= {});
+    const epoch = (t.foldEpoch ?? 0) + 1;
+    t.foldEpoch = epoch;
+    return epoch;
+}
+
 /** Serialize a critical section per session. Each call chains onto the
  *  previous lockChain, so concurrent requests for the same session execute
  *  strictly one-at-a-time. This prevents two processTurn / stream-rewriter
@@ -1849,7 +1879,13 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.batchPrune;
     delete session.metadata.emergencyTruncate;
     delete session.metadata.ingestClean;
-    if (session.transient) delete session.transient.sysPromptNudgeDeferred;
+    delete session.metadata.latchedNudges;
+    delete session.metadata.latchedTails;
+    if (session.transient) {
+        delete session.transient.sysPromptNudgeDeferred;
+        delete session.transient.unsettledArchiveSavingsByRawId;
+        delete session.transient.v1ContinuationReplay;
+    }
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;
     session.ccrReconcilePending = false;

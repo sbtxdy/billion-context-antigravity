@@ -772,3 +772,169 @@ test("runCompressLoop Google re-request: parallel proxy-only calls [compress (si
     const frNames = (userFrTurns[0]!.parts ?? []).filter((p) => p.functionResponse !== undefined).map((p) => p.functionResponse?.name);
     assert.deepEqual(frNames, ["compress", "acp_status"]);
 });
+
+test("runCompressLoop parallel [compress, write_file]: enqueues deferred compress receipt on commit and no-op, and avoids id-less collisions", async () => {
+    const core = createCore();
+    const config = defaultConfig(400_000);
+    const session = createSession("google-loop-parallel-compress-deferred");
+
+    const oldPad = "history block detail ".repeat(110); // ~2310 chars per message
+    const recentPad = "recent turn context ".repeat(420); // ~8400 chars per message (> preserveRecentTokens 5000 across tail)
+    const initialContents: Array<{ role: string; parts: GooglePart[] }> = [
+        { role: "user", parts: [{ text: `u1 ${oldPad}` }] },
+        { role: "model", parts: [{ text: `a1 ${oldPad}` }] },
+        { role: "user", parts: [{ text: `u2 ${oldPad}` }] },
+        { role: "model", parts: [{ text: `a2 ${oldPad}` }] },
+        { role: "user", parts: [{ text: `u3 ${recentPad}` }] },
+        { role: "model", parts: [{ text: `a3 ${recentPad}` }] },
+        { role: "user", parts: [{ text: `now compress and write file ${recentPad}` }] },
+    ];
+    const flat1 = googleToCore({ contents: initialContents });
+    const turn1 = core.processTurn({ messages: flat1.msgs, state: session.state, config, tokenCount: 0 });
+    session.state = turn1.state;
+
+    const validSummary = "Completed tasks u1..a2 covering history blocks and validated baseline behavior in detail.";
+    const runMixedTurn = async (
+        turnContents: Array<{ role: string; parts: GooglePart[] }>,
+        turnStateMsgs: CoreMessage[],
+        compressMsgs: CoreMessage[],
+        parts: GooglePart[],
+    ): Promise<void> => {
+        const upstreamSse =
+            sse({
+                candidates: [{
+                    content: { role: "model", parts },
+                    index: 0,
+                }],
+            }) +
+            sse({ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP", index: 0 }] });
+        const reqBody: Record<string, unknown> = { contents: turnContents };
+        const adapter = createGoogleAdapter(reqBody, undefined, undefined, "gemini-4-argon-medium");
+        for await (const _ of runCompressLoop(
+            new Response(upstreamSse, { status: 200 }).body!,
+            {
+                core,
+                config,
+                messages: turnStateMsgs,
+                compressMessages: compressMsgs,
+                session,
+                protocol: "google",
+                log: () => {},
+            },
+            reqBody,
+            { url: "http://127.0.0.1:1/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse", headers: {} },
+            adapter,
+            "system prompt",
+        )) {
+            // drain
+        }
+    };
+
+    // 1. Committed compress + parallel write_file -> deferred receipt must be queued (without verbose fingerprints).
+    await runMixedTurn(initialContents, turn1.messages, flat1.msgs, [
+        {
+            functionCall: {
+                name: "compress",
+                args: { content: `m00001-m00004: tasks 1-2\n${validSummary}` },
+                id: "call_compress_commit",
+            },
+            thoughtSignature: "sig-commit-par",
+        },
+        {
+            functionCall: {
+                name: "write_file",
+                args: { path: "out.txt", content: "ok" },
+                id: "call_write_1",
+            },
+        },
+    ]);
+
+    assert.equal(session.pendingRetrievals?.length, 1, "committed parallel compress must enqueue 1 deferred receipt");
+    const commitDef = session.pendingRetrievals![0]!;
+    const commitText = commitDef.injection.text ?? "";
+    assert.equal(commitDef.deferredProxy, true);
+    assert.ok(commitDef.ref.startsWith("acp_deferred_"), `unexpected ref: ${commitDef.ref}`);
+    assert.ok(commitText.startsWith("[bili · compress result]\n[Compressed "), commitText);
+    assert.ok(
+        commitText.includes("Already committed in the previous turn; do not re-issue compress for the same range."),
+        commitText,
+    );
+    assert.equal(commitText.includes("\n· b"), false, "deferred receipt omits verbose fingerprint lines");
+    assert.equal(commitText.includes("Every summary is stored in full"), false);
+
+    // 2. Simulate next turn after draining pendingRetrievals: model mistakenly resends the same range (no-op) + real write_file.
+    session.pendingRetrievals = [];
+    const turn2Contents: Array<{ role: string; parts: GooglePart[] }> = [
+        ...initialContents,
+        {
+            role: "model",
+            parts: [{
+                functionCall: { name: "write_file", args: { path: "out.txt", content: "ok" }, id: "call_write_1" },
+                thoughtSignature: "sig-commit-par",
+            }],
+        },
+        {
+            role: "user",
+            parts: [{ functionResponse: { name: "write_file", id: "call_write_1", response: { output: "written" } } }],
+        },
+    ];
+    const flat2 = googleToCore({ contents: turn2Contents });
+    const turn2 = core.processTurn({ messages: flat2.msgs, state: session.state, config, tokenCount: 0 });
+    session.state = turn2.state;
+
+    await runMixedTurn(turn2Contents, turn2.messages, flat2.msgs, [
+        {
+            functionCall: {
+                name: "compress",
+                args: { content: `m00001-m00004: tasks 1-2\n${validSummary}` },
+                id: "call_compress_noop",
+            },
+            thoughtSignature: "sig-noop-par",
+        },
+        {
+            functionCall: {
+                name: "write_file",
+                args: { path: "out2.txt", content: "ok2" },
+                id: "call_write_2",
+            },
+        },
+    ]);
+
+    assert.equal(session.pendingRetrievals?.length, 1, "no-op parallel compress must also enqueue 1 deferred receipt");
+    const noopDef = session.pendingRetrievals![0]!;
+    const noopText = noopDef.injection.text ?? "";
+    assert.equal(noopDef.deferredProxy, true);
+    assert.ok(noopText.startsWith("[bili · compress result]\n[Compression no-op:"), noopText);
+    assert.ok(noopText.includes("do not resend"), noopText);
+
+    // 3. Two id-less parallel proxy calls (compress + acp_status) + write_file -> distinct acp_deferred_ refs, no collision.
+    session.pendingRetrievals = [];
+    await runMixedTurn(turn2Contents, turn2.messages, flat2.msgs, [
+        {
+            functionCall: {
+                name: "compress",
+                args: { content: `m00001-m00004: tasks 1-2\n${validSummary}` },
+            },
+            thoughtSignature: "sig-noid-par",
+        },
+        {
+            functionCall: {
+                name: "acp_status",
+                args: {},
+            },
+        },
+        {
+            functionCall: {
+                name: "write_file",
+                args: { path: "out3.txt", content: "ok3" },
+                id: "call_write_3",
+            },
+        },
+    ]);
+
+    assert.equal(session.pendingRetrievals?.length, 2, "two id-less parallel proxy calls must enqueue 2 distinct deferred items");
+    const refs = new Set(session.pendingRetrievals!.map((p) => p.ref));
+    assert.equal(refs.size, 2, `expected 2 unique acp_deferred_* refs, got: ${JSON.stringify([...refs])}`);
+    assert.ok(session.pendingRetrievals!.some((p) => (p.injection.text ?? "").startsWith("[bili · compress result]")));
+    assert.ok(session.pendingRetrievals!.some((p) => (p.injection.text ?? "").startsWith("[bili · acp_status result]")));
+});

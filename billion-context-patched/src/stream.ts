@@ -2,8 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type AbsorbViewMode, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, liveCompressionRanges } from "./acp-status.js";
-import { prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf } from "./session.js";
+import { getCacheLedger, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
+import { bumpFoldEpoch, type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf } from "./session.js";
 import { withoutOutboundSynthetics } from "./turn-separator.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -1172,6 +1172,118 @@ function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[
     return offending;
 }
 
+function stripOwnLeadingAcpTag(m: CoreMessage, ref: string | undefined): CoreMessage {
+    const text = m.text;
+    if (!ref || typeof text !== "string" || !text.startsWith("<acp ")) return m;
+    const closeToken = `>${ref}</acp>`;
+    const closeIdx = text.indexOf(closeToken);
+    if (closeIdx === -1) return m;
+    const openEnd = text.indexOf(">");
+    if (openEnd === -1 || openEnd !== closeIdx) return m;
+    let prefixEnd = closeIdx + closeToken.length;
+    if (text[prefixEnd] === "\n") prefixEnd += 1;
+    return { ...m, text: text.slice(prefixEnd) };
+}
+
+function liveViewStatsForApply(
+    viewMessages: CoreMessage[],
+    compressMessages: CoreMessage[] | undefined,
+    beforeIds: ReadonlySet<string>,
+    beforeBlocksById: ReadonlyMap<string, CompressionBlock>,
+    resState: CompressionState,
+    isCompressTool?: (toolName: string) => boolean,
+): {
+    viewTokById: Map<string, number>;
+    viewTokens: number;
+    rawViewTokens: number;
+    liveSavingsByBlockId: Map<string, number>;
+} {
+    const byRaw = resState.messageRefs?.byRaw;
+    const viewTokById = new Map<string, number>();
+    const liveTokById = new Map<string, number>();
+    let viewTokens = 0;
+    for (const m of viewMessages) {
+        const vt = countMessageTokens(m);
+        viewTokById.set(m.id, vt);
+        viewTokens += vt;
+        if (compressMessages) {
+            const stripped = stripOwnLeadingAcpTag(m, byRaw?.[m.id]);
+            liveTokById.set(m.id, stripped === m ? vt : countMessageTokens(stripped));
+        }
+    }
+    let rawViewTokens = viewTokens;
+    let rawTokById: Map<string, number> | undefined;
+    const nonEmptyView = viewMessages.length > 0;
+    const hiddenOnWireIds = new Set<string>();
+    if (compressMessages) {
+        rawTokById = new Map<string, number>();
+        rawViewTokens = 0;
+        const absorbedMsgIds = new Set<string>();
+        const absorbedToolCallIds = new Set<string>();
+        for (const rec of resState.absorbed ?? []) {
+            absorbedMsgIds.add(rec.callMessageId);
+            absorbedMsgIds.add(rec.resultMessageId);
+            if (rec.toolCallId) absorbedToolCallIds.add(rec.toolCallId);
+        }
+        const checkCompress = isCompressTool ?? ((name: string) => name === "compress");
+        const compressCallIds = new Set<string>(resState.sweptOrphanCallIds ?? []);
+        for (const m of compressMessages) {
+            if (m.contentType === "tool-call" && m.toolCallId && m.toolName && checkCompress(m.toolName)) {
+                compressCallIds.add(m.toolCallId);
+            }
+        }
+        const hiddenOrphanRefSet = new Set<string>(resState.hiddenOrphanRefs ?? []);
+        for (const m of compressMessages) {
+            const t = countMessageTokens(m);
+            if (!rawTokById.has(m.id)) rawTokById.set(m.id, t);
+            rawViewTokens += t;
+            if (!nonEmptyView || liveTokById.has(m.id)) continue;
+            const ref = byRaw?.[m.id];
+            const isHidden =
+                m.contentType === "reasoning"
+                || absorbedMsgIds.has(m.id)
+                || (!!m.toolCallId && absorbedToolCallIds.has(m.toolCallId))
+                || ((m.contentType === "tool-call" || m.contentType === "tool-result")
+                    && ((!!m.toolName && checkCompress(m.toolName))
+                        || (!!m.toolCallId && compressCallIds.has(m.toolCallId))))
+                || (!!ref && hiddenOrphanRefSet.has(ref));
+            if (isHidden) hiddenOnWireIds.add(m.id);
+        }
+    }
+    const liveCompressedTokensForBlock = (b: CompressionBlock): number => {
+        if (!rawTokById) return b.compressedTokens;
+        let live = 0;
+        let resolvedAny = false;
+        for (const id of b.directMessageIds) {
+            const liveT = liveTokById.get(id);
+            const rawT = rawTokById.get(id);
+            if (liveT === undefined && rawT === undefined) continue;
+            resolvedAny = true;
+            // On a non-empty outbound view, messages confirmed hidden by drop-pair/hideConsumedCompressCalls/dropReasoning
+            // occupy 0 tokens on the wire; view-local re-ID'd messages and empty-view recovery keep rawTokById.
+            const t = liveT !== undefined
+                ? (rawT !== undefined ? Math.min(liveT, rawT) : liveT)
+                : (nonEmptyView && hiddenOnWireIds.has(id) ? 0 : (rawT ?? 0));
+            live += t;
+        }
+        for (const childId of b.directBlockIds) {
+            const child = beforeBlocksById.get(childId) ?? resState.blocks.find((blk) => blk.blockId === childId);
+            if (child) {
+                live += defaultCountTokens(child.summary);
+                resolvedAny = true;
+            }
+        }
+        return resolvedAny ? live : b.compressedTokens;
+    };
+    const liveSavingsByBlockId = new Map<string, number>();
+    for (const b of resState.blocks) {
+        if (!beforeIds.has(b.blockId)) {
+            liveSavingsByBlockId.set(b.blockId, liveCompressedTokensForBlock(b));
+        }
+    }
+    return { viewTokById, viewTokens, rawViewTokens, liveSavingsByBlockId };
+}
+
 export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
     // #2146: preflight overflow-compress is bili's OWN internal lane — its
     // failures have separate reporting (noteSkip) and must not arm the
@@ -1436,6 +1548,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         });
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
+        const beforeBlocksById = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b] as const));
         const r = res.result;
         // #3322: coverage-monotonicity backstop. A committed fold must never
         // leave a previously-covered message without ANY covering block: on
@@ -1571,6 +1684,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 }
             }
         }
+        // Compute live-wire token sizes from ctx.messages (with own <acp> tags
+        // stripped so untouched messages match raw kernel counts byte-for-byte).
+        const { viewTokById, viewTokens, rawViewTokens, liveSavingsByBlockId } = liveViewStatsForApply(
+            ctx.messages,
+            ctx.compressMessages,
+            beforeIds,
+            beforeBlocksById,
+            res.state,
+            ctx.config.isCompressTool,
+        );
         // #2748: net-benefit gate runs BEFORE the commit. applyCompression
         // returns a FRESH cloned state — the assignment below is the act that
         // rewrites the context prefix and re-pays the prefix cache, so the
@@ -1578,7 +1701,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // committed first and only appended a "[Net context change]" honesty
         // note afterwards, silently accepting zero/negative net folds plus the
         // unavoidable cache re-pay they force (issue #2748). Net delta per
-        // touched block: new blocks remove their compressedTokens and add their
+        // touched block: new blocks remove their live wire tokens and add their
         // (wrapped) summary mass; refolds swap old summary mass for new.
         let netDelta = 0;
         let touchedBlocks = 0;
@@ -1586,7 +1709,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const prev = beforeSummaries.get(b.blockId);
             if (prev === undefined) {
                 touchedBlocks += 1;
-                netDelta += b.compressedTokens - defaultCountTokens(b.summary);
+                netDelta += (liveSavingsByBlockId.get(b.blockId) ?? b.compressedTokens) - defaultCountTokens(b.summary);
             } else if (prev !== b.summary) {
                 touchedBlocks += 1;
                 netDelta += defaultCountTokens(prev) - defaultCountTokens(b.summary);
@@ -1609,6 +1732,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             ctx.log(`[acp-proxy: compress REFUSED ${detail} — no net shrink (net delta=${netDelta} tok across ${touchedBlocks} touched block(s)); state left uncommitted, prefix cache untouched]`);
             const receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
+        }
+        if (res.state.blocks.some((b) => !beforeIds.has(b.blockId))) {
+            // Ensure cache ledger initializes its high-water blockId BEFORE
+            // ctx.session.state receives the newly created block(s), so a
+            // cold session's very first fold is never skipped as pre-existing.
+            getCacheLedger(ctx.session);
         }
         ctx.session.state = res.state;
         // #2627 backstop: no committed state may carry outbound-only turn-
@@ -1785,65 +1914,30 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // its time-attribute mark raise) on a call that folded nothing.
         ctx.session.pendingLedgerAlign = true;
         clearCompressFailures(ctx.session);
-        // #7300: only a SUBSTANTIAL fold discharges the breaker. r.tokensCompressed
-        // is the TOTAL folded mass (kernel sums the folded message tokens and
-        // never subtracts the new summary), so a barely-over-minimum range reads
-        // ~1250 even when the NET saving is 86–290 tokens — the incident's
-        // trivial folds. Use the NET saving (folded mass minus the new summary
-        // mass of the block(s) this fold created/updated): a trivial fold is the
-        // model still probing and must not reset the strikes.
+        const newFoldBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
+        const liveTokensCompressed = ctx.compressMessages
+            ? newFoldBlocks.reduce((n, b) => n + (liveSavingsByBlockId.get(b.blockId) ?? b.compressedTokens), 0)
+            : r.tokensCompressed;
+        // #7300: only a SUBSTANTIAL fold discharges the breaker. Use live-wire
+        // net saving (live folded mass minus new summary mass) so pre-CCR /
+        // already-snipped payloads cannot discharge on trivial live savings.
         const newSummaryTokens = res.state.blocks
             .filter((b) => !beforeIds.has(b.blockId) || beforeSummaries.get(b.blockId) !== b.summary)
             .reduce((n, b) => n + defaultCountTokens(b.summary), 0);
-        const netSaved = Math.max(0, r.tokensCompressed - newSummaryTokens);
+        const netSaved = Math.max(0, liveTokensCompressed - newSummaryTokens);
         clearCompressLoopStreak(ctx.session, netSaved);
 
-        // #189 observability: record the rewrite magnitude + fold point so a
-        // downstream transient rejection (GLM 3007) can be correlated with it.
-        // #1911: the denominator must live in the SAME space as the numerator.
-        // r.tokensCompressed is a fresh kernel count over THIS request's view;
-        // stats.lastInputTokens is a session scalar from the previous request's
-        // usage report — stale-netted by unconsumed compress credits, clobbered
-        // by concurrent streams sharing the session id, or absent after an
-        // aborted turn. Mixing the two produced impossible "shrink 287%" lines
-        // and postCtx≈0 artifacts that also froze the nudge baseline (#728
-        // shape) and poisoned the cache ledger (#1839). Count the current view
-        // with the kernel's own per-message counter instead — a same-space
-        // denominator makes the ratio structurally ≤1, so #1839's
-        // "trustworthy baseline" gate is subsumed and no longer needed.
-        // #3307: "the current view" is the LIVE context being managed — the
-        // compressed outbound (ctx.messages / processedMessages), i.e. what gets
-        // billed next — NOT the client's un-shrunken resend. applyCompression
-        // still runs on ctx.compressMessages (raw message boundaries, #2627) so
-        // the fold geometry maps correctly; only the OBSERVABILITY denominator
-        // moves. A stateless client (codex_webui) re-sends its FULL history every
-        // turn, so preferring compressMessages made V ~50x the billed input and
-        // read every real fold as a ~1% shrink — postCtx/ceiling and the
-        // degenerate-fold gate below all distorted off the wrong basis.
-        // #4227: id→tokens map over the same live view — one scan serves both meters.
-        const viewMessages = ctx.messages;
-        const viewTokById = new Map<string, number>();
-        let viewTokens = 0;
-        for (const m of viewMessages) {
-            const t = countMessageTokens(m);
-            viewTokById.set(m.id, t);
-            viewTokens += t;
-        }
-        // This-fold ratio only: lastCompress, the degenerate-fold gate and the
-        // staged-compress note all judge ONE rewrite, never the session (#4227).
-        // #3307: keep the raw-inbound total alongside (log-only) so one capture
-        // shows the view-factor collapse — V=live vs Vraw=inbound — separating it
-        // from the residual chars/4-vs-BPE estimator factor without a second trip.
-        let rawViewTokens = 0;
-        for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += countMessageTokens(m);
-        const shrinkRatio = viewTokens > 0 ? Math.min(1, r.tokensCompressed / viewTokens) : 0;
+        // #189/#1911/#3307/#4227 observability: numerator and denominator both
+        // stay in the live-wire space (ctx.messages), keeping shrinkRatio <= 1.
+        const shrinkRatio = viewTokens > 0 ? Math.min(1, liveTokensCompressed / viewTokens) : 0;
         const foldPoint = [...ranges].sort((a, b) => refNum(a.startRef) - refNum(b.startRef))[0]?.startRef ?? "unknown";
-        ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: r.tokensCompressed };
+        ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: liveTokensCompressed };
         ctx.session.stats.pendingFoldUsage = true;
         ctx.session.stats.pendingFoldPrune = true;
+        bumpFoldEpoch(ctx.session);
         // Context analysis: pair this commit with the recent nudge offer so the
         // acceptance rate (offered vs folded) is measurable (#session-aedc188c).
-        recordCompressCommit(ctx.session.id, r.tokensCompressed, r.blocksCreated);
+        recordCompressCommit(ctx.session.id, liveTokensCompressed, r.blocksCreated);
         // #695: the next request materializes this fold — its prefix-cache hit
         // ceiling ≈ anchor / postFoldContext. sys length is unknown here, so
         // anchor (active block summaries) is a LOWER bound; the fold=new
@@ -1851,15 +1945,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // upstream eviction.
         const anchorTok = res.state.blocks.reduce((n, b) => n + (b.active ? Math.ceil(b.summary.length / 4) : 0), 0);
         const activeBlockCount = res.state.blocks.filter((b) => b.active).length;
-        // #4227: postCtx is the RENDERED post-fold context — raw view minus what
-        // EVERY active block covers (union, so overlapping merged blocks count
-        // once), not "raw view minus this fold". The old value ignored all
-        // earlier blocks' net savings: with 86+ active blocks it read as the
-        // full resend mass (#4224: postCtx≈14.5M while most of it was already
-        // covered) and printed "shrink 0%" + "ceiling ≥0%" for a heavily
-        // compressed session. Single-block sessions are byte-identical to the
-        // old value (union == this fold); re-entering anchors stay reported
-        // separately as anchor≈ below, so nothing double-counts.
+        // #4227: postCtx is the RENDERED post-fold context — live view minus what
+        // EVERY active block covers (union, so overlapping merged blocks count once).
         const coveredIds = new Set<string>();
         for (const b of res.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) coveredIds.add(id);
         let coveredTok = 0;
@@ -1871,28 +1958,23 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const cumSaved = Math.max(0, viewTokens - postCtx);
         const cumShrinkRatio = viewTokens > 0 ? Math.min(1, cumSaved / viewTokens) : 0;
         const ceiling = postCtx > 0 ? Math.floor((100 * anchorTok) / postCtx) : 0;
-        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok) foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
+        const rawNote = liveTokensCompressed !== r.tokensCompressed ? ` raw=~${r.tokensCompressed}` : "";
+        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${liveTokensCompressed}/${viewTokens} tok${rawNote}) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok) foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
         // #1911: a fold covering most of the live context is a degenerate reset —
         // legitimate as a marathon-session strategy, but it rewrites the whole
         // prefix and leaves only the anchor summaries. Hosts need a
         // machine-greppable marker to audit/penalize it (the obs line alone is
         // indistinguishable from a normal fold's).
         if (shrinkRatio >= DEGENERATE_FOLD_COVERAGE) {
-            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (~${r.tokensCompressed}/${viewTokens} tok) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
+            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (~${liveTokensCompressed}/${viewTokens} tok) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
         }
         // #800: feed the cache ledger — the next request's usage report will
         // attribute its re-pay cliff to these folds via decomposeSample.
-        const newFoldBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
-        // #3307: the ledger credits a fold only when firstFoldStartTokens=X < billed
-        // input, but X is a kernel chars/4 estimate vs provider-billed input — in long
-        // sessions X can land >= input and the re-pay drops unattributed. Log X plus the
-        // same-space view tokens (V/Vp) so one capture separates unit-scale from view
-        // identity as the inflation source.
         if (newFoldBlocks.length > 0) {
             const xs = newFoldBlocks.map((b) => (b.startRef ? `${b.startRef}=${prefixTokensBeforeRef(ctx.session, b.startRef)}` : `${b.blockId}=none`)).join(" ");
             ctx.log(`[acp-compress-obs] fold-attribution X(firstFoldStartTokens)=${xs} · V=${viewTokens} Vraw=${rawViewTokens} Vp=${postCtx} (#3307)`);
         }
-        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: viewTokens, Vp: postCtx });
+        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: viewTokens, Vp: postCtx, liveSavingsByBlockId });
 
         const warn = r.warnings.length > 0 ? ` ${r.warnings.join("; ")}` : "";
         // #1495: apply-layer per-range errors (unknown refs, …) were invisible
@@ -1901,7 +1983,6 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
         const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(ctx.session.state), r.warnings);
-        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
         // time tag on the wire — a weak model cannot tell when a fold happened
@@ -1910,7 +1991,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // the receipt has the same temporal footing as a tagged user message.
         // Wall clock at commit is fine here — the receipt is a fresh tail
         // message, never part of a prefix-cache-stable region.
-        msg += ` folded at ${formatTagTime(Date.now())}`;
+        const foldedAt = ` folded at ${formatTagTime(Date.now())}`;
+        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${liveTokensCompressed} tokens saved.${warn}${applyErrorNote(r)}${foldedAt}]`;
         // #1718: log copy mirrors the receipt but swaps each fingerprint line
         // for its length-only form — summary excerpts must not reach bili.log.
         let logMsg = msg;
@@ -1982,14 +2064,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // out immediately and keep them as a credit the usage recorders apply,
         // so the next nudge decision sees post-compress reality instead of
         // re-firing on the stale pre-compress number (#252 double-inject).
-        ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + r.tokensCompressed;
+        ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + liveTokensCompressed;
         // #1911: deliberately NO estimate fallback here. Writing viewTokens − S
         // into lastInputTokens would leave an estimate-grade value in a
         // usage-grade field (source stays "usage") and arm kernel context-space
         // truncation differently from master — mid-history rewrites that break
         // the #1592 render contract (proven by A/B on fold-round2-shape).
         // Zero-baseline sessions are handled by the existing #728 machinery.
-        ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - r.tokensCompressed);
+        ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - liveTokensCompressed);
         // #1387: post-compress snapshot / stop signal ride on the netted
         // (post-compress) token count, matching what the next turn sees.
         // #2404: base the "remaining ranges" on this request's pre-fold offer

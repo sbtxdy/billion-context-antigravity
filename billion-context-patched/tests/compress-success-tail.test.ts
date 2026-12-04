@@ -127,11 +127,6 @@ test("#2404: a rejected range keeps advertising the still-offered remainder (rec
         { startId: "m00001", endId: "m00004", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" },
         { startId: "m99999", endId: "m99999", summary: "THIS-RANGE-IS-UNKNOWN-AND-MUST-BE-REJECTED-BUT-STILL-LONG-ENOUGH" },
     ]});
-    if (out.startsWith("[Compression FAILED")) {
-        // Kernel treated the batch atomically in this version — nothing applied;
-        // the failure path carries its own guidance, so the tail contract is moot.
-        return;
-    }
     assert.ok(out.startsWith("[Compressed"), `partial success expected, got: ${out.slice(0, 120)}`);
     assert.ok(out.includes("Errors:"), `the rejected unknown ref must surface as an error:\n${out}`);
     assert.ok(out.includes(RANGES_HEADER), "still-offered range must remain advertised:\n" + out);
@@ -238,12 +233,6 @@ test("#1387: partial failure (some ranges rejected) keeps the old silent tail", 
         { startId: "m00001", endId: "m00002", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" },
         { startId: "m00003", endId: "m00007", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" },
     ]});
-    if (out.startsWith("[Compression FAILED")) {
-        // Kernel treats the batch atomically in this version — the failure
-        // path already carries its own guidance; the tail contract is moot.
-        assert.ok(true, "atomic batch rejection (kernel-owned semantics)");
-        return;
-    }
     // #4521: a valid range paired with an all-protected range is now partial
     // SUCCESS, not failure — the protected range becomes a no-op warning on
     // the receipt instead of a batch rejection. Since nothing failed and the

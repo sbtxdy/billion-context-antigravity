@@ -115,8 +115,8 @@ after(() => {
     else process.env.BILI_LAUNCHER_LANE = savedLauncherLane;
 });
 
-test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeeds (the formerly-bricked shape), info reported, lock taken over, status wire names the peer", () => {
-    if (!engineAvailable) return;
+test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeeds (the formerly-bricked shape), info reported, lock taken over, status wire names the peer", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
     const sessions = freshSessions();
@@ -143,8 +143,8 @@ test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeed
     setLogCapture(null);
 });
 
-test("#5046/B final: mixed-version fleet — old marker WITHOUT lane (inline/pre-#5046) ⇒ open succeeds (formerly refused)", () => {
-    if (!engineAvailable) return;
+test("#5046/B final: mixed-version fleet — old marker WITHOUT lane (inline/pre-#5046) ⇒ open succeeds (formerly refused)", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
     const sessions = freshSessions();
@@ -161,8 +161,8 @@ test("#5046/B final: mixed-version fleet — old marker WITHOUT lane (inline/pre
     setLogCapture(null);
 });
 
-test("#5046/B negative: live DIFFERENT-lane foreign holder ⇒ still opens (supported shared topology unchanged)", () => {
-    if (!engineAvailable) return;
+test("#5046/B negative: live DIFFERENT-lane foreign holder ⇒ still opens (supported shared topology unchanged)", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
     const sessions = freshSessions();
@@ -180,8 +180,8 @@ test("#5046/B negative: live DIFFERENT-lane foreign holder ⇒ still opens (supp
     setLogCapture(null);
 });
 
-test("#5046/B negative: stale lock (dead foreign pid) ⇒ normal open + takeover unchanged", () => {
-    if (!engineAvailable) return;
+test("#5046/B negative: stale lock (dead foreign pid) ⇒ normal open + takeover unchanged", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
     const sessions = freshSessions();
@@ -198,8 +198,8 @@ test("#5046/B negative: stale lock (dead foreign pid) ⇒ normal open + takeover
     setLogCapture(null);
 });
 
-test("#5046/B negative: no foreign holder ⇒ original fast path (ENABLED line, no refusal)", () => {
-    if (!engineAvailable) return;
+test("#5046/B negative: no foreign holder ⇒ original fast path (ENABLED line, no refusal)", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
     const sessions = freshSessions();

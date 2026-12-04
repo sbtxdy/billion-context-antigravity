@@ -130,14 +130,12 @@ export function detectGenerationBoundary(
     };
     (session.metadata ?? (session.metadata = {}))[STORAGE_KEY] = record;
     markDirty(session);
-    // #6061/#5589: this verdict is also the proof the native-compaction rebase has
-    // always required — the persisted ref ledger provably belongs to the previous
-    // generation. Arm it here so the next request runs resetSessionCompression +
-    // reserveRefsThrough and re-anchors the map onto the generation the client is
-    // actually minting. Without this the note only warns the model away from refs
-    // that compress would otherwise reject for the rest of the session (nudge and
-    // tool disagreeing about "highest allocated ref" is the same defect).
-    markNativeCompactionBoundary(session);
+    // #6061/#5589: arm pendingRebase only when active blocks from an earlier
+    // generation actually exist in session state; fresh sessions with 0 active
+    // blocks keep GENERATION_BOUNDARY_NOTE without stranding pendingRebase=true.
+    if (session.state.blocks.some((b) => b.active)) {
+        markNativeCompactionBoundary(session);
+    }
     log?.("info", `[${session.id}] [acp-gen-boundary] ${stale.size} distinct ref citation(s) above this session's frontier (${record.frontier || "no mapped refs yet"}) found in visible history — previous-generation residue confirmed; standing generation-boundary note active (highest stale ${record.maxStaleRef}) (#4305)`);
     return true;
 }

@@ -44,7 +44,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { UnifiedStore } from "../src/storage/store.ts";
+import { DatabaseSync } from "node:sqlite";
+import { UnifiedStore, dbFileIsAlreadyWal } from "../src/storage/store.ts";
+import { setLogCapture } from "../src/logger.ts";
 
 // Hermeticity pins, same shape as the other storage suites: no developer
 // config may leak a storage tier into these tests.
@@ -107,13 +109,20 @@ test("#2195: open defers (never refuses) when a peer holds the write lock on a l
     // layer refused to start. Post-fix the switch is deferred to the next
     // open and the remaining statements queue on busy_timeout until the
     // holder commits at 2500 ms.
+    const logs: string[] = [];
+    setLogCapture((level, msg) => logs.push(`${level}:${msg}`));
     let store: UnifiedStore | undefined;
     try {
         const t0 = Date.now();
         store = UnifiedStore.open(dbPath);
         const elapsed = Date.now() - t0;
         assert.ok(elapsed >= 0, `open completed in ${elapsed} ms`);
+        assert.ok(
+            logs.some((l) => l.includes("journal_mode=WAL deferred")),
+            `legacy journal file under busy lock should log defer warning, got: ${JSON.stringify(logs)}`,
+        );
     } finally {
+        setLogCapture(null);
         store?.close();
         // Never leak a holder past its commit window into the next test.
         try { holder.kill("SIGKILL"); } catch { /* already committed + exited */ }
@@ -130,11 +139,63 @@ test("#2195: open is a no-op on the journal switch for a production (already-WAL
     await waitReady(readyPath);
     await new Promise((r) => setTimeout(r, HEAD_START_MS));
 
+    assert.equal(dbFileIsAlreadyWal(dbPath), true, "real WAL SQLite file must be detected via header 0x02,0x02");
+    const logs: string[] = [];
+    setLogCapture((level, msg) => logs.push(`${level}:${msg}`));
     let store: UnifiedStore | undefined;
     try {
         store = UnifiedStore.open(dbPath);
+        assert.equal(
+            logs.some((l) => l.includes("journal_mode=WAL deferred")),
+            false,
+            `already-WAL file must fast-skip PRAGMA journal_mode = WAL without hitting SQLITE_BUSY defer: ${JSON.stringify(logs)}`,
+        );
     } finally {
+        setLogCapture(null);
         store?.close();
         try { holder.kill("SIGKILL"); } catch { /* already committed + exited */ }
     }
+});
+
+test("dbFileIsAlreadyWal covers full SQLite header class (WAL 0x02/0x02, legacy 0x01/0x01, corrupt magic, truncated, empty, missing)", () => {
+    const dir = path.join(hermetic, "header-class");
+    fs.mkdirSync(dir, { recursive: true });
+
+    const walDb = path.join(dir, "wal.db");
+    {
+        const db = new DatabaseSync(walDb);
+        db.exec("PRAGMA journal_mode = WAL");
+        db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);");
+        db.close();
+    }
+    assert.equal(dbFileIsAlreadyWal(walDb), true, "real node:sqlite WAL db has header bytes 18..19 = 0x02,0x02");
+
+    const legacyDb = path.join(dir, "legacy.db");
+    {
+        const db = new DatabaseSync(legacyDb);
+        db.exec("PRAGMA journal_mode = DELETE");
+        db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);");
+        db.close();
+    }
+    assert.equal(dbFileIsAlreadyWal(legacyDb), false, "real rollback-journal db (0x01,0x01) must return false");
+
+    const badMagic = path.join(dir, "bad-magic.db");
+    {
+        const buf = Buffer.alloc(4096, 0);
+        Buffer.from("NOT_SQLITE_3____", "ascii").copy(buf, 0);
+        buf[18] = 0x02;
+        buf[19] = 0x02;
+        fs.writeFileSync(badMagic, buf);
+    }
+    assert.equal(dbFileIsAlreadyWal(badMagic), false, "non-SQLite magic with 0x02,0x02 at offset 18..19 must return false");
+
+    const truncated = path.join(dir, "truncated.db");
+    fs.writeFileSync(truncated, Buffer.from("SQLite format 3\0\x10\x00\x02\x02", "latin1"));
+    assert.equal(dbFileIsAlreadyWal(truncated), false, "<100-byte truncated header must return false");
+
+    const empty = path.join(dir, "empty.db");
+    fs.writeFileSync(empty, Buffer.alloc(0));
+    assert.equal(dbFileIsAlreadyWal(empty), false, "0-byte file must return false");
+
+    assert.equal(dbFileIsAlreadyWal(path.join(dir, "missing.db")), false, "missing file must return false");
 });

@@ -2522,7 +2522,7 @@ function validateSummaryLength(
   if (effectiveMax > 0 && summary.length > effectiveMax) {
     throw summaryLengthError(
       "tooLong",
-      `Summary too long (${summary.length} chars, max ${effectiveMax}). Strip noise — keep critical paths, decisions, errors, and code references. Or pass summaryMaxChars to increase the limit — don't lose critical info just to fit.`,
+      `Summary too long (${summary.length} chars, max ${effectiveMax}). Strip noise — keep critical paths, decisions, errors, and code references — or split this large range into smaller logical sub-ranges, each with its own concise summary, batched in one compress call (don't lose critical info just to fit).`,
     );
   }
 }

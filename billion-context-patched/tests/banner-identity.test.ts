@@ -82,7 +82,7 @@ test("banner carries pid + instance id and fires exactly once per listen", async
             await new Promise<void>((resolve) => p.close(() => resolve()));
         }
         setLogCapture(null);
-        closeLogger();
+        await closeLogger();
         if (dir) rmrf(dir);
     }
 });

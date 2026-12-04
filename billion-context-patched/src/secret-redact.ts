@@ -180,12 +180,13 @@ const SECRET_RULES: readonly SecretRule[] = [
     // Database / proxy / HTTP URL inline credentials (scheme://user:PASS@host)
     {
         kind: "url_password",
-        // RFC 3986: authority userinfo cannot contain unencoded '/', '?', or '#';
-        // excluding them prevents false positives on normal URLs like
-        // http://localhost:5173/src/@components/App.tsx.
-        re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|socks5h?|https?):\/\/[^:\s/@"'<>?#]{1,64}:)([^@/\s"'<>?#]{6,128})(@)/gi,
+        // RFC 3986: authority userinfo cannot contain '/', '?', '#', '[', or ']';
+        // matching through the last '@' before host[:port] scrubs passwords that
+        // contain '@' while leaving path/query/fragment '@' literals untouched.
+        re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|socks5h?|https?):\/\/[^:\s/@"'<>?#[\]`]{0,64}:)([^/\s"'<>?#[\]`]{1,128})(@(?=(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?(?:[/?#\s"'<>),;\]}\\`]|$)))/gi,
         format: (_match, head, pass, at) => {
             if (isPlaceholderValue(pass)) return null;
+            if (/^https?:\/\//i.test(head) && /^\d{1,5}[,;)]/.test(pass)) return null;
             return `${head}[REDACTED:url_password]${at}`;
         },
     },

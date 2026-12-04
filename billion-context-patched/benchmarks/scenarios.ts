@@ -525,7 +525,7 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
     const envAfter = cleanRes.messages[0]?.text ?? "";
     const benignAfter = cleanRes.messages[1]?.text ?? "";
 
-    // Verify every raw secret is scrubbed (for URL, check the password part; for PEM, check material)
+    // Verify every raw secret is scrubbed (for URL, check both full password and tail past '@'; for PEM, check material)
     const secretNeedles = [
         "FakeBenchmarkKey",
         "FakeOpenAIProjectKey",
@@ -534,12 +534,17 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
         "IOSFODNN7EXAMPLE",
         "FakeSignaturePayload12345",
         "Sup3rS3cretP@ssw0rd",
+        "Sup3rS3cretP",
+        "@ssw0rd",
         "MIIEowIBAAKCAQEAfakekeymaterial",
     ];
     let secretsRedacted = 0;
     for (const needle of secretNeedles) {
         if (!envAfter.includes(needle)) secretsRedacted++;
         else failures.push(`Secret needle leaked after redaction: ${needle.slice(0, 12)}...`);
+    }
+    if (!envAfter.includes("postgres://svc_app:[REDACTED:url_password]@db.internal:5432/prod")) {
+        failures.push("URL password redaction left broken authority or missing tag");
     }
 
     let secretFalsePositives = 0;

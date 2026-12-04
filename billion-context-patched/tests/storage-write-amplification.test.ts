@@ -225,11 +225,8 @@ test("legacy shape: every save rewrites the whole envelope (O(session size), not
     console.log(`[wa] legacy: ${r.jsonWritten - r.firstSize}B rewritten for ${r.deltaBytes}B changed (${amp.toFixed(0)}x)`);
 });
 
-test("mode ordering: index-only < legacy < shadow (composite envelope + index bytes)", async () => {
-    if (!engineAvailable()) {
-        console.log("[wa] SKIP mode ordering: no SQLite engine available in this environment");
-        return;
-    }
+test("mode ordering: index-only < legacy < shadow (composite envelope + index bytes)", async (t) => {
+    if (!engineAvailable()) return t.skip("no SQLite engine available in this environment");
     const legacy = await runLeg("legacy", true);
     const off = await runLeg("full-off", true);
     const shadow = await runLeg("shadow", true);

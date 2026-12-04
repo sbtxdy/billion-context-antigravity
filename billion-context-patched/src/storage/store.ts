@@ -18,7 +18,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
@@ -571,14 +571,6 @@ function serializeExtValue(value: unknown): string {
     return json;
 }
 
-/** kv_store value hard cap (KDD #25, discussions/7735): kv_store is the
- *  small-config surface (install id, notices, host flags), NOT a blob
- *  store — every value must stay at 256 characters after serialization.
- *  The frozen whitelist holds the two KNOWN growing keys still in service
- *  (each with a retirement path — see docs/deprecations.md); adding an
- *  entry is a review event and must be registered there too. The 4 MB
- *  serializeExtValue ceiling above stays as the last-resort tripwire for
- *  the session_ext side of the API. */
 /** Escapes LIKE metacharacters for the ESCAPE '\\' clause used by listKv. */
 function likeEscape(prefix: string): string {
     return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);
@@ -651,18 +643,33 @@ export class StorageSecondWriterError extends Error {
     }
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
+
 /**
  * #2195 release-gate fix (e2e-fake-codex failure, 2026-11-13_release-v0.1.214):
- * true when the SQLite file header already declares WAL (header bytes 18-19
- * == 0x02). A plain file read — no database lock, so it is always safe,
- * unlike asking the engine via `PRAGMA journal_mode`.
+ * true when the SQLite file header already declares WAL (magic + header bytes
+ * 18-19 == 0x02, 0x02). Reads only the 100-byte SQLite header with no database
+ * lock — safe under concurrent writers and immune to large-file OOM/2 GiB cap.
  */
-function dbFileIsAlreadyWal(dbPath: string): boolean {
+export function dbFileIsAlreadyWal(dbPath: string): boolean {
+    let fd: number | undefined;
     try {
-        const head = readFileSync(dbPath);
-        return head.length >= 100 && head[18] === 0x00 && head[19] === 0x02;
+        fd = openSync(dbPath, "r");
+        const head = Buffer.allocUnsafe(100);
+        const bytesRead = readSync(fd, head, 0, 100, 0);
+        if (bytesRead < 100) return false;
+        if (!head.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)) return false;
+        return head[18] === 0x02 && head[19] === 0x02;
     } catch {
         return false; // file absent/unreadable → not WAL → let the pragma decide
+    } finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd);
+            } catch {
+                // ignore close errors on read probe
+            }
+        }
     }
 }
 

@@ -31,15 +31,44 @@ export const RESTART_REQUIRED_CONFIG_KEYS = [
     "sessionHeader",
     "mitm",
     "storage",
-    "streamErrorShape",
-    "degenerateTurn",
     "subagentSplit",
     "personaSplit",
     "forkAdoption",
     "affinitySimhash",
     "resumeInheritance",
     "maskHosts",
+    "modelContextLimit",
 ] as const;
+
+export function captureRestartConfigValues(
+    raw: Record<string, unknown>,
+    env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const k of RESTART_REQUIRED_CONFIG_KEYS) {
+        out[k] = raw[k] === undefined ? "__undefined__" : JSON.stringify(raw[k]);
+    }
+    const rawCompress = raw.compress && typeof raw.compress === "object" && !Array.isArray(raw.compress)
+        ? (raw.compress as CompressSettings)
+        : undefined;
+    out["compress.messageTimestamps"] = String(resolveMessageTimestamps(rawCompress, env));
+    return out;
+}
+
+export function diffRestartRequiredKeys(
+    prev: Record<string, unknown>,
+    next: Record<string, unknown>,
+    env: NodeJS.ProcessEnv = process.env,
+): string[] {
+    const before = captureRestartConfigValues(prev, env);
+    const after = captureRestartConfigValues(next, env);
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    const changed: string[] = [];
+    for (const k of keys) {
+        if (before[k] !== after[k]) changed.push(k);
+    }
+    return changed;
+}
 
 export function safeReadJson(path: string): unknown {
     try {
@@ -985,6 +1014,7 @@ const MODEL_VARIANT_SUFFIXES = [
     "-reasoning",
     "-extended",
     "-tiered",
+    "-sonar",
     "-fast",
     "-xhigh",
     "-high",
@@ -1006,7 +1036,7 @@ function stripModelVariantSuffixes(canon: string): string[] {
             }
         }
         if (!stripped) {
-            const m = cur.match(/-\d+k$/);
+            const m = cur.match(/(?:-\d+k|\[[0-9]+[mk]\])$/);
             if (m && cur.length > m[0].length) {
                 cur = cur.slice(0, -m[0].length);
                 if (/[a-z0-9]/.test(cur)) out.push(cur);

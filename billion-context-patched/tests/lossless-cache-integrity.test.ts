@@ -408,12 +408,9 @@ test("AC-2: parallel real tool + acp_retrieve defers retrieved content to next t
         // Confirmed 2xx cleared pendingRetrievals so Turn 3 will NOT re-send it
         assert.equal(sess.pendingRetrievals.length, 0, "commitRetrievals must clear queue after 2xx");
 
-        // Invariant judge must stay 100% clean (zero false mid-insertion!)
-        for (const v of judgeVerdicts) {
-            assert.equal(v.ok, true, `unexpected invariant-judge violation: ${JSON.stringify(v.violations)}`);
-        }
-
-        // Turn 3: verify deferred retrieval is NOT re-injected
+        // Turn 3: latchedTails preserves [bili · acp_retrieve result] in place on Turn 2's
+        // trailing user/tool turn so Turn 3 prefix stays byte-identical (no cache seam break),
+        // while Turn 3's NEW trailing user turn does NOT re-deliver the deferred retrieval.
         const turn3Contents = [
             ...turn2Contents,
             { role: "model", parts: [{ text: "Got both read_file and retrieved original." }] },
@@ -421,7 +418,21 @@ test("AC-2: parallel real tool + acp_retrieve defers retrieved content to next t
         ];
         const t3 = await postV1(proxyPort, upPort, mkPayload(turn3Contents));
         assert.equal(t3.status, 200);
-        assert.equal(JSON.stringify(upstreamBodies[2]!).includes("[bili · acp_retrieve result]"), false, "must not re-deliver deferred retrieval on Turn 3");
+        const t3OutContents = (upstreamBodies[2]!.request as { contents: Array<{ role: string; parts: GooglePart[] }> }).contents;
+        assert.equal(
+            JSON.stringify(t3OutContents.slice(0, t2OutContents.length)),
+            JSON.stringify(t2OutContents),
+            "Turn 3 prefix contents[0..t2Last] must stay byte-identical to Turn 2 via latchedTails",
+        );
+        const t3NewTail = t3OutContents[t3OutContents.length - 1]!;
+        assert.equal(
+            JSON.stringify(t3NewTail).includes("[bili · acp_retrieve result]"),
+            false,
+            "Turn 3 new trailing user turn must not re-deliver deferred retrieval",
+        );
+        for (const v of judgeVerdicts) {
+            assert.equal(v.ok, true, `unexpected invariant-judge violation after Turn 3: ${JSON.stringify(v.violations)}`);
+        }
     } finally {
         _setInvariantJudgeForTest(false);
         await closeServer(proxy);

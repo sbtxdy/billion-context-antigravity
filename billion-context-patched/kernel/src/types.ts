@@ -667,8 +667,6 @@ export interface Config {
   ccr?: CcrConfig;
 }
 
-export type CompressMode = "range" | "message";
-
 export interface CompressRangeSpec {
   startRef: string;
   endRef: string;
@@ -677,11 +675,6 @@ export interface CompressRangeSpec {
   compressCallId?: string;
   /** Per-call override for max summary length. Model can set this when content needs more detail. */
   summaryMaxChars?: number;
-}
-
-export interface CompressCall {
-  mode: CompressMode;
-  ranges: CompressRangeSpec[];
 }
 
 export interface CompressibleRange {
@@ -828,12 +821,6 @@ export interface NudgeBreakdown {
    *     above the prior usage anchor (omitted when 0).
    */
   [key: string]: number;
-}
-
-export interface ResolvedBoundary {
-  startIndex: number;
-  endIndex: number;
-  protectedGaps: number[];
 }
 
 export interface ApplyCompressionResult {

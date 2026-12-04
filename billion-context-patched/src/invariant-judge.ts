@@ -161,6 +161,10 @@ interface JudgeOptions {
   // when the exit actually carries fold evidence (anchor or success receipt);
   // zero carriers + missing covered cells is the anomaly that must stay red.
   coveredIds?: ReadonlySet<string>;
+  /** Refs proven stored in `session.contentStore.byRef`, used to bound
+   *  legitimate CCR / emergency-snip placeholder volume on `exemption-overflow`
+   *  (mirroring `coveredIds` / `pairCeiling`). */
+  storedCcrRefs?: ReadonlySet<string>;
   /** Producer-proven message ids deterministically transformed by ingestClean,
    *  batchPrune, or newly injected [ACP absorb] prompts (role/contentType/
    *  toolCallId must still match). */
@@ -800,14 +804,28 @@ export function judgeInboundOutbound(
   const pairCeiling = coveredIds ? 2 * coveredIds.size : 0;
   const pairExcess = Math.max(0, pairVolume - pairCeiling);
   const reasoningExempt = exit.filter(isReasoning).length;
-  const ccrExempt = exit.filter(isCcrStoredResult).length;
+  const storedCcrRefs = opts.storedCcrRefs;
+  let ccrExempt = 0;
+  let ccrProven = 0;
+  const seenStoredCcrRefs = storedCcrRefs ? new Set<string>() : null;
+  for (const m of exit) {
+    if (m.contentType !== "tool-result") continue;
+    const parsed = parseStoredPlaceholder(m.text ?? "");
+    if (!parsed) continue;
+    ccrExempt++;
+    if (seenStoredCcrRefs && storedCcrRefs!.has(parsed.ref) && !seenStoredCcrRefs.has(parsed.ref)) {
+      seenStoredCcrRefs.add(parsed.ref);
+      ccrProven++;
+    }
+  }
+  const ccrExcess = Math.max(0, ccrExempt - ccrProven);
   const truncateExempt = exit.filter(isTruncationExit).length;
-  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + ccrExempt + truncateExempt;
+  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + ccrExcess + truncateExempt;
   if (exemptTotal > maxExempt) {
     violations.push({
       kind: "exemption-overflow",
       index: -1,
-      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} ccr=${ccrExempt} truncate=${truncateExempt})`,
+      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} ccr=${ccrExempt} ccrExcess=${ccrExcess} truncate=${truncateExempt})`,
     });
   }
 
@@ -854,6 +872,8 @@ interface InvariantJudgeInput {
   separatorOwnershipUnknown?: boolean;
   /** #4401: active-block coverage from host state (see JudgeOptions.coveredIds). */
   coveredIds?: ReadonlySet<string>;
+  /** Refs proven stored in `session.contentStore.byRef` (see JudgeOptions.storedCcrRefs). */
+  storedCcrRefs?: ReadonlySet<string>;
   /** Producer-proven message ids deterministically transformed by ingestClean / batchPrune. */
   sanctionedRewrittenIds?: ReadonlySet<string>;
   /** Producer-proven absorbed result message ids (strict summary prefix + media-stripped gate). */
@@ -915,6 +935,23 @@ export function activeBlockCoveredIds(state: CompressionState | null | undefined
     for (const id of b.effectiveMessageIds) set.add(id);
   }
   return set;
+}
+
+/** Collect host-proven CCR stored refs directly from an in-memory contentStore
+ *  without triggering disk I/O (returns undefined when absent, empty, or unreadable). */
+export function activeCcrStoredRefs(
+  contentStore: { byRef?: Record<string, unknown> } | null | undefined,
+): Set<string> | undefined {
+  if (!contentStore) return undefined;
+  try {
+    const byRef = contentStore.byRef;
+    if (!byRef || typeof byRef !== "object") return undefined;
+    const keys = Object.keys(byRef);
+    return keys.length > 0 ? new Set(keys) : undefined;
+  } catch {
+    // Guard against unrecoverable lazy content-store proxies (advisory layer must never throw or do disk I/O).
+    return undefined;
+  }
 }
 
 // Re-parse the ACTUAL outbound body through its own wire codec so the exit side
@@ -991,6 +1028,7 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
       renderTailStart: input.renderTailStart,
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
+      ...(input.storedCcrRefs !== undefined ? { storedCcrRefs: input.storedCcrRefs } : {}),
       ...(input.sanctionedRewrittenIds !== undefined ? { sanctionedRewrittenIds: input.sanctionedRewrittenIds } : {}),
       ...(input.sanctionedAbsorbedResultIds !== undefined ? { sanctionedAbsorbedResultIds: input.sanctionedAbsorbedResultIds } : {}),
       ...(input.sanctionedTailTexts !== undefined ? { sanctionedTailTexts: input.sanctionedTailTexts } : {}),
@@ -1024,6 +1062,7 @@ export function maybeJudgeContinuity(
   prevSeparatorProvenance?: ReadonlySet<number>,
   sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
   sanctionedRewrittenIds?: ReadonlySet<string>,
+  storedCcrRefs?: ReadonlySet<string>,
 ): ReadonlySet<number> | undefined {
   if (!armed() || !prev) return undefined;
   try {
@@ -1036,6 +1075,7 @@ export function maybeJudgeContinuity(
       ...(prevSeparatorProvenance !== undefined && prevSeparatorProvenance.size > 0 ? { entrySeparatorProvenance: prevSeparatorProvenance } : {}),
       ...(sanctionedAbsorbedToolCallIds !== undefined && sanctionedAbsorbedToolCallIds.size > 0 ? { sanctionedAbsorbedToolCallIds } : {}),
       ...(sanctionedRewrittenIds !== undefined && sanctionedRewrittenIds.size > 0 ? { sanctionedRewrittenIds } : {}),
+      ...(storedCcrRefs !== undefined && storedCcrRefs.size > 0 ? { storedCcrRefs } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
     return undefined;

@@ -516,6 +516,98 @@ export function commitRetrievalNotes(session: Session, ids: Iterable<string>): v
     loggerLog("info", `[ccr] ${v.length - remaining.length} corrective note(s) confirmed delivered`);
 }
 
+export interface CommittedRetrievalRollback {
+    deferredItems: PendingRetrieval[];
+    ccrRefs: string[];
+    ccrTokens: number;
+    notes: DropNote[];
+}
+
+/** Snapshot deliverable retrievals + corrective notes before committing them at
+ *  HTTP 2xx header arrival, so a subsequent 2xx body/stream failure can restore
+ *  deferred items and unconfirmed corrective notes without leaking duplicates
+ *  into an in-turn Round 2 drain. */
+export function commitRetrievalsWithRollback(
+    session: Session,
+    refs?: Iterable<string>,
+    noteIds?: Iterable<string>,
+): CommittedRetrievalRollback | undefined {
+    const requestedRefs = refs ? [...new Set(refs)] : [];
+    const reqSet = new Set(requestedRefs);
+    const carrier = carrierOf(session);
+    const ledger = readLedger(session);
+    const deferredItems = reqSet.size > 0
+        ? carrier.filter((p) => reqSet.has(p.ref) && p.deferredProxy === true && !p.ccr)
+        : [];
+    const ccrRefs = reqSet.size > 0
+        ? [
+              ...new Set([
+                  ...carrier.filter((p) => reqSet.has(p.ref) && p.ccr).map((p) => p.ref),
+                  ...ledger.filter((e) => reqSet.has(e.ref)).map((e) => e.ref),
+              ]),
+          ]
+        : [];
+    const ccrTokens = reqSet.size > 0
+        ? carrier.filter((p) => reqSet.has(p.ref) && p.ccr).reduce((s, p) => s + p.tokens, 0)
+        : 0;
+    const requestedNotes = noteIds ? [...new Set(noteIds)] : [];
+    const noteSet = new Set(requestedNotes);
+    const notes = noteSet.size > 0
+        ? snapshotRetrievalNotes(session).filter((n) => noteSet.has(n.id))
+        : [];
+    if (requestedRefs.length > 0) commitRetrievals(session, requestedRefs);
+    if (requestedNotes.length > 0) commitRetrievalNotes(session, requestedNotes);
+    if (deferredItems.length === 0 && ccrRefs.length === 0 && notes.length === 0) {
+        return undefined;
+    }
+    return { deferredItems, ccrRefs, ccrTokens, notes };
+}
+
+/** Restore items consumed optimistically at 2xx headers when the response body
+ *  or SSE stream fails before valid completion. Deferred proxy items are
+ *  prepended back to `pendingRetrievals`, unconfirmed drop notes are restored,
+ *  and undelivered CCR refs emit an observable drop note. */
+export function rollbackCommittedRetrievals(
+    session: Session,
+    rb: CommittedRetrievalRollback,
+    reason: string,
+): boolean {
+    let mutated = false;
+    if (rb.deferredItems.length > 0) {
+        const existing = carrierOf(session);
+        const existingRefs = new Set(existing.map((p) => p.ref));
+        const restored = rb.deferredItems.filter((p) => !existingRefs.has(p.ref));
+        if (restored.length > 0) {
+            session.pendingRetrievals = [...restored, ...existing];
+            loggerLog("warn", `[ccr] restoring ${restored.length} deferred proxy retrieval(s) after 2xx failure (${reason}): ${restored.map((p) => p.ref).join(", ")}`);
+            mutated = true;
+        }
+    }
+    if (rb.notes.length > 0) {
+        const existingNotes = Array.isArray(session.metadata.ccrDropNotes) ? (session.metadata.ccrDropNotes as DropNote[]) : [];
+        const existingIds = new Set(existingNotes.map((n) => (typeof n.id === "string" ? n.id : "")));
+        const restoredNotes = rb.notes.filter((n) =>
+            n.id !== ""
+                ? !existingIds.has(n.id)
+                : !existingNotes.some((e) => e.createdAt === n.createdAt && e.reason === n.reason),
+        );
+        if (restoredNotes.length > 0) {
+            const merged = [...restoredNotes, ...existingNotes];
+            session.metadata.ccrDropNotes = merged.length > MAX_DROP_NOTES ? merged.slice(-MAX_DROP_NOTES) : merged;
+            loggerLog("info", `[ccr] restored ${restoredNotes.length} unconfirmed corrective note(s) after 2xx failure (${reason})`);
+            mutated = true;
+        }
+    }
+    if (rb.ccrRefs.length > 0) {
+        session.stats.retrieveDelivered = Math.max(0, (session.stats.retrieveDelivered ?? 0) - rb.ccrRefs.length);
+        session.stats.retrieveDropped = (session.stats.retrieveDropped ?? 0) + rb.ccrRefs.length;
+        loggerLog("warn", `[ccr] ${rb.ccrRefs.length} retrieval(s) not delivered (${reason}): ${rb.ccrRefs.join(", ")}${rb.ccrTokens ? ` (${rb.ccrTokens} tok)` : ""}`);
+        bufferDropNote(session, rb.ccrRefs, reason);
+        mutated = true;
+    }
+    return mutated;
+}
+
 /** Proxy-mode drain: ack + injection are composed within ONE response flow (no
  *  cross-request window), so draining commits delivery immediately. Preserves
  *  the four-wire proxy happy path and ack/injection pairing. */

@@ -205,10 +205,6 @@ const TEXT_ACP_TAGS_DEFAULT = `ACP TAGS
 
 Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
 
-export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
-
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
-
 /** "WHEN NOT TO COMPRESS" gate block — the default for the
  *  `whenNotToCompress` section slot, sitting between philosophy and
  *  howToCompress in every protocol assembly. Distinct from philosophy's
@@ -538,86 +534,6 @@ export const ACP_CACHE_TOOL_OPENAI = {
   },
 };
 
-// #5765 block ops — shared parameter schemas. Open objects, no top-level
-// required: retire/restore accept blockId OR ids (the executor enforces
-// "at least one"), rewrite accepts a single pair OR an items batch.
-const BLOCK_IDS_PARAMETERS = {
-  type: "object" as const,
-  properties: {
-    blockId: {
-      type: "string",
-      description: "One block id (e.g. b5)",
-    },
-    ids: {
-      type: "array",
-      items: { type: "string" },
-      description: "Several block ids in one call (e.g. [\"b3\", \"b7\"])",
-    },
-  },
-};
-
-const ACP_RETIRE_DESCRIPTION =
-  "Retire compressed block(s): their summaries stop being injected into the resident view every turn, freeing that context mass, while decompress/search_context keep working on them and acp_status lists them under RETIRED BLOCKS. Use for old material you no longer need resident. Roll back with acp_restore.";
-
-const ACP_RESTORE_DESCRIPTION =
-  "Restore retired compression block(s) to the resident view: their summaries re-enter context from the next rebuild. No effect on blocks that are not retired.";
-
-const ACP_REWRITE_DESCRIPTION =
-  "Replace a compressed block's stored summary with shorter text you supply — no re-compression, no regeneration. The previous summary is kept one step deep for rollback; the block's original messages are untouched (decompress still returns them). Pass blockId+summary for one block, or items:[{blockId,summary}] for a batch.";
-
-const ACP_REWRITE_PARAMETERS = {
-  type: "object" as const,
-  properties: {
-    blockId: {
-      type: "string",
-      description: "Block id to rewrite (e.g. b5) — single-block form",
-    },
-    summary: {
-      type: "string",
-      description: "The replacement summary text — single-block form",
-    },
-    items: {
-      type: "array",
-      description: "Batch form: several rewrites in one call",
-      items: {
-        type: "object",
-        properties: {
-          blockId: { type: "string", description: "Block id (e.g. b5)" },
-          summary: { type: "string", description: "Replacement summary text" },
-        },
-        required: ["blockId", "summary"],
-      },
-    },
-  },
-};
-
-export const ACP_RETIRE_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: ACP_RETIRE_TOOL_NAME,
-    description: ACP_RETIRE_DESCRIPTION,
-    parameters: BLOCK_IDS_PARAMETERS,
-  },
-};
-
-export const ACP_RESTORE_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: ACP_RESTORE_TOOL_NAME,
-    description: ACP_RESTORE_DESCRIPTION,
-    parameters: BLOCK_IDS_PARAMETERS,
-  },
-};
-
-export const ACP_REWRITE_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: ACP_REWRITE_TOOL_NAME,
-    description: ACP_REWRITE_DESCRIPTION,
-    parameters: ACP_REWRITE_PARAMETERS,
-  },
-};
-
 export const ACP_TOOLS_OPENAI = [
   COMPRESS_TOOL_OPENAI,
   DECOMPRESS_TOOL_OPENAI,
@@ -653,24 +569,6 @@ export const ACP_CACHE_TOOL = {
   name: ACP_CACHE_TOOL_NAME,
   description: ACP_CACHE_TOOL_DESCRIPTION,
   input_schema: ACP_CACHE_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_RETIRE_TOOL = {
-  name: ACP_RETIRE_TOOL_NAME,
-  description: ACP_RETIRE_DESCRIPTION,
-  input_schema: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_RESTORE_TOOL = {
-  name: ACP_RESTORE_TOOL_NAME,
-  description: ACP_RESTORE_DESCRIPTION,
-  input_schema: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_REWRITE_TOOL = {
-  name: ACP_REWRITE_TOOL_NAME,
-  description: ACP_REWRITE_DESCRIPTION,
-  input_schema: ACP_REWRITE_PARAMETERS,
 };
 
 export const ACP_TOOLS_ANTHROPIC = [
@@ -715,27 +613,6 @@ export const ACP_CACHE_TOOL_RESPONSES = {
   name: ACP_CACHE_TOOL_NAME,
   description: ACP_CACHE_TOOL_DESCRIPTION,
   parameters: ACP_CACHE_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_RETIRE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: ACP_RETIRE_TOOL_NAME,
-  description: ACP_RETIRE_DESCRIPTION,
-  parameters: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_RESTORE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: ACP_RESTORE_TOOL_NAME,
-  description: ACP_RESTORE_DESCRIPTION,
-  parameters: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_REWRITE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: ACP_REWRITE_TOOL_NAME,
-  description: ACP_REWRITE_DESCRIPTION,
-  parameters: ACP_REWRITE_PARAMETERS,
 };
 
 /** All ACP tools in Responses API flat format, matching ACP_TOOL_NAMES. */
@@ -877,24 +754,6 @@ export const ACP_CACHE_TOOL_GOOGLE = {
   name: ACP_CACHE_TOOL_NAME,
   description: ACP_CACHE_TOOL_DESCRIPTION,
   parameters: ACP_CACHE_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_RETIRE_TOOL_GOOGLE = {
-  name: ACP_RETIRE_TOOL_NAME,
-  description: ACP_RETIRE_DESCRIPTION,
-  parameters: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_RESTORE_TOOL_GOOGLE = {
-  name: ACP_RESTORE_TOOL_NAME,
-  description: ACP_RESTORE_DESCRIPTION,
-  parameters: BLOCK_IDS_PARAMETERS,
-};
-
-export const ACP_REWRITE_TOOL_GOOGLE = {
-  name: ACP_REWRITE_TOOL_NAME,
-  description: ACP_REWRITE_DESCRIPTION,
-  parameters: ACP_REWRITE_PARAMETERS,
 };
 
 /** All ACP tools in Gemini flat format, matching ACP_TOOL_NAMES. */

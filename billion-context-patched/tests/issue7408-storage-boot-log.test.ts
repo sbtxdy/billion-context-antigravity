@@ -83,8 +83,8 @@ function bootLine(env: NodeJS.ProcessEnv, fileUnified?: string, fileJsonWriter?:
     }
 }
 
-test("#7408 §3b: default (pure-sqlite) — the boot line says index.db is the only persistent copy and envelopes are NOT written", () => {
-    if (!engineAvailable) return;
+test("#7408 §3b: default (pure-sqlite) — the boot line says index.db is the only persistent copy and envelopes are NOT written", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const line = bootLine({});
     assert.ok(line.includes("pure-sqlite selection (storage.unified absent or =sqlite)"), line);
@@ -93,24 +93,24 @@ test("#7408 §3b: default (pure-sqlite) — the boot line says index.db is the o
     assert.ok(!line.includes("unset the knob"), "no knob is set under the default — the rollback hint must not claim otherwise");
 });
 
-test("#7408 §3b: explicit full — the historical dual-write wording stays (knob set, envelopes written)", () => {
-    if (!engineAvailable) return;
+test("#7408 §3b: explicit full — the historical dual-write wording stays (knob set, envelopes written)", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const line = bootLine({ BILI_STORAGE_UNIFIED: "full" });
     assert.ok(line.includes("storage.unified=full or BILI_STORAGE_UNIFIED=full"), line);
     assert.ok(line.includes("legacy files keep being written — unset the knob to roll back"), line);
 });
 
-test("#7408 §3b: pure-sqlite + explicit jsonWriter=on (env) — envelopes ARE written; the line names the explicit on, not a unified knob", () => {
-    if (!engineAvailable) return;
+test("#7408 §3b: pure-sqlite + explicit jsonWriter=on (env) — envelopes ARE written; the line names the explicit on, not a unified knob", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const line = bootLine({ BILI_STORAGE_JSON_WRITER: "on" });
     assert.ok(line.includes("pure-sqlite selection (storage.unified absent or =sqlite)"), line);
     assert.ok(line.includes("legacy files keep being written — remove the explicit storage.jsonWriter=on to return to the pure-sqlite default"), line);
 });
 
-test("#7408 §3b: explicit full + explicit jsonWriter=off — the writer-off wording wins over the selection wording", () => {
-    if (!engineAvailable) return;
+test("#7408 §3b: explicit full + explicit jsonWriter=off — the writer-off wording wins over the selection wording", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const line = bootLine({ BILI_STORAGE_UNIFIED: "full", BILI_STORAGE_JSON_WRITER: "off" });
     assert.ok(line.includes("storage.unified=full or BILI_STORAGE_UNIFIED=full"), line);
@@ -118,8 +118,8 @@ test("#7408 §3b: explicit full + explicit jsonWriter=off — the writer-off wor
     assert.ok(!line.includes("legacy files keep being written"), line);
 });
 
-test("#7408 §3b: file tier — storage.unified=sqlite + storage.jsonWriter=on reaches the line through the fileJsonWriter parameter (the persist.ts plumbing)", () => {
-    if (!engineAvailable) return;
+test("#7408 §3b: file tier — storage.unified=sqlite + storage.jsonWriter=on reaches the line through the fileJsonWriter parameter (the persist.ts plumbing)", (t) => {
+    if (!engineAvailable) return t.skip("SQLite engine unavailable");
     _resetStorageRuntimeStatusForTest();
     const line = bootLine({}, "sqlite", "on");
     assert.ok(line.includes("pure-sqlite selection (storage.unified absent or =sqlite)"), line);

@@ -107,6 +107,8 @@ test("a too-long summary's rejection STILL advises shorten-or-split (#6730 contr
 
   assert.equal(result.result.blocksCreated, 0, "nothing may commit");
   assert.match(result.result.errors[0]!, /Summary too long \(40 chars, max 20\)/);
+  assert.doesNotMatch(result.result.errors[0]!, /summaryMaxChars/);
+  assert.match(result.result.errors[0]!, /split this large range into smaller logical sub-ranges/i);
   // The too-long direction keeps its advice.
   assert.match(result.result.errors[0]!, /shorten or split each too-long summary to fit its cap/);
   // And must NOT carry the grow advice.

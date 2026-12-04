@@ -3966,7 +3966,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             dbg.inp.checked = draft.debug === true;
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
-            tsRow.inp.checked = effectiveCompressVal(draft, "messageTimestamps") !== false;
+            tsRow.inp.checked = (compressOf(draft)?.messageTimestamps) !== false;
             const gcObj = sessionsGcOf(draft);
             gcRow.inp.checked = Boolean(gcObj && gcObj.enabled === true);
             gcDaysInp.value = String(gcObj && typeof gcObj.maxAgeDays === "number" && gcObj.maxAgeDays > 0 ? gcObj.maxAgeDays : 7);
@@ -4238,16 +4238,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const tsRow = row("quick-message-ts", t("cfg.q_message_ts"));
         qCtrls.push(tsRow.inp);
         tsRow.inp.addEventListener("change", () => commit((d) => {
-            const target = ensureAgCompress(d);
-            const topC = compressOf(d);
-            const topFalse = Boolean(topC && topC !== target && topC.messageTimestamps === false);
             if (tsRow.inp.checked) {
-                if (topFalse) target.messageTimestamps = true;
-                else delete target.messageTimestamps;
-                cleanupEmptyCompress(d);
+                if (objOf(d.compress)) delete d.compress.messageTimestamps;
             } else {
-                target.messageTimestamps = false;
+                if (!objOf(d.compress)) d.compress = {};
+                d.compress.messageTimestamps = false;
             }
+            const agC = agOnlyCompressOf(d);
+            if (agC && agC.messageTimestamps !== undefined) delete agC.messageTimestamps;
+            cleanupEmptyCompress(d);
         }));
         void tsRow.ctl;
         const pw = document.createElement("div");

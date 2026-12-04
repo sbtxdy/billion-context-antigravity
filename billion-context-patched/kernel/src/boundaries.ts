@@ -6,7 +6,6 @@ import type {
   CompressionBlock,
   CompressionState,
   CoreMessage,
-  ResolvedBoundary,
 } from "./types.js";
 
 export type BoundaryKind = "message" | "block";
@@ -512,12 +511,4 @@ export function earliestIndexOfIds(
     }
   }
   return earliest;
-}
-
-export function toResolvedBoundary(range: ResolvedRange): ResolvedBoundary {
-  return {
-    startIndex: range.startIndex,
-    endIndex: range.endIndex,
-    protectedGaps: range.protectedGaps,
-  };
 }

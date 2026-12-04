@@ -577,6 +577,7 @@ const VARIANT_SUFFIXES = [
     "-reasoning",
     "-extended",
     "-tiered",
+    "-sonar",
     "-fast",
     "-xhigh",
     "-high",
@@ -595,6 +596,14 @@ function modelVariants(name: string): string[] {
                 variants.push(current);
                 stripped = true;
                 break;
+            }
+        }
+        if (!stripped) {
+            const m = current.match(/(?:-\d+k|\[[0-9]+[mk]\])$/i);
+            if (m && current.length > m[0].length) {
+                current = current.slice(0, -m[0].length);
+                variants.push(current);
+                stripped = true;
             }
         }
         if (!stripped) break;

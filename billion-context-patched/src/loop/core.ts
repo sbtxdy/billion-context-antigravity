@@ -12,7 +12,7 @@ import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../marker/status-body.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
-import { activeAbsorbedToolCallIds, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
+import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
@@ -218,6 +218,19 @@ function compressResultCommitted(result: string): boolean {
     return result.trimStart().startsWith("[Compressed ");
 }
 
+function formatDeferredCompressResult(result: string): string {
+    if (!compressResultCommitted(result)) return result;
+    const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+    const head = lines[0] ?? result.trim();
+    // Keep actionable warnings (partial parse drops / compress-audit / staged-compress)
+    // while omitting verbose summary fingerprint lines already materialized in the folded view.
+    const extra = lines.slice(1).filter(
+        (l) => !l.startsWith("· ") && !l.startsWith("Every summary is stored in full"),
+    );
+    const body = extra.length > 0 ? `${head}\n${extra.join("\n")}` : head;
+    return `${body}\nAlready committed in the previous turn; do not re-issue compress for the same range.`;
+}
+
 // #1453 client-facing labels for transport failures that end the turn in-band.
 // Deliberately kind-level only: raw error text can embed endpoint hostnames/IPs,
 // which must never reach the client stream (the full masked chain goes to the
@@ -320,6 +333,10 @@ export interface LoopCtx {
      *  non-aborted) so the host can commit deferred turn-level state such as
      *  latched Google nudges. */
     onTurnCleanComplete?: () => void;
+    /** Invoked once when a streamed round ends with truncation (`MAX_TOKENS`)
+     *  without stream/protocol error or abort, so deferred retrieval tails can
+     *  latch without committing clean-only nudges. */
+    onTurnTruncatedComplete?: () => void;
     /** Invoked when the loop terminates gracefully at MAX_LOOP_ROUNDS after
      *  confirmed model interaction, so booked nudge tracking can settle without
      *  committing clean-completion-only state like latched nudges. */
@@ -352,6 +369,9 @@ export interface RequestOptions {
      *  re-sign lane only; undefined on unsigned traffic). Each round rebuilds
      *  the body, so a signature computed for an earlier round is stale. */
     resign?: (headers: Record<string, string>, body: string | Buffer) => void;
+    /** Outbound request sequence id inherited from forward() so loop Round 2+
+     *  abort snapshots stay bound to the owning HTTP request (#audit-r6). */
+    sendSeq?: number;
 }
 
 // #1960: one round's assistant message parts, in STREAM order. The rebuilt
@@ -529,6 +549,7 @@ function recordUsage(
     ctx: LoopCtx,
     usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; thinkingTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
     round: number,
+    ownedFoldEpoch?: number,
 ): void {
     const prompt = usage.inputTokens;
     const cached = usage.cachedTokens;
@@ -550,7 +571,8 @@ function recordUsage(
     }
     const hitPct =
         reportedCached !== null && total > 0 ? Math.round((reportedCached / total) * 100) : 0;
-    const foldNew = ctx.session.stats.pendingFoldUsage === true;
+    const epochOwnsFold = ownedFoldEpoch === undefined || (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch;
+    const foldNew = epochOwnsFold && ctx.session.stats.pendingFoldUsage === true;
     if (foldNew) ctx.session.stats.pendingFoldUsage = false;
     ctx.log(
         `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
@@ -616,6 +638,7 @@ export async function* runCompressLoop(
     let inLoopFoldMaterialized = false;
     let reachedLaterRound = false;
     let deferredFoldForNextTurn = false;
+    let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
 
     const fetchUpstream = async (body: Record<string, unknown>, sentCoreMessages: CoreMessage[] = coreMessages) => {
         // #1592-family seam forensics: remember the body actually sent so the
@@ -674,7 +697,7 @@ export async function* runCompressLoop(
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
         noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
         const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
-        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites);
+        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore));
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
         if (ctx.imageLearn && ctx.protocol) {
@@ -705,7 +728,7 @@ export async function* runCompressLoop(
             // Preserve the last valid "usage" snapshot across multi-attempt retries
             // before a new usage report settles; refresh whenever usage has settled again.
             if (!pendingLoopEstimateSnapshot || ctx.session.stats.contextTokensSource === "usage") {
-                pendingLoopEstimateSnapshot = snapshotOutboundContextEstimates(ctx.session);
+                pendingLoopEstimateSnapshot = snapshotOutboundContextEstimates(ctx.session, requestOptions.sendSeq);
             }
             noteOutboundContextEstimates(ctx.session, {
                 upperBound,
@@ -939,7 +962,7 @@ export async function* runCompressLoop(
                     usage.outputTokens !== undefined ||
                     usage.cachedTokens !== undefined
                 ) {
-                    recordUsage(ctx, usage, round);
+                    recordUsage(ctx, usage, round, ownedFoldEpoch);
                 }
             };
 
@@ -1411,7 +1434,7 @@ export async function* runCompressLoop(
                 usage.outputTokens !== undefined ||
                 usage.cachedTokens !== undefined
             ) {
-                recordUsage(ctx, usage, round);
+                recordUsage(ctx, usage, round, ownedFoldEpoch);
             } else if (!signal?.aborted) {
                 diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
                 releaseNudgeHold(ctx.session);
@@ -1467,7 +1490,13 @@ export async function* runCompressLoop(
                         rawArgs = call.arguments;
                         parsedArgs = {};
                     }
-                    const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
+                    const result = await withSessionLock(ctx.session, async () => {
+                        const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
+                        const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal);
+                        const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
+                        if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
+                        return r;
+                    });
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
@@ -1735,18 +1764,7 @@ export async function* runCompressLoop(
                 // or the freshly executed proxy tool results (e.g. acp_retrieve / search_context).
                 const willReRequest = proxyResults.length > 0 && realCalls === 0;
                 const absorbName = activeAbsorbToolName(ctx.session, ctx.config);
-                if (willReRequest) {
-                    // #1097: retrieval injections ride the same re-request channel
-                    // as the ack pairs above — ack first, full text second. Their
-                    // ids (acp_retrieved_*) are structurally excluded from ref
-                    // assignment, so they never consume message numbers.
-                    for (const injection of drainPendingRetrievals(ctx.session)) {
-                        coreMessages.push(injection);
-                        // #2701: retrieval injections carry full retrieved text the
-                        // model must see — deliverable on a threads turn via the delta.
-                        if (threadContinue) threadDelta.push(injection);
-                    }
-                } else {
+                if (!willReRequest) {
                     const queue = ctx.session.pendingRetrievals ?? (ctx.session.pendingRetrievals = []);
                     // Any range-restore injection already queued during this round
                     // (e.g. range decompress) also rides the deferred next-turn path.
@@ -1758,21 +1776,29 @@ export async function* runCompressLoop(
                     let deferredCount = 0;
                     for (const pr of proxyResults) {
                         if (!functionCallIds.has(pr.callId)) continue;
-                        const isMutatingSuccess =
-                            (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result);
-                        if (isMutatingSuccess) continue;
+                        // Keep absorb's existing skip-on-success behavior, but NEVER drop compress receipts
+                        // (committed, no-op, refused, or FAILED): clients resend signed thinking while #1029
+                        // strips the assistant visibility marker line, so dropping compress receipts causes
+                        // models to assume compress never ran and enter repeated no-op retry loops.
+                        const isAbsorbSuccess =
+                            absorbName !== undefined && pr.name === absorbName && !proxyToolResultFailed(pr.result);
+                        if (isAbsorbSuccess) continue;
                         // Range decompress already queued the full restored content into
                         // pendingRetrievals; skip queueing its redundant ack stub.
                         if (pr.name === "decompress" && pr.result.includes("— full content follows]")) continue;
+                        const resultBody = pr.name === "compress"
+                            ? formatDeferredCompressResult(pr.result)
+                            : pr.result;
                         const text = pr.image
-                            ? `[bili · ${pr.name} result]\n${pr.result}\n[bili] 原图已读取,完整分辨率的原始图片如下。`
-                            : `[bili · ${pr.name} result]\n${pr.result}`;
+                            ? `[bili · ${pr.name} result]\n${resultBody}\n[bili] 原图已读取,完整分辨率的原始图片如下。`
+                            : `[bili · ${pr.name} result]\n${resultBody}`;
                         if (pr.image) {
                             if (queue.some((p) => (p.injection as BiliMessage).imageBase64 === pr.image!.base64)) continue;
                         } else if (queue.some((p) => p.injection.text === text)) {
                             continue;
                         }
-                        const injId = `acp_deferred_${pr.callId}`;
+                        const injSuffix = idSuffixByResult.get(pr) ?? (pr.callId || `noid_${deferredCount}`);
+                        const injId = `acp_deferred_${injSuffix}`;
                         const injection: BiliMessage = {
                             id: injId,
                             role: "user",
@@ -1879,7 +1905,9 @@ export async function* runCompressLoop(
                             // model actually sees — the next usage report is
                             // post-fold reality; keeping the credit would net
                             // the savings twice (recordUsage).
-                            ctx.session.stats.compressCreditTokens = 0;
+                            if ((ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch) {
+                                ctx.session.stats.compressCreditTokens = 0;
+                            }
                             ctx.log(`[acp-loop] round ${round}: re-request view refreshed to post-compress fold`);
                         }
                     } catch (err) {
@@ -1920,18 +1948,19 @@ export async function* runCompressLoop(
                     return;
                 }
                 const normFinishReason = typeof finishReason === "string" ? finishReason.toLowerCase() : "";
-                if (
-                    !truncatedDone &&
-                    streamError === undefined &&
-                    normFinishReason !== "failed" &&
-                    normFinishReason !== "incomplete" &&
-                    normFinishReason !== "error" &&
-                    normFinishReason !== "malformed_function_call" &&
-                    normFinishReason !== "unexpected_tool_call" &&
-                    !signal?.aborted
-                ) {
-                    ctx.reply?.save();
-                    ctx.onTurnCleanComplete?.();
+                const isErrorFinishReason =
+                    normFinishReason === "failed" ||
+                    normFinishReason === "incomplete" ||
+                    normFinishReason === "error" ||
+                    normFinishReason === "malformed_function_call" ||
+                    normFinishReason === "unexpected_tool_call";
+                if (streamError === undefined && !isErrorFinishReason && !signal?.aborted) {
+                    if (!truncatedDone) {
+                        ctx.reply?.save();
+                        ctx.onTurnCleanComplete?.();
+                    } else {
+                        ctx.onTurnTruncatedComplete?.();
+                    }
                 }
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
@@ -1995,6 +2024,7 @@ export async function* runCompressLoop(
                         : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
+                    if (!signal?.aborted) ctx.onTurnDelivered?.();
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                     return;
                 }
@@ -2052,6 +2082,16 @@ export async function* runCompressLoop(
             ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting so the model sees the result`);
 
             if (signal?.aborted) break;
+
+            // #1097: retrieval injections ride the same re-request channel — drain
+            // queued items only once we are committed to issuing the next round,
+            // never before MAX_LOOP_ROUNDS / !receiptable / abort exits.
+            for (const injection of drainPendingRetrievals(ctx.session)) {
+                coreMessages.push(injection);
+                // #2701: retrieval injections carry full retrieved text the
+                // model must see — deliverable on a threads turn via the delta.
+                if (threadContinue) threadDelta.push(injection);
+            }
 
             // #2701: threads-continue turns build the delta-shaped body (see
             // buildLoopRequestBody); legacy full-rebuild otherwise.
@@ -2179,6 +2219,7 @@ export async function* runCompressLoop(
     } finally {
         if (
             !deferredFoldForNextTurn &&
+            (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch &&
             (inLoopFoldMaterialized || reachedLaterRound || hadPendingFoldUsageAtStart || hadPendingFoldPruneAtStart)
         ) {
             if (ctx.session.stats.pendingFoldPrune === true) {

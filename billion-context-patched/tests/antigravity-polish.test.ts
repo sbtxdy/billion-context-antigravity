@@ -610,7 +610,7 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
                 compress: {
                     absorb: { enabled: false },
                     requireRecommendation: true,
-                    messageTimestamps: false,
+                    messageTimestamps: false, // stale inert provider-level value ignored & stripped on save
                     preserveRecentMessages: 6,
                     minSummaryLength: 120,
                     protectedTools: ["ag_tool_1", "ag_tool_2"],
@@ -626,7 +626,7 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     assert.equal(byId.get("quick-absorb")!.checked, false, "provider absorb.enabled=false overrides top-level true");
     assert.equal(byId.get("quick-require-nudge")!.checked, true, "inherits top-level requireNudge=true when provider omits it");
     assert.equal(byId.get("quick-require-rec")!.checked, true, "reads provider requireRecommendation=true");
-    assert.equal(byId.get("quick-message-ts")!.checked, false, "reads provider messageTimestamps=false");
+    assert.equal(byId.get("quick-message-ts")!.checked, true, "reads top-level messageTimestamps=true and ignores stale provider key");
     assert.equal(byId.get("quick-pack")!.value, "lean", "inherits top-level promptPack when provider omits it");
     assert.equal(byId.get("quick-prm")!.value, "6");
     assert.equal(byId.get("quick-sumfloor")!.value, "120");
@@ -642,6 +642,8 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     byId.get("quick-require-nudge")!.dispatchEvent({ type: "change" });
     byId.get("quick-require-rec")!.checked = false;
     byId.get("quick-require-rec")!.dispatchEvent({ type: "change" });
+    byId.get("quick-message-ts")!.checked = false;
+    byId.get("quick-message-ts")!.dispatchEvent({ type: "change" });
     byId.get("quick-message-ts")!.checked = true;
     byId.get("quick-message-ts")!.dispatchEvent({ type: "change" });
     byId.get("quick-pack")!.value = "default";
@@ -664,15 +666,17 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     const agAfter = edited.providers[AG_KEY]!.compress;
     assert.equal((agAfter.absorb as { enabled?: boolean })?.enabled, true);
     assert.equal(agAfter.requireNudge, false, "unchecking requireNudge with top-level=true must write explicit provider false");
+    assert.equal(agAfter.messageTimestamps, undefined, "saving quick-message-ts strips inert provider-level messageTimestamps");
     assert.equal(agAfter.promptPack, "default", "switching pack to default with top-level=lean must write explicit provider default");
     assert.equal(agAfter.preserveRecentMessages, 8);
     assert.equal(agAfter.minSummaryLength, 95);
     assert.deepEqual(agAfter.protectedTools, ["read_file", "edit_file"]);
     assert.deepEqual(agAfter.neverPreserveRecentTools, ["bash", "grep"]);
     assert.equal((agAfter.degenerateRetry as { maxAttempts?: number })?.maxAttempts, 3);
-    // Top-level compress stays intact for other routes
+    // Top-level compress stays intact for other routes (and receives messageTimestamps writes)
     assert.equal(edited.compress.preserveRecentMessages, 4);
     assert.deepEqual(edited.compress.protectedTools, ["top_tool"]);
+    assert.equal(edited.compress.messageTimestamps, undefined);
 
     // Runtime mergeCompress agrees 100% with the UI state
     const merged = mergeCompress(edited.compress as never, agAfter as never);
@@ -680,13 +684,20 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     assert.equal(merged.absorb?.mediaOnly, true);
     assert.equal(merged.requireNudge, false);
     assert.equal(merged.requireRecommendation, false);
-    assert.equal(merged.messageTimestamps, true);
+    assert.equal(merged.messageTimestamps, undefined, "default-on timestamps leave override unset");
     assert.equal(merged.promptPack, "default");
     assert.equal(merged.preserveRecentMessages, 8);
     assert.equal(merged.minSummaryLength, 95);
     assert.deepEqual(merged.protectedTools, ["read_file", "edit_file"]);
     assert.deepEqual(merged.neverPreserveRecentTools, ["bash", "grep"]);
     assert.equal(merged.degenerateRetry?.maxAttempts, 3);
+
+    // Unchecking quick-message-ts writes explicit false to top-level compress and disables via mergeCompress
+    byId.get("quick-message-ts")!.checked = false;
+    byId.get("quick-message-ts")!.dispatchEvent({ type: "change" });
+    const uncheckedEdited = JSON.parse(byId.get("cfg-file-edit")!.value) as { compress: Record<string, unknown> };
+    assert.equal(uncheckedEdited.compress.messageTimestamps, false);
+    assert.equal(mergeCompress(uncheckedEdited.compress as never, agAfter as never).messageTimestamps, false);
 
     // Part B: No Antigravity provider -> writes go cleanly to top-level compress
     const plainById = await runDashboardConfigVm({ compress: {} });

@@ -120,12 +120,6 @@ export interface BiliMessage extends CoreMessage {
   rawOpenaiContentParts?: unknown[];
 }
 
-/** Narrow a BiliMessage[] to CoreMessage[] for the kernel. The sidecar fields
- *  are transparently carried along — the kernel's `{ ...msg }` copies them. */
-export function toCoreMessages(msgs: BiliMessage[]): CoreMessage[] {
-  return msgs as CoreMessage[];
-}
-
 /** Re-decode a base64 data URL into media type + data. Returns undefined if
  *  the input is not a recognized data URL. Used by openaiToCore/responsesToCore
  *  to split image_url/input_image into the sidecar fields. */

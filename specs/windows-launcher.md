@@ -7,7 +7,7 @@
 1. **零全局污染与仅本机回环**：代理地址仅通过进程级 `CLOUD_CODE_URL` 注入 Antigravity，退出后点击系统原版图标立即恢复官方直连；默认仅绑定 `127.0.0.1:8787`。
 2. **预设配置安全基线（`bili-antigravity.json`）**：默认开启 `autoUpdate: false`、关闭 `compress.absorb.enabled`（保留 `mediaOnly: true`）、将 `manage_subagents` 纳入 `compress.ccr.excludeTools`、开启 `exemptErrors` / `redactSecrets` / 7 天纯 SQLite `sessions.gc`；Google 通道按反重力宿主真实限额双线定标（均保持 `outputHeadroomMaxPct: 0`、`nudgeIgnoredBackoff: 2`、`batchPrune.idleColdMinutes: 0`；残留已下线旧键保持静默兼容）：
    - **Gemini 4（512k 真实窗口）**：provider 级默认 `modelContextLimit: 524288`、`maxContextLimit: "55%"`、`emergencyThresholdPercent: "75%"`、`nudgeMinUsage: "42%"`、`nudgeGrowthTokens: 100000`、`tierNudgeTokens.t1: 150000`、`priceProfile.r: 0.05`、`batchPrune` `66% → 48%` 无损 Snip；全部 `gemini-4-*` 条目显式声明 `context: 524288`、`output: 262144`（含 `neon`/`carbon`/`argon`/`helix`/`hydrogen` 及 `gemini-4-hydrogen-sonar`）。
-   - **Claude（840k 真实窗口）**：`claude-opus-5-5-high`、`claude-opus-5-5`、`claude-opus-4-6`（`output: 128000`）与 `claude-sonnet-4-6`（`output: 64000`）模型级显式声明 `context: 840000` 及 `compress: { modelContextLimit: 840000, maxContextLimit: "48%", emergencyThresholdPercent: "70%", nudgeMinUsage: "36%", nudgeGrowthTokens: 140000, tierNudgeTokens: { t1: 200000 }, priceProfile: { w: 1.25, r: 0.1, q: 5 }, batchPrune: { snipTriggerRatio: 0.60, snipTargetRatio: 0.44 } }`（自动继承 provider 级 `idleColdMinutes: 0`、`outputHeadroomMaxPct: 0`、`nudgeIgnoredBackoff: 2`）。
+   - **Claude（840k 真实窗口）**：`claude-opus-5-5-high`、`claude-opus-5-5`、`claude-opus-4-6`（`output: 128000`）与 `claude-sonnet-4-6` / `claude-sonnet-5-5` / `claude-haiku-5-5`（`output: 64000`）及 `claude-fable-5-2`（`output: 128000`）模型级显式声明 `context: 840000` 及 `compress: { modelContextLimit: 840000, maxContextLimit: "48%", emergencyThresholdPercent: "70%", nudgeMinUsage: "36%", nudgeGrowthTokens: 140000, tierNudgeTokens: { t1: 200000 }, priceProfile: { w: 1.25, r: 0.1, q: 5 }, batchPrune: { snipTriggerRatio: 0.60, snipTargetRatio: 0.44 } }`（自动继承 provider 级 `idleColdMinutes: 0`、`outputHeadroomMaxPct: 0`、`nudgeIgnoredBackoff: 2`）。
 3. **启动校验、就绪探针与陈旧检测**：
    - 运行前校验 `billion-context-patched/dist/index.js` 存在，并以 `billion-context-patched/` 为工作目录启动（保证 `logFile: "../bili.log"` 落至根目录）；早期崩溃捕获临时 stderr 日志直接摘录输出。
    - `15s`（30 × 500ms）内通过 `/__bili/health` 返回 `200` 判定就绪，超时清理挂起子进程与已退出 PID。
@@ -40,3 +40,4 @@
 - `billion-context-patched/tests/logger-rotation.test.ts`
 - `billion-context-patched/tests/audit-round4-regressions.test.ts`
 - `billion-context-patched/tests/agy-dart-enhancements.test.ts`
+- `billion-context-patched/tests/audit-round5-regressions.test.ts`

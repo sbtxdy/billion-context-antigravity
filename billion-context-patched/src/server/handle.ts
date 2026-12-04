@@ -815,27 +815,115 @@ async function handleRequest(
                 }
             }
         }
-        // Fork block-adoption (#629): a fresh anonymous session born from a
-        // mid-history fork inherits the parent's fully-present compression
-        // blocks (copy-on-fork) instead of restarting with zero state. Runs
-        // BEFORE the prepare*/processTurn below so the seeded refs are there
-        // for reconciliation; only on the session's first request so a replay
-        // can never re-adopt. Always safe to call — it logs the adoptable
-        // inventory even when adoption is disabled (the #629 measurement).
-        if (anonAffinity?.via === "new" && anonAffinity.lineage?.reason === "forked" && session.stats.requests === 0) {
-            try {
-                await maybeAdoptForkBlocks({
-                    session,
-                    parentId: anonAffinity.lineage.parents[0]!,
-                    protocol,
-                    parsed,
-                    upstreamOrigin,
-                    enabled: opts.forkAdoption === true,
-                    log,
-                });
-            } catch (err) {
-                log("warn", `[fork-adoption] failed (${String(err)}); continuing with fresh state (#629)`);
-            }
+        // Fork block-adoption (#629) and resume-inheritance (#1486): serialize
+        // first-turn adoption per session across concurrent initial requests.
+        const needsFirstTurnAdoption =
+            session.stats.requests === 0 &&
+            session.transient?.firstTurnInitDone !== true &&
+            ((anonAffinity?.via === "new" && anonAffinity.lineage?.reason === "forked") || clientProvided);
+        if (needsFirstTurnAdoption) {
+            await withSessionLock(session, async () => {
+                if (session.stats.requests !== 0 || session.transient?.firstTurnInitDone === true) return;
+                (session.transient ??= {}).firstTurnInitDone = true;
+                if (anonAffinity?.via === "new" && anonAffinity.lineage?.reason === "forked") {
+                    try {
+                        await maybeAdoptForkBlocks({
+                            session,
+                            parentId: anonAffinity.lineage.parents[0]!,
+                            protocol,
+                            parsed,
+                            upstreamOrigin,
+                            enabled: opts.forkAdoption === true,
+                            log,
+                        });
+                    } catch (err) {
+                        log("warn", `[fork-adoption] failed (${String(err)}); continuing with fresh state (#629)`);
+                    }
+                }
+                if (clientProvided && !anonAffinity && session.metadata.derivedFromSessionId === undefined && opts.resumeInheritance !== false) {
+                    const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
+                    let resume: { sessionId: string; sharedDepth: number; via: string } | null = null;
+                    const derivedParent: string | undefined = undefined;
+                    if (!resume) {
+                        const affinityList = affinityMessageList();
+                        const matched = derivedParent !== undefined
+                            ? prefixAffinity.findResumeParentWithin(derivedParent, affinityList, sessionId)
+                            : prefixAffinity.findResumeParent(affinityList, sessionId);
+                        if (matched) {
+                            resume = { sessionId: matched.sessionId, sharedDepth: matched.sharedDepth, via: `${matched.sharedDepth} msg(s) byte-exact prefix` };
+                        } else {
+                            const miss = derivedParent !== undefined
+                                ? prefixAffinity.diagnoseResumeMiss(affinityList, sessionId, derivedParent)
+                                : prefixAffinity.diagnoseResumeMiss(affinityList, sessionId);
+                            log(miss.best !== undefined ? "info" : "debug", `[${sessionId}] [resume-inheritance] miss: ${describeResumeMiss(miss)} (#4264)`);
+                            const b = miss.best;
+                            if (b && b.kind === "prefix-break") {
+                                const verifiedPrefix = b.firstDivergence === null ? b.chainDepth : b.firstDivergence;
+                                const ratio = verifiedPrefix / Math.max(b.chainDepth, 1);
+                                if (ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
+                                    log("info", `[${sessionId}] [resume-inheritance] miss: starting fresh — closest chain ${b.sessionId} breaks at cell ${b.firstDivergence}/${b.chainDepth} (verified prefix ${(ratio * 100).toFixed(0)}% < ${(WEAK_ADOPT_MIN_PREFIX_RATIO * 100).toFixed(0)}%); not a verified continuation (#5608)`);
+                                } else {
+                                    const best = b.sessionId;
+                                    try {
+                                        const bestParent = loadParent(best);
+                                        if (bestParent && bestParent !== session) {
+                                            maybeAdoptResume({
+                                                session,
+                                                parent: bestParent,
+                                                sharedDepth: 0,
+                                                protocol,
+                                                parsed,
+                                                upstreamOrigin,
+                                                blocksEnabled: true,
+                                                via: "weakly resumed closest chain after byte-exact miss (#5608)",
+                                                armBoundaryNull: true,
+                                                log,
+                                            });
+                                        } else {
+                                            log("info", `[${sessionId}] [resume-inheritance] miss: closest chain ${best} is not loadable — starting fresh (#5608)`);
+                                        }
+                                    } catch (err) {
+                                        log("warn", `[${sessionId}] [resume-inheritance] miss: weak adoption from closest chain ${best} failed (${String(err)}); continuing fresh (#5608)`);
+                                    }
+                                }
+                            } else if (b) {
+                                log("info", `[${sessionId}] [resume-inheritance] miss: starting fresh — closest chain ${b.sessionId} is a ${b.kind} shape (incoming ${b.incomingDepth} vs chain ${b.chainDepth}); only strictly-deeper verified continuations may be adopted weakly (#5608/#1486)`);
+                            }
+                        }
+                    }
+                    if (resume) {
+                        const resumeParent = loadParent(resume.sessionId);
+                        if (resumeParent && resumeParent !== session) {
+                            session.metadata.derivedFrom = resumeParent.id;
+                            session.metadata.derivedFromSessionId = resumeParent.id;
+                            markDirty(session);
+                            persistLineageLinkNow(session);
+                            log("info", `[${sessionId}] [resume-inheritance] ${resume.via} of ${resumeParent.id} — inheriting refs/blocks/lineage (#1486)`);
+                            try {
+                                maybeAdoptResume({
+                                    session,
+                                    parent: resumeParent,
+                                    sharedDepth: resume.sharedDepth,
+                                    protocol,
+                                    parsed,
+                                    upstreamOrigin,
+                                    blocksEnabled: true,
+                                    log,
+                                });
+                            } catch (err) {
+                                log("warn", `[resume-inheritance] failed (${String(err)}); continuing with fresh state (#1486)`);
+                            }
+                        } else {
+                            log("info", `[${sessionId}] [resume-inheritance] matched tracked chain ${resume.sessionId} but the parent session is not loadable — starting fresh (#1486)`);
+                        }
+                    }
+                } else if (clientProvided) {
+                    const skipReason = session.metadata.derivedFromSessionId !== undefined ? "derivedFromSessionId"
+                        : session.metadata.publicForkReceipt !== undefined ? "publicForkReceipt"
+                        : "resumeInheritance=false";
+                    log("debug", `[${sessionId}] [resume-inheritance] skipped: ${skipReason} (#4264)`);
+                }
+            });
         }
         // Launcher-mode binding (#162): prefer identity — claude code sends
         // x-claude-code-session-id on every request, equal to the
@@ -855,156 +943,6 @@ async function handleRequest(
         }
         if (session.metadata.engineLane === undefined) {
             session.metadata.engineLane = "server";
-        }
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && opts.resumeInheritance !== false) {
-            const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
-            let resume: { sessionId: string; sharedDepth: number; via: string } | null = null;
-            const derivedParent: string | undefined = undefined;
-            if (!resume) {
-                const affinityList = affinityMessageList();
-                const matched = derivedParent !== undefined
-                    ? prefixAffinity.findResumeParentWithin(derivedParent, affinityList, sessionId)
-                    : prefixAffinity.findResumeParent(affinityList, sessionId);
-                if (matched) {
-                    resume = { sessionId: matched.sessionId, sharedDepth: matched.sharedDepth, via: `${matched.sharedDepth} msg(s) byte-exact prefix` };
-                } else {
-                    // #4264: a miss must not be silent — equal-depth replay,
-                    // parent-chain absence and head break need completely
-                    // different fixes, so name the closest near-miss.
-                    // Diagnostics only: matching above is untouched.
-                    const miss = derivedParent !== undefined
-                        ? prefixAffinity.diagnoseResumeMiss(affinityList, sessionId, derivedParent)
-                        : prefixAffinity.diagnoseResumeMiss(affinityList, sessionId);
-                    log(miss.best !== undefined ? "info" : "debug", `[${sessionId}] [resume-inheritance] miss: ${describeResumeMiss(miss)} (#4264)`);
-                    // #5608: a miss starts FRESH state, so the first replay renders
-                    // tags with new ref numbers, minted "now" times (or no times),
-                    // and RAW ranges where the old process sent FOLDED carriers —
-                    // every tagged byte flips vs the provider-cached prefix and
-                    // the whole history re-bills for one generation (the 1–12%
-                    // hit events). Adopt from the CLOSEST tracked chain instead of
-                    // starting bare: refs/blocks/latches/timestamps are all raw-id
-                    // (content-hash) keyed, so every carried value denotes the
-                    // exact bytes the model saw, and set-semantics adoption
-                    // self-defends against the deep divergence that broke the
-                    // byte-exact gate — a block whose sources were mutated is
-                    // simply straddled and left out. Honest ceiling: the true
-                    // common prefix; 100% needs a byte-faithful reload.
-                    // #5608 v3: content similarity alone cannot PROVE same-conversation
-                    // identity, so a miss must not adopt the closest chain unconditionally.
-                    // The v2 unconditional adoption shipped and immediately misfired on
-                    // three measured shapes (local CI reproduction, all cross-session
-                    // false positives inside one proxy process):
-                    //   equal-depth   two unrelated sessions resending the SAME
-                    //                 conversation bytes under new ids (#3686: a pi
-                    //                 subtest replayed the codex control's 15K-token
-                    //                 fixture verbatim — the foreign lane's fold block
-                    //                 landed on the declared-pi session)
-                    //   truncated     one session resending a SHORTER subview of another
-                    //                 session's live chain
-                    //   head break    near-duplicate boilerplate conversations that
-                    //                 already diverge at cell 0/8 of the window
-                    // Adopting in those cases smuggles foreign blocks/latches across
-                    // lanes: host-policy pins broke (#3686 "no fold may land"), fail-
-                    // fast paths started seeing inherited token budgets (#3450/#3645),
-                    // ref numbering shifted (fix-1001). Equal-depth replays were also
-                    // ruled out by design since #1486 ("duplicate conversation or
-                    // tail-branch replay… linking would adopt foreign blocks") — v2
-                    // overrode that stance without proof; v3 restores it for the weak
-                    // path. The legitimate production shape (#5608 telemetry, maintainer
-                    // comments: dsh desktop restarts with a NEW id resending full
-                    // history) is CONTINUATION-shaped: strictly deeper than the tracked
-                    // chain, divergence only in the recent tail (observed LCP floor
-                    // ≈ 632/760 = 0.83; other readings 827/955 ≈ 0.87, 1395/1523 ≈ 0.92).
-                    const b = miss.best;
-                    if (b && b.kind === "prefix-break") {
-                        // Conservative verified common-prefix: per-item hashes cover the
-                        // stored trailing window, so firstDivergence (absolute index of
-                        // the first disagreeing cell) lower-bounds the true LCP, and a
-                        // null means every VERIFIED cell of the parent agrees — treat
-                        // that as the whole stored chain sharing.
-                        const verifiedPrefix = b.firstDivergence === null ? b.chainDepth : b.firstDivergence;
-                        const ratio = verifiedPrefix / Math.max(b.chainDepth, 1);
-                        if (ratio < WEAK_ADOPT_MIN_PREFIX_RATIO) {
-                                // #5608-B: no honest-NULL arm on this fallback (see the
-                            // decision note at armHonestNull removal above) — strangers
-                            // and boilerplate-only overlap start brand-new: their ids
-                            // mint normally.
-                            log("info", `[${sessionId}] [resume-inheritance] miss: starting fresh — closest chain ${b.sessionId} breaks at cell ${b.firstDivergence}/${b.chainDepth} (verified prefix ${(ratio * 100).toFixed(0)}% < ${(WEAK_ADOPT_MIN_PREFIX_RATIO * 100).toFixed(0)}%); not a verified continuation (#5608)`);
-                        } else {
-                            const best = b.sessionId;
-                            try {
-                                const bestParent = loadParent(best);
-                                if (bestParent && bestParent !== session) {
-                                    maybeAdoptResume({
-                                        session,
-                                        parent: bestParent,
-                                        sharedDepth: 0,
-                                        protocol,
-                                        parsed,
-                                        upstreamOrigin,
-                                        blocksEnabled: true,
-                                        via: "weakly resumed closest chain after byte-exact miss (#5608)",
-                                        // #5608-B: the miss path is exactly the
-                                        // re-rendered-drift shape — uncovered ids
-                                        // may be OLD content, so the boundary
-                                        // batch yields honest NULL.
-                                        armBoundaryNull: true,
-                                        log,
-                                    });
-                                } else {
-                                    log("info", `[${sessionId}] [resume-inheritance] miss: closest chain ${best} is not loadable — starting fresh (#5608)`);
-                                }
-                            } catch (err) {
-                                log("warn", `[${sessionId}] [resume-inheritance] miss: weak adoption from closest chain ${best} failed (${String(err)}); continuing fresh (#5608)`);
-                            }
-                        }
-                    } else if (b) {
-                        // truncated / equal-depth shapes: classification proves
-                        // overlap, but again no honest-NULL arm here — see the
-                        // decision note above (unproven identity = brand-new mint;
-                        // lanes without a kernel pass can never clear the flag).
-                        log("info", `[${sessionId}] [resume-inheritance] miss: starting fresh — closest chain ${b.sessionId} is a ${b.kind} shape (incoming ${b.incomingDepth} vs chain ${b.chainDepth}); only strictly-deeper verified continuations may be adopted weakly (#5608/#1486)`);
-                    }
-                }
-            }
-            if (resume) {
-                const resumeParent = loadParent(resume.sessionId);
-                if (resumeParent && resumeParent !== session) {
-                    session.metadata.derivedFrom = resumeParent.id;
-                    session.metadata.derivedFromSessionId = resumeParent.id;
-                    markDirty(session);
-                    persistLineageLinkNow(session);
-                    log("info", `[${sessionId}] [resume-inheritance] ${resume.via} of ${resumeParent.id} — inheriting refs/blocks/lineage (#1486)`);
-                    try {
-                        maybeAdoptResume({
-                            session,
-                            parent: resumeParent,
-                            sharedDepth: resume.sharedDepth,
-                            protocol,
-                            parsed,
-                            upstreamOrigin,
-                            blocksEnabled: true, // #1834: this branch is already gated on resumeInheritance — identified resume-forks adopt blocks by default; forkAdoption only gates anonymous forks (#629)
-                            log,
-                        });
-                    } catch (err) {
-                        log("warn", `[resume-inheritance] failed (${String(err)}); continuing with fresh state (#1486)`);
-                    }
-                } else {
-                    log("info", `[${sessionId}] [resume-inheritance] matched tracked chain ${resume.sessionId} but the parent session is not loadable — starting fresh (#1486)`);
-                }
-            }
-        } else if (clientProvided && session.stats.requests === 0) {
-            // #4264: a SKIPPED gate must not be silent either — without this
-            // line, zero [resume-inheritance] output stays ambiguous between
-            // "gate skipped" and "pre-#4265 build / silent miss". First
-            // request only: stats.requests increments later in the prepare
-            // lanes, so this fires at most once per session. anonAffinity is
-            // structurally null here (only the anonymous lane sets it),
-            // leaving exactly three skip reasons.
-            const skipReason = session.metadata.derivedFromSessionId !== undefined ? "derivedFromSessionId"
-                : session.metadata.publicForkReceipt !== undefined ? "publicForkReceipt"
-                : "resumeInheritance=false";
-            log("debug", `[${sessionId}] [resume-inheritance] skipped: ${skipReason} (#4264)`);
         }
         // [#1333] explicitly derived conversations (pi RLM child, omp fork,
         // opencode subagent: the plugin reported its parent at register)
@@ -1143,7 +1081,12 @@ async function handleRequest(
                 sidePassthrough: true,
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
-            await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+            acquireInFlight(session);
+            try {
+                await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+            } finally {
+                releaseInFlight(session);
+            }
             return;
         }
         // #2170 measure 4 (runtime canary): every legitimately side-shaped
@@ -1466,6 +1409,7 @@ async function handleRequest(
                             ...(v1Replay.attachedTailMessages ? { attachedTailMessages: v1Replay.attachedTailMessages as Prepared["attachedTailMessages"] } : {}),
                             ...(v1Replay.sanctionedLatchedTexts && v1Replay.sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts: v1Replay.sanctionedLatchedTexts } : {}),
                             ...(v1Replay.pendingNudgeLatch ? { pendingNudgeLatch: v1Replay.pendingNudgeLatch } : {}),
+                            ...(v1Replay.pendingTailLatches && v1Replay.pendingTailLatches.length > 0 ? { pendingTailLatches: v1Replay.pendingTailLatches } : {}),
                         };
                         return { body: outbound, prepared: replayPrepared };
                     }
@@ -1536,19 +1480,11 @@ async function handleRequest(
                             session.lastImgPrune = Date.now();
                             pruneRetrieveImgExports(session.id);
                         }
-                    } else if (session.incomingImageIndex) {
+                    } else if (!countTokens && session.incomingImageIndex) {
                         session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
-                    // #3211: pair this request's per-route k̂ calibration policy
-                    // (providers[<key>].calibration) onto the session so the NEXT
-                    // usage settle applies it at k̂ publication time — same
-                    // latest-wins, origin-gated pairing discipline as
-                    // lastLocalTextEstimate(+Origin). Resolved by the FULL
-                    // destination URL (mitm:// keys included, like every other
-                    // provider field); an absent policy stores undefined and
-                    // clears any stale slot from a previous route.
-                    {
+                    if (!countTokens) {
                         const destUrl = providerDestUrl;
                         const calibPolicy = findRoute(opts.routes, destUrl)?.calibration;
                         session.stats.lastCalibrationPolicy = calibPolicy;
@@ -1686,6 +1622,7 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        !respondFailFast,
                     );
                     if (isPreflightFailFast(outcome)) {
                         let dirtyAfterFailFast = false;
@@ -1821,7 +1758,10 @@ async function handleRequest(
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
                           const foldSigBeforeRefold = compressFoldSignature(session.state);
                           const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
-                          if (!next || String(next.body) === String(pendingForward.body)) {
+                          const nextBytes = next ? (typeof next.body === "string" ? Buffer.byteLength(next.body) : next.body.byteLength) : 0;
+                          const prevBytes = typeof pendingForward.body === "string" ? Buffer.byteLength(pendingForward.body) : pendingForward.body.byteLength;
+                          const noShrink = next !== null && compressFoldSignature(session.state) === foldSigBeforeRefold && nextBytes >= prevBytes;
+                          if (!next || String(next.body) === String(pendingForward.body) || noShrink) {
                               if (next?.prepared?.nudgeStampsBefore && compressFoldSignature(session.state) === foldSigBeforeRefold) {
                                   restoreNudgeStamps(session, next.prepared.nudgeStampsBefore);
                               }

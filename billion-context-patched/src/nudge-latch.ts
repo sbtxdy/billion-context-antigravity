@@ -47,7 +47,15 @@ export function compressFoldSignature(state: {
  *  because deleting an older latched entry would rewrite an earlier prefix. */
 export const MAX_LATCHED_NUDGES = 8;
 
+/** Upper bound on simultaneously latched deferred tails (retrievals & drop
+ *  notes) per session and their combined char budget. When either cap is
+ *  reached, new tails are not latched — existing entries are NEVER evicted
+ *  mid-history so older prefixes stay byte-identical. */
+export const MAX_LATCHED_TAILS = 24;
+export const MAX_LATCHED_TAIL_CHARS = 512_000;
+
 const LATCHED_NUDGES_KEY = "latchedNudges";
+const LATCHED_TAILS_KEY = "latchedTails";
 const LATCHED_MSG_ID_PREFIX = "acp_latched_nudge_";
 
 function isValidEntry(v: unknown): v is LatchedNudgeEntry {
@@ -63,16 +71,104 @@ function isValidEntry(v: unknown): v is LatchedNudgeEntry {
     );
 }
 
-/** Read persisted latched nudges defensively from `session.metadata`. */
-export function readLatchedNudges(metadata: Record<string, unknown> | undefined): LatchedNudgeEntry[] {
+function readEntriesForKey(
+    metadata: Record<string, unknown> | undefined,
+    key: string,
+): LatchedNudgeEntry[] {
     if (!metadata || typeof metadata !== "object") return [];
-    const raw = metadata[LATCHED_NUDGES_KEY];
+    const raw = metadata[key];
     if (!Array.isArray(raw) || raw.length === 0) return [];
     const out: LatchedNudgeEntry[] = [];
     for (const item of raw) {
         if (isValidEntry(item)) out.push(item);
     }
     return out;
+}
+
+function hasEntryAtForKey(
+    metadata: Record<string, unknown> | undefined,
+    key: string,
+    anchorId: string,
+    text?: string,
+): boolean {
+    if (!anchorId) return false;
+    const entries = readEntriesForKey(metadata, key);
+    for (const e of entries) {
+        if (e.anchorId !== anchorId) continue;
+        if (text === undefined || e.text === text) return true;
+    }
+    return false;
+}
+
+function commitEntryForKey(
+    metadata: Record<string, unknown>,
+    key: string,
+    pending: PendingNudgeLatch,
+    maxCount: number,
+    maxChars: number | undefined,
+    nowMs: number,
+): boolean {
+    if (!pending.anchorId || !pending.text) return false;
+    const existing = readEntriesForKey(metadata, key);
+    if (existing.some((e) => e.anchorId === pending.anchorId && e.text === pending.text)) {
+        return false;
+    }
+    if (existing.length >= maxCount) {
+        return false;
+    }
+    if (maxChars !== undefined) {
+        let totalChars = 0;
+        for (const e of existing) totalChars += e.text.length;
+        if (totalChars + pending.text.length > maxChars) {
+            return false;
+        }
+    }
+    metadata[key] = [
+        ...existing,
+        { anchorId: pending.anchorId, text: pending.text, latchedAt: nowMs },
+    ];
+    return true;
+}
+
+function pruneEntriesByPredicate(
+    metadata: Record<string, unknown>,
+    key: string,
+    keep: (entry: LatchedNudgeEntry) => boolean,
+): number {
+    if (!(key in metadata)) return 0;
+    const existing = readEntriesForKey(metadata, key);
+    if (existing.length === 0) {
+        delete metadata[key];
+        return 0;
+    }
+    const kept = existing.filter(keep);
+    const removed = existing.length - kept.length;
+    if (removed === 0) return 0;
+    if (kept.length === 0) {
+        delete metadata[key];
+    } else {
+        metadata[key] = kept;
+    }
+    return removed;
+}
+
+/** Read persisted latched nudges defensively from `session.metadata`. */
+export function readLatchedNudges(metadata: Record<string, unknown> | undefined): LatchedNudgeEntry[] {
+    return readEntriesForKey(metadata, LATCHED_NUDGES_KEY);
+}
+
+/** Read persisted latched deferred tails defensively from `session.metadata`. */
+export function readLatchedTails(metadata: Record<string, unknown> | undefined): LatchedNudgeEntry[] {
+    return readEntriesForKey(metadata, LATCHED_TAILS_KEY);
+}
+
+/** Read all latched entries in exact Round-1 wire injection order: deferred tails first, then nudges. */
+export function readAllLatchedEntries(metadata: Record<string, unknown> | undefined): LatchedNudgeEntry[] {
+    const tails = readLatchedTails(metadata);
+    const nudges = readLatchedNudges(metadata);
+    if (tails.length === 0) return nudges;
+    if (nudges.length === 0) return tails;
+    return [...tails, ...nudges];
 }
 
 /** Pick the stable `CoreMessage.id` anchor for a trailing Google user/tool turn.
@@ -97,13 +193,16 @@ export function hasLatchedNudgeAt(
     anchorId: string,
     text?: string,
 ): boolean {
-    if (!anchorId) return false;
-    const entries = readLatchedNudges(metadata);
-    for (const e of entries) {
-        if (e.anchorId !== anchorId) continue;
-        if (text === undefined || e.text === text) return true;
-    }
-    return false;
+    return hasEntryAtForKey(metadata, LATCHED_NUDGES_KEY, anchorId, text);
+}
+
+/** Check whether `anchorId` already carries a latched deferred tail (optionally matching exact text). */
+export function hasLatchedTailAt(
+    metadata: Record<string, unknown> | undefined,
+    anchorId: string,
+    text?: string,
+): boolean {
+    return hasEntryAtForKey(metadata, LATCHED_TAILS_KEY, anchorId, text);
 }
 
 /** Commit a delivered nudge into sparse `session.metadata.latchedNudges`.
@@ -114,19 +213,18 @@ export function commitLatchedNudge(
     pending: PendingNudgeLatch,
     nowMs: number = Date.now(),
 ): boolean {
-    if (!pending.anchorId || !pending.text) return false;
-    const existing = readLatchedNudges(metadata);
-    if (existing.some((e) => e.anchorId === pending.anchorId && e.text === pending.text)) {
-        return false;
-    }
-    if (existing.length >= MAX_LATCHED_NUDGES) {
-        return false;
-    }
-    metadata[LATCHED_NUDGES_KEY] = [
-        ...existing,
-        { anchorId: pending.anchorId, text: pending.text, latchedAt: nowMs },
-    ];
-    return true;
+    return commitEntryForKey(metadata, LATCHED_NUDGES_KEY, pending, MAX_LATCHED_NUDGES, undefined, nowMs);
+}
+
+/** Commit a delivered deferred tail (retrieval/drop-note) into sparse
+ *  `session.metadata.latchedTails`. Idempotent on `(anchorId, text)`; caps at
+ *  `MAX_LATCHED_TAILS` and `MAX_LATCHED_TAIL_CHARS` without evicting older entries. */
+export function commitLatchedTail(
+    metadata: Record<string, unknown>,
+    pending: PendingNudgeLatch,
+    nowMs: number = Date.now(),
+): boolean {
+    return commitEntryForKey(metadata, LATCHED_TAILS_KEY, pending, MAX_LATCHED_TAILS, MAX_LATCHED_TAIL_CHARS, nowMs);
 }
 
 /** Prune latched nudges whose `anchorId` is no longer present in `liveIds`
@@ -136,21 +234,16 @@ export function pruneLatchedNudges(
     metadata: Record<string, unknown>,
     liveIds: ReadonlySet<string>,
 ): number {
-    if (!(LATCHED_NUDGES_KEY in metadata)) return 0;
-    const existing = readLatchedNudges(metadata);
-    if (existing.length === 0) {
-        delete metadata[LATCHED_NUDGES_KEY];
-        return 0;
-    }
-    const kept = existing.filter((e) => liveIds.has(e.anchorId));
-    const removed = existing.length - kept.length;
-    if (removed === 0) return 0;
-    if (kept.length === 0) {
-        delete metadata[LATCHED_NUDGES_KEY];
-    } else {
-        metadata[LATCHED_NUDGES_KEY] = kept;
-    }
-    return removed;
+    return pruneEntriesByPredicate(metadata, LATCHED_NUDGES_KEY, (e) => liveIds.has(e.anchorId));
+}
+
+/** Prune latched tails whose `anchorId` is no longer present in `liveIds`.
+ *  Keeps `metadata.latchedTails` sparse by deleting the key when empty. */
+export function pruneLatchedTails(
+    metadata: Record<string, unknown>,
+    liveIds: ReadonlySet<string>,
+): number {
+    return pruneEntriesByPredicate(metadata, LATCHED_TAILS_KEY, (e) => liveIds.has(e.anchorId));
 }
 
 /** Prune latched nudges whose `anchorId` is now covered by an active fold block. */
@@ -158,21 +251,17 @@ export function pruneCoveredLatchedNudges(
     metadata: Record<string, unknown>,
     coveredIds: ReadonlySet<string> | undefined,
 ): number {
-    if (!coveredIds || coveredIds.size === 0 || !(LATCHED_NUDGES_KEY in metadata)) return 0;
-    const existing = readLatchedNudges(metadata);
-    if (existing.length === 0) {
-        delete metadata[LATCHED_NUDGES_KEY];
-        return 0;
-    }
-    const kept = existing.filter((e) => !coveredIds.has(e.anchorId));
-    const removed = existing.length - kept.length;
-    if (removed === 0) return 0;
-    if (kept.length === 0) {
-        delete metadata[LATCHED_NUDGES_KEY];
-    } else {
-        metadata[LATCHED_NUDGES_KEY] = kept;
-    }
-    return removed;
+    if (!coveredIds || coveredIds.size === 0) return 0;
+    return pruneEntriesByPredicate(metadata, LATCHED_NUDGES_KEY, (e) => !coveredIds.has(e.anchorId));
+}
+
+/** Prune latched tails whose `anchorId` is now covered by an active fold block. */
+export function pruneCoveredLatchedTails(
+    metadata: Record<string, unknown>,
+    coveredIds: ReadonlySet<string> | undefined,
+): number {
+    if (!coveredIds || coveredIds.size === 0) return 0;
+    return pruneEntriesByPredicate(metadata, LATCHED_TAILS_KEY, (e) => !coveredIds.has(e.anchorId));
 }
 
 interface ReplayLatchedNudgesResult<T extends CoreMessage> {

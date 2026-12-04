@@ -4,7 +4,7 @@ import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadOptions, RESTART_REQUIRED_CONFIG_KEYS } from "../config.js";
+import { captureRestartConfigValues, loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
@@ -226,16 +226,12 @@ interface ConfigReloadState {
 const configReloadStateByOpts = new WeakMap<ProxyOptions, ConfigReloadState>();
 
 export function captureRestartConfigSnapshot(): Record<string, string> {
-    const raw = loadConfigFile() as Record<string, unknown>;
-    const out: Record<string, string> = {};
-    for (const k of RESTART_REQUIRED_CONFIG_KEYS) {
-        out[k] = raw[k] === undefined ? "__undefined__" : JSON.stringify(raw[k]);
-    }
-    return out;
+    return captureRestartConfigValues(loadConfigFile() as Record<string, unknown>);
 }
 
 function restartSnapshotsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
-    for (const k of RESTART_REQUIRED_CONFIG_KEYS) {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const k of keys) {
         if (a[k] !== b[k]) return true;
     }
     return false;
@@ -280,6 +276,9 @@ function applyHotReloadedOptions(
     opts.auxProxyFallback = fresh.auxProxyFallback;
     opts.compress = fresh.compress;
     opts.compat = fresh.compat;
+    opts.streamErrorShape = fresh.streamErrorShape;
+    opts.degenerateTurn = fresh.degenerateTurn;
+    opts.dumpSse = fresh.dumpSse;
     opts.promptCache = fresh.promptCache;
     opts.imageBilling = fresh.imageBilling;
     opts.imageTokenCap = fresh.imageTokenCap;

@@ -347,3 +347,36 @@ test("AC-R2-5: streaming Google v1internal intercepts custom compress.ccr.toolNa
         dropSessionForGc(convId);
     }
 });
+
+test("compress receipt places folded-at timestamp inside closing bracket so visibility marker has no stray ']'", () => {
+    const msgs = [
+        textMsg("raw_1", "user", "a".repeat(4000)),
+        textMsg("raw_2", "assistant", "b".repeat(4000)),
+        textMsg("raw_3", "user", "c".repeat(8000)),
+        textMsg("raw_4", "assistant", "d".repeat(8000)),
+        textMsg("raw_5", "user", "e".repeat(8000)),
+    ];
+    const ctx = makeCtx(msgs);
+    const out = applyRanges(
+        parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: SUMMARY }] }),
+        ctx,
+    ).text;
+    const firstLine = out.split("\n")[0] ?? "";
+    assert.match(firstLine, /^\[Compressed .+ folded at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]$/);
+    assert.equal(firstLine.includes("] folded at"), false, `stray bracket before folded at: ${firstLine}`);
+
+    const marker = buildVisibilityMarker("compress", out);
+    assert.ok(marker.startsWith("\n📦 [ACP] Compressed "), marker);
+    assert.equal(marker.includes("] folded at"), false, `stray bracket in marker: ${marker}`);
+
+    const googleBody = {
+        contents: [
+            { role: "user", parts: [{ text: "compress earlier" }] },
+            { role: "model", parts: [{ text: `${marker}real answer` }] },
+            { role: "user", parts: [{ text: "continue" }] },
+        ],
+    };
+    const counts = stripRawStage(googleBody, "google");
+    assert.equal(counts.markerLines, 1, "📦 [ACP] marker line stripped cleanly on Google resend");
+    assert.equal(googleBody.contents[1]!.parts[0]!.text, "\nreal answer");
+});

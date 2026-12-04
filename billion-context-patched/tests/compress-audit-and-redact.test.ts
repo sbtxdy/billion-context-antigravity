@@ -460,6 +460,38 @@ test("AC-H2: url_password redaction stays inside authority and never corrupts po
     assert.ok(!secRes.text.includes("MyRedisPass999"));
 });
 
+test("AC-H2b: url_password matrix scrubs @, multiple :, short/empty-user passwords and stays idempotent", () => {
+    const mk = (scheme: string, user: string, pass: string, host: string) => `${scheme}://${user}:${pass}@${host}`;
+    const samples = [
+        mk("postgres", "svc_app", ["Sup3rS3cretP", "ssw0rd"].join("@"), "db.internal:5432/prod"),
+        mk("mongodb+srv", "ops", ["a", "b", "c"].join("@"), "cluster.internal/app?retryWrites=true"),
+        mk("https", "svc", ["tok", "pa", "ss"].join(":"), "api.example.com:8443/v1/@me"),
+        mk("redis", "", ["MyR3d", "s"].join("!"), "127.0.0.1:6379/0"),
+        mk("http", "u", "abc", "[::1]:8080/health"),
+        `connect \`${mk("mysql", "admin", ["x", "y9"].join("@"), "10.0.0.5:3306/db")}\``,
+    ];
+    for (const url of samples) {
+        const res = redactSecretsInText(url);
+        assert.equal(res.changed, true, `expected redaction for ${url.slice(0, 24)}...`);
+        assert.ok(res.text.includes("[REDACTED:url_password]@"), `missing tag in: ${res.text}`);
+        assert.ok(!res.text.includes("ssw0rd"), `partial password leaked past '@': ${res.text}`);
+        assert.ok(!res.text.includes("b@c"), `multi-@ tail leaked: ${res.text}`);
+        assert.ok(!res.text.includes(":pa:ss"), `multi-colon password leaked: ${res.text}`);
+        assert.ok(!res.text.includes(":abc@"), `short password leaked: ${res.text}`);
+        assert.equal(redactSecretsInText(res.text).changed, false, `must be idempotent: ${res.text}`);
+    }
+    const nonSecret = [
+        "[docs](https://example.com:8080) mailto:alice@example.com",
+        "see https://example.com:8080,alice@example.com for details",
+        "http://[::1]:8080/status?user=alice@example.com",
+        "postgres://dev:your_password@localhost:5432/dev",
+        "postgres://dev:<DB_PASS>@localhost:5432/dev",
+        "postgres://dev:${DB_PASS}@localhost:5432/dev",
+    ].join("\n");
+    const nonRes = redactSecretsInText(nonSecret);
+    assert.equal(nonRes.changed, false, `false positive redaction: ${nonRes.text}`);
+});
+
 test("AC-H3: Chinese relative date grounding guards compound technical words and multi-digit counts", () => {
     const compounds = "检查版本周期、当前天数、线上周期、以上月份、107天前历史和3.5天前均值。";
     const cRes = groundRelativeDates(compounds, "2026-12-02");
@@ -1124,6 +1156,39 @@ test("AC-H6: compress-audit compound dates, dotted Windows directories, and mult
     const elapsed = performance.now() - t0;
     assert.ok(elapsed < 50, `combinatorial brace cap must keep scan fast (<50ms), took ${elapsed.toFixed(1)}ms`);
     assert.equal(bombReport.metrics.retainedPaths, bombReport.metrics.sourcePaths);
+
+    // 4. Exhaustive matrix over ZH_DATE_COMPOUND_GUARDS (before & after), ZH_DAYS_AGO_AFTER_GUARD, English dates, and code/URL spans
+    const extraGuarded = [
+        "样本周期", "版本周报", "脚本周转", "基本周全", "原文周密", "本周边",
+        "网上周边", "以上周转", "赶上周五", "云上周刊", "上周全",
+        "留下周转", "剩下周全", "写下周报", "名下周边", "下周全",
+        "以上月份", "网上月刊", "盘上月亮", "上月度", "上月薪", "上月饼", "上月费",
+        "眼下月度", "私下月报", "链下月结", "下月结", "下月均",
+        "当前天气", "之前天真", "提前天数", "目前天空", "眼前天才", "从前天下", "前天数", "前天窗", "前天花", "前天台",
+        "最后天台", "然后天气", "背后天窗", "幕后天才", "延后天数", "后天数", "后天性", "后天地",
+        "说明天数", "表明天才", "证明天气", "透明天井", "高明天下", "开明天地", "黎明天空", "明天数",
+        "古今天下", "至今天气", "迄今天气", "今天数",
+        "9天前后波动", "14天前内生效", "20天前夕回归", "第1天前完成", "第90天前归档",
+    ];
+    for (const phrase of extraGuarded) {
+        const res = groundRelativeDates(phrase, "2026-12-02");
+        assert.equal(res.changed, false, `extended guard phrase "${phrase}" must stay unmodified, got: ${res.text}`);
+        assert.equal(res.text, phrase);
+    }
+
+    const extraPositive: Array<[string, string]> = [
+        ["大前天发现，今日修完，明日发布，后天回归，上月总结，下月计划。",
+            "大前天 (2026-11-29)发现，今日 (2026-12-02)修完，明日 (2026-12-03)发布，后天 (2026-12-04)回归，上月 (2026-11)总结，下月 (2027-01)计划。"],
+        ["Yesterday's deploy failed; today we rolled back, tomorrow we retry last week's test for next month.",
+            "Yesterday's (2026-12-01) deploy failed; today (2026-12-02) we rolled back, tomorrow (2026-12-03) we retry last week (2026-11-23..2026-11-29)'s test for next month (2027-01)."],
+        ["Check `yesterday` and https://example.com/today/yesterday before 2 days ago fixes.",
+            "Check `yesterday` and https://example.com/today/yesterday before 2 days ago (2026-11-30) fixes."],
+    ];
+    for (const [input, expected] of extraPositive) {
+        const res = groundRelativeDates(input, "2026-12-02");
+        assert.equal(res.text, expected);
+        assert.equal(groundRelativeDates(res.text, "2026-12-02").changed, false, `must be idempotent: ${res.text}`);
+    }
 });
 
 test("AC-R2-4 ingestClean Antigravity tool exclusion matrix preserves code/CRLF/repeated lines while still cleaning run_command and redacting secrets", () => {

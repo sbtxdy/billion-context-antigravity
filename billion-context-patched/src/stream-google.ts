@@ -59,12 +59,12 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         }
         keptParts.push(part);
     }
+    if (!converted) return body;
     // #1097: non-stream has no re-request to ride — retrieval full text rides
     // inline after the ack, same as the anthropic rewrite twin.
     for (const injection of drainPendingRetrievals(ctx.session)) {
         if (typeof injection.text === "string") noteParts.push(injection.text);
     }
-    if (!converted) return body;
     // Gemini attaches thoughtSignature only to the first functionCall part in a
     // parallel-call turn; if a stripped proxy call carried it, promote it onto
     // the first surviving real functionCall part so client replay stays signed.
