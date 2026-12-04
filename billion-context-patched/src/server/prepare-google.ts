@@ -1,7 +1,7 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
 import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges } from "acp-kernel";
-import { noteEmergencyTruncateCommit, recordNudgeInject } from "../cache-ledger.js";
+import { noteEmergencyTruncateCommit } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
@@ -11,7 +11,7 @@ import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { compressBreakerArmed } from "../stream.js";
@@ -31,7 +31,7 @@ import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger } from "../batch-prune.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead } from "./budget.js";
+import { canArmEmergencyNudge, clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -203,6 +203,7 @@ export async function prepareGoogle(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let sysPromptRollback: SysPromptRollback | undefined;
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -249,7 +250,18 @@ export async function prepareGoogle(
                 preTurnRewriteHandled = true;
             }
         }
-        if (!isTitleGen) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
+        const prevSysPromptDeferred = session.transient?.sysPromptNudgeDeferred === true;
+        const sysFpResult = !isTitleGen ? noteSystemPromptFingerprint(session, systemText, { sessionId, log }) : undefined;
+        let sysPromptDeferEligible = false;
+        if (!isTitleGen && internalRebuild !== true && sysFpResult !== undefined) {
+            if (sysFpResult.changed) {
+                // Allow at most 1 consecutive non-emergency deferral so a client
+                // mutating systemInstruction every turn cannot starve compression.
+                sysPromptDeferEligible = session.transient?.sysPromptNudgeDeferred !== true;
+            } else if (session.transient?.sysPromptNudgeDeferred) {
+                delete session.transient.sysPromptNudgeDeferred;
+            }
+        }
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
@@ -498,10 +510,51 @@ export async function prepareGoogle(
                 turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct ||
                 emergencyEscalation
             );
+        const isTrueEmergencyNudge =
+            !!turn.nudge && (
+                turn.nudge.breakdown?.emergencyOverride === 1 ||
+                turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct
+            );
         const suppressionBypassed = !nudgeSuppressed(session) || isEmergencyPressureNudge;
         const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && suppressionBypassed && !compressBreakerArmed(session);
         const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
-        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        const canDeferForSysPrompt = sysPromptDeferEligible && !isTrueEmergencyNudge;
+        const emergencyGrowthStep = Math.max(
+            loopConfig.nudge.growthFloor,
+            (turn.nudge?.breakdown?.ignoredBackoff ?? 1) > 1 ? (turn.nudge?.breakdown?.growthFloor ?? 0) : 0,
+        );
+        // Probe emergencyNudgeGate without mutating it so cooldown ("gated")
+        // turns neither waste the 1-turn deferral budget nor lose their "gated"
+        // classification, and deferred turns never stamp emergencyNudgeGate.
+        const wouldArmEmergency =
+            turn.nudge !== undefined &&
+            canArmEmergencyNudge(
+                session,
+                turn.nudge,
+                loopConfig.compress.minCompressRange,
+                tokenCount,
+                emergencyGrowthStep,
+                loopConfig.nudge.maxContextLimitPct,
+            );
+        const deferredForSysPromptChange =
+            canDeferForSysPrompt &&
+            !nudgeHeldAfterReject &&
+            nudgeEligible &&
+            turn.nudge !== undefined &&
+            (turn.nudge.shouldInject || wouldArmEmergency);
+        if (deferredForSysPromptChange) {
+            (session.transient ??= {}).sysPromptNudgeDeferred = true;
+            log("info", `[${sessionId}] [sysprompt-nudge-defer] system prompt changed (${sysFpResult?.prevSize ?? "?"} → ${sysFpResult?.size ?? "?"} chars) — deferring non-emergency nudge for 1 turn so prefix cache rebuilds cleanly`);
+        }
+        if (!isTitleGen && internalRebuild !== true && sysFpResult?.changed) {
+            sysPromptRollback = {
+                prevFp: sysFpResult.prev,
+                newFp: sysFpResult.fp,
+                prevDeferred: prevSysPromptDeferred,
+                deferredThisTurn: deferredForSysPromptChange,
+            };
+        }
+        const willInjectNudge = !nudgeHeldAfterReject && !deferredForSysPromptChange && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
@@ -510,7 +563,7 @@ export async function prepareGoogle(
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, Math.max(loopConfig.nudge.growthFloor, (turn.nudge.breakdown?.ignoredBackoff ?? 1) > 1 ? (turn.nudge.breakdown?.growthFloor ?? 0) : 0), loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, emergencyGrowthStep, loopConfig.nudge.maxContextLimitPct)),
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -811,7 +864,7 @@ export async function prepareGoogle(
             } catch {
                 nudgeOutcome = "skipped";
             }
-        } else if (emergencyPressureHeld) {
+        } else if (emergencyPressureHeld && !deferredForSysPromptChange) {
             nudgeOutcome = "gated";
         }
         // If the kernel stamped lastNudgeShownTokens during processTurn but the
@@ -857,8 +910,7 @@ export async function prepareGoogle(
     // this revision; re-arm the debounce only if the session mutated since
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
-    if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

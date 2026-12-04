@@ -17,7 +17,9 @@ import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-bod
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
+import { compressFoldSignature } from "../nudge-latch.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { estimateRawBodyTokens } from "../preflight.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
@@ -1648,6 +1650,8 @@ async function handleRequest(
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
                 if (!countTokens && !responsesCompact) {
+                    const initialPrepared = prepared;
+                    const foldSigBeforePreflight = compressFoldSignature(session.state);
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
@@ -1672,6 +1676,15 @@ async function handleRequest(
                         v1Meta,
                     );
                     if (isPreflightFailFast(outcome)) {
+                        let dirtyAfterFailFast = false;
+                        if (initialPrepared.nudgeStampsBefore && compressFoldSignature(session.state) === foldSigBeforePreflight) {
+                            restoreNudgeStamps(session, initialPrepared.nudgeStampsBefore);
+                            dirtyAfterFailFast = true;
+                        }
+                        if (rollbackSystemPromptFingerprint(session, initialPrepared.sysPromptRollback)) {
+                            dirtyAfterFailFast = true;
+                        }
+                        if (dirtyAfterFailFast) markDirty(session);
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
                         // structured error instead of forwarding.
@@ -1726,6 +1739,9 @@ async function handleRequest(
                         }
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
                         return null;
+                    }
+                    if (outcome !== initialPrepared && initialPrepared.sysPromptRollback && !outcome.sysPromptRollback) {
+                        outcome.sysPromptRollback = initialPrepared.sysPromptRollback;
                     }
                     prepared = outcome;
                 }
@@ -1791,8 +1807,17 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
+                          const foldSigBeforeRefold = compressFoldSignature(session.state);
                           const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
+                          if (!next || String(next.body) === String(pendingForward.body)) {
+                              if (next?.prepared?.nudgeStampsBefore && compressFoldSignature(session.state) === foldSigBeforeRefold) {
+                                  restoreNudgeStamps(session, next.prepared.nudgeStampsBefore);
+                              }
+                              return null;
+                          }
+                          if (pendingForward.prepared?.sysPromptRollback && next.prepared && !next.prepared.sysPromptRollback) {
+                              next.prepared.sysPromptRollback = pendingForward.prepared.sysPromptRollback;
+                          }
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
                           return next;

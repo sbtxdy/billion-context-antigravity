@@ -361,6 +361,10 @@ export type Session = {
          *  rolled back, and no nudge rides until a request succeeds (the nudge may
          *  be what drew the rejection). Cleared by settleUsageReport. */
         nudgeHeldAfterReject?: boolean;
+        /** Anti-starvation latch for 1-turn non-emergency nudge deferral after a
+         *  system-prompt fingerprint jump: set when a turn actually defers, and
+         *  cleared only once a subsequent turn arrives with a stable system prompt. */
+        sysPromptNudgeDeferred?: boolean;
         /** #5683/#5943: the conversation's live nudge CREDIT plus the policy
          *  flags, for the unprompted/out-of-bounds gates (src/unprompted-gate.ts).
          *  Re-stamped on every prepare (injected rounds re-mint the window,
@@ -1843,6 +1847,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.batchPrune;
     delete session.metadata.emergencyTruncate;
     delete session.metadata.ingestClean;
+    if (session.transient) delete session.transient.sysPromptNudgeDeferred;
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;
     session.ccrReconcilePending = false;

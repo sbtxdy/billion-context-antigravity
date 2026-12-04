@@ -1593,13 +1593,24 @@ function pushFold(led: CacheLedger, f: Omit<LedgerFold, "seq" | "T" | "hPct" | "
     recordFoldRecovery(led, f.at, f.S, led.foldSeqCounter);
 }
 
+export type NudgeRecoveryHandle = {
+    event: RecoveryEvent;
+    createdLedger: boolean;
+    foldSeqAtBook: number;
+    settled: boolean;
+};
+
 /** #6729: book a nudge that ACTUALLY reached the upstream payload (call from
  *  the prepare return when nudgeOutcome === "injected" — vetoed/skipped/armed-
  *  suppressed arms never landed, so they never arm attribution). p is the
  *  recommended token sum (pendingT1, T1 only); higher tiers pass 0. */
-export function recordNudgeInject(session: Session, nudge: { tier?: number | null; breakdown?: Record<string, number> } | null | undefined): void {
-    if (!nudge) return;
+export function recordNudgeInject(
+    session: Session,
+    nudge: { tier?: number | null; breakdown?: Record<string, number> } | null | undefined,
+): NudgeRecoveryHandle | undefined {
+    if (!nudge) return undefined;
     const led = getCacheLedger(session);
+    const createdLedger = led.recovery === undefined;
     const evs = led.recovery ?? (led.recovery = []);
     if (evs.length === 0) {
         // First real injection: backfill the folds that already happened —
@@ -1611,9 +1622,55 @@ export function recordNudgeInject(session: Session, nudge: { tier?: number | nul
             evs.push({ kind: "f", at: f.at, S: f.S, seq: f.seq, p: 0, mode: "a" });
         }
     }
-    evs.push({ kind: "n", at: Date.now(), p: nudge.breakdown?.["pendingT1"] ?? 0, tier: typeof nudge.tier === "number" ? nudge.tier : null });
+    const event: RecoveryEvent = { kind: "n", at: Date.now(), p: nudge.breakdown?.["pendingT1"] ?? 0, tier: typeof nudge.tier === "number" ? nudge.tier : null };
+    evs.push(event);
     if (evs.length > RECOVERY_CAP) evs.splice(0, evs.length - RECOVERY_CAP);
     markDirty(session);
+    return { event, createdLedger, foldSeqAtBook: led.foldSeqCounter, settled: false };
+}
+
+/** Mark an injected nudge as cleanly delivered so subsequent close/cleanup
+ *  hooks never roll back a completed turn's recovery event. */
+export function settleNudgeInject(handle: NudgeRecoveryHandle | undefined): void {
+    if (handle) handle.settled = true;
+}
+
+/** Roll back a pre-booked nudge recovery event when the request aborts or fails
+ *  before settling and without committing any fold. Idempotent; never deletes a
+ *  nudge that already produced a fold in-loop or belonged to an earlier turn. */
+export function rollbackNudgeInject(
+    session: Session,
+    handle: NudgeRecoveryHandle | undefined,
+): boolean {
+    if (!handle || handle.settled) return false;
+    const led = getCacheLedger(session);
+    if (led.foldSeqCounter > handle.foldSeqAtBook) {
+        handle.settled = true;
+        return false;
+    }
+    const evs = led.recovery;
+    if (!evs) {
+        handle.settled = true;
+        return false;
+    }
+    const idx = evs.indexOf(handle.event);
+    if (idx === -1) {
+        handle.settled = true;
+        return false;
+    }
+    for (let i = idx + 1; i < evs.length; i++) {
+        if (evs[i]?.kind === "f") {
+            handle.settled = true;
+            return false;
+        }
+    }
+    evs.splice(idx, 1);
+    if (handle.createdLedger && evs.every((e) => e.kind === "f" && e.mode === "a")) {
+        delete led.recovery;
+    }
+    handle.settled = true;
+    markDirty(session);
+    return true;
 }
 
 /** #6729: pair a fold with the nudge that armed it. Owner attribution ruling

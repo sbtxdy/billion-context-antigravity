@@ -16,14 +16,14 @@ import { resolveProxyDecision, type UpstreamProxyDecision } from "./upstream-pro
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { extractAntigravityTaskMessage, stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
-import { listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, totalInFlight, postRebuildAnchorTokens, setPostRebuildAnchor, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { listSessions, peekSession, restoreNudgeStamps, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, totalInFlight, postRebuildAnchorTokens, setPostRebuildAnchor, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
 import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
-import { learnedImageReserve, noteClientAbort } from "./cache-ledger.js";
+import { learnedImageReserve, noteClientAbort, type NudgeRecoveryHandle } from "./cache-ledger.js";
 import { preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
-import { epochConfirmPending } from "./fold-reconcile.js";
+import { epochConfirmPending, type SysPromptRollback } from "./fold-reconcile.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
@@ -1928,6 +1928,12 @@ export type Prepared = {
      nudgeOutcome?: "injected" | "vetoed" | "skipped" | "gated";
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;
+     /** Handle for this turn's booked cache-ledger recovery nudge event so
+      *  unsettled disconnects/failures can roll it back without harming earlier turns. */
+     nudgeRecoveryHandle?: NudgeRecoveryHandle;
+     /** Pre-turn system-prompt fingerprint & deferral snapshot so an aborted/failed
+      *  changed-prompt turn rolls back cleanly and its replay still defers once. */
+     sysPromptRollback?: SysPromptRollback;
     /** Render strategy the prepare used for processTurn ("none" for codex
      *  compaction triggers / ACP_RENDER_NONE). The #422 fold-refresh hook in
      *  forward() re-runs processTurn with the same strategy so the re-request
@@ -3733,6 +3739,7 @@ export async function preflightCompressIfNeeded(
     let result: PreflightResult;
     // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
     let pendingRebuild: Prepared | undefined;
+    let preflightThrew = true;
     try {
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
@@ -3779,7 +3786,11 @@ export async function preflightCompressIfNeeded(
                 }
             }
         }
+        preflightThrew = false;
     } finally {
+        if (preflightThrew && pendingRebuild?.nudgeStampsBefore) {
+            restoreNudgeStamps(session, pendingRebuild.nudgeStampsBefore);
+        }
         clearTimeout(holdTimer);
         stopHold?.();
     }
@@ -3877,9 +3888,15 @@ export async function preflightCompressIfNeeded(
         // core-only estimate can reject fitting requests or admit oversized ones.
         fits = unknownBaseline ? result.fitsWindow : payloadFitsWindow;
     }
+    const restoreRebuiltNudgeOnFailFast = (): void => {
+        if (outbound !== prepared && outbound.nudgeStampsBefore) {
+            restoreNudgeStamps(session, outbound.nudgeStampsBefore);
+        }
+    };
     const f = result.failure;
     // 重建过程也会让出执行权；所有转发许可都必须在此重新检查取消。
     if (clientAbort.signal.aborted || f?.kind === "aborted") {
+        restoreRebuiltNudgeOnFailFast();
         // One-shot fold gate: a client-disconnected abort is the livelock
         // shape (2026-11-22 log-32: nine 3.5-4 min self-summaries of the
         // same payload, each cut at exactly +300.0s, payload never
@@ -4121,6 +4138,7 @@ export async function preflightCompressIfNeeded(
             // bytes would only re-burn the wire and re-teach the same wall.
             noteLocalRefusal(session, currentOrigin, model, limit);
             log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${statedWall.toLocaleString("en-US")} tok upstream evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
+            restoreRebuiltNudgeOnFailFast();
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
@@ -4146,6 +4164,7 @@ export async function preflightCompressIfNeeded(
         const shortfall = foldedCalibratedSize !== undefined ? Math.max(0, limit - foldedCalibratedSize) : undefined;
         ffDetail += ` ${result.compressedRanges} range(s) folded this turn persist in the session — the next attempt starts from a smaller baseline and continues the fold${shortfall !== undefined ? ` (~${shortfall.toLocaleString("en-US")} tokens short of the target)` : ""}.`;
     }
+    restoreRebuiltNudgeOnFailFast();
     const ff = failFast(status, ffDetail, retryable, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
     // (#4079) the #726 dead-end cooldown arming was removed with the whole
     // mechanism — see the block comment where the walk starts. The retry

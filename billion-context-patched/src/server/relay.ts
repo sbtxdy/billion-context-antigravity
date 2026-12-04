@@ -8,7 +8,8 @@ import { StringDecoder } from "node:string_decoder";
 import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, defaultCountTokens, defaultPrompts } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
-import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, recordNudgeInject, restoreOutboundContextEstimatesOnAbort, rollbackNudgeInject, settleNudgeInject, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
+import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
@@ -29,7 +30,7 @@ import { containsToolCallXmlFragment, createTagEchoFilter, stripAcpTags } from "
 import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
-import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, withSessionLock, type Session } from "../session.js";
+import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, restoreNudgeStamps, withSessionLock, type Session } from "../session.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals, retrieveToolName } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
@@ -116,31 +117,66 @@ function stripGoogleResponseObj(
     return { changed, wrapped, tailBeforeFrame };
 }
 
+const NON_CLEAN_GOOGLE_FINISH_REASONS = new Set([
+    "MAX_TOKENS",
+    "ERROR",
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+    "FAILED",
+    "INCOMPLETE",
+]);
+
+function inspectGooglePayloadCompletion(obj: Record<string, unknown>): { hasError: boolean; validFinish: boolean; badFinish: boolean } {
+    const wrapped = Boolean(obj.response && typeof obj.response === "object" && !Array.isArray(obj.response));
+    const inner = wrapped ? (obj.response as Record<string, unknown>) : obj;
+    const hasError = obj.error !== undefined || inner.error !== undefined;
+    const candidates = Array.isArray(inner.candidates) ? inner.candidates : [];
+    let validFinish = false;
+    let badFinish = false;
+    for (const cand of candidates) {
+        if (!cand || typeof cand !== "object") continue;
+        const fr = (cand as { finishReason?: unknown }).finishReason;
+        if (typeof fr !== "string" || fr.length === 0) continue;
+        if (NON_CLEAN_GOOGLE_FINISH_REASONS.has(fr.toUpperCase())) badFinish = true;
+        else validFinish = true;
+    }
+    return { hasError, validFinish, badFinish };
+}
+
 /** Lightweight #460 tag-echo stripper for non-rewriter Google turns (v1internal
  *  continuation legs, sidePassthrough, or injectTool=false). Leaves untouched frames
- *  byte-verbatim and never mutates session state or billing. */
+ *  byte-verbatim and never mutates session state or billing. Returns true only when
+ *  the upstream response carried a valid non-error, non-truncated completion. */
 async function pipeGoogleWithTagStrip(
     body: ReadableStream<Uint8Array>,
     res: http.ServerResponse,
     isStream: boolean,
     logFn: (msg: string) => void,
-): Promise<void> {
+): Promise<boolean> {
     if (!isStream) {
         const raw = await readStreamToBuffer(body);
         const text = raw.toString("utf8");
+        let validCompletion = false;
         try {
             const parsed = JSON.parse(text) as unknown;
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                const { changed } = stripGoogleResponseObj(parsed as Record<string, unknown>, (s) => stripAcpTags(s));
+                const rec = parsed as Record<string, unknown>;
+                const status = inspectGooglePayloadCompletion(rec);
+                const inner = rec.response && typeof rec.response === "object" && !Array.isArray(rec.response)
+                    ? (rec.response as Record<string, unknown>)
+                    : rec;
+                const hasCandidates = Array.isArray(inner.candidates) && inner.candidates.length > 0;
+                validCompletion = !status.hasError && hasCandidates && !status.badFinish;
+                const { changed } = stripGoogleResponseObj(rec, (s) => stripAcpTags(s));
                 if (changed) {
                     logFn("[tag-echo] stripped echoed <acp> tag(s) from non-rewriter Google JSON response");
                     if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(parsed));
-                    return;
+                    return validCompletion;
                 }
             }
         } catch { /* non-JSON body — forward verbatim */ }
         if (!res.writableEnded && !res.destroyed) res.end(raw);
-        return;
+        return validCompletion;
     }
     let droppedCount = 0;
     const filter = createTagEchoFilter(() => { droppedCount++; });
@@ -149,6 +185,10 @@ async function pipeGoogleWithTagStrip(
     let buf = "";
     let sawWrapped = false;
     let lastChunk = "";
+    let sawDone = false;
+    let sawValidFinish = false;
+    let sawBadFinish = false;
+    let sawError = false;
     const writeOut = async (chunk: string) => {
         if (!chunk || res.writableEnded || res.destroyed) return;
         if (!res.write(chunk)) await awaitDrain(res);
@@ -175,6 +215,7 @@ async function pipeGoogleWithTagStrip(
         }
         const payload = dataLines.join("\n").trim();
         if (payload === "[DONE]") {
+            sawDone = true;
             await flushTail();
             await writeOut(frame + "\n\n");
             return;
@@ -182,8 +223,13 @@ async function pipeGoogleWithTagStrip(
         try {
             const parsed = JSON.parse(payload) as unknown;
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const rec = parsed as Record<string, unknown>;
+                const status = inspectGooglePayloadCompletion(rec);
+                if (status.hasError) sawError = true;
+                if (status.badFinish) sawBadFinish = true;
+                if (status.validFinish) sawValidFinish = true;
                 const { changed, wrapped, tailBeforeFrame } = stripGoogleResponseObj(
-                    parsed as Record<string, unknown>,
+                    rec,
                     (s) => filter.push(s),
                     () => filter.flush(),
                 );
@@ -214,6 +260,7 @@ async function pipeGoogleWithTagStrip(
         lastChunk = buf + normalizeSseLineEndings(decoder.end());
         if (lastChunk.trim().length > 0) await processFrame(lastChunk.replace(/\n+$/, ""));
         await flushTail();
+        return (sawValidFinish || sawDone) && !sawBadFinish && !sawError;
     } finally {
         reader.releaseLock();
         if (droppedCount > 0) logFn(`[tag-echo] stripped ${droppedCount} echoed <acp> tag(s) from non-rewriter Google stream`);
@@ -561,7 +608,52 @@ async function forwardCaptured(
         }
     };
     const finalizeEgress = (variant: string | Buffer): string | Buffer => v1Wrap(variant);
-    if (res.destroyed || res.writableEnded) return;
+    const settledPrepared = new WeakSet<Prepared>();
+    const rolledBackPrepared = new WeakSet<Prepared>();
+    const bookNudgeForDispatch = (target: Prepared | null | undefined): void => {
+        if (!target?.session || target.sidePassthrough || target.nudgeOutcome !== "injected") return;
+        if (target.nudgeRecoveryHandle) return;
+        target.nudgeRecoveryHandle = recordNudgeInject(target.session, target.nudge);
+    };
+    const settleTurnBooking = (target: Prepared | null | undefined): void => {
+        if (!target) return;
+        settledPrepared.add(target);
+        settleNudgeInject(target.nudgeRecoveryHandle);
+    };
+    const rollbackUnsettledNudge = (
+        target: Prepared | null | undefined,
+        rbOpts: { restoreStamps?: boolean; rollbackSysPrompt?: boolean } = {},
+    ): boolean => {
+        if (!target?.session || settledPrepared.has(target) || rolledBackPrepared.has(target)) return false;
+        let changed = false;
+        if (target.nudgeRecoveryHandle) {
+            const rolledBack = rollbackNudgeInject(target.session, target.nudgeRecoveryHandle);
+            if (rolledBack) {
+                changed = true;
+                if (rbOpts.restoreStamps !== false && target.nudgeStampsBefore) {
+                    restoreNudgeStamps(target.session, target.nudgeStampsBefore);
+                }
+            } else {
+                // Handle already settled or a real fold landed under it — never
+                // rewind stamps or system prompt on a turn that actually folded.
+                settledPrepared.add(target);
+                return false;
+            }
+        } else if (target.nudgeOutcome === "injected" && rbOpts.restoreStamps !== false && target.nudgeStampsBefore) {
+            restoreNudgeStamps(target.session, target.nudgeStampsBefore);
+            changed = true;
+        }
+        if (rbOpts.rollbackSysPrompt !== false && rollbackSystemPromptFingerprint(target.session, target.sysPromptRollback)) {
+            changed = true;
+        }
+        rolledBackPrepared.add(target);
+        if (changed) markDirty(target.session);
+        return changed;
+    };
+    if (res.destroyed || res.writableEnded) {
+        rollbackUnsettledNudge(prepared);
+        return;
+    }
     const wireTransform = v1Active
         ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[]): Record<string, unknown> => {
             let out = b;
@@ -709,7 +801,11 @@ async function forwardCaptured(
     try {
         checkOutboundBody(wireBody);
     } catch (err) {
-        if (!(err instanceof OutboundBodyTooLargeError)) throw err;
+        if (!(err instanceof OutboundBodyTooLargeError)) {
+            rollbackUnsettledNudge(prepared);
+            throw err;
+        }
+        rollbackUnsettledNudge(prepared);
         log("warn", `413: ${err.message}`);
         if (res.headersSent) emitStreamError(res, prepared?.protocol ?? "openai", err.message, undefined, opts.streamErrorShape);
         else {
@@ -772,6 +868,7 @@ async function forwardCaptured(
             if (fuseMaxMessages > 0 && fuseMsgs.length > fuseMaxMessages) {
                 const countMessage = `message count ${fuseMsgs.length.toLocaleString("en-US")} exceeds the upstream wire limit ${fuseMaxMessages.toLocaleString("en-US")} (COUNT dimension — a hard upstream constraint on the messages[] array that no byte/token estimate expresses, #5000); the send was stopped at the egress fuse instead of being forwarded. Reduce the session history — restart the session or rewind to an earlier point — and retry.`;
                 log("warn", `413: [${prepared.session.id}] egress window fuse count gate: ${countMessage}`);
+                rollbackUnsettledNudge(prepared);
                 if (res.headersSent) emitStreamError(res, prepared.protocol, countMessage, undefined, opts.streamErrorShape);
                 else {
                     res.writeHead(413, { "content-type": "application/json" });
@@ -849,7 +946,10 @@ async function forwardCaptured(
     let clientDisconnected = false;
     let preSendEstimateSnapshot: OutboundEstimateSnapshot | undefined;
     registerRequestAbort(res, clientAbort);
-    if (clientAbort.signal.aborted) return;
+    if (clientAbort.signal.aborted) {
+        rollbackUnsettledNudge(prepared);
+        return;
+    }
     res.on("close", () => {
         if (!res.writableEnded) {
             // #1647: without this, a client killed by its own undici bodyTimeout
@@ -862,6 +962,7 @@ async function forwardCaptured(
             clientAbort.abort();
             if (prepared?.session) {
                 noteClientAbort(prepared.session);
+                rollbackUnsettledNudge(prepared);
                 if (restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
                     markDirty(prepared.session);
                 }
@@ -982,6 +1083,7 @@ async function forwardCaptured(
             prepared && req.method !== "GET" && req.method !== "HEAD"
                 ? armFailureShrink(prepared, log, "upstream circuit open", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
                 : false;
+        rollbackUnsettledNudge(prepared);
         if (prepared?.session && !circuitShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
             markDirty(prepared.session);
         }
@@ -1004,6 +1106,7 @@ async function forwardCaptured(
     }
     const throttleModel = throttleModelHint ?? (typeof prepared?.model === "string" ? prepared.model : extractModelFromBody(wireBody));
     let upstreamResult: Awaited<ReturnType<typeof fetchWithTimeout>>;
+    bookNudgeForDispatch(prepared);
     try {
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
         const fetchPromise = fetchWithTransportRetry(upstreamUrl, init, undefined, clientAbort.signal, (info) => {
@@ -1020,6 +1123,7 @@ async function forwardCaptured(
         recordUpstreamCircuitSuccess(upstreamUrl);
     } catch (error) {
         if (clientDisconnected) {
+            rollbackUnsettledNudge(prepared);
             log("info", `[${prepared?.session.id ?? "passthrough"}] upstream request aborted by client disconnect — skipping failure shrink, circuit penalty, and retrieval drop`);
             return;
         }
@@ -1029,6 +1133,7 @@ async function forwardCaptured(
             // double-writing or mislabeling as user cancel.
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
+            rollbackUnsettledNudge(prepared);
             if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
                 markDirty(prepared.session);
             }
@@ -1042,6 +1147,7 @@ async function forwardCaptured(
             prepared && req.method !== "GET" && req.method !== "HEAD"
                 ? armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
                 : false;
+        rollbackUnsettledNudge(prepared);
         if (prepared?.session && !netShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
             markDirty(prepared.session);
         }
@@ -1299,12 +1405,21 @@ async function forwardCaptured(
                         if (rejection === null) log("info", `[${s.id}] context overflow — budget-only retry accepted (#1195)`);
                     }
                     if (rejection?.isOverflow && !clientAbort.signal.aborted) {
+                        // The initial outbound attempt was already rejected with 400
+                        // overflow, so strip its un-delivered recovery handle BEFORE
+                        // overflowRefold runs preflight folds (preventing preflight
+                        // folds from being misattributed to the rejected nudge).
+                        if (prepared?.nudgeRecoveryHandle) {
+                            rollbackNudgeInject(prepared.session, prepared.nudgeRecoveryHandle);
+                            prepared.nudgeRecoveryHandle = undefined;
+                        }
                         const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
                         if (refolded) {
                             const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
                             const prevPrepared = prepared;
                             const prevReplay = prevPrepared?.session.transient?.v1ContinuationReplay;
                             prepared = refolded.prepared;
+                            bookNudgeForDispatch(prepared);
                             try {
                                 rejection = await resendOverflow(retryBody);
                                 if (mayRetryWithCap && rejection?.isOverflow && !clientAbort.signal.aborted) {
@@ -1313,11 +1428,17 @@ async function forwardCaptured(
                                 }
                             } finally {
                                 if (rejection !== null) {
+                                    rollbackUnsettledNudge(refolded.prepared, {
+                                        restoreStamps: prevPrepared?.nudgeStampsBefore === undefined,
+                                        rollbackSysPrompt: false,
+                                    });
                                     prepared = prevPrepared;
                                     if (prevPrepared?.session.transient) {
                                         if (prevReplay !== undefined) prevPrepared.session.transient.v1ContinuationReplay = prevReplay;
                                         else delete prevPrepared.session.transient.v1ContinuationReplay;
                                     }
+                                } else {
+                                    rollbackUnsettledNudge(prevPrepared, { restoreStamps: false, rollbackSysPrompt: false });
                                 }
                             }
                             if (rejection === null) {
@@ -1498,7 +1619,12 @@ async function forwardCaptured(
                 respHeaders["x-bili-retryable"] = "false";
             }
         }
-        if (prepared?.session && prepared.nudgeStampsBefore && upstream.status >= 400 && upstream.status < 500) rejectNudge(prepared.session, prepared.nudgeStampsBefore, upstream.status);
+        if (prepared?.session && upstream.status >= 400 && upstream.status < 500) {
+            if (prepared.nudgeStampsBefore) rejectNudge(prepared.session, prepared.nudgeStampsBefore, upstream.status);
+            rollbackUnsettledNudge(prepared, { restoreStamps: false });
+        } else {
+            rollbackUnsettledNudge(prepared);
+        }
         // #762: persist the exact forwarded body on 4xx (env-gated: BILI_DUMP_4XX=1).
         if (upstream.status >= 400 && upstream.status < 500) {
             dumpRejectedBody(upstream.status, errSid, wireBody);
@@ -1543,6 +1669,7 @@ async function forwardCaptured(
         res.writeHead(upstream.status, respHeaders);
     }
     if (!upstream.body) {
+        rollbackUnsettledNudge(prepared);
         res.end();
         clearUpstreamTimer();
         if (prepared?.resetAfterSuccess) {
@@ -1621,7 +1748,10 @@ async function forwardCaptured(
             }
         }
         if (prepared !== null && responseBody) {
-            await pipeGoogleWithTagStrip(responseBody, res, prepared.stream, (msg) => log("info", `[${prepared.session.id}] ${msg}`));
+            const cleanCompletion = await pipeGoogleWithTagStrip(responseBody, res, prepared.stream, (msg) => log("info", `[${prepared.session.id}] ${msg}`));
+            if (cleanCompletion && !clientAbort.signal.aborted && !res.destroyed) {
+                settleTurnBooking(prepared);
+            }
         } else {
             await pipeThrough(responseBody, res);
         }
@@ -1794,6 +1924,7 @@ async function forwardCaptured(
                             compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
                         if (foldActuallyCommitted) {
                             foldCommittedInTurn = true;
+                            settleTurnBooking(prepared);
                             prepared.pendingNudgeLatch = undefined;
                             if (prepared.session.transient?.v1ContinuationReplay) {
                                 delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
@@ -1857,6 +1988,7 @@ async function forwardCaptured(
                 return new Set([...fromMeta, ...loopSanctionedRewriteIds]);
             };
             const onTurnCleanComplete = (): void => {
+                settleTurnBooking(prepared);
                 if (prepared.protocol !== "google") return;
                 const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
                 if (prepared.session.transient?.v1ContinuationReplay) {
@@ -1893,6 +2025,8 @@ async function forwardCaptured(
                 refreshFolded,
                 sanctionedRewriteIds,
                 onTurnCleanComplete,
+                onTurnDelivered: () => { settleTurnBooking(prepared); },
+                onTurnAbortedOrFailed: () => { rollbackUnsettledNudge(prepared); },
                 visibilityMarkers,
                 dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined,
                 imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` },
@@ -1934,6 +2068,7 @@ async function forwardCaptured(
             }
             res.end();
         } catch (e) {
+            rollbackUnsettledNudge(prepared);
             if (clientAbort.signal.aborted && !runawayGuardTripped) {
                 log("info", `[${prepared.session.id}] client disconnected during streaming compress loop — ending cleanly`);
                 if (!res.writableEnded && !res.destroyed) res.end();
@@ -1954,6 +2089,7 @@ async function forwardCaptured(
         // when arrayBuffer() throws (idle-timeout abort, connection reset). Without
         // this, a thrown arrayBuffer() leaks the timeout and skips markDirty(),
         // losing the persistence of any block this turn's compress created.
+        let nonStreamSettled = false;
         try {
             const foldNew = prepared.session.stats.pendingFoldUsage === true;
             if (foldNew) prepared.session.stats.pendingFoldUsage = false;
@@ -1994,6 +2130,7 @@ async function forwardCaptured(
                     prepared.session.stats.outputTokens += out;
                     billOutputUsage(prepared.session, out);
                 }
+                let nonStreamValidCompletion = false;
                 await withSessionLock(prepared.session, async () => {
                     const foldSigBeforeNonStream = compressFoldSignature(prepared.session.state);
                     await rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal);
@@ -2010,6 +2147,7 @@ async function forwardCaptured(
                             finishReason !== "ERROR" &&
                             finishReason !== "MALFORMED_FUNCTION_CALL" &&
                             finishReason !== "UNEXPECTED_TOOL_CALL";
+                        nonStreamValidCompletion = foldHappened || cleanJsonCompletion;
                         if (foldHappened) {
                             if (prepared.session.transient?.v1ContinuationReplay) {
                                 delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
@@ -2021,15 +2159,24 @@ async function forwardCaptured(
                             }
                             commitLatchedNudge(prepared.session.metadata, prepared.pendingNudgeLatch);
                         }
+                    } else if (!clientAbort.signal.aborted && (json as Record<string, unknown>).error === undefined) {
+                        nonStreamValidCompletion = true;
                     }
                 });
                 captureHandoffJson(reply, prepared.protocol, json);
                 reply?.save();
+                if (!clientAbort.signal.aborted && nonStreamValidCompletion) {
+                    nonStreamSettled = true;
+                    settleTurnBooking(prepared);
+                }
                 res.end(JSON.stringify(json));
             } catch {
                 res.end(text);
             }
         } finally {
+            if (!nonStreamSettled) {
+                rollbackUnsettledNudge(prepared);
+            }
             clearUpstreamTimer();
             // #411: persist even when arrayBuffer() throws (client cancel /
             // connection reset) — the comment above promised this, but
@@ -2048,6 +2195,9 @@ async function forwardCaptured(
         // the full upstream tail, which the client may have stopped reading
         // early. Idempotent where the rewriter lane already awaited it in its
         // own finally; this covers the non-rewriter branch's throw paths too.
+        if (prepared && !settledPrepared.has(prepared)) {
+            rollbackUnsettledNudge(prepared);
+        }
         if (dumpRaw) await dumpRaw;
     }
 }

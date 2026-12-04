@@ -320,6 +320,13 @@ export interface LoopCtx {
      *  non-aborted) so the host can commit deferred turn-level state such as
      *  latched Google nudges. */
     onTurnCleanComplete?: () => void;
+    /** Invoked when the loop terminates gracefully at MAX_LOOP_ROUNDS after
+     *  confirmed model interaction, so booked nudge tracking can settle without
+     *  committing clean-completion-only state like latched nudges. */
+    onTurnDelivered?: () => void;
+    /** Invoked when the loop terminates via abort or upstream stream failure
+     *  so the host can roll back any unsettled nudge bookkeeping. */
+    onTurnAbortedOrFailed?: () => void;
 }
 
 export interface RequestOptions {
@@ -1905,7 +1912,17 @@ export async function* runCompressLoop(
                     yield adapter.emitError(msg);
                     return;
                 }
-                if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) {
+                const normFinishReason = typeof finishReason === "string" ? finishReason.toLowerCase() : "";
+                if (
+                    !truncatedDone &&
+                    streamError === undefined &&
+                    normFinishReason !== "failed" &&
+                    normFinishReason !== "incomplete" &&
+                    normFinishReason !== "error" &&
+                    normFinishReason !== "malformed_function_call" &&
+                    normFinishReason !== "unexpected_tool_call" &&
+                    !signal?.aborted
+                ) {
                     ctx.reply?.save();
                     ctx.onTurnCleanComplete?.();
                 }
@@ -1923,6 +1940,7 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                if (!signal?.aborted) ctx.onTurnDelivered?.();
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
@@ -2163,8 +2181,11 @@ export async function* runCompressLoop(
                 ctx.session.stats.pendingFoldUsage = false;
             }
         }
-        if ((signal?.aborted || loopRoundFailed) && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
-            markDirty(ctx.session);
+        if (signal?.aborted || loopRoundFailed) {
+            ctx.onTurnAbortedOrFailed?.();
+            if (restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
+                markDirty(ctx.session);
+            }
         }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.

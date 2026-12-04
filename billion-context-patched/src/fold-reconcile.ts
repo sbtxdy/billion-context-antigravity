@@ -2595,11 +2595,28 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     };
 }
 
+interface SystemPromptFingerprintSnapshot {
+    fp: string;
+    size: number;
+    head?: string;
+}
+
+export interface SysPromptRollback {
+    prevFp?: SystemPromptFingerprintSnapshot;
+    newFp: string;
+    prevDeferred: boolean;
+    deferredThisTurn: boolean;
+}
+
 /** [#1921] System-prompt-only changes must not be mistaken for history churn
  *  (the system block is not part of message identity, so fold state is
  *  unaffected by construction — this just makes the case observable). */
-export function noteSystemPromptFingerprint(session: Session, system: unknown, opts: ReconcileOptions = {}): void {
-    if (!session.metadata) return;
+export function noteSystemPromptFingerprint(
+    session: Session,
+    system: unknown,
+    opts: ReconcileOptions = {},
+): { fp: string; changed: boolean; prevSize?: number; prev?: SystemPromptFingerprintSnapshot; size: number } | undefined {
+    if (!session.metadata) return undefined;
     const text = system === undefined || system === null ? "" : JSON.stringify(system) ?? "";
     // Change probe (#7149 batch2): the probe (size + first 256 chars) is a
     // detection SIGNAL, not a security boundary — a rewrite that preserves
@@ -2607,18 +2624,43 @@ export function noteSystemPromptFingerprint(session: Session, system: unknown, o
     // a ledger (#1921), and the stored fp is still the true full-hash value
     // every time it is actually computed. Probe miss / first turn / legacy
     // stored shape (no head) ⇒ full hash.
-    const prev = session.metadata[METADATA_SYSTEM_FP] as { fp: string; size: number; head?: string } | undefined;
+    const prev = session.metadata[METADATA_SYSTEM_FP] as SystemPromptFingerprintSnapshot | undefined;
     const fp = system === undefined || system === null
         ? "-"
         : (prev !== undefined && prev.fp !== "-" && prev.size === text.length && prev.head !== undefined && prev.head === text.slice(0, 256)
             ? prev.fp
             : createHash("sha256").update(text).digest("hex").slice(0, 16));
-    if (prev !== undefined && prev.fp !== fp) {
+    const changed = prev !== undefined && prev.fp !== fp;
+    if (changed) {
         if (opts.log !== undefined) {
             opts.log("info", `${opts.sessionId === undefined ? "" : `[${opts.sessionId}] `}[fold-reconcile] system prompt changed (${prev.size} → ${text.length} chars); fold state unaffected (#1921)`);
         }
     }
     session.metadata[METADATA_SYSTEM_FP] = { fp, size: text.length, head: text.slice(0, 256) };
+    return { fp, changed, ...(prev !== undefined ? { prevSize: prev.size, prev: { ...prev } } : {}), size: text.length };
+}
+
+/** Roll back a system-prompt fingerprint update and its 1-turn deferral flag
+ *  when the changed-prompt turn aborted or failed before reaching upstream, so
+ *  the client's replay still observes the change and rebuilds its prefix cache. */
+export function rollbackSystemPromptFingerprint(
+    session: Session,
+    rb: SysPromptRollback | undefined,
+): boolean {
+    if (!rb || !session.metadata) return false;
+    const cur = session.metadata[METADATA_SYSTEM_FP] as { fp?: string } | undefined;
+    if (cur?.fp !== rb.newFp) return false;
+    if (rb.prevFp !== undefined) {
+        session.metadata[METADATA_SYSTEM_FP] = { ...rb.prevFp };
+    } else {
+        delete session.metadata[METADATA_SYSTEM_FP];
+    }
+    if (rb.prevDeferred) {
+        (session.transient ??= {}).sysPromptNudgeDeferred = true;
+    } else if (session.transient) {
+        delete session.transient.sysPromptNudgeDeferred;
+    }
+    return true;
 }
 
 /** #2867: canonical INCOMING system/developer fingerprint — the mode-independent
