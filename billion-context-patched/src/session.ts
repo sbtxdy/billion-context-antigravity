@@ -11,6 +11,7 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { clearSessionRetrieveLoopState } from "./store.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -1869,6 +1870,7 @@ export function resetSessionCompression(session: Session): void {
     // deletes the on-disk envelope on the next save.
     session.contentStore = undefined;
     session.contentStoreDirty = true;
+    clearSessionRetrieveLoopState(session);
     // #1343: rebase wipes both the queued injections and their acks (context
     // rebuilt), so clear the durable ledger too — otherwise a later
     // reconcileReloadedRetrievals would misattribute this expected loss as a
@@ -1881,6 +1883,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.ingestClean;
     delete session.metadata.latchedNudges;
     delete session.metadata.latchedTails;
+    delete session.metadata.pressureNudgeGate;
     if (session.transient) {
         delete session.transient.sysPromptNudgeDeferred;
         delete session.transient.unsettledArchiveSavingsByRawId;

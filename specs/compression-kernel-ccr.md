@@ -10,10 +10,10 @@
 2. **无损 CCR 内容仓库、报错豁免与确定性预览**：
    - `storeOriginal` / `retrieveByRef` 对相同文本按内容哈希去重、同 `ref` 遵循 append-only 先写先得，还原后与原件 SHA-256 100% 一致。
    - 开启 `exemptErrors: true` 时豁免构建/测试/非零退出及 `>128KB` 结构化 JSON 尾部 6 类报错键（正常代码读取、通过日志与 `"ok": true` 负例不误判）。
-   - `previewMode: "structured"` 严守 `maxPreviewChars`（默认 `600`）与 `maxPreviewLines`（默认 `12`），确定性归类为 `json`/`diff`/`code`/`log`/`prose`；JSON 数组/对象与 JSONL（`>= 5` 对象且 `>= 90%` 有效）自动推断紧凑 Schema 并附 `[idx]`/`L<n>` 置顶异常项（对 `"0 errors"`/`"error-free"` 等良性短语零误报）。
+   - `previewMode: "structured"` 严守 `maxPreviewChars`（默认 `600`）与 `maxPreviewLines`（默认 `12`），确定性归类为 `json`/`diff`/`code`/`log`/`prose`；JSON 数组/对象与 JSONL（`>= 5` 对象且 `>= 90%` 有效）自动推断紧凑 Schema 并附 `[idx]`/`L<n>` 置顶异常项（对 `"0 errors"`/`"error-free"` 等良性短语零误报）；`classifyKind` 补充识别 Antigravity `run_command`/`view_file`，`extractCommand` 在小写标准字段之后兜底识别 `CommandLine`/`Path`/`AbsolutePath`/`TargetFile`/`file_path`/`filePath`/`Query`/`Url` 并附 `:StartLine-EndLine` 与保尾截断。
 3. **切片回读、重复伴随导出与延迟投递**：
    - `acp_retrieve` 传入 `lineStart`/`lineEnd`/`pattern` 时突破 `inlineTokenLimit`（可通过 `compress.ccr.retrieveInlineTokens` 三级配置）直接内联返回切片。
-   - 对超大条目的有效非越界切片命中自第 3 次（按 `(session, ref, entry.hash)` 计数）起开启按会话目录隔离（`retrieve/text/<dir>/<ref>.txt`）的 `0600` 完整原文伴随导出，并在 `</acp-retrieved>` 外附 `<acp-retrieved-file>` 指针；写盘失败时切片平滑降级纯内联，非切片整文导出失败仍显式返回 `FAILED`。
+   - 对超大条目的有效非越界切片命中自第 3 次（按 `(session, ref, entry.hash)` 计数）起开启按会话目录隔离（`retrieve/text/<dir>/<ref>.txt`）的 `0600` 完整原文伴随导出，并在 `</acp-retrieved>` 外附 `<acp-retrieved-file>` 指针；写盘失败时切片平滑降级纯内联，非切片整文导出失败仍显式返回 `FAILED`；同会话精确重复调用 `(ref, sliceArgs)` 无论条目大小均自第 2 次起渐进告警（越界切片或已伴随导出时跳过提示），达 `5x` 硬熔断（`EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD`，随 `resetSessionCompression` 重置），`runCompressLoop` 对同轮重复无失败 `acp_retrieve` 直接短路复用。
    - 单轮同时发起真实工具与代理检索时延迟至下一轮按 `WC-018` 挂载尾部（保留 `toolName`、在次轮 `compress`/可重试故障中保队，不可重试失败/驱逐区分真实与合成 `ref` 纠错提示）；`assignRefs` / `stampTimestamps` 跳过宿主出站合成 `acp_*` 前缀（保留 `acp_summary_`），宿主视图与审计统一先行过滤。
 4. **即时吸收（Absorb）、常规护栏与延迟紧急截断**：
    - `appendAbsorbPrompts` 幂等跳过保护/排除工具（`mediaOnly: false` 时仍豁免含媒体短结果）；代理通道支持 `absorbViewMode: "inline-summary"`（就地保留摘要与原 `tool-call` 签名，剥离普通及 CCR 占位携带的重媒体并保持 `acp_retrieve` 句柄、执行敏感词脱敏），按每图 `[1024, 2805]` 有界估算避免误报与重复记账，Google 出站编码器同步投影 `emergencyTruncate` 与 `[ACP absorb]`。
@@ -54,6 +54,7 @@
 - `billion-context-patched/tests/decompress-image-ref-dispatch.test.ts`
 - `billion-context-patched/tests/image-ref-byte-match.test.ts`
 - `billion-context-patched/tests/store.test.ts`
+- `billion-context-patched/tests/session-loop-and-latch-stability.test.ts`
 - `billion-context-patched/tests/session-gc-companions.test.ts`
 - `billion-context-patched/tests/lossless-cache-integrity.test.ts`
 - `billion-context-patched/tests/batch-prune-idle-snip.test.ts`

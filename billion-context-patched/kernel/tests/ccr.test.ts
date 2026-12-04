@@ -1661,3 +1661,140 @@ test("absorb candidates: marker mentions no longer exclude ordinary results (#14
   assert.equal(isAbsorbCandidate(srcMsg, config), true);
   assert.equal(isAbsorbCandidate(phMsg, config), false);
 });
+
+test("classifyKind maps Antigravity run_command and view_file accurately", () => {
+  assert.equal(classifyKind("run_command"), "shell output");
+  assert.equal(classifyKind("view_file"), "file read");
+});
+
+test("extractCommand supports Antigravity PascalCase/camelCase paths with line ranges and tail-preserving truncation", () => {
+  // Lowercase precedence remains byte-identical.
+  assert.equal(
+    extractCommand(JSON.stringify({ command: "echo hi", Path: "d:\\repo\\ignored.ts" }), 96),
+    "echo hi",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ path: "src/a.ts", StartLine: 10, EndLine: 20 }), 96),
+    "src/a.ts",
+  );
+
+  // Antigravity path fields append :StartLine-EndLine / :StartLine+
+  assert.equal(
+    extractCommand(JSON.stringify({ Path: "d:\\billion-context\\src\\batch-prune.ts", StartLine: 1, EndLine: 400 }), 96),
+    "d:\\billion-context\\src\\batch-prune.ts:1-400",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ AbsolutePath: "/repo/src/server.ts", StartLine: 50 }), 96),
+    "/repo/src/server.ts:50+",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ TargetFile: "src/a.ts", start_line: 3, end_line: 9 }), 96),
+    "src/a.ts:3-9",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ file_path: "src/b.ts" }), 96),
+    "src/b.ts",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ filePath: "src/c.ts" }), 96),
+    "src/c.ts",
+  );
+  assert.equal(
+    extractCommand(JSON.stringify({ CommandLine: "npm --prefix kernel test" }), 96),
+    "npm --prefix kernel test",
+  );
+
+  // Long Antigravity path preserves the tail (basename + line range) with leading ellipsis.
+  const longPath = "d:\\very\\deep\\workspace\\directory\\structure\\billion-context-patched\\src\\batch-prune.ts";
+  const truncated = extractCommand(JSON.stringify({ Path: longPath, StartLine: 1, EndLine: 400 }), 32);
+  assert.ok(truncated && truncated.startsWith("…"));
+  assert.equal(truncated.length, 32);
+  assert.ok(truncated.endsWith("\\batch-prune.ts:1-400"), `got: ${truncated}`);
+});
+
+test("applyRetrieve emits escalating exactRepeatCount notices and small-entry slice warning without affecting outOfRange", () => {
+  const mkStore = (tokens: number, text = bigText()) =>
+    storeOriginal(createContentStore(), {
+      ref: "m00004",
+      rawId: "r1",
+      text,
+      kind: "file read",
+      tokens,
+      head: "src/batch-prune.ts",
+      command: "src/batch-prune.ts:1-400",
+    });
+
+  // Inline unsliced: 2x note, 3x warning, omitted when undefined or 1
+  const small = mkStore(1500, "line1\nline2\nline3\n");
+  const once = applyRetrieve({ store: small, ref: "m00004", exactRepeatCount: 1 });
+  assert.ok(once.ok);
+  assert.ok(!once.toolResultText.includes("already been retrieved"));
+
+  const twice = applyRetrieve({ store: small, ref: "m00004", exactRepeatCount: 2 });
+  assert.ok(twice.ok);
+  assert.ok(twice.toolResultText.includes("[bili] Note: #m00004 has already been retrieved 2× with identical parameters"));
+  assert.ok(twice.toolResultText.includes("ephemeral"));
+
+  const thrice = applyRetrieve({ store: small, ref: "m00004", exactRepeatCount: 3, retrieveToolName: "custom_ret" });
+  assert.ok(thrice.ok);
+  assert.ok(thrice.toolResultText.includes("[bili] WARNING: #m00004 has been retrieved 3× with identical parameters"));
+  assert.ok(thrice.toolResultText.includes('custom_ret("m00004")'));
+
+  // Exported pointer branch: also carries exactRepeatCount notice
+  const big = mkStore(5000);
+  const bigRepeat = applyRetrieve({
+    store: big,
+    ref: "m00004",
+    exportDir: "/state/billion-context/retrieve",
+    inlineTokenLimit: 4000,
+    exactRepeatCount: 3,
+  });
+  assert.ok(bigRepeat.ok);
+  assert.ok(bigRepeat.toolResultText.includes("[bili] WARNING: #m00004 has been retrieved 3×"));
+
+  // Sliced small entry (< limit) with exportAlongsideSlice emits small-entry notice
+  const smallSlice = applyRetrieve({
+    store: small,
+    ref: "m00004",
+    lineStart: 1,
+    lineEnd: 2,
+    exportAlongsideSlice: true,
+    repeatCount: 3,
+    exactRepeatCount: 2,
+    inlineTokenLimit: 4000,
+    exportDir: "/state/billion-context/retrieve",
+  });
+  assert.ok(smallSlice.ok);
+  assert.ok(smallSlice.toolResultText.includes("was sliced repeatedly (3× this session), but is only 1,500 tok"));
+  assert.ok(smallSlice.toolResultText.includes("[bili] Note: #m00004 has already been retrieved 2×"));
+
+  // Oversized exportAlongsideSlice already emits export footer — does not double-append exactRepeatCount
+  const bigSliceExport = applyRetrieve({
+    store: big,
+    ref: "m00004",
+    lineStart: 1,
+    lineEnd: 2,
+    exportAlongsideSlice: true,
+    repeatCount: 3,
+    exactRepeatCount: 3,
+    inlineTokenLimit: 4000,
+    exportDir: "/state/billion-context/retrieve",
+  });
+  assert.ok(bigSliceExport.ok);
+  assert.ok(bigSliceExport.toolResultText.includes('<acp-retrieved-file ref="m00004"'));
+  assert.ok(!bigSliceExport.toolResultText.includes("WARNING: #m00004 has been retrieved 3×"));
+
+  // outOfRange slice omits repeat notices
+  const oor = applyRetrieve({
+    store: small,
+    ref: "m00004",
+    lineStart: 999,
+    exportAlongsideSlice: true,
+    exactRepeatCount: 4,
+    inlineTokenLimit: 4000,
+    exportDir: "/state/billion-context/retrieve",
+  });
+  assert.ok(oor.ok);
+  assert.ok(!oor.toolResultText.includes("WARNING:"));
+  assert.ok(!oor.toolResultText.includes("sliced repeatedly"));
+});

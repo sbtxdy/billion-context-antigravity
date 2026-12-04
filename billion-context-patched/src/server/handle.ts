@@ -19,6 +19,7 @@ import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports,
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
+import { restorePressureNudgeGate } from "./budget.js";
 import { compressFoldSignature } from "../nudge-latch.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { estimateRawBodyTokens } from "../preflight.js";
@@ -1633,6 +1634,9 @@ async function handleRequest(
                         if (rollbackSystemPromptFingerprint(session, initialPrepared.sysPromptRollback)) {
                             dirtyAfterFailFast = true;
                         }
+                        if (restorePressureNudgeGate(session, initialPrepared.pressureNudgeGateRollback)) {
+                            dirtyAfterFailFast = true;
+                        }
                         if (dirtyAfterFailFast) markDirty(session);
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
@@ -1691,6 +1695,13 @@ async function handleRequest(
                     }
                     if (outcome !== initialPrepared && initialPrepared.sysPromptRollback && !outcome.sysPromptRollback) {
                         outcome.sysPromptRollback = initialPrepared.sysPromptRollback;
+                    }
+                    if (outcome !== initialPrepared && initialPrepared.pressureNudgeGateRollback) {
+                        if (outcome.pressureNudgeGateRollback) {
+                            outcome.pressureNudgeGateRollback = initialPrepared.pressureNudgeGateRollback;
+                        } else if (restorePressureNudgeGate(session, initialPrepared.pressureNudgeGateRollback)) {
+                            markDirty(session);
+                        }
                     }
                     prepared = outcome;
                 }
@@ -1765,10 +1776,20 @@ async function handleRequest(
                               if (next?.prepared?.nudgeStampsBefore && compressFoldSignature(session.state) === foldSigBeforeRefold) {
                                   restoreNudgeStamps(session, next.prepared.nudgeStampsBefore);
                               }
+                              if (next?.prepared?.pressureNudgeGateRollback && restorePressureNudgeGate(session, next.prepared.pressureNudgeGateRollback)) {
+                                  markDirty(session);
+                              }
                               return null;
                           }
                           if (pendingForward.prepared?.sysPromptRollback && next.prepared && !next.prepared.sysPromptRollback) {
                               next.prepared.sysPromptRollback = pendingForward.prepared.sysPromptRollback;
+                          }
+                          if (pendingForward.prepared?.pressureNudgeGateRollback && next.prepared) {
+                              if (next.prepared.pressureNudgeGateRollback) {
+                                  next.prepared.pressureNudgeGateRollback = pendingForward.prepared.pressureNudgeGateRollback;
+                              } else if (restorePressureNudgeGate(session, pendingForward.prepared.pressureNudgeGateRollback)) {
+                                  markDirty(session);
+                              }
                           }
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

@@ -67,7 +67,7 @@ import {
 import { BILI_HOP_HEADER, LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS, launcherMaxOutput } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { outputBudgetField } from "./server/side-request.js";
-import { estimateWireOverhead, readOutputBudget } from "./server/budget.js";
+import { estimateWireOverhead, readOutputBudget, restorePressureNudgeGate } from "./server/budget.js";
 export { forward } from "./server/relay.js";
 
 function isVersionNewer(candidate: string, current: string): boolean {
@@ -1950,6 +1950,9 @@ export type Prepared = {
      /** Pre-turn system-prompt fingerprint & deferral snapshot so an aborted/failed
       *  changed-prompt turn rolls back cleanly and its replay still defers once. */
      sysPromptRollback?: SysPromptRollback;
+     /** Pre-turn pressureNudgeGate snapshot so an aborted/failed pressure turn
+      *  rolls back cleanly without suppressing the immediate retry. */
+     pressureNudgeGateRollback?: { existed: boolean; value: unknown };
     /** Render strategy the prepare used for processTurn ("none" for codex
      *  compaction triggers / ACP_RENDER_NONE). The #422 fold-refresh hook in
      *  forward() re-runs processTurn with the same strategy so the re-request
@@ -3805,8 +3808,9 @@ export async function preflightCompressIfNeeded(
         }
         preflightThrew = false;
     } finally {
-        if (preflightThrew && pendingRebuild?.nudgeStampsBefore) {
-            restoreNudgeStamps(session, pendingRebuild.nudgeStampsBefore);
+        if (preflightThrew && pendingRebuild) {
+            if (pendingRebuild.nudgeStampsBefore) restoreNudgeStamps(session, pendingRebuild.nudgeStampsBefore);
+            if (restorePressureNudgeGate(session, pendingRebuild.pressureNudgeGateRollback)) markDirty(session);
         }
         clearTimeout(holdTimer);
         stopHold?.();
@@ -3906,8 +3910,9 @@ export async function preflightCompressIfNeeded(
         fits = unknownBaseline ? result.fitsWindow : payloadFitsWindow;
     }
     const restoreRebuiltNudgeOnFailFast = (): void => {
-        if (outbound !== prepared && outbound.nudgeStampsBefore) {
-            restoreNudgeStamps(session, outbound.nudgeStampsBefore);
+        if (outbound !== prepared) {
+            if (outbound.nudgeStampsBefore) restoreNudgeStamps(session, outbound.nudgeStampsBefore);
+            if (restorePressureNudgeGate(session, outbound.pressureNudgeGateRollback)) markDirty(session);
         }
     };
     const f = result.failure;

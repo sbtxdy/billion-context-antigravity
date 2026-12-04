@@ -44,7 +44,7 @@ import { markExpectedFailFast, withUpstreamFailure, type UpstreamFailureKind } f
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo } from "../util.js";
 import { billOutputUsage } from "../billing.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
+import { estimateWireOverhead, outputBudgetField, readOutputBudget, restorePressureNudgeGate, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
@@ -719,7 +719,7 @@ async function forwardCaptured(
     };
     const rollbackUnsettledNudge = (
         target: Prepared | null | undefined,
-        rbOpts: { restoreStamps?: boolean; rollbackSysPrompt?: boolean } = {},
+        rbOpts: { restoreStamps?: boolean; rollbackSysPrompt?: boolean; rollbackPressureGate?: boolean } = {},
     ): boolean => {
         if (!target?.session || settledPrepared.has(target) || rolledBackPrepared.has(target)) return false;
         let changed = false;
@@ -738,6 +738,9 @@ async function forwardCaptured(
             }
         } else if (target.nudgeOutcome === "injected" && rbOpts.restoreStamps !== false && target.nudgeStampsBefore) {
             restoreNudgeStamps(target.session, target.nudgeStampsBefore);
+            changed = true;
+        }
+        if (rbOpts.rollbackPressureGate !== false && restorePressureNudgeGate(target.session, target.pressureNudgeGateRollback)) {
             changed = true;
         }
         if (rbOpts.rollbackSysPrompt !== false && rollbackSystemPromptFingerprint(target.session, target.sysPromptRollback)) {
@@ -1022,7 +1025,23 @@ async function forwardCaptured(
         } catch { /* unparseable — no image facts */ }
         if (nImages > 0) {
             const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
-            const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            const baseMsgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+            const extraGoogleTexts =
+                prepared.protocol === "google"
+                    ? [...(prepared.sanctionedLatchedTexts ?? []), ...(prepared.sanctionedTailTexts ?? [])]
+                    : [];
+            const msgs: CoreMessage[] =
+                extraGoogleTexts.length > 0
+                    ? [
+                          ...baseMsgs,
+                          ...extraGoogleTexts.map((text, i): CoreMessage => ({
+                              id: `acp_img_fact_tail_${i}`,
+                              role: "user",
+                              contentType: "text",
+                              text,
+                          })),
+                      ]
+                    : baseMsgs;
             noteForwardedImageFacts(prepared.session, {
                 nImages,
                 // Overhead against the SENT bytes: parsedBody drifts from wireBody
@@ -1512,6 +1531,10 @@ async function forwardCaptured(
                             rollbackNudgeInject(prepared.session, prepared.nudgeRecoveryHandle);
                             prepared.nudgeRecoveryHandle = undefined;
                         }
+                        if (prepared?.session && restorePressureNudgeGate(prepared.session, prepared.pressureNudgeGateRollback)) {
+                            prepared.pressureNudgeGateRollback = undefined;
+                            markDirty(prepared.session);
+                        }
                         const epochBeforeRefold = prepared?.session.transient?.foldEpoch ?? 0;
                         const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
                         if (refolded) {
@@ -1545,7 +1568,7 @@ async function forwardCaptured(
                                         }
                                     }
                                 } else {
-                                    rollbackUnsettledNudge(prevPrepared, { restoreStamps: false, rollbackSysPrompt: false });
+                                    rollbackUnsettledNudge(prevPrepared, { restoreStamps: false, rollbackSysPrompt: false, rollbackPressureGate: false });
                                 }
                             }
                             if (rejection === null) {

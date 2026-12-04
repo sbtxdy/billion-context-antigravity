@@ -196,6 +196,22 @@ export function hasLatchedNudgeAt(
     return hasEntryAtForKey(metadata, LATCHED_NUDGES_KEY, anchorId, text);
 }
 
+/** Return true when a Google nudge can still be latched without exceeding
+ *  `MAX_LATCHED_NUDGES` (or when `(anchorId, text)` is already latched). */
+export function canLatchNudge(
+    metadata: Record<string, unknown> | undefined,
+    anchorId?: string,
+    text?: string,
+): boolean {
+    const existing = readEntriesForKey(metadata, LATCHED_NUDGES_KEY);
+    if (existing.length < MAX_LATCHED_NUDGES) return true;
+    return Boolean(
+        anchorId &&
+        text &&
+        existing.some((e) => e.anchorId === anchorId && e.text === text),
+    );
+}
+
 /** Check whether `anchorId` already carries a latched deferred tail (optionally matching exact text). */
 export function hasLatchedTailAt(
     metadata: Record<string, unknown> | undefined,

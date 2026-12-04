@@ -235,9 +235,37 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         || sliceArgs.lineEnd !== undefined
         || sliceArgs.pattern !== undefined;
     const store = contentStoreOf(session);
-    const entryHash = store.byRef[ref]?.hash;
-    const nextSliceCount = hasSlice ? getSliceRetrieveHitCount(session, ref, entryHash) + 1 : 0;
+    const entry = store.byRef[ref];
+    const entryHash = entry?.hash;
+    const nextSliceCount = hasSlice ? getSessionHashCount(sliceRetrieveCountsBySession, session, ref, entryHash) + 1 : 0;
+    const exactKey = retrieveCallKey(ref, sliceArgs);
+    const nextExactCount = entryHash !== undefined
+        ? getSessionHashCount(exactRetrieveCountsBySession, session, exactKey, entryHash) + 1
+        : 0;
     const inlineTokenLimit = retrieveInlineTokenLimit(session);
+    const toolName = retrieveToolName(session);
+    if (
+        entry !== undefined &&
+        entryHash !== undefined &&
+        store.byHash[entryHash] !== undefined &&
+        nextExactCount >= EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD
+    ) {
+        recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, entryHash);
+        const subject = entry.command || entry.head;
+        const limit = inlineTokenLimit ?? DEFAULT_CCR_CONFIG.retrieveInlineTokens ?? 4000;
+        let exportHint = "";
+        if (entry.tokens >= limit) {
+            const exportPath = join(retrievalExportDir(session.id), `${ref}.txt`);
+            const rawText = store.byHash[entryHash]!;
+            if (writeRetrievalExport({ path: exportPath, text: rawText })) {
+                exportHint = ` Exported file: ${exportPath}.`;
+            }
+        }
+        loggerLog("warn", `[ccr] blocked repeated identical retrieve ${ref} (${nextExactCount}× this session)`);
+        return toolFail(
+            `[${toolName} BLOCKED: #${ref} was already retrieved ${nextExactCount - 1}× with identical parameters this session (${entry.kind}${subject ? ` · ${subject}` : ""}). Retrieved payloads are ephemeral across turns and repeated identical calls waste context/cache. Use facts already gathered, pass narrower lineStart/lineEnd/pattern slices, or read the source/exported file directly.${exportHint}]`,
+        );
+    }
     const result = applyRetrieve({
         store,
         ref,
@@ -246,6 +274,7 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         ...(hasSlice && nextSliceCount >= REPEAT_SLICE_EXPORT_THRESHOLD
             ? { exportAlongsideSlice: true, repeatCount: nextSliceCount }
             : {}),
+        ...(nextExactCount >= 2 ? { exactRepeatCount: nextExactCount, retrieveToolName: toolName } : {}),
         ...sliceArgs,
     });
     if (!result.ok) {
@@ -265,18 +294,20 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
             ? applyRetrieve({ store, ref, ...sliceArgs })
             : result;
         const text = plain.ok ? plain.toolResultText : result.toolResultText;
+        recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, result.entry.hash);
         session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars, out-of-range slice)`);
         return toolOk(text);
     }
     if (hasSlice) {
-        recordSliceRetrieveHit(session, ref, result.entry.hash);
+        recordSessionHashCount(sliceRetrieveCountsBySession, session, ref, result.entry.hash);
     }
     if (result.export !== undefined && !writeRetrievalExport(result.export)) {
         if (hasSlice) {
             // Degrade cleanly to the requested inline slice without a dead file pointer.
             const fallback = applyRetrieve({ store, ref, ...sliceArgs });
             if (fallback.ok) {
+                recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, fallback.entry.hash);
                 session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
                 loggerLog("info", `[ccr] retrieve ${ref} (${fallback.entry.tokens} tok, ${fallback.entry.chars} chars, repeat-slice export failed — delivered slice only)`);
                 return toolOk(fallback.toolResultText);
@@ -286,6 +317,7 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         // head preview instead of handing the model a dead path.
         return toolFail(`[${retrieveToolName(session)} FAILED: could not write ${result.export.path} — head preview follows]\n${result.entry.head}`);
     }
+    recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, result.entry.hash);
     // Delivery is the tool result itself (the #1343 queued-injection
     // lifecycle is retired for CCR): the hit is delivered the moment this
     // returns, so it counts as delivered now — nothing left to queue.
@@ -636,31 +668,56 @@ function recordRetrieveHit(session: Session, ref: string): void {
     session.retrieveCountsByRef = counts;
 }
 
-// Per-session valid-slice hit counts for REPEAT_SLICE_EXPORT_THRESHOLD. Kept
+// Per-session slice and exact-call hit counts for repeat-retrieve warnings,
+// REPEAT_SLICE_EXPORT_THRESHOLD, and EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD. Kept
 // separate from session.retrieveCountsByRef (which feeds plan-aware search
 // steering across all retrieves) and bound to entry.hash so a cross-generation
 // rebase starts fresh for reused mNNNNN numbers.
+const EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD = 5;
 type SliceRetrieveEntry = { hash: string; count: number };
 const sliceRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
+const exactRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
 
-function getSliceRetrieveHitCount(session: Session, ref: string, entryHash: string | undefined): number {
+export function retrieveCallKey(
+    ref: string,
+    sliceArgs: ReturnType<typeof parseRetrieveSliceArgs>,
+): string {
+    return `${ref}\0${sliceArgs.lineStart ?? ""}\0${sliceArgs.lineEnd ?? ""}\0${sliceArgs.pattern ?? ""}\0${sliceArgs.maxLines ?? ""}`;
+}
+
+function getSessionHashCount(
+    map: WeakMap<Session, Map<string, SliceRetrieveEntry>>,
+    session: Session,
+    key: string,
+    entryHash: string | undefined,
+): number {
     if (entryHash === undefined) return 0;
-    const entry = sliceRetrieveCountsBySession.get(session)?.get(ref);
+    const entry = map.get(session)?.get(key);
     return entry && entry.hash === entryHash ? entry.count : 0;
 }
 
-function recordSliceRetrieveHit(session: Session, ref: string, entryHash: string): void {
-    let counts = sliceRetrieveCountsBySession.get(session);
+function recordSessionHashCount(
+    map: WeakMap<Session, Map<string, SliceRetrieveEntry>>,
+    session: Session,
+    key: string,
+    entryHash: string,
+): void {
+    let counts = map.get(session);
     if (!counts) {
         counts = new Map<string, SliceRetrieveEntry>();
-        sliceRetrieveCountsBySession.set(session, counts);
+        map.set(session, counts);
     }
-    const prev = counts.get(ref);
+    const prev = counts.get(key);
     const next = prev && prev.hash === entryHash ? prev.count + 1 : 1;
-    counts.set(ref, { hash: entryHash, count: next });
+    counts.set(key, { hash: entryHash, count: next });
     while (counts.size > RETRIEVE_COUNT_CAP) {
         const oldest = counts.keys().next().value;
         if (oldest === undefined) break;
         counts.delete(oldest);
     }
+}
+
+export function clearSessionRetrieveLoopState(session: Session): void {
+    sliceRetrieveCountsBySession.delete(session);
+    exactRetrieveCountsBySession.delete(session);
 }

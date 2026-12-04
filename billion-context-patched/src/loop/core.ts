@@ -24,7 +24,7 @@ import {
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -501,12 +501,13 @@ export interface CompressLoopAdapter {
 export async function executeProxyToolAsync(
     toolName: string, args: Record<string, unknown>, ctx: LoopCtx,
     callId?: string, rawArguments?: string, signal?: AbortSignal,
+    turnDeliveredRetrieveKeys?: Set<string>,
 ): Promise<ProxyToolResult> {
     // #3400: async because it reads the spilled original from disk. The result
     // carries the image bytes; the loop attaches them as an ephemeral carrier
     // message (see proxyResults below).
     if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
-    return executeProxyTool(toolName, args, ctx, callId, rawArguments);
+    return executeProxyTool(toolName, args, ctx, callId, rawArguments, turnDeliveredRetrieveKeys);
 }
 
 export function executeProxyTool(
@@ -515,6 +516,7 @@ export function executeProxyTool(
     ctx: LoopCtx,
     callId?: string,
     rawArguments?: string,
+    turnDeliveredRetrieveKeys?: Set<string>,
 ): ProxyToolResult {
     if (toolName === "compress") {
         // #1502: on strict-JSON.parse failure the caller passes the raw argument
@@ -540,7 +542,16 @@ export function executeProxyTool(
         return executeAbsorb(args, callId, absorb, { ...ctx, viewMode: ctx.absorbViewMode ?? "inline-summary" });
     }
     if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        return executeRetrieve(args, ctx.session);
+        const rawRef = typeof args.ref === "string" ? args.ref.trim() : "";
+        const callKey = rawRef ? retrieveCallKey(rawRef, parseRetrieveSliceArgs(args)) : "";
+        if (callKey && turnDeliveredRetrieveKeys?.has(callKey)) {
+            return toolOk(`[${toolName} skipped: #${rawRef} with identical parameters was already returned earlier in this same turn — use the preceding tool result above instead of re-fetching.]`);
+        }
+        const res = executeRetrieve(args, ctx.session);
+        if (res.outcome !== "failure" && callKey) {
+            turnDeliveredRetrieveKeys?.add(callKey);
+        }
+        return res;
     }
     return toolFail(`[Unknown proxy tool: ${toolName}]`);
 }
@@ -550,7 +561,7 @@ function recordUsage(
     usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; thinkingTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
     round: number,
     ownedFoldEpoch?: number,
-): void {
+): number {
     const prompt = usage.inputTokens;
     const cached = usage.cachedTokens;
     const out = usage.outputTokens;
@@ -582,6 +593,7 @@ function recordUsage(
         settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens });
     }
     if (reportedCached !== null) warnCacheCollapse(ctx.session, total, reportedCached, prevInputForWarn);
+    return total;
 }
 
 export async function* runCompressLoop(
@@ -639,6 +651,38 @@ export async function* runCompressLoop(
     let reachedLaterRound = false;
     let deferredFoldForNextTurn = false;
     let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
+    const turnDeliveredRetrieveKeys = new Set<string>();
+    interface PersistentLoopBaseline {
+        lastInputTokens: number;
+        lastUsageGradeTokens: number | undefined;
+        lastUsagePayloadUpper: number | undefined;
+        contextTokens: number;
+        localInputEstimate: number | undefined;
+        contextEstimateTokens: number | undefined;
+        contextEstimateCalibrated: boolean | undefined;
+    }
+    let persistentBaseline: PersistentLoopBaseline | undefined;
+    let awaitingPostFoldBaseline = false;
+    let ephemeralNonFoldRounds = 0;
+    const noteRoundUsageSettled = (round: number, total: number): void => {
+        if (total <= 0) return;
+        if (round === 1 || awaitingPostFoldBaseline) {
+            if (ctx.session.stats.lastInputTokensSource === "usage" && ctx.session.stats.lastInputTokens > 0) {
+                persistentBaseline = {
+                    lastInputTokens: ctx.session.stats.lastInputTokens,
+                    lastUsageGradeTokens: ctx.session.stats.lastUsageGradeTokens,
+                    lastUsagePayloadUpper: ctx.session.stats.lastUsagePayloadUpper,
+                    contextTokens: ctx.session.stats.contextTokens,
+                    localInputEstimate: ctx.session.stats.localInputEstimate,
+                    contextEstimateTokens: ctx.session.stats.contextEstimateTokens,
+                    contextEstimateCalibrated: ctx.session.stats.contextEstimateCalibrated,
+                };
+                awaitingPostFoldBaseline = false;
+            }
+        } else {
+            ephemeralNonFoldRounds += 1;
+        }
+    };
 
     const fetchUpstream = async (body: Record<string, unknown>, sentCoreMessages: CoreMessage[] = coreMessages) => {
         // #1592-family seam forensics: remember the body actually sent so the
@@ -962,7 +1006,7 @@ export async function* runCompressLoop(
                     usage.outputTokens !== undefined ||
                     usage.cachedTokens !== undefined
                 ) {
-                    recordUsage(ctx, usage, round, ownedFoldEpoch);
+                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch));
                 }
             };
 
@@ -1434,7 +1478,7 @@ export async function* runCompressLoop(
                 usage.outputTokens !== undefined ||
                 usage.cachedTokens !== undefined
             ) {
-                recordUsage(ctx, usage, round, ownedFoldEpoch);
+                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch));
             } else if (!signal?.aborted) {
                 diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
                 releaseNudgeHold(ctx.session);
@@ -1492,7 +1536,7 @@ export async function* runCompressLoop(
                     }
                     const result = await withSessionLock(ctx.session, async () => {
                         const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
-                        const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal);
+                        const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, turnDeliveredRetrieveKeys);
                         const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
                         if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
                         return r;
@@ -1901,6 +1945,7 @@ export async function* runCompressLoop(
                         const refreshed = await ctx.refreshFolded(coreMessages, { foldCommitted });
                         if (refreshed.length > 0) {
                             replaceMessages(coreMessages, refreshed);
+                            awaitingPostFoldBaseline = true;
                             // The fold has now materialized in a request the
                             // model actually sees — the next usage report is
                             // post-fold reality; keeping the credit would net
@@ -2234,6 +2279,29 @@ export async function* runCompressLoop(
             if (restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
                 markDirty(ctx.session);
             }
+        }
+        if (
+            ephemeralNonFoldRounds > 0 &&
+            persistentBaseline !== undefined &&
+            !awaitingPostFoldBaseline &&
+            (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch &&
+            ctx.session.stats.lastInputTokensSource === "usage" &&
+            ctx.session.stats.lastInputTokens > persistentBaseline.lastInputTokens
+        ) {
+            const inflated = ctx.session.stats.lastInputTokens;
+            ctx.session.stats.lastInputTokens = persistentBaseline.lastInputTokens;
+            ctx.session.stats.lastUsageGradeTokens = persistentBaseline.lastUsageGradeTokens;
+            ctx.session.stats.lastUsagePayloadUpper = persistentBaseline.lastUsagePayloadUpper;
+            ctx.session.stats.contextTokens = persistentBaseline.contextTokens;
+            ctx.session.stats.contextTokensSource = "usage";
+            ctx.session.stats.localInputEstimate = persistentBaseline.localInputEstimate;
+            ctx.session.stats.contextEstimateTokens = persistentBaseline.contextEstimateTokens;
+            ctx.session.stats.contextEstimateCalibrated = persistentBaseline.contextEstimateCalibrated;
+            markDirty(ctx.session);
+            const delta = inflated - persistentBaseline.lastInputTokens;
+            const msg = `[acp-loop] restored persistent baseline after ${ephemeralNonFoldRounds} ephemeral proxy round(s): ${inflated} -> ${persistentBaseline.lastInputTokens} tok`;
+            ctx.log(msg);
+            loggerLog(delta >= 10_000 ? "info" : "debug", `[${ctx.session.id}] ${msg}`);
         }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.

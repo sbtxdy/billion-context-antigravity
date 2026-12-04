@@ -566,6 +566,86 @@ export function emergencyNudgeArmed(
     return arm;
 }
 
+const PRESSURE_NUDGE_GATE_KEY = "pressureNudgeGate";
+type PressureNudgeLevel = "over-limit" | "emergency";
+
+/** Cooldown gate for kernel-armed OVER-LIMIT / EMERGENCY pressure nudges so
+ *  ignored pressure nudges do not fire every single turn (breaking Google prefix
+ *  cache and burning latchedNudges slots). Re-arms on: first pressure nudge,
+ *  reduction/fold, escalation from over-limit -> emergency, token growth >= step,
+ *  or the 10-minute wall-clock safety cap. */
+export function canArmPressureNudge(
+    session: Session,
+    level: PressureNudgeLevel,
+    tokenCount: number,
+    growthStep?: number,
+    now: number = Date.now(),
+): boolean {
+    const raw = session.metadata[PRESSURE_NUDGE_GATE_KEY];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return true;
+    const g = raw as Record<string, unknown>;
+    const prevAt = typeof g["at"] === "number" ? g["at"] : NaN;
+    const prevTokens = typeof g["tokens"] === "number" ? g["tokens"] : NaN;
+    const prevKey = typeof g["reductionKey"] === "string" ? g["reductionKey"] : undefined;
+    const prevLevel = g["level"] === "over-limit" || g["level"] === "emergency" ? g["level"] : undefined;
+    if (!Number.isFinite(prevAt) || !Number.isFinite(prevTokens) || prevKey === undefined || prevLevel === undefined) {
+        return true;
+    }
+    if (prevKey !== reductionKeyOf(session)) return true;
+    if (prevLevel === "over-limit" && level === "emergency") return true;
+    const step = typeof growthStep === "number" && Number.isFinite(growthStep) && growthStep > 0 ? growthStep : 50_000;
+    if (tokenCount - prevTokens >= step) return true;
+    if (now - prevAt >= SELF_HEAL_SUPPRESS_CAP_MS) return true;
+    return false;
+}
+
+export function snapshotPressureNudgeGate(session: Session): { existed: boolean; value: unknown } {
+    const existed = Object.prototype.hasOwnProperty.call(session.metadata, PRESSURE_NUDGE_GATE_KEY);
+    const raw = existed ? session.metadata[PRESSURE_NUDGE_GATE_KEY] : undefined;
+    const value = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : raw;
+    return { existed, value };
+}
+
+export function stampPressureNudgeGate(
+    session: Session,
+    level: PressureNudgeLevel,
+    tokenCount: number,
+    now: number = Date.now(),
+): void {
+    session.metadata[PRESSURE_NUDGE_GATE_KEY] = {
+        at: now,
+        tokens: tokenCount,
+        reductionKey: reductionKeyOf(session),
+        level,
+    };
+}
+
+export function clearPressureNudgeGate(session: Session): boolean {
+    if (!Object.prototype.hasOwnProperty.call(session.metadata, PRESSURE_NUDGE_GATE_KEY)) return false;
+    delete session.metadata[PRESSURE_NUDGE_GATE_KEY];
+    return true;
+}
+
+export function restorePressureNudgeGate(
+    session: Session,
+    snapshot: { existed: boolean; value: unknown } | undefined,
+): boolean {
+    if (!snapshot) return false;
+    const curExisted = Object.prototype.hasOwnProperty.call(session.metadata, PRESSURE_NUDGE_GATE_KEY);
+    const curVal = curExisted ? session.metadata[PRESSURE_NUDGE_GATE_KEY] : undefined;
+    if (!snapshot.existed) {
+        if (!curExisted) return false;
+        delete session.metadata[PRESSURE_NUDGE_GATE_KEY];
+        return true;
+    }
+    if (curExisted && JSON.stringify(curVal) === JSON.stringify(snapshot.value)) return false;
+    session.metadata[PRESSURE_NUDGE_GATE_KEY] =
+        snapshot.value && typeof snapshot.value === "object" && !Array.isArray(snapshot.value)
+            ? { ...(snapshot.value as Record<string, unknown>) }
+            : snapshot.value;
+    return true;
+}
+
 export function clampOutgoingOutput(
     rebuilt: Record<string, unknown>,
     field: OutputBudgetField,

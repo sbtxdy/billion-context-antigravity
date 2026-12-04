@@ -132,10 +132,12 @@ const KIND_LABELS: Record<string, string> = {
   shell: "shell output",
   exec: "shell output",
   execute_command: "shell output",
+  run_command: "shell output",
   run: "shell output",
   terminal: "shell output",
   read: "file read",
   read_file: "file read",
+  view_file: "file read",
   cat: "file read",
   open: "file read",
   grep: "search output",
@@ -170,6 +172,36 @@ export function normalizeHead(text: string, maxChars: number): string {
 }
 
 const COMMAND_FIELDS = ["command", "cmd", "script", "query", "path", "url"];
+const FALLBACK_PATH_FIELDS = new Set([
+  "Path",
+  "AbsolutePath",
+  "TargetFile",
+  "file_path",
+  "filePath",
+]);
+const FALLBACK_COMMAND_FIELDS = [
+  "CommandLine",
+  "Path",
+  "AbsolutePath",
+  "TargetFile",
+  "file_path",
+  "filePath",
+  "Query",
+  "Url",
+];
+
+function positiveIntField(
+  record: Record<string, unknown>,
+  ...keys: string[]
+): number | undefined {
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === "number" && Number.isInteger(val) && val > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
 
 /** Best-effort extraction of the call's subject (command/path/query) from the
  *  paired tool-call args JSON. Returns undefined when args are not JSON or no
@@ -191,6 +223,29 @@ export function extractCommand(
     const value = record[field];
     if (typeof value === "string" && value.trim().length > 0) {
       const normalized = value.replace(/\s+/g, " ").trim();
+      return normalized.length <= maxChars
+        ? normalized
+        : normalized.slice(0, maxChars) + "…";
+    }
+  }
+  for (const field of FALLBACK_COMMAND_FIELDS) {
+    const value = record[field];
+    if (typeof value === "string" && value.trim().length > 0) {
+      let normalized = value.replace(/\s+/g, " ").trim();
+      if (FALLBACK_PATH_FIELDS.has(field)) {
+        const startLine = positiveIntField(record, "StartLine", "start_line");
+        if (startLine !== undefined) {
+          const endLine = positiveIntField(record, "EndLine", "end_line");
+          normalized +=
+            endLine !== undefined && endLine >= startLine
+              ? `:${startLine}-${endLine}`
+              : `:${startLine}+`;
+        }
+        if (normalized.length <= maxChars) return normalized;
+        return maxChars <= 1
+          ? normalized.slice(0, Math.max(0, maxChars))
+          : "…" + normalized.slice(-(maxChars - 1));
+      }
       return normalized.length <= maxChars
         ? normalized
         : normalized.slice(0, maxChars) + "…";
@@ -482,6 +537,12 @@ export interface ApplyRetrieveInput {
   /** Optional 1-based retrieval count for this ref in the current session,
    *  shown in the repeat-slice export notice when `exportAlongsideSlice` fires. */
   repeatCount?: number;
+  /** Optional 1-based count of identical (ref, hash, sliceKey) calls in this
+   *  session; emits escalating warnings at >= 2 so models do not re-fetch
+   *  ephemeral tool outputs across turns. */
+  exactRepeatCount?: number;
+  /** Optional model-facing retrieve tool name for repeat notices. */
+  retrieveToolName?: string;
 }
 
 export type ApplyRetrieveResult =
@@ -558,6 +619,38 @@ function buildRepeatSliceExportFooter(
   );
 }
 
+function buildRepeatRetrieveNotice(
+  ref: string,
+  exactRepeatCount: number,
+  toolName: string,
+): string {
+  if (exactRepeatCount === 2) {
+    return (
+      `\n[bili] Note: #${ref} has already been retrieved 2× with identical parameters this session. ` +
+      `${toolName} output is ephemeral (not kept on later turns) — capture the facts you need now instead of re-retrieving.`
+    );
+  }
+  return (
+    `\n[bili] WARNING: #${ref} has been retrieved ${exactRepeatCount}× with identical parameters this session. ` +
+    `${toolName} output is ephemeral across turns — extract needed facts now and do NOT call ${toolName}("${ref}") with the same arguments again.`
+  );
+}
+
+function buildSmallRepeatSliceNotice(
+  ref: string,
+  tokens: number,
+  repeatCount?: number,
+): string {
+  const countNote =
+    repeatCount !== undefined && repeatCount > 1
+      ? ` (${repeatCount}× this session)`
+      : "";
+  return (
+    `\n[bili] #${ref} was sliced repeatedly${countNote}, but is only ${groupThousands(tokens)} tok. ` +
+    "Retrieved slices are ephemeral — capture needed facts or fetch once without slicing instead of repeated paging."
+  );
+}
+
 /** Kernel primitive behind acp_retrieve: resolve a ref to the tool result
  *  that returns its stored original. Retrieval is a plain tool call — the
  *  payload rides back in the tool-result slot itself (lowest trust tier,
@@ -577,6 +670,16 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
     };
   }
   const limit = input.inlineTokenLimit ?? RETRIEVE_INLINE_TOKENS_DEFAULT;
+  const toolName = input.retrieveToolName ?? RETRIEVE_TOOL_NAME;
+  const exactRepeatCount =
+    typeof input.exactRepeatCount === "number" &&
+    Number.isFinite(input.exactRepeatCount)
+      ? Math.floor(input.exactRepeatCount)
+      : 0;
+  const repeatNotice =
+    exactRepeatCount >= 2
+      ? buildRepeatRetrieveNotice(ref, exactRepeatCount, toolName)
+      : "";
   const hasSlice =
     input.lineStart !== undefined ||
     input.lineEnd !== undefined ||
@@ -599,6 +702,7 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
     }
     const sliceText = frameRetrievedSlice(ref, found.entry, sliced, input.pattern);
     if (
+      !sliced.outOfRange &&
       input.exportAlongsideSlice === true &&
       input.exportDir !== undefined &&
       found.entry.tokens >= limit
@@ -621,10 +725,19 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
         export: { path, text: found.text },
       };
     }
+    const smallSliceNotice =
+      !sliced.outOfRange &&
+      input.exportAlongsideSlice === true &&
+      found.entry.tokens < limit
+        ? buildSmallRepeatSliceNotice(ref, found.entry.tokens, input.repeatCount)
+        : "";
     return {
       ok: true,
       text: sliced.text,
-      toolResultText: sliceText,
+      toolResultText:
+        sliceText +
+        smallSliceNotice +
+        (!sliced.outOfRange ? repeatNotice : ""),
       entry: found.entry,
     };
   }
@@ -633,12 +746,13 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
     return {
       ok: true,
       text: found.text,
-      toolResultText: buildRetrievalPointer(
-        ref,
-        found.entry,
-        path,
-        countLines(found.text),
-      ),
+      toolResultText:
+        buildRetrievalPointer(
+          ref,
+          found.entry,
+          path,
+          countLines(found.text),
+        ) + repeatNotice,
       entry: found.entry,
       export: { path, text: found.text },
     };
@@ -646,7 +760,8 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
   return {
     ok: true,
     text: found.text,
-    toolResultText: frameRetrievedOriginal(ref, found.entry, found.text),
+    toolResultText:
+      frameRetrievedOriginal(ref, found.entry, found.text) + repeatNotice,
     entry: found.entry,
   };
 }

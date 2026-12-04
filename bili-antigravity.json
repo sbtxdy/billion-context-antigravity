@@ -55,7 +55,7 @@
       "snipEnabled": true,
       "snipTriggerRatio": 0.85,
       "snipTargetRatio": 0.72,
-      "snipKeepRecentMessages": 6,
+      "snipKeepRecentMessages": 14,
       "snipMinToolTokens": 250
     }
   },

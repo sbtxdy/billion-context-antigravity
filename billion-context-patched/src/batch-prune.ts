@@ -1175,6 +1175,50 @@ function collectMediaInfos(m: BiliMessage): Array<{ mimeType: string; base64: st
     return out;
 }
 
+const RETRIEVE_EXPORT_FILE_RE = /(?:^|\/)retrieve\/text\/[^/]+\/(m\d{5,})\.txt$/i;
+
+function extractRetrieveExportRef(
+    toolName: string | undefined,
+    callArgsText: string | undefined,
+): { ref: string; path: string } | undefined {
+    if (!toolName || !READ_FILE_TOOL_BASENAMES.has(toolBasename(toolName))) return undefined;
+    if (!callArgsText) return undefined;
+    const args = tryParseJsonObject(callArgsText);
+    if (!args) return undefined;
+    const pathInfo = extractPathArg(args);
+    if (!pathInfo) return undefined;
+    const match = RETRIEVE_EXPORT_FILE_RE.exec(pathInfo.normPath);
+    if (!match?.[1]) return undefined;
+    return { ref: match[1].toLowerCase(), path: pathInfo.rawPath };
+}
+
+function buildRetrieveExportPruneCandidate(params: {
+    msg: BiliMessage;
+    messageIndex: number;
+    turnAge: number;
+    text: string;
+    exportRef: { ref: string; path: string };
+    countTokens: TokenCountFn;
+}): BatchPruneCandidate | undefined {
+    const tokens = params.countTokens(params.text);
+    const stubText = `[acp-pruned: file read of exported CCR payload #${params.exportRef.ref} (${params.exportRef.path}) — read that exported file directly if needed]`;
+    const stubTokens = params.countTokens(stubText);
+    const savedTokens = Math.max(0, tokens - stubTokens);
+    if (savedTokens <= 0) return undefined;
+    return {
+        messageId: params.msg.id,
+        messageIndex: params.messageIndex,
+        kind: "emergency-snip",
+        turnAge: params.turnAge,
+        savedTokens,
+        entry: {
+            kind: "emergency-snip",
+            stubText,
+            savedTokens,
+        },
+    };
+}
+
 function buildArchivedToolFoldCandidate(params: {
     msg: BiliMessage;
     messageIndex: number;
@@ -1563,13 +1607,15 @@ function scanBatchPruneCandidates(
             if (!isValidArchiveRef(ref)) continue;
 
             const callId = effectiveToolResultCallId(msg);
+            const callArgsText = callId ? callArgsById.get(callId) : undefined;
+            if (extractRetrieveExportRef(toolName, callArgsText)) continue;
             const candidate = buildArchivedToolFoldCandidate({
                 msg,
                 messageIndex: i,
                 turnAge: turnAges[i]!,
                 text,
                 toolName,
-                callArgsText: callId ? callArgsById.get(callId) : undefined,
+                callArgsText,
                 ref,
                 strategyKind: "idle-tool-fold",
                 retrieveToolName: toolNameForRetrieve,
@@ -2177,19 +2223,31 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     const text = readMessageText(msg);
                     const ref = opts.refByRawId[msg.id]!;
                     const callId = effectiveToolResultCallId(msg);
-                    const candidate = buildArchivedToolFoldCandidate({
-                        msg,
-                        messageIndex: idx,
-                        turnAge: turnAges[idx]!,
-                        text,
-                        toolName: effectiveToolResultName(msg),
-                        callArgsText: callId ? callArgsById.get(callId) : undefined,
-                        ref,
-                        strategyKind: "emergency-snip",
-                        retrieveToolName: toolNameForRetrieve,
-                        ccrPreview: opts.ccrPreview,
-                        countTokens,
-                    });
+                    const toolName = effectiveToolResultName(msg);
+                    const callArgsText = callId ? callArgsById.get(callId) : undefined;
+                    const exportRef = extractRetrieveExportRef(toolName, callArgsText);
+                    const candidate = exportRef
+                        ? buildRetrieveExportPruneCandidate({
+                              msg,
+                              messageIndex: idx,
+                              turnAge: turnAges[idx]!,
+                              text,
+                              exportRef,
+                              countTokens,
+                          })
+                        : buildArchivedToolFoldCandidate({
+                              msg,
+                              messageIndex: idx,
+                              turnAge: turnAges[idx]!,
+                              text,
+                              toolName,
+                              callArgsText,
+                              ref,
+                              strategyKind: "emergency-snip",
+                              retrieveToolName: toolNameForRetrieve,
+                              ccrPreview: opts.ccrPreview,
+                              countTokens,
+                          });
                     if (!candidate) continue;
                     plannedSnip.push(candidate);
                     plannedIds.add(candidate.messageId);

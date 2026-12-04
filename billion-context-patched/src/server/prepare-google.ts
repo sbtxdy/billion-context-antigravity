@@ -31,11 +31,11 @@ import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
-import { canArmEmergencyNudge, clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead } from "./budget.js";
+import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
+import { canLatchNudge, findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
     if (!Array.isArray(msg.rawGoogleParts)) return false;
@@ -168,6 +168,7 @@ export async function prepareGoogle(
     let googleOutboundSystem: string | undefined;
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
+    let wireMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
@@ -205,6 +206,7 @@ export async function prepareGoogle(
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     let sysPromptRollback: SysPromptRollback | undefined;
+    let pressureNudgeGateRollback: Prepared["pressureNudgeGateRollback"];
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -613,6 +615,34 @@ export async function prepareGoogle(
         const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && suppressionBypassed && !compressBreakerArmed(session);
         const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
         const canDeferForSysPrompt = sysPromptDeferEligible && !isTrueEmergencyNudge;
+        const isKernelPressureNudge =
+            !!turn.nudge &&
+            turn.nudge.shouldInject && (
+                turn.nudge.breakdown?.overLimit === 1 ||
+                turn.nudge.breakdown?.emergencyOverride === 1 ||
+                turn.nudge.contextUsage >= loopConfig.nudge.maxContextLimitPct ||
+                turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct
+            );
+        const pressureLevel: "over-limit" | "emergency" = isTrueEmergencyNudge ? "emergency" : "over-limit";
+        const pressureExitPct = Math.max(0, loopConfig.nudge.maxContextLimitPct - 0.05);
+        if (
+            !isTitleGen &&
+            internalRebuild !== true &&
+            effectiveTokenCount > 0 &&
+            !!turn.nudge &&
+            !isEmergencyPressureNudge &&
+            turn.nudge.contextUsage <= pressureExitPct
+        ) {
+            const gateSnap = snapshotPressureNudgeGate(session);
+            if (gateSnap.existed) {
+                clearPressureNudgeGate(session);
+                pressureNudgeGateRollback = gateSnap;
+            }
+        }
+        const nudgeLatchFull = !isTitleGen && !canLatchNudge(session.metadata);
+        const pressureGrowthStep = Math.max(1, loopConfig.nudge.growthFloor > 0 ? loopConfig.nudge.growthFloor : 50_000);
+        const emergencyPressureStep = nudgeLatchFull ? pressureGrowthStep : Math.max(1, Math.round(pressureGrowthStep * 0.5));
+        const activePressureStep = pressureLevel === "emergency" ? emergencyPressureStep : pressureGrowthStep;
         const emergencyGrowthStep = Math.max(
             loopConfig.nudge.growthFloor,
             (turn.nudge?.breakdown?.ignoredBackoff ?? 1) > 1 ? (turn.nudge?.breakdown?.growthFloor ?? 0) : 0,
@@ -630,9 +660,27 @@ export async function prepareGoogle(
                 emergencyGrowthStep,
                 loopConfig.nudge.maxContextLimitPct,
             );
+        const heldByLatchCap =
+            nudgeEligible &&
+            nudgeLatchFull &&
+            !isTrueEmergencyNudge &&
+            (turn.nudge!.shouldInject || wouldArmEmergency);
+        const heldByPressureCooldown =
+            nudgeEligible &&
+            !heldByLatchCap &&
+            isKernelPressureNudge &&
+            !canArmPressureNudge(session, pressureLevel, effectiveTokenCount, activePressureStep);
+        if (heldByLatchCap && !nudgeHeldAfterReject) {
+            log("info", `[${sessionId}] [nudge-latch-cap] latchedNudges at cap (${MAX_LATCHED_NUDGES}) — holding non-emergency nudge to prevent unlatchable prefix-cache break (usage=${Math.round((turn.nudge?.contextUsage ?? 0) * 100)}%)`);
+        }
+        if (heldByPressureCooldown && !nudgeHeldAfterReject) {
+            log("info", `[${sessionId}] [pressure-nudge-gate] holding repeat ${pressureLevel} nudge until +${activePressureStep} tok growth, fold, escalation, or 10m cap (usage=${Math.round((turn.nudge?.contextUsage ?? 0) * 100)}%)`);
+        }
         const deferredForSysPromptChange =
             canDeferForSysPrompt &&
             !nudgeHeldAfterReject &&
+            !heldByLatchCap &&
+            !heldByPressureCooldown &&
             nudgeEligible &&
             turn.nudge !== undefined &&
             (turn.nudge.shouldInject || wouldArmEmergency);
@@ -648,7 +696,7 @@ export async function prepareGoogle(
                 deferredThisTurn: deferredForSysPromptChange,
             };
         }
-        const willInjectNudge = !nudgeHeldAfterReject && !deferredForSysPromptChange && nudgeOn({
+        const willInjectNudge = !nudgeHeldAfterReject && !deferredForSysPromptChange && !heldByLatchCap && !heldByPressureCooldown && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
@@ -704,10 +752,29 @@ export async function prepareGoogle(
                 // (or pre-fold inbound bound); size emergency-snip against the current
                 // post-fold egress payload (k-hat calibrated when provenance matches)
                 // so low-water sessions never trigger false emergency-snip / hardCliff.
-                const textOverhead = estimateCoreMessages(egressMessages) + estimateWireOverhead("google", parsed);
+                const latched = !isTitleGen ? readAllLatchedEntries(session.metadata) : [];
+                let sizingMessages = egressMessages;
+                if (latched.length > 0) {
+                    const liveIds = new Set(egressMessages.map((m) => m.id));
+                    const liveLatched = latched.filter((e) => liveIds.has(e.anchorId));
+                    if (liveLatched.length > 0) {
+                        sizingMessages = replayLatchedNudgesToMessages(egressMessages, liveLatched).messages as BiliMessage[];
+                    }
+                }
+                const baseTextOverhead = estimateCoreMessages(egressMessages) + estimateWireOverhead("google", parsed);
+                const sizingTextOverhead =
+                    sizingMessages === egressMessages
+                        ? baseTextOverhead
+                        : estimateCoreMessages(sizingMessages) + estimateWireOverhead("google", parsed);
                 const kFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
-                const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
-                const postFoldPostReplay = Math.round(scaledText + inboundImageTokens);
+                const originNorm = normalizeUpstreamOrigin(upstreamOrigin);
+                const scaledBaseText = applyEstimateCalibration(baseTextOverhead, kFactor, session.stats.calibratedEstimateOrigin, originNorm);
+                const scaledSizingText =
+                    sizingMessages === egressMessages
+                        ? scaledBaseText
+                        : applyEstimateCalibration(sizingTextOverhead, kFactor, session.stats.calibratedEstimateOrigin, originNorm);
+                const latchedScaledDelta = Math.max(0, Math.round(scaledSizingText - scaledBaseText));
+                const postFoldPostReplay = Math.round(scaledSizingText + inboundImageTokens);
                 const postFoldPreReplayApprox = postFoldPostReplay + Math.round(preReplayedSavingsTokens * archiveSavingsScale);
                 if (reflectsReplay === true && tokenCount <= postFoldPreReplayApprox) {
                     return {
@@ -719,8 +786,9 @@ export async function prepareGoogle(
                     reflectsReplay === true
                         ? tokenCount
                         : Math.max(0, tokenCount - Math.round(preReplayedSavingsTokens * archiveSavingsScale));
-                const adjustedAfterCcr = Math.max(0, adjustedTokenCount - ccrNewSavedTokens);
-                // postFoldPostReplay is computed from egressMessages AFTER ccrStoreNode
+                const adjustedAfterCcr =
+                    Math.max(0, adjustedTokenCount - ccrNewSavedTokens) + (reflectsReplay === true ? 0 : latchedScaledDelta);
+                // postFoldPostReplay is computed from sizingMessages AFTER ccrStoreNode
                 // and pre-replay, so never subtract ccrNewSavedTokens a second time.
                 return {
                     currentTokens: Math.min(adjustedAfterCcr, postFoldPostReplay),
@@ -823,7 +891,7 @@ export async function prepareGoogle(
         // Replay previously-delivered Google nudges onto their original anchor
         // messages until a later compression fold covers them (or client rewind
         // drops the anchor), keeping ignored-nudge prefixes byte-identical.
-        let wireMessages = egressMessages;
+        wireMessages = egressMessages;
         if (!isTitleGen) {
             const latched = readAllLatchedEntries(session.metadata);
             if (latched.length > 0) {
@@ -1002,6 +1070,10 @@ export async function prepareGoogle(
                 }
                 appendSanctionedTail(finalText);
                 nudgeOutcome = "injected";
+                if (isKernelPressureNudge) {
+                    pressureNudgeGateRollback = snapshotPressureNudgeGate(session);
+                    stampPressureNudgeGate(session, pressureLevel, effectiveTokenCount);
+                }
                 if (anchorId) {
                     pendingNudgeLatch = { anchorId, text: finalText };
                 }
@@ -1016,7 +1088,7 @@ export async function prepareGoogle(
             } catch {
                 nudgeOutcome = "skipped";
             }
-        } else if (emergencyPressureHeld && !deferredForSysPromptChange) {
+        } else if ((emergencyPressureHeld || heldByLatchCap || heldByPressureCooldown) && !deferredForSysPromptChange && !nudgeHeldAfterReject) {
             nudgeOutcome = "gated";
         }
         // If the kernel stamped lastNudgeShownTokens during processTurn but the
@@ -1039,7 +1111,20 @@ export async function prepareGoogle(
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    const baseOutboundMsgs = wireMessages.length > 0 ? wireMessages : (processedMessages.length > 0 ? processedMessages : originalMessages);
+    const outboundEstimateMessages: CoreMessage[] =
+        sanctionedTailTexts.length > 0
+            ? [
+                  ...baseOutboundMsgs,
+                  ...sanctionedTailTexts.map((text, i): CoreMessage => ({
+                      id: `acp_est_tail_${i}`,
+                      role: "user",
+                      contentType: "text",
+                      text,
+                  })),
+              ]
+            : baseOutboundMsgs;
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages: outboundEstimateMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // #532: title-gen side requests carry their own tiny system — skip them.
     if (!isTitleGen && googleOutboundSystem !== undefined) {
         session.metadata.systemPromptTokens = countSystemAndToolsTokens(googleOutboundSystem, toolsOut);
@@ -1051,7 +1136,7 @@ export async function prepareGoogle(
     // responses lanes (same estimateCoreMessages caliber, projected thinking
     // mass included); title-gen side requests skip like the rows above.
     if (!isTitleGen) {
-        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
+        session.stats.lastLocalTextEstimate = estimateCoreMessages(outboundEstimateMessages)
             + countSystemAndToolsTokens(googleOutboundSystem ?? "", toolsOut)
             + imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin);
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
@@ -1062,7 +1147,7 @@ export async function prepareGoogle(
     // this revision; re-arm the debounce only if the session mutated since
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
