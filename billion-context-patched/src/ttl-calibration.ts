@@ -1,0 +1,325 @@
+/**
+ * Cross-session empirical upstream prompt-cache TTL interval calibration.
+ *
+ * Strictly observational: records `(gapMs, outcome)` around warm cache hits
+ * and unexplained byte-stable cold misses per `(origin, modelFamily)` and
+ * persists bounded snapshots to SQLite `kv_store`. Never alters requests or
+ * triggers keepalive pings.
+ */
+import { kvStore } from "./persist.js";
+import { persistDebounceMs, persistMaxDelayMs } from "./knobs.js";
+import { normalizeUpstreamOrigin } from "./util.js";
+
+const TTL_NS = "ttl-calibration";
+const TTL_KEY = "v1";
+
+const DEFAULT_STATUS_TTL_MS = 300_000;
+const DEFAULT_LEDGER_TTL_GAP_MS = 600_000;
+const MIN_CALIBRATED_TTL_MS = 300_000;
+const MAX_CALIBRATED_TTL_MS = 3_600_000;
+const MIN_WARM_GAP_MS = 30_000;
+const MIN_COLD_GAP_MS = 60_000;
+const MAX_SAMPLES_PER_KEY = 64;
+const MAX_KEYS = 32;
+
+interface TtlSample {
+    gapMs: number;
+    outcome: "warm" | "cold";
+    ts: number;
+}
+
+export interface TtlStatusView {
+    effectiveTtlSec: number;
+    source: "calibrated" | "lower-bound" | "default";
+    confidence: "high" | "medium" | "low" | "none";
+    warmSamples: number;
+    coldSamples: number;
+    lowerBoundSec: number | null;
+    upperBoundSec: number | null;
+    remainingSec: number | null;
+    state: "warm" | "expiring" | "expired" | "unknown";
+    lastSampleAt: number | null;
+}
+
+const VARIANT_SUFFIX_RE = /(?:-(?:interleaved-thinking|thinking|reasoning|extended|tiered|fast|xhigh|high|medium|low))+$/i;
+
+const buckets = new Map<string, TtlSample[]>();
+let timer: NodeJS.Timeout | null = null;
+let pendingSince: number | null = null;
+let hydrated = false;
+let kvChain: Promise<void> = Promise.resolve();
+
+function normalizeModelFamily(model: string | undefined): string {
+    if (!model) return "default";
+    const trimmed = model.trim();
+    if (!trimmed) return "default";
+    const slash = trimmed.lastIndexOf("/");
+    const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+    const stripped = base.replace(VARIANT_SUFFIX_RE, "").toLowerCase();
+    return (stripped || base.toLowerCase()).slice(0, 96);
+}
+
+function ttlBucketKey(upstream?: string, model?: string): string {
+    const origin = normalizeUpstreamOrigin(upstream) || "default";
+    const family = normalizeModelFamily(model);
+    return `${origin}|${family}`;
+}
+
+function clampMs(v: number, lo: number, hi: number): number {
+    return Math.min(hi, Math.max(lo, v));
+}
+
+function parseBuckets(raw: unknown): Map<string, TtlSample[]> {
+    const out = new Map<string, TtlSample[]>();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    const rec = (raw as { buckets?: unknown }).buckets;
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) return out;
+    for (const [k, list] of Object.entries(rec as Record<string, unknown>)) {
+        if (!k || k.length > 256 || !Array.isArray(list)) continue;
+        const cleaned: TtlSample[] = [];
+        for (const item of list) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+            const s = item as Record<string, unknown>;
+            if (
+                typeof s.gapMs === "number" && Number.isFinite(s.gapMs) && s.gapMs >= 0 &&
+                (s.outcome === "warm" || s.outcome === "cold") &&
+                typeof s.ts === "number" && Number.isFinite(s.ts) && s.ts > 0
+            ) {
+                cleaned.push({ gapMs: Math.round(s.gapMs), outcome: s.outcome, ts: Math.floor(s.ts) });
+            }
+        }
+        if (cleaned.length > 0) {
+            cleaned.sort((a, b) => a.ts - b.ts);
+            out.set(k, cleaned.slice(-MAX_SAMPLES_PER_KEY));
+        }
+    }
+    return out;
+}
+
+function mergeSampleLists(a: readonly TtlSample[], b: readonly TtlSample[]): TtlSample[] {
+    const seen = new Set<string>();
+    const combined: TtlSample[] = [];
+    for (const list of [a, b]) {
+        for (const s of list) {
+            const key = `${s.ts}|${s.gapMs}|${s.outcome}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            combined.push(s);
+        }
+    }
+    combined.sort((x, y) => x.ts - y.ts);
+    return combined.length > MAX_SAMPLES_PER_KEY ? combined.slice(-MAX_SAMPLES_PER_KEY) : combined;
+}
+
+function enforceBucketCap(map: Map<string, TtlSample[]>): void {
+    while (map.size > MAX_KEYS) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+    }
+}
+
+function serializeBuckets(): Record<string, TtlSample[]> {
+    const obj: Record<string, TtlSample[]> = {};
+    for (const [k, list] of buckets.entries()) {
+        if (list.length > 0) obj[k] = list;
+    }
+    return obj;
+}
+
+function persistSnapshotNow(): Promise<void> {
+    const store = kvStore();
+    if (!store) return Promise.resolve();
+    kvChain = kvChain.then(async () => {
+        const existing = parseBuckets(await store.getKvAsync(TTL_NS, TTL_KEY));
+        for (const [k, remoteList] of existing.entries()) {
+            const localList = buckets.get(k);
+            buckets.set(k, localList ? mergeSampleLists(remoteList, localList) : remoteList);
+        }
+        enforceBucketCap(buckets);
+        await store.setKvAsync(TTL_NS, TTL_KEY, { version: 1, buckets: serializeBuckets() });
+    }).catch(() => {
+        // Fail-open: never disturb proxy traffic on kv_store write contention.
+    });
+    return kvChain;
+}
+
+function schedulePersist(): void {
+    const now = Date.now();
+    if (pendingSince === null) pendingSince = now;
+    if (timer) clearTimeout(timer);
+    const budget = persistMaxDelayMs() - (now - pendingSince);
+    timer = setTimeout(() => {
+        timer = null;
+        pendingSince = null;
+        void persistSnapshotNow();
+    }, Math.max(0, Math.min(persistDebounceMs(), budget)));
+    timer.unref?.();
+}
+
+export function recordTtlObservation(input: {
+    upstream?: string;
+    model?: string;
+    gapMs: number;
+    outcome: "warm" | "cold";
+    ts?: number;
+}): boolean {
+    if (!Number.isFinite(input.gapMs) || input.gapMs < 0) return false;
+    const gapMs = Math.round(input.gapMs);
+    if (input.outcome === "warm" && gapMs < MIN_WARM_GAP_MS) return false;
+    if (input.outcome === "cold" && gapMs < MIN_COLD_GAP_MS) return false;
+    const ts = typeof input.ts === "number" && Number.isFinite(input.ts) && input.ts > 0 ? Math.floor(input.ts) : Date.now();
+    const key = ttlBucketKey(input.upstream, input.model);
+    const existing = buckets.get(key) ?? [];
+    if (buckets.has(key)) buckets.delete(key);
+    existing.push({ gapMs, outcome: input.outcome, ts });
+    if (existing.length > MAX_SAMPLES_PER_KEY) {
+        existing.splice(0, existing.length - MAX_SAMPLES_PER_KEY);
+    }
+    buckets.set(key, existing);
+    enforceBucketCap(buckets);
+    schedulePersist();
+    return true;
+}
+
+function computeInterval(samples: readonly TtlSample[]): {
+    effectiveTtlMs: number;
+    source: "calibrated" | "lower-bound" | "default";
+    confidence: "high" | "medium" | "low" | "none";
+    warmSamples: number;
+    coldSamples: number;
+    lowerBoundMs: number | null;
+    upperBoundMs: number | null;
+} {
+    const warmGaps = samples
+        .filter((s) => s.outcome === "warm" && s.gapMs >= MIN_WARM_GAP_MS)
+        .map((s) => s.gapMs)
+        .sort((a, b) => a - b);
+    const coldGaps = samples
+        .filter((s) => s.outcome === "cold" && s.gapMs >= MIN_COLD_GAP_MS)
+        .map((s) => s.gapMs)
+        .sort((a, b) => a - b);
+
+    const lowerBoundMs =
+        warmGaps.length === 0
+            ? null
+            : warmGaps.length >= 5
+                ? warmGaps[Math.floor((warmGaps.length - 1) * 0.9)]!
+                : warmGaps[warmGaps.length - 1]!;
+    const upperBoundMs =
+        coldGaps.length === 0
+            ? null
+            : coldGaps.length >= 5
+                ? coldGaps[Math.floor((coldGaps.length - 1) * 0.1)]!
+                : coldGaps[0]!;
+
+    if (warmGaps.length >= 3 && coldGaps.length >= 2 && lowerBoundMs !== null && upperBoundMs !== null && lowerBoundMs < upperBoundMs) {
+        return {
+            effectiveTtlMs: clampMs(Math.round((lowerBoundMs + upperBoundMs) / 2), MIN_CALIBRATED_TTL_MS, MAX_CALIBRATED_TTL_MS),
+            source: "calibrated",
+            confidence: warmGaps.length >= 5 && coldGaps.length >= 3 ? "high" : "medium",
+            warmSamples: warmGaps.length,
+            coldSamples: coldGaps.length,
+            lowerBoundMs,
+            upperBoundMs,
+        };
+    }
+
+    if (warmGaps.length >= 3 && lowerBoundMs !== null && lowerBoundMs > DEFAULT_STATUS_TTL_MS) {
+        return {
+            effectiveTtlMs: clampMs(lowerBoundMs, MIN_CALIBRATED_TTL_MS, MAX_CALIBRATED_TTL_MS),
+            source: "lower-bound",
+            confidence: "low",
+            warmSamples: warmGaps.length,
+            coldSamples: coldGaps.length,
+            lowerBoundMs,
+            upperBoundMs,
+        };
+    }
+
+    return {
+        effectiveTtlMs: DEFAULT_STATUS_TTL_MS,
+        source: "default",
+        confidence: "none",
+        warmSamples: warmGaps.length,
+        coldSamples: coldGaps.length,
+        lowerBoundMs,
+        upperBoundMs,
+    };
+}
+
+export function getEffectiveTtlThresholdMs(upstream?: string, model?: string): number {
+    const samples = buckets.get(ttlBucketKey(upstream, model));
+    if (!samples || samples.length === 0) return DEFAULT_LEDGER_TTL_GAP_MS;
+    const est = computeInterval(samples);
+    return est.source === "calibrated" ? est.effectiveTtlMs : DEFAULT_LEDGER_TTL_GAP_MS;
+}
+
+export function getTtlStatus(
+    upstream?: string,
+    model?: string,
+    lastSampleAt?: number | null,
+    nowMs = Date.now(),
+): TtlStatusView {
+    const samples = buckets.get(ttlBucketKey(upstream, model)) ?? [];
+    const est = computeInterval(samples);
+    const effectiveTtlSec = Math.round(est.effectiveTtlMs / 1000);
+    const validLastAt = typeof lastSampleAt === "number" && Number.isFinite(lastSampleAt) && lastSampleAt > 0 ? lastSampleAt : null;
+    let remainingSec: number | null = null;
+    let state: TtlStatusView["state"] = "unknown";
+    if (validLastAt !== null) {
+        const elapsedMs = Math.max(0, nowMs - validLastAt);
+        remainingSec = Math.max(0, Math.round((est.effectiveTtlMs - elapsedMs) / 1000));
+        const expiringWindowSec = Math.min(60, Math.round(effectiveTtlSec * 0.25));
+        state = remainingSec <= 0 ? "expired" : remainingSec <= expiringWindowSec ? "expiring" : "warm";
+    }
+    return {
+        effectiveTtlSec,
+        source: est.source,
+        confidence: est.confidence,
+        warmSamples: est.warmSamples,
+        coldSamples: est.coldSamples,
+        lowerBoundSec: est.lowerBoundMs !== null ? Math.round(est.lowerBoundMs / 1000) : null,
+        upperBoundSec: est.upperBoundMs !== null ? Math.round(est.upperBoundMs / 1000) : null,
+        remainingSec,
+        state,
+        lastSampleAt: validLastAt,
+    };
+}
+
+export async function hydrateTtlCalibration(): Promise<void> {
+    if (hydrated) return;
+    const store = kvStore();
+    if (!store) return;
+    try {
+        const loaded = parseBuckets(await store.getKvAsync(TTL_NS, TTL_KEY));
+        for (const [k, remoteList] of loaded.entries()) {
+            const localList = buckets.get(k);
+            buckets.set(k, localList ? mergeSampleLists(remoteList, localList) : remoteList);
+        }
+        enforceBucketCap(buckets);
+        hydrated = true;
+    } catch {
+        // Fail-open on boot hydration errors.
+    }
+}
+
+export async function flushTtlCalibration(): Promise<void> {
+    if (timer) {
+        clearTimeout(timer);
+        timer = null;
+    }
+    pendingSince = null;
+    await persistSnapshotNow();
+}
+
+export function _resetTtlCalibrationForTest(): void {
+    buckets.clear();
+    hydrated = false;
+    pendingSince = null;
+    if (timer) {
+        clearTimeout(timer);
+        timer = null;
+    }
+    kvChain = Promise.resolve();
+}

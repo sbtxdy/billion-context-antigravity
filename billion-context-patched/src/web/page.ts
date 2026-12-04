@@ -43,6 +43,7 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <div class="k" data-i18n="ov.ag_switches">${zh("ov.ag_switches")}</div><div class="v ag-sw-list" id="ag-health-switches">—</div>
 <div class="k" data-i18n="ov.ag_pricing">${zh("ov.ag_pricing")}</div><div class="v" id="ag-health-pricing">—</div>
 <div class="k" data-i18n="ov.ag_diag">${zh("ov.ag_diag")}</div><div class="v" id="ag-health-diag">—</div>
+<div class="k" data-i18n="ov.ag_safety">${zh("ov.ag_safety")}</div><div class="v" id="ag-health-safety">—</div>
 </dl></div></div>
 <div class="card" style="margin-top:16px"><div class="card-h"><span data-i18n="sys.title">${zh("sys.title")}</span></div><div class="card-b"><dl class="kv">
 <div class="k" data-i18n="sys.version">${zh("sys.version")}</div><div class="v mono" id="sys-version"></div>

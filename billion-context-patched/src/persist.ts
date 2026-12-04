@@ -187,6 +187,7 @@ interface PersistedSession {
         inputTokens?: number;
         cachedTokens?: number;
         outputTokens?: number;
+        thinkingTokens?: number;
         cacheSamples?: number;
         lastInputTokens?: number;
         lastInputTokensSource?: string;
@@ -4161,6 +4162,9 @@ function buildSession(parsed: PersistedSession): Session {
             inputTokens: stats.inputTokens ?? parsed.inputTokens ?? 0,
             cachedTokens: stats.cachedTokens ?? parsed.cachedTokens ?? 0,
             outputTokens: stats.outputTokens ?? parsed.outputTokens ?? 0,
+            ...(typeof stats.thinkingTokens === "number" && Number.isFinite(stats.thinkingTokens) && stats.thinkingTokens > 0
+                ? { thinkingTokens: Math.floor(stats.thinkingTokens) }
+                : {}),
             cacheSamples: stats.cacheSamples ?? parsed.cacheSamples ?? 0,
             // #408: clamp at restore — pre-clamp versions persisted negative
             // values (lastInputTokens = total − credit before the Math.max

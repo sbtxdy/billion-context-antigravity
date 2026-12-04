@@ -343,6 +343,42 @@ function finalizePreview(
   return { preview: out.join("\n"), truncated };
 }
 
+const JSONL_MIN_LINES = 5;
+const JSON_ANOMALY_ERROR_KEY_RE =
+  /^(?:err|error|errors|exception|fatal|fail|failed|failure|failures|err_?msg|error_?msg|error_?message|error_?code|stack|traceback)$/i;
+const JSON_ANOMALY_STATUS_KEY_RE = /^(?:status|status_?code|http_?status|http_?code)$/i;
+const JSON_ANOMALY_OK_KEY_RE = /^(?:ok|success|passed|healthy|valid)$/i;
+const JSON_ANOMALY_LEVEL_KEY_RE = /^(?:level|severity|status|state|result|outcome|kind|type|log_?level)$/i;
+const JSON_ANOMALY_BAD_LEVEL_RE =
+  /^(?:err|error|fail|failed|failure|exception|fatal|critical|crit|panic|crash|crashed|unhealthy|timeout|timed_out|aborted|rejected)$/i;
+const JSON_ANOMALY_ERROR_VAL_RE = /\b(?:error|err|fail|failed|exception|fatal)\b/i;
+const JSON_ANOMALY_BENIGN_RE =
+  /\b(?:no|zero|0|without)\s+(?:err|error|errors|fail|failed|failures|exceptions?)\b|\berror[-_ ]?free\b/i;
+const JSON_EMBEDDED_ARRAY_KEYS = ["items", "results", "data", "records", "entries", "logs", "errors"] as const;
+
+function jsonValType(v: unknown): string {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return "array";
+  return typeof v;
+}
+
+function isPlainJsonObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function isMeaningfulErrorValue(v: unknown): boolean {
+  if (v === null || v === undefined || v === false || v === 0 || v === "") return false;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (!t || /^(?:none|null|ok|false|0|n\/a)$/i.test(t)) return false;
+    if (JSON_ANOMALY_BENIGN_RE.test(t)) return false;
+    return true;
+  }
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+  return true;
+}
+
 function summarizeJsonValue(val: unknown): string {
   if (val === null) return "null";
   if (Array.isArray(val)) return `array[${val.length}]`;
@@ -366,43 +402,368 @@ function summarizeJsonValue(val: unknown): string {
   }
 }
 
-function tryBuildJsonPreview(
-  text: string,
-  maxLines: number,
-  maxChars: number,
-): { preview: string; truncated: boolean } | undefined {
+function summarizeJsonItemCompact(val: unknown): string {
+  if (!isPlainJsonObject(val)) return summarizeJsonValue(val);
+  const keys = Object.keys(val);
+  if (keys.length === 0) return "{}";
+  const priority = [
+    "status",
+    "statusCode",
+    "status_code",
+    "ok",
+    "level",
+    "error",
+    "message",
+    "msg",
+    "code",
+    "name",
+    "id",
+  ];
+  const ordered = [
+    ...priority.filter((k) => k in val),
+    ...keys.filter((k) => !priority.includes(k)),
+  ];
+  const parts: string[] = [];
+  for (const k of ordered.slice(0, 4)) {
+    parts.push(`${k}: ${summarizeJsonValue(val[k])}`);
+  }
+  if (ordered.length > 4) parts.push(`+${ordered.length - 4}`);
+  return `{${parts.join(", ")}}`;
+}
+
+function analyzeJsonArraySchema(items: unknown[]): {
+  schemaLine: string | null;
+  nonNullableKeys: Set<string>;
+} {
+  const total = items.length;
+  const fieldMap = new Map<string, { types: Set<string>; present: number; nulls: number }>();
+  let objectCount = 0;
+  const stride = total > 1000 ? Math.ceil(total / 1000) : 1;
+
+  for (let i = 0; i < total; i += stride) {
+    const item = items[i];
+    if (!isPlainJsonObject(item)) continue;
+    objectCount += 1;
+    const keys = Object.keys(item);
+    for (let j = 0; j < keys.length && j < 40; j++) {
+      const k = keys[j]!;
+      let info = fieldMap.get(k);
+      if (!info) {
+        if (fieldMap.size >= 40) continue;
+        info = { types: new Set<string>(), present: 0, nulls: 0 };
+        fieldMap.set(k, info);
+      }
+      info.present += 1;
+      const vt = jsonValType(item[k]);
+      info.types.add(vt);
+      if (vt === "null") info.nulls += 1;
+    }
+  }
+
+  const nonNullableKeys = new Set<string>();
+  if (objectCount >= 5) {
+    const maxRareNulls = Math.max(2, Math.floor(objectCount * 0.15));
+    for (const [k, info] of fieldMap.entries()) {
+      if (JSON_ANOMALY_ERROR_KEY_RE.test(k)) continue;
+      const nonNull = info.present - info.nulls;
+      if (
+        info.present / objectCount >= 0.8 &&
+        nonNull / objectCount >= 0.8 &&
+        info.nulls >= 1 &&
+        info.nulls <= maxRareNulls
+      ) {
+        nonNullableKeys.add(k);
+      }
+    }
+  }
+
+  if (objectCount === 0 || fieldMap.size === 0) {
+    return { schemaLine: null, nonNullableKeys };
+  }
+  const sorted = [...fieldMap.entries()].sort((a, b) => {
+    if (b[1].present !== a[1].present) return b[1].present - a[1].present;
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+  });
+  const shown = sorted.slice(0, 6).map(([k, info]) => {
+    const tStr = [...info.types].sort().join("|");
+    return `${k}:${tStr}`;
+  });
+  const more = sorted.length > 6 ? `, +${sorted.length - 6}` : "";
+  return { schemaLine: `schema: ${shown.join(", ")}${more}`, nonNullableKeys };
+}
+
+function scoreJsonItemAnomaly(
+  item: unknown,
+  nonNullableKeys: Set<string>,
+): { score: number; reason: string } | null {
+  const reasons: string[] = [];
+  let score = 0;
+
+  const visit = (val: unknown, depth: number): void => {
+    if (val === null || val === undefined) return;
+    if (typeof val === "string") {
+      if (
+        depth === 0 &&
+        val.length <= 4000 &&
+        JSON_ANOMALY_ERROR_VAL_RE.test(val) &&
+        !JSON_ANOMALY_BENIGN_RE.test(val)
+      ) {
+        reasons.push("error_text");
+        score += 6;
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      if (depth >= 3) return;
+      const lim = Math.min(val.length, 15);
+      for (let i = 0; i < lim; i++) visit(val[i], depth + 1);
+      return;
+    }
+    if (!isPlainJsonObject(val)) return;
+
+    const keys = Object.keys(val);
+    const lim = Math.min(keys.length, 40);
+    for (let i = 0; i < lim; i++) {
+      const k = keys[i]!;
+      const v = val[k];
+      if (depth === 0 && v === null && nonNullableKeys.has(k)) {
+        reasons.push(`null(${k})`);
+        score += 5;
+        continue;
+      }
+      if (JSON_ANOMALY_STATUS_KEY_RE.test(k)) {
+        const n =
+          typeof v === "number"
+            ? v
+            : typeof v === "string" && /^\d{3}$/.test(v.trim())
+              ? Number(v.trim())
+              : Number.NaN;
+        if (Number.isFinite(n) && n >= 400) {
+          reasons.push(`${k}=${n}`);
+          score += 10;
+        }
+      } else if (k === "code" || k === "errCode" || k === "error_code") {
+        if (typeof v === "number" && Number.isFinite(v) && v >= 400 && v < 600) {
+          reasons.push(`${k}=${v}`);
+          score += 8;
+        } else if (
+          typeof v === "string" &&
+          /^(?:ERR_|E[A-Z]{3,}|FAIL|FATAL)/i.test(v.trim())
+        ) {
+          reasons.push(`${k}=${v.trim()}`);
+          score += 8;
+        }
+      }
+      if (JSON_ANOMALY_OK_KEY_RE.test(k) && v === false) {
+        reasons.push(`${k}=false`);
+        score += 10;
+      }
+      if (JSON_ANOMALY_ERROR_KEY_RE.test(k) && isMeaningfulErrorValue(v)) {
+        reasons.push(k);
+        score += 10;
+      }
+      if (
+        JSON_ANOMALY_LEVEL_KEY_RE.test(k) &&
+        typeof v === "string" &&
+        JSON_ANOMALY_BAD_LEVEL_RE.test(v.trim())
+      ) {
+        reasons.push(`${k}=${v.trim()}`);
+        score += 10;
+      }
+      if (
+        typeof v === "string" &&
+        v.length <= 4000 &&
+        !JSON_ANOMALY_ERROR_KEY_RE.test(k) &&
+        !JSON_ANOMALY_LEVEL_KEY_RE.test(k) &&
+        JSON_ANOMALY_ERROR_VAL_RE.test(v) &&
+        !JSON_ANOMALY_BENIGN_RE.test(v)
+      ) {
+        reasons.push(`match(${k})`);
+        score += 6;
+      }
+      if (depth < 3 && v !== null && typeof v === "object") {
+        visit(v, depth + 1);
+      }
+    }
+  };
+
+  visit(item, 0);
+  if (score === 0) return null;
+  const uniq: string[] = [];
+  for (const r of reasons) {
+    if (!uniq.includes(r)) uniq.push(r);
+    if (uniq.length >= 3) break;
+  }
+  return { score, reason: uniq.join(", ") };
+}
+
+interface ParsedJsonInput {
+  format: "json" | "jsonl";
+  data: unknown;
+  lineNumbers?: number[];
+}
+
+function parseJsonOrJsonlInput(text: string): ParsedJsonInput | null {
   const trimmed = text.trim();
   if (
     trimmed.length === 0 ||
     trimmed.length > MAX_PREVIEW_SCAN_CHARS ||
     (trimmed[0] !== "{" && trimmed[0] !== "[")
   ) {
-    return undefined;
+    return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return undefined;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  if ((first === "{" && last === "}") || (first === "[" && last === "]")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed !== null && typeof parsed === "object") {
+        return { format: "json", data: parsed };
+      }
+    } catch {
+      // May be JSONL/NDJSON where first line starts with '{' and last ends with '}'.
+    }
   }
+  if (first === "{") {
+    const rawLines = trimmed.split(/\r?\n/);
+    const nonEmpty: Array<{ lineNo: number; text: string }> = [];
+    for (let i = 0; i < rawLines.length && i < MAX_PREVIEW_SCAN_LINES; i++) {
+      const l = rawLines[i]!.trim();
+      if (l.length > 0) nonEmpty.push({ lineNo: i + 1, text: l });
+    }
+    if (nonEmpty.length < JSONL_MIN_LINES) return null;
+    if (!nonEmpty[0]!.text.startsWith("{") || !nonEmpty[0]!.text.endsWith("}")) {
+      return null;
+    }
+    const objects: unknown[] = [];
+    const lineNumbers: number[] = [];
+    let invalid = 0;
+    const maxInvalid = Math.floor(nonEmpty.length * 0.1);
+    for (const entry of nonEmpty) {
+      if (!entry.text.startsWith("{") || !entry.text.endsWith("}")) {
+        invalid += 1;
+        if (invalid > maxInvalid) return null;
+        continue;
+      }
+      try {
+        const obj = JSON.parse(entry.text) as unknown;
+        if (isPlainJsonObject(obj)) {
+          objects.push(obj);
+          lineNumbers.push(entry.lineNo);
+        } else {
+          invalid += 1;
+          if (invalid > maxInvalid) return null;
+        }
+      } catch {
+        invalid += 1;
+        if (invalid > maxInvalid) return null;
+      }
+    }
+    if (objects.length >= JSONL_MIN_LINES && objects.length / nonEmpty.length >= 0.9) {
+      return { format: "jsonl", data: objects, lineNumbers };
+    }
+  }
+  return null;
+}
+
+function tryBuildJsonPreview(
+  text: string,
+  maxLines: number,
+  maxChars: number,
+): { preview: string; truncated: boolean } | undefined {
+  const input = parseJsonOrJsonlInput(text);
+  if (!input) return undefined;
 
   const lines: string[] = [];
-  if (Array.isArray(parsed)) {
-    lines.push(`JSON array (${parsed.length} items)`);
-    const sampleCount = Math.min(parsed.length, Math.max(1, maxLines - 2));
-    for (let i = 0; i < sampleCount; i++) {
-      lines.push(`[${i}]: ${summarizeJsonValue(parsed[i])}`);
+  if (Array.isArray(input.data)) {
+    const arr = input.data as unknown[];
+    const { schemaLine, nonNullableKeys } = analyzeJsonArraySchema(arr);
+    const anomalies: Array<{ idx: number; score: number; reason: string }> = [];
+    const scanLim = Math.min(arr.length, MAX_PREVIEW_SCAN_LINES);
+    for (let i = 0; i < scanLim; i++) {
+      const scored = scoreJsonItemAnomaly(arr[i], nonNullableKeys);
+      if (scored) anomalies.push({ idx: i, score: scored.score, reason: scored.reason });
     }
-    if (parsed.length > sampleCount) {
-      lines.push(`... (+${parsed.length - sampleCount} more items)`);
+    const kindLabel =
+      input.format === "jsonl"
+        ? `JSONL (${arr.length} objects)`
+        : `JSON array (${arr.length} items)`;
+    lines.push(
+      anomalies.length > 0
+        ? `${kindLabel}, ${anomalies.length} anomalies`
+        : kindLabel,
+    );
+    if (schemaLine && maxLines >= 4) {
+      lines.push(schemaLine);
     }
-  } else if (parsed && typeof parsed === "object") {
-    const rec = parsed as Record<string, unknown>;
+
+    const labelFor = (idx: number): string =>
+      input.format === "jsonl"
+        ? `L${input.lineNumbers?.[idx] ?? idx + 1}`
+        : `[${idx}]`;
+
+    const emitted = new Set<number>();
+    const maxAnomalyBudget = Math.max(1, Math.floor((maxLines - lines.length) * 0.7));
+    if (anomalies.length > 0) {
+      const topAnomalies = anomalies
+        .slice()
+        .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+        .slice(0, maxAnomalyBudget)
+        .sort((a, b) => a.idx - b.idx);
+      for (const a of topAnomalies) {
+        if (lines.length >= maxLines) break;
+        emitted.add(a.idx);
+        lines.push(`${labelFor(a.idx)} (!${a.reason}): ${summarizeJsonItemCompact(arr[a.idx])}`);
+      }
+    }
+
+    const headLimit = anomalies.length > 0 ? Math.min(2, arr.length) : arr.length;
+    for (let i = 0; i < headLimit && lines.length < maxLines; i++) {
+      if (emitted.has(i)) continue;
+      emitted.add(i);
+      lines.push(`${labelFor(i)}: ${summarizeJsonItemCompact(arr[i])}`);
+    }
+    if (arr.length > 1 && lines.length < maxLines - 1 && !emitted.has(arr.length - 1)) {
+      const remaining = arr.length - emitted.size - 1;
+      if (remaining > 0) {
+        lines.push(`... (+${remaining} more items)`);
+      }
+      if (lines.length < maxLines) {
+        const lastIdx = arr.length - 1;
+        emitted.add(lastIdx);
+        lines.push(`${labelFor(lastIdx)}: ${summarizeJsonItemCompact(arr[lastIdx])}`);
+      }
+    } else if (arr.length > emitted.size && lines.length < maxLines) {
+      lines.push(`... (+${arr.length - emitted.size} more items)`);
+    }
+  } else if (isPlainJsonObject(input.data)) {
+    const rec = input.data;
     const keys = Object.keys(rec);
     const listed = keys.slice(0, 12).join(", ");
     lines.push(
       `JSON object (${keys.length} keys): ${listed}${keys.length > 12 ? `, +${keys.length - 12} more` : ""}`,
     );
+    let embeddedAnomalyHint: string | null = null;
+    for (const arrKey of JSON_EMBEDDED_ARRAY_KEYS) {
+      const candidate = rec[arrKey];
+      if (!Array.isArray(candidate) || candidate.length < 3) continue;
+      const { nonNullableKeys } = analyzeJsonArraySchema(candidate);
+      let firstBad: { idx: number; score: number; reason: string } | null = null;
+      let badCount = 0;
+      const lim = Math.min(candidate.length, MAX_PREVIEW_SCAN_LINES);
+      for (let i = 0; i < lim; i++) {
+        const s = scoreJsonItemAnomaly(candidate[i], nonNullableKeys);
+        if (!s) continue;
+        badCount += 1;
+        if (!firstBad || s.score > firstBad.score) {
+          firstBad = { idx: i, score: s.score, reason: s.reason };
+        }
+      }
+      if (firstBad) {
+        embeddedAnomalyHint = `${arrKey} anomalies: ${badCount} (e.g. [${firstBad.idx}] !${firstBad.reason})`;
+        break;
+      }
+    }
     const priorityKeys = [
       "status",
       "ok",
@@ -422,11 +783,15 @@ function tryBuildJsonPreview(
       ...priorityKeys.filter((k) => k in rec),
       ...keys.filter((k) => !priorityKeys.includes(k)),
     ];
-    for (const k of orderedKeys.slice(0, Math.max(1, maxLines - 1))) {
+    const scalarBudget = Math.max(1, maxLines - 1 - (embeddedAnomalyHint ? 1 : 0));
+    for (const k of orderedKeys.slice(0, scalarBudget)) {
       lines.push(`${k}: ${summarizeJsonValue(rec[k])}`);
     }
+    if (embeddedAnomalyHint) {
+      lines.push(embeddedAnomalyHint);
+    }
   } else {
-    lines.push(`JSON ${typeof parsed}: ${summarizeJsonValue(parsed)}`);
+    lines.push(`JSON ${typeof input.data}: ${summarizeJsonValue(input.data)}`);
   }
 
   return finalizePreview(lines, maxLines, maxChars);

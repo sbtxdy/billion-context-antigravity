@@ -540,6 +540,7 @@ async function forwardCaptured(
     throttleModelHint?: string,
     onWireBody?: (body?: Buffer | string) => void,
     releaseRequestInput?: () => void,
+    onUpstreamStatus?: (status: number) => void,
 ): Promise<void> {
     const forwardStartedAt = Date.now();
     const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
@@ -1458,6 +1459,7 @@ async function forwardCaptured(
     releaseRequestInput = undefined;
     overflowRefold = undefined;
     const { response: upstream, clearTimer: clearUpstreamTimer } = upstreamResult;
+    try { onUpstreamStatus?.(upstream.status); } catch { /* observational */ }
     // [#1343] delivery decided: the attached full text rode THIS request's body, so settle
     // its lifecycle here — delivered on a 2xx, dropped-and-logged otherwise. The ack is
     // already out to the agent, so a failure must be observable + correctable, not silent.
@@ -2114,12 +2116,20 @@ async function forwardCaptured(
                 const out = usageOutputTotal(prepared.protocol, u);
                 const reportedCached: number | null = typeof cached === "number" ? cached : null;
                 const billed = typeof total === "number" ? total : 0;
+                const thoughts =
+                    prepared.protocol === "google" &&
+                    typeof u.thoughtsTokenCount === "number" &&
+                    Number.isFinite(u.thoughtsTokenCount) &&
+                    u.thoughtsTokenCount > 0
+                        ? u.thoughtsTokenCount
+                        : 0;
+                const prevInputForWarn = prepared.session.stats.lastInputTokens;
                 if (billed > 0 || reportedCached !== null) {
                     const settleModel = typeof prepared.model === "string" && prepared.model !== "" ? prepared.model
                         : typeof prepared.google?.model === "string" && prepared.google.model !== "" ? prepared.google.model
                         : extractModelFromBody(wireBody);
                     settleUsageReport(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
-                    if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached);
+                    if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached, prevInputForWarn);
                     const hitPct = reportedCached !== null && billed > 0 ? Math.round((100 * reportedCached) / billed) : undefined;
                     loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${foldNew ? " fold=new" : ""}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
                 } else {
@@ -2129,6 +2139,9 @@ async function forwardCaptured(
                 if (typeof out === "number") {
                     prepared.session.stats.outputTokens += out;
                     billOutputUsage(prepared.session, out);
+                }
+                if (thoughts > 0) {
+                    prepared.session.stats.thinkingTokens = (prepared.session.stats.thinkingTokens ?? 0) + thoughts;
                 }
                 let nonStreamValidCompletion = false;
                 await withSessionLock(prepared.session, async () => {

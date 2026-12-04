@@ -312,3 +312,143 @@ test("unknown /__bili/ path → 404 locally, not forwarded to upstream (#346)", 
         try { rmrf(root); } catch { /* best-effort */ }
     }
 });
+
+function mutateRequest(
+    port: number,
+    method: string,
+    reqPath: string,
+    headers: Record<string, string>,
+    body = "{}",
+): Promise<{ status: number; body: string }> {
+    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
+    const req = http.request(
+        { host: "127.0.0.1", port, method, path: reqPath, headers },
+        (res) => {
+            let text = "";
+            res.on("data", (c: Buffer) => { text += c.toString("utf8"); });
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+        },
+    );
+    req.once("error", reject);
+    if (body.length > 0) req.write(body);
+    req.end();
+    return promise;
+}
+
+test("admin mutating endpoints block cross-port Origin, Sec-Fetch-Site same-site/cross-site, and non-JSON browser POSTs while preserving SSH forward and CLI callers", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const root = path.join(tmpdir(), `bili-admin-csrf-${process.pid}-${Date.now()}`);
+    mkdirSync(root, { recursive: true });
+    const biliConfig = path.join(root, "billion-context.json");
+    writeFileSync(biliConfig, '{"providers":{}}\n', "utf8");
+    const prevConfig = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = biliConfig;
+
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1:1",
+        routes: {},
+        proxy: "",
+        proxyMode: "direct",
+        proxySource: "direct",
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: { injectTool: true, injectNudge: true },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    if (!proxy.listening) await once(proxy, "listening");
+    const listenPort = (proxy.address() as { port: number }).port;
+    const sshLocalPort = listenPort + 7;
+    try {
+        // Cross-site and same-site (cross-port) Sec-Fetch-Site must be blocked on mutations
+        const secCross = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort}`,
+            "sec-fetch-site": "cross-site",
+            "content-type": "application/json",
+        });
+        assert.equal(secCross.status, 403, "Sec-Fetch-Site: cross-site mutation must be rejected");
+
+        const secSameSite = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort}`,
+            "sec-fetch-site": "same-site",
+            "content-type": "application/json",
+        });
+        assert.equal(secSameSite.status, 403, "Sec-Fetch-Site: same-site cross-port mutation must be rejected");
+
+        // Cross-port loopback Origin on mutation must be blocked even without Sec-Fetch-Site
+        const crossPort = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort + 100}`,
+            "content-type": "application/json",
+        });
+        assert.equal(crossPort.status, 403, "cross-port loopback Origin mutation must be rejected");
+
+        // Hostname mismatch (localhost vs 127.0.0.1) on mutation must be blocked
+        const hostMismatch = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://localhost:${listenPort}`,
+            "content-type": "application/json",
+        });
+        assert.equal(hostMismatch.status, 403, "Origin hostname mismatch vs Host must be rejected");
+
+        // Browser non-JSON simple POST (text/plain or missing content-type) must return 415
+        const nonJsonCt = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort}`,
+            "sec-fetch-site": "same-origin",
+            "content-type": "text/plain",
+        });
+        assert.equal(nonJsonCt.status, 415, "non-JSON browser POST must be rejected with 415");
+
+        const missingCt = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort}`,
+        }, "");
+        assert.equal(missingCt.status, 415, "browser POST missing content-type must be rejected with 415");
+
+        // SSH-forwarded same-port browser POST (Host & Origin both use local forwarded port) must succeed
+        const sshFwdPost = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `localhost:${sshLocalPort}`,
+            origin: `http://localhost:${sshLocalPort}`,
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+        });
+        assert.equal(sshFwdPost.status, 200, "SSH-forwarded same-port JSON POST must be allowed (#1537)");
+
+        // Origin-less / Sec-Fetch-Site-less CLI/PowerShell POST without content-type must still succeed
+        const cliPost = await mutateRequest(listenPort, "POST", "/__bili/conflicts/clear", {
+            host: `127.0.0.1:${listenPort}`,
+        }, "");
+        assert.equal(cliPost.status, 200, "Origin-less CLI/PS1 POST must remain allowed");
+
+        // Cross-port GET continues to work (e.g. DSH desktop polling)
+        const crossPortGet = await request(listenPort, {
+            host: `127.0.0.1:${listenPort}`,
+            origin: `http://127.0.0.1:${listenPort + 100}`,
+        });
+        assert.equal(crossPortGet.status, 200, "read-only GET retains cross-port trusted-host compatibility");
+    } finally {
+        process.env.BILI_CONFIG_FILE = prevConfig;
+        proxy.closeAllConnections?.();
+        await close(proxy);
+        try { rmrf(root); } catch { /* best-effort */ }
+    }
+});

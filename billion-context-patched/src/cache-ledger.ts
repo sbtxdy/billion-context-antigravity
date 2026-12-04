@@ -22,6 +22,7 @@ import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -185,6 +186,9 @@ interface LedgerLine {
      *  expired: its uncached input is initial content, booked as newContent and
      *  never a seam candidate. Sparse: omitted unless set. */
     nb?: 1;
+    /** Gemini 4 implicit-cache small-delta (<2050 tok) tail-reprocess marker.
+     *  Observational only: skips detectSeam false positives without changing nc/cr/tr. */
+    sdtr?: 1;
     /** #1847: the single primary cause this line's stable-prefix residual was charged to (a partition —
      *  never more than one); omitted when unattributed or unmeasured. */
     cause?: "restart" | "model" | "effort" | "key" | "prompt" | "projection" | "wire" | "upstream";
@@ -1278,7 +1282,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
     }
     // Structural attributions already explain the miss — not a seam candidate. `cause` additionally covers
     // post-switch cold-tail continuations (they carry no sw/pw/uw flag); legacy lines lack it and keep old behavior.
-    if (line.sw === 1 || line.pw === 1 || line.uw === 1 || line.rs === 1 || line.cause !== undefined || line.foldSeq !== null) return;
+    if (line.sw === 1 || line.pw === 1 || line.uw === 1 || line.rs === 1 || line.sdtr === 1 || line.cause !== undefined || line.foldSeq !== null) return;
     // Substantive unexplained residual only: a big ttlRepay slice of a big bill.
     if (!(line.tr > 8192 && line.tr > 0.3 * line.input)) return;
     const agg = led.agg;
@@ -1292,7 +1296,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
     // after a long idle is normal TTL expiry; the same miss seconds after the
     // previous request is the abnormal provider-side failure.
     const prevSampleAt = led.lines.length >= 2 ? led.lines[led.lines.length - 2].at : line.at;
-    const ttlExpired = line.at - prevSampleAt > PROVIDER_TTL_GAP_MS;
+    const ttlExpired = line.at - prevSampleAt > getEffectiveTtlThresholdMs(line.up, line.model);
     const bookProvider = (): void => {
         line.prov = ttlExpired ? "ttl" : "side";
         if (ttlExpired) {
@@ -1537,6 +1541,25 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
     } else if (agg.seamSuspects === 1) {
         loggerLog("warn", `[${session.id}] [cache-seam] suspected mid-history prefix break: hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok, no fold/switch/restart attribution); outbound body pair unavailable (lane without body capture) — aggregate flag only`);
+    }
+}
+
+function observeTtlOutcome(led: CacheLedger): void {
+    if (led.lines.length < 2) return;
+    const line = led.lines[led.lines.length - 1]!;
+    const prev = led.lines[led.lines.length - 2]!;
+    if (line.unk === 1 || line.nb === 1) return;
+    if (line.sw === 1 || line.pw === 1 || line.uw === 1 || line.rs === 1 || line.sdtr === 1 || line.cause !== undefined || line.foldSeq !== null) return;
+    if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep") return;
+    const gapMs = line.at - prev.at;
+    if (!Number.isFinite(gapMs) || gapMs < 30_000) return;
+    if ((line.hitPct ?? 0) >= 75) {
+        recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
+    } else if (
+        gapMs >= 60_000 &&
+        (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append")))
+    ) {
+        recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "cold", ts: line.at });
     }
 }
 
@@ -1805,6 +1828,13 @@ function detectEmergencyTruncateCommits(session: Session, led: CacheLedger): voi
     else delete led.emergencyTruncateThisSample;
 }
 
+export function isGemini4Model(model: string | undefined): boolean {
+    if (!model) return false;
+    const slash = model.lastIndexOf("/");
+    const base = (slash >= 0 ? model.slice(slash + 1) : model).trim();
+    return /^gemini-4(?:[-_]|$)/i.test(base);
+}
+
 /** Record one provider usage report into the session ledger. `input` must be
  *  NORMALIZED (cached included — promptInputTotal semantics). `cached === null`
  *  means the provider reported NO cache-hit tokens (unmeasurable): such samples
@@ -2059,6 +2089,16 @@ export function recordCacheSample(
             : contWithin(led.invWire) ? "wire"
             : contWithin(led.invUp) ? "upstream"
             : null;
+    const deltaInput = prevLine ? s.input - prevLine.input : 0;
+    const smallDeltaTailReprocess =
+        known &&
+        !noBaseline &&
+        prevLine !== undefined &&
+        isGemini4Model(model) &&
+        deltaInput > 0 &&
+        deltaInput < 2050 &&
+        dec.missed > 0 &&
+        dec.ttlRepay > 0;
     led.lines.push({
         seq: led.sampleSeq,
         at: s.at,
@@ -2089,6 +2129,7 @@ export function recordCacheSample(
         rs: restarted ? 1 : undefined,
         unk: known ? undefined : 1,
         nb: noBaseline ? 1 : undefined,
+        ...(smallDeltaTailReprocess ? { sdtr: 1 as const } : {}),
         cause: known && cause !== null ? cause : undefined,
     });
     led.lastBoot = BOOT_ID;
@@ -2652,6 +2693,7 @@ export function settleUsageReport(
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.
     detectSeam(session, led);
+    observeTtlOutcome(led);
     const pending = pendingCapture(session);
     const settled = session.transient ??= {};
     const seamBody = pending.sentBody;

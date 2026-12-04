@@ -32,6 +32,7 @@ import { ackSplitBrainContest, storageStatusWire } from "../storage/runtime-stat
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
+import { getSafetyMonitorSummary } from "../safety-monitor.js";
 
 interface AdminCtx {
     opts: ProxyOptions;
@@ -76,6 +77,54 @@ function normalizeAdminHostname(value: string | undefined): string | undefined {
     const idx = v.lastIndexOf(":");
     if (idx !== -1) return v.slice(0, idx);
     return v;
+}
+
+const MUTATING_ADMIN_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function parseHostPort(hostHeader: string | undefined, defaultPort: number): { host: string; port: number } | undefined {
+    if (!hostHeader) return undefined;
+    const raw = hostHeader.trim().toLowerCase();
+    if (!raw) return undefined;
+    if (raw.startsWith("[")) {
+        const end = raw.indexOf("]");
+        if (end === -1) return undefined;
+        const host = raw.slice(1, end);
+        const rest = raw.slice(end + 1);
+        if (!rest) return { host, port: defaultPort };
+        if (!rest.startsWith(":")) return undefined;
+        const portStr = rest.slice(1);
+        if (!/^\d+$/.test(portStr)) return undefined;
+        const port = Number(portStr);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+        return { host, port };
+    }
+    const colons = (raw.match(/:/g) ?? []).length;
+    if (colons > 1) return { host: raw, port: defaultPort };
+    if (colons === 1) {
+        const idx = raw.lastIndexOf(":");
+        const host = raw.slice(0, idx);
+        const portStr = raw.slice(idx + 1);
+        if (!host || !/^\d+$/.test(portStr)) return undefined;
+        const port = Number(portStr);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+        return { host, port };
+    }
+    return { host: raw, port: defaultPort };
+}
+
+function isSameOriginHostPort(origin: string, hostHeader: string | undefined): boolean {
+    try {
+        const parsed = new URL(origin);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+        const originPort = parsed.port ? Number(parsed.port) : defaultPort;
+        if (!Number.isInteger(originPort) || originPort < 1 || originPort > 65535) return false;
+        const originHost = normalizeAdminHostname(parsed.hostname);
+        const host = parseHostPort(hostHeader, defaultPort);
+        return Boolean(originHost && host && host.host === originHost && host.port === originPort);
+    } catch {
+        return false;
+    }
 }
 
 function isTrustedAdminOrigin(origin: string | undefined, host: string | undefined, trustedHostnames: Set<string>): boolean {
@@ -283,6 +332,34 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify({ error: "management request origin does not match the local bili UI" }));
         return;
     }
+    // Depth-in-defense CSRF protection for mutating management routes: block
+    // cross-port loopback origins, cross-site/same-site browser Fetch metadata,
+    // and non-JSON simple form requests while leaving Origin-less CLI/PS1 tools
+    // and same-port SSH-forwarded browser sessions (#1537) unaffected.
+    const rawMethod = (req.method ?? "").toUpperCase();
+    if (isAdminPath && MUTATING_ADMIN_METHODS.has(rawMethod)) {
+        const secFetchSite = headerValue(req, "sec-fetch-site")?.trim().toLowerCase();
+        if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "cross-site management mutation rejected" }));
+            return;
+        }
+        const reqOrigin = headerValue(req, "origin");
+        if (reqOrigin && !isSameOriginHostPort(reqOrigin, headerValue(req, "host"))) {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "management mutation origin port/host mismatch" }));
+            return;
+        }
+        if (reqOrigin || secFetchSite) {
+            const ct = (headerValue(req, "content-type") ?? "").trim().toLowerCase();
+            const mediaType = ct.split(";", 1)[0]?.trim() ?? "";
+            if (mediaType !== "application/json") {
+                res.writeHead(415, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: "browser management mutations require content-type: application/json" }));
+                return;
+            }
+        }
+    }
     if (req.method === "GET" && req.url === "/__bili/stats") return sendStats(res);
     if (req.method === "GET" && req.url?.startsWith("/__bili/cache-report")) return sendCacheReport(res, req.url);
     if (req.method === "GET" && req.url?.startsWith("/__bili/session-report")) return sendSessionReport(res, req.url);
@@ -431,6 +508,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 lastBackupPath: storageWire.backup?.lastPath ?? null,
                 lastBackupBytes: storageWire.backup?.lastBytes ?? null,
             },
+            safetyMonitor: getSafetyMonitorSummary(),
         }));
         return;
     }

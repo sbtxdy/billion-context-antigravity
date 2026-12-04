@@ -42,6 +42,8 @@ import { tcpConnectable } from "./liveness.js";
 import { conversationHeaderSource } from "./session-id.js";
 import { reconcileDerivedLineage } from "./fork-adoption.js";
 import { flushPrefixAffinity, hydratePrefixAffinity } from "./affinity-persist.js";
+import { flushSafetyMonitor, hydrateSafetyMonitor } from "./safety-monitor.js";
+import { flushTtlCalibration, hydrateTtlCalibration } from "./ttl-calibration.js";
 import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { applyEstimateCalibration, currentCalibrationFactor, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, type WireProtocol } from "./util.js";
@@ -1167,6 +1169,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             //  restores the pre-#2265 exact-hash-only resolution (hot kill-switch).
             setSimhashAdoptionEnabled(opts.affinitySimhash ?? true);
             hydratePrefixAffinity();
+            void hydrateSafetyMonitor();
+            void hydrateTtlCalibration();
             // #2941: never clobber a live pointer on this port — a foreign
             // instance health-verified as serving here keeps it; our registry
             // entry below still records us for lane-aware discovery.
@@ -1496,6 +1500,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await getStore().requestCompactAbortAndWait();
                     await flushAllSessions({ closeStorage: false });
                     await flushPrefixAffinity();
+                    await flushSafetyMonitor();
+                    await flushTtlCalibration();
                 })());
                 closeSessionStorage();
                 closeLogger();
@@ -1512,6 +1518,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await getStore().requestCompactAbortAndWait();
                     await flushAllSessions({ closeStorage: false });
                     await flushPrefixAffinity();
+                    await flushSafetyMonitor();
+                    await flushTtlCalibration();
                 })());
                 closeSessionStorage();
                 closeLogger();
@@ -1562,8 +1570,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // writes so a graceful exit loses nothing recorded this run.
             // #5757: the await is deadline-bounded — a wedged volume must not
             // hold the exit hostage (see src/exit-deadline.ts).
-            await withExitDeadline("unified-store flushes (affinity)", (async () => {
+            await withExitDeadline("unified-store flushes (affinity, safety-monitor & ttl-calibration)", (async () => {
                 await flushPrefixAffinity();
+                await flushSafetyMonitor();
+                await flushTtlCalibration();
             })());
             closeSessionStorage();
             servedWriter?.dispose();

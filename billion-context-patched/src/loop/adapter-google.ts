@@ -52,6 +52,7 @@ function readUsageMetadata(usage: Record<string, unknown>): {
     inputTokens?: number;
     outputTokens?: number;
     cachedTokens?: number;
+    thinkingTokens?: number;
 } {
     const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
     const candidates = num(usage.candidatesTokenCount);
@@ -62,6 +63,7 @@ function readUsageMetadata(usage: Record<string, unknown>): {
         // Thinking tokens are billed as output; the client's own accounting
         // reads a single output number, so they are folded in here.
         outputTokens: candidates === undefined && thoughts === undefined ? undefined : (candidates ?? 0) + (thoughts ?? 0),
+        ...(thoughts !== undefined ? { thinkingTokens: thoughts } : {}),
     };
 }
 
@@ -469,6 +471,7 @@ export function createGoogleAdapter(
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
     const modelVersion = model ?? (typeof requestBody.model === "string" ? requestBody.model : undefined);
+    let latestThinkingTokens: number | undefined;
 
     const buildChunk = (
         parts: GooglePart[],
@@ -517,6 +520,7 @@ export function createGoogleAdapter(
         },
 
         async *parseStream(upstream, _round) {
+            latestThinkingTokens = undefined;
             const pending = new Map<number, FunctionCallBuffer>();
             const rawCallChunks: { json: string; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
             // #206/#717: strip model-imitated render tags and forged ACP
@@ -610,7 +614,12 @@ export function createGoogleAdapter(
                 const total = tagFilter.stats().dropCount;
                 if (total > 1) loggerLog("info", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
-            const usageEvent = (): ParsedStreamEvent => ({ kind: "usage", ...(lastUsage ?? {}) }) as ParsedStreamEvent;
+            const usageEvent = (): ParsedStreamEvent => ({
+                kind: "usage",
+                ...(lastUsage?.inputTokens !== undefined ? { inputTokens: lastUsage.inputTokens } : {}),
+                ...(lastUsage?.outputTokens !== undefined ? { outputTokens: lastUsage.outputTokens } : {}),
+                ...(lastUsage?.cachedTokens !== undefined ? { cachedTokens: lastUsage.cachedTokens } : {}),
+            }) as ParsedStreamEvent;
             const flushPendingAsStructured = function* (): Generator<ParsedStreamEvent> {
                 for (const [, tc] of pending) {
                     if (tc.name.length > 0 || tc.id.length > 0) {
@@ -768,7 +777,15 @@ export function createGoogleAdapter(
                 const feedback = parsed.promptFeedback as { blockReason?: unknown } | undefined;
                 const blockReason = typeof feedback?.blockReason === "string" ? feedback.blockReason : undefined;
                 const usageMetadata = parsed.usageMetadata as Record<string, unknown> | undefined;
-                if (usageMetadata) lastUsage = readUsageMetadata(usageMetadata);
+                if (usageMetadata) {
+                    const parsedUsage = readUsageMetadata(usageMetadata);
+                    lastUsage = {
+                        ...(parsedUsage.inputTokens !== undefined ? { inputTokens: parsedUsage.inputTokens } : {}),
+                        ...(parsedUsage.outputTokens !== undefined ? { outputTokens: parsedUsage.outputTokens } : {}),
+                        ...(parsedUsage.cachedTokens !== undefined ? { cachedTokens: parsedUsage.cachedTokens } : {}),
+                    };
+                    if (typeof parsedUsage.thinkingTokens === "number") latestThinkingTokens = parsedUsage.thinkingTokens;
+                }
 
                 const streamError = parsed.error;
                 if (streamError !== undefined && streamError !== null) {
@@ -1028,6 +1045,12 @@ export function createGoogleAdapter(
 
         emitError(message) {
             return sseFrame({ error: { code: 500, message, status: "INTERNAL" } });
+        },
+
+        consumeThinkingTokens() {
+            const v = latestThinkingTokens;
+            latestThinkingTokens = undefined;
+            return v;
         },
     };
 }

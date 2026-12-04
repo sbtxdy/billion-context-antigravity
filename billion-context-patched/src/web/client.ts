@@ -790,6 +790,22 @@ export const WEB_CLIENT = `(function () {
                     ? '<span class="badge warn">' + escapeHtml(t("ov.ag_diag_warn", { w: String(dg.warnCount || 0), e: String(dg.errorCount || 0), c: String(dg.activeConflicts || 0), s: String(dg.splitBrainCount || 0) })) + '</span>'
                     : '<span class="badge ok">' + escapeHtml(t("ov.ag_diag_ok", { w: String(dg.warnCount || 0), e: String(dg.errorCount || 0) })) + '</span>';
             }
+            const sfEl = $("ag-health-safety");
+            const sf = h.safetyMonitor;
+            if (sfEl && sf) {
+                if (!sf.totalCalls) {
+                    sfEl.innerHTML = '<span class="dim">' + escapeHtml(t("ov.ag_safety_idle")) + '</span>';
+                } else {
+                    const cls = sf.status === "critical" ? "err" : sf.status === "warn" ? "warn" : "ok";
+                    const label = sf.status === "critical"
+                        ? t("ov.ag_safety_crit", { n: String(sf.totalCalls), p: String(sf.precheckCalls || 0), h: String(sf.heavyCalls || 0), r: String(sf.http429Count || 0) })
+                        : sf.status === "warn"
+                            ? t("ov.ag_safety_warn", { n: String(sf.totalCalls), p: String(sf.precheckCalls || 0), h: String(sf.heavyCalls || 0), b: String(sf.heavyBurst5m || 0), r: String(sf.http429Count || 0) })
+                            : t("ov.ag_safety_ok", { n: String(sf.totalCalls), p: String(sf.precheckCalls || 0), h: String(sf.heavyCalls || 0), r: String(sf.http429Count || 0) });
+                    const reasons = Array.isArray(sf.reasons) && sf.reasons.length > 0 ? ' <span class="dim small mono">(' + escapeHtml(sf.reasons.join(", ")) + ')</span>' : "";
+                    sfEl.innerHTML = '<span class="badge ' + cls + '">' + escapeHtml(label) + '</span>' + reasons;
+                }
+            }
         } catch (e) { /* best-effort health card */ }
     }
 
@@ -1029,7 +1045,7 @@ export const WEB_CLIENT = `(function () {
                     btn.addEventListener("click", async () => {
                         busy(btn, true);
                         try {
-                            await json(API_ROOT + "/conflicts/clear", { method: "POST" });
+                            await json(API_ROOT + "/conflicts/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
                             toast(t("conflict.cleared"), "ok");
                             await loadOverview(true);
                         } catch (e) {
@@ -2791,6 +2807,23 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 t("det.spend_sub", { i: fmtUsd(d.costUsd.input), r: fmtUsd(d.costUsd.cacheRead), w: fmtUsd(d.costUsd.cacheWrite), o: fmtUsd(d.costUsd.output) }));
         }
         mini(parts, t("det.last_input"), (d.lastInputTokens || 0) > 0 ? fmtW(d.lastInputTokens) : null);
+        if (d.thinking && d.thinking.tokens > 0) {
+            const thBadge = d.thinking.heavy ? ' <span class="badge warn">' + escapeHtml(t("det.thinking_heavy")) + "</span>" : "";
+            mini(parts, t("det.thinking_title"), fmtW(d.thinking.tokens), false, escapeHtml(t("det.thinking_sub", { pct: String(d.thinking.ratioPct) })) + thBadge);
+        }
+        if (d.ttl) {
+            const fmtTtlDur = (sec) => sec >= 60 ? Math.round(sec / 60) + "m" : Math.max(0, Math.round(sec)) + "s";
+            const ttlText = fmtTtlDur(d.ttl.effectiveTtlSec || 300);
+            const ttlMain = d.ttl.state === "warm" && d.ttl.remainingSec != null
+                ? t("det.ttl_warm", { rem: fmtTtlDur(d.ttl.remainingSec), ttl: ttlText })
+                : d.ttl.state === "expiring" && d.ttl.remainingSec != null
+                    ? t("det.ttl_expiring", { rem: fmtTtlDur(d.ttl.remainingSec), ttl: ttlText })
+                    : d.ttl.state === "expired"
+                        ? t("det.ttl_expired", { ttl: ttlText })
+                        : t("det.ttl_unknown", { ttl: ttlText });
+            const ttlSub = escapeHtml(t("det.ttl_sub", { src: String(d.ttl.source || "default"), w: String(d.ttl.warmSamples || 0), c: String(d.ttl.coldSamples || 0) }));
+            mini(parts, t("det.ttl_title"), escapeHtml(ttlMain), d.ttl.state === "warm", ttlSub);
+        }
         // #4899 v3: money faces are live estimates at current list prices — say so where they appear.
         if (d.costUsd != null || d.savedUsd != null)
             parts.push('<div class="dim small" style="margin-top:8px">' + escapeHtml(t("common.price_est_note")) + "</div>");
@@ -2831,6 +2864,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small" style="margin-top:10px">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
         if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
         if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
+        if (d.contextComposition && d.contextComposition.totalTokens > 0 && Array.isArray(d.contextComposition.buckets) && d.contextComposition.buckets.length > 0) {
+            const compColor = (k) => k === "system" ? "#8250df" : k === "user" ? "#1a7f37" : k === "assistant" ? "#2185d0" : k === "thinking" ? "#bf8700" : k === "fileRead" ? "#1b7c83" : k === "toolOutput" ? "#9a6700" : "#cf222e";
+            const compLabel = (k) => k === "system" ? t("det.ctx_comp_system") : k === "user" ? t("det.ctx_comp_user") : k === "assistant" ? t("det.ctx_comp_assistant") : k === "thinking" ? t("det.ctx_comp_thinking") : k === "fileRead" ? t("det.ctx_comp_file_read") : k === "toolOutput" ? t("det.ctx_comp_tool_output") : t("det.ctx_comp_media");
+            const segs = d.contextComposition.buckets.map((b) => '<span style="display:inline-block;height:8px;width:' + Math.max(0.5, Number(b.pct) || 0) + '%;background:' + compColor(b.key) + '" title="' + escapeHtml(compLabel(b.key) + " " + fmtW(b.tokens) + " (" + b.pct + "%)") + '"></span>').join("");
+            const legs = d.contextComposition.buckets.map((b) => '<span class="small" style="display:inline-flex;align-items:center;gap:4px"><span style="width:8px;height:8px;border-radius:2px;background:' + compColor(b.key) + '"></span>' + escapeHtml(compLabel(b.key)) + " " + escapeHtml(fmtW(b.tokens)) + " (" + escapeHtml(String(b.pct)) + "%)</span>").join(" ");
+            parts.push('<div id="ctx-composition" style="margin-top:10px"><div class="dim small" style="margin-bottom:4px">' + escapeHtml(t("det.ctx_comp_title")) + '</div><div style="display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--bg-muted)">' + segs + '</div><div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">' + legs + "</div></div>");
+        }
         parts.push("</div></div>");
         const ledger = d.ledger || {};
         const lines = ledger.lines || [];
@@ -3136,7 +3176,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 cc.addEventListener("click", async () => {
                     busy(cc, true);
                     try {
-                        await json(API_ROOT + "/conflicts/clear?session=" + encodeURIComponent(id), { method: "POST" });
+                        await json(API_ROOT + "/conflicts/clear?session=" + encodeURIComponent(id), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
                         toast(t("det.conflicts_cleared"), "ok");
                         await loadDetail(id);
                     } catch (e) {
@@ -4667,7 +4707,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (testBtn) testBtn.addEventListener("click", async () => {
             busy(testBtn, true);
             try {
-                const r = await json(API_ROOT + "/upstream/test", { method: "POST" });
+                const r = await json(API_ROOT + "/upstream/test", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
                 // #1426: an HTTP >= 400 answer still proves the network path works — auth is the
                 // client's job, so report reachability instead of a flat failure
                 const st = $("up-state");

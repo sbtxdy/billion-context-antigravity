@@ -475,6 +475,7 @@ export interface CompressLoopAdapter {
     // inbound continue targeting an id the proxy itself consumed can be
     // rewritten to the current tail.
     threadResponseIds?(): string[];
+    consumeThinkingTokens?(): number | undefined;
 }
 
 export async function executeProxyToolAsync(
@@ -526,7 +527,7 @@ export function executeProxyTool(
 
 function recordUsage(
     ctx: LoopCtx,
-    usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
+    usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; thinkingTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
     round: number,
 ): void {
     const prompt = usage.inputTokens;
@@ -544,17 +545,21 @@ function recordUsage(
         // #4899: output USD billed at the stamped price, in lockstep with the token counter.
         billOutputUsage(ctx.session, out);
     }
+    if (typeof usage.thinkingTokens === "number" && Number.isFinite(usage.thinkingTokens) && usage.thinkingTokens > 0) {
+        ctx.session.stats.thinkingTokens = (ctx.session.stats.thinkingTokens ?? 0) + usage.thinkingTokens;
+    }
     const hitPct =
         reportedCached !== null && total > 0 ? Math.round((reportedCached / total) * 100) : 0;
-    if (reportedCached !== null) warnCacheCollapse(ctx.session, total, reportedCached);
     const foldNew = ctx.session.stats.pendingFoldUsage === true;
     if (foldNew) ctx.session.stats.pendingFoldUsage = false;
     ctx.log(
         `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
     );
+    const prevInputForWarn = ctx.session.stats.lastInputTokens;
     if (total > 0 || reportedCached !== null) {
         settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens });
     }
+    if (reportedCached !== null) warnCacheCollapse(ctx.session, total, reportedCached, prevInputForWarn);
 }
 
 export async function* runCompressLoop(
@@ -884,7 +889,7 @@ export async function* runCompressLoop(
             const roundParts: RoundPart[] = [];
             let reasoningSealed = true;
             const calls: ToolCallEmit[] = [];
-            let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number } = {};
+            let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; thinkingTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number } = {};
             let finishReason: string | undefined;
             let streamError: string | undefined;
             let sawDone = false;
@@ -1029,10 +1034,12 @@ export async function* runCompressLoop(
                             ctx.reply?.tool(`tool_${++replyPart}`, ev.name, ev.callId, ev.arguments);
                         }
                     } else if (ev.kind === "usage") {
+                        const thinkingTokens = adapter.consumeThinkingTokens?.();
                         usage = {
                             inputTokens: ev.inputTokens,
                             outputTokens: ev.outputTokens,
                             cachedTokens: ev.cachedTokens,
+                            ...(typeof thinkingTokens === "number" ? { thinkingTokens } : {}),
                             creationTokens: ev.creationTokens,
                             declaredInclusive: ev.declaredInclusive,
                             cacheCreation: ev.cacheCreation,

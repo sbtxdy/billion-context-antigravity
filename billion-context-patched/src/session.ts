@@ -469,6 +469,8 @@ export type Session = {
         cachedTokens: number;
         /** Cumulative output (completion) tokens. */
         outputTokens: number;
+        /** Cumulative thinking/reasoning output tokens (Google thoughtsTokenCount). Sparse. */
+        thinkingTokens?: number;
         /** Number of upstream usage samples recorded. */
         cacheSamples: number;
         /** Last upstream-reported input_tokens for THIS session (single-turn,

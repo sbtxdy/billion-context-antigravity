@@ -6,7 +6,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalGoogle, type GoogleRequestBody } from "acp-kernel/wire";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveContextLimitValue, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveContextLimit, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
@@ -37,6 +37,7 @@ import { checkTunnelDestination, tunnelAllowlistFromEnv } from "../tunnel-guard.
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
 import { imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, wrapV1Internal } from "../v1internal.js";
+import { recordSafetyMonitorCall, recordSafetyMonitorStatus } from "../safety-monitor.js";
 import { BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { isAudioOutputCall, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard } from "./side-request.js";
@@ -420,18 +421,29 @@ async function handleRequest(
                 try { return upstreamOrigin ? new URL(upstreamOrigin).host : undefined; } catch { return undefined; }
             })();
             const hasV1TierEvidence = v1Model ? expandedContextSuffixWindow(v1Model) !== undefined : false;
-            const window =
+            const baseWindow =
                 resolveContextLimit(opts.routes, upstreamOrigin, v1Model)
                 ?? (v1Model ? capRegistryWindowByStandard(v1Model, peekRegistryContext(v1Model, v1Host), hasV1TierEvidence) : undefined)
                 ?? config.modelContextLimit;
+            const compressLimitRaw = resolveCompress(opts.routes, upstreamOrigin, v1Model, opts.compress).modelContextLimit;
+            const window =
+                compressLimitRaw !== undefined
+                    ? Math.min(baseWindow, resolveContextLimitValue(compressLimitRaw, baseWindow))
+                    : baseWindow;
             const v1ImageTarget = route?.rewrittenUrl ?? upstreamOrigin;
             const v1ImageBilling = imageBillingFor(opts, v1ImageTarget);
             const v1ImageCap = imageTokenCapFor(opts, v1ImageTarget);
             const guard = sideRequestGuard(unwrapped.inner, "google", window, v1ImageBilling, v1ImageCap);
             const requestTypeLabel = typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro";
+            const safetyEvt = requestTypeLabel === "agent_monitoring"
+                ? recordSafetyMonitorCall({ model: v1Model ?? "unknown", bytes: bodyBuffer.byteLength, estTokens: guard.estimate })
+                : undefined;
+            const safetyStatusCb = safetyEvt
+                ? (status: number): void => recordSafetyMonitorStatus(safetyEvt, status)
+                : undefined;
             if (!guard.blocked) {
-                log("info", `v1internal background utility call (requestType=${requestTypeLabel}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-                await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+                log("info", `v1internal background utility call (requestType=${requestTypeLabel}${requestTypeLabel === "agent_monitoring" ? ` model=${v1Model ?? "unknown"} bytes=${bodyBuffer.byteLength} ~${guard.estimate}tok` : ""}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
+                await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel, undefined, undefined, safetyStatusCb);
                 return;
             }
             // Over window: shrink inner.contents to fit (first user instruction
@@ -450,7 +462,7 @@ async function handleRequest(
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
                 log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
-                await forward(req, res, opts, newBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+                await forward(req, res, opts, newBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel, undefined, undefined, safetyStatusCb);
                 return;
             }
             // Still over after shrinking (pathological single giant message):

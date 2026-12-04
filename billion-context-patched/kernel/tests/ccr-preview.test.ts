@@ -805,3 +805,47 @@ test("AC-R3-K2: detectErrorToolResult covers 6 JSON error keys across <128KB and
   assert.equal(runStore({ ok: true, output: hugeClean, error: "ignored warning" }).storedCount, 1);
   assert.equal(runStore({ output: hugeClean, error: null }).storedCount, 1);
 });
+
+test("structured json preview surfaces hidden array anomalies with original indices", () => {
+  const items = Array.from({ length: 100 }, (_, i) =>
+    i === 80
+      ? { id: i, status: 503, ok: false, error: "upstream timeout", name: `svc-${i}` }
+      : { id: i, status: 200, ok: true, error: null, name: `svc-${i}` },
+  );
+  const res = buildStructuredPreview(JSON.stringify(items), { maxChars: 600, maxLines: 12 });
+  assert.equal(res.tier, "json");
+  assert.ok(res.preview.includes("JSON array (100 items), 1 anomalies"), res.preview);
+  assert.ok(res.preview.includes("schema:"), res.preview);
+  assert.ok(res.preview.includes("[80] (!"), res.preview);
+  assert.ok(res.preview.includes("... (+96 more items)"), res.preview);
+  assert.ok(res.preview.includes("503") || res.preview.includes("ok=false"), res.preview);
+  assert.ok(res.preview.length <= 600);
+});
+
+test("structured json preview parses JSONL streams and highlights error lines", () => {
+  const rows = Array.from({ length: 30 }, (_, i) =>
+    i === 18
+      ? JSON.stringify({ ts: `10:00:${i}`, level: "error", msg: "db lock", code: "ERR_BUSY" })
+      : JSON.stringify({ ts: `10:00:${i}`, level: "info", msg: "ok", code: null }),
+  ).join("\n");
+  const res = buildStructuredPreview(rows, { maxChars: 600, maxLines: 12 });
+  assert.equal(res.tier, "json");
+  assert.ok(res.preview.includes("JSONL (30 objects), 1 anomalies"), res.preview);
+  assert.ok(res.preview.includes("L19 (!"), res.preview);
+});
+
+test("structured json preview ignores benign zero-error phrases and stays byte-deterministic", () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: i,
+    status: 200,
+    ok: true,
+    error: null,
+    note: i === 5 ? "0 errors, error-free run 🎉\u{1F680}" : "completed",
+  }));
+  const raw = JSON.stringify(rows);
+  const a = buildStructuredPreview(raw, { maxChars: 600, maxLines: 12 });
+  const b = buildStructuredPreview(raw, { maxChars: 600, maxLines: 12 });
+  assert.deepEqual(a, b);
+  assert.equal(a.tier, "json");
+  assert.ok(!a.preview.includes("anomalies"), a.preview);
+});

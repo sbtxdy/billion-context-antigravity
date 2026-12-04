@@ -33,7 +33,23 @@ type LoadedRegistry = { reg: RegistryShape; costs: CostsShape | null };
 
 let cache: RegistryShape | null = null;
 let costCache: CostsShape | null = null;
+let customTestCostsActive = false;
 let loading: Promise<RegistryShape | null> | null = null;
+
+/** Lowest-priority built-in $/Mtok reference pricing for newer Antigravity
+ *  models absent from older models.dev snapshots (Gemini 4 95% cache read
+ *  discount + Claude 5.5/5.2). Overridden by `billing.prices`, models.dev
+ *  data, and `_setForTest` custom tables. */
+const ANTIGRAVITY_BUILTIN_COST_FALLBACKS: CostsShape = {
+    "google/gemini-4-neon": { input: 0.5, output: 3.0, cache_read: 0.025 },
+    "google/gemini-4-carbon": { input: 2.0, output: 12.0, cache_read: 0.1 },
+    "google/gemini-4-argon": { input: 0.15, output: 0.6, cache_read: 0.0075 },
+    "google/gemini-4-hydrogen": { input: 2.0, output: 12.0, cache_read: 0.1 },
+    "google/gemini-4-helix": { input: 1.25, output: 10.0, cache_read: 0.0625 },
+    "anthropic/claude-opus-5-5": { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 },
+    "anthropic/claude-sonnet-5-5": { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 },
+    "anthropic/claude-fable-5-2": { input: 10.0, output: 50.0, cache_read: 0.5, cache_write: 12.5 },
+};
 const FAILED_FETCH_BACKOFF_MS = 10 * 60 * 1000;
 let lastFailedFetchMs = 0;
 let requestPathBudgetMs = 3_000;
@@ -241,6 +257,7 @@ export async function loadRegistry(): Promise<RegistryShape | null> {
         if (disk) {
             cache = disk.reg;
             costCache = disk.costs;
+            customTestCostsActive = false;
             // A legacy flat disk cache (pre-costs release) carries no price
             // rows: serving it wholesale would silently blank stamps for the
             // whole 24h TTL even though the bundled snapshot has prices. Fall
@@ -256,6 +273,7 @@ export async function loadRegistry(): Promise<RegistryShape | null> {
         if (fresh) {
             cache = fresh.reg;
             costCache = fresh.costs;
+            customTestCostsActive = false;
             loggerLog("info", `[acp-registry] loaded models.dev (${Object.keys(fresh.reg).length} models, ${fresh.costs ? Object.keys(fresh.costs).length : 0} price rows)`);
             return fresh.reg;
         }
@@ -266,6 +284,7 @@ export async function loadRegistry(): Promise<RegistryShape | null> {
         if (fallback) {
             cache = fallback.reg;
             costCache = fallback.costs;
+            customTestCostsActive = false;
             loggerLog("info", `[acp-registry] ${fallback.label}; fetch failed`);
             return fallback.reg;
         }
@@ -441,11 +460,17 @@ export function peekRegistryOutputLimit(model: string, host?: string): number | 
  *  prices are not comparable across deployments. User config at any level
  *  wins wholesale at the stamp site; this is only the unconfigured default. */
 export function peekRegistryPriceProfile(model: string | undefined, host?: string): PriceProfile | undefined {
-    return costCache !== null ? scanRegistryCostRow(costCache, model, host)?.profile : undefined;
+    if (costCache === null) return undefined;
+    const hit = scanRegistryCostRow(costCache, model, host);
+    if (hit) return hit.profile;
+    return !customTestCostsActive ? scanRegistryCostRow(ANTIGRAVITY_BUILTIN_COST_FALLBACKS, model, host)?.profile : undefined;
 }
 
 export function peekRegistryCostRow(model: string | undefined, host?: string): CostRow | undefined {
-    return costCache !== null ? scanRegistryCostRow(costCache, model, host)?.row : undefined;
+    if (costCache === null) return undefined;
+    const hit = scanRegistryCostRow(costCache, model, host);
+    if (hit) return hit.row;
+    return !customTestCostsActive ? scanRegistryCostRow(ANTIGRAVITY_BUILTIN_COST_FALLBACKS, model, host)?.row : undefined;
 }
 
 /** #4899: the shared cost-row scan behind both price faces (the economics
@@ -627,7 +652,7 @@ function registryLowerIndex(reg: RegistryShape): LowerKeyIndex<ModelEntry> {
 // Cap is exactly the two cost tables that ever flow through the billing path
 // (the overrides table and the registry snapshot); evict the least-recently-
 // used on a new table so both stay hot across overrides-miss lookups (#7278).
-const COST_IDX_CAP = 2;
+const COST_IDX_CAP = 3;
 function costLowerIndex(costs: CostsShape): LowerKeyIndex<CostRow> {
     if (!costLowerIdx) costLowerIdx = new Map();
     const cached = costLowerIdx.get(costs);
@@ -717,6 +742,7 @@ function registryLookup(reg: RegistryShape | null, model: string, host?: string,
 export function _resetForTest(): void {
     cache = null;
     costCache = null;
+    customTestCostsActive = false;
     loading = null;
     lastFailedFetchMs = 0;
     regLowerIdx = null;
@@ -728,5 +754,6 @@ export function _resetForTest(): void {
 export function _setForTest(data: RegistryShape, costs?: CostsShape | null): void {
     cache = data;
     costCache = costs ?? null;
+    customTestCostsActive = true;
     loading = null;
 }

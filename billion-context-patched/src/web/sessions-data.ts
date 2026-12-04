@@ -1,4 +1,4 @@
-import { defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
+import { defaultCountTokens, hasMediaPayload, orderedRefPair, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
@@ -17,6 +17,7 @@ import { markdownToHtml } from "./markdown.js";
 import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
 import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
+import { getTtlStatus, type TtlStatusView } from "../ttl-calibration.js";
 import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
@@ -311,6 +312,16 @@ interface WebSessionDetail extends WebSessionSummary {
     /** #2904: no-ceiling output-budget degraded state for this session's last
      *  starved model ({model,value,ts}); absent when none holds. */
     outputBudgetDegraded?: { model: string; value: number; ts: number };
+    ttl?: TtlStatusView;
+    thinking?: { tokens: number; outputTokens: number; ratioPct: number; heavy: boolean };
+    contextComposition?: {
+        totalTokens: number;
+        buckets: Array<{
+            key: "system" | "user" | "assistant" | "thinking" | "fileRead" | "toolOutput" | "media";
+            tokens: number;
+            pct: number;
+        }>;
+    };
     blockDetails: Array<{
         blockId: string;
         tier: number;
@@ -1580,6 +1591,26 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         return out;
     };
 
+    const contextAnalysisViewVal = contextAnalysisView(session.id);
+    const ledMeta = session.metadata["cacheLedger"] as { lines?: Array<{ at?: number }> } | undefined;
+    const lastLedgerAt = Array.isArray(ledMeta?.lines) && ledMeta.lines.length > 0 ? ledMeta.lines[ledMeta.lines.length - 1]?.at : undefined;
+    const ttlLastAt = typeof lastLedgerAt === "number" && Number.isFinite(lastLedgerAt) && lastLedgerAt > 0
+        ? lastLedgerAt
+        : session.lastSeen;
+    const lastModelName = typeof session.metadata["lastModel"] === "string" ? session.metadata["lastModel"] : undefined;
+    const ttlView = getTtlStatus(session.meta.upstreamOrigin, lastModelName, ttlLastAt);
+    const thinkingTok = typeof session.stats.thinkingTokens === "number" && Number.isFinite(session.stats.thinkingTokens) && session.stats.thinkingTokens > 0
+        ? Math.round(session.stats.thinkingTokens)
+        : 0;
+    const thinkingOutTok = Math.max(session.stats.outputTokens ?? 0, thinkingTok);
+    const thinkingView = thinkingTok > 0 && thinkingOutTok > 0
+        ? (() => {
+              const ratioPct = Math.round((thinkingTok / thinkingOutTok) * 1000) / 10;
+              return { tokens: thinkingTok, outputTokens: thinkingOutTok, ratioPct, heavy: ratioPct >= 50 };
+          })()
+        : undefined;
+    const contextCompositionView = computeContextComposition(session, sysPrompt);
+
     return {
         ...summaryOf(session, live),
         lastInputTokens: session.stats.lastInputTokens,
@@ -1642,9 +1673,11 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         ...(conflicts.length > 0 ? { conflicts } : {}),
         ...(conflictClient ? { conflictClient } : {}),
         ...(() => {
-            const ca = contextAnalysisView(session.id);
-            return ca ? { contextAnalysis: ca } : {};
+            return contextAnalysisViewVal ? { contextAnalysis: contextAnalysisViewVal } : {};
         })(),
+        ttl: ttlView,
+        ...(thinkingView ? { thinking: thinkingView } : {}),
+        ...(contextCompositionView ? { contextComposition: contextCompositionView } : {}),
         blockDetails: session.state.blocks.map((b) => {
             // Display data: canonicalize to ascending labels so non-monotonic-
             // ref spans don't render reversed in the UI (#2168).
@@ -1674,6 +1707,78 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
             };
         }),
     };
+}
+
+const FILE_READ_TOOL_RE = /^(?:read_file|view_file|view_file_outline|view_code_item|cat|head|tail|file_read)$/i;
+
+function computeContextComposition(
+    session: Session,
+    sysPromptTokens: number,
+): WebSessionDetail["contextComposition"] {
+    const counts: Record<"system" | "user" | "assistant" | "thinking" | "fileRead" | "toolOutput" | "media", number> = {
+        system: sysPromptTokens > 0 ? Math.round(sysPromptTokens) : 0,
+        user: 0,
+        assistant: 0,
+        thinking: 0,
+        fileRead: 0,
+        toolOutput: 0,
+        media: 0,
+    };
+    for (const m of session.lastMessages ?? []) {
+        const textTok = defaultCountTokens(m.text ?? "");
+        const thinkTok = typeof m.thinkingTokens === "number" && Number.isFinite(m.thinkingTokens) && m.thinkingTokens > 0
+            ? Math.round(m.thinkingTokens)
+            : 0;
+        const ct = (m as { contentType?: string }).contentType;
+        const hasMedia =
+            (m as { imagePart?: unknown }).imagePart === true ||
+            (m as { hasMedia?: unknown }).hasMedia === true ||
+            ct === "image" ||
+            hasMediaPayload(m as CoreMessage);
+        if (thinkTok > 0) {
+            counts.thinking += thinkTok;
+        }
+        if (ct === "reasoning") {
+            counts.thinking += textTok;
+        } else if (hasMedia) {
+            counts.media += textTok > 0 ? textTok : 1;
+        } else if (m.role === "system" || (m.role as string) === "developer") {
+            counts.system += textTok;
+        } else if (m.role === "user") {
+            counts.user += textTok;
+        } else if (m.role === "tool" || ct === "tool-result") {
+            if (FILE_READ_TOOL_RE.test(m.toolName ?? "")) counts.fileRead += textTok;
+            else counts.toolOutput += textTok;
+        } else if (m.role === "assistant") {
+            counts.assistant += textTok;
+        }
+    }
+    const totalTokens =
+        counts.system +
+        counts.user +
+        counts.assistant +
+        counts.thinking +
+        counts.fileRead +
+        counts.toolOutput +
+        counts.media;
+    if (totalTokens <= 0) return undefined;
+    const order: Array<"system" | "user" | "assistant" | "thinking" | "fileRead" | "toolOutput" | "media"> = [
+        "system",
+        "user",
+        "assistant",
+        "thinking",
+        "fileRead",
+        "toolOutput",
+        "media",
+    ];
+    const buckets = order
+        .filter((key) => counts[key] > 0)
+        .map((key) => ({
+            key,
+            tokens: counts[key],
+            pct: Math.round((counts[key] / totalTokens) * 1000) / 10,
+        }));
+    return { totalTokens, buckets };
 }
 
 // ---------------------------------------------------------------------------

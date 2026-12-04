@@ -1,4 +1,5 @@
 import type { Session } from "./session.js";
+import { isGemini4Model } from "./cache-ledger.js";
 import { log } from "./logger.js";
 
 /**
@@ -27,7 +28,7 @@ interface CacheWatch {
 const watches = new Map<string, CacheWatch>();
 
 /** Feed one usage sample (per successful upstream turn). */
-export function warnCacheCollapse(session: Session, input: number, cached: number): void {
+export function warnCacheCollapse(session: Session, input: number, cached: number, prevInputOverride?: number): void {
     if (input < MIN_INPUT) return;
     if (watches.size > MAX_TRACKED_SESSIONS) {
         const oldest = watches.keys().next().value;
@@ -44,6 +45,15 @@ export function warnCacheCollapse(session: Session, input: number, cached: numbe
     if (!watch.sawHigh || watch.warned) return;
     if (hit > LOW_HIT) {
         watch.lowRun = 0;
+        return;
+    }
+    const lastModel = typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined;
+    const prevInput = typeof prevInputOverride === "number"
+        ? prevInputOverride
+        : (typeof session.stats?.lastInputTokens === "number" ? session.stats.lastInputTokens : 0);
+    const ledLines = (session.metadata?.cacheLedger as { lines?: Array<{ sdtr?: 1 }> } | undefined)?.lines;
+    const lastLineSdtr = Array.isArray(ledLines) && ledLines.length > 0 && ledLines[ledLines.length - 1]?.sdtr === 1;
+    if (lastLineSdtr || (isGemini4Model(lastModel) && prevInput > 0 && input > prevInput && input - prevInput < 2050)) {
         return;
     }
     watch.lowRun++;
