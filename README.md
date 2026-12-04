@@ -11,7 +11,7 @@
 ### 1. Windows 一键隔离启动与进程治理
 - **隔离环境变量启动**：通过进程级 `CLOUD_CODE_URL=http://127.0.0.1:8787/bili/https://daily-cloudcode-pa.googleapis.com` 启动 Antigravity，不修改系统环境变量；退出后点击原版图标即可无缝切回官方直连。
 - **防 split-brain 与陈旧产物检测**：启动脚本自动检测 Electron 单实例冲突、清理残留代理进程，并在 `dist/index.js` 或 `bili-antigravity.json` 更新后按需安全重启代理。
-- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（最长等待 15 秒，覆盖服务端 10 秒排空窗口，先落盘 `prefix-affinity` 衔接映射再关闭 SQLite）与锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页直接展示存储占用、Antigravity 关键开关实态、模型定价状态以及一键在线备份、存量无损瘦身压缩与安全清理入口。
+- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（默认最长等待 25 秒，覆盖服务端 10 秒排空窗口与首轮活跃连接顺延排空，先落盘 `prefix-affinity`/`safety-monitor`/`ttl-calibration` 再关闭 SQLite）与锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页展示存储占用、Antigravity 关键开关实态、5 小时 `agent_monitoring` 安全监测、模型定价状态以及一键在线备份、存量无损瘦身压缩与安全清理入口，会话详情展示经验 TTL 热度倒计时、思考令牌占比与 7 桶上下文构成拆解。
 
 ### 2. 已集成的上游 Antigravity / `v1internal` 修复
 基于 `ranxianglei/billion-context` 基线 `bc0d6e99` 合入以下关键修复与测试：
@@ -42,6 +42,7 @@
 
 ```text
 .
+├── AGENTS.md                        # 仓库工程红线与按需模块导航
 ├── bili-antigravity.json          # Antigravity 专用代理预设配置
 ├── launch-antigravity.cmd         # 终端入口：启动代理并以代理模式打开 Antigravity
 ├── launch-antigravity-silent.vbs  # 静默弹窗入口（适合放桌面快捷方式）
@@ -49,6 +50,7 @@
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
 ├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
+├── specs/                         # 6 份精简模块规格（不变量、Non-Goals 与核心验证入口）
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
     ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
@@ -135,9 +137,9 @@ cd ..
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors` + `structured` 预览）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`，`idleColdMinutes: 0`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
 - `sessions.gc`：默认开启安全自动清理（`enabled: true`, `maxAgeDays: 7`），仅清理超过 7 天且从未产生压缩块的纯临时会话并增量回收空间，所有已压缩会话永久保留。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设了 Antigravity 通道的常规压缩提醒护栏（`nudgeMinUsage: "35%"`、`nudgeIgnoredBackoff: 2` 及忽略提醒前缀留存保缓存）、压缩触发阈值（`40%` 常规 / `44% → 36%` 无损 Snip / `46%` 硬截断）、价格系数（`priceProfile`）以及 Gemini 4 / Claude 模型窗口参数，可按需调整。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道的常规提醒护栏（`nudgeMinUsage: "35%"`、`nudgeIgnoredBackoff: 2` 及忽略提醒前缀留存保缓存）、触发阈值（`40%` 常规 / `44% → 36%` 无损 Snip / `46%` 硬截断）、`outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、Gemini 4 缓存折扣价格系数（`priceProfile.r: 0.05`）以及 Gemini 4 代号模型（`neon`/`carbon`/`argon`/`helix`/`hydrogen` `262144` 输出窗口）与 Claude 模型参数，可按需调整。
 
 ---
 
@@ -152,11 +154,16 @@ npm run typecheck
 # 运行 kernel 单元测试
 npm --prefix kernel test
 
+# 静态门禁检查（未引用导出、测试导入图、仓库文档/编码/许可卫生）
+npm run check:unused-exports
+npm run check:test-import-graph
+npm run check:repo-hygiene
+
 # 运行 Metrics v2 离线确定性评测（带断言门禁）
 npm run bench -- --assert
 
 # 运行增强模块与 Antigravity / v1internal 核心补丁单测
-node --import ./tests/preload-test-env.mjs --import tsx --test `
+node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test `
   tests/absorb.test.ts `
   tests/routine-nudge-guard.test.ts `
   tests/cache-friendly-nudge-and-hygiene.test.ts `
@@ -166,6 +173,10 @@ node --import ./tests/preload-test-env.mjs --import tsx --test `
   tests/lossless-cache-integrity.test.ts `
   tests/batch-prune-idle-snip.test.ts `
   tests/compress-audit-and-redact.test.ts `
+  tests/audit-round4-regressions.test.ts `
+  tests/sysprompt-nudge-defer-and-abort-rollback.test.ts `
+  tests/agy-dart-enhancements.test.ts `
+  tests/repo-hygiene.test.ts `
   tests/issue6457-v1internal-checkpoint.test.ts `
   tests/issue6842-google-signed-ordinary-text.test.ts `
   tests/issue6963-v1internal-continuation.test.ts `

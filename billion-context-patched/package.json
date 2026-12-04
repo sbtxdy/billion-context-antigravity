@@ -20,6 +20,7 @@
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "check:unused-exports": "node scripts/check-unused-exports.mjs",
     "check:test-import-graph": "node scripts/check-test-import-graph.mjs",
+    "check:repo-hygiene": "node scripts/check-repo-hygiene.mjs",
     "pretest": "node scripts/test-suite-lock.mjs gate && node scripts/ci-pretest-cache.mjs",
     "test": "node scripts/test-suite-lock.mjs run",
     "start": "node dist/index.js",

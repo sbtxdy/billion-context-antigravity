@@ -1,64 +1,32 @@
 # 模块规格：本地存储、会话自愈与监控看板（storage-sessions-dashboard）
 
-- **状态**：现状基准（Baseline）
-- **管辖范围**：`billion-context-patched/src/storage/`、`billion-context-patched/src/store.ts`、`billion-context-patched/src/storage-backup-repair.ts`、`billion-context-patched/src/session*.ts`、`billion-context-patched/src/cache-ledger.ts`、`billion-context-patched/src/server/admin.ts`、`billion-context-patched/src/web/`。
+- **管辖范围**：`billion-context-patched/src/storage/`、`billion-context-patched/src/store.ts`、`billion-context-patched/src/storage-backup-repair.ts`、`billion-context-patched/src/session*.ts`、`billion-context-patched/src/cache-ledger.ts`、`billion-context-patched/src/safety-monitor.ts`、`billion-context-patched/src/ttl-calibration.ts`、`billion-context-patched/src/server/admin.ts`、`billion-context-patched/src/web/`
 
-## 1. 解决什么问题（Problem）
+## 核心职责与不可违反不变量
 
-把长会话状态、压缩块、CCR 原始内容与费用/缓存命中账本安全可靠地持久化到本机 SQLite，在进程异常、版本回退或磁盘损坏时具备检测、隔离与自愈能力；同时提供仅限本机访问的实时网页看板与管理接口，让用户清晰查看省费效果、缓存命中率、实时日志与脱敏后的诊断信息。
+1. **原生 `node:sqlite` 统一存储与无损自愈**：
+   - 固定采用 Node >= 22.13 原生 `node:sqlite`，启动只读打开 `index.db`（`openReadOnly` 配 `PRAGMA busy_timeout = 5000`），`driver.open` 跟踪真实 `isOpen` 状态。
+   - 0 字节常规库与截断库判定 `FAIL`，健康库拒绝被 `repair` 误覆，存在活跃 `index.db.lock` 时拒绝修复；备份恢复遵循“先校验备份 → 原地隔离旧库 → 复制恢复”。
+   - 无备份 `salvageTable` 识别健康空表（零 `skippedTables`）、对 `>2000` 行多点及末行损坏二分无重无漏恢复、遇子表外键缺失降级逐行抢救；列表/概览/详情/树图全读路径对损坏或非对象 JSON 降级为 `NULL` 不崩溃，旧版仅读后升级无损。
+2. **透明压缩、7 天安全 GC、在线备份与非阻塞瘦身**：
+   - `content`（`>=256B` 且收益 `>10%`）透明采用 `sha256+deflate` 存储并兼容旧 `sha256` 行；`blocks.summary_bytes` 采用 `\0BCZ` + `deflateRaw` 透明压缩并保持非空自包含；CCR 实时入库在旧 sidecar 移除后仍可完整读回。
+   - 仅在纯 SQLite 主存储模式下运行 7 天自动 GC（不越权删盘上 `.json` 文件，完整计入 `ccr_entries.orig_hash` 原件去重字节，永久保留含压缩块会话与损坏 `.json` 关联行，同步清孤儿 `retrieve/text/<dir>` 与旧扁平 `.txt`）；从未压缩会话冷加载记 `info` 不误报 `#3573`。
+   - `POST /__bili/storage/backup` 写出后强制以只读连接跑 `PRAGMA quick_check(1)`，失败即删坏包且绝不轮转删旧健康备份；`POST /__bili/storage/compact`（并发/外进程写锁 `409`，非法 `vacuum` `400`）先执行在线一致备份并按上限（默认 `3` 份）旋转旧备份，再按游标与 UTF-8 字节分批异步让出事件循环无损重压历史 `content` 与 `blocks.summary_bytes`、清零引用孤儿、分批清空停写历史表 `eg_debug`（保留空表结构）、按需 `VACUUM`，二次严格幂等并支持停机协作中止（`aborted: true`）；相关存储变更同步刷新 15s 磁盘摘要缓存。
+3. **优雅停机刷盘顺序与单实例消噪**：
+   - 全部停机及异常退出路径须先经 `requestCompactAbortAndWait` 待在途瘦身安全退出，再在 SQLite 保持打开时刷新会话（防重入）、将 `prefix-affinity` / `safety-monitor` / `ttl-calibration` 刷盘至 `kv_store`，最后幂等关库，杜绝 `database is not open`。
+   - `affinity-persist` 记录本进程已知 `(sessionId → depth, tailHash)` 消除单实例同深度伪分叉日志同时保留真跨进程分叉检出；`served-markers` 对同本机 `origin` 且 `isPidAlive === false` 证实死亡的前任抑制伪 `[split-brain]` 告警（跨源及活 PID 仍报）。
+4. **增量缓存账本、断层取证与提醒恢复**：
+   - `cache-ledger` 与内核批处理 100% 闭合，冷启动/纯追加归入新内容桶；`>512KB` 或 `v1internal` 出站载荷按逐条及系统/工具指纹精确定位 `msgIndex` 与偏移，独立归因 `batch-prune` 与 `emergency-truncate`，豁免 Round 2+ 等长替换临时 `acp_loop_*` 帧。
+   - `invariant-judge` 豁免账本可证的 `ingestClean`/`batchPrune`/`absorb`/`[bili][resized]` 改写并修复思考分片 `carrier-drift` 游标，真缺陷保持红灯；`recordNudgeInject` 返回句柄 `NudgeRecoveryHandle`，仅发往上游前入账，干净完成或本请求真实折叠永久保留，未结算且零折叠中止时幂等摘除（首次创建且无剩余时删 `led.recovery` 键）。
+5. **管理面安全、配置热重载对称与强制脱敏**：
+   - `/__bili/*` 拦截 DNS-rebinding、恶意 Host 与未知路径（本地 `404` 绝不转上游）；全部写端点（`POST`/`PUT`/`PATCH`/`DELETE`）叠加拦截 `Sec-Fetch-Site: cross-site|same-site`（`403`）、跨端口/错主机 `Origin`（`403`，兼容 SSH 同端口转发并放行无头 CLI）与浏览器非 `application/json`（`415`）。
+   - 定价 `PUT` 非法返回 `400`、损坏配置 `409` 阻止覆盖；`PUT /__bili/config` 与 `POST /__bili/config/reload` 共用 `applyHotReloadedOptions` 保持 18 项热重载字段对称，使用 `src/config.ts` 的 `RESTART_REQUIRED_CONFIG_KEYS` 唯一真源透出 `lastConfigReloadedAt` 与 `configRestartRequired`。
+   - `redactForPublish` 无论本机 host 掩码是否开启均强制剥离密钥、私网主机与 `$HOME`（覆盖 Windows CJK/正反斜杠/JSON 转义/`file:///`）；`web/diagnostics.ts` 复用 `parseBiliConfig` 解析 JSONC。
+6. **简体中文看板、安全监测与经验 TTL 校准**：
+   - 首页呈现 `/__bili/dashboard-health` 健康卡片（存储、开关、定价、告警、`safetyMonitor`、`#conflicts-banner` 与一键备份/瘦身/清理）；`listObservedSessionModels()` 扫描全量会话发现未定价模型；Quick Config 按 Antigravity 路由优先读写全部 `compress.*` 控件；增删定价保留同页未保存草稿与 `.cfg-dirty-note`；`.qmark` 浮层单次全局委托无泄漏；`session-title` 剥离 `<USER_REQUEST>` 等外层信封并提取子代理/蜂群任务标题（跳过纯 `SessionStart` 钩子）。
+   - `src/safety-monitor.ts` 维护 5h 滚动监测、重模型/5 分钟突发与 `429` 关联；`src/ttl-calibration.ts` 按 `(upstream, modelFamily)` 跨会话积累 `warm`/`cold` 样本在 `(300s, 3600s]` 经验收敛（不重叠回退 `300s`/`600s`，绝不主动发续温包）；详情页展示 `ttl` 倒计时、`thinking` 占比（≥50% 预警）与 7 桶 `contextComposition`。
 
-## 2. 可量化达标标准（Quantifiable Metrics）
-
-- **账本数学闭合率 100%**：增量缓存账本（`cache-ledger`）与内核批处理核账结果完全闭合；冷启动 miss 与纯追加准确归入新内容桶，不被误判为缓存失效。
-- **存储安全与防误操作率 100%**：健康数据库拒绝被 `repair` 误覆盖；存在活跃写进程锁（`index.db.lock`）时拒绝修复操作；单条损坏 `payload_json` 降级为 `NULL` 而不拖垮整个看板会话列表。
-- **管理接口本机防护率 100%**：`/__bili/*` 拦截所有 DNS-rebinding 恶意 Host（含带/不带 `Origin`），未知 `/__bili/` 路径 100% 返回本地 `404` 绝不误转上游。
-- **诊断导出脱敏强制率 100%**：`redactForPublish` 无论本地 host 掩码是否开启，均 100% 剥离密钥、私网主机地址与本机 `$HOME` 用户名路径。
-- **配置保存强校验**：看板修改计费定价时，非法格式 100% 返回 `400` 拒收；底层配置文件已损坏时 100% 返回 `409` 阻止覆盖写入。
-
-## 3. 使用场景（Scenarios）
-
-1. **会话持久保存与跨重启恢复**：代理正常停机或重启后，已压缩块、CCR 内容仓库与会话统计从 SQLite 无缝恢复，无需重新压缩。
-2. **数据库异常检测与备份自愈**：发现截断或损坏的索引库时通过校验告警、隔离旧库并从验证通过的备份恢复或抢救可用记录；兼容旧版本读写后的回退自愈。
-3. **异常会话自愈与垃圾回收**：超龄且从未压缩的小会话按门槛安全清理，畸形状态文件不被误判为空文件误删。
-4. **简体中文监控看板与实时日志检索**：用户访问 `http://127.0.0.1:8787/__bili/` 查看简体中文总览、费用节省、缓存命中曲线、压缩块树、在线调整计费单价，以及带上下文合并的日志检索和一键脱敏诊断导出。
-
-## 4. 验收条件（Acceptance Criteria）
-
-- **AC-1 统一存储与 CCR 实时入库读回**：完整模式下实时 CCR 内容入库后，即使旧 sidecar 文件移除仍能完整提供读取服务。
-  - 校验：`billion-context-patched/tests/storage-ccr.test.ts` → `ccr: full mode ingests the LIVE store and serves it after the sidecar is gone (#2960 ③)`
-- **AC-2 存储健康校验、备份防误覆盖与写锁保护**：截断库被判定为 `FAIL`；健康库拒绝被 `repair` 替换；存在活跃 `index.db.lock` 时拒绝修复。
-  - 校验：`billion-context-patched/tests/storage-backup-repair.test.ts` → `quickCheckVerdict: healthy db passes, truncation is a corrupt FAIL verdict`、`repair refuses to swap a HEALTHY index for a backup (rollback-by-typo guard)`、`repair refuses while another live process holds index.db.lock`
-- **AC-3 损坏载荷容错与旧版回退自愈**：空、截断、非对象字面量（`null`/`[]`/`123`）或损坏 `payload_json`/`stats_json`/`metadata_json` 均不导致看板列表崩溃，开库不盲写并在首次写入时显式暴露损坏；旧版仅读不写时升级后完整无损。
-  - 校验：`billion-context-patched/tests/issue7156-storage-corruption.test.ts` → `#7156 FIX 1: an empty payload_json degrades to NULL instead of killing webSummaryRows`、`#7156 FIX 4 (2026-11-21 per-session rework): open no longer writes — a pre-verdict corruption boots, then surfaces loudly at the first ingest write`；`billion-context-patched/tests/issue7574-storage-rollback-selfheal.test.ts` → `a session the older build only read (never saved) is intact after re-upgrading`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-S4: webSummaryRows tolerates every corrupted payload_json, stats_json, and metadata_json shape without throwing`
-- **AC-4 增量缓存账本闭合与会话垃圾回收安全**：增量账本与批处理一致、冷启动归入新内容桶；GC 同时满足年龄/未压缩/体积三重门槛（完整计入 `ccr_entries.orig_hash` 原件去重字节数），且保留含畸形状态/损坏 `.json` 的磁盘文件及其对应的 SQLite 会话。
-  - 校验：`billion-context-patched/tests/cache-ledger.test.ts` → `incremental ledger closes the same identity as kernel batch`、`cold-start miss lands in the new-content bucket (no baseline, #1891); pure append is new content`；`billion-context-patched/tests/issue4796-gc-batched-sweep.test.ts`、`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-4: SQLite CAS compresses new blobs transparently, reads legacy sha256 rows, and safe GC preserves compressed sessions`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-S2: session GC counts CCR orig_hash bytes and protects SQLite rows backed by corrupt .json files`
-- **AC-5 看板真实脚本执行、空 DOM 容错与热重载同步**：以 `renderPage()` 实际输出的 DOM 与内联脚本在沙箱中真实执行验证 `#/` 概览页与 `#/config` 配置页——直通模式关闭按钮仅在非环境变量来源时显示、取消勾选 `absorb` 保留 `mediaOnly` 等子字段、缺省 DOM 节点不抛错；`PUT /__bili/config` 与 `POST /__bili/config/reload` 即时同步运行态 `opts.debug`。
-  - 校验：`billion-context-patched/tests/web-sessions.test.ts` → `dashboard overview renders cleanly against real renderPage() DOM IDs (no missing-element TypeError)`、`#1535: web UI stays aligned with the model-switch column`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-S3: real dashboard JS execution verifies clear-passthrough visibility, quick-absorb sibling preservation, null-DOM safety, and live opts.debug sync`
-- **AC-6 管理端点安全、计费配置强校验、日志查询与诊断强制脱敏**：拦截 DNS-rebinding、未知 `/__bili/` 本地 404、管理探针返回真实健康态；定价 `PUT` 拒绝非法格式（`400`）且损坏配置阻断写入（`409`）；日志上下文重叠区间自动合并；诊断导出无条件强制脱敏。
-  - 校验：`billion-context-patched/tests/admin-origin.test.ts` → `admin endpoints: DNS-rebinding Host is rejected with and without Origin (#115)`、`unknown /__bili/ path → 404 locally, not forwarded to upstream (#346)`；`billion-context-patched/tests/admin-probe.test.ts` → `integration: absolute-form management probes answer with real health state (#1073)`；`billion-context-patched/tests/billing-web.test.ts` → `#4899 pricing PUT: invalid shapes are rejected loudly (400), never silently dropped`、`#4899 pricing PUT: a broken config file still blocks every structured save (409 guard intact)`；`billion-context-patched/tests/web-logs-query.test.ts` → `ctx: overlapping ranges merge into one contiguous block`；`billion-context-patched/tests/web-storage-diagnostics-redaction.test.ts` → `#4427 redactForPublish composes secret scrub + host mask + home-path strip in one pass`、`#4427 publish redaction holds even when local host-masking is disabled`
-- **AC-7 超 512KB / `v1internal` 断层精确取证、`batch-prune` 归因与自检消噪**：出站载荷超过 `512 KiB` 或携带 `v1internal` 外壳时，断层检测基于发送时逐条消息指纹与系统/工具指纹精确定位 `msgIndex` 与字节偏移，准确区分中段改写、纯尾部追加与回退（不误归因上游侧）；独立 `batch-prune` 提交导致的断层单列归因至 `prov="batch-prune"`（未启用 `batch-prune` 会话保持稀疏不改变既定持久化黄金快照，且旧版带历史提交记录的会话升级首轮不误归因）；`invariant-judge` 对账本可证明的 `ingestClean`/`batchPrune` 改写、`[bili][resized]` 注释与合规尾部注入免误报并修复含思考分片时的 `carrier-drift` 游标，同时对未登记篡改、空载荷抹除及错位插在折叠载体前的元素保持红灯。
-  - 校验：`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-4a: cache-ledger catches >512KB mid-history rewrites with exact msgIndex, proves >512KB tail appends, and attributes batch-prune`、`AC-4b: invariant-judge eliminates false positives while keeping real defects red`、`P0 #2 & P1 #5/#7: deferredProxy retry/drop observability, pre-upgrade batchPrune baseline, and reachesTarget floor`
-- **AC-8 SQLite CAS 透明压缩、纯 SQLite 7 天安全清理与冷加载降噪**：`content` 表新增 `>= 256B` 且压缩收益 `> 10%` 的正文使用 `node:zlib` raw deflate（`algo='sha256+deflate'`），向下透明兼容既有 `algo='sha256'` 行与异常损坏回退；仅在 SQLite 主存储权威模式下执行纯 SQLite 安全清理（`shadow` 模式不越权触碰盘上 `.json` 文件），严格保留所有含压缩块或未超龄会话并增量回收空间，且周期定时器常驻确保看板热开启即生效；从未压缩会话（`compressions=0`）冷加载记 `info` 不误报 `#3573`。
-  - 校验：`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-4: SQLite CAS compresses new blobs transparently, reads legacy sha256 rows, and safe GC preserves compressed sessions`；`billion-context-patched/tests/issue3573-cold-load-diagnostics.test.ts` → `#3573: a never-compressed session (refs>0, blocks=0, compressions=0) logs at info without warning`
-- **AC-9 Antigravity 专属健康卡片、冲突横幅恢复、快捷配置对齐、标题清洗与外围清理**：首页展示 `/__bili/dashboard-health` 健康卡片（存储占用、Antigravity 关键开关实态、定价状态、告警计数及一键在线备份/瘦身压缩/安全清理按钮）并恢复 `#conflicts-banner`；快捷配置面向 `providers["https://daily-cloudcode-pa.googleapis.com"].compress`（含 `sessions.gc` 与防顶层覆盖回弹保护）；会话标题自动剥离 `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`/`<USER_SETTINGS_CHANGE>`、从子代理/蜂群派发消息 `<SYSTEM_MESSAGE>` 内的 `[Message] ... content=...` 提取真实任务标题，同时继续跳过纯 `SessionStart` 系统钩子通知；彻底移除未使用的 `/__bili/packs*`、`/__bili/replicas*`、`chat-pack`、`#/blog`、`#/updates`、`quick-pck`、`quick-wm` 及死横幅/冗余 CSS/未用 i18n 键。
-  - 校验：`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-5 & AC-6: title cleaning, Antigravity UA detection, default upstream, health/maintenance APIs, and removed pack routes`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-1: subagent and swarm dispatch messages inside SYSTEM_MESSAGE derive readable titles while hooks stay skipped`；`billion-context-patched/tests/web-i18n.test.ts`、`billion-context-patched/tests/web-conflict-banner.test.ts`、`billion-context-patched/tests/web-sessions.test.ts`
-- **AC-10 优雅停机端到端刷盘闭环、压缩块内联透明压缩与存量非阻塞安全瘦身**：全部停机及异常退出路径均强制先刷新会话（保持 SQLite 开启，并防 `finishDrain` 重入）、再将 `prefix-affinity` 落盘至 SQLite `kv_store`、最后幂等关闭存储句柄，消除停机 `database is not open` 报错与异常降级落盘；`blocks.summary_bytes` 对 `>= 256B` 且压缩收益 `> 10%` 的内容采用 4 字节 `\0BCZ` 魔数 + `deflateRaw` 透明存储，保持非空自包含（符合 Ruling 7439-2）且向下兼容历史明文与篡改漂移检测；提供 `POST /__bili/storage/compact`（受 loopback 与防 DNS-rebinding Host 保护，非法 `vacuum` 返回 `400`、进程内并发重入或活跃外进程写锁返回 `409`）及看板健康卡片“一键瘦身压缩”按钮，严格先执行在线一致备份（自动按保留上限默认 `3` 份旋转清理过旧备份且永不删新快照，失败即中止；CLI `bili storage backup` 配置 `PRAGMA busy_timeout = 5000` 容忍在役代理短写锁），再按主键游标与 UTF-8 字节长度（`CAST(... AS BLOB)`）分批异步让出事件循环无损重压历史 `content` 与 `blocks.summary_bytes`（逐条字节级回环验真 + 跳过不可压缩行 + 行版本条件）、清零引用孤儿并按需 `VACUUM` 回收磁盘空间，二次执行严格幂等且不删除任何会话、消息或压缩块。
-  - 校验：`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-2: graceful shutdown flushes prefix-affinity into SQLite before closing storage without fallback or error`、`AC-4: inline blocks.summary_bytes compresses transparently, legacy rows compact losslessly after backup, and admin endpoint enforces guards`、`AC-S4: real startServer + POST /__bili/shutdown flushes prefix-affinity into SQLite before closing storage`、`AC-S1: compact rotates backups (keep<=3), yields across multi-batch/incompressible rows, guards concurrent 409, and CLI backup tolerates live open DB`；`billion-context-patched/tests/storage-block-content-join.test.ts`
-- **AC-11 单实例 `prefix-affinity` 同深度写盘消噪与真跨实例分叉保留**：`affinity-persist` 记录本进程最近一次 hydrate 或写盘已知的 `(sessionId → depth, tailHash)`，单进程在相同 `depth` 上连续刷新 `tailHash` 合并写盘时不再误记为跨实例 `#1724` 分叉（统一 SQLite `kv_store` 与旧文件双路径均零误报）；当外部进程独立改写同一 `sessionId` 的同深度 `tailHash` 时仍准确检出分叉、输出 `#1724` 日志并按 `lastSeen` 安全合并。
-  - 校验：`billion-context-patched/tests/cache-friendly-nudge-and-hygiene.test.ts` → `AC-3: prefix-affinity unified and legacy writes suppress single-instance same-depth fork noise while detecting real external-process forks`
-- **AC-12 在线瘦身停机协作、HTTP 备份一致性校验、热重载对称性、看板全量定价与 Quick Config 路由对齐**：① `compactStorage`/`compactStorageAsync` 复用分批零引用清理并支持停机协作中止（`aborted: true, vacuumed: "none"`），优雅停机经 `requestCompactAbortAndWait` 待在途压缩安全退出后再刷盘并关闭 SQLite 句柄。② HTTP `POST /__bili/storage/backup` 写出后强制以只读连接跑 `PRAGMA quick_check(1)`，失败立即删坏快照且绝不轮转删除旧健康备份；`/storage/backup`、全模式 `/storage/gc`、`/storage/compact`、`/storage/restore` 均刷新 15s 磁盘摘要缓存。③ `PUT /__bili/config` 与 `POST /__bili/config/reload` 共用唯一 `applyHotReloadedOptions` 保持 18 项运行态字段与缓存刷新 100% 对称，按完整需重启键集在 `/__bili/health` 与 `/__bili/dashboard-health` 透出 `lastConfigReloadedAt` 与 `configRestartRequired`。④ Quick Config 在存在 Antigravity 路由时对全部 `compress.*` 控件一致按路由优先读写；`/__bili/pricing` 与 `/__bili/dashboard-health` 经 `listObservedSessionModels()` 扫描全部观测会话，不再被 8 条 `recent` 截断遗漏未定价模型。
-  - 校验：`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-H5: compactStorageAsync aborts cleanly on shutdown before VACUUM and sweeps zero-ref rows in batches`、`AC-H5: POST /__bili/storage/backup rejects corrupt backup before pruning older healthy backups and invalidates disk summary cache`、`AC-H5: PUT /__bili/config and POST /__bili/config/reload synchronize identical hot-reloadable ProxyOptions fields and report lastConfigReloadedAt`；`billion-context-patched/tests/billing-web.test.ts` → `AC-H5: /__bili/pricing and /__bili/dashboard-health discover unpriced models beyond the 8 most recent sessions`；`billion-context-patched/tests/antigravity-polish.test.ts` → `AC-H5: dashboard Quick Config reads and writes all compress controls consistently under Antigravity provider override`；`billion-context-patched/tests/web-ptools-position.test.ts`
-
-- **AC-13 纯 SQLite 折叠态防 `path=full` 退化、无备份抢救空表/外键容错、`cache-seam` 临时帧消噪与看板三项修复**：① `prepareGoogle` 将 `ingestClean` 的 `markDirty(session)` 推迟到 `snapshotMessages(session, originalMessages)` 之后，避免 `yieldToEventLoop()` 期间 `writerOffPending` 抢跑刷入上轮短折叠视图导致每轮退回 `path=full`。② 无备份 `bili storage repair`（salvage）通过 `max(rowid)` 结合 `SELECT 1 ... LIMIT 1` 区分健康空表与损坏表（全好表含空表返回 `skippedTables === []` 且退出码 `0`），并在批量写回遇外键缺失时（含 `WITHOUT ROWID` 的 `message_media`）降级为逐行抢救并计入 `rowsLost`，不中止整库抢救。③ `cache-ledger` 在 Round 2+ 结束时保留 `#3023` 客户端入站基线并豁免紧接下轮等长替换临时 `acp_loop_*` 尾帧引发的假 `cache-seam` 告警（真实前置中段改写与系统/工具变化仍 100% 红灯）。④ `RESTART_REQUIRED_CONFIG_KEYS` 收口至 `src/config.ts` 唯一真源，看板 `putCfg` 对 `restartRequired: true` 弹出明确重启提示；`.qmark` 浮层脱离 `bindHandoffActions` 改为全局单次委托绑定（概览页可用且切换会话不泄漏）；定价删除行与 `#card-quick`/`#card-file` 脏状态互不干扰。
-  - 校验：`billion-context-patched/tests/storage-backup-repair.test.ts` → `AC-R2-6: repair (no --from) recognizes empty tables and exits 0 with zero skippedTables when all tables are intact`、`AC-R2-6: repair (no --from) falls back to per-row salvage on child FK failures without aborting`；`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-R2-6: pure SQLite + ingestClean folded session stays on deltaIngests across turns instead of falling back to path=full`、`AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts and dashboard putCfg displays restart toast`；`billion-context-patched/tests/batch-prune-idle-snip.test.ts` → `AC-R2-6 prepareGoogle pure SQLite writerOff + ingestClean keeps delta ingests on folded sessions without premature markDirty before snapshotMessages`；`billion-context-patched/tests/lossless-cache-integrity.test.ts` → `AC-R2-6: R1 acp_retrieve -> R2 parallel real+deferred acp_retrieve -> Turn 2 equal-length 9->9 produces 0 seam suspects, keeps #3023 baseline, and catches real mid-history rewrites`；`billion-context-patched/tests/web-sessions.test.ts` → `AC-R2-6: .qmark tooltip works on overview #/ and does not leak document click listeners across session detail switches`；`billion-context-patched/tests/billing-web.test.ts` → `AC-R2-6: deleting a pricing row in dashboard keeps .cfg-dirty-note visible`
-- **AC-14 `node:sqlite` `isOpen` 连接状态修复、大表多段无备份抢救与 0 字节坏库检出、Windows 变体路径脱敏/JSONC 诊断与定价草稿保留**：① `driver.ts` 的 `open` getter 优先读取 `db.isOpen`（兼容测试布尔 `db.open` 与局部 `closed` 兜底），`compactStorageAsync` 无 `shouldAbort` 遇中途关库时干净返回 `aborted: true` 不抛 `ERR_INVALID_STATE`；坏 `payload_json`/`stats_json`/`metadata_json` 在列表/概览/详情/树图全读路径安全降级。② `salvageTable` 将外层 2000 行分块步进与块内不相交二分栈拆分，在 `>2000` 行多点及末行（`rowid === max`）损坏下零重复插入、零区间遗漏；`quickCheckVerdict` 将 0 字节常规文件直接判为损坏 `FAIL`；`openReadOnly` 配置 `PRAGMA busy_timeout = 5000`。③ `maskPathsForPublish` 对 Windows 盘符根路径覆盖反斜杠、正斜杠、大小写、JSON 转义、`file:///`（含中文百分号编码）与中文用户名且严格幂等；`web/diagnostics.ts` 复用 `parseBiliConfig` 解析 JSONC 配置文件；看板增删定价行前通过 `syncPricingDraftFromDom()` 保留同页其他行未保存输入。
-  - 校验：`billion-context-patched/tests/runtime-polish-and-compact.test.ts` → `AC-R3-S1: node:sqlite driver.open tracks real isOpen state and compactStorageAsync aborts cleanly on close() without shouldAbort`、`AC-R3-S1: corrupt payload_json, stats_json, and metadata_json degrade cleanly across list, overview, detail, and tree read paths`；`billion-context-patched/tests/storage-backup-repair.test.ts` → `AC-R3-S2: salvageTable recovers >2000-row multi-chunk table with chunk-1, mid-chunk, and final-rowid corruption without duplicates or dropped ranges`、`AC-R3-S2: 0-byte index.db fails quick_check as corrupt and repair restores from backup`；`billion-context-patched/tests/publish-json-home-paths.test.ts` → `AC-R3-S3: Windows path redaction covers backslash, forward-slash, lowercase, file:///, JSON-escaped, and CJK usernames idempotently`；`billion-context-patched/tests/web-storage-diagnostics-redaction.test.ts` → `AC-R3-S3: buildDiagnostics parses JSONC config with comments and trailing commas and redacts Windows CJK home paths`；`billion-context-patched/tests/billing-web.test.ts` → `AC-R3-S3: pricing row delete and add preserve unsaved DOM drafts on sibling rows and keep .cfg-dirty-note visible`
-- **AC-15 `compactStorage` 分批清空停写 `eg_debug` 历史行与同端口死前任 `[split-brain]` 消噪**：① `compactStorage` 与 `compactStorageAsync` 探测历史停写表 `eg_debug` 存在性，存在时按有界事务分批按 `rowid` 删除历史诊断行（批间让出事件循环并响应 `shouldAbort`，严格保留空表结构不执行 `DROP TABLE`），返回 `egDebugDeleted` 并将其纳入按需 `VACUUM` 触发条件，表不存在或为空时幂等无报错且 100% 保护正常会话/消息/压缩块。② `served-markers`（`findContestedWriters` 与 `peerStillContests`）对与自身共享同一本机 `origin` 且 `isPidAlive(raw.pid) === false` 证实死亡的前任不再因 30s 文件新鲜度回退误报 `[split-brain]`；不同 `origin` 的 30s 跨实例检测与活 PID 同源检测保持 100% 有效。
-  - 校验：`billion-context-patched/tests/audit-round4-regressions.test.ts` → `AC-R4-4: compactStorage and compactStorageAsync delete discontinued eg_debug rows in batches while keeping table schema & session data intact`、`AC-R4-3: same-origin dead-PID predecessor suppresses false [split-brain] while different-origin dead-PID & live-PID still alert`
-- **AC-16 缓存账本 `recovery` 提醒事件句柄化结算与未结算幂等回滚**：`recordNudgeInject` 返回请求作用域句柄 `NudgeRecoveryHandle`（含 `createdLedger` 与 `foldSeqAtBook`），配合 `settleNudgeInject` 与幂等 `rollbackNudgeInject` 使用；仅在请求实际发往上游前入账，干净完成或本请求已发生真实折叠（`foldSeqCounter > foldSeqAtBook` 或句柄后出现 `"f"` 事件）后永久保留，绝不误删历史轮次或已配对折叠归因；在未结算且零折叠中止时精确摘除本轮新增 `"n"` 事件并脏盘，若 `led.recovery` 为本轮首次创建且剩余均为历史回填主动折叠（`mode === "a"`）则删除 `led.recovery` 键，保持无有效提醒会话的 `metadata_json` 黄金字节快照零漂移、看板与报告零 `0.0%` 幽灵提醒条目。
-  - 校验：`billion-context-patched/tests/sysprompt-nudge-defer-and-abort-rollback.test.ts` → `AC-3 (unit): rollbackNudgeInject removes only its own unsettled event, restores undefined recovery on fresh ledger, stays idempotent, and protects folded or earlier turns`、`AC-4 (e2e)`、`AC-5 (e2e)`；`billion-context-patched/tests/issue6720-nudge-recovery.test.ts`
-
-## 5. 明确不做什么（Non-Goals）
+## 明确不做什么（Non-Goals）
 
 - 不支持 MySQL 等远端数据库后端与 `better-sqlite3`/`sql.js`/`bun:sqlite` 多驱动自举，存储后端固定为 Node >= 22.13 原生 `node:sqlite`（默认纯 SQLite 单轨落盘，同时保留 `loadSync` 对既有历史 `.json` 会话信封的自动导入与显式 `storage.jsonWriter=on`/`shadow` 回退兜底，兼容既有 `index.db` 含旧表结构）。
 - 不保留旧版客户端加密（`BILI_ENCRYPTION_KEY`/`encrypt.ts`）、zstd 信封编解码、采样回读 drift 检测与 `/__bili/replicas*` / `/__bili/snapshot/r3-*` 管理路由。
@@ -69,9 +37,32 @@
 - 不在缺少明确迁移与回退保护的情况下对历史 SQLite 表做破坏性字段删除。
 - 不为偶发大 `handoffReply` 拆建独立 SQLite 表或破坏性修改既有 `sessions` 表结构（优先通过消除 `path=full` 退化解决主要主线程卡顿）。
 
-## 6. 技术约束（Constraints）
+## 核心验证入口
 
-- 数据库修复必须采用“先验证备份 → 原地隔离旧库 → 复制而非移动恢复”的安全模式，且启动阶段遵守只读打开原则，避免启动即写扩大损坏面。
-- `/__bili/*` 路由必须兼容 SSH 端口转发等合法本机端口差异，但严格拒绝非本机恶意 Host 头。
-- Web 看板与 API 改动不得破坏单 store 读写一致性（不得绕过统一存储另建私密状态副本）。
-- 所有涉及日志展示、诊断导出或报错回显的界面字段，在输出前必须经过统一脱敏管道处理。
+- `billion-context-patched/tests/storage-ccr.test.ts`
+- `billion-context-patched/tests/storage-backup-repair.test.ts`
+- `billion-context-patched/tests/issue7156-storage-corruption.test.ts`
+- `billion-context-patched/tests/issue7574-storage-rollback-selfheal.test.ts`
+- `billion-context-patched/tests/runtime-polish-and-compact.test.ts`
+- `billion-context-patched/tests/cache-ledger.test.ts`
+- `billion-context-patched/tests/issue4796-gc-batched-sweep.test.ts`
+- `billion-context-patched/tests/antigravity-polish.test.ts`
+- `billion-context-patched/tests/web-sessions.test.ts`
+- `billion-context-patched/tests/admin-origin.test.ts`
+- `billion-context-patched/tests/admin-probe.test.ts`
+- `billion-context-patched/tests/billing-web.test.ts`
+- `billion-context-patched/tests/web-logs-query.test.ts`
+- `billion-context-patched/tests/web-storage-diagnostics-redaction.test.ts`
+- `billion-context-patched/tests/lossless-cache-integrity.test.ts`
+- `billion-context-patched/tests/issue3573-cold-load-diagnostics.test.ts`
+- `billion-context-patched/tests/web-i18n.test.ts`
+- `billion-context-patched/tests/web-conflict-banner.test.ts`
+- `billion-context-patched/tests/storage-block-content-join.test.ts`
+- `billion-context-patched/tests/web-ptools-position.test.ts`
+- `billion-context-patched/tests/cache-friendly-nudge-and-hygiene.test.ts`
+- `billion-context-patched/tests/batch-prune-idle-snip.test.ts`
+- `billion-context-patched/tests/publish-json-home-paths.test.ts`
+- `billion-context-patched/tests/audit-round4-regressions.test.ts`
+- `billion-context-patched/tests/sysprompt-nudge-defer-and-abort-rollback.test.ts`
+- `billion-context-patched/tests/issue6720-nudge-recovery.test.ts`
+- `billion-context-patched/tests/agy-dart-enhancements.test.ts`
