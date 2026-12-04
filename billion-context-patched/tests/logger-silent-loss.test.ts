@@ -67,7 +67,7 @@ test("#3857: undeliverable file leg warns once and restores the muted stderr fal
     } finally {
         setLogCapture(null);
         cap.restore();
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -90,7 +90,7 @@ test("#3857: onFileLegLive fires exactly once, only after a proven delivery", as
         assert.equal(fires, 1, "does not re-fire per write");
     } finally {
         onFileLegLive(null);
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -113,7 +113,7 @@ test("#3857: onFileLegLive never fires when the leg cannot deliver", async () =>
         onFileLegLive(null);
         setLogCapture(null);
         cap.restore();
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });

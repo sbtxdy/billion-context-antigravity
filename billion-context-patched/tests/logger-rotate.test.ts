@@ -40,7 +40,7 @@ test("log rotation preserves legacy and newly appended records", async () => {
         assert.equal(fs.existsSync(p + ".old"), false, "the legacy name is consumed by migration");
         await closeLogger();
     } finally {
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -61,7 +61,7 @@ test("a synchronous burst retains every record in order across rotations", async
         assert.deepEqual(records, Array.from({ length: 40 }, (_, i) => i));
         assert.equal(gens.at(-1)!.active, true, "active file is always last");
     } finally {
-        closeLogger();
+        await closeLogger();
         configureLogRetention({});
         rmrf(dir);
     }
@@ -80,7 +80,7 @@ test("successive rotations retain distinct payloads without overwriting", async 
         const records = [...retained.matchAll(/ rot-(\d+)-y+/g)].map((match) => Number(match[1]));
         assert.deepEqual(records, Array.from({ length: 12 }, (_, i) => i));
     } finally {
-        closeLogger();
+        await closeLogger();
         configureLogRetention({});
         rmrf(dir);
     }

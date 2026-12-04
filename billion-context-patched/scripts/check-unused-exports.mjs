@@ -8,8 +8,7 @@
 // mentioned in a comment or string counts as used, so false POSITIVES require
 // purely dynamic out-of-corpus dispatch (none exists here); misses are possible
 // for same-named symbols across modules (counting merges them) — safe direction.
-// Entry files are skipped entirely: their exports are external API surface
-// consumed by hosts outside this repo (opencode/pi/dsh/kimi/zcode loaders).
+// Entry files are skipped entirely: their exports are external API surface.
 // Zero dependencies — runs as plain `node`, no install step in CI.
 
 import { execFileSync } from "node:child_process";
@@ -70,11 +69,6 @@ const WAIVERS = new Map([
     // getUpstreamHealthReport() structurally via JSON.stringify); keep the
     // exports so the wire shape stays named at its definition site.
     ["src/upstream-alerts.ts", new Set(["UpstreamHealthEntry", "UpstreamHealthReport"])],
-    // #6003 egress-transform plugin contract: the four match/ctx/result/module
-    // type shapes are referenced only inside src/egress-transforms.ts (callers
-    // consume them through applyEgressTransforms' parameter types); keep the
-    // exports so the user-plugin contract stays named at its definition site.
-    ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
 ]);
 
 const findings = [];

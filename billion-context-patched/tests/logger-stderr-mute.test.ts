@@ -77,7 +77,7 @@ test("muteStderrLeg: file leg live → stderr silent, file still written", async
         assert.ok(content.includes("post-mute"), "file leg must keep writing while muted");
     } finally {
         cap.restore();
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -111,7 +111,7 @@ test("file-leg death un-mutes the stderr fallback (spawned child keeps durable o
     } finally {
         setLogCapture(null);
         cap.restore();
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });

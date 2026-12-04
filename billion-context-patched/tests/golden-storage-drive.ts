@@ -7,9 +7,8 @@
 // the render contract; any drift in what the proxy puts on the wire — or in
 // what the storage layer ends up persisting — turns the golden red.
 //
-// Import graph note: this module is imported by BOTH the test and the
-// regen script (scripts/update-storage-render-goldens.ts) so the two can
-// never disagree about how the corpus is produced.
+// Drive contract note: this module defines driveWire(), which produces the
+// golden corpus compared by tests/golden-storage-render.test.ts.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -704,7 +703,7 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
         // The 1ms-debounced store writer races the same way (recreating
         // sessions/<provider>/ after the final flush).
         try { store?.cancelAll(); } catch { /* no store on early-exit paths */ }
-        void closeLogger();
+        await closeLogger();
         configureLogger("off");
         // Cleanup is best-effort (#3147-B): every assertion has already run by
         // now, so an external lock outlasting the rmrf ladder must not turn a

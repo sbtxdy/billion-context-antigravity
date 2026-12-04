@@ -37,9 +37,7 @@ const ENTRY_FILES = new Set([
 ]);
 
 // Intentionally-unreachable modules a test MAY import without a marker.
-const WHITELIST = new Map([
-    ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
-]);
+const WHITELIST = new Map();
 
 // `--others --exclude-standard` pulls in new, not-yet-staged source and test
 // files too so local runs match CI before `git add` (same discipline as
@@ -137,7 +135,7 @@ if (noted.length > 0) {
 if (violations.length > 0) {
     console.error("\nFAIL: test files importing modules absent from the production import graph:");
     for (const v of violations) console.error(`  ${v}`);
-    console.error("\nFix: dual-run the pinned behavior against the LIVE implementation (pattern: tests/issue2944-neutral-skeleton.test.ts),");
+    console.error("\nFix: dual-run the pinned behavior against the LIVE implementation,");
     console.error("or label the characterization pin with a comment line:  // retired-module pin: <module-basename>");
     process.exit(1);
 }

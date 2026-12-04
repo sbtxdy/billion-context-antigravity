@@ -80,8 +80,8 @@ export function isAlive(pid) {
     }
 }
 
-/** BILI_TEST_FORCE=1 (or true/yes) bypasses the lock entirely — documented in
- *  reference/env-vars.md as a per-process test-infra escape hatch. */
+/** BILI_TEST_FORCE=1 (or true/yes) bypasses the lock entirely as a
+ *  per-process test-infra escape hatch. */
 export function forceEnabled(env = process.env) {
     const v = String(env.BILI_TEST_FORCE ?? "").trim().toLowerCase();
     return v !== "" && v !== "0" && v !== "false" && v !== "no";
@@ -97,10 +97,9 @@ export function forceEnabled(env = process.env) {
  * of which time ever resolves on its own (the permanent-wedge bug).
  *
  * 30 min = ~1.5x headroom over the slowest legitimate single holder measured:
- * the whole `npm test` suite on one machine, whose worst historical CI leg
- * (windows, pre-shard) ran ~1225s ≈ 20.4 min (#3143 measurement); sharded CI
- * legs and the kernel/pi-subagents suites (outside this lock) finish far
- * under it. A genuinely longer local run that gets reclaimed must simply be
+ * the whole `npm test` suite on one machine, whose worst historical run
+ * (windows) ran ~1225s ≈ 20.4 min (#3143 measurement); the kernel suite
+ * (outside this lock) finishes far under it. A genuinely longer local run that gets reclaimed must simply be
  * rerun — the steal warns loudly. BILI_TEST_FORCE=1 bypasses when needed.
  */
 export const STALE_LOCK_MS = 30 * 60 * 1000;
@@ -220,12 +219,21 @@ export function releaseLockSync(lockPath, myPid) {
     }
 }
 
-/** Enumerate top-level tests/*.test.ts — same set the old shell glob matched. */
+// Enumerate tests/**/*.test.ts recursively — catches nested suites too.
 export function listTestFiles(root = ROOT) {
-    return readdirSync(path.join(root, "tests"))
-        .filter((f) => f.endsWith(".test.ts"))
-        .sort()
-        .map((f) => `tests/${f}`);
+    const out = [];
+    const walk = (absDir, relPrefix) => {
+        for (const ent of readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            const rel = `${relPrefix}/${ent.name}`;
+            if (ent.isDirectory()) {
+                walk(path.join(absDir, ent.name), rel);
+            } else if (ent.isFile() && ent.name.endsWith(".test.ts")) {
+                out.push(rel);
+            }
+        }
+    };
+    walk(path.join(root, "tests"), "tests");
+    return out;
 }
 
 /** The exact invocation the `test` script runs (exported: the regression test
@@ -263,9 +271,8 @@ export function resolveProductionSessionsDir(env = process.env) {
     return path.join(xdg, "billion-context", "sessions");
 }
 
-/** Escape hatch: BILI_TEST_LEAK_GUARD=0/false/no/off disables the guard
- *  (documented in reference/env-vars.md next to BILI_TEST_FORCE). A live bili
- *  instance starting a brand-new session during a long local run is the
+/** Escape hatch: BILI_TEST_LEAK_GUARD=0/false/no/off disables the guard. A
+ *  live bili instance starting a brand-new session during a long local run is the
  *  expected false-positive that motivates it. */
 export function leakGuardEnabled(env = process.env) {
     const v = String(env.BILI_TEST_LEAK_GUARD ?? "").trim().toLowerCase();

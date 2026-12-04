@@ -13,18 +13,12 @@ billion-context-patched/kernel/node_modules/
 billion-context-patched/dist/
 billion-context-patched/kernel/dist/
 
-# Local env, scratch, and test state
+# Local env and scratch
 .env
 .env.*
 *.tgz
-.bili-coop-build-stamp
 tmp/
 .tmp/
-.esbuild-tmp/
-plugin-lanes/
-billion-context-patched/tests/.pp-stamp-state-*/
-billion-context-patched/tests/.billing-state-*/
-billion-context-patched/tests/.billing-web-state-*/
 
 # OS & editor files
 .DS_Store

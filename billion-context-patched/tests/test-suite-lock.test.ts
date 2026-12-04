@@ -190,10 +190,24 @@ test("releaseLock only unlinks when we still own it", async () => {
     }
 });
 
-test("listTestFiles matches the old shell glob (top-level tests/*.test.ts)", () => {
+test("listTestFiles discovers tests/**/*.test.ts recursively", () => {
     const files = lck.listTestFiles();
     assert.ok(files.length > 100, `expected many suites, got ${files.length}`);
     for (const f of files) assert.match(f, /^tests\/.+\.test\.ts$/);
+
+    const dir = freshCacheDir();
+    try {
+        const nested = join(dir, "tests", "nested", "deep.test.ts");
+        const helper = join(dir, "tests", "nested", "helper.ts");
+        const top = join(dir, "tests", "a.test.ts");
+        mkdirSync(dirname(nested), { recursive: true });
+        writeFileSync(top, "");
+        writeFileSync(nested, "");
+        writeFileSync(helper, "");
+        assert.deepEqual(lck.listTestFiles(dir), ["tests/a.test.ts", "tests/nested/deep.test.ts"]);
+    } finally {
+        rmrf(dir);
+    }
 });
 
 test("blockedMessage names pid + age + command + override + orphan hint", () => {

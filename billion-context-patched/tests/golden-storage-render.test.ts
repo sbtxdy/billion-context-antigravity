@@ -4,9 +4,9 @@
 // fixed scripted conversation with one fold and one mid-history edit, on all
 // four wires.
 //
-// Any drift turns these red. Regeneration (node --import tsx
-// scripts/update-storage-render-goldens.ts) is only valid with justification
-// in the PR body — during the storage refactor the EXPECTED workflow is:
+// Any drift turns these red. Regeneration of tests/golden/storage-render/google.json
+// from driveWire() is only valid with justification in the PR body — during the
+// storage refactor the EXPECTED workflow is:
 // Phase 1 dual-write changes must keep these GREEN (render + persisted-state
 // digests unchanged); only a deliberate render contract change may regen.
 
@@ -36,7 +36,7 @@ process.env.BILI_MESSAGE_TIMESTAMPS = "0";
 const GOLDEN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden", "storage-render");
 
 test("storage-render goldens: no orphaned snapshot files", () => {
-    if (!fs.existsSync(GOLDEN_DIR)) return; // not yet generated
+    assert.ok(fs.existsSync(GOLDEN_DIR), `golden directory missing: ${GOLDEN_DIR}`);
     const onDisk = fs.readdirSync(GOLDEN_DIR).filter((f) => f.endsWith(".json")).sort();
     const tracked = WIRES.map((w) => `${w}.json`).sort();
     assert.deepEqual(onDisk, tracked, "tests/golden/storage-render must contain exactly the tracked goldens (stale files are a drift vector)");
@@ -47,7 +47,7 @@ for (const wire of WIRES) {
         const record = await driveWire(wire);
         const file = path.join(GOLDEN_DIR, `${wire}.json`);
         if (!fs.existsSync(file)) {
-            assert.fail(`golden missing: ${file} — run \`node --import tsx scripts/update-storage-render-goldens.ts\` and commit the result`);
+            assert.fail(`golden missing: ${file} — regenerate from driveWire("${wire}") and commit the result`);
         }
         const expected = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
         const actual = JSON.stringify(record, null, 1) + "\n";
@@ -64,7 +64,7 @@ for (const wire of WIRES) {
                 : "";
             assert.fail(
                 `${wire} render/state drifted. foldAt ${record.foldAt} (golden ${exp.foldAt}), editedAt ${record.editedAt} (golden ${exp.editedAt}), stateDigest ${record.stateDigest.slice(0, 16)} (golden ${exp.stateDigest.slice(0, 16)}).${secs}${keys} ` +
-                `If intentional: run \`node --import tsx scripts/update-storage-render-goldens.ts\`, review the diff, justify in the PR body.`,
+                `If intentional: compare driveWire("${wire}") output, update tests/golden/storage-render/${wire}.json, and justify the render change.`,
             );
         }
         // Structural sanity on top of the byte pin (cheap, keeps a regen honest).

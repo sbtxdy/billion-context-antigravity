@@ -45,10 +45,7 @@
   },
   "files": [
     "dist",
-    "README.md",
-    "LICENSE",
-    "DESIGN.md",
-    "PROVENANCE.md"
+    "LICENSE"
   ],
   "sideEffects": false,
   "scripts": {

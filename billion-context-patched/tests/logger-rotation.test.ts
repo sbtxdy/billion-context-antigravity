@@ -62,7 +62,7 @@ test("external rename: subsequent lines land in the new file, the renamed-away f
         assert.ok(!content.includes("before-1"), "pre-rename lines must not leak into the new file");
         assert.equal(fs.statSync(moved).size, movedSize, "the renamed-away file must not grow");
     } finally {
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -94,7 +94,7 @@ test("reopen failure: degrades to stderr-only with one [warn], no crash", async 
         assert.ok(!fs.existsSync(file), "degraded logging must not resurrect the file");
     } finally {
         setLogCapture(null);
-        closeLogger();
+        await closeLogger();
         rmrf(dir);
     }
 });
@@ -115,7 +115,7 @@ test("direct forensic appends are sealed before the next logger line", async () 
         assert.match(sealed, /external forensic line/);
         assert.match(fs.readFileSync(file, "utf8"), /after-external-append/);
     } finally {
-        closeLogger();
+        await closeLogger();
         configureLogRetention(defaultLogRetentionPolicy());
         rmrf(dir);
     }
@@ -133,7 +133,7 @@ test("retention status reports current active bytes, not an open-time snapshot",
         assert.equal(coverage?.activeBytes, fs.statSync(file).size);
         assert.match(coverage?.message ?? "", /active log alone/);
     } finally {
-        closeLogger();
+        await closeLogger();
         configureLogRetention(defaultLogRetentionPolicy());
         rmrf(dir);
     }
@@ -218,7 +218,7 @@ test("internal 10MB rotation: post-rotation line lands in the fresh file", async
         assert.equal(gens.length, 1, "the oversized file was sealed into exactly one generation");
         assert.ok(gens[0]!.sizeBytes >= 11 * 1024 * 1024, "the sealed generation holds the rotated oversized file");
     } finally {
-        closeLogger();
+        await closeLogger();
         Object.defineProperty(process, "stderr", { value: origStderr, configurable: true });
         await new Promise<void>((resolve) => {
             try {

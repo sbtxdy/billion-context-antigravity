@@ -41,7 +41,7 @@ test("logger: no session tag outside a bound flow", async () => {
         assert.ok(l, `baseline line missing: ${JSON.stringify(lines)}`);
         assert.match(l!, /^\S+ \[info\] \[v=[^\]]+\] untagged-baseline$/);
         assert.ok(l!.includes(`[v=${VERSION}]`), `expected exact stamp [v=${VERSION}]: ${l}`);
-    } finally { closeLogger(); }
+    } finally { await closeLogger(); }
 });
 
 test("logger: enterSessionContext tags sync, microtask and timer descendants", async () => {
@@ -62,7 +62,7 @@ test("logger: enterSessionContext tags sync, microtask and timer descendants", a
             assert.ok(l, `missing line ${tag}: ${JSON.stringify(lines)}`);
             assert.match(l!, /^\S+ \[info\] \[sess=127\.0\.0\.1_deadbeefcafe0001\] \[v=[^\]]+\] .*$/);
         }
-    } finally { closeLogger(); }
+    } finally { await closeLogger(); }
 });
 
 test("logger: multi-line payloads are prefixed per physical line", async () => {
@@ -78,7 +78,7 @@ test("logger: multi-line payloads are prefixed per physical line", async () => {
         for (const f of frames) {
             assert.match(f, /^\S+ \[warn\] \[sess=sess-multi\] \[v=[^\]]+\] frame-(one|two|three)$/);
         }
-    } finally { closeLogger(); }
+    } finally { await closeLogger(); }
 });
 
 test("logger: tags are sanitized (whitespace/brackets/control chars, length cap)", async () => {
@@ -101,5 +101,5 @@ test("logger: tags are sanitized (whitespace/brackets/control chars, length cap)
         const m = /\[sess=(A+)\]/.exec(l!);
         assert.ok(m, l);
         assert.ok(m![1].length > 0 && m![1].length <= 160);
-    } finally { closeLogger(); }
+    } finally { await closeLogger(); }
 });

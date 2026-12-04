@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 // #4360 lever 1: content-hash cache for the pretest dist builds.
 //
-// Every CI test leg used to fully rebuild kernel/ and pi-subagents/ dist
-// (~5-6.5 min on Windows each leg) inside `npm run pretest` before a single
-// test ran — yet those dists are a PURE FUNCTION of the source tree, the
-// build config (tsup/tsc), the manifests that carry the build script chains
-// (+ CURRENT_VERSION, inlined by pi-subagents' tsup), and the lockfiles that
-// pin the toolchain (tsup/esbuild/typescript). This script makes that
+// Every test run used to unconditionally rebuild kernel/ dist inside
+// `npm run pretest` before a single test ran — yet that dist is a PURE FUNCTION
+// of the source tree, the build config (tsup/tsc), the package manifests, and
+// the lockfiles that pin the toolchain (tsup/esbuild/typescript). This script makes that
 // function explicit: after a REAL build it stamps each dist with a marker
 // holding the sha256 of its inputs; on later runs the marker is verified
 // BYTE-EXACTLY against the live source hash and the rebuild is skipped only
@@ -32,10 +30,10 @@
 // agree again (#4599 sentinel: without this, every cache-hit leg reds the
 // storage-render golden chat wire ~4ms into the drive).
 //
-// Parity note: pretest previously ran `npm --prefix kernel run build && npm
-// --prefix pi-subagents run build`; this script runs exactly those commands
-// on a miss (same resolution, same clean semantics — kernel's build wipes
-// dist, so the marker is written only after a fully successful build).
+// Parity note: pretest previously ran `npm --prefix kernel run build`; this
+// script runs that exact command on a miss (same resolution, same clean
+// semantics — kernel's build wipes dist, so the marker is written only after
+// a fully successful build).
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -46,28 +44,26 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 
 /** Marker file written inside each dist; gitignored together with dist/. */
-export const MARKER_NAME = ".pretest-cache-marker";
+const MARKER_NAME = ".pretest-cache-marker";
 
 /** Seed: bump when the hash recipe itself changes so old markers invalidate. */
 const HASH_SEED_PREFIX = "bili-pretest-cache-v1";
 
 /**
- * Shared inputs hashed relative to the repo root for BOTH components: the
- * root lockfile pins the toolchain versions (tsup/esbuild/typescript) that
- * the `file:` devDependencies resolve through, so a toolchain bump
- * invalidates both caches even though no component source changed.
+ * Shared inputs hashed relative to the repo root: the root lockfile pins the
+ * toolchain versions (tsup/esbuild/typescript) that `file:` devDependencies
+ * resolve through, so a toolchain bump invalidates the cache even when no
+ * component source changed.
  */
 const ROOT_INPUTS = ["package-lock.json"];
 
 /**
- * The two pretest components and the exact input set that determines their
+ * The pretest component(s) and the exact input set that determines their
  * dist bytes. `inputs` are relative to the component dir; each entry is a
  * file (hashed by content) or a directory (walked recursively, hashed by
- * relative path + content). Keep this table in sync with the hashFiles()
- * patterns in .github/workflows/ci.yml — the workflow README-comment there
- * points back here.
+ * relative path + content).
  */
-export const COMPONENTS = [
+const COMPONENTS = [
     {
         name: "kernel",
         dir: "kernel",
@@ -104,7 +100,7 @@ function hashDir(h, absDir, relDir) {
  * must never satisfy the marker check — same never-trust rule as everything
  * else here. Pure: no writes, no builds.
  */
-export function hashComponent(root, comp, platform = process.platform) {
+function hashComponent(root, comp, platform = process.platform) {
     const h = createHash("sha256");
     h.update(`${HASH_SEED_PREFIX} platform=${platform}\0`);
     const rels = [...ROOT_INPUTS, ...comp.inputs.map((i) => `${comp.dir}/${i}`)].sort();
@@ -120,7 +116,7 @@ export function hashComponent(root, comp, platform = process.platform) {
 }
 
 /** Marker freshness: byte-exact hash comparison. Absent/corrupt marker = MISS. */
-export function markerIsFresh(distDir, hash) {
+function markerIsFresh(distDir, hash) {
     try {
         return readFileSync(join(distDir, MARKER_NAME), "utf-8").trim() === hash;
     } catch {
@@ -153,7 +149,7 @@ function restampMtimes(distDir) {
  * (the CLI passes defaults); build failures propagate so the CLI exits 1 —
  * non-zero exit means a REAL build failure, never a cache decision.
  */
-export function runPretestCache(opts = {}) {
+function runPretestCache(opts = {}) {
     const root = opts.root ?? ROOT;
     const components = opts.components ?? COMPONENTS;
     const log = opts.log ?? ((line) => console.log(line));
@@ -183,8 +179,7 @@ export function runPretestCache(opts = {}) {
 function defaultBuild(comp, root) {
     // Same invocation pretest used verbatim (`npm --prefix <dir> run build`).
     // On Windows npm is a .cmd batch file CreateProcess cannot exec directly
-    // (EINVAL) — same shell:true dance as scripts/run-ci-tests.mjs; args are
-    // fixed literals, so there is no quoting surface.
+    // (EINVAL); args are fixed literals, so there is no quoting surface.
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
     execFileSync(npmCmd, ["--prefix", comp.dir, "run", "build"], {
         cwd: root,
