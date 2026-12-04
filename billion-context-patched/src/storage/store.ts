@@ -506,6 +506,8 @@ export interface StorageCompactResult {
     blocksCompressed: number;
     blocksSavedBytes: number;
     zeroRefDeleted: number;
+    /** Rows reclaimed from legacy discontinued `eg_debug` diagnostic table (table schema retained). */
+    egDebugDeleted?: number;
     vacuumed: "full" | "incremental" | "none";
     aborted?: boolean;
     bytesBefore: number;
@@ -3378,6 +3380,49 @@ export class UnifiedStore {
         return deleted;
     }
 
+    private hasEgDebugTable(): boolean {
+        try {
+            const row = this.db
+                .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'eg_debug'")
+                .get() as { present?: number } | undefined;
+            return row?.present === 1;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Reclaims rows from the discontinued legacy `eg_debug` debug table in
+     *  bounded transactions while keeping the table schema intact. */
+    private collectEgDebugBatch(batchSize: number): { done: boolean; deleted: number } {
+        const limit = Math.max(100, Math.min(2000, batchSize * 5));
+        let deleted = 0;
+        try {
+            this.db.transaction(() => {
+                const res = this.db
+                    .prepare("DELETE FROM eg_debug WHERE rowid IN (SELECT rowid FROM eg_debug LIMIT ?)")
+                    .run(limit);
+                deleted = Number(res.changes) || 0;
+            });
+        } catch {
+            return { done: true, deleted: 0 };
+        }
+        try {
+            this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+        } catch { /* best-effort */ }
+        return { done: deleted < limit, deleted };
+    }
+
+    private sweepEgDebugBatchedSync(batchSize: number): number {
+        if (!this.hasEgDebugTable()) return 0;
+        let deleted = 0;
+        for (;;) {
+            const step = this.collectEgDebugBatch(batchSize);
+            deleted += step.deleted;
+            if (step.done) break;
+        }
+        return deleted;
+    }
+
     private finalizeCompactStorage(
         requestedVacuum: "full" | "incremental" | "none",
         contentCompressed: number,
@@ -3385,6 +3430,7 @@ export class UnifiedStore {
         blocksCompressed: number,
         blocksSavedBytes: number,
         zeroRefDeleted: number,
+        egDebugDeleted: number,
         bytesBefore: number,
         startedAt: number,
         aborted = false,
@@ -3397,7 +3443,7 @@ export class UnifiedStore {
                 const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
                 freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
             } catch { /* ignore */ }
-            if (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || freelistCount >= 256) {
+            if (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || egDebugDeleted > 0 || freelistCount >= 256) {
                 this.vacuum(requestedVacuum);
                 vacuumed = requestedVacuum;
             }
@@ -3410,6 +3456,7 @@ export class UnifiedStore {
             blocksCompressed,
             blocksSavedBytes,
             zeroRefDeleted,
+            egDebugDeleted,
             vacuumed,
             ...(aborted ? { aborted: true } : {}),
             bytesBefore,
@@ -3479,7 +3526,8 @@ export class UnifiedStore {
         }
 
         const zeroRefDeleted = this.sweepZeroRefBatchedSync(batchSize);
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, false);
+        const egDebugDeleted = this.sweepEgDebugBatchedSync(batchSize);
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, false);
     }
 
     /** Event-loop-cooperative async variant of compactStorage for online HTTP
@@ -3506,9 +3554,10 @@ export class UnifiedStore {
         let blocksCompressed = 0;
         let blocksSavedBytes = 0;
         let zeroRefDeleted = 0;
+        let egDebugDeleted = 0;
 
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
         }
 
         const selectContent = this.db.prepare(
@@ -3522,7 +3571,7 @@ export class UnifiedStore {
         let contentCursor = "";
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
             }
             const step = this.compactContentBatch(selectContent, updateContent, contentCursor, batchSize);
             if (step.done) break;
@@ -3533,7 +3582,7 @@ export class UnifiedStore {
         }
 
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
         }
 
         const selectBlocks = this.db.prepare(
@@ -3550,7 +3599,7 @@ export class UnifiedStore {
         let blkIdCursor = "";
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
             }
             const step = this.compactBlocksBatch(selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
             if (step.done) break;
@@ -3564,7 +3613,7 @@ export class UnifiedStore {
         let zeroCursor: string | null = null;
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
             }
             const step = this.collectZeroRefContentBatch(batchSize, zeroCursor);
             zeroRefDeleted += step.deleted;
@@ -3573,11 +3622,23 @@ export class UnifiedStore {
             await yieldLoop();
         }
 
+        if (this.hasEgDebugTable()) {
+            while (true) {
+                if (isAborted()) {
+                    return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+                }
+                const step = this.collectEgDebugBatch(batchSize);
+                egDebugDeleted += step.deleted;
+                if (step.done) break;
+                await yieldLoop();
+            }
+        }
+
         await yieldLoop();
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
         }
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, bytesBefore, startedAt, false);
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, false);
     }
 
     /** Freezes one session record as a checkpoint row + CAS blob. The row

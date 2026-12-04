@@ -414,6 +414,10 @@ function normalizeExtractedPath(raw: string): string | null {
     const withoutLine = raw.replace(/:\d+(?:-\d+)?$/, "");
     // Normalize separators and strip leading ./ or drive prefix for matching
     let norm = withoutLine.replace(/\\/g, "/").replace(/^\.\//, "");
+    // Reject relative parent-traversal import specifiers (e.g. `../paths.mjs`,
+    // `../../src/config.ts`) — they are code imports, not concrete repo paths,
+    // and their leading `.` sorts ahead of real paths in lexicographic tie-breaks.
+    if (norm.startsWith("../") || norm.includes("/../")) return null;
     const fullLower = norm.toLowerCase();
     if (
         fullLower.includes("node_modules/") ||
@@ -518,6 +522,7 @@ function sanitizeTextForPathScan(text: string): string {
 
 function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
     const counts = new Map<string, number>();
+    const lastSeenIdx = new Map<string, number>();
     let scanned = 0;
     // Cap per-message scan budget on long histories so every turn from start to end
     // gets scanned even on 100+ message conversations without starving later edits.
@@ -525,7 +530,8 @@ function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
         ? Math.max(512, Math.min(24_576, Math.floor(MAX_AUDIT_SCAN_CHARS / messages.length)))
         : MAX_AUDIT_SCAN_CHARS;
 
-    for (const m of messages) {
+    for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+        const m = messages[msgIdx]!;
         if (scanned >= MAX_AUDIT_SCAN_CHARS) break;
         const text = typeof m.text === "string" ? m.text : "";
         if (text.length === 0) continue;
@@ -548,11 +554,15 @@ function extractTopSourcePaths(messages: readonly CoreMessage[]): string[] {
             if (!norm || seenInMessage.has(norm)) continue;
             seenInMessage.add(norm);
             counts.set(norm, (counts.get(norm) ?? 0) + weight);
+            lastSeenIdx.set(norm, msgIdx);
         }
     }
 
     const sorted = [...counts.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+        .sort((a, b) =>
+            b[1] - a[1]
+            || (lastSeenIdx.get(b[0]) ?? -1) - (lastSeenIdx.get(a[0]) ?? -1)
+            || a[0].localeCompare(b[0]));
     if (sorted.length === 0) return [];
     const topScore = sorted[0]![1];
     // When core files dominate a multi-turn slice, drop low-frequency directory-listing

@@ -1,7 +1,7 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
 import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges } from "acp-kernel";
-import { recordNudgeInject } from "../cache-ledger.js";
+import { noteEmergencyTruncateCommit, recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
@@ -307,8 +307,63 @@ export async function prepareGoogle(
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
         const absorbViewMode = pluginMode ? "drop-pair" : "inline-summary";
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session), absorbViewMode });
+        // When lossless emergency-snip is armed (batchPrune + snipEnabled + CCR),
+        // defer NEW lossy emergency-truncate until after applyBatchPrunePass so
+        // lossless CCR archiving rescues high-water turns before destructive clipping.
+        const deferTruncateToPostSnip =
+            !isTitleGen &&
+            resolvedCfg.batchPrune?.enabled === true &&
+            resolvedCfg.batchPrune.snipEnabled === true &&
+            ccrEnabled(session);
+        const prevCcrRawIds = deferTruncateToPostSnip
+            ? new Set<string>(Object.values(contentStoreOf(session)?.byRef ?? {}).map((e) => e.rawId))
+            : null;
+        const truncateTokenCountForProcessTurn = ((): number | undefined => {
+            if (deferTruncateToPostSnip || tokenCountSource === "usage" || postRebuildAnchor === true) {
+                return undefined;
+            }
+            const textOverhead = estimateCoreMessages(renderMsgs) + estimateWireOverhead("google", parsed);
+            const kFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
+            const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
+            return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
+        })();
+        const turn = core.processTurn({
+            messages: renderMsgs,
+            state: session.state,
+            config: loopConfig,
+            tokenCount,
+            tokenCountSource,
+            renderTags: renderStrategy,
+            contentStore: contentStoreOf(session),
+            absorbViewMode,
+            ...(deferTruncateToPostSnip ? { deferNewEmergencyTruncate: true } : {}),
+            ...(truncateTokenCountForProcessTurn !== undefined ? { truncateTokenCount: truncateTokenCountForProcessTurn } : {}),
+        });
         session.state = turn.state;
+        // Conservative lower-bound tokens saved by PRIOR-TURN tool outputs newly
+        // archived into CCR on THIS turn. Restrict to `knownRefsBefore.has(tm.id)`
+        // so newly arrived messages on this turn (absent from the prior usage
+        // report) are never subtracted from the prior-turn usage baseline.
+        let ccrNewSavedTokens = 0;
+        if (prevCcrRawIds && turn.contentStore) {
+            const rawById = new Map<string, string>();
+            for (const rm of renderMsgs) {
+                if (typeof rm.text === "string" && !isStoredPlaceholderText(rm.text)) {
+                    rawById.set(rm.id, rm.text);
+                }
+            }
+            for (const tm of turn.messages) {
+                if (!knownRefsBefore.has(tm.id) || prevCcrRawIds.has(tm.id)) continue;
+                if (typeof tm.text !== "string" || !isStoredPlaceholderText(tm.text)) continue;
+                const origText = rawById.get(tm.id);
+                if (!origText || origText.length <= tm.text.length) continue;
+                ccrNewSavedTokens += Math.max(0, Math.floor((origText.length - tm.text.length) / 4));
+            }
+        }
+        if (!deferTruncateToPostSnip && (turn.truncatedCount ?? 0) > 0) {
+            noteEmergencyTruncateCommit(session, turn.truncatedCount!);
+            markDirty(session);
+        }
         if (preTurnRewriteHandled) gcRedundantRefFloor(session);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -511,6 +566,9 @@ export async function prepareGoogle(
                     currentTokensReflectsReplay: false,
                 };
             })();
+            const snipCurrentTokens = snipSizing.currentTokensReflectsReplay
+                ? Math.max(0, snipSizing.currentTokens - ccrNewSavedTokens)
+                : snipSizing.currentTokens;
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
@@ -536,7 +594,7 @@ export async function prepareGoogle(
                     }
                     : undefined,
                 modelContextLimit: config.modelContextLimit,
-                currentTokens: snipSizing.currentTokens,
+                currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
@@ -556,6 +614,31 @@ export async function prepareGoogle(
                 log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}), replayed ${bpRes.replayedCount}`);
             } else if (bpRes.pendingCount > 0) {
                 log("debug", `[${sessionId}] [batch-prune] deferred ${bpRes.pendingCount} candidate(s) (~${bpRes.pendingSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
+            }
+            if (deferTruncateToPostSnip) {
+                const postSnipTokens = Math.max(
+                    0,
+                    snipCurrentTokens
+                        - (snipSizing.currentTokensReflectsReplay ? 0 : bpRes.replayedSavingsTokens)
+                        - bpRes.committedSavingsTokens,
+                );
+                const prevTruncState = session.state;
+                const defTrunc = core.applyDeferredEmergencyTruncate({
+                    messages: egressMessages,
+                    state: session.state,
+                    config: loopConfig,
+                    tokenCount: postSnipTokens,
+                    nudge: turn.nudge,
+                });
+                egressMessages = defTrunc.messages as BiliMessage[];
+                session.state = defTrunc.state;
+                if (defTrunc.truncatedCount > 0) {
+                    noteEmergencyTruncateCommit(session, defTrunc.truncatedCount);
+                    markDirty(session);
+                    log("info", `[${sessionId}] [emergency-truncate] post-snip fallback clipped ${defTrunc.truncatedCount} message(s) (~${defTrunc.savedTokens} tok saved; postSnip=${postSnipTokens}/${loopConfig.modelContextLimit})`);
+                } else if (defTrunc.state !== prevTruncState) {
+                    markDirty(session);
+                }
             }
         } else if (!isTitleGen && hasPendingFoldPrune) {
             session.stats.pendingFoldPrune = false;

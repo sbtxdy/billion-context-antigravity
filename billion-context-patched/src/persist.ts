@@ -2373,7 +2373,7 @@ export class SessionStore {
                 if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
                 this.log(
                     "info",
-                    `[persist] unified compact ${result.aborted ? "aborted for shutdown" : "complete"}: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+                    `[persist] unified compact ${result.aborted ? "aborted for shutdown" : "complete"}: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted}${result.egDebugDeleted ? ` egDebug=${result.egDebugDeleted}` : ""} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
                 );
                 return {
                     ok: true,

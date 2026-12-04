@@ -138,7 +138,7 @@ interface LedgerLine {
      *  of host churn). Sparse: omitted unless booked. The seam arm sets `seam`
      *  above instead. Lets the web trajectory chart paint the same bucket
      *  membership the economics card aggregates. */
-    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune";
+    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate";
     /** #1535: 1 iff `model` differs from the previous sample's KNOWN model
      *  (unknown sides never flag); marks the re-billed stable prefix on the
      *  first request after a model switch. Sparse: omitted unless set. */
@@ -242,6 +242,12 @@ interface CacheLedger {
     lastBatchPruneCommits?: number;
     /** Batch-prune commits landed on the CURRENT sample (0 = none). Transient. */
     batchPruneThisSample?: number;
+    /** High-water of session.metadata.emergencyTruncate.commits — lets detectSeam
+     *  attribute a last-resort lossy emergency-truncate break instead of counting
+     *  it as an unexplained seam suspect. Sparse: omitted until first truncate. */
+    lastEmergencyTruncateCommits?: number;
+    /** Emergency-truncate clips landed on the CURRENT sample (0 = none). Transient. */
+    emergencyTruncateThisSample?: number;
     consumedFoldSeq: number;
     sampleSeq: number;
     foldSeqCounter: number;
@@ -325,6 +331,10 @@ interface CacheLedger {
          *  storage goldens for non-batchPrune sessions remain byte-identical. */
         batchPruneSeams?: number;
         batchPruneMissed?: number;
+        /** Mid-history breaks attributed to last-resort emergency-truncate clips
+         *  without a compress fold claiming the break. Sparse: omitted when 0. */
+        emergencyTruncateSeams?: number;
+        emergencyTruncateMissed?: number;
         /** #2929: the provider-side arm split by idle gap — samples settled more
          *  than PROVIDER_TTL_GAP_MS after the previous sample are normal TTL
          *  expiry, not an abnormal provider failure. */
@@ -1488,6 +1498,15 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
         return;
     }
+    if ((led.emergencyTruncateThisSample ?? 0) > 0) {
+        line.prov = "emergency-truncate";
+        agg.emergencyTruncateSeams = (agg.emergencyTruncateSeams ?? 0) + 1;
+        agg.emergencyTruncateMissed = (agg.emergencyTruncateMissed ?? 0) + line.tr;
+        if (agg.emergencyTruncateSeams === 1) {
+            loggerLog("info", `[${session.id}] [cache-seam] mid-history break attributed to emergency-truncate (${led.emergencyTruncateThisSample} clipped message(s)): hit ${line.hitPct}% (re-billed=${Math.round(line.tr)} tok) — last-resort lossy truncation, not an unexplained seam`);
+        }
+        return;
+    }
     // #3769: a proactive failed-compress cleanup (orphan rotation) landed in this
     // window. After the fold-gated fix such a cleanup only rides along a committed
     // fold, which claims its own break above via foldSeq — so reaching here means a
@@ -1703,6 +1722,32 @@ function detectBatchPruneCommits(session: Session, led: CacheLedger): void {
     else delete led.batchPruneThisSample;
 }
 
+export function noteEmergencyTruncateCommit(session: Session, clippedCount: number, nowMs = Date.now()): void {
+    if (!Number.isFinite(clippedCount) || clippedCount <= 0) return;
+    const inc = Math.floor(clippedCount);
+    const prev = session.metadata.emergencyTruncate as { commits?: unknown; lastAt?: unknown } | undefined;
+    const prevCommits = typeof prev?.commits === "number" && Number.isFinite(prev.commits) && prev.commits >= 0 ? Math.floor(prev.commits) : 0;
+    session.metadata.emergencyTruncate = { commits: prevCommits + inc, lastAt: nowMs };
+}
+
+function detectEmergencyTruncateCommits(session: Session, led: CacheLedger): void {
+    const rec = session.metadata?.emergencyTruncate as { commits?: unknown; lastAt?: unknown } | undefined;
+    const n = typeof rec?.commits === "number" && Number.isFinite(rec.commits) && rec.commits >= 0 ? Math.floor(rec.commits) : 0;
+    if (led.lastEmergencyTruncateCommits === undefined) {
+        if (n === 0) return;
+        led.lastEmergencyTruncateCommits = n;
+        const prevLine = led.lines[led.lines.length - 1];
+        if (!prevLine) return;
+        const hasFreshCommit = typeof rec?.lastAt === "number" && Number.isFinite(rec.lastAt) && rec.lastAt >= prevLine.at;
+        if (hasFreshCommit) led.emergencyTruncateThisSample = n;
+        return;
+    }
+    const delta = n - led.lastEmergencyTruncateCommits;
+    led.lastEmergencyTruncateCommits = n;
+    if (delta > 0) led.emergencyTruncateThisSample = delta;
+    else delete led.emergencyTruncateThisSample;
+}
+
 /** Record one provider usage report into the session ledger. `input` must be
  *  NORMALIZED (cached included — promptInputTotal semantics). `cached === null`
  *  means the provider reported NO cache-hit tokens (unmeasurable): such samples
@@ -1716,6 +1761,7 @@ export function recordCacheSample(
     detectNewFolds(session, led);
     detectOrphanSweeps(session, led);
     detectBatchPruneCommits(session, led);
+    detectEmergencyTruncateCommits(session, led);
     const prevLine = led.lines[led.lines.length - 1];
     // #1536: unknown-cache samples still need a prev/cur pair so the fold chain
     // stays consistent, but decompose with cached=0 then QUARANTINE every derived
@@ -2672,7 +2718,7 @@ interface BiliCacheReport extends CacheReport {
     recovery?: RecoveryReport;
     stability: BodyStability;
     /** #2131: line set widened with the per-call body-stability fields. */
-    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" }>;
+    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate" }>;
     modelSwitches: ModelSwitchStats;
     /** #3803: host generation-parameter switches (reasoning effort / thinking config) — a provider cache-namespace flip that re-bills the whole stable prefix once, distinct from any byte change. */
     effSwitches: ModelSwitchStats;
@@ -2696,7 +2742,7 @@ interface BiliCacheReport extends CacheReport {
      *  is booked as new content, never as a prefix re-pay. */
     initialBills: { samples: number; inputTokens: number };
     invalidation: InvalidationTokenBreakdown;
-    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number } };
+    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number }; emergencyTruncate: { count: number; missed: number } };
 }
 
 export function buildSessionCacheReport(session: Session): BiliCacheReport {
@@ -2989,7 +3035,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         invalidation,
         stability,
         recovery,
-        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 } },
+        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 }, emergencyTruncate: { count: a.emergencyTruncateSeams ?? 0, missed: a.emergencyTruncateMissed ?? 0 } },
     };
 }
 
@@ -3178,6 +3224,10 @@ function formatSeam(r: BiliCacheReport): string {
     if (r.seam.batchPrune.count > 0) {
         out.push("✂ BATCH-PRUNE SEAM (sanctioned lossless pruning commit)");
         out.push(`  ${r.seam.batchPrune.count} sample(s) · ${fmtTok(r.seam.batchPrune.missed)} tok re-billed when batch-prune committed outside a compress fold — sanctioned local pruning, not an unexplained rebuild seam`);
+    }
+    if (r.seam.emergencyTruncate.count > 0) {
+        out.push("✂ EMERGENCY-TRUNCATE SEAM (last-resort lossy truncation)");
+        out.push(`  ${r.seam.emergencyTruncate.count} sample(s) · ${fmtTok(r.seam.emergencyTruncate.missed)} tok re-billed when emergency-truncate clipped oversized messages at/above threshold — last-resort lossy pruning, not an unexplained rebuild seam`);
     }
     if (r.seam.orphanSweep.count > 0) {
         out.push("🧹 ORPHAN CLEANUP SEAM (proactive failed-compress rotation — #3769)");

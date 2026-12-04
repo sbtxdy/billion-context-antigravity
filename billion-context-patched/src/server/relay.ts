@@ -374,7 +374,7 @@ function armFailureShrink(
     reason: string,
     est: number,
     detail?: { status?: number; bodyText?: string },
-): void {
+): boolean {
     const s = prepared.session;
     const windowLimit =
         typeof s.metadata.effectiveContextLimit === "number" && s.metadata.effectiveContextLimit > 0
@@ -390,14 +390,14 @@ function armFailureShrink(
         if (decision.skipReason !== "invalid-estimate") {
             log("debug", `[${s.id}] ${reason} with no usage report — skipped emergency shrink arm (${decision.skipReason}, est=${est}${windowLimit ? `, window=${windowLimit}` : ""})`);
         }
-        return;
+        return false;
     }
     // An upstream-proven ceiling (overflow-arm) plus its route-origin evidence
     // must never be demoted by a local payload estimate: demoting it back to
     // "estimate" drops baselineFloorRaw below the probe threshold and re-fires
     // the forward-probe loop every turn (#2484). usage→estimate overwrite stays
     // the intended #604 behavior for generic failures with no overflow marker.
-    if (s.stats.lastInputTokensSource === "overflow-arm") return;
+    if (s.stats.lastInputTokensSource === "overflow-arm") return false;
     if (est > s.stats.lastInputTokens) {
         s.stats.lastInputTokens = est;
         s.stats.lastInputTokensSource = "estimate";
@@ -410,7 +410,9 @@ function armFailureShrink(
         // arm must schedule its OWN save or it is lost on restart.
         markDirty(s);
         log("warn", `[${s.id}] ${reason} with no usage report — armed emergency shrink with local estimate ${est} tokens`);
+        return true;
     }
+    return false;
 }
 
 // #3434: upstream accepted the request then sent no bytes — the log shows
@@ -976,7 +978,13 @@ async function forwardCaptured(
         if (noteCircuitFailFastLog(upstreamUrl)) {
             log("warn", `[${prepared?.session.id ?? "passthrough"}] [acp-proxy] upstream circuit open — failing fast without contacting ${upstreamUrl}: ${circuitBlock}`);
         }
-        if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "upstream circuit open", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+        const circuitShrinkArmed =
+            prepared && req.method !== "GET" && req.method !== "HEAD"
+                ? armFailureShrink(prepared, log, "upstream circuit open", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
+                : false;
+        if (prepared?.session && !circuitShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
+            markDirty(prepared.session);
+        }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream circuit open");
         const lastKind = upstreamCircuitLastFailureKind(upstreamUrl);
         const retryAfter = upstreamCircuitRetryAfterSeconds(upstreamUrl);
@@ -1017,16 +1025,26 @@ async function forwardCaptured(
         }
         if (clientAbort.signal.aborted) {
             // Server-side idle watchdog already answered 504 and aborted fetch;
-            // record circuit failure without double-writing or mislabeling as user cancel.
+            // record circuit failure and roll back pre-send estimate without
+            // double-writing or mislabeling as user cancel.
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
+            if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
+                markDirty(prepared.session);
+            }
             return;
         }
         recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
         recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
         const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
         recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
-        if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+        const netShrinkArmed =
+            prepared && req.method !== "GET" && req.method !== "HEAD"
+                ? armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
+                : false;
+        if (prepared?.session && !netShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
+            markDirty(prepared.session);
+        }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
         throw withUpstreamFailure(Object.assign(new Error(`upstream request failed: ${failure.message}`, { cause: error }), { biliTransportFailure: true }), failure.detail);
     }
@@ -1383,6 +1401,7 @@ async function forwardCaptured(
             }
         }
         const bodyText = errBody ? errBody.toString("utf8") : "";
+        let markerlessOverflow = false;
         if (prepared?.session && errBody) {
             const s = prepared.session;
             const errText = bodyText;
@@ -1390,6 +1409,7 @@ async function forwardCaptured(
             if (info.isOverflow) {
                 armOverflowShrink(info);
             } else if (isMarkerlessOverflowReject(upstream.status, errText)) {
+                markerlessOverflow = true;
                 // #4452: a 413 IS the payload-size verdict, yet this body carries no
                 // parseable marker, so bili's self-heal cannot engage from it — name that
                 // here (+ the last meter reading) so a body-rewriting gateway's silent
@@ -1411,14 +1431,28 @@ async function forwardCaptured(
         // self-heal path; a 5xx whose body DOES match an overflow marker was
         // already armed by the overflow path above, and armFailureShrink's
         // overflow-arm guard keeps this estimate from demoting that ceiling (#2484).
+        let failureShrinkArmed = false;
         if (prepared?.session && upstream.status >= 500) {
-            armFailureShrink(
+            failureShrinkArmed = armFailureShrink(
                 prepared,
                 log,
                 `upstream ${upstream.status}`,
                 outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate,
                 { status: upstream.status, bodyText },
             );
+        }
+        // Non-overflow / transient upstream errors (429, capacity 503/529, low-water
+        // 5xx, ordinary non-overflow 4xx) produce no usage report: restore the prior
+        // usage-grade anchor so the immediate retry does not trip usageAnchorCycleStale
+        // and misjudge the session against an uncalibrated ~3x char upper bound.
+        if (
+            prepared?.session &&
+            !overflowArmed &&
+            !markerlessOverflow &&
+            !failureShrinkArmed &&
+            restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)
+        ) {
+            markDirty(prepared.session);
         }
         // #174: always log a non-2xx upstream response (status + request-id +
         // body snippet) — a 4xx/5xx with zero log trace is a diagnostic
@@ -1661,6 +1695,11 @@ async function forwardCaptured(
                         renderTags: prepared.renderTags ?? "text-only",
                         contentStore: contentStoreOf(prepared.session),
                         absorbViewMode,
+                        // After an in-loop fold, usageGradeInputBaseline still holds
+                        // the pre-fold high-water mark: replay frozen-prefix latches
+                        // byte-identically but never mint new lossy truncations from
+                        // the stale pre-fold reading.
+                        ...(refreshOpts?.foldCommitted === true ? { deferNewEmergencyTruncate: true } : {}),
                     });
                     prepared.session.state = turn.state;
                     adoptContentStore(prepared.session, turn.contentStore);

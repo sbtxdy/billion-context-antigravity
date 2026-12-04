@@ -137,3 +137,114 @@ test("pin: an edited message (new content id) is not replay-clipped from a stale
   assert.equal(t2.messages.find((m) => m.id === "raw-big-v2")!.text, "completely rewritten, short");
   assert.equal(t2.state.emergencyTruncateLatch?.length ?? 0, 0, "stale entry retired with its message");
 });
+
+test("AC-R4-2: folding a later range preserves an earlier latched clip so frozen prefix is never rewritten (I2)", () => {
+  const core = createCore(cfg());
+  const messages: CoreMessage[] = [
+    { id: "raw-early-big", role: "user", contentType: "text", text: BIG },
+    ...tiny("m1"),
+    ...tiny("m2"),
+    ...tiny("m3"),
+    ...tiny("m4"),
+    ...tiny("m5"),
+    ...tiny("m6"),
+    ...tiny("m7"),
+    ...tiny("m8"),
+    ...tiny("m9"),
+  ];
+
+  // Turn 1: clips raw-early-big (m00001) and latches it.
+  const t1 = core.processTurn({
+    messages,
+    state: createInitialState(),
+    config: cfg(),
+    tokenCount: 96_000,
+    renderTags: "none",
+  });
+  const clipped1 = t1.messages.find((m) => m.id === "raw-early-big")!.text!;
+  assert.ok(clipped1.includes("[truncated for context space]"), "raw-early-big clipped on turn 1");
+  assert.equal(t1.state.emergencyTruncateLatch?.length, 1);
+
+  // Fold m1..m7 (>5000 chars, strictly AFTER raw-early-big).
+  const startRef = t1.state.messageRefs.byRaw["raw-m1"]!;
+  const endRef = t1.state.messageRefs.byRaw["raw-m7-a"]!;
+  const fold = core.applyCompression({
+    messages: t1.messages,
+    state: t1.state,
+    config: cfg(),
+    ranges: [{ startRef, endRef, summary: "Folded middle messages m1..m4 while keeping the earlier prefix intact and stable.", topic: "mid" }],
+  });
+  assert.equal(fold.result.blocksCreated, 1, "later fold lands");
+  assert.equal(
+    fold.state.emergencyTruncateLatch?.length,
+    1,
+    "earlier latched clip strictly before fold start must survive compression",
+  );
+
+  // Round 2 refresh at lower usage: raw-early-big MUST stay byte-identical (not un-clipped).
+  const t2 = core.processTurn({
+    messages,
+    state: fold.state,
+    config: cfg(),
+    tokenCount: 40_000,
+    renderTags: "none",
+  });
+  const afterFoldText = t2.messages.find((m) => m.id === "raw-early-big")!.text!;
+  assert.equal(afterFoldText, clipped1, "earlier prefix stays byte-identical after later fold (no I2 rewrite)");
+});
+
+test("AC-R4-2: deferNewEmergencyTruncate skips new clips during processTurn and applyDeferredEmergencyTruncate latches clean text with byte-exact tags", () => {
+  const core = createCore(defaultConfig(WINDOW));
+  const messages = hist();
+
+  // Step 1: processTurn defers new emergency truncation even above threshold.
+  const t1 = core.processTurn({
+    messages,
+    state: createInitialState(),
+    config: defaultConfig(WINDOW),
+    tokenCount: 96_000,
+    renderTags: "text-only",
+    deferNewEmergencyTruncate: true,
+  });
+  const preDeferred = t1.messages.find((m) => m.id === "raw-big")!.text!;
+  assert.ok(!preDeferred.includes("[truncated for context space]"), "deferred turn does not clip before lossless snip");
+  assert.equal(t1.state.emergencyTruncateLatch, undefined);
+
+  // Step 2a: if lossless snip brought usage below threshold, deferred pass does nothing.
+  const skipped = core.applyDeferredEmergencyTruncate({
+    messages: t1.messages,
+    state: t1.state,
+    config: defaultConfig(WINDOW),
+    tokenCount: 60_000,
+  });
+  assert.equal(skipped.truncatedCount, 0);
+  assert.equal(skipped.state.emergencyTruncateLatch, undefined);
+
+  // Step 2b: if post-snip usage is still >= threshold, deferred pass clips, preserves <acp> prefix, and latches clean text.
+  const clipped = core.applyDeferredEmergencyTruncate({
+    messages: t1.messages,
+    state: t1.state,
+    config: defaultConfig(WINDOW),
+    tokenCount: 96_000,
+  });
+  assert.ok(clipped.truncatedCount >= 1, "deferred pass clips when post-snip usage still exceeds threshold");
+  const clippedMsg = clipped.messages.find((m) => m.id === "raw-big")!.text!;
+  assert.match(clippedMsg, /^<acp [^>]+>m\d+<\/acp>\n/, "rendered <acp> prefix preserved after deferred clip");
+  assert.ok(clippedMsg.includes("[truncated for context space]"));
+  assert.ok(
+    !clipped.state.emergencyTruncateLatch![0]!.text.startsWith("<acp "),
+    "latched text must store clean pre-render body without duplicating <acp> tag",
+  );
+
+  // Step 3: Turn 2 under threshold replays the exact byte-identical tagged message.
+  const t2 = core.processTurn({
+    messages: hist(),
+    state: clipped.state,
+    config: defaultConfig(WINDOW),
+    tokenCount: 50_000,
+    renderTags: "text-only",
+    deferNewEmergencyTruncate: true,
+  });
+  const turn2Msg = t2.messages.find((m) => m.id === "raw-big")!.text!;
+  assert.equal(turn2Msg, clippedMsg, "Turn 2 replay is byte-identical to deferred Turn 1 output (zero tag duplication)");
+});

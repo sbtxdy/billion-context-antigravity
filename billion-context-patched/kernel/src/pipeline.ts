@@ -15,6 +15,14 @@ export interface PipelineContext {
   /** Host-selected absorb rendering mode ("drop-pair" for plugin lanes vs
    *  "inline-summary" for proxy lanes where the client never persists absorb calls). */
   readonly absorbViewMode?: import("./types.js").AbsorbViewMode;
+  /** Defer NEW emergency truncation in emergencyTruncateNode while still
+   *  replaying existing emergencyTruncateLatch entries. Used when the host
+   *  runs lossless emergency-snip after processTurn and invokes
+   *  applyDeferredEmergencyTruncate only if post-snip usage remains above threshold. */
+  readonly deferNewEmergencyTruncate?: boolean;
+  /** Optional calibrated/post-fold token count specifically for emergency-truncate
+   *  threshold evaluation (defaults to tokenCount when omitted). */
+  readonly truncateTokenCount?: number;
 }
 
 export interface NodeEffects {

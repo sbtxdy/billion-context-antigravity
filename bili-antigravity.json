@@ -73,6 +73,7 @@
       "compress": {
         "maxContextLimit": "40%",
         "emergencyThresholdPercent": "46%",
+        "outputHeadroomMaxPct": 0,
         "nudgeMinUsage": "35%",
         "nudgeIgnoredBackoff": 2,
         "nudgeGrowthTokens": 180000,

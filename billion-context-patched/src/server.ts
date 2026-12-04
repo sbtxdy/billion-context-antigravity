@@ -1250,7 +1250,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // the restart-handover notice clears itself once the peer
             // PROVABLY stops; an unreadable marker fails closed (keeps it).
             registerSplitBrainEvidenceCheck((contest) =>
-                peerStillContests(markerDir, instanceId, contest.peer.instanceId, contest.sessionId, Date.now()));
+                peerStillContests(markerDir, instanceId, contest.peer.instanceId, contest.sessionId, Date.now(), origin));
             setGlobalSessionCommitListener((id) => servedWriter?.noteServed(id));
         }
         const nOverrides = Object.keys(opts.routes).length;
@@ -2171,7 +2171,7 @@ export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, no
 }
 
 
-const ACP_TAG_MARK = "\x3cacp ";
+const LEADING_ACP_TAG_RE = /^(?:\[image\])?\s*\x3cacp\s+[^>]*>m\d+<\/acp>(?:\r?\n|$)/;
 
 // acp-kernel injects an in-place `acp_summary_*` at the compressed range as a
 // generic-library fallback. This host strips it ONLY when it is redundant: the
@@ -2277,7 +2277,7 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
     let textTagged = 0;
     let toolTagged = 0;
     for (const m of messages) {
-        const hasTag = (m.text ?? "").includes(ACP_TAG_MARK);
+        const hasTag = LEADING_ACP_TAG_RE.test(m.text ?? "");
         if (!hasTag) continue;
         if (m.contentType === "tool-call" || m.contentType === "tool-result") toolTagged++;
         else textTagged++;

@@ -66,11 +66,14 @@ import type {
   Config,
   ContextBreakdown,
   CoreMessage,
+  DeferredEmergencyTruncateInput,
+  DeferredEmergencyTruncateResult,
   NudgeConfig,
   NudgeDecision,
   ProcessTurnResult,
   Recommendation,
   StatusReport,
+  TerminalEscapeSignal,
 } from "./types.js";
 
 export interface Ports {
@@ -98,6 +101,13 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
+  /** Run deferred emergency truncation after host-side lossless pruning
+   *  (e.g. batch-prune emergency-snip) when processTurn was called with
+   *  deferNewEmergencyTruncate: true. Preserves existing <acp> tag prefixes
+   *  byte-identically for next-turn latch replay. */
+  applyDeferredEmergencyTruncate(
+    input: DeferredEmergencyTruncateInput,
+  ): DeferredEmergencyTruncateResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
    *  original (or bounded slice) plus the wire-safe injection pair (see ccr.ts). */
   retrieve(
@@ -176,6 +186,14 @@ export interface ProcessTurnInput {
    * the same class execute will — advertised and applied can't diverge.
    * Omit when `messages` already IS that class. */
   applyView?: CoreMessage[];
+  /** Defer NEW emergency truncation during processTurn (existing
+   *  emergencyTruncateLatch entries still replay byte-identically) so the host
+   *  can run lossless emergency-snip first and call applyDeferredEmergencyTruncate
+   *  only if post-snip usage remains at/above truncate.threshold. */
+  deferNewEmergencyTruncate?: boolean;
+  /** Optional token count used specifically by emergency-truncate (defaults to
+   *  tokenCount when omitted). */
+  truncateTokenCount?: number;
 }
 
 export interface ApplyCompressionInput {
@@ -1028,11 +1046,45 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // the terminal-floor streak so the escape signal can only fire again
       // after N fresh stuck events (#300).
       state.terminalStreak = 0;
-      // #3939 ③/#3691: the fold reset the truncation landscape — clipped
-      // originals under the fold are gone from the view and the watermark
-      // re-evaluates from the new (lower) count, so the latch retires with it.
-      // Holding it would replay stale clips onto a view the fold rewrote.
-      state.emergencyTruncateLatch = undefined;
+      // #3939 ③/#3691: the fold reset the truncation landscape at and after the
+      // earliest active fold point — clipped originals covered by or following
+      // that boundary retire so the watermark re-evaluates from the lower count.
+      // Entries strictly BEFORE the earliest active fold point sit inside the
+      // frozen prefix (uncovered by any active block): keep them latched so
+      // Round-2 refreshFolded never un-clips a prefix message mid-history
+      // (which would both break prompt cache and trigger invariant-judge I2).
+      if (state.emergencyTruncateLatch && state.emergencyTruncateLatch.length > 0) {
+        let earliestActiveRefNum: number | undefined;
+        const activeCoveredRefs = new Set<string>();
+        for (const b of state.blocks) {
+          if (!b.active) continue;
+          for (const id of b.effectiveMessageIds) {
+            const mappedRef = state.messageRefs.byRaw[id];
+            if (mappedRef === undefined) continue;
+            activeCoveredRefs.add(mappedRef);
+            const num = refNum(mappedRef);
+            if (
+              num !== null &&
+              (earliestActiveRefNum === undefined || num < earliestActiveRefNum)
+            ) {
+              earliestActiveRefNum = num;
+            }
+          }
+        }
+        if (earliestActiveRefNum === undefined) {
+          state.emergencyTruncateLatch = undefined;
+        } else {
+          const keptLatch = state.emergencyTruncateLatch.filter((entry) => {
+            if (activeCoveredRefs.has(entry.ref)) return false;
+            const num = refNum(entry.ref);
+            return num !== null && num < earliestActiveRefNum!;
+          });
+          state.emergencyTruncateLatch =
+            keptLatch.length > 0 ? keptLatch : undefined;
+        }
+      } else {
+        state.emergencyTruncateLatch = undefined;
+      }
       // #3939 ②/#3805: the fold rewrote history — the migration deferral
       // rides it. Any surviving carrier may render its tag from here on; the
       // rewrite is attributed to the fold, not to a quiet turn.
@@ -1075,6 +1127,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       countTokens,
       contentStore,
       absorbViewMode: input.absorbViewMode,
+      deferNewEmergencyTruncate: input.deferNewEmergencyTruncate,
+      truncateTokenCount: input.truncateTokenCount,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1116,9 +1170,100 @@ export function createCore(ports: Ports = {}): CompressionCore {
       messages: result.messages,
       state,
       nudge: result.effects.nudge,
+      ...(result.effects.truncatedCount !== undefined
+        ? { truncatedCount: result.effects.truncatedCount }
+        : {}),
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       contentStore: ccrEffect?.store ?? contentStore,
+    };
+  }
+
+  function applyDeferredEmergencyTruncate(
+    input: DeferredEmergencyTruncateInput,
+  ): DeferredEmergencyTruncateResult {
+    const usage =
+      input.config.modelContextLimit > 0
+        ? input.tokenCount / input.config.modelContextLimit
+        : 0;
+    const prevStreak = input.state.terminalStreak ?? 0;
+    if (usage < input.config.truncate.threshold) {
+      return {
+        messages: input.messages,
+        state:
+          prevStreak === 0
+            ? input.state
+            : { ...input.state, terminalStreak: 0 },
+        truncatedCount: 0,
+        savedTokens: 0,
+      };
+    }
+
+    // Strip own rendered <acp ...>ref</acp>\n prefix before truncation so the
+    // latched text matches the pre-render form replayed by emergencyTruncateNode
+    // on the next turn, then re-attach the identical prefix to newly clipped
+    // messages (renderWithSnapshot reuses frozen tokenSnapshot[ref], so Turn 1
+    // and Turn 2 bytes stay 100% identical).
+    const tagPrefixes = new Map<number, string>();
+    const stripped = input.messages.map((m, idx) => {
+      const ref = input.state.messageRefs.byRaw[m.id];
+      const text = m.text;
+      if (!ref || ref === BLOCKED_REF || typeof text !== "string" || !text.startsWith("<acp ")) {
+        return m;
+      }
+      const closeToken = `>${ref}</acp>`;
+      const closeIdx = text.indexOf(closeToken);
+      if (closeIdx === -1) return m;
+      const openEnd = text.indexOf(">");
+      if (openEnd === -1 || openEnd !== closeIdx) return m;
+      let prefixEnd = closeIdx + closeToken.length;
+      if (text[prefixEnd] === "\n") prefixEnd += 1;
+      tagPrefixes.set(idx, text.slice(0, prefixEnd));
+      return { ...m, text: text.slice(prefixEnd) };
+    });
+
+    const trunc = truncateLargeToolOutputs(
+      stripped,
+      Math.max(0, input.tokenCount),
+      input.config,
+      countTokens,
+      {
+        protectRecentMessages: input.config.preserveRecentMessages,
+        includeTextMessages: true,
+      },
+    );
+
+    const truncIdSet = new Set(trunc.truncatedIds ?? []);
+    const outMessages =
+      truncIdSet.size === 0
+        ? input.messages
+        : input.messages.map((orig, idx) => {
+            if (!truncIdSet.has(orig.id)) return orig;
+            const clipped = trunc.messages[idx]!;
+            const prefix = tagPrefixes.get(idx);
+            if (!prefix) return clipped;
+            return { ...clipped, text: prefix + (clipped.text ?? "") };
+          });
+
+    const outcome = evaluateEmergencyTruncateOutcome({
+      state: input.state,
+      liveMessages: stripped,
+      trunc,
+      usage,
+      tokenCount: input.tokenCount,
+      config: input.config,
+      nudge: input.nudge,
+    });
+
+    return {
+      messages: outMessages,
+      state: outcome.state,
+      truncatedCount: trunc.truncatedCount,
+      savedTokens: trunc.savedTokens,
+      ...(outcome.terminalEscape ? { terminalEscape: outcome.terminalEscape } : {}),
+      ...(outcome.truncationSkipped
+        ? { truncationSkipped: outcome.truncationSkipped }
+        : {}),
     };
   }
 
@@ -1213,6 +1358,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
   return {
     processTurn,
+    applyDeferredEmergencyTruncate,
     retrieve,
     applyCompression,
     defaultNodes,
@@ -1676,12 +1822,108 @@ const nudgeNode: PipelineNode = {
   },
 };
 
+function evaluateEmergencyTruncateOutcome(params: {
+  state: CompressionState;
+  liveMessages: CoreMessage[];
+  trunc: ReturnType<typeof truncateLargeToolOutputs>;
+  usage: number;
+  tokenCount: number;
+  config: Config;
+  nudge?: NudgeDecision;
+  latchLive?: EmergencyTruncateLatchEntry[];
+}): {
+  state: CompressionState;
+  terminalEscape?: TerminalEscapeSignal;
+  truncationSkipped?: string;
+} {
+  const { state, liveMessages, trunc, usage, tokenCount, config, nudge } = params;
+  const prevStreak = state.terminalStreak ?? 0;
+  let latchLive = params.latchLive;
+  if (latchLive === undefined) {
+    const storedLatch = state.emergencyTruncateLatch ?? [];
+    const liveRefs = new Set<string>();
+    for (const m of liveMessages) {
+      const ref = state.messageRefs.byRaw[m.id];
+      if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
+    }
+    latchLive = storedLatch.filter(
+      (entry) => entry.ref !== BLOCKED_REF && liveRefs.has(entry.ref),
+    );
+  }
+
+  // Terminal-floor detection (#300): usage at/above the last-resort
+  // threshold while NO tier can reclaim the benefit floor AND truncation
+  // saved nothing means the irreducible floor exceeds the limit — no
+  // kernel-side action can bring this session back under it.
+  const minBenefit = nudge?.breakdown.minPressureBenefit ?? 0;
+  const maxPending = nudge?.breakdown.maxPending ?? 0;
+  const noViableCompression =
+    nudge !== undefined &&
+    (minBenefit > 0 ? maxPending < minBenefit : maxPending <= 0);
+  const stuck = noViableCompression && trunc.savedTokens <= 0;
+  const streak = stuck ? prevStreak + 1 : 0;
+  const escapeAfter = config.truncate.terminalEscapeAfter ?? 3;
+  const triggered = stuck && escapeAfter > 0 && streak >= escapeAfter;
+
+  let truncationSkipped: string | undefined;
+  if (trunc.savedTokens <= 0) {
+    truncationSkipped =
+      trunc.candidatesFound === 0
+        ? `emergency-truncate ran at ${Math.round(usage * 100)}% usage but found no truncatable content (no oversized tool-result or text message outside the last ${config.preserveRecentMessages} messages)`
+        : `emergency-truncate found ${trunc.candidatesFound} candidate(s) at ${Math.round(usage * 100)}% usage but none were large enough to save tokens`;
+  }
+  const terminalEscape: TerminalEscapeSignal | undefined = triggered
+    ? {
+        message: `Usage at ${Math.round(usage * 100)}% (${tokenCount}/${config.modelContextLimit} tokens) persists with nothing compressible above the benefit floor and no truncatable content: compression cannot reduce this context below the limit. Start a new session or use native compaction.`,
+        usage,
+        tokenCount,
+        modelContextLimit: config.modelContextLimit,
+        stuckEvents: streak,
+      }
+    : undefined;
+
+  // #3939 ③: fold this pass's clips into the latch (replacing any same-ref
+  // entry) so later turns replay them byte-identically. Bounded so a long
+  // session cannot grow the persisted state without limit; the oldest
+  // entries drop first.
+  const clips: EmergencyTruncateLatchEntry[] = [];
+  for (const id of trunc.truncatedIds ?? []) {
+    const ref = state.messageRefs.byRaw[id];
+    const clippedMsg = trunc.messages.find((m) => m.id === id);
+    if (
+      ref !== undefined &&
+      ref !== BLOCKED_REF &&
+      clippedMsg?.text !== undefined
+    ) {
+      clips.push({ ref, text: clippedMsg.text });
+    }
+  }
+  const clipRefs = new Set(clips.map((c) => c.ref));
+  const nextLatch = [
+    ...latchLive.filter((e) => !clipRefs.has(e.ref)),
+    ...clips,
+  ];
+  if (nextLatch.length > MAX_TRUNCATE_LATCH) {
+    nextLatch.splice(0, nextLatch.length - MAX_TRUNCATE_LATCH);
+  }
+  return {
+    state: {
+      ...state,
+      terminalStreak: streak,
+      emergencyTruncateLatch: nextLatch.length > 0 ? nextLatch : undefined,
+    },
+    ...(terminalEscape ? { terminalEscape } : {}),
+    ...(truncationSkipped ? { truncationSkipped } : {}),
+  };
+}
+
 const emergencyTruncateNode: PipelineNode = {
   name: "emergency-truncate",
   run(io, ctx) {
+    const effectiveTokenCount = ctx.truncateTokenCount ?? ctx.tokenCount;
     const usage =
       ctx.config.modelContextLimit > 0
-        ? ctx.tokenCount / ctx.config.modelContextLimit
+        ? effectiveTokenCount / ctx.config.modelContextLimit
         : 0;
     const prevStreak = io.state.terminalStreak ?? 0;
     // #3939 ③/#3691: replay latched clips BEFORE the watermark check. The
@@ -1689,8 +1931,9 @@ const emergencyTruncateNode: PipelineNode = {
     // turn against a fluctuating estimate flips the same bytes full↔clipped —
     // a mid-history rewrite on every request (prefix-cache breaker). Refs are
     // content-bound, so an edited message misses its entry and re-judges from
-    // scratch; entries whose messages left the view retire; the whole latch
-    // resets on the next successful fold (applyCompression).
+    // scratch; entries whose messages left the view retire; a fold resets
+    // entries at/after the earliest active fold point while keeping frozen-
+    // prefix entries intact.
     const storedLatch = io.state.emergencyTruncateLatch ?? [];
     // BLOCKED is shared by protected messages, not a message identity (#5101).
     const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
@@ -1716,6 +1959,18 @@ const emergencyTruncateNode: PipelineNode = {
         return { ...m, text: clipped };
       });
     }
+    if (ctx.deferNewEmergencyTruncate === true) {
+      if (storedLatch.length === 0) return io;
+      return {
+        ...io,
+        messages,
+        state: {
+          ...io.state,
+          emergencyTruncateLatch:
+            latchLive.length > 0 ? latchLive : undefined,
+        },
+      };
+    }
     if (usage < ctx.config.truncate.threshold) {
       if (storedLatch.length === 0 && prevStreak === 0) return io;
       return {
@@ -1733,7 +1988,7 @@ const emergencyTruncateNode: PipelineNode = {
       messages,
       // Account for replayed clips: they already shrank the real request;
       // charging their tokens again would over-truncate fresh candidates.
-      Math.max(0, ctx.tokenCount - replaySaved),
+      Math.max(0, effectiveTokenCount - replaySaved),
       ctx.config,
       ctx.countTokens,
       {
@@ -1742,75 +1997,30 @@ const emergencyTruncateNode: PipelineNode = {
       },
     );
 
-    // Terminal-floor detection (#300): usage at/above the last-resort
-    // threshold while NO tier can reclaim the benefit floor AND truncation
-    // saved nothing means the irreducible floor exceeds the limit — no
-    // kernel-side action can bring this session back under it. Track a
-    // streak so one noisy turn doesn't declare terminality; N consecutive
-    // stuck events emit the escape signal for the host to surface once.
-    const nudge = io.effects.nudge;
-    const minBenefit = nudge?.breakdown.minPressureBenefit ?? 0;
-    const maxPending = nudge?.breakdown.maxPending ?? 0;
-    const noViableCompression =
-      nudge !== undefined &&
-      (minBenefit > 0 ? maxPending < minBenefit : maxPending <= 0);
-    const stuck = noViableCompression && trunc.savedTokens <= 0;
-    const streak = stuck ? prevStreak + 1 : 0;
-    const escapeAfter = ctx.config.truncate.terminalEscapeAfter ?? 3;
-    const triggered = stuck && escapeAfter > 0 && streak >= escapeAfter;
-
+    const outcome = evaluateEmergencyTruncateOutcome({
+      state: io.state,
+      liveMessages: io.messages,
+      trunc,
+      usage,
+      tokenCount: effectiveTokenCount,
+      config: ctx.config,
+      nudge: io.effects.nudge,
+      latchLive,
+    });
     const effects: NodeEffects = {
       ...io.effects,
       truncatedCount: trunc.truncatedCount,
+      ...(outcome.truncationSkipped
+        ? { truncationSkipped: outcome.truncationSkipped }
+        : {}),
+      ...(outcome.terminalEscape
+        ? { terminalEscape: outcome.terminalEscape }
+        : {}),
     };
-    if (trunc.savedTokens <= 0) {
-      effects.truncationSkipped =
-        trunc.candidatesFound === 0
-          ? `emergency-truncate ran at ${Math.round(usage * 100)}% usage but found no truncatable content (no oversized tool-result or text message outside the last ${ctx.config.preserveRecentMessages} messages)`
-          : `emergency-truncate found ${trunc.candidatesFound} candidate(s) at ${Math.round(usage * 100)}% usage but none were large enough to save tokens`;
-    }
-    if (triggered) {
-      effects.terminalEscape = {
-        message: `Usage at ${Math.round(usage * 100)}% (${ctx.tokenCount}/${ctx.config.modelContextLimit} tokens) persists with nothing compressible above the benefit floor and no truncatable content: compression cannot reduce this context below the limit. Start a new session or use native compaction.`,
-        usage,
-        tokenCount: ctx.tokenCount,
-        modelContextLimit: ctx.config.modelContextLimit,
-        stuckEvents: streak,
-      };
-    }
-    // #3939 ③: fold this pass's clips into the latch (replacing any same-ref
-    // entry) so later turns replay them byte-identically. Bounded so a long
-    // session cannot grow the persisted state without limit; the oldest
-    // entries drop first.
-    const clips: EmergencyTruncateLatchEntry[] = [];
-    for (const id of trunc.truncatedIds ?? []) {
-      const ref = io.state.messageRefs.byRaw[id];
-      const clippedMsg = trunc.messages.find((m) => m.id === id);
-      if (
-        ref !== undefined &&
-        ref !== BLOCKED_REF &&
-        clippedMsg?.text !== undefined
-      ) {
-        clips.push({ ref, text: clippedMsg.text });
-      }
-    }
-    const clipRefs = new Set(clips.map((c) => c.ref));
-    const nextLatch = [
-      ...latchLive.filter((e) => !clipRefs.has(e.ref)),
-      ...clips,
-    ];
-    if (nextLatch.length > MAX_TRUNCATE_LATCH) {
-      nextLatch.splice(0, nextLatch.length - MAX_TRUNCATE_LATCH);
-    }
     return {
       ...io,
       messages: trunc.messages,
-      state: {
-        ...io.state,
-        terminalStreak: streak,
-        emergencyTruncateLatch:
-          nextLatch.length > 0 ? nextLatch : undefined,
-      },
+      state: outcome.state,
       effects,
     };
   },
@@ -2812,6 +3022,13 @@ function cloneState(state: CompressionState): CompressionState {
     rules: (state.rules ?? []).map((rule) => ({ ...rule })),
     nextRuleId: state.nextRuleId,
     terminalStreak: state.terminalStreak,
+    ...(state.emergencyTruncateLatch !== undefined
+      ? {
+          emergencyTruncateLatch: state.emergencyTruncateLatch.map((e) => ({
+            ...e,
+          })),
+        }
+      : {}),
     nextBlockId: state.nextBlockId,
     nextRunId: state.nextRunId,
     hiddenOrphanRefs: state.hiddenOrphanRefs

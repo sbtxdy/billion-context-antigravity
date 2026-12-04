@@ -1095,7 +1095,9 @@ async function handleRequest(
             // model's real window. overflowArmTokens is set ONLY by an upstream
             // context-overflow 400 and cleared by the next real usage report.
             const armedForGuard = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
-            const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
+            const sideReserveHeadroom = shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel)
+                && !(v1Meta !== undefined && resolvedHeadroomCompress.outputHeadroomMaxPct === undefined);
+            const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), sideReserveHeadroom);
             if (guard.blocked) {
                 log("warn", `[${session.id}] side request (~${guard.estimate} tokens) ≥ effective window ${guard.limit} (model=${reqModel ?? "?"}) — NOT forwarded: guaranteed upstream 400 (side requests bypass preflight by design, #388)`);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -1217,7 +1219,12 @@ async function handleRequest(
         // operator outputHeadroomMaxPct and a proven completion share still apply.
         const operatorHeadroomCap = resolvedHeadroomCompress.outputHeadroomMaxPct !== undefined;
         const skipForCodexWindow = codexWindowNetsOutput && !operatorHeadroomCap;
-        const reserveByProtocol = shouldReserveOutputHeadroom(protocol, headroomOrigin, requestModel) && !skipForCodexWindow;
+        // Antigravity / CloudCode v1internal defaults to no 25% output headroom
+        // reservation so 1M models keep their 40%/44%/46% thresholds intact unless
+        // the operator explicitly sets compress.outputHeadroomMaxPct or an upstream
+        // overflow proves a completion share (provenReserve > 0).
+        const skipForV1Internal = v1Meta !== undefined && !operatorHeadroomCap;
+        const reserveByProtocol = shouldReserveOutputHeadroom(protocol, headroomOrigin, requestModel) && !skipForCodexWindow && !skipForV1Internal;
         if (skipForCodexWindow && provenReserve === 0) {
             const skipModel = String(requestModel ?? "?");
             if (!headroomFallbackLogged.has(`${skipModel}|codex-netted`)) {

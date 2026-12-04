@@ -206,7 +206,7 @@ export function createServedMarkerWriter(identity: WriterIdentity, dir: string, 
         const last = verdicts.get(sessionId);
         if (last !== undefined && now - last < VERDICT_TTL_MS) return;
         verdicts.set(sessionId, now);
-        for (const peer of findContestedWriters(dir, identity.instanceId, sessionId, now)) {
+        for (const peer of findContestedWriters(dir, identity.instanceId, sessionId, now, identity.origin)) {
             // #3923/#3959: name the session (title when resolvable) and each
             // side's lane — a real conflict must be attributable on its face.
             const title = opts?.resolveTitle?.(sessionId);
@@ -254,7 +254,7 @@ export function createServedMarkerWriter(identity: WriterIdentity, dir: string, 
  *  timestamp, or null when the marker does not contest — shared by the dir
  *  scan below and the direct-path clear check, so detection and clearing can
  *  never drift apart. */
-function contestedServedAt(raw: Partial<WriterMarkerFile>, selfInstanceId: string, sessionId: string, mtimeMs: number, now: number): number | null {
+function contestedServedAt(raw: Partial<WriterMarkerFile>, selfInstanceId: string, sessionId: string, mtimeMs: number, now: number, selfOrigin?: string): number | null {
     if (raw.v !== 1 || typeof raw.instanceId !== "string" || raw.instanceId === selfInstanceId) return null;
     // Graceful-shutdown peer — attribution only, never a concurrent writer
     // (its death is certain; no freshness grace). Accept BOTH stamp names so
@@ -264,7 +264,22 @@ function contestedServedAt(raw: Partial<WriterMarkerFile>, selfInstanceId: strin
     const at = raw.servedAt !== null && typeof raw.servedAt === "object" ? (raw.servedAt as Record<string, unknown>)[sessionId] : undefined;
     if (typeof at !== "number" || now - at > CONTEST_WINDOW_MS) return null;
     const alive = typeof raw.pid === "number" ? isPidAlive(raw.pid) : false;
-    return alive || now - mtimeMs <= PEER_FILE_FRESH_MS ? at : null;
+    if (alive) return at;
+    // Same-origin dead-PID handover: a single TCP port cannot host two live
+    // listeners simultaneously. When the predecessor on the identical origin
+    // is provably dead (e.g. force-killed before writing stoppedAt), do not
+    // let the 30s freshness grace fire false [split-brain] alarms; keep the
+    // freshness grace for dead peers on a DIFFERENT origin.
+    if (
+        typeof selfOrigin === "string"
+        && selfOrigin.trim() !== ""
+        && typeof raw.origin === "string"
+        && raw.origin.trim().toLowerCase() === selfOrigin.trim().toLowerCase()
+        && typeof raw.pid === "number"
+    ) {
+        return null;
+    }
+    return now - mtimeMs <= PEER_FILE_FRESH_MS ? at : null;
 }
 
 /** Peer marker files that record a commit of `sessionId` inside the contest
@@ -275,7 +290,7 @@ function contestedServedAt(raw: Partial<WriterMarkerFile>, selfInstanceId: strin
  *  container generation (booted before this process) are likewise skipped —
  *  the PID was reused, not shared (#3923). Malformed or tearing files are
  *  skipped silently — a marker is observability, not data. */
-export function findContestedWriters(dir: string, selfInstanceId: string, sessionId: string, now: number): Array<WriterIdentity & { servedAt: number }> {
+export function findContestedWriters(dir: string, selfInstanceId: string, sessionId: string, now: number, selfOrigin?: string): Array<WriterIdentity & { servedAt: number }> {
     let entries: fs.Dirent[];
     try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -297,7 +312,7 @@ export function findContestedWriters(dir: string, selfInstanceId: string, sessio
             const peerStartedAt = typeof raw.startedAt === "number" ? raw.startedAt : mtimeMs;
             if (samePid && peerStartedAt < processStartMs(now) - SAME_PID_GENERATION_MARGIN_MS) continue;
 
-            const at = contestedServedAt(raw, selfInstanceId, sessionId, mtimeMs, now);
+            const at = contestedServedAt(raw, selfInstanceId, sessionId, mtimeMs, now, selfOrigin);
             if (at === null || typeof raw.instanceId !== "string") continue;
             out.push({
                 instanceId: raw.instanceId,
@@ -321,7 +336,7 @@ export function findContestedWriters(dir: string, selfInstanceId: string, sessio
  *  freshness grace, or the contest window lapsed), null = UNKNOWN (dir or
  *  file unreadable, torn mid-write) — a transient FS error must never drop a
  *  real notice, so callers keep it on null. Reads one file, not the dir. */
-export function peerStillContests(dir: string, selfInstanceId: string, peerInstanceId: string, sessionId: string, now: number): boolean | null {
+export function peerStillContests(dir: string, selfInstanceId: string, peerInstanceId: string, sessionId: string, now: number, selfOrigin?: string): boolean | null {
     let dirStat: fs.Stats;
     try {
         dirStat = fs.statSync(dir);
@@ -349,7 +364,7 @@ export function peerStillContests(dir: string, selfInstanceId: string, peerInsta
     } catch {
         return null;
     }
-    return contestedServedAt(raw, selfInstanceId, sessionId, mtimeMs, now) !== null;
+    return contestedServedAt(raw, selfInstanceId, sessionId, mtimeMs, now, selfOrigin) !== null;
 }
 
 /** Startup hygiene: drop marker files whose instance is provably gone (pid

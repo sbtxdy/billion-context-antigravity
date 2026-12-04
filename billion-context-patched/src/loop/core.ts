@@ -598,6 +598,7 @@ export async function* runCompressLoop(
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
     let pendingLoopEstimateSnapshot: OutboundEstimateSnapshot | undefined;
+    let loopRoundFailed = false;
     const hadPendingFoldUsageAtStart = ctx.session.stats.pendingFoldUsage === true;
     const hadPendingFoldPruneAtStart = ctx.session.stats.pendingFoldPrune === true;
     let inLoopFoldMaterialized = false;
@@ -1895,6 +1896,7 @@ export async function* runCompressLoop(
                 // window is a deployment property (#987), and stream cuts are
                 // indistinguishable from network noise mid-stream.
                 if (!sawDone) {
+                    loopRoundFailed = true;
                     const partialText = assistantText.length;
                     const partialReasoning = assistantReasoning.length;
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";
@@ -2080,6 +2082,7 @@ export async function* runCompressLoop(
                     respResult = await fetchUpstream(newBody);
                 }
             } catch (e) {
+                loopRoundFailed = true;
                 if (!(e instanceof UpstreamHttpError)) {
                     // #1453: transport-level failure — no HTTP response ever
                     // arrived. Previously this escaped the loop and surfaced as
@@ -2139,6 +2142,7 @@ export async function* runCompressLoop(
             }
 
             if (!respResult.response.body) {
+                loopRoundFailed = true;
                 respResult.clearTimer();
                 yield adapter.emitError(`upstream error ${respResult.response.status}: empty response body`);
                 return;
@@ -2159,7 +2163,7 @@ export async function* runCompressLoop(
                 ctx.session.stats.pendingFoldUsage = false;
             }
         }
-        if (signal?.aborted && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
+        if ((signal?.aborted || loopRoundFailed) && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
             markDirty(ctx.session);
         }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.

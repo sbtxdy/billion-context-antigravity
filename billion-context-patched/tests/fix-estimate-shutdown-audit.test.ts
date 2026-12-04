@@ -593,7 +593,7 @@ test("AC-F3: graceful shutdown closes idle keep-alive sockets promptly and rejec
 test("AC-F4: stop-bili-proxy.ps1 uses monotonic wall-clock Stopwatch for GracefulTimeoutMs", () => {
     const stopPs1 = readFileSync(path.join(REPO_ROOT, "stop-bili-proxy.ps1"), "utf8");
     assert.match(stopPs1, /\[System\.Diagnostics\.Stopwatch\]::StartNew\(\)/, "stop-bili-proxy.ps1 uses wall-clock Stopwatch");
-    assert.match(stopPs1, /\$GracefulTimeoutMs\s*=\s*15000/, "default GracefulTimeoutMs remains 15000ms");
+    assert.match(stopPs1, /\$GracefulTimeoutMs\s*=\s*25000/, "default GracefulTimeoutMs is 25000ms (covers 10s drain + first extension)");
     assert.doesNotMatch(stopPs1, /\$waitSteps\s*=/, "step-count loop multiplied by WMI latency is removed");
 });
 

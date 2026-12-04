@@ -1,6 +1,6 @@
 ﻿param(
     [int]$Port = 8787,
-    [int]$GracefulTimeoutMs = 15000
+    [int]$GracefulTimeoutMs = 25000
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -329,7 +329,7 @@ foreach ($ep in $shutdownCandidates) {
     } catch {}
 }
 
-# 2. Wait up to $GracefulTimeoutMs (default 15s > server 10s drain window) using wall-clock timing
+# 2. Wait up to $GracefulTimeoutMs (default 25s, covering server 10s drain window + first extension) using wall-clock timing
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
     $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {

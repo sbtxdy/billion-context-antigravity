@@ -858,10 +858,29 @@ export interface ApplyCompressionResult {
   };
 }
 
+export interface DeferredEmergencyTruncateInput {
+  messages: CoreMessage[];
+  state: CompressionState;
+  config: Config;
+  tokenCount: number;
+  nudge?: NudgeDecision;
+}
+
+export interface DeferredEmergencyTruncateResult {
+  messages: CoreMessage[];
+  state: CompressionState;
+  truncatedCount: number;
+  savedTokens: number;
+  terminalEscape?: TerminalEscapeSignal;
+  truncationSkipped?: string;
+}
+
 export interface ProcessTurnResult {
   messages: CoreMessage[];
   state: CompressionState;
   nudge?: NudgeDecision;
+  /** Number of messages newly truncated by emergency-truncate in this pass. */
+  truncatedCount?: number;
   /** Terminal floor detected (#300): compression and truncation are both
    *  exhausted while usage stays at/above truncate.threshold. Emitted every
    *  event while the condition holds; hosts surface it once. */

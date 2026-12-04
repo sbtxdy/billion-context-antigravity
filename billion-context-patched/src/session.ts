@@ -1841,6 +1841,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.ccrUndelivered;
     delete session.metadata.ccrDropNotes;
     delete session.metadata.batchPrune;
+    delete session.metadata.emergencyTruncate;
     delete session.metadata.ingestClean;
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;

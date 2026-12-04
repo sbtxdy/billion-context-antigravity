@@ -714,7 +714,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             const r = out.result!;
-            log("info", `[admin] POST /__bili/storage/compact — content=${r.contentCompressed} blocks=${r.blocksCompressed} zeroRef=${r.zeroRefDeleted} vacuum=${r.vacuumed} (${r.bytesBefore} -> ${r.bytesAfter})`);
+            log("info", `[admin] POST /__bili/storage/compact — content=${r.contentCompressed} blocks=${r.blocksCompressed} zeroRef=${r.zeroRefDeleted}${r.egDebugDeleted ? ` egDebug=${r.egDebugDeleted}` : ""} vacuum=${r.vacuumed} (${r.bytesBefore} -> ${r.bytesAfter})`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({
                 ok: true,
