@@ -821,6 +821,11 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
+   *   - pendingTokenScale: host calibration multiplier applied to pending
+   *     tier mass threshold checks (omitted when 1).
+   *   - pendingT1Calibrated: calibrated T1 pending tokens when scale != 1.
+   *   - projectedInboundDelta: calibrated post-CCR inbound delta projected
+   *     above the prior usage anchor (omitted when 0).
    */
   [key: string]: number;
 }
@@ -892,6 +897,11 @@ export interface ProcessTurnResult {
    *  next turn and persist via the host's own mechanism). Always present;
    *  empty until CCR stores something. */
   contentStore: MessageContentStore;
+  /** Effective token count after applying any host-requested inbound delta
+   *  projection (equals input.tokenCount when projection is absent or 0). */
+  effectiveTokenCount?: number;
+  /** Calibrated post-CCR inbound delta tokens projected for this turn. */
+  projectedInboundDelta?: number;
 }
 
 export interface StatusReport {

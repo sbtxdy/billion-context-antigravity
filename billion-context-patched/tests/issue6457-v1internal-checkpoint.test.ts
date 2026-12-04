@@ -648,3 +648,55 @@ test("AC-R3-P2: v1internal checkpoint e2e preserves tail for 4.5MB anchor PNG, n
         upstream.close();
     }
 });
+
+test("#6457 D: unlisted gemini-4-* checkpoint obeys provider compress.modelContextLimit (512k) instead of 1M table fallback", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: {
+            [`http://127.0.0.1:${upstreamPort}`]: {
+                compress: { modelContextLimit: 524_288 },
+                models: { [MODEL]: { context: 524_288 } },
+            },
+        },
+        modelContextLimit: 1_048_576,
+        kernelConfig: defaultConfig(1_048_576),
+        compress: { injectTool: true, injectNudge: true },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        // ~800K tokens (> 524,288 * 1.2 guard threshold, < 1,048,576 CONTEXT_LIMIT_TABLE fallback for gemini-4-pro-thinking)
+        const contents = bigContents(80, 40_000);
+        const body = { ...v1Request(contents), model: "gemini-4-pro-thinking" };
+        const { status, text } = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", body);
+        assert.equal(status, 200, `unlisted gemini-4-pro-thinking checkpoint must truncate to 512k and forward, got ${status}: ${text.slice(0, 300)}`);
+        const inner = (JSON.parse(calls[0]!.raw) as Record<string, unknown>).request as { contents: unknown[] };
+        assert.ok(inner.contents.length < 80, `must truncate from 80 entries under 524,288 ceiling (got ${inner.contents.length})`);
+        assert.ok(estimateRawBodyTokens(inner) <= 524_288);
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});

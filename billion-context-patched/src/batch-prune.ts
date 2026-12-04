@@ -224,6 +224,10 @@ interface ApplyBatchPruneOptions {
      *  (e.g. upstream usage from the last pruned turn). When false/omitted, replayed
      *  savings are deducted before checking emergency-snip thresholds. */
     currentTokensReflectsReplay?: boolean;
+    /** Optional usage ratio at which emergency-snip bypasses cooldown and 5%
+     *  prefix-floor gates (defaults to 0.92; hosts set min(0.92, truncate.threshold)
+     *  so lossless CCR archiving rescues high-water turns before lossy truncation). */
+    hardCliffRatio?: number;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
@@ -1246,25 +1250,38 @@ function isValidArchiveRef(ref: string | undefined): ref is string {
     return typeof ref === "string" && ref.length > 0 && ref !== BLOCKED_REF;
 }
 
+function isHardExcludedFromCcrArchive(
+    toolName: string | undefined,
+    retrieveToolName: string,
+): boolean {
+    if (!toolName) return false;
+    return (
+        ACP_TOOL_NAMES.has(toolName) ||
+        BLOCK_OP_TOOL_NAMES.has(toolName) ||
+        toolName === retrieveToolName
+    );
+}
+
+function isSoftExcludedFromCcrArchive(
+    toolName: string | undefined,
+    excludeTools?: readonly string[],
+): boolean {
+    if (!toolName || !excludeTools || excludeTools.length === 0) return false;
+    for (const pattern of excludeTools) {
+        if (matchToolPattern(toolName, pattern)) return true;
+    }
+    return false;
+}
+
 function isExcludedFromCcrArchive(
     toolName: string | undefined,
     retrieveToolName: string,
     excludeTools?: readonly string[],
 ): boolean {
-    if (!toolName) return false;
-    if (
-        ACP_TOOL_NAMES.has(toolName) ||
-        BLOCK_OP_TOOL_NAMES.has(toolName) ||
-        toolName === retrieveToolName
-    ) {
-        return true;
-    }
-    if (excludeTools && excludeTools.length > 0) {
-        for (const pattern of excludeTools) {
-            if (matchToolPattern(toolName, pattern)) return true;
-        }
-    }
-    return false;
+    return (
+        isHardExcludedFromCcrArchive(toolName, retrieveToolName) ||
+        isSoftExcludedFromCcrArchive(toolName, excludeTools)
+    );
 }
 
 function buildCallArgsByCallId(calls: readonly ExtractedCall[]): Map<string, string> {
@@ -2094,22 +2111,28 @@ export function applyBatchPrunePass<T extends BiliMessage>(
 
                 const passA: number[] = [];
                 const passB: number[] = [];
+                const passC: number[] = [];
+                const passD: number[] = [];
                 for (let i = 0; i < snipProtectedStart; i++) {
                     const m = out[i]!;
                     if (!m.id || isSyntheticAcpMessage(m) || plannedIds.has(m.id)) continue;
                     if (m.role !== "tool" && m.contentType !== "tool-result") continue;
                     if (messageCarriesInlineImage(m)) continue;
                     const toolName = effectiveToolResultName(m);
-                    if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+                    if (isHardExcludedFromCcrArchive(toolName, toolNameForRetrieve)) continue;
                     const text = readMessageText(m);
                     if (!isArchivableToolResultText(text)) continue;
                     if (countTokens(text) < cfg.snipMinToolTokens) continue;
                     if (!isValidArchiveRef(opts.refByRawId[m.id])) continue;
-                    if (isToolResultError(m, text, toolName)) passB.push(i);
-                    else passA.push(i);
+                    const softExcluded = isSoftExcludedFromCcrArchive(toolName, opts.excludeTools);
+                    const isErr = isToolResultError(m, text, toolName);
+                    if (!softExcluded && !isErr) passA.push(i);
+                    else if (!softExcluded) passB.push(i);
+                    else if (!isErr) passC.push(i);
+                    else passD.push(i);
                 }
 
-                for (const idx of [...passA, ...passB]) {
+                for (const idx of [...passA, ...passB, ...passC, ...passD]) {
                     if (plannedTokens <= targetTokens) break;
                     const msg = out[idx]!;
                     const text = readMessageText(msg);
@@ -2139,7 +2162,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             if (plannedSnipSavings > 0) {
                 const needToShed = Math.max(1, effectiveTokens - targetTokens);
                 const reachesTarget = effectiveTokens - plannedSnipSavings <= targetTokens;
-                const hardCliff = effectiveTokens >= modelContextLimit * 0.92;
+                const hardCliffRatio =
+                    typeof opts.hardCliffRatio === "number" &&
+                    Number.isFinite(opts.hardCliffRatio) &&
+                    opts.hardCliffRatio > 0 &&
+                    opts.hardCliffRatio <= 1
+                        ? opts.hardCliffRatio
+                        : 0.92;
+                const hardCliff = effectiveTokens >= modelContextLimit * hardCliffRatio;
                 const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache;
                 const turnsSinceLastSnip =
                     typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0

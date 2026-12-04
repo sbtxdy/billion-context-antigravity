@@ -194,6 +194,17 @@ export interface ProcessTurnInput {
   /** Optional token count used specifically by emergency-truncate (defaults to
    *  tokenCount when omitted). */
   truncateTokenCount?: number;
+  /** Optional host-validated calibration multiplier (clamped to [0.5, 2.5])
+   *  applied ONLY to pending tier mass threshold checks inside decideNudge.
+   *  Never mutates <acp> tags, tokenSnapshot, or unscaled breakdown.pendingT1. */
+  pendingTokenScale?: number;
+  /** Optional post-CCR inbound delta projection for turns continuing from a
+   *  previous usage-grade anchor: adds calibrated tokens of newly arrived
+   *  non-synthetic messages (outside knownIds) after ccrStoreNode runs. */
+  inboundDeltaProjection?: {
+    knownIds: ReadonlySet<string>;
+    scale?: number;
+  };
 }
 
 export interface ApplyCompressionInput {
@@ -237,6 +248,16 @@ const MAX_TRUNCATE_LATCH = 64;
  *  it behind a never-draining T1. Measured against the fire's pendingT1, so
  *  eager lanes (fold the whole offer) never trip it. */
 export const STALL_HARVEST_RATIO = 0.5;
+
+const MIN_TOKEN_SCALE = 0.5;
+const MAX_TOKEN_SCALE = 2.5;
+
+function sanitizeTokenScale(scale: number | undefined): number {
+  if (typeof scale !== "number" || !Number.isFinite(scale) || scale <= 0) {
+    return 1;
+  }
+  return Math.min(MAX_TOKEN_SCALE, Math.max(MIN_TOKEN_SCALE, scale));
+}
 
 function rangeError(
   spec: { startRef: string; endRef: string },
@@ -1120,6 +1141,17 @@ export function createCore(ports: Ports = {}): CompressionCore {
       );
     }
     const contentStore = input.contentStore ?? createContentStore();
+    const pendingTokenScale = sanitizeTokenScale(input.pendingTokenScale);
+    const projIn = input.inboundDeltaProjection;
+    const inboundDeltaProjection =
+      projIn &&
+      projIn.knownIds.size > 0 &&
+      input.messages.some((m) => projIn.knownIds.has(m.id))
+        ? {
+            knownIds: projIn.knownIds,
+            scale: sanitizeTokenScale(projIn.scale),
+          }
+        : undefined;
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
@@ -1129,6 +1161,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       absorbViewMode: input.absorbViewMode,
       deferNewEmergencyTruncate: input.deferNewEmergencyTruncate,
       truncateTokenCount: input.truncateTokenCount,
+      ...(pendingTokenScale !== 1 ? { pendingTokenScale } : {}),
+      ...(inboundDeltaProjection ? { inboundDeltaProjection } : {}),
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1176,6 +1210,12 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       contentStore: ccrEffect?.store ?? contentStore,
+      ...(result.effects.effectiveTokenCount !== undefined
+        ? { effectiveTokenCount: result.effects.effectiveTokenCount }
+        : {}),
+      ...((result.effects.projectedInboundDelta ?? 0) > 0
+        ? { projectedInboundDelta: result.effects.projectedInboundDelta }
+        : {}),
     };
   }
 
@@ -1420,6 +1460,45 @@ function isOutboundSyntheticMessageId(id: string): boolean {
     if (id.startsWith(prefix)) return true;
   }
   return false;
+}
+
+function isSyntheticDeltaMessageId(id: string): boolean {
+  return (
+    isOutboundSyntheticMessageId(id) ||
+    id.startsWith("acp_") ||
+    id.startsWith(RETRIEVED_ID_PREFIX)
+  );
+}
+
+function resolveEffectiveTurnTokens(
+  io: NodeIO,
+  ctx: PipelineContext,
+): { effectiveTokenCount: number; projectedInboundDelta: number } {
+  if (io.effects.effectiveTokenCount !== undefined) {
+    return {
+      effectiveTokenCount: io.effects.effectiveTokenCount,
+      projectedInboundDelta: io.effects.projectedInboundDelta ?? 0,
+    };
+  }
+  const proj = ctx.inboundDeltaProjection;
+  if (!proj) {
+    return { effectiveTokenCount: ctx.tokenCount, projectedInboundDelta: 0 };
+  }
+  let rawDelta = 0;
+  for (const m of io.messages) {
+    if (!m.id || proj.knownIds.has(m.id) || isSyntheticDeltaMessageId(m.id)) {
+      continue;
+    }
+    rawDelta += countMessageTokens(m, ctx.countTokens);
+  }
+  const projectedInboundDelta = Math.round(rawDelta * proj.scale);
+  if (projectedInboundDelta <= 0) {
+    return { effectiveTokenCount: ctx.tokenCount, projectedInboundDelta: 0 };
+  }
+  return {
+    effectiveTokenCount: ctx.tokenCount + projectedInboundDelta,
+    projectedInboundDelta,
+  };
 }
 
 function createStampTimestampsNode(enabled: boolean): PipelineNode {
@@ -1728,14 +1807,18 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
 const nudgeNode: PipelineNode = {
   name: "nudge-inject",
   run(io, ctx) {
+    const { effectiveTokenCount, projectedInboundDelta } =
+      resolveEffectiveTurnTokens(io, ctx);
     const nudge = decideNudge({
-      tokenCount: ctx.tokenCount,
+      tokenCount: effectiveTokenCount,
       tokenCountSource: ctx.tokenCountSource,
       config: ctx.config,
       state: io.state,
       messages: io.messages,
       recommendation: io.effects.recommendation,
       countTokens: ctx.countTokens,
+      pendingTokenScale: ctx.pendingTokenScale,
+      projectedInboundDelta,
     });
 
     let stamped = { ...io.state.nudge };
@@ -1754,9 +1837,9 @@ const nudgeNode: PipelineNode = {
     // until the over-limit band).
     if (
       stamped.lastPerMessageNudgeTokens === 0 ||
-      ctx.tokenCount < stamped.lastPerMessageNudgeTokens
+      effectiveTokenCount < stamped.lastPerMessageNudgeTokens
     ) {
-      stamped.lastPerMessageNudgeTokens = ctx.tokenCount;
+      stamped.lastPerMessageNudgeTokens = effectiveTokenCount;
     }
     // lastNudgeShownTokens keeps its 0-vs->0 "pending nudge" meaning but its
     // LEVEL rides down with the same rule: decideNudge keys growth to the
@@ -1764,9 +1847,9 @@ const nudgeNode: PipelineNode = {
     // level is the same dead-zone as a stale-high baseline.
     if (
       stamped.lastNudgeShownTokens > 0 &&
-      ctx.tokenCount < stamped.lastNudgeShownTokens
+      effectiveTokenCount < stamped.lastNudgeShownTokens
     ) {
-      stamped.lastNudgeShownTokens = ctx.tokenCount;
+      stamped.lastNudgeShownTokens = effectiveTokenCount;
     }
     // Per-tier cadence stamps ride down too, so a scale switch (an adapter
     // moving from session-tree accounting to sent-view estimation) or any
@@ -1781,7 +1864,7 @@ const nudgeNode: PipelineNode = {
       const stamps = stamped.lastShownByTier ?? {};
       let drifted = false;
       for (const stamp of Object.values(stamps)) {
-        if (stamp > ctx.tokenCount) {
+        if (stamp > effectiveTokenCount) {
           drifted = true;
           break;
         }
@@ -1789,21 +1872,21 @@ const nudgeNode: PipelineNode = {
       if (drifted) {
         const lowered: Record<number, number> = {};
         for (const [tier, stamp] of Object.entries(stamps)) {
-          lowered[Number(tier)] = Math.min(stamp, ctx.tokenCount);
+          lowered[Number(tier)] = Math.min(stamp, effectiveTokenCount);
         }
         stamped.lastShownByTier = lowered as typeof stamped.lastShownByTier;
       }
     }
 
     if (nudge.shouldInject) {
-      stamped.lastNudgeShownTokens = ctx.tokenCount;
+      stamped.lastNudgeShownTokens = effectiveTokenCount;
       // Record the injected tier's own cadence baseline. Shared baseline
       // (lastNudgeShownTokens) suppresses lower-priority tiers within this
       // turn; the per-tier entry throttles re-firing of the SAME tier.
       if (nudge.tier !== null) {
         stamped.lastShownByTier = {
           ...stamped.lastShownByTier,
-          [nudge.tier]: ctx.tokenCount,
+          [nudge.tier]: effectiveTokenCount,
         };
       }
       // #5698: bank the offered tier-1 mass as the compliance denominator —
@@ -1817,7 +1900,13 @@ const nudgeNode: PipelineNode = {
     return {
       ...io,
       state: { ...io.state, nudge: stamped },
-      effects: { ...io.effects, nudge },
+      effects: {
+        ...io.effects,
+        nudge,
+        ...(ctx.inboundDeltaProjection
+          ? { effectiveTokenCount, projectedInboundDelta }
+          : {}),
+      },
     };
   },
 };
@@ -1920,7 +2009,9 @@ function evaluateEmergencyTruncateOutcome(params: {
 const emergencyTruncateNode: PipelineNode = {
   name: "emergency-truncate",
   run(io, ctx) {
-    const effectiveTokenCount = ctx.truncateTokenCount ?? ctx.tokenCount;
+    const effectiveTokenCount =
+      ctx.truncateTokenCount ??
+      resolveEffectiveTurnTokens(io, ctx).effectiveTokenCount;
     const usage =
       ctx.config.modelContextLimit > 0
         ? effectiveTokenCount / ctx.config.modelContextLimit
@@ -2444,6 +2535,8 @@ interface NudgeInput {
   messages: CoreMessage[];
   recommendation?: Recommendation;
   countTokens: (t: string) => number;
+  pendingTokenScale?: number;
+  projectedInboundDelta?: number;
 }
 
 function resolveAdaptiveGrowth(
@@ -2641,9 +2734,27 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   let injectedTier: CompressionTier | null = null;
   let injectedReason = "";
   let bestPending = 0;
-  const t1Eff = tiers[1]?.pending ?? 0;
-  const t2Pen = tiers[2]?.pending ?? 0;
-  const t3Pen = tiers[3]?.pending ?? 0;
+  const scale = sanitizeTokenScale(input.pendingTokenScale);
+  const scalePending = (p: number): number =>
+    scale === 1 ? p : Math.round(p * scale);
+  const t1EffRaw = tiers[1]?.pending ?? 0;
+  const t2PenRaw = tiers[2]?.pending ?? 0;
+  const t3PenRaw = tiers[3]?.pending ?? 0;
+  const t1Eff = scalePending(t1EffRaw);
+  const t2Pen = scalePending(t2PenRaw);
+  const t3Pen = scalePending(t3PenRaw);
+  const scaledPendingByTier: Record<number, number> = {
+    1: t1Eff,
+    2: t2Pen,
+    3: t3Pen,
+  };
+  const rawPendingByTier: Record<number, number> = {
+    1: t1EffRaw,
+    2: t2PenRaw,
+    3: t3PenRaw,
+  };
+  const scaleTag = (raw: number): string =>
+    scale === 1 ? "" : ` (raw ${raw} × ${scale.toFixed(2)})`;
   const maxPending = Math.max(0, t1Eff, t2Pen, t3Pen);
   // #5698: the T1 channel is PROVEN non-draining — its last fire was answered
   // by a fold harvesting < STALL_HARVEST_RATIO of the offered pending
@@ -2743,7 +2854,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     }
     let best: CompressionTier | null = null;
     for (const t of candidates) {
-      const p = tiers[t]?.pending ?? 0;
+      const p = scaledPendingByTier[t] ?? 0;
       if (p > bestPending) {
         bestPending = p;
         best = t;
@@ -2762,8 +2873,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
       injectedReason =
         best === 1
-          ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
-          : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
+          ? `${label} T1: max effective pending ${bestPending}${scaleTag(t1EffRaw)}, usage ${Math.round(usage * 100)}%`
+          : `${label} T${best} distill: max pending ${bestPending}${scaleTag(rawPendingByTier[best] ?? 0)} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
     }
   } else if (growthReady) {
     // #5698 stall escalation: while the T1 channel is proven non-draining,
@@ -2778,7 +2889,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       if (cadenceMet) {
         injectedTier = 3;
         stallEscalated = true;
-        injectedReason = `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens) >= ${tierThresholds[3]}${config.nudge.tierGrowthTokens?.t3 === undefined ? " (1.5x)" : ""} and > T2 ${t2Pen}, usage ${Math.round(usage * 100)}%`;
+        injectedReason = `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens${scaleTag(t3PenRaw)}) >= ${tierThresholds[3]}${config.nudge.tierGrowthTokens?.t3 === undefined ? " (1.5x)" : ""} and > T2 ${t2Pen}, usage ${Math.round(usage * 100)}%`;
       }
     }
     if (
@@ -2792,12 +2903,12 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       if (cadenceMet) {
         injectedTier = 2;
         stallEscalated = true;
-        injectedReason = `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""}, usage ${Math.round(usage * 100)}%`;
+        injectedReason = `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens${scaleTag(t2PenRaw)}) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""}, usage ${Math.round(usage * 100)}%`;
       }
     }
     if (injectedTier === null && t1Eff >= tierThresholds[1]) {
       injectedTier = 1;
-      injectedReason = `T1 effective ${t1Eff} >= ${tierThresholds[1]}, growth ${growthSinceReference}, usage ${Math.round(usage * 100)}%`;
+      injectedReason = `T1 effective ${t1Eff}${scaleTag(t1EffRaw)} >= ${tierThresholds[1]}, growth ${growthSinceReference}, usage ${Math.round(usage * 100)}%`;
     } else if (
       injectedTier === null &&
       config.tiers.enabled &&
@@ -2810,7 +2921,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         injectedTier = 2;
         injectedReason = t2CountReady
           ? `T2 distill ready: ${t2Count} tier-1 blocks >= tier2Trigger ${config.tiers.tier2Trigger} (${t2Pen} tokens), usage ${Math.round(usage * 100)}%`
-          : `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
+          : `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens${scaleTag(t2PenRaw)}) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
       }
     } else if (
       injectedTier === null &&
@@ -2825,7 +2936,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         injectedTier = 3;
         injectedReason = t3CountReady
           ? `T3 condense ready: ${t3Count} tier-2 blocks >= tier3Trigger ${config.tiers.tier3Trigger} (${t3Pen} tokens), usage ${Math.round(usage * 100)}%`
-          : `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens) >= ${tierThresholds[3]}${config.nudge.tierGrowthTokens?.t3 === undefined ? " (1.5x)" : ""} and > T2 ${t2Pen} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
+          : `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens${scaleTag(t3PenRaw)}) >= ${tierThresholds[3]}${config.nudge.tierGrowthTokens?.t3 === undefined ? " (1.5x)" : ""} and > T2 ${t2Pen} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
       }
     }
   }
@@ -2860,11 +2971,12 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           ? t3Count >= config.tiers.tier3Trigger
           : false;
     const ready = eligible
-      .filter((t) => (tiers[t]?.pending ?? 0) >= tierThresholds[t])
-      .map((t) => `T${t} ${tiers[t]!.pending}`);
+      .filter((t) => (scaledPendingByTier[t] ?? 0) >= tierThresholds[t])
+      .map((t) => `T${t} ${scaledPendingByTier[t]}`);
     const readyCount = eligible
       .filter(
-        (t) => (tiers[t]?.pending ?? 0) < tierThresholds[t] && countReady(t),
+        (t) =>
+          (scaledPendingByTier[t] ?? 0) < tierThresholds[t] && countReady(t),
       )
       .map((t) => `T${t} ${t === 2 ? t2Count : t3Count} blocks (count)`);
     const readyAll = [...ready, ...readyCount];
@@ -2873,7 +2985,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     const blocked = eligible
       .filter(
         (t) =>
-          ((tiers[t]?.pending ?? 0) >= tierThresholds[t] || countReady(t)) &&
+          ((scaledPendingByTier[t] ?? 0) >= tierThresholds[t] ||
+            countReady(t)) &&
           (state.nudge.lastShownByTier[t] ?? 0) > 0 &&
           tokenCount - (state.nudge.lastShownByTier[t] ?? 0) <
             effectiveGrowthFloor,
@@ -2961,9 +3074,16 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       pressureDeferredNoSample: pressureDeferredNoSample ? 1 : 0,
       estimateHoldStreak,
       minPressureBenefit,
-      pendingT1: tiers[1]!.pending,
-      pendingT2: tiers[2]!.pending,
-      pendingT3: tiers[3]!.pending,
+      pendingT1: t1EffRaw,
+      pendingT2: t2PenRaw,
+      pendingT3: t3PenRaw,
+      ...(scale !== 1
+        ? { pendingTokenScale: scale, pendingT1Calibrated: t1Eff }
+        : {}),
+      ...(input.projectedInboundDelta !== undefined &&
+      input.projectedInboundDelta > 0
+        ? { projectedInboundDelta: input.projectedInboundDelta }
+        : {}),
       maxPending,
     },
     contextBreakdown: ctxBreakdown,

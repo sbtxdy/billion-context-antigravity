@@ -449,3 +449,188 @@ test("AC-3: validateConfig accepts valid routine guard fields and rejects invali
     ).some((e) => e.includes("ignoredGrowthBackoffMultiplier")),
   );
 });
+
+test("AC-18: pendingTokenScale calibrates tier threshold checks without mutating raw pendingT1, lastT1FirePending, or <acp> tags", () => {
+  const core = createCore();
+  // 20 messages * 24,000 chars ≈ 120K raw tokens compressible (< 150K t1 threshold)
+  const messages = makeHistory(20, 24_000);
+  const cfg = defaultConfig(524_288, {
+    preserveRecentMessages: 2,
+    preserveRecentTokens: 1_000,
+    compress: {
+      minCompressRange: 1_000,
+      maxSummaryLength: 20_000,
+      minSummaryLength: 50,
+    },
+    nudge: {
+      ...defaultConfig(524_288).nudge,
+      maxContextLimitPct: 0.55,
+      minContextLimitPct: 0.55,
+      emergencyThresholdPct: 0.75,
+      growthFloor: 100_000,
+      growthCap: 100_000,
+      minGrowthFloor: 20_000,
+      minGrowthRatio: 0.45,
+      minRoutineUsagePct: 0.42,
+      ignoredGrowthBackoffMultiplier: 2,
+      tierGrowthTokens: { t1: 150_000 },
+    },
+  });
+
+  // Unscaled: ~120K raw pendingT1 < 150K -> stays idle at 45.8% usage
+  const unscaled = core.processTurn({
+    messages,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 240_000,
+    tokenCountSource: "usage",
+    renderTags: "text-only",
+  });
+  assert.equal(unscaled.nudge?.shouldInject, false);
+  const rawPending = unscaled.nudge?.breakdown.pendingT1 ?? 0;
+  assert.ok(rawPending > 100_000 && rawPending < 150_000, `raw pendingT1=${rawPending}`);
+
+  // Scaled by 1.44: calibrated ~173K >= 150K -> fires T1, while raw pendingT1, lastT1FirePending, and <acp> tags remain untouched
+  const scaled = core.processTurn({
+    messages,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 240_000,
+    tokenCountSource: "usage",
+    renderTags: "text-only",
+    pendingTokenScale: 1.44,
+  });
+  assert.equal(scaled.nudge?.shouldInject, true);
+  assert.equal(scaled.nudge?.tier, 1);
+  assert.equal(scaled.nudge?.breakdown.pendingT1, rawPending);
+  assert.equal(scaled.state.nudge.lastT1FirePending, rawPending);
+  assert.equal(scaled.nudge?.breakdown.pendingTokenScale, 1.44);
+  assert.equal(scaled.nudge?.breakdown.pendingT1Calibrated, Math.round(rawPending * 1.44));
+  assert.deepEqual(
+    scaled.messages.map((m) => m.text),
+    unscaled.messages.map((m) => m.text),
+    "pendingTokenScale must never alter rendered <acp> tags",
+  );
+
+  // Clamping & invalid fallback checks: 10 -> 2.5, 0.1 -> 0.5, NaN -> 1
+  const clampedHi = core.processTurn({
+    messages,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 240_000,
+    tokenCountSource: "usage",
+    pendingTokenScale: 10,
+  });
+  assert.equal(clampedHi.nudge?.breakdown.pendingTokenScale, 2.5);
+
+  const clampedLo = core.processTurn({
+    messages,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 240_000,
+    tokenCountSource: "usage",
+    pendingTokenScale: 0.1,
+  });
+  assert.equal(clampedLo.nudge?.breakdown.pendingTokenScale, 0.5);
+  assert.equal(clampedLo.nudge?.shouldInject, false);
+
+  const invalidScale = core.processTurn({
+    messages,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 240_000,
+    tokenCountSource: "usage",
+    pendingTokenScale: Number.NaN,
+  });
+  assert.equal(invalidScale.nudge?.breakdown.pendingTokenScale, undefined);
+});
+
+test("AC-18: inboundDeltaProjection adds post-CCR calibrated new-message delta, skips CCR-archived arrivals, and stays inert without knownIds overlap", () => {
+  const core = createCore();
+  const cfg = defaultConfig(524_288, {
+    preserveRecentMessages: 2,
+    preserveRecentTokens: 500,
+    compress: {
+      minCompressRange: 1_000,
+      maxSummaryLength: 20_000,
+      minSummaryLength: 50,
+    },
+    ccr: {
+      enabled: true,
+      minToolTokens: 4_000,
+      excludeTools: ["read_file"],
+    },
+    nudge: {
+      ...defaultConfig(524_288).nudge,
+      maxContextLimitPct: 0.55,
+      minContextLimitPct: 0.55,
+      emergencyThresholdPct: 0.75,
+      growthFloor: 100_000,
+      growthCap: 100_000,
+      minGrowthFloor: 20_000,
+      minGrowthRatio: 0.45,
+      minRoutineUsagePct: 0.42,
+      ignoredGrowthBackoffMultiplier: 2,
+      tierGrowthTokens: { t1: 150_000 },
+    },
+  });
+
+  // Turn 1 baseline: 120K pending across older messages -> usage 210K (< 42%)
+  const t1Msgs: CoreMessage[] = makeHistory(16, 24_000);
+  const t1 = core.processTurn({
+    messages: t1Msgs,
+    state: seedBaseline(createInitialState(), 30_000),
+    config: cfg,
+    tokenCount: 210_000,
+    tokenCountSource: "usage",
+    renderTags: "text-only",
+  });
+  assert.equal(t1.nudge?.shouldInject, false);
+  const knownIds = new Set(Object.keys(t1.state.messageRefs.byRaw));
+
+  // Turn 2 burst:
+  // - Two new read_file outputs (excluded from CCR, ~30K raw tokens each = ~60K raw * 1.44 = ~86.4K) -> 210K + ~86.4K ≈ 296.4K (>= 55% = 288,358 -> OVER-LIMIT!)
+  // - One huge run_command output (120K chars = 30K raw) that ccrStoreNode archives down to ~40 tok placeholder
+  // - Two synthetic messages (acp_tail_1, retrieved_1) that must NOT inflate delta
+  const hugeBash = "line\n".repeat(24_000);
+  const t2Msgs: CoreMessage[] = [
+    ...t1Msgs,
+    { id: "call_rf1", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "rf1", text: "{}" },
+    { id: "res_rf1", role: "tool", contentType: "tool-result", toolName: "read_file", toolCallId: "rf1", text: "f1 ".repeat(40_000) },
+    { id: "call_rf2", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "rf2", text: "{}" },
+    { id: "res_rf2", role: "tool", contentType: "tool-result", toolName: "read_file", toolCallId: "rf2", text: "f2 ".repeat(40_000) },
+    { id: "call_sh", role: "assistant", contentType: "tool-call", toolName: "run_command", toolCallId: "sh1", text: "{}" },
+    { id: "res_sh", role: "tool", contentType: "tool-result", toolName: "run_command", toolCallId: "sh1", text: hugeBash },
+    { id: "acp_tail_1", role: "user", contentType: "text", text: "X".repeat(40_000) },
+    { id: "retrieved_1", role: "user", contentType: "text", text: "Y".repeat(40_000) },
+  ];
+
+  const t2 = core.processTurn({
+    messages: t2Msgs,
+    state: t1.state,
+    config: cfg,
+    contentStore: t1.contentStore,
+    tokenCount: 210_000,
+    tokenCountSource: "usage",
+    renderTags: "text-only",
+    pendingTokenScale: 1.44,
+    inboundDeltaProjection: { knownIds, scale: 1.44 },
+  });
+  assert.ok(t2.projectedInboundDelta && t2.projectedInboundDelta > 80_000 && t2.projectedInboundDelta < 105_000,
+    `delta (${t2.projectedInboundDelta}) must include read_file burst (~86K) and exclude pre-CCR run_command (~43K) and synthetic IDs`);
+  assert.equal(t2.effectiveTokenCount, 210_000 + t2.projectedInboundDelta!);
+  assert.equal(t2.nudge?.shouldInject, true, "same-turn burst must immediately cross 55% and inject OVER-LIMIT");
+  assert.match(t2.nudge?.reason ?? "", /^OVER-LIMIT/);
+
+  // No overlap between knownIds and messages (e.g., total history replacement): projection stays inert
+  const replaced = core.processTurn({
+    messages: makeHistory(4, 24_000),
+    state: createInitialState(),
+    config: cfg,
+    tokenCount: 210_000,
+    tokenCountSource: "usage",
+    inboundDeltaProjection: { knownIds: new Set(["never-seen-id"]), scale: 1.44 },
+  });
+  assert.equal(replaced.effectiveTokenCount, undefined);
+  assert.equal(replaced.projectedInboundDelta, undefined);
+});

@@ -360,12 +360,12 @@ test("emergency snip triggers at 60%, stops at 48%, archives losslessly, preserv
     }
 });
 
-test("bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip override", () => {
+test("bili-antigravity.json parses cleanly and merges Antigravity 66%/48% Gemini and 60%/44% Claude snip overrides", () => {
     const rawJson = JSON.parse(
         readFileSync(path.resolve(import.meta.dirname, "../../bili-antigravity.json"), "utf8"),
     ) as {
         compress: Record<string, unknown>;
-        providers: Record<string, { compress?: Record<string, unknown> }>;
+        providers: Record<string, { compress?: Record<string, unknown>; models?: Record<string, { context?: number; compress?: Record<string, unknown> }> }>;
     };
 
     const globalParsed = parseCompressSettings(rawJson.compress);
@@ -379,30 +379,42 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 44%/36% snip o
     assert.equal(globalParsed.batchPrune?.snipTriggerRatio, 0.85);
     assert.equal(globalParsed.batchPrune?.snipTargetRatio, 0.72);
 
-    const antigravityRaw = rawJson.providers["https://daily-cloudcode-pa.googleapis.com"]?.compress;
+    const antigravity = rawJson.providers["https://daily-cloudcode-pa.googleapis.com"];
+    const antigravityRaw = antigravity?.compress;
     assert.ok(antigravityRaw);
     const providerParsed = parseCompressSettings(antigravityRaw);
     assert.ok(providerParsed, "Antigravity provider compress settings must validate");
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
+    assert.equal(merged.modelContextLimit, 524_288);
     assert.equal(merged.batchPrune?.idleColdMinutes, 0);
     assert.equal(merged.batchPrune?.snipEnabled, true);
-    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.44);
-    assert.equal(merged.batchPrune?.snipTargetRatio, 0.36);
+    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.66);
+    assert.equal(merged.batchPrune?.snipTargetRatio, 0.48);
 
-    const kernelCfg = applyCompressSettings(defaultConfig(1_000_000), 1_000_000, merged);
+    const kernelCfg = applyCompressSettings(defaultConfig(524_288), 524_288, merged);
     assert.equal(kernelCfg.ccr?.exemptErrors, true);
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
     assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 0);
-    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.44);
-    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.36);
+    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.66);
+    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.48);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
     assert.equal(kernelCfg.compressAudit?.enabled, true);
     assert.equal(kernelCfg.compressAudit?.mode, "warn");
     assert.equal(kernelCfg.compressAudit?.dateGrounding, true);
     assert.equal(kernelCfg.compressAudit?.redactSecrets, true);
+
+    const claudeModelRaw = antigravity?.models?.["claude-opus-5-5-high"]?.compress;
+    assert.ok(claudeModelRaw);
+    const claudeModelParsed = parseCompressSettings(claudeModelRaw);
+    assert.ok(claudeModelParsed);
+    const claudeMerged = mergeCompress(globalParsed, providerParsed, claudeModelParsed);
+    assert.equal(claudeMerged.modelContextLimit, 840_000);
+    assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 0);
+    assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.60);
+    assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.44);
 
     // Invalid values rejected
     assert.equal(parseCompressSettings({ ccr: { previewMode: "xml" } }), undefined);
@@ -2088,4 +2100,232 @@ test("AC-R3-H3: estimate-grade emergency-snip avoids double-subtracting replayed
         _resetSessionsForTest();
         _resetStoreForTest();
     }
+});
+
+test("AC-15: emergency-snip prioritizes non-excluded tools then losslessly archives old excludeTools (read_file) to CCR before lossy truncate, while hard-excluding ACP/retrieve tools and keeping idle-tool-fold strict", () => {
+    const t0 = 1_700_000_000_000;
+    const bigBash = makeText("big-bash", 440_000); // ~110K tok
+    const oldRead1 = makeText("read-file-1", 200_000); // ~50K tok
+    const oldRead2 = makeText("read-file-2", 200_000); // ~50K tok
+    const acpRetrieveOut = makeText("retrieved-data", 40_000); // ~10K tok
+    const compressOut = makeText("compress-receipt", 40_000); // ~10K tok
+    const recentRead = makeText("recent-read", 80_000);
+
+    const cfg = {
+        enabled: true,
+        dedupReads: false,
+        purgeErrorInputs: false,
+        shedOldMedia: false,
+        idleColdMinutes: 5,
+        idleMinToolTokens: 500,
+        idleKeepRecentTools: 1,
+        minSavingsTokens: 8_000,
+        minCooldownTurns: 8,
+        snipEnabled: true,
+        snipTriggerRatio: 0.66,
+        snipTargetRatio: 0.48,
+        snipKeepRecentMessages: 2,
+        snipMinToolTokens: 250,
+    };
+
+    // 1. Priority: when non-excluded bash suffices to hit targetTokens, old read_file stays untouched
+    const mixedMsgs: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleAssistantCall("c_rf", "id_rf", "read_file", { Path: "src/a.ts" }),
+        makeGoogleToolResult("r_rf", "id_rf", "read_file", oldRead1),
+        makeGoogleAssistantCall("c_sh", "id_sh", "bash", { cmd: "npm test" }),
+        makeGoogleToolResult("r_sh", "id_sh", "bash", bigBash),
+        makeUserMsg("u_tail", "next"),
+        makeGoogleToolResult("r_tail", "id_tail", "read_file", recentRead),
+    ];
+    const belowTrigger = applyBatchPrunePass(mixedMsgs, {
+        config: cfg,
+        ledger: createBatchPruneLedger(),
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: { r_rf: "m00003", r_sh: "m00005", r_tail: "m00007" },
+        modelContextLimit: 524_288,
+        currentTokens: 280_000,
+        cachedPrefixTokens: 280_000,
+        countTokens,
+    });
+    assert.equal(belowTrigger.snipCommittedCount, 0, "280K is below 66% trigger");
+
+    const prioFired = applyBatchPrunePass(mixedMsgs, {
+        config: cfg,
+        ledger: createBatchPruneLedger(),
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: { r_rf: "m00003", r_sh: "m00005", r_tail: "m00007" },
+        modelContextLimit: 524_288,
+        currentTokens: 355_000, // 67.7% >= 66%; target ~251,658; passA bash (~110K) satisfies target alone
+        cachedPrefixTokens: 355_000,
+        countTokens,
+    });
+    assert.equal(prioFired.snipCommittedCount, 1);
+    assert.equal(prioFired.gateReason, "emergency-snip");
+    assert.equal(prioFired.messages[2]!.text, oldRead1, "passA bash must satisfy target before falling back to passC read_file");
+    assert.ok(isStoredPlaceholderText(prioFired.messages[4]!.text!));
+
+    // 2. Fallback & 4-bucket order + hard exclusions:
+    //    passA (non-excl non-err) -> passB (non-excl err) -> passC (soft-excl non-err) -> passD (soft-excl err),
+    //    while ACP tools, BLOCK_OP_TOOL_NAMES (delete_block), and custom retrieveToolName are always hard-excluded.
+    const errBash = makeText("err-bash", 120_000); // ~30K tok
+    const errRead = makeText("err-read", 120_000); // ~30K tok
+    const blockOpOut = makeText("block-op-out", 40_000); // ~10K tok
+    const customRetOut = makeText("custom-ret-out", 40_000); // ~10K tok
+    const pureReadMsgs: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleAssistantCall("c_ret", "id_ret", "custom_fetch", { ref: "m00001" }),
+        makeGoogleToolResult("r_ret", "id_ret", "custom_fetch", customRetOut),
+        makeGoogleAssistantCall("c_cmp", "id_cmp", "compress", { content: "x" }),
+        makeGoogleToolResult("r_cmp", "id_cmp", "compress", compressOut),
+        makeGoogleAssistantCall("c_blk", "id_blk", "acp_retire", { blockId: "b1" }),
+        makeGoogleToolResult("r_blk", "id_blk", "acp_retire", blockOpOut),
+        makeGoogleAssistantCall("c_rf1", "id_rf1", "read_file", { Path: "src/one.ts" }),
+        makeGoogleToolResult("r_rf1", "id_rf1", "read_file", oldRead1),
+        makeGoogleAssistantCall("c_rf2", "id_rf2", "read_file", { Path: "src/two.ts" }),
+        makeGoogleToolResult("r_rf2", "id_rf2", "read_file", oldRead2),
+        makeUserMsg("u_tail", "tail"),
+        makeGoogleToolResult("r_tail", "id_tail", "read_file", recentRead),
+    ];
+    const refsMap = { r_ret: "m00003", r_cmp: "m00005", r_blk: "m00007", r_rf1: "m00009", r_rf2: "m00011", r_tail: "m00013" };
+    const snipRes = applyBatchPrunePass(pureReadMsgs, {
+        config: cfg,
+        ledger: createBatchPruneLedger(),
+        nowMs: t0,
+        contentStore: createContentStore(),
+        retrieveToolName: "custom_fetch",
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: refsMap,
+        modelContextLimit: 524_288,
+        currentTokens: 350_000, // 66.8% >= 66%; both read_file (~50K each) shed down to ~250K <= 251.6K
+        cachedPrefixTokens: 350_000,
+        countTokens,
+    });
+    assert.equal(snipRes.snipCommittedCount, 2);
+    assert.equal(snipRes.gateReason, "emergency-snip");
+    assert.equal(snipRes.messages[2]!.text, customRetOut, "custom retrieveToolName is hard-excluded");
+    assert.equal(snipRes.messages[4]!.text, compressOut, "compress is hard-excluded");
+    assert.equal(snipRes.messages[6]!.text, blockOpOut, "BLOCK_OP_TOOL_NAMES (acp_retire) is hard-excluded");
+    assert.ok(isStoredPlaceholderText(snipRes.messages[8]!.text!), "old read_file #1 snipped to CCR placeholder");
+    assert.ok(isStoredPlaceholderText(snipRes.messages[10]!.text!), "old read_file #2 snipped to CCR placeholder");
+    assert.equal(snipRes.messages[12]!.text, recentRead, "recent tail stays protected");
+
+    const rec1 = applyRetrieve({ store: snipRes.contentStore!, ref: "m00009" });
+    const rec2 = applyRetrieve({ store: snipRes.contentStore!, ref: "m00011" });
+    assert.equal(rec1.ok && rec1.text, oldRead1, "old read_file #1 must recover byte-exact from CCR");
+    assert.equal(rec2.ok && rec2.text, oldRead2, "old read_file #2 must recover byte-exact from CCR");
+
+    const replayed = replayBatchPruneCommitted(pureReadMsgs, snipRes.ledger, {
+        refByRawId: refsMap,
+        contentStore: snipRes.contentStore,
+    });
+    assert.deepEqual(
+        replayed.messages.map((m) => m.text),
+        snipRes.messages.map((m) => m.text),
+        "replay after read_file emergency-snip must be byte-identical",
+    );
+
+    // 2b. Verify strict 4-bucket priority passA -> passB -> passC -> passD under partial target drain
+    const fourBucketMsgs: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleAssistantCall("c_rf_err", "id_rf_err", "read_file", { Path: "src/missing.ts" }),
+        makeGoogleToolResult("r_rf_err", "id_rf_err", "read_file", errRead, true), // passD (~30K)
+        makeGoogleAssistantCall("c_rf_ok", "id_rf_ok", "read_file", { Path: "src/ok.ts" }),
+        makeGoogleToolResult("r_rf_ok", "id_rf_ok", "read_file", oldRead1), // passC (~50K)
+        makeGoogleAssistantCall("c_sh_err", "id_sh_err", "bash", { cmd: "fail" }),
+        makeGoogleToolResult("r_sh_err", "id_sh_err", "bash", errBash, true), // passB (~30K)
+        makeGoogleAssistantCall("c_sh_ok", "id_sh_ok", "bash", { cmd: "ok" }),
+        makeGoogleToolResult("r_sh_ok", "id_sh_ok", "bash", bigBash.slice(0, 120_000)), // passA (~30K)
+        makeUserMsg("u_tail", "tail"),
+        makeGoogleToolResult("r_tail", "id_tail", "read_file", recentRead),
+    ];
+    // currentTokens = 350_000, target ~251,658 -> need ~98.3K: drains passA (30K) + passB (30K) + passC (50K) = 110K, leaving passD (errRead) intact!
+    const fourBucketRes = applyBatchPrunePass(fourBucketMsgs, {
+        config: cfg,
+        ledger: createBatchPruneLedger(),
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: { r_rf_err: "m00003", r_rf_ok: "m00005", r_sh_err: "m00007", r_sh_ok: "m00009", r_tail: "m00011" },
+        modelContextLimit: 524_288,
+        currentTokens: 350_000,
+        cachedPrefixTokens: 350_000,
+        countTokens,
+    });
+    assert.equal(fourBucketRes.snipCommittedCount, 3);
+    assert.equal(fourBucketRes.messages[2]!.text, errRead, "passD (soft-excl error) stays untouched when passA+B+C already hit target");
+    assert.ok(isStoredPlaceholderText(fourBucketRes.messages[4]!.text!), "passC snipped third");
+    assert.ok(isStoredPlaceholderText(fourBucketRes.messages[6]!.text!), "passB snipped second");
+    assert.ok(isStoredPlaceholderText(fourBucketRes.messages[8]!.text!), "passA snipped first");
+
+    // 2c. hardCliffRatio overrides 0.92 default during cooldown at 76% usage when planned savings < 15% cooldownBreakSavings
+    const cooldownMsgs: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleAssistantCall("c_rf_cool", "id_rf_cool", "read_file", { Path: "src/cool.ts" }),
+        makeGoogleToolResult("r_rf_cool", "id_rf_cool", "read_file", makeText("cool-read", 160_000)), // ~40K tok < 15% of 398K (~59.8K)
+        makeUserMsg("u_tail", "tail"),
+        makeGoogleToolResult("r_tail", "id_tail", "read_file", recentRead),
+    ];
+    const cooldownRefs = { r_rf_cool: "m00003", r_tail: "m00005" };
+    const cooldownLedger = { ...createBatchPruneLedger(), turnCounter: 3, lastSnipTurn: 2 };
+    const cooldownBlocked = applyBatchPrunePass(cooldownMsgs, {
+        config: cfg,
+        ledger: cooldownLedger,
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: cooldownRefs,
+        modelContextLimit: 524_288,
+        currentTokens: Math.round(524_288 * 0.76),
+        cachedPrefixTokens: Math.round(524_288 * 0.76),
+        countTokens,
+    });
+    assert.equal(cooldownBlocked.snipCommittedCount, 0, "default 0.92 hardCliff keeps cooldown at 76% when savings < 15%");
+    assert.equal(cooldownBlocked.gateReason, "cooldown");
+
+    const cliffAligned = applyBatchPrunePass(cooldownMsgs, {
+        config: cfg,
+        ledger: cooldownLedger,
+        nowMs: t0,
+        contentStore: createContentStore(),
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: cooldownRefs,
+        modelContextLimit: 524_288,
+        currentTokens: Math.round(524_288 * 0.76),
+        cachedPrefixTokens: Math.round(524_288 * 0.76),
+        hardCliffRatio: 0.75,
+        countTokens,
+    });
+    assert.equal(cliffAligned.snipCommittedCount, 1, "hardCliffRatio=0.75 bypasses cooldown before lossy truncate");
+    assert.equal(cliffAligned.gateReason, "emergency-snip");
+
+    // 3. idle-tool-fold below snip threshold continues to respect excludeTools strictly
+    const idleLedger = createBatchPruneLedger();
+    idleLedger.lastPassAtMs = t0;
+    const idleRes = applyBatchPrunePass(pureReadMsgs, {
+        config: cfg,
+        ledger: idleLedger,
+        nowMs: t0 + 10 * 60_000,
+        contentStore: createContentStore(),
+        retrieveToolName: "custom_fetch",
+        allowCcrArchive: true,
+        excludeTools: ["read_file"],
+        refByRawId: refsMap,
+        modelContextLimit: 524_288,
+        currentTokens: 150_000,
+        cachedPrefixTokens: 150_000,
+        countTokens,
+    });
+    assert.equal(idleRes.committedNow, 0, "idle-tool-fold must still skip excludeTools (read_file)");
+    assert.equal(idleRes.messages[8]!.text, oldRead1);
 });

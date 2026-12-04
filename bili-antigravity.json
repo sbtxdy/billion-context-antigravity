@@ -71,49 +71,109 @@
   "providers": {
     "https://daily-cloudcode-pa.googleapis.com": {
       "compress": {
-        "maxContextLimit": "40%",
-        "emergencyThresholdPercent": "46%",
+        "modelContextLimit": 524288,
+        "maxContextLimit": "55%",
+        "emergencyThresholdPercent": "75%",
         "outputHeadroomMaxPct": 0,
-        "nudgeMinUsage": "35%",
+        "nudgeMinUsage": "42%",
         "nudgeIgnoredBackoff": 2,
-        "nudgeGrowthTokens": 180000,
-        "tierNudgeTokens": { "t1": 220000 },
-        "priceProfile": { "w": 1, "r": 0.1, "q": 5 },
+        "nudgeGrowthTokens": 100000,
+        "tierNudgeTokens": { "t1": 150000 },
+        "priceProfile": { "w": 1, "r": 0.05, "q": 5 },
         "batchPrune": {
           "idleColdMinutes": 0,
-          "snipTriggerRatio": 0.44,
-          "snipTargetRatio": 0.36
+          "snipTriggerRatio": 0.66,
+          "snipTargetRatio": 0.48
         }
       },
       "models": {
-        "gemini-4-neon-xhigh": { "output": 262144 },
-        "gemini-4-neon-high": { "output": 262144 },
-        "gemini-4-neon-medium": { "output": 262144 },
-        "gemini-4-neon-low": { "output": 262144 },
-        "gemini-4-neon": { "output": 262144 },
-        "gemini-4-hydrogen-xhigh": { "output": 262144 },
-        "gemini-4-hydrogen-high": { "output": 262144 },
-        "gemini-4-hydrogen-tiered-xhigh": { "output": 262144 },
-        "gemini-4-hydrogen-tiered-high": { "output": 262144 },
+        "gemini-4-neon-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-neon-high": { "context": 524288, "output": 262144 },
+        "gemini-4-neon-medium": { "context": 524288, "output": 262144 },
+        "gemini-4-neon-low": { "context": 524288, "output": 262144 },
+        "gemini-4-neon": { "context": 524288, "output": 262144 },
+        "gemini-4-carbon-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-carbon-high": { "context": 524288, "output": 262144 },
+        "gemini-4-carbon": { "context": 524288, "output": 262144 },
+        "gemini-4-argon-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-argon-high": { "context": 524288, "output": 262144 },
+        "gemini-4-argon": { "context": 524288, "output": 262144 },
+        "gemini-4-helix-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-helix-high": { "context": 524288, "output": 262144 },
+        "gemini-4-helix": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen-high": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen-tiered-xhigh": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen-tiered-high": { "context": 524288, "output": 262144 },
+        "gemini-4-hydrogen-sonar": { "context": 524288, "output": 262144 },
         "claude-opus-5-5-high": {
-          "context": 1000000,
+          "context": 840000,
           "output": 128000,
-          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+          "compress": {
+            "modelContextLimit": 840000,
+            "maxContextLimit": "48%",
+            "emergencyThresholdPercent": "70%",
+            "nudgeMinUsage": "36%",
+            "nudgeGrowthTokens": 140000,
+            "tierNudgeTokens": { "t1": 200000 },
+            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
+            "batchPrune": {
+              "snipTriggerRatio": 0.60,
+              "snipTargetRatio": 0.44
+            }
+          }
         },
         "claude-opus-5-5": {
-          "context": 1000000,
+          "context": 840000,
           "output": 128000,
-          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+          "compress": {
+            "modelContextLimit": 840000,
+            "maxContextLimit": "48%",
+            "emergencyThresholdPercent": "70%",
+            "nudgeMinUsage": "36%",
+            "nudgeGrowthTokens": 140000,
+            "tierNudgeTokens": { "t1": 200000 },
+            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
+            "batchPrune": {
+              "snipTriggerRatio": 0.60,
+              "snipTargetRatio": 0.44
+            }
+          }
         },
         "claude-opus-4-6": {
-          "context": 1000000,
+          "context": 840000,
           "output": 128000,
-          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+          "compress": {
+            "modelContextLimit": 840000,
+            "maxContextLimit": "48%",
+            "emergencyThresholdPercent": "70%",
+            "nudgeMinUsage": "36%",
+            "nudgeGrowthTokens": 140000,
+            "tierNudgeTokens": { "t1": 200000 },
+            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
+            "batchPrune": {
+              "snipTriggerRatio": 0.60,
+              "snipTargetRatio": 0.44
+            }
+          }
         },
         "claude-sonnet-4-6": {
-          "context": 1000000,
+          "context": 840000,
           "output": 64000,
-          "compress": { "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 } }
+          "compress": {
+            "modelContextLimit": 840000,
+            "maxContextLimit": "48%",
+            "emergencyThresholdPercent": "70%",
+            "nudgeMinUsage": "36%",
+            "nudgeGrowthTokens": 140000,
+            "tierNudgeTokens": { "t1": 200000 },
+            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
+            "batchPrune": {
+              "snipTriggerRatio": 0.60,
+              "snipTargetRatio": 0.44
+            }
+          }
         }
       }
     }

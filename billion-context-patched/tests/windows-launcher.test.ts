@@ -213,6 +213,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
 
     const agyProvider = raw.providers?.["https://daily-cloudcode-pa.googleapis.com"];
     assert.ok(agyProvider, "Antigravity provider block must exist");
+    assert.equal(agyProvider.compress?.modelContextLimit, 524_288);
     const emergencyPct = Number.parseFloat(String(agyProvider.compress?.emergencyThresholdPercent ?? ""));
     const snipTrigger = Number(agyProvider.compress?.batchPrune?.snipTriggerRatio);
     const snipTarget = Number(agyProvider.compress?.batchPrune?.snipTargetRatio);
@@ -220,6 +221,18 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     assert.ok(Number.isFinite(emergencyPct) && emergencyPct > 0);
     assert.ok(snipTarget > 0 && snipTarget < snipTrigger, "snipTargetRatio must be below snipTriggerRatio");
     assert.ok(snipTrigger * 100 < emergencyPct, "lossless snip must trigger before hard emergency threshold");
+    for (const [mName, mCfg] of Object.entries(agyProvider.models ?? {}) as [string, any][]) {
+        if (mName.startsWith("gemini-4-")) {
+            assert.equal(mCfg.context, 524_288, `${mName} must enforce 512k context`);
+        } else if (mName.startsWith("claude-")) {
+            assert.equal(mCfg.context, 840_000, `${mName} must enforce 840k context`);
+            assert.equal(mCfg.compress?.modelContextLimit, 840_000, `${mName} compress.modelContextLimit must enforce 840k`);
+            const cEmergency = Number.parseFloat(String(mCfg.compress?.emergencyThresholdPercent ?? ""));
+            const cSnipTrig = Number(mCfg.compress?.batchPrune?.snipTriggerRatio);
+            const cSnipTgt = Number(mCfg.compress?.batchPrune?.snipTargetRatio);
+            assert.ok(cSnipTgt > 0 && cSnipTgt < cSnipTrig && cSnipTrig * 100 < cEmergency, `${mName} snip watermarks must precede emergency`);
+        }
+    }
 });
 
 test("PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines", async (t) => {

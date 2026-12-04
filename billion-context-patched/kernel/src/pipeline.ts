@@ -23,6 +23,14 @@ export interface PipelineContext {
   /** Optional calibrated/post-fold token count specifically for emergency-truncate
    *  threshold evaluation (defaults to tokenCount when omitted). */
   readonly truncateTokenCount?: number;
+  /** Optional host calibration multiplier for pending tier mass checks. */
+  readonly pendingTokenScale?: number;
+  /** Optional post-CCR inbound delta projection config (adds calibrated new-
+   *  message tokens above an existing usage anchor). */
+  readonly inboundDeltaProjection?: {
+    readonly knownIds: ReadonlySet<string>;
+    readonly scale: number;
+  };
 }
 
 export interface NodeEffects {
@@ -45,6 +53,10 @@ export interface NodeEffects {
    *  pre-transform-snapshot node so the view-latch node can replay latched
    *  bytes for messages the transform nodes dropped or rewrote. */
   preTransformMessages?: CoreMessage[];
+  /** Effective token count after post-CCR inbound delta projection. */
+  effectiveTokenCount?: number;
+  /** Projected calibrated inbound delta tokens for this turn. */
+  projectedInboundDelta?: number;
   readonly [key: string]: unknown;
 }
 

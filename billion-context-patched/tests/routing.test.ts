@@ -289,7 +289,7 @@ test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravi
     }
     const baseUrl = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent";
 
-    // Variant suffix fallback inherits 1M window, configured output, and priceProfile
+    // Variant suffix fallback inherits 840k window, configured output, and priceProfile
     for (const [variant, expectedDeclared, expectedOutput] of [
         ["claude-opus-4-6-thinking", "claude-opus-4-6", 128_000],
         ["claude-sonnet-4-6-thinking", "claude-sonnet-4-6", 64_000],
@@ -298,22 +298,24 @@ test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravi
         const resolved = resolveModelEntry(routes, baseUrl, variant);
         assert.equal(resolved.declaredName, expectedDeclared, `${variant} must fall back to ${expectedDeclared}`);
         assert.equal(resolved.viaNormalization, true);
-        assert.equal(resolveConfiguredContextLimit(routes, baseUrl, variant), 1_000_000, `${variant} must inherit 1M context`);
+        assert.equal(resolveConfiguredContextLimit(routes, baseUrl, variant), 840_000, `${variant} must inherit 840k context`);
         assert.equal(resolveConfiguredOutputLimit(routes, baseUrl, variant), expectedOutput, `${variant} must inherit output ceiling`);
         const comp = resolveCompress(routes, baseUrl, variant);
         assert.deepEqual(comp.priceProfile, { w: 1.25, r: 0.1, q: 5 }, `${variant} must inherit priceProfile`);
+        assert.equal(comp.modelContextLimit, 840_000, `${variant} must inherit 840k compress.modelContextLimit`);
     }
 
-    // Multi-suffix peel: gemini-4-neon-tiered-xhigh -> gemini-4-neon
+    // Multi-suffix peel: gemini-4-neon-tiered-xhigh -> gemini-4-neon (512k Antigravity window)
     const neonTiered = resolveModelEntry(routes, baseUrl, "gemini-4-neon-tiered-xhigh");
     assert.equal(neonTiered.declaredName, "gemini-4-neon");
     assert.equal(neonTiered.viaNormalization, true);
     assert.equal(resolveConfiguredOutputLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 262_144);
-    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 1_048_576);
+    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 524_288);
+    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-hydrogen-sonar"), 524_288);
 
     // Exact match always wins over variant stripping
     const exactOpusHigh = resolveModelEntry(routes, baseUrl, "claude-opus-5-5-high");
-    assert.equal(exactOpusHigh.entry?.context, 1_000_000);
+    assert.equal(exactOpusHigh.entry?.context, 840_000);
     assert.equal(exactOpusHigh.viaNormalization, undefined, "exact match must not report viaNormalization");
     assert.equal(exactOpusHigh.declaredName, undefined);
 

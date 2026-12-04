@@ -339,6 +339,27 @@ export async function prepareGoogle(
             const scaledText = applyEstimateCalibration(textOverhead, kFactor, session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamOrigin));
             return Math.min(tokenCount, Math.round(scaledText + inboundImageTokens));
         })();
+        const rawKFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
+        const normCalOrigin = normalizeUpstreamOrigin(session.stats.calibratedEstimateOrigin);
+        const normReqOrigin = normalizeUpstreamOrigin(upstreamOrigin);
+        const kOriginMatches =
+            rawKFactor !== undefined &&
+            normCalOrigin !== undefined &&
+            normReqOrigin !== undefined &&
+            normCalOrigin === normReqOrigin;
+        const calibratedScale = kOriginMatches ? Math.min(2.5, Math.max(0.5, rawKFactor)) : 1;
+        const archiveSavingsScale = calibratedScale < 1 ? calibratedScale : 1;
+        const canProjectInboundDelta =
+            !isTitleGen &&
+            internalRebuild !== true &&
+            !preTurnRewriteHandled &&
+            !postRebuildAnchor &&
+            tokenCountSource === "usage" &&
+            session.stats.lastInputTokensSource === "usage" &&
+            tokenCount > 0 &&
+            (session.stats.compressCreditTokens ?? 0) === 0 &&
+            session.stats.pendingFoldUsage !== true &&
+            knownRefsBefore.size > 0;
         const turn = core.processTurn({
             messages: renderMsgs,
             state: session.state,
@@ -350,8 +371,14 @@ export async function prepareGoogle(
             absorbViewMode,
             ...(deferTruncateToPostSnip ? { deferNewEmergencyTruncate: true } : {}),
             ...(truncateTokenCountForProcessTurn !== undefined ? { truncateTokenCount: truncateTokenCountForProcessTurn } : {}),
+            ...(calibratedScale !== 1 ? { pendingTokenScale: calibratedScale } : {}),
+            ...(canProjectInboundDelta ? { inboundDeltaProjection: { knownIds: knownRefsBefore, scale: calibratedScale } } : {}),
         });
         session.state = turn.state;
+        const effectiveTokenCount = turn.effectiveTokenCount ?? tokenCount;
+        if ((turn.projectedInboundDelta ?? 0) > 0) {
+            log("debug", `[${sessionId}] [inbound-delta] +${turn.projectedInboundDelta} tok (base=${tokenCount} -> effective=${effectiveTokenCount}, scale=${calibratedScale.toFixed(2)})`);
+        }
         // Conservative lower-bound tokens saved by PRIOR-TURN tool outputs newly
         // archived into CCR on THIS turn. Restrict to `knownRefsBefore.has(tm.id)`
         // so newly arrived messages on this turn (absent from the prior usage
@@ -370,6 +397,9 @@ export async function prepareGoogle(
                 const origText = rawById.get(tm.id);
                 if (!origText || origText.length <= tm.text.length) continue;
                 ccrNewSavedTokens += Math.max(0, Math.floor((origText.length - tm.text.length) / 4));
+            }
+            if (archiveSavingsScale < 1 && ccrNewSavedTokens > 0) {
+                ccrNewSavedTokens = Math.round(ccrNewSavedTokens * archiveSavingsScale);
             }
         }
         if (!deferTruncateToPostSnip && (turn.truncatedCount ?? 0) > 0) {
@@ -469,7 +499,7 @@ export async function prepareGoogle(
             if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
         }
         storeEffectiveAbsorb(session, loopConfig);
-        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount, absorbViewMode);
+        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, effectiveTokenCount, absorbViewMode);
         if (absorbActive || (session.state.viewLatches !== undefined && Object.keys(session.state.viewLatches).length > 0)) {
             const inboundTextById = new Map<string, string>();
             for (const m of renderMsgs) {
@@ -532,7 +562,7 @@ export async function prepareGoogle(
                 session,
                 turn.nudge,
                 loopConfig.compress.minCompressRange,
-                tokenCount,
+                effectiveTokenCount,
                 emergencyGrowthStep,
                 loopConfig.nudge.maxContextLimitPct,
             );
@@ -563,11 +593,11 @@ export async function prepareGoogle(
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, emergencyGrowthStep, loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, effectiveTokenCount, emergencyGrowthStep, loopConfig.nudge.maxContextLimitPct)),
         });
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
+        const caLine = recordNudgeObservation(sessionId, turn, effectiveTokenCount, config.modelContextLimit, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log("info", diagNudge(turn, sessionId, effectiveTokenCount, config.modelContextLimit, model, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
@@ -601,7 +631,7 @@ export async function prepareGoogle(
             const imageCap = imageTokenCapFor(opts, upstreamOrigin);
             const snipSizing = ((): { currentTokens: number; currentTokensReflectsReplay: boolean } => {
                 if (tokenCountSource === "usage" || postRebuildAnchor === true) {
-                    return { currentTokens: tokenCount, currentTokensReflectsReplay: true };
+                    return { currentTokens: effectiveTokenCount, currentTokensReflectsReplay: true };
                 }
                 // Estimate-grade tokenCount may be a 2.5x-3.5x char-count upper bound
                 // (or pre-fold inbound bound); size emergency-snip against the current
@@ -649,6 +679,7 @@ export async function prepareGoogle(
                 modelContextLimit: config.modelContextLimit,
                 currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
+                ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (hasPendingFoldPrune) {
@@ -672,8 +703,8 @@ export async function prepareGoogle(
                 const postSnipTokens = Math.max(
                     0,
                     snipCurrentTokens
-                        - (snipSizing.currentTokensReflectsReplay ? 0 : bpRes.replayedSavingsTokens)
-                        - bpRes.committedSavingsTokens,
+                        - (snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale))
+                        - Math.round(bpRes.committedSavingsTokens * archiveSavingsScale),
                 );
                 const prevTruncState = session.state;
                 const defTrunc = core.applyDeferredEmergencyTruncate({
@@ -874,7 +905,7 @@ export async function prepareGoogle(
         if (turn.nudge?.shouldInject && nudgeOutcome !== "injected" && nudgeStampsBefore) {
             if (nudgeOutcome === "vetoed") {
                 if (nudgeStampsBefore.shown === 0) {
-                    session.state.nudge.lastPerMessageNudgeTokens = tokenCount;
+                    session.state.nudge.lastPerMessageNudgeTokens = effectiveTokenCount;
                     restoreNudgeStamps(session, nudgeStampsBefore);
                 }
             } else {
