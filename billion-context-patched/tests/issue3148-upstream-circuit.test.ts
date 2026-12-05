@@ -7,9 +7,11 @@ import { createCore, createInitialState, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { handleAcpStatus } from "../src/acp-status.ts";
 import {
+    acquireUpstreamCircuitPermit,
     getOpenUpstreamCircuits,
     recordUpstreamCircuitFailure,
     recordUpstreamCircuitSuccess,
+    releaseUpstreamCircuitProbe,
     upstreamCircuitBlockReason,
     _resetUpstreamCircuitsForTest,
     _setCircuitCooldownForTest,
@@ -265,4 +267,61 @@ test("#3148: a real usage report clears the emergency-shrink visibility marker",
     assert.equal(session.stats.emergencyShrinkAt, undefined, "marker cleared");
     assert.equal(session.stats.emergencyShrinkEstimate, undefined, "estimate cleared");
     assert.equal(session.stats.lastInputTokensSource, "usage", "baseline back to usage grade");
+});
+
+test("concurrent pre-open failures arriving after circuit opens do not reset nextProbeAt or steal an active probe slot", async () => {
+    _resetUpstreamCircuitsForTest();
+    _setCircuitCooldownForTest(100);
+    // 4 concurrent requests admitted while CLOSED: none of them is a probe.
+    const p1 = acquireUpstreamCircuitPermit(URL_A);
+    const p2 = acquireUpstreamCircuitPermit(URL_A);
+    const p3 = acquireUpstreamCircuitPermit(URL_A);
+    const p4 = acquireUpstreamCircuitPermit(URL_A);
+    assert.deepEqual([p1, p2, p3, p4].map((p) => p.isProbe), [false, false, false, false]);
+
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "fail 1", { isProbe: p1.isProbe });
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "fail 2", { isProbe: p2.isProbe });
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "fail 3", { isProbe: p3.isProbe });
+    const opened = getOpenUpstreamCircuits()[0];
+    assert.ok(opened && opened.nextProbeAt !== null, "circuit opened after 3rd failure");
+    const firstNextProbeAt = opened.nextProbeAt!;
+
+    await sleep(25);
+    // 4th pre-open concurrent request fails after the circuit is already OPEN.
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "fail 4", { isProbe: p4.isProbe });
+    const afterConcurrent = getOpenUpstreamCircuits()[0];
+    assert.equal(afterConcurrent.nextProbeAt, firstNextProbeAt, "pre-open concurrent failure must not push nextProbeAt forward");
+    assert.equal(afterConcurrent.consecutiveFailures, 4, "failure count still recorded");
+
+    // Wait for the original cooldown to lapse and claim THE single half-open probe.
+    await sleep(110);
+    const probe = acquireUpstreamCircuitPermit(URL_A);
+    assert.equal(probe.blocked, false);
+    assert.equal(probe.isProbe, true, "cooldown elapsed: single probe granted");
+
+    // Another late pre-open failure arrives WHILE the real probe is in flight.
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "late pre-open", { isProbe: false });
+    const blockedDuringProbe = acquireUpstreamCircuitPermit(URL_A);
+    assert.equal(blockedDuringProbe.blocked, true, "late pre-open failure must not release the active probe lease");
+
+    // Client disconnect releases the half-open probe slot without penalty or cooldown extension.
+    releaseUpstreamCircuitProbe(URL_A);
+    const afterRelease = getOpenUpstreamCircuits()[0];
+    assert.equal(afterRelease.nextProbeAt, firstNextProbeAt, "release must not extend nextProbeAt");
+    const reacquired = acquireUpstreamCircuitPermit(URL_A);
+    assert.equal(reacquired.blocked, false);
+    assert.equal(reacquired.isProbe, true, "next request immediately acquires the released probe slot");
+
+    // Now the actual probe fails -> releases lease and re-arms cooldown.
+    recordUpstreamCircuitFailure(URL_A, refused(), false, "probe fail", { isProbe: reacquired.isProbe });
+    const afterProbeFail = getOpenUpstreamCircuits()[0];
+    assert.ok((afterProbeFail.nextProbeAt ?? 0) > firstNextProbeAt, "real probe failure re-arms cooldown");
+    assert.equal(acquireUpstreamCircuitPermit(URL_A).blocked, true, "re-armed cooldown blocks immediately");
+
+    await sleep(130);
+    const secondProbe = acquireUpstreamCircuitPermit(URL_A);
+    assert.equal(secondProbe.blocked, false);
+    assert.equal(secondProbe.isProbe, true, "second probe granted after re-armed cooldown");
+    recordUpstreamCircuitSuccess(URL_A);
+    assert.equal(getOpenUpstreamCircuits().length, 0);
 });

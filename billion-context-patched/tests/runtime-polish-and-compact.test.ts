@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { createCore, defaultConfig, resolvePrompts, type Config, type CoreMessage } from "acp-kernel";
+import { createContentStore, createCore, defaultConfig, resolvePrompts, storeOriginal, type Config, type CoreMessage } from "acp-kernel";
 import type { GoogleContent } from "acp-kernel/wire";
 import {
     _resetAffinityPersistForTest,
@@ -31,7 +31,11 @@ import {
     flushAllSessions,
     getSession,
     initSessions,
+    listSessions,
+    markDirty,
 } from "../src/session.ts";
+import { settleUsageReport } from "../src/cache-ledger.ts";
+import { planIngest, toLegacyLike } from "../src/storage/ingest.ts";
 import { applyRanges } from "../src/stream.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
 import {
@@ -2355,6 +2359,249 @@ test("AC-R3-S1: corrupt payload_json, stats_json, and metadata_json degrade clea
         _resetDiskCacheForTest();
         if (prevDir === undefined) delete process.env.BILI_SESSIONS_DIR;
         else process.env.BILI_SESSIONS_DIR = prevDir;
+        rmrf(dir);
+    }
+});
+
+test("finishPlan WeakMap caches invalidate immediately on in-place mutations and path=full skips redundant CAS churn without losing media/refcounts", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ingest-fastpath-"));
+    const dbPath = path.join(dir, "index.db");
+    const store = UnifiedStore.open(dbPath);
+    try {
+        const sid = "fastpath-s1";
+        let ccr = createContentStore();
+        ccr = storeOriginal(ccr, {
+            ref: "m00001",
+            rawId: "r1",
+            text: "original-tool-body-alpha",
+            kind: "file read",
+            toolName: "read_file",
+            tokens: 10,
+            head: "original-tool-body-alpha",
+        });
+        const fullView = { text: "block-full-text-v1", count: 2 };
+        const session = {
+            id: sid,
+            createdAt: 1_700_000_000_000,
+            lastSeen: 1_700_000_001_000,
+            meta: { protocol: "google" },
+            stats: { requests: 1 },
+            metadata: {},
+            state: {
+                blocks: [{
+                    blockId: "b1",
+                    tier: 1,
+                    active: true,
+                    createdAt: 1_700_000_000_500,
+                    startRef: "m00001",
+                    endRef: "m00002",
+                    summary: "sum",
+                    effectiveMessageIds: ["r1", "r2"],
+                    directMessageIds: ["r1", "r2"],
+                }],
+                messageRefs: { byRaw: { r1: "m00001", r2: "m00002" }, byRef: { m00001: "r1", m00002: "r2" }, nextId: 3 },
+                deadRefs: [],
+                nextBlockId: 2,
+                nextRunId: 1,
+            },
+            blockContents: new Map([["b1", { one: null, full: fullView }]]),
+            lastMessages: [
+                { id: "r1", role: "user", contentType: "text", text: "msg-1", imageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" },
+                { id: "r2", role: "assistant", contentType: "text", text: "msg-2" },
+            ] as CoreMessage[],
+            contentStore: ccr,
+        };
+
+        // 1. Repeated planIngest matches; in-place mutation invalidates WeakMap caches immediately.
+        const p1 = planIngest(toLegacyLike(session));
+        const p2 = planIngest(toLegacyLike(session));
+        assert.equal(p2.blocks[0]!.summaryHash, p1.blocks[0]!.summaryHash);
+        assert.equal(p2.ccrEntries[0]!.origHash, p1.ccrEntries[0]!.origHash);
+
+        fullView.text = "block-full-text-v2";
+        const origKey = session.contentStore.byRef["m00001"]!.hash;
+        session.contentStore.byHash[origKey] = "original-tool-body-beta";
+        const p3 = planIngest(toLegacyLike(session));
+        assert.equal(p3.blocks[0]!.summaryHash, sha256Hex(JSON.stringify(fullView)), "mutated block view must invalidate cache");
+        assert.equal(p3.ccrEntries[0]!.origHash, sha256Hex("original-tool-body-beta"), "mutated CCR original must invalidate cache");
+
+        // 2. Full ingest -> repeat full ingest (hits existingActiveSeqs skip) -> retire media row -> reactivate media row.
+        assert.equal(store.ingestSession(p3, undefined, { completeLog: true }), true);
+        const raw = new DatabaseSync(dbPath);
+        try {
+            const counts1 = raw.prepare("SELECT hash, refcount FROM content ORDER BY hash").all() as Array<{ hash: string; refcount: number }>;
+            assert.equal(store.ingestSession(planIngest(toLegacyLike(session)), undefined, { completeLog: true }), true);
+            const counts2 = raw.prepare("SELECT hash, refcount FROM content ORDER BY hash").all() as Array<{ hash: string; refcount: number }>;
+            assert.deepEqual(counts2, counts1, "repeat full ingest must keep identical content refcounts");
+
+            // Retire r1 (with media), then bring it back: reactivated row must restore message_media + refcounts cleanly.
+            const retiredSession = { ...session, lastMessages: [session.lastMessages[1]!] };
+            assert.equal(store.ingestSession(planIngest(toLegacyLike(retiredSession)), undefined, { completeLog: true }), true);
+            const mediaAfterRetire = (raw.prepare("SELECT COUNT(*) AS c FROM message_media WHERE session_id = ?").get(sid) as { c: number }).c;
+            assert.equal(mediaAfterRetire, 0, "retiring r1 releases its media mapping");
+
+            assert.equal(store.ingestSession(planIngest(toLegacyLike(session)), undefined, { completeLog: true }), true);
+            const mediaAfterReactivate = (raw.prepare("SELECT COUNT(*) AS c FROM message_media WHERE session_id = ?").get(sid) as { c: number }).c;
+            assert.equal(mediaAfterReactivate, 1, "reactivating retired r1 must restore its media mapping");
+            const counts3 = raw.prepare("SELECT hash, refcount FROM content ORDER BY hash").all() as Array<{ hash: string; refcount: number }>;
+            assert.deepEqual(counts3, counts1, "refcounts after retire+reactivate must match original baseline");
+        } finally {
+            raw.close();
+        }
+    } finally {
+        store.close();
+        rmrf(dir);
+    }
+});
+
+test("GET /__bili/cache-report?session=<id> serves SQLite cold sessions without polluting live pool and POST /__bili/storage/backup honors keep", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-cold-cache-report-"));
+    const prevStateDir = process.env.BILI_STATE_DIR;
+    const prevSessionsDir = process.env.BILI_SESSIONS_DIR;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    let store: SessionStore | null = null;
+    let proxy: http.Server | null = null;
+    try {
+        process.env.BILI_STATE_DIR = dir;
+        process.env.BILI_STORAGE_UNIFIED = "sqlite";
+        const sessionsDir = path.join(dir, "sessions");
+        mkdirSync(sessionsDir, { recursive: true });
+        process.env.BILI_SESSIONS_DIR = sessionsDir;
+
+        _resetSessionsForTest();
+        store = new SessionStore({ dir: sessionsDir, enabled: true, debounceMs: 0 });
+        _setStoreForTest(store);
+        await initSessions();
+
+        // Create and persist a session with real cache-ledger data, then clear live pool so it is SQLite-only (cold).
+        const s = getSession("cold-ledger-s1");
+        s.meta.protocol = "google";
+        s.stats.requests = 1;
+        settleUsageReport(s, { total: 50_000, reportedCached: 45_000 });
+        markDirty(s);
+        await flushAllSessions({ closeStorage: false });
+        _resetSessionsForTest();
+        _resetDiskCacheForTest();
+        assert.equal(listSessions().length, 0, "live session pool must be empty before cold lookup");
+
+        const upstreamPort = await freePort();
+        proxy = await startServer({
+            ...loadOptions({}),
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upstreamPort}`,
+            debug: false,
+            passthrough: false,
+            logFile: "off",
+        });
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+
+        // 1. Cold session cache-report returns 200 with full ledger report and keeps live pool untouched.
+        const coldRes = await rawHttpRequest({
+            port,
+            method: "GET",
+            path: "/__bili/cache-report?session=cold-ledger-s1",
+            hostHeader: `127.0.0.1:${port}`,
+        });
+        assert.equal(coldRes.status, 200, `cold cache-report expected 200, got ${coldRes.status}: ${coldRes.body}`);
+        const coldJson = JSON.parse(coldRes.body) as { reports: Array<{ id: string; report: string }> };
+        assert.equal(coldJson.reports.length, 1);
+        assert.equal(coldJson.reports[0]!.id, "cold-ledger-s1");
+        assert.ok(coldJson.reports[0]!.report.length > 0, "cold cache-report should include rendered ledger text");
+        assert.equal(listSessions().length, 0, "cold lookup must not pollute live memory pool");
+
+        // 2. Truly unknown session still returns 404.
+        const missRes = await rawHttpRequest({
+            port,
+            method: "GET",
+            path: "/__bili/cache-report?session=nonexistent-session",
+            hostHeader: `127.0.0.1:${port}`,
+        });
+        assert.equal(missRes.status, 404);
+
+        // 3. Read-only guarantee: cold lookup of a session with negative tokens (#408)
+        // must clamp in-memory for reporting without writing back to SQLite.
+        const rawCheck = new DatabaseSync(path.join(sessionsDir, "index.db"));
+        try {
+            const origStats = (rawCheck.prepare("SELECT stats_json FROM sessions WHERE session_id = ?").get("cold-ledger-s1") as { stats_json: string }).stats_json;
+            const negStats = JSON.stringify({ ...JSON.parse(origStats), inputTokens: -123 });
+            rawCheck.prepare("UPDATE sessions SET stats_json = ? WHERE session_id = ?").run(negStats, "cold-ledger-s1");
+            const negRes = await rawHttpRequest({
+                port,
+                method: "GET",
+                path: "/__bili/cache-report?session=cold-ledger-s1",
+                hostHeader: `127.0.0.1:${port}`,
+            });
+            assert.equal(negRes.status, 200);
+            await new Promise((r) => setTimeout(r, 30));
+            const statsAfterRead = (rawCheck.prepare("SELECT stats_json FROM sessions WHERE session_id = ?").get("cold-ledger-s1") as { stats_json: string }).stats_json;
+            assert.equal(statsAfterRead, negStats, "read-only cold cache-report must not trigger #408 write-back");
+        } finally {
+            rawCheck.close();
+        }
+
+        // 4. POST /__bili/storage/backup & compact validate keep/keepBackups strictly and rotate cleanly.
+        for (const [p, b] of [
+            ["/__bili/storage/backup?keep=0", "{}"],
+            ["/__bili/storage/backup", JSON.stringify({ keep: true })],
+            ["/__bili/storage/backup", JSON.stringify({ keep: [1] })],
+            ["/__bili/storage/compact", JSON.stringify({ vacuum: "none", keepBackups: false })],
+        ] as const) {
+            const bad = await rawHttpRequest({
+                port,
+                method: "POST",
+                path: p,
+                hostHeader: `127.0.0.1:${port}`,
+                body: b,
+            });
+            assert.equal(bad.status, 400, `expected 400 for ${p} ${b}, got ${bad.status}: ${bad.body}`);
+        }
+
+        const b1 = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/backup?keep=2",
+            hostHeader: `127.0.0.1:${port}`,
+            body: "{}",
+        });
+        assert.equal(b1.status, 200, `backup 1 failed: ${b1.body}`);
+        await new Promise((r) => setTimeout(r, 20));
+        // Empty ?keep= query must not shadow body keep=1.
+        const b2 = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/backup?keep=",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ keep: 1 }),
+        });
+        assert.equal(b2.status, 200, `backup 2 failed: ${b2.body}`);
+        const backups = readdirSync(path.join(sessionsDir, "backups")).filter((f) => /^index-.*\.db$/.test(f));
+        assert.equal(backups.length, 1, `expected keep=1 to rotate backups down to 1, got ${backups.length}`);
+
+        await new Promise((r) => setTimeout(r, 20));
+        const cmp = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/compact?vacuum=none&keepBackups=1",
+            hostHeader: `127.0.0.1:${port}`,
+            body: "{}",
+        });
+        assert.equal(cmp.status, 200, `compact with keepBackups=1 failed: ${cmp.body}`);
+        const backupsAfterCompact = readdirSync(path.join(sessionsDir, "backups")).filter((f) => /^index-.*\.db$/.test(f));
+        assert.equal(backupsAfterCompact.length, 1, `expected compact keepBackups=1 to keep 1 backup, got ${backupsAfterCompact.length}`);
+    } finally {
+        if (proxy) await closeServer(proxy);
+        _resetStoreForTest();
+        _resetSessionsForTest();
+        _resetDiskCacheForTest();
+        store?.closeQuietly();
+        if (prevStateDir === undefined) delete process.env.BILI_STATE_DIR;
+        else process.env.BILI_STATE_DIR = prevStateDir;
+        if (prevSessionsDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessionsDir;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
         rmrf(dir);
     }
 });

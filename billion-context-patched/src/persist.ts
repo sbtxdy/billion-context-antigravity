@@ -1702,12 +1702,14 @@ export class SessionStore {
         noteColdLoad(id, source, savedAt);
     }
 
-    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Session | null {
+    loadSync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }, opts?: { readOnly?: boolean }): Session | null {
         if (!this.enabled) return null;
+        const readOnly = opts?.readOnly === true;
         // #4788 D2: retire any durable-revision stamp belonging to a PREVIOUS
         // object generation of this id — a fresh cold load re-proves its own
-        // copy below (stamps must never vouch across generations).
-        this.durableRevision.delete(id);
+        // copy below (stamps must never vouch across generations). Read-only
+        // dashboard/report queries never replace the live generation.
+        if (!readOnly) this.durableRevision.delete(id);
         if (this.shadow?.readsUnified) {
             const unified = this.loadUnified(id);
             if (unified) {
@@ -1731,17 +1733,19 @@ export class SessionStore {
                         (envRequests === indexedRequests && Number(envelope.payload.state?.nextBlockId ?? 0) > unified.state.nextBlockId);
                     if (ahead) {
                         const recovered = buildSession(envelope.payload);
+                        if (readOnly) return recovered;
                         this.log("info", `[persist] recovering ${id} from a strictly-ahead envelope on cold load (index requests ${indexedRequests}, envelope ${envRequests}${orphanContents(unified) ? ", orphan-frozen index" : ""})`);
                         return this.afterLoad(id, this.shadow.importRecord(envelope.payload) ?? toLegacyLike(recovered));
                     }
                 }
-                return this.afterLoad(id, unified);
+                return this.afterLoad(id, unified, readOnly);
             }
             // Miss (or sidecar failure): organic import from the legacy file,
             // then serve from the index; fall back to the plain legacy load
             // when even the import cannot run.
             const envelope = this.loadEnvelope(id, meta);
             if (!envelope) return null;
+            if (readOnly) return buildSession(envelope.payload);
             const imported = this.shadow.importRecord(envelope.payload);
             if (imported) {
                 // #3818: serve the freshly PARSED view, not the index rebuild.
@@ -1774,6 +1778,7 @@ export class SessionStore {
         // normalization round-trip and reshape persisted-state bytes (the
         // storage-render goldens catch exactly that).
         const session = buildSession(envelope.payload);
+        if (readOnly) return session;
         if (hasNegativePersistedTokens(envelope.payload)) {
             // #408: sync context — debounce the stale-file rewrite
             // (buildSession already clamped the in-memory value).
@@ -1797,17 +1802,18 @@ export class SessionStore {
      *  synchronous per save while DB writes ride the coalesced record queue,
      *  so an existing envelope is never older than the DB in single-writer
      *  deployments. Null when neither copy exists. */
-    async loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
-        return this.loadSync(id, meta);
+    async loadAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }, opts?: { readOnly?: boolean }): Promise<Session | null> {
+        return this.loadSync(id, meta, opts);
     }
 
     /** Shared post-load fixups for the unified read path: rebuilds the
      *  Session from a store view (viewToRecord → buildSession, the same
      *  forward-compat pass as a legacy load) and applies the #408 clamp
      *  rewrite. */
-    private afterLoad(id: string, view: LegacySessionLike): Session {
+    private afterLoad(id: string, view: LegacySessionLike, readOnly = false): Session {
         const record = viewToRecord(view);
         const session = buildSession(record);
+        if (readOnly) return session;
         // #4788 D2: a cold load IS a disk proof of this live revision.
         this.noteDurable(id, session.revisionEpoch);
         if (hasNegativePersistedTokens(record)) {

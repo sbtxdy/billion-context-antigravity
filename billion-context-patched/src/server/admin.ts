@@ -23,7 +23,7 @@ import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport 
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
-import { listObservedSessionModels } from "../web/sessions-data.js";
+import { listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
@@ -291,6 +291,29 @@ function applyHotReloadedOptions(
     state.lastConfigReloadedAt = Date.now();
     state.configRestartRequired = restartSnapshotsDiffer(state.bootRestartSnapshot, captureRestartConfigSnapshot());
     return { routeNames: Object.keys(opts.routes) };
+}
+
+/** Parse an optional positive safe integer from query string (preferred when
+ *  non-empty after trim) or JSON body (number or non-empty digit string only;
+ *  rejects booleans/arrays/floats/zero/negative). */
+function parseOptionalPositiveInt(
+    queryVal: string | null | undefined,
+    bodyVal: unknown,
+): { ok: true; value?: number } | { ok: false; raw: unknown } {
+    const trimmedQuery = typeof queryVal === "string" ? queryVal.trim() : "";
+    const raw: unknown = trimmedQuery.length > 0 ? trimmedQuery : bodyVal;
+    if (raw === undefined || raw === null) return { ok: true, value: undefined };
+    if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (trimmed.length === 0) return { ok: true, value: undefined };
+        if (!/^\d+$/.test(trimmed)) return { ok: false, raw };
+        const n = Number(trimmed);
+        return Number.isSafeInteger(n) && n >= 1 ? { ok: true, value: n } : { ok: false, raw };
+    }
+    if (typeof raw === "number") {
+        return Number.isSafeInteger(raw) && raw >= 1 ? { ok: true, value: raw } : { ok: false, raw };
+    }
+    return { ok: false, raw };
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
@@ -745,17 +768,25 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // INTO — sqlite only, never blocks WAL writers).
         try {
             const rawBody = (await readBody(req)).toString("utf8").trim();
-            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { dst?: unknown };
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { dst?: unknown; keep?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "storage backup requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
                 return;
             }
+            const qKeep = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("keep"); } catch { return null; } })();
+            const keepParsed = parseOptionalPositiveInt(qKeep, parsed.keep);
+            if (!keepParsed.ok) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: `invalid keep "${String(keepParsed.raw)}" (expected integer >= 1)` }));
+                return;
+            }
+            const keep = keepParsed.value;
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            const result = store.unifiedBackup(dst);
+            const result = store.unifiedBackup(dst, keep !== undefined ? { keep } : undefined);
             if (result.ok) invalidateStorageDiskSummaryCache();
-            log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}`);
+            log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}${keep !== undefined ? ` keep=${keep}` : ""}`);
             res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
             res.end(JSON.stringify(result));
             return;
@@ -768,14 +799,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && (req.url === "/__bili/storage/compact" || req.url?.startsWith("/__bili/storage/compact?"))) {
         try {
             const rawBody = (await readBody(req)).toString("utf8").trim();
-            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { vacuum?: unknown; batchSize?: unknown };
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { vacuum?: unknown; batchSize?: unknown; keepBackups?: unknown; keep?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "storage compact requires the unified store" }));
                 return;
             }
-            const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
+            const sp = (() => { try { return new URL(req.url!, "http://localhost").searchParams; } catch { return null; } })();
+            const qVacuum = sp?.get("vacuum") ?? null;
             const vRaw = qVacuum ?? parsed.vacuum;
             let vacuum: "full" | "incremental" | "none" = "full";
             if (vRaw !== undefined && vRaw !== null && vRaw !== "") {
@@ -786,8 +818,16 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 }
                 vacuum = vRaw;
             }
+            const qKeepBackups = (sp?.get("keepBackups")?.trim() || "") || (sp?.get("keep")?.trim() || "");
+            const keepParsed = parseOptionalPositiveInt(qKeepBackups || null, parsed.keepBackups ?? parsed.keep);
+            if (!keepParsed.ok) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: `invalid keepBackups "${String(keepParsed.raw)}" (expected integer >= 1)` }));
+                return;
+            }
+            const keepBackups = keepParsed.value;
             const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
-            const out = await store.unifiedCompactAsync({ vacuum, batchSize });
+            const out = await store.unifiedCompactAsync({ vacuum, batchSize, keepBackups });
             invalidateStorageDiskSummaryCache();
             if (!out.ok) {
                 const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
@@ -860,17 +900,22 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
     }));
 }
 
-function sendCacheReport(res: http.ServerResponse, url: string): void {
+async function sendCacheReport(res: http.ServerResponse, url: string): Promise<void> {
     const sessionParam = new URL(url, "http://localhost").searchParams.get("session");
     let sessions = listSessions();
     if (sessionParam !== null) {
-        const hit = sessions.filter((s) => s.id === sessionParam);
-        if (hit.length === 0) {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: `unknown session: ${sessionParam}` }));
-            return;
+        const liveHit = sessions.find((s) => s.id === sessionParam);
+        if (liveHit) {
+            sessions = [liveHit];
+        } else {
+            const cold = await loadSessionById(sessionParam);
+            if (!cold) {
+                res.writeHead(404, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: `unknown session: ${sessionParam}` }));
+                return;
+            }
+            sessions = [cold.session];
         }
-        sessions = hit;
     } else {
         sessions = sessions.slice().sort((a, b) => b.lastSeen - a.lastSeen);
     }

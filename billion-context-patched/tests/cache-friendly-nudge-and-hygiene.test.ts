@@ -39,7 +39,7 @@ import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persi
 import { prefixAffinity } from "../src/prefix-affinity.ts";
 import { startServer } from "../src/server.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import { isNonOverflowTransient5xx, shouldArmFailureShrink } from "../src/server/relay.ts";
+import { isNonOverflowTransient5xx, isPrePayloadNetworkFailure, shouldArmFailureShrink } from "../src/server/relay.ts";
 import { evaluateSelfHealRound, nudgeSuppressed } from "../src/session-self-heal.ts";
 import { _resetSessionsForTest, closeSessionStorage, createSession, flushAllSessions, getSession, initSessions, resetSessionCompression } from "../src/session.ts";
 import { dropRetrievals } from "../src/store.ts";
@@ -1000,6 +1000,52 @@ test("AC-4: shouldArmFailureShrink skips transient capacity 503/529 and low-wate
     // Unknown window falls back conservatively to arming generic failures.
     assert.deepEqual(
         shouldArmFailureShrink({ est: 68_103, status: 502, bodyText: "" }),
+        { arm: true },
+    );
+
+    // Pre-payload network failures (DNS / connect / TLS / pre-TLS reset) never arm
+    // even when local estimates look high.
+    const preTlsErr = Object.assign(new Error("fetch failed"), {
+        cause: Object.assign(new Error("Client network socket disconnected before secure TLS connection was established"), { code: "ECONNRESET" }),
+    });
+    assert.equal(isPrePayloadNetworkFailure("dns"), true);
+    assert.equal(isPrePayloadNetworkFailure("connect-refused"), true);
+    assert.equal(isPrePayloadNetworkFailure("connect-timeout"), true);
+    assert.equal(isPrePayloadNetworkFailure("upstream-unreachable"), true);
+    assert.equal(isPrePayloadNetworkFailure("tls"), true);
+    assert.equal(isPrePayloadNetworkFailure("upstream-reset", preTlsErr), true);
+    const aggPreTlsErr = new AggregateError([new Error("Client network socket disconnected before secure TLS connection was established")], "aggregate");
+    assert.equal(isPrePayloadNetworkFailure("unknown", aggPreTlsErr), true);
+    assert.equal(isPrePayloadNetworkFailure("upstream-reset", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })), false);
+    assert.deepEqual(
+        shouldArmFailureShrink({ est: 800_000, payloadEst: 650_000, window: win, failureKind: "upstream-reset", error: preTlsErr }),
+        { arm: false, skipReason: "pre-payload-network-failure" },
+    );
+    assert.deepEqual(
+        shouldArmFailureShrink({ est: 800_000, payloadEst: 650_000, window: win, failureKind: "connect-refused" }),
+        { arm: false, skipReason: "pre-payload-network-failure" },
+    );
+
+    // Post-connect ECONNRESET at high water keeps #604 self-heal armed.
+    assert.deepEqual(
+        shouldArmFailureShrink({
+            est: 800_000,
+            payloadEst: 600_000,
+            window: win,
+            failureKind: "upstream-reset",
+            error: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+        }),
+        { arm: true },
+    );
+
+    // Low-water payloadEst (<50% window) blocks false arming even if 1-char=1-token
+    // armEstimate exceeds 50% of the window (e.g. 218K real tokens vs 560K char bound).
+    assert.deepEqual(
+        shouldArmFailureShrink({ est: 560_000, payloadEst: 218_000, window: win, status: 502, bodyText: "Bad Gateway" }),
+        { arm: false, skipReason: "below-half-window" },
+    );
+    assert.deepEqual(
+        shouldArmFailureShrink({ est: 700_000, payloadEst: 540_000, window: win, status: 502, bodyText: "Bad Gateway" }),
         { arm: true },
     );
 });

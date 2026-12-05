@@ -224,19 +224,43 @@ function blockReasonText(c: UpstreamCircuit, now: number): string {
     return `${maskHostPortForLog(c.host)}: ${c.consecutiveFailures} consecutive pre-response failures since ${new Date(c.openedAt ?? now).toISOString()}${lf}; next probe ${new Date(c.nextProbeAt ?? now).toISOString()} (~${waitS}s) — endpoint unreachable, stop resending full context`;
 }
 
+type UpstreamCircuitPermit =
+    | { blocked: true; reason: string; isProbe: false }
+    | { blocked: false; isProbe: boolean };
+
+/** Consult before sending to `url`. Returns whether the request must fail fast
+ *  and, when allowed through, whether it claimed the single half-open probe
+ *  lease (`isProbe: true`) so concurrent pre-open failures cannot misreport as
+ *  probe failures or extend `nextProbeAt`. */
+export function acquireUpstreamCircuitPermit(url: string, now: number = Date.now()): UpstreamCircuitPermit {
+    const entry = circuits.get(hostOf(url));
+    if (!entry || entry.state.openedAt === null) return { blocked: false, isProbe: false };
+    const c = entry.state;
+    if (now < (c.nextProbeAt ?? 0)) return { blocked: true, reason: blockReasonText(c, now), isProbe: false };
+    // Lease, not lock (see CircuitEntry.probeInFlight).
+    if (entry.probeInFlight && now - entry.probeAt < circuitProbeCooldownMs) {
+        return { blocked: true, reason: blockReasonText(c, now), isProbe: false };
+    }
+    entry.probeInFlight = true;
+    entry.probeAt = now;
+    return { blocked: false, isProbe: true };
+}
+
+/** Release an in-flight half-open probe lease without penalizing the host or
+ *  extending nextProbeAt (used when the downstream client aborts mid-probe so
+ *  subsequent requests do not hit 503 Retry-After: 1 until the 60s lease lapses). */
+export function releaseUpstreamCircuitProbe(url: string): void {
+    const entry = circuits.get(hostOf(url));
+    if (!entry || entry.state.openedAt === null) return;
+    entry.probeInFlight = false;
+}
+
 /** Consult before sending to `url`. Returns undefined when the request may
  *  proceed (possibly AS the single half-open probe), or a human-readable
  *  reason when it must fail fast without contacting the endpoint. */
 export function upstreamCircuitBlockReason(url: string, now: number = Date.now()): string | undefined {
-    const entry = circuits.get(hostOf(url));
-    if (!entry || entry.state.openedAt === null) return undefined;
-    const c = entry.state;
-    if (now < (c.nextProbeAt ?? 0)) return blockReasonText(c, now);
-    // Lease, not lock (see CircuitEntry.probeInFlight).
-    if (entry.probeInFlight && now - entry.probeAt < circuitProbeCooldownMs) return blockReasonText(c, now);
-    entry.probeInFlight = true;
-    entry.probeAt = now;
-    return undefined;
+    const permit = acquireUpstreamCircuitPermit(url, now);
+    return permit.blocked ? permit.reason : undefined;
 }
 
 /** #3776 sub-defect 3: the kind of the last failure that opened a host's
@@ -298,7 +322,13 @@ function truncateAtBoundary(s: string | undefined, max: number): string {
  *  response: the single-flight slot is released for ANY kind — an uncounted
  *  result (timeout/abort/unknown) proves neither liveness nor death, but
  *  holding the slot would pin the circuit open until process restart. */
-export function recordUpstreamCircuitFailure(url: string, error: unknown, viaProxy: boolean, detail?: string): void {
+export function recordUpstreamCircuitFailure(
+    url: string,
+    error: unknown,
+    viaProxy: boolean,
+    detail?: string,
+    opts?: { isProbe?: boolean },
+): void {
     const kind = classifyUpstreamFailure(error, { viaProxy });
     const host = hostOf(url);
     const now = Date.now();
@@ -324,6 +354,20 @@ export function recordUpstreamCircuitFailure(url: string, error: unknown, viaPro
     const c = entry.state;
     const shortDetail = truncateAtBoundary(detail, 240);
     if (c.openedAt !== null) {
+        // Explicit `isProbe: false` identifies a concurrent request admitted
+        // before the circuit opened; direct legacy callers without `opts` keep
+        // the original probe-failure semantics.
+        const isProbeFailure = opts?.isProbe !== false;
+        if (!isProbeFailure) {
+            // Concurrent request already in flight before the circuit opened:
+            // record the failure count without misreporting a failed half-open
+            // probe, releasing another request's probe slot, or pushing nextProbeAt.
+            if (ALERT_KINDS.has(kind)) {
+                c.lastFailure = { kind, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };
+                c.consecutiveFailures += 1;
+            }
+            return;
+        }
         // Open: the half-open probe just finished without a response — release
         // the slot and re-arm the cooldown regardless of kind (see above).
         c.lastFailure = { kind, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };

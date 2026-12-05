@@ -471,6 +471,42 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
  *  fast path must not change what a full ingest would write. (#4182: the
  *  duplicate-identity case feeds this function DIFFERENT logs by design;
  *  see planIngestDelta's strict-append precondition.) */
+/** Reference-validated cache for immutable/rarely-changed block content views
+ *  ({ text, count }) so steady-state saves skip repeated multi-MB JSON.stringify
+ *  + sha256 work while still immediately invalidating on any in-place mutation. */
+const blockViewPlanCache = new WeakMap<object, { text: unknown; count: unknown; keySig: string; json: string; hash: string }>();
+
+function serializeBlockViewCached(view: { text?: unknown; count?: unknown }): { json: string; hash: string } {
+    if (view === null || typeof view !== "object" || Array.isArray(view)) {
+        const json = JSON.stringify(view);
+        return { json, hash: sha256Hex(json) };
+    }
+    const keys = Object.keys(view);
+    const cacheable =
+        keys.length <= 2 &&
+        keys.every((k) => k === "text" || k === "count") &&
+        (view.text === undefined || typeof view.text === "string") &&
+        (view.count === undefined || typeof view.count === "number");
+    const keySig = cacheable ? keys.join(",") : "";
+    if (cacheable) {
+        const cached = blockViewPlanCache.get(view);
+        if (cached && cached.keySig === keySig && cached.text === view.text && cached.count === view.count) {
+            return { json: cached.json, hash: cached.hash };
+        }
+    }
+    const json = JSON.stringify(view);
+    const hash = sha256Hex(json);
+    if (cacheable) {
+        blockViewPlanCache.set(view, { text: view.text, count: view.count, keySig, json, hash });
+    }
+    return { json, hash };
+}
+
+/** Reference-validated cache for CCR original hashes keyed by the StoredEntry
+ *  object; exact JS string reference check (`cached.orig === orig`) guarantees
+ *  zero staleness even if `byHash` is mutated in place. */
+const ccrOrigHashCache = new WeakMap<object, { orig: string; hash: string }>();
+
 function finishPlan(
     session: LegacySessionLike,
     byRawRef: Record<string, string>,
@@ -515,8 +551,10 @@ function finishPlan(
         const views = completedViews.get(b.blockId);
         const full = views?.full ?? { text: b.summary, count: 0 };
         const one = views?.one ?? null;
-        const summaryJson = JSON.stringify(full);
-        const oneJson = one === null ? null : JSON.stringify(one);
+        const fullSer = serializeBlockViewCached(full);
+        const oneSer = one === null ? null : serializeBlockViewCached(one);
+        const summaryJson = fullSer.json;
+        const oneJson = oneSer === null ? null : oneSer.json;
         const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
         let startSeq = -1;
         let endSeq = -1;
@@ -550,8 +588,8 @@ function finishPlan(
             // #5744: carry the digests so ingestSession can compare against the
             // stored row BEFORE any CAS op (putContent with a precomputed hash
             // recomputes nothing — same bytes, same utf8, same sha256).
-            summaryHash: sha256Hex(summaryJson),
-            oneHash: oneJson === null ? null : sha256Hex(oneJson),
+            summaryHash: fullSer.hash,
+            oneHash: oneSer === null ? null : oneSer.hash,
             supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,
@@ -580,6 +618,7 @@ function finishPlan(
         recordedAt: session.lastSeen,
     }));
 
+    const origHashInPass = new Map<string, string>();
     const ccrEntries: CcrEntryRow[] = session.contentStore
         ? Object.entries(session.contentStore.byRef).map(([key, value], ord): CcrEntryRow => {
               const content = JSON.stringify(value);
@@ -603,7 +642,25 @@ function finishPlan(
               // empty original instead of degrading to the file lane
               // (getCcrEntries null contract, store.ts).
               const orig = stored === undefined ? null : stored;
-              return { ord, key, content, contentHash: sha256Hex(content), origContent: orig, origHash: orig === null ? null : sha256Hex(orig) };
+              let origHash: string | null = null;
+              if (orig !== null) {
+                  const cached = entry !== null && typeof entry === "object" ? ccrOrigHashCache.get(entry) : undefined;
+                  if (cached && cached.orig === orig) {
+                      origHash = cached.hash;
+                  } else {
+                      const inPass = origHashInPass.get(origKey);
+                      if (inPass !== undefined) {
+                          origHash = inPass;
+                      } else {
+                          origHash = sha256Hex(orig);
+                          origHashInPass.set(origKey, origHash);
+                      }
+                      if (entry !== null && typeof entry === "object") {
+                          ccrOrigHashCache.set(entry, { orig, hash: origHash });
+                      }
+                  }
+              }
+              return { ord, key, content, contentHash: sha256Hex(content), origContent: orig, origHash };
           })
         : [];
 

@@ -1365,11 +1365,13 @@ const detailInFlight = new Map<string, Promise<WebSessionDetail | null>>();
  *  Returns null when the id is unknown. Never creates sessions — lookups go
  *  through listSessions() + ONE decoded disk file (#1937: the old path scanned
  *  the entire directory for a single id). */
-async function loadSessionById(id: string): Promise<{ session: Session; live: boolean } | null> {
+export async function loadSessionById(id: string): Promise<{ session: Session; live: boolean } | null> {
     const live = listSessions().find((s) => s.id === id);
     if (live) return { session: live, live: true };
     // #4942: async seam — DB-only sessions are invisible to the sync facade.
-    const synced = await getStore().loadAsync(id);
+    // Pass readOnly so web/admin inspection never triggers #408 write-back,
+    // envelope importRecord, or #5408 attach-heartbeat timers.
+    const synced = await getStore().loadAsync(id, undefined, { readOnly: true });
     if (synced) return { session: synced, live: false };
     const files = await ensureIndex();
     const abs = byId?.get(id);

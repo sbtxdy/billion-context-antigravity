@@ -38,7 +38,7 @@ import { finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js"
 import { stripV1ContinuationTokens, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
-import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds } from "../upstream-alerts.js";
+import { acquireUpstreamCircuitPermit, clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, releaseUpstreamCircuitProbe, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds } from "../upstream-alerts.js";
 import { describeUpstreamFailure, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
 import { markExpectedFailFast, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo } from "../util.js";
@@ -456,15 +456,58 @@ export function isNonOverflowTransient5xx(status: number, bodyText: string): boo
     return TRANSIENT_CAPACITY_5XX_RE.test(bodyText);
 }
 
+const PRE_PAYLOAD_NETWORK_FAILURE_KINDS: ReadonlySet<UpstreamFailureKind> = new Set([
+    "dns",
+    "connect-refused",
+    "connect-timeout",
+    "upstream-unreachable",
+    "tls",
+]);
+const PRE_TLS_RESET_RE = /before secure tls connection was established/i;
+
+/** Detect transport failures that failed before the HTTP request payload could
+ *  reach the upstream (DNS, TCP connect, TLS handshake, pre-TLS socket reset),
+ *  so local outage/network drops never falsely arm emergency shrink. */
+export function isPrePayloadNetworkFailure(failureKind?: UpstreamFailureKind, error?: unknown): boolean {
+    if (failureKind !== undefined && PRE_PAYLOAD_NETWORK_FAILURE_KINDS.has(failureKind)) {
+        return true;
+    }
+    if (
+        failureKind === undefined ||
+        failureKind === "upstream-reset" ||
+        failureKind === "proxy-reset" ||
+        failureKind === "unknown"
+    ) {
+        const seen = new Set<unknown>();
+        const stack: Array<{ err: unknown; depth: number }> = [{ err: error, depth: 0 }];
+        while (stack.length > 0) {
+            const { err, depth } = stack.pop()!;
+            if (!(err instanceof Error) || depth >= 8 || seen.has(err)) continue;
+            seen.add(err);
+            if (PRE_TLS_RESET_RE.test(err.message)) return true;
+            const next = err as Error & { cause?: unknown; errors?: unknown };
+            if (next.cause !== undefined) stack.push({ err: next.cause, depth: depth + 1 });
+            if (Array.isArray(next.errors)) {
+                for (const sub of next.errors) stack.push({ err: sub, depth: depth + 1 });
+            }
+        }
+    }
+    return false;
+}
+
 /** Decide whether a usage-less transport/5xx failure should arm emergency shrink.
- *  Skips explicit transient capacity 503/529 errors and low-water payloads
- *  (<50% of the declared context window), while preserving #604 self-heal for
- *  high-water generic 5xx/network failures and all overflow-marked 5xx bodies. */
+ *  Skips explicit transient capacity 503/529 errors, pre-payload connect/TLS
+ *  network failures, and low-water payloads (<50% of the declared context window),
+ *  while preserving #604 self-heal for high-water generic 5xx/post-connect
+ *  network failures and all overflow-marked 5xx bodies. */
 export function shouldArmFailureShrink(opts: {
     est: number;
+    payloadEst?: number;
     window?: number;
     status?: number;
     bodyText?: string;
+    failureKind?: UpstreamFailureKind;
+    error?: unknown;
 }): { arm: boolean; skipReason?: string } {
     if (!Number.isFinite(opts.est) || opts.est <= 0) {
         return { arm: false, skipReason: "invalid-estimate" };
@@ -477,11 +520,18 @@ export function shouldArmFailureShrink(opts: {
             return { arm: false, skipReason: "transient-capacity-5xx" };
         }
     }
+    if (isPrePayloadNetworkFailure(opts.failureKind, opts.error)) {
+        return { arm: false, skipReason: "pre-payload-network-failure" };
+    }
+    const gateEst =
+        typeof opts.payloadEst === "number" && Number.isFinite(opts.payloadEst) && opts.payloadEst > 0
+            ? opts.payloadEst
+            : opts.est;
     if (
         typeof opts.window === "number" &&
         Number.isFinite(opts.window) &&
         opts.window > 0 &&
-        opts.est < Math.floor(opts.window * 0.5)
+        gateEst < Math.floor(opts.window * 0.5)
     ) {
         return { arm: false, skipReason: "below-half-window" };
     }
@@ -493,7 +543,7 @@ function armFailureShrink(
     log: (level: string, msg: string) => void,
     reason: string,
     est: number,
-    detail?: { status?: number; bodyText?: string },
+    detail?: { status?: number; bodyText?: string; payloadEst?: number; failureKind?: UpstreamFailureKind; error?: unknown },
 ): boolean {
     const s = prepared.session;
     const windowLimit =
@@ -502,13 +552,17 @@ function armFailureShrink(
             : undefined;
     const decision = shouldArmFailureShrink({
         est,
+        payloadEst: detail?.payloadEst,
         window: windowLimit,
         status: detail?.status,
         bodyText: detail?.bodyText,
+        failureKind: detail?.failureKind,
+        error: detail?.error,
     });
     if (!decision.arm) {
         if (decision.skipReason !== "invalid-estimate") {
-            log("debug", `[${s.id}] ${reason} with no usage report — skipped emergency shrink arm (${decision.skipReason}, est=${est}${windowLimit ? `, window=${windowLimit}` : ""})`);
+            const payloadNote = detail?.payloadEst !== undefined ? `, payloadEst=${detail.payloadEst}` : "";
+            log("debug", `[${s.id}] ${reason} with no usage report — skipped emergency shrink arm (${decision.skipReason}, est=${est}${payloadNote}${windowLimit ? `, window=${windowLimit}` : ""})`);
         }
         return false;
     }
@@ -1189,20 +1243,19 @@ async function forwardCaptured(
     // the whole in-request retry ladder per host-driven retry round. The
     // thrown detail carries the actionable state (last failure + next probe)
     // that the dispatch catch renders into the 502 body.
-    const circuitBlock = upstreamCircuitBlockReason(upstreamUrl);
-    if (circuitBlock !== undefined) {
+    const circuitPermit = acquireUpstreamCircuitPermit(upstreamUrl);
+    if (circuitPermit.blocked) {
+        const circuitBlock = circuitPermit.reason;
         // #4254: throttle the per-request warn to one line/window/host while the
         // circuit stays OPEN (the OPEN/CLOSED/probe state flips log at their own
         // sites) so a single dead upstream stops re-amplifying every blocked round.
         if (noteCircuitFailFastLog(upstreamUrl)) {
             log("warn", `[${prepared?.session.id ?? "passthrough"}] [acp-proxy] upstream circuit open — failing fast without contacting ${upstreamUrl}: ${circuitBlock}`);
         }
-        const circuitShrinkArmed =
-            prepared && !isCountTokensReq && req.method !== "GET" && req.method !== "HEAD"
-                ? armFailureShrink(prepared, log, "upstream circuit open", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
-                : false;
+        // Fail-fast sends zero bytes to the upstream, so it can never be a
+        // context-overflow rejection; do not arm emergency shrink.
         rollbackUnsettledNudge(prepared);
-        if (prepared?.session && !circuitShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
+        if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
             markDirty(prepared.session);
         }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream circuit open");
@@ -1241,6 +1294,7 @@ async function forwardCaptured(
         recordUpstreamCircuitSuccess(upstreamUrl);
     } catch (error) {
         if (clientDisconnected) {
+            if (circuitPermit.isProbe) releaseUpstreamCircuitProbe(upstreamUrl);
             rollbackUnsettledNudge(prepared);
             log("info", `[${prepared?.session.id ?? "passthrough"}] upstream request aborted by client disconnect — skipping failure shrink, circuit penalty, and retrieval drop`);
             return;
@@ -1250,7 +1304,7 @@ async function forwardCaptured(
             // record circuit failure and roll back pre-send estimate without
             // double-writing or mislabeling as user cancel.
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
-            recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
+            recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, { isProbe: circuitPermit.isProbe });
             rollbackUnsettledNudge(prepared);
             if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
                 markDirty(prepared.session);
@@ -1260,11 +1314,18 @@ async function forwardCaptured(
         recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
         recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
         const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
-        recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
-        const netShrinkArmed =
+        recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, { isProbe: circuitPermit.isProbe });
+        const netBreakdown =
             prepared && !isCountTokensReq && req.method !== "GET" && req.method !== "HEAD"
-                ? armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate)
-                : false;
+                ? outboundPayloadBreakdown(prepared, opts, route, req.url ?? "")
+                : undefined;
+        const netShrinkArmed = netBreakdown && prepared
+            ? armFailureShrink(prepared, log, "network failure", netBreakdown.armEstimate, {
+                payloadEst: netBreakdown.payloadEstimate,
+                failureKind: failure.detail.kind,
+                error,
+            })
+            : false;
         rollbackUnsettledNudge(prepared);
         if (prepared?.session && !netShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
             markDirty(prepared.session);
@@ -1702,12 +1763,13 @@ async function forwardCaptured(
         // overflow-arm guard keeps this estimate from demoting that ceiling (#2484).
         let failureShrinkArmed = false;
         if (prepared?.session && upstream.status >= 500 && !isCountTokensReq) {
+            const errBreakdown = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
             failureShrinkArmed = armFailureShrink(
                 prepared,
                 log,
                 `upstream ${upstream.status}`,
-                outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate,
-                { status: upstream.status, bodyText },
+                errBreakdown.armEstimate,
+                { status: upstream.status, bodyText, payloadEst: errBreakdown.payloadEstimate },
             );
         }
         // Non-overflow / transient upstream errors (429, capacity 503/529, low-water
