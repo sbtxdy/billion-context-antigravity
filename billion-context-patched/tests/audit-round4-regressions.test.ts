@@ -885,6 +885,49 @@ test("AC-R4-4: compactStorage and compactStorageAsync delete discontinued eg_deb
         assert.equal(syncRes.egDebugDeleted, 300);
         assert.equal(syncRes.vacuumed, "incremental");
 
+        // Legacy discontinued egress_usage table is also reclaimed in batches without dropping schema.
+        const seedEgressUsage = (rows: number, createTable: boolean) => {
+            const raw = new DatabaseSync(dbPath);
+            try {
+                if (createTable) {
+                    raw.exec(`
+                        CREATE TABLE IF NOT EXISTS egress_usage (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            session_id TEXT NOT NULL,
+                            ts INTEGER NOT NULL,
+                            payload TEXT NOT NULL
+                        )
+                    `);
+                }
+                const ins = raw.prepare("INSERT INTO egress_usage (session_id, ts, payload) VALUES (?, ?, ?)");
+                raw.exec("BEGIN");
+                for (let i = 0; i < rows; i++) {
+                    ins.run("sess-keep", 1_700_000_000_000 + i, `{"tokens":${i}}`);
+                }
+                raw.exec("COMMIT");
+            } finally {
+                raw.close();
+            }
+        };
+        seedEgressUsage(650, true);
+        const euAsync = await store.compactStorageAsync({ batchSize: 50, vacuum: "full" });
+        assert.equal(euAsync.egressUsageDeleted, 650, "all 650 legacy egress_usage rows deleted across batches");
+        assert.equal(euAsync.vacuumed, "full", "egress_usage deletion triggers requested VACUUM");
+        seedEgressUsage(120, false);
+        const euSync = store.compactStorage({ batchSize: 20, vacuum: "incremental" });
+        assert.equal(euSync.egressUsageDeleted, 120);
+        const euCheck = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            const rem = euCheck.prepare("SELECT COUNT(*) AS n FROM egress_usage").get() as { n: number };
+            assert.equal(rem.n, 0, "egress_usage table is empty after compact");
+            const tbl = euCheck
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='egress_usage'")
+                .get() as { name?: string } | undefined;
+            assert.equal(tbl?.name, "egress_usage", "egress_usage schema must be preserved (no DROP TABLE)");
+        } finally {
+            euCheck.close();
+        }
+
         // Verify live session data is 100% untouched.
         const loadedMsgs = store.messageContentByMsgIds("sess-keep", ["u1"]);
         assert.equal(loadedMsgs.length, 1, "live session message preserved intact");

@@ -270,6 +270,209 @@ test("Fix 1: deferInLoopFoldRefresh keeps warm pre-fold prefix on Round 2 and pr
     } finally {
         globalThis.fetch = origFetch;
     }
+
+    // Two-step acp_status (Round 1) -> compress (Round 2) -> final reply (Round 3):
+    // must still defer fold materialization to the next client turn instead of paying
+    // a double full cache miss (Round 3 ephemeral wire + next client turn Round 1).
+    const r2Session = createSession("fix1-defer-round2-after-acp-status");
+    r2Session.state.messageRefs = assigned.map;
+    r2Session.stats.lastInputTokens = 210_000;
+    r2Session.stats.lastInputTokensSource = "usage";
+    const roundsAfterStatus: ParsedStreamEvent[][] = [
+        [
+            { kind: "usage", inputTokens: 210_000, cachedTokens: 205_000, outputTokens: 80 },
+            { kind: "tool_call", callId: "st1", name: "acp_status", arguments: "{}" },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 214_000, cachedTokens: 210_000, outputTokens: 200 },
+            {
+                kind: "tool_call",
+                callId: "c_r2",
+                name: "compress",
+                arguments: JSON.stringify({
+                    content: "m00001–m00006 Early exploration\nSummary of early exploration turns with exact paths src/loop/core.ts:1970.",
+                }),
+            },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 216_000, cachedTokens: 214_000, outputTokens: 120 },
+            { kind: "text", delta: "Proceeding after two-step compress." },
+            { kind: "done", finishReason: "stop" },
+        ],
+    ];
+    const { adapter: adapterR2, builtRequests: builtR2 } = makeFakeLoopAdapter(roundsAfterStatus);
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+    let r2RefreshCalls = 0;
+    const r2Logs: string[] = [];
+    try {
+        const ctxR2: LoopCtx = {
+            core,
+            config: cfg,
+            messages: baseMsgs,
+            compressMessages: baseMsgs,
+            session: r2Session,
+            log: (m) => r2Logs.push(m),
+            protocol: "google",
+            upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com",
+            deferInLoopFoldRefresh: true,
+            refreshFolded: async (cur) => {
+                r2RefreshCalls += 1;
+                return cur.slice(-3);
+            },
+        };
+        for await (const _chunk of runCompressLoop(
+            emptyStream(),
+            ctxR2,
+            { contents: [] },
+            { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+            adapterR2,
+            "sys",
+        )) {
+            // drain
+        }
+        assert.equal(r2RefreshCalls, 0, "Round-2 compress after Round-1 acp_status must defer fold refresh when headroom is safe");
+        assert.equal(builtR2.length, 2, "Round 2 and Round 3 requests must both be built");
+        assert.ok(builtR2[1]!.msgs.some((m) => m.id === "msg_1"), "Round 3 must retain warm pre-fold prefix messages");
+        assert.equal(r2Session.stats.pendingFoldUsage, true, "pendingFoldUsage must survive Round 3 until next client turn");
+        assert.equal(r2Session.stats.pendingFoldPrune, true, "pendingFoldPrune must survive Round 3 until next client turn");
+        assert.ok(r2Logs.some((l) => l.includes("round 2: deferring fold materialization to next turn")), "must log Round-2 deferral");
+        const ledR2 = getCacheLedger(r2Session);
+        assert.equal(ledR2.folds.length, 1);
+        assert.equal(ledR2.folds[0]!.retired, undefined, "Round 3 warm hit must NOT prematurely retire deferred Round-2 fold");
+        assert.equal(ledR2.folds[0]!.requestsAfter, 0);
+        assert.equal(ledR2.folds[0]!.hPct, null);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // Safety guard on Round 2+: if Round 2 usage itself crosses >=92% (even though Round 1 was <92%),
+    // latestRoundInputTokens must prevent deferral and refresh immediately.
+    const r2FullSession = createSession("fix1-round2-near-full-must-refresh");
+    r2FullSession.state.messageRefs = assigned.map;
+    r2FullSession.stats.lastInputTokens = 450_000;
+    r2FullSession.stats.lastInputTokensSource = "usage";
+    const roundsR2Full: ParsedStreamEvent[][] = [
+        [
+            { kind: "usage", inputTokens: 450_000, cachedTokens: 445_000, outputTokens: 80 },
+            { kind: "tool_call", callId: "st2", name: "acp_status", arguments: "{}" },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 495_000, cachedTokens: 450_000, outputTokens: 150 },
+            {
+                kind: "tool_call",
+                callId: "c_r2_full",
+                name: "compress",
+                arguments: JSON.stringify({
+                    content: "m00001–m00006 Near-full Round 2\nSummary of early turns with exact paths src/loop/core.ts:1970 for headroom guard.",
+                }),
+            },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 200_000, cachedTokens: 18_400, outputTokens: 100 },
+            { kind: "text", delta: "Done." },
+            { kind: "done", finishReason: "stop" },
+        ],
+    ];
+    const { adapter: adapterR2Full } = makeFakeLoopAdapter(roundsR2Full);
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+    let r2FullRefreshCalls = 0;
+    try {
+        const ctxR2Full: LoopCtx = {
+            core,
+            config: cfg,
+            messages: baseMsgs,
+            compressMessages: baseMsgs,
+            session: r2FullSession,
+            log: () => {},
+            protocol: "google",
+            deferInLoopFoldRefresh: true,
+            refreshFolded: async (cur) => {
+                r2FullRefreshCalls += 1;
+                return cur.slice(-3);
+            },
+        };
+        for await (const _chunk of runCompressLoop(
+            emptyStream(),
+            ctxR2Full,
+            { contents: [] },
+            { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+            adapterR2Full,
+            "sys",
+        )) {
+            // drain
+        }
+        assert.equal(r2FullRefreshCalls, 1, "Round-2 usage >=92% must refresh immediately using latestRoundInputTokens");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // Safety guard for previously deferred fold: if Round 1 deferred compress, and Round 2
+    // pushes usage >=92% (e.g. large retrieval/status), forceDeferredFoldMaterialize must
+    // materialize the deferred fold before Round 3.
+    const r1DeferR2FullSession = createSession("fix1-r1-defer-r2-full-force-materialize");
+    r1DeferR2FullSession.state.messageRefs = assigned.map;
+    r1DeferR2FullSession.stats.lastInputTokens = 210_000;
+    r1DeferR2FullSession.stats.lastInputTokensSource = "usage";
+    const roundsDeferThenFull: ParsedStreamEvent[][] = [
+        [
+            { kind: "usage", inputTokens: 210_000, cachedTokens: 205_000, outputTokens: 120 },
+            {
+                kind: "tool_call",
+                callId: "c_r1_def",
+                name: "compress",
+                arguments: JSON.stringify({
+                    content: "m00001–m00006 Early turns\nSummary of early turns with exact paths src/loop/core.ts:1970 before retrieval spike.",
+                }),
+            },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 496_000, cachedTokens: 210_000, outputTokens: 80 },
+            { kind: "tool_call", callId: "st3", name: "acp_status", arguments: "{}" },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 200_000, cachedTokens: 18_400, outputTokens: 100 },
+            { kind: "text", delta: "Done after forced materialization." },
+            { kind: "done", finishReason: "stop" },
+        ],
+    ];
+    const { adapter: adapterDeferFull } = makeFakeLoopAdapter(roundsDeferThenFull);
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+    let forceMatCalls = 0;
+    try {
+        const ctxForce: LoopCtx = {
+            core,
+            config: cfg,
+            messages: baseMsgs,
+            compressMessages: baseMsgs,
+            session: r1DeferR2FullSession,
+            log: () => {},
+            protocol: "google",
+            deferInLoopFoldRefresh: true,
+            refreshFolded: async (cur) => {
+                forceMatCalls += 1;
+                return cur.slice(-3);
+            },
+        };
+        for await (const _chunk of runCompressLoop(
+            emptyStream(),
+            ctxForce,
+            { contents: [] },
+            { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+            adapterDeferFull,
+            "sys",
+        )) {
+            // drain
+        }
+        assert.equal(forceMatCalls, 1, "previously deferred fold must materialize when a later loop round crosses >=92%");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });
 
 test("Fix 2: prefix-affinity strips dead tailFrags on identified chains and GC forgetAffinitySessions prevents resurrection", async () => {

@@ -123,3 +123,49 @@ test("AC-R3-S3: Windows path redaction covers backslash, forward-slash, lowercas
         else process.env.HOME = prevHome;
     }
 });
+
+test("logger file sink and storageStatusWire redact local username home paths", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { configureLogger, closeLogger, log } = await import("../src/logger.js");
+    const {
+        _resetStorageRuntimeStatusForTest,
+        recordBackupOutcome,
+        recordIntegrityOutcome,
+        recordRequestedMode,
+        recordSidecarOpenFailure,
+        storageStatusWire,
+    } = await import("../src/storage/runtime-status.js");
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-log-home-redact-"));
+    const logFile = path.join(dir, "bili.log");
+    const fakeProfile = String.raw`C:\Users\TestOwnerName`;
+    try {
+        withProfile(fakeProfile, () => {
+            configureLogger(logFile);
+            log("info", `[storage] background quick_check started for ${fakeProfile}\\.local\\share\\billion-context\\sessions/index.db`);
+            log("info", `[admin] POST /__bili/storage/backup — ok=true path=${fakeProfile}\\.local\\share\\billion-context\\sessions\\backups\\index.db`);
+            _resetStorageRuntimeStatusForTest();
+            recordRequestedMode("full", false);
+            recordSidecarOpenFailure(`${"A".repeat(70)}${fakeProfile}\\.local\\share\\billion-context\\sessions\\index.db ${"B".repeat(90)}`);
+            recordIntegrityOutcome(`${fakeProfile}\\.local\\share\\billion-context\\sessions/index.db`, true, 0, "verdict cache hit");
+            recordBackupOutcome(`${fakeProfile}\\.local\\share\\billion-context\\sessions\\backups\\index.db`, 4096);
+            const wire = storageStatusWire();
+            assert.ok(wire.reason && !wire.reason.includes("TestOwnerName"), `status reason must redact home path before 78-char truncation: ${wire.reason}`);
+            assert.equal(wire.integrity?.detail?.includes("TestOwnerName"), false, `status integrity.detail leaked username: ${wire.integrity?.detail}`);
+            assert.equal(wire.integrity?.detail, "~\\.local\\share\\billion-context\\sessions/index.db: verdict cache hit");
+            assert.equal(wire.backup?.lastPath.includes("TestOwnerName"), false, `status backup.lastPath leaked username: ${wire.backup?.lastPath}`);
+            assert.equal(wire.backup?.lastPath, "~\\.local\\share\\billion-context\\sessions\\backups\\index.db");
+        });
+        await closeLogger();
+        const content = fs.readFileSync(logFile, "utf8");
+        assert.equal(content.includes("TestOwnerName"), false, `bili.log leaked username:\n${content}`);
+        assert.ok(content.includes("~\\.local\\share\\billion-context\\sessions/index.db"), `expected masked quick_check path in bili.log:\n${content}`);
+        assert.ok(content.includes("path=~\\.local\\share\\billion-context\\sessions\\backups\\index.db"), `expected masked backup path in bili.log:\n${content}`);
+    } finally {
+        await closeLogger().catch(() => {});
+        _resetStorageRuntimeStatusForTest();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

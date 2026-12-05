@@ -1740,3 +1740,110 @@ test("ingestClean prunes folded & absent cleanedById payloads while keeping zero
     });
     assert.ok(!tLegacyDecomp.messages[0]!.text!.includes(fakeToken), "legacy pruned secret entry must still re-redact on decompress");
 });
+
+test("ingestClean stores compact deterministic reclean recipe for >4KB payloads and replays byte-identically across config changes", () => {
+    const fakeToken = "ghp_" + "ZxCvBnMaSdFgHjKlQwErTyUiOp1234567890";
+    const largeGoogleBody = `const secret = "${fakeToken}";\n` + "const line = 'source payload content for large file';\n".repeat(900); // ~48KB
+    const largePlainBody = `secret=${fakeToken}\n` + Array.from({ length: 120 }, (_, i) => `unique log line ${i} ${"x".repeat(40)}`).join("\n");
+    const absorbTail = "\n\n[ACP absorb] This tool result (12000 tok) can be absorbed.";
+    const googleMsg: BiliMessage = {
+        id: "m_big_google",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "read_file",
+        text: `${largeGoogleBody}${absorbTail}`,
+        rawGoogleParts: [{ functionResponse: { id: "call_big_g", name: "read_file", response: { output: largeGoogleBody } } }],
+    };
+    const plainMsg: BiliMessage = {
+        id: "m_big_plain",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "run_command",
+        text: largePlainBody,
+    };
+
+    const t1 = applyLiveZoneIngestClean([googleMsg, plainMsg], {
+        config: { enabled: true, redactSecrets: true, minChars: 1200, repeatLineThreshold: 4 },
+        ledger: createIngestCleanLedger(),
+    });
+    assert.equal(t1.cleanedCount, 2);
+    assert.ok(!t1.messages[0]!.text!.includes(fakeToken));
+    assert.ok(!t1.messages[1]!.text!.includes(fakeToken));
+    assert.ok(t1.messages[0]!.text!.endsWith(absorbTail), "Turn-1 Google output preserves trailing absorb prompt");
+
+    const storedGoogle = t1.ledger.cleanedById["m_big_google"]!;
+    const storedPlain = t1.ledger.cleanedById["m_big_plain"]!;
+    assert.ok(storedGoogle.length < 300, `large Google cleanedById must be compact recipe (<300B), got ${storedGoogle.length}B`);
+    assert.ok(storedPlain.length < 300, `large plain cleanedById must be compact recipe (<300B), got ${storedPlain.length}B`);
+    assert.ok(storedGoogle.includes("__acpIngestCleanRecleanV1"));
+    assert.ok(storedPlain.includes("__acpIngestCleanRecleanV1"));
+
+    // Turn 2: config knobs change drastically (even redactSecrets: false & higher thresholds),
+    // yet replay MUST reproduce Turn 1's exact bytes for Prompt Cache stability!
+    const t2 = applyLiveZoneIngestClean([googleMsg, plainMsg], {
+        config: { enabled: true, redactSecrets: false, minChars: 999_999, repeatLineThreshold: 99 },
+        ledger: t1.ledger,
+        alreadySentIds: new Set(["m_big_google", "m_big_plain"]),
+    });
+    assert.equal(t2.replayedCount, 2);
+    assert.equal(t2.messages[0]!.text, t1.messages[0]!.text, "Google recipe replay must be byte-identical to Turn 1");
+    assert.deepEqual(t2.messages[0]!.rawGoogleParts, t1.messages[0]!.rawGoogleParts, "Google rawGoogleParts replay must be byte-identical to Turn 1");
+    assert.equal(t2.messages[1]!.text, t1.messages[1]!.text, "Plain recipe replay must be byte-identical to Turn 1");
+
+    // Pruning a recipe entry even without redactedIds still captures redactedIds via recipe.redacted
+    const strippedLedger = { cleanedById: { m_big_google: storedGoogle }, seenIds: ["m_big_google"] };
+    const tPruned = applyLiveZoneIngestClean([googleMsg], {
+        config: { enabled: true, redactSecrets: true },
+        ledger: strippedLedger,
+        alreadySentIds: new Set(["m_big_google"]),
+        coveredIds: new Set(["m_big_google"]),
+    });
+    assert.equal(Object.keys(tPruned.ledger.cleanedById).length, 0);
+    assert.deepEqual(tPruned.ledger.redactedIds, ["m_big_google"]);
+
+    // Second-pass idempotence (same-turn refreshFolded / CCR archive passing already-cleaned messages):
+    // 1) Distinct URL passwords that collapse to identical [REDACTED:url_password] lines must NOT re-fold on pass 2.
+    const urlSecretLines = Array.from(
+        { length: 20 },
+        (_, i) => `connect postgres://admin:SuperSecretPass_${i}_xyz@db.internal:5432/prod`,
+    ).join("\n") + "\n" + "padding line ".repeat(400);
+    const urlMsg: BiliMessage = {
+        id: "m_url_pass2",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "run_command",
+        text: urlSecretLines,
+        rawGoogleParts: [{ functionResponse: { id: "call_url_p2", name: "run_command", response: { output: urlSecretLines } } }],
+    };
+    const p1Url = applyLiveZoneIngestClean([urlMsg], {
+        config: { enabled: true, redactSecrets: true, minChars: 1200, repeatLineThreshold: 4 },
+        ledger: createIngestCleanLedger(),
+    });
+    const p2Url = applyLiveZoneIngestClean(p1Url.messages, {
+        config: { enabled: true, redactSecrets: true, minChars: 1200, repeatLineThreshold: 4 },
+        ledger: p1Url.ledger,
+        alreadySentIds: new Set(["m_url_pass2"]),
+    });
+    assert.equal(p2Url.messages[0]!.text, p1Url.messages[0]!.text, "pass-2 already-cleaned URL secret output must NOT drift");
+    assert.deepEqual(p2Url.messages[0]!.rawGoogleParts, p1Url.messages[0]!.rawGoogleParts);
+
+    // 2) maxConsecutiveBlankLines === 0 removes blank lines separating identical lines; pass 2 must NOT fold them further.
+    const blankSepBody = Array.from({ length: 40 }, () => "same non-blank log line with padding for size threshold").join("\n\n") + "\n" + "tail ".repeat(600);
+    const blankMsg: BiliMessage = {
+        id: "m_blank0_pass2",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "run_command",
+        text: blankSepBody,
+    };
+    const p1Blank = applyLiveZoneIngestClean([blankMsg], {
+        config: { enabled: true, redactSecrets: false, minChars: 1200, maxConsecutiveBlankLines: 0, repeatLineThreshold: 4 },
+        ledger: createIngestCleanLedger(),
+    });
+    const p2Blank = applyLiveZoneIngestClean(p1Blank.messages, {
+        config: { enabled: true, redactSecrets: false, minChars: 1200, maxConsecutiveBlankLines: 0, repeatLineThreshold: 4 },
+        ledger: p1Blank.ledger,
+        alreadySentIds: new Set(["m_blank0_pass2"]),
+    });
+    assert.equal(p2Blank.messages[0]!.text, p1Blank.messages[0]!.text, "pass-2 already-cleaned maxConsecutiveBlankLines=0 output must NOT drift");
+});

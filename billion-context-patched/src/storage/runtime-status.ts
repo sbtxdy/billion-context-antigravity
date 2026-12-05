@@ -26,6 +26,7 @@
 
 import { fileStorageJsonWriter, fileStorageUnified, fileStorageWalJournalSizeLimit, resolveStorageMode } from "../knobs.js";
 import { log as loggerLog } from "../logger.js";
+import { maskPathsForPublish } from "../log-mask.js";
 import { safePrefix, safeSuffix } from "../text-safe.js";
 import { resolvedSqliteEngineInfo } from "./driver.js";
 import { sqliteOpenFailureHint, type UnifiedShadow } from "./shadow.js";
@@ -194,7 +195,7 @@ function noEngineReason(): string {
 
 function degradeReason(): string {
     if (state.sidecarOpenError) {
-        const e = shortenError(state.sidecarOpenError);
+        const e = shortenError(maskPathsForPublish(state.sidecarOpenError));
         if (isNoEngineError(e)) {
             return noEngineReason();
         }
@@ -348,7 +349,7 @@ export function storageStatusWire(): StorageStatusWire {
         effective: st.effective,
         degraded: st.degraded,
         intentionalOptOut: st.intentionalOptOut,
-        reason: st.reason,
+        reason: st.reason === null ? null : maskPathsForPublish(st.reason),
         engine: st.engine,
         bootstrap: st.bootstrap,
         bootstrapFailure: st.bootstrapFailure,
@@ -356,10 +357,16 @@ export function storageStatusWire(): StorageStatusWire {
         sidecarDisabled: st.sidecarDisabled,
         verifyDrift: st.verifyDrift,
         driftedSessions: st.driftedSessions,
-        integrity: st.integrity,
+        integrity: st.integrity === null
+            ? null
+            : st.integrity.detail === undefined
+                ? st.integrity
+                : { ...st.integrity, detail: maskPathsForPublish(st.integrity.detail) },
         secondProcess: st.secondProcess,
         splitBrain: splitBrainWire(st.splitBrain),
-        backup: st.backup,
+        backup: st.backup === null
+            ? null
+            : { ...st.backup, lastPath: maskPathsForPublish(st.backup.lastPath) },
         frozenEnvelopeSessions: st.frozenEnvelopeSessions,
         frozenEnvelopeDetails: st.frozenEnvelopeDetails,
     };

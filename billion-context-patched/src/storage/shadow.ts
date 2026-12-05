@@ -462,7 +462,12 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    record(
+        record: unknown,
+        rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean },
+        liveCcr?: MessageContentStore,
+        opts?: { deferWalCheckpoint?: boolean },
+    ): void {
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
@@ -518,13 +523,14 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = this.ingestDelta(legacy, hasRawTail);
+            const deferWalCheckpoint = opts?.deferWalCheckpoint === true;
+            const deltaApplied = this.ingestDelta(legacy, hasRawTail, deferWalCheckpoint);
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
                 const plan = planIngest(legacy);
                 phase = "ingest-session";
-                this.sync.ingestSession(plan, undefined, { completeLog: hasRawTail });
+                this.sync.ingestSession(plan, undefined, { completeLog: hasRawTail, deferWalCheckpoint });
             }
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
@@ -543,7 +549,7 @@ export class UnifiedShadow {
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, deferWalCheckpoint = false): boolean {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
@@ -577,7 +583,7 @@ export class UnifiedShadow {
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
-                });
+                }, deferWalCheckpoint ? { deferWalCheckpoint: true } : undefined);
                 if (applied) this.stats.deltaIngests++;
                 return applied;
             }
@@ -590,7 +596,12 @@ export class UnifiedShadow {
             if (!hasRawTail) {
                 const rp = planIngestReanchor(legacy);
                 if (rp) {
-                    const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+                    const applied = this.sync.ingestSession(
+                        rp,
+                        undefined,
+                        deferWalCheckpoint ? { deferWalCheckpoint: true } : undefined,
+                        { trustedTailSeqs: mark.tailSeqs },
+                    );
                     if (applied) this.stats.deltaIngests++;
                     return applied;
                 }

@@ -508,6 +508,8 @@ export interface StorageCompactResult {
     zeroRefDeleted: number;
     /** Rows reclaimed from legacy discontinued `eg_debug` diagnostic table (table schema retained). */
     egDebugDeleted?: number;
+    /** Rows reclaimed from legacy discontinued `egress_usage` table (table schema retained). */
+    egressUsageDeleted?: number;
     vacuumed: "full" | "incremental" | "none";
     aborted?: boolean;
     bytesBefore: number;
@@ -684,6 +686,9 @@ export class UnifiedStore {
      * slow-ingest warn line — lets an operator attribute a stall spike to a
      * checkpoint burst instead of guessing. Null until the first tick. */
     private lastWalTick: { busy: number; log: number; checkpointed: number; ms: number } | null = null;
+    private pendingWalCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+    private webSummaryCache = new Map<string, { sig: string; row: WebSummaryRow }>();
+    private webSummaryDataVersion: number | null = null;
     /** #4175: the live foreign pid found holding <db>.lock at open, if any. */
     private readonly foreignLockHolder: { pid: number } | null;
     private readonly lockPath: string | null;
@@ -982,6 +987,12 @@ export class UnifiedStore {
     }
 
     close(): void {
+        if (this.pendingWalCheckpointTimer !== null) {
+            clearTimeout(this.pendingWalCheckpointTimer);
+            this.pendingWalCheckpointTimer = null;
+        }
+        this.webSummaryCache.clear();
+        this.webSummaryDataVersion = null;
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation
         // as open(): a checkpoint hiccup logs and never throws — callers treat
@@ -1336,7 +1347,7 @@ export class UnifiedStore {
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; deferWalCheckpoint?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1768,15 +1779,36 @@ export class UnifiedStore {
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             const seqSpanById = new Map<string, [number, number]>();
+            const fastBlockBounds = new Map<string, [number, number]>();
             if (!skipIncomingBlocks && input.blocks.length > 0) {
                 // point query over the covered ids only (PR #4725 N3): a
                 // full-session scan per save taxed every session with blocks.
+                // On verified append-only delta saves, unchanged blocks with valid
+                // stored bounds and no overlap with newly appended msg_ids reuse
+                // their stored bounds without re-querying the messages table.
+                const deltaNewMsgIds = delta !== undefined ? new Set(messages.map((m) => m.msgId)) : null;
                 const wanted = new Set<string>();
                 for (const b of input.blocks) {
+                    const ex = storedBlocks.get(b.blockId);
+                    let covIds: string[] | undefined;
                     try {
                         const cov = JSON.parse(b.payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                        for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) wanted.add(id);
+                        covIds = [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])];
                     } catch { /* malformed payload: no covered ids to resolve */ }
+                    if (
+                        deltaNewMsgIds !== null &&
+                        ex !== undefined &&
+                        ex.covered_hash === b.coveredHash &&
+                        ex.start_seq >= 0 &&
+                        ex.end_seq >= 0 &&
+                        (!covIds || covIds.every((id) => !deltaNewMsgIds.has(id)))
+                    ) {
+                        fastBlockBounds.set(b.blockId, [ex.start_seq, ex.end_seq]);
+                        continue;
+                    }
+                    if (covIds) {
+                        for (const id of covIds) wanted.add(id);
+                    }
                 }
                 // LIVE rows only (#4801 review): block bounds describe what is
                 // CURRENTLY covered in the unified replay — getMessages filters
@@ -1836,7 +1868,7 @@ export class UnifiedStore {
             );
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
-                const [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);
+                const [bStartSeq, bEndSeq] = fastBlockBounds.get(b.blockId) ?? boundsForCovered(b.payloadJson);
                 const ex = storedBlocks.get(b.blockId);
                 const bStartMsgid = ex?.start_msgid ?? null;
                 const bEndMsgid = ex?.end_msgid ?? null;
@@ -2060,13 +2092,15 @@ export class UnifiedStore {
             }
             return true;
         });
-        if (ok) this.maybeCheckpointWal();
+        if (ok) {
+            this.webSummaryCache.delete(s.sessionId);
+            this.maybeCheckpointWal(opts?.deferWalCheckpoint === true);
+        }
         return ok;
     }
 
-    private maybeCheckpointWal(): void {
-        this.ingestCount += 1;
-        if (this.ingestCount % WAL_CHECKPOINT_EVERY_INGESTS !== 0) return;
+    private runPeriodicWalCheckpoint(): void {
+        if (!this.db.open) return;
         try {
             // Log the result: operators tuning storage.walJournalSizeLimitBytes
             // need to see whether ticks are actually reclaiming frames.
@@ -2081,6 +2115,25 @@ export class UnifiedStore {
         } catch (err) {
             loggerLog("debug", `[storage] periodic WAL checkpoint failed at ingest ${this.ingestCount}: ${String(err)}`);
         }
+    }
+
+    private maybeCheckpointWal(defer = false): void {
+        this.ingestCount += 1;
+        if (this.ingestCount % WAL_CHECKPOINT_EVERY_INGESTS !== 0) return;
+        if (!defer) {
+            if (this.pendingWalCheckpointTimer !== null) {
+                clearTimeout(this.pendingWalCheckpointTimer);
+                this.pendingWalCheckpointTimer = null;
+            }
+            this.runPeriodicWalCheckpoint();
+            return;
+        }
+        if (this.pendingWalCheckpointTimer !== null) return;
+        this.pendingWalCheckpointTimer = setTimeout(() => {
+            this.pendingWalCheckpointTimer = null;
+            this.runPeriodicWalCheckpoint();
+        }, 150);
+        this.pendingWalCheckpointTimer.unref();
     }
 
     /** #5744: read-only WAL forensics for the slow-ingest warn line — current
@@ -2502,6 +2555,7 @@ export class UnifiedStore {
             // on key collision, trimmed entries survive).
             this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
         });
+        this.webSummaryCache.delete(sessionId);
     }
 
     deleteSession(sessionId: string): void {
@@ -2554,6 +2608,7 @@ export class UnifiedStore {
             // released hashes (see collectZeroRefIn) — never the whole table.
             this.collectZeroRefIn(refs);
         });
+        this.webSummaryCache.delete(sessionId);
     }
 
     /** #3928: per-session storage footprint for `bili sessions ls`. Counts
@@ -2807,6 +2862,7 @@ export class UnifiedStore {
             contentRowsDeleted = this.collectZeroRefIn(rel);
             appendFileSync(exportPath, archiveLine);
         });
+        this.webSummaryCache.delete(sessionId);
         loggerLog("info", `[#3901] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
@@ -2959,6 +3015,7 @@ export class UnifiedStore {
             kept.push(l);
         }
         rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+        this.webSummaryCache.delete(sessionId);
         loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
     }
@@ -3007,6 +3064,7 @@ export class UnifiedStore {
             // Publish only after the sweep, while append failures can still roll it back.
             appendFileSync(exportPath, archiveLine);
         });
+        this.webSummaryCache.delete(sessionId);
         loggerLog("info", `[#5312] archived block ${blockId} from ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
@@ -3070,6 +3128,7 @@ export class UnifiedStore {
             kept.push(l);
         }
         rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+        this.webSummaryCache.delete(sessionId);
         loggerLog("info", `[#5312] restored block ${blockId} into ${sessionId} from ${exportPath}`);
         return { ok: true };
     }
@@ -3468,27 +3527,29 @@ export class UnifiedStore {
         return deleted;
     }
 
-    private hasEgDebugTable(): boolean {
+    private hasLegacyTable(name: "eg_debug" | "egress_usage"): boolean {
         try {
             const row = this.db
-                .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'eg_debug'")
-                .get() as { present?: number } | undefined;
+                .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .get(name) as { present?: number } | undefined;
             return row?.present === 1;
         } catch {
             return false;
         }
     }
 
-    /** Reclaims rows from the discontinued legacy `eg_debug` debug table in
+    /** Reclaims rows from a discontinued legacy table (`eg_debug` or `egress_usage`) in
      *  bounded transactions while keeping the table schema intact. */
-    private collectEgDebugBatch(batchSize: number): { done: boolean; deleted: number } {
+    private collectLegacyTableBatch(name: "eg_debug" | "egress_usage", batchSize: number): { done: boolean; deleted: number } {
         const limit = Math.max(100, Math.min(2000, batchSize * 5));
+        const sql =
+            name === "eg_debug"
+                ? "DELETE FROM eg_debug WHERE rowid IN (SELECT rowid FROM eg_debug LIMIT ?)"
+                : "DELETE FROM egress_usage WHERE rowid IN (SELECT rowid FROM egress_usage LIMIT ?)";
         let deleted = 0;
         try {
             this.db.transaction(() => {
-                const res = this.db
-                    .prepare("DELETE FROM eg_debug WHERE rowid IN (SELECT rowid FROM eg_debug LIMIT ?)")
-                    .run(limit);
+                const res = this.db.prepare(sql).run(limit);
                 deleted = Number(res.changes) || 0;
             });
         } catch {
@@ -3500,11 +3561,11 @@ export class UnifiedStore {
         return { done: deleted < limit, deleted };
     }
 
-    private sweepEgDebugBatchedSync(batchSize: number): number {
-        if (!this.hasEgDebugTable()) return 0;
+    private sweepLegacyTableBatchedSync(name: "eg_debug" | "egress_usage", batchSize: number): number {
+        if (!this.hasLegacyTable(name)) return 0;
         let deleted = 0;
         for (;;) {
-            const step = this.collectEgDebugBatch(batchSize);
+            const step = this.collectLegacyTableBatch(name, batchSize);
             deleted += step.deleted;
             if (step.done) break;
         }
@@ -3519,10 +3580,12 @@ export class UnifiedStore {
         blocksSavedBytes: number,
         zeroRefDeleted: number,
         egDebugDeleted: number,
+        egressUsageDeleted: number,
         bytesBefore: number,
         startedAt: number,
         aborted = false,
     ): StorageCompactResult {
+        this.webSummaryCache.clear();
         // 4. Reclaim physical pages when compaction or existing free pages warrant it
         let vacuumed: "full" | "incremental" | "none" = "none";
         if (!aborted && requestedVacuum !== "none") {
@@ -3531,7 +3594,14 @@ export class UnifiedStore {
                 const row = this.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
                 freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
             } catch { /* ignore */ }
-            if (contentCompressed > 0 || blocksCompressed > 0 || zeroRefDeleted > 0 || egDebugDeleted > 0 || freelistCount >= 256) {
+            if (
+                contentCompressed > 0 ||
+                blocksCompressed > 0 ||
+                zeroRefDeleted > 0 ||
+                egDebugDeleted > 0 ||
+                egressUsageDeleted > 0 ||
+                freelistCount >= 256
+            ) {
                 this.vacuum(requestedVacuum);
                 vacuumed = requestedVacuum;
             }
@@ -3545,6 +3615,7 @@ export class UnifiedStore {
             blocksSavedBytes,
             zeroRefDeleted,
             egDebugDeleted,
+            egressUsageDeleted,
             vacuumed,
             ...(aborted ? { aborted: true } : {}),
             bytesBefore,
@@ -3616,8 +3687,9 @@ export class UnifiedStore {
         }
 
         const zeroRefDeleted = this.sweepZeroRefBatchedSync(batchSize);
-        const egDebugDeleted = this.sweepEgDebugBatchedSync(batchSize);
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, false);
+        const egDebugDeleted = this.sweepLegacyTableBatchedSync("eg_debug", batchSize);
+        const egressUsageDeleted = this.sweepLegacyTableBatchedSync("egress_usage", batchSize);
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
     }
 
     /** Event-loop-cooperative async variant of compactStorage for online HTTP
@@ -3645,9 +3717,10 @@ export class UnifiedStore {
         let blocksSavedBytes = 0;
         let zeroRefDeleted = 0;
         let egDebugDeleted = 0;
+        let egressUsageDeleted = 0;
 
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
         }
 
         const selectContent = this.db.prepare(
@@ -3661,7 +3734,7 @@ export class UnifiedStore {
         let contentCursor = "";
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
             }
             const step = this.compactContentBatch(selectContent, updateContent, contentCursor, batchSize);
             if (step.done) break;
@@ -3672,7 +3745,7 @@ export class UnifiedStore {
         }
 
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
         }
 
         const selectBlocks = this.db.prepare(
@@ -3691,7 +3764,7 @@ export class UnifiedStore {
         let blkIdCursor = "";
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
             }
             const step = this.compactBlocksBatch(selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
             if (step.done) break;
@@ -3705,7 +3778,7 @@ export class UnifiedStore {
         let zeroCursor: string | null = null;
         while (true) {
             if (isAborted()) {
-                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+                return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
             }
             const step = this.collectZeroRefContentBatch(batchSize, zeroCursor);
             zeroRefDeleted += step.deleted;
@@ -3714,13 +3787,25 @@ export class UnifiedStore {
             await yieldLoop();
         }
 
-        if (this.hasEgDebugTable()) {
+        if (this.hasLegacyTable("eg_debug")) {
             while (true) {
                 if (isAborted()) {
-                    return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+                    return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
                 }
-                const step = this.collectEgDebugBatch(batchSize);
+                const step = this.collectLegacyTableBatch("eg_debug", batchSize);
                 egDebugDeleted += step.deleted;
+                if (step.done) break;
+                await yieldLoop();
+            }
+        }
+
+        if (this.hasLegacyTable("egress_usage")) {
+            while (true) {
+                if (isAborted()) {
+                    return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
+                }
+                const step = this.collectLegacyTableBatch("egress_usage", batchSize);
+                egressUsageDeleted += step.deleted;
                 if (step.done) break;
                 await yieldLoop();
             }
@@ -3728,9 +3813,9 @@ export class UnifiedStore {
 
         await yieldLoop();
         if (isAborted()) {
-            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, true);
+            return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
         }
-        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, bytesBefore, startedAt, false);
+        return this.finalizeCompactStorage(requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
     }
 
     /** Freezes one session record as a checkpoint row + CAS blob. The row
@@ -4125,34 +4210,114 @@ export class UnifiedStore {
         // #7156: a corrupt/empty payload_json (e.g. left by an interrupted
         // .recover) made json_extract throw "malformed JSON" and fail the WHOLE
         // .all() — the panel then silently fell back to 0 historical sessions.
-        // Guard each extract with json_valid so a bad row degrades to NULL
-        // (skipped by the filters, ignored by SUM) instead of killing the list.
-        const rows = this.db
+        // Guard each extract with json_valid + json_type so a bad row degrades
+        // cleanly instead of killing the list.
+        //
+        // Incremental cache: track PRAGMA data_version (invalidates on any
+        // foreign-connection commit) plus per-session header signatures so
+        // warm polls only fetch overflow metadata_json pages for sessions that
+        // actually changed, while json_remove strips heavy non-summary blobs
+        // (ingestClean, foldAnchors, foldPositions, cacheLedger.lines, etc.).
+        const dvRow = this.db.prepare("PRAGMA data_version").get() as Record<string, unknown> | undefined;
+        const dv = dvRow ? Number(Object.values(dvRow)[0]) : null;
+        if (dv !== null && Number.isFinite(dv) && dv !== this.webSummaryDataVersion) {
+            this.webSummaryCache.clear();
+            this.webSummaryDataVersion = dv;
+        }
+        const headers = this.db
             .prepare(
-                `WITH bl AS (
-                     SELECT b.session_id, b.ord, b.active,
-                            CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
-                     FROM blocks b
-                 )
-                 SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
+                `SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
                         s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
-                        s.stats_json AS statsJson, s.metadata_json AS metadataJson,
-                        (SELECT COUNT(*) FROM bl WHERE bl.session_id = s.session_id) AS blocks,
-                        (SELECT json_extract(bl.payload, '$.topic') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstTopic,
-                        (SELECT json_extract(bl.payload, '$.summary') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstSummary,
-                        (SELECT COALESCE(SUM(json_extract(bl.payload, '$.compressedTokens')), 0)
-                          FROM bl WHERE bl.session_id = s.session_id AND bl.active = 1) AS activeCompressed
-                  FROM sessions s`,
+                        s.next_block_id AS nextBlockId,
+                        (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS blocks
+                   FROM sessions s`,
             )
             .all() as Array<{
+            sessionId: string;
+            title: string | null;
+            hostTitle: string | null;
+            label: string | null;
+            protocol: string | null;
+            origin: string | null;
+            status: string;
+            updatedAt: number;
+            nextBlockId: number;
+            blocks: number;
+        }>;
+        const seenIds = new Set<string>();
+        const dirtyIds: string[] = [];
+        const sigById = new Map<string, string>();
+        for (const h of headers) {
+            seenIds.add(h.sessionId);
+            const sig = `${h.updatedAt}|${h.status}|${h.nextBlockId}|${h.blocks}|${h.title ?? ""}|${h.hostTitle ?? ""}|${h.label ?? ""}|${h.protocol ?? ""}|${h.origin ?? ""}`;
+            sigById.set(h.sessionId, sig);
+            const cached = this.webSummaryCache.get(h.sessionId);
+            if (!cached || cached.sig !== sig) {
+                dirtyIds.push(h.sessionId);
+            }
+        }
+        for (const cachedId of this.webSummaryCache.keys()) {
+            if (!seenIds.has(cachedId)) this.webSummaryCache.delete(cachedId);
+        }
+        const BATCH = 500;
+        for (let i = 0; i < dirtyIds.length; i += BATCH) {
+            const batch = dirtyIds.slice(i, i + BATCH);
+            const placeholders = batch.map(() => "?").join(", ");
+            const rows = this.db
+                .prepare(
+                    `WITH bl AS (
+                         SELECT b.session_id, b.ord, b.active,
+                                CASE WHEN json_valid(b.payload_json) AND json_type(b.payload_json) = 'object' THEN b.payload_json END AS payload
+                         FROM blocks b
+                         WHERE b.session_id IN (${placeholders})
+                     ),
+                     bl_agg AS (
+                         SELECT session_id,
+                                COUNT(*) AS blocks,
+                                COALESCE(SUM(CASE WHEN active = 1 THEN json_extract(payload, '$.compressedTokens') ELSE 0 END), 0) AS activeCompressed
+                         FROM bl GROUP BY session_id
+                     ),
+                     bl_first AS (
+                         SELECT session_id,
+                                json_extract(payload, '$.topic') AS firstTopic,
+                                json_extract(payload, '$.summary') AS firstSummary
+                         FROM (
+                             SELECT session_id, payload,
+                                    ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ord) AS rn
+                             FROM bl
+                             WHERE json_extract(payload, '$.topic') IS NOT NULL
+                                OR json_extract(payload, '$.summary') IS NOT NULL
+                         ) WHERE rn = 1
+                     )
+                     SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
+                            s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
+                            s.stats_json AS statsJson,
+                            CASE
+                                WHEN json_valid(s.metadata_json) AND json_type(s.metadata_json) = 'object'
+                                THEN json_remove(
+                                    s.metadata_json,
+                                    '$.ingestClean',
+                                    '$.foldAnchors',
+                                    '$.foldAnchorOrder',
+                                    '$.foldPositions',
+                                    '$.cacheLedger.lines',
+                                    '$.handoffReply',
+                                    '$.handoffResponse',
+                                    '$.latchedTails',
+                                    '$.latchedNudges'
+                                )
+                                ELSE '{}'
+                            END AS metadataJson,
+                            COALESCE(ba.blocks, 0) AS blocks,
+                            bf.firstTopic AS firstTopic,
+                            bf.firstSummary AS firstSummary,
+                            COALESCE(ba.activeCompressed, 0) AS activeCompressed
+                       FROM sessions s
+                       LEFT JOIN bl_agg ba ON ba.session_id = s.session_id
+                       LEFT JOIN bl_first bf ON bf.session_id = s.session_id
+                      WHERE s.session_id IN (${placeholders})`,
+                )
+                .all(...batch, ...batch) as Array<{
                 sessionId: string;
                 title: string | null;
                 hostTitle: string | null;
@@ -4168,23 +4333,34 @@ export class UnifiedStore {
                 firstSummary: string | null;
                 activeCompressed: number | null;
             }>;
-        return rows.map((r) => ({
-            sessionId: r.sessionId,
-            title: r.title ?? undefined,
-            hostTitle: r.hostTitle ?? undefined,
-            label: r.label ?? undefined,
-            protocol: r.protocol ?? undefined,
-            origin: r.origin ?? undefined,
-            status: r.status,
-            updatedAt: r.updatedAt,
-            statsJson: r.statsJson,
-            metadataJson: r.metadataJson,
-            blocks: r.blocks,
-            firstTopic: r.firstTopic,
-            firstSummary: r.firstSummary,
-            activeCompressedTokens: r.activeCompressed ?? 0,
-            egressRecords: 0,
-        }));
+            for (const r of rows) {
+                const row: WebSummaryRow = {
+                    sessionId: r.sessionId,
+                    title: r.title ?? undefined,
+                    hostTitle: r.hostTitle ?? undefined,
+                    label: r.label ?? undefined,
+                    protocol: r.protocol ?? undefined,
+                    origin: r.origin ?? undefined,
+                    status: r.status,
+                    updatedAt: r.updatedAt,
+                    statsJson: r.statsJson,
+                    metadataJson: r.metadataJson,
+                    blocks: r.blocks,
+                    firstTopic: r.firstTopic,
+                    firstSummary: r.firstSummary,
+                    activeCompressedTokens: r.activeCompressed ?? 0,
+                    egressRecords: 0,
+                };
+                const sig = sigById.get(r.sessionId);
+                if (sig !== undefined) this.webSummaryCache.set(r.sessionId, { sig, row });
+            }
+        }
+        const out: WebSummaryRow[] = [];
+        for (const h of headers) {
+            const entry = this.webSummaryCache.get(h.sessionId);
+            if (entry) out.push(entry.row);
+        }
+        return out;
     }
 
     private getContent(hash: string): string | null {

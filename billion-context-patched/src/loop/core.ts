@@ -1965,33 +1965,35 @@ export async function* runCompressLoop(
                     (pr) => pr.name === absorbName && !proxyToolResultFailed(pr.result),
                 );
                 const roundHasDecompress = proxyResults.some((pr) => pr.name === "decompress");
-                const preFoldTokens = Math.max(round1ReportedInputTokens, persistentBaseline?.lastInputTokens ?? 0);
+                const preFoldTokens = Math.max(latestRoundInputTokens, round1ReportedInputTokens, persistentBaseline?.lastInputTokens ?? 0);
                 const foldWindowLimit = ctx.config.modelContextLimit ?? 0;
-                const deferFoldRefresh =
-                    willReRequest &&
-                    roundCommittedFold &&
-                    ctx.deferInLoopFoldRefresh === true &&
-                    round === 1 &&
-                    !roundCommittedAbsorb &&
-                    !roundHasDecompress &&
+                const hasSafePreFoldHeadroom =
                     foldWindowLimit > 0 &&
                     preFoldTokens > 0 &&
                     preFoldTokens + 32_000 < foldWindowLimit &&
                     preFoldTokens < foldWindowLimit * 0.92;
+                const deferFoldRefresh =
+                    willReRequest &&
+                    roundCommittedFold &&
+                    ctx.deferInLoopFoldRefresh === true &&
+                    !inLoopFoldMaterialized &&
+                    !roundCommittedAbsorb &&
+                    !roundHasDecompress &&
+                    hasSafePreFoldHeadroom;
+                const forceDeferredFoldMaterialize =
+                    willReRequest &&
+                    deferredFoldForNextTurn &&
+                    !roundCommittedFold &&
+                    (roundHasDecompress || !hasSafePreFoldHeadroom);
                 if (roundCommittedFold) {
-                    if (willReRequest && !deferFoldRefresh) {
-                        inLoopFoldMaterialized = true;
-                        deferredFoldForNextTurn = false;
-                    } else {
-                        deferredFoldForNextTurn = true;
-                    }
+                    deferredFoldForNextTurn = true;
                 }
                 if (deferFoldRefresh) {
                     ctx.log(`[acp-loop] round ${round}: deferring fold materialization to next turn (preFold≈${preFoldTokens}/${foldWindowLimit}, preserving warm prefix cache)`);
                 } else if (
                     willReRequest &&
                     ctx.refreshFolded &&
-                    (roundCommittedFold || roundCommittedAbsorb)
+                    (roundCommittedFold || roundCommittedAbsorb || forceDeferredFoldMaterialize)
                 ) {
                     const foldCommitted = roundCommittedFold || deferredFoldForNextTurn;
                     try {

@@ -194,8 +194,18 @@ function addJsonEscapedVariants(target: Set<string>, variant: string): void {
     target.add(JSON.stringify(variant).slice(1, -1));
 }
 
-export function maskPathsForPublish(text: string): string {
-    if (!text) return text;
+let cachedHomeMaskKey: string | null = null;
+let cachedHomeMaskWinRe: RegExp | null = null;
+let cachedHomeMaskPosixRe: RegExp | null = null;
+
+function compiledHomeMaskRegexes(): { winRe: RegExp | null; posixRe: RegExp | null } {
+    const homedir = os.homedir();
+    const envHome = process.env.HOME ?? "";
+    const envProfile = process.env.USERPROFILE ?? "";
+    const key = `${homedir}\0${envHome}\0${envProfile}`;
+    if (key === cachedHomeMaskKey) {
+        return { winRe: cachedHomeMaskWinRe, posixRe: cachedHomeMaskPosixRe };
+    }
     const winVariantSet = new Set<string>();
     const posixVariantSet = new Set<string>();
     for (const root of publishHomeRoots()) {
@@ -213,24 +223,35 @@ export function maskPathsForPublish(text: string): string {
             }
         }
     }
-    let out = text;
+    let winRe: RegExp | null = null;
     if (winVariantSet.size > 0) {
         const winVariants = [...winVariantSet].sort((a, b) => b.length - a.length);
         // Allow file:/// and post-maskUrlsForPublish file://<private-host>/ prefixes
         // before Windows drive letters without rewriting ordinary HTTP(S) URL pathnames.
-        const winRe = new RegExp(
+        winRe = new RegExp(
             "(?:(?<=file:///|file://<private-host>/)|(?<![/\\w.\\-]))(" +
                 winVariants.map(escapeRegExp).join("|") +
                 ")(?=[/\\\\\"'\\s]|$)",
             "gi",
         );
-        out = out.replace(winRe, "~");
     }
+    let posixRe: RegExp | null = null;
     if (posixVariantSet.size > 0) {
         const posixVariants = [...posixVariantSet].sort((a, b) => b.length - a.length);
-        const posixRe = new RegExp("(?<![/\\w.\\-])(" + posixVariants.map(escapeRegExp).join("|") + ")(?=[/\\\\\"'\\s]|$)", "g");
-        out = out.replace(posixRe, "~");
+        posixRe = new RegExp("(?<![/\\w.\\-])(" + posixVariants.map(escapeRegExp).join("|") + ")(?=[/\\\\\"'\\s]|$)", "g");
     }
+    cachedHomeMaskKey = key;
+    cachedHomeMaskWinRe = winRe;
+    cachedHomeMaskPosixRe = posixRe;
+    return { winRe, posixRe };
+}
+
+export function maskPathsForPublish(text: string): string {
+    if (!text) return text;
+    const { winRe, posixRe } = compiledHomeMaskRegexes();
+    let out = text;
+    if (winRe) out = out.replace(winRe, "~");
+    if (posixRe) out = out.replace(posixRe, "~");
     return out;
 }
 

@@ -2605,3 +2605,82 @@ test("GET /__bili/cache-report?session=<id> serves SQLite cold sessions without 
         rmrf(dir);
     }
 });
+
+test("webSummaryRows strips heavy metadata blobs, caches incrementally, and invalidates across connections; deferWalCheckpoint defers hot-path checkpoint", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-websummary-cache-"));
+    try {
+        const dbPath = path.join(dir, "index.db");
+        const u = UnifiedStore.open(dbPath);
+        try {
+            const makeLegacy = (id: string, requests: number, updatedAt: number) => ({
+                id,
+                createdAt: 1_000,
+                lastSeen: updatedAt,
+                meta: { protocol: "google", title: `Title ${id}` },
+                stats: { requests, inputTokens: requests * 1000, cachedTokens: requests * 900, outputTokens: 100, contextTokens: 5000, tokensSaved: 0 },
+                metadata: {
+                    lastModel: "gemini-4-neon-xhigh",
+                    cachePriceProfileAbs: true,
+                    ingestClean: { cleanedById: { big: "X".repeat(60_000) }, seenIds: ["big"] },
+                    foldAnchors: { m00001: "A".repeat(20_000) },
+                    cacheLedger: {
+                        agg: { requests, input: requests * 1000, cached: requests * 900, output: 100 },
+                        folds: [{ bid: "b1", S: 10_000, sigma: 200, T: 1000, requestsAfter: 5 }],
+                        lines: Array.from({ length: 50 }, (_, idx) => ({ seq: idx + 1, input: 1000, cached: 900 })),
+                    },
+                },
+                state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, nextBlockId: 1, nextRunId: 1 },
+                blockContents: new Map(),
+                lastMessages: [{ id: "m1", role: "user" as const, contentType: "text" as const, text: "hello" }],
+                lastMessagesFolded: false,
+            });
+
+            // 1. Ingest 20 times with deferWalCheckpoint: true -> periodic checkpoint must NOT fire synchronously
+            for (let i = 1; i <= 20; i++) {
+                const ok = u.ingestSession(planIngest(makeLegacy("s1", i, 2000 + i)), undefined, { deferWalCheckpoint: true });
+                assert.equal(ok, true);
+            }
+            const suffixImmediately = u.walDiagnosticsSuffix();
+            assert.equal(suffixImmediately?.includes("lastCheckpoint="), false, "deferWalCheckpoint must keep periodic WAL checkpoint off the synchronous ingest hot path");
+            await new Promise((r) => setTimeout(r, 240));
+            const suffixAfterIdle = u.walDiagnosticsSuffix();
+            assert.ok(suffixAfterIdle?.includes("lastCheckpoint=(busy="), `deferred WAL checkpoint must land after idle timer: ${suffixAfterIdle}`);
+
+            // 2. webSummaryRows strips heavy non-summary metadata blobs while preserving summary-critical fields and exact boolean types
+            const rows1 = u.webSummaryRows();
+            assert.equal(rows1.length, 1);
+            assert.ok(rows1[0]!.metadataJson.length < 2_000, `expected stripped metadataJson < 2KB, got ${rows1[0]!.metadataJson.length}`);
+            const parsedMeta = JSON.parse(rows1[0]!.metadataJson) as Record<string, unknown>;
+            assert.equal(parsedMeta.lastModel, "gemini-4-neon-xhigh");
+            assert.equal(parsedMeta.cachePriceProfileAbs, true, "boolean JSON types must survive json_remove intact");
+            assert.equal("ingestClean" in parsedMeta, false);
+            assert.equal("foldAnchors" in parsedMeta, false);
+            const led = parsedMeta.cacheLedger as { agg?: { requests?: number }; folds?: unknown[]; lines?: unknown };
+            assert.equal(led.agg?.requests, 20);
+            assert.equal(led.folds?.length, 1);
+            assert.equal("lines" in led, false);
+
+            // 3. Warm cache hit returns exact cached row object, and in-process write invalidates that session
+            const rows2 = u.webSummaryRows();
+            assert.equal(rows2[0], rows1[0], "warm unchanged session must hit incremental webSummaryCache");
+            u.ingestSession(planIngest(makeLegacy("s1", 21, 3000)));
+            const rows3 = u.webSummaryRows();
+            assert.notEqual(rows3[0], rows1[0], "in-process write must invalidate webSummaryCache for the updated session");
+            assert.equal((JSON.parse(rows3[0]!.statsJson) as { requests: number }).requests, 21);
+
+            // 4. Cross-connection write bumps PRAGMA data_version and invalidates the cache
+            const foreign = new DatabaseSync(dbPath);
+            try {
+                foreign.prepare("UPDATE sessions SET title = 'Foreign Updated' WHERE session_id = 's1'").run();
+            } finally {
+                foreign.close();
+            }
+            const rows4 = u.webSummaryRows();
+            assert.equal(rows4[0]!.title, "Foreign Updated", "cross-connection update must invalidate webSummaryCache via data_version");
+        } finally {
+            u.close();
+        }
+    } finally {
+        rmrf(dir);
+    }
+});

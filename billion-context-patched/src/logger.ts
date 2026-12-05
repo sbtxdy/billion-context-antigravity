@@ -41,7 +41,7 @@ import { closeSync, createWriteStream, fstatSync, mkdirSync, openSync, statSync,
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { VERSION } from "./version.js";
-import { maskIpsInText, redactSecretsInText } from "./log-mask.js";
+import { maskIpsInText, maskPathsForPublish, redactSecretsInText } from "./log-mask.js";
 import {
     LOG_FILE_MODE,
     logRetention,
@@ -334,7 +334,8 @@ function warnReopenFailed(err: unknown): void {
     }
     if (!stderrDead) {
         try {
-            process.stderr.write(`${logTimestamp()} [warn] ${msg}\n`);
+            const safeMsg = maskPathsForPublish(maskIpsInText(redactSecretsInText(msg)));
+            process.stderr.write(`${logTimestamp()} [warn] ${safeMsg}\n`);
         } catch { /* stderr gone */ }
     }
 }
@@ -466,7 +467,7 @@ export const log: Logger = (level, msg) => {
             // best-effort: a broken test/probe sink must never crash logging
         }
     }
-    const safe = maskIpsInText(redactSecretsInText(msg));
+    const safe = maskPathsForPublish(maskIpsInText(redactSecretsInText(msg)));
     const ts = logTimestamp();
     const sess = sessionCtx.getStore();
     const head = `${ts} [${level}]${sess ? ` [sess=${sess}]` : ""} [v=${VERSION}]`;
