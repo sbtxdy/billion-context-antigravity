@@ -1674,3 +1674,69 @@ test("AC-R3-H2: resetSessionCompression and applyPreTurnRewriteRebase clear inge
         }
     }
 });
+
+test("ingestClean prunes folded & absent cleanedById payloads while keeping zero-leak secret redaction on decompress re-entry", () => {
+    const fakeToken = "ghp_" + "AbCdEf0123456789GhIjKlMnOpQrStUvWxYz";
+    const noiseBody = Array.from({ length: 40 }, () => "repeated noisy log line for ingest clean pruning test").join("\n");
+    const mkTool = (id: string, text: string): BiliMessage => ({
+        id,
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "run_command",
+        text,
+        rawGoogleParts: [{ functionResponse: { id: `call_${id}`, name: "run_command", response: { output: text } } }],
+    });
+    const mNoise = mkTool("m_noise", noiseBody);
+    const mSecret = mkTool("m_secret", `token=${fakeToken}\n${noiseBody}`);
+    const mLive = mkTool("m_live", noiseBody);
+    const cfg = { enabled: true, redactSecrets: true };
+
+    // Turn 1: all 3 tool outputs are live and cleaned/redacted into cleanedById
+    const t1 = applyLiveZoneIngestClean([mNoise, mSecret, mLive], { config: cfg, ledger: createIngestCleanLedger() });
+    assert.equal(Object.keys(t1.ledger.cleanedById).length, 3);
+    assert.deepEqual(t1.ledger.redactedIds, ["m_secret"]);
+    assert.ok(!t1.messages[1]!.text!.includes(fakeToken));
+
+    // Turn 2: m_secret is folded (coveredIds), m_noise vanished from client history (pruneAbsent), m_live stays live
+    const t2 = applyLiveZoneIngestClean([mSecret, mLive], {
+        config: cfg,
+        ledger: t1.ledger,
+        alreadySentIds: new Set(["m_noise", "m_secret", "m_live"]),
+        coveredIds: new Set(["m_secret"]),
+        pruneAbsent: true,
+    });
+    assert.deepEqual(Object.keys(t2.ledger.cleanedById), ["m_live"], "folded and absent entries must be pruned from cleanedById");
+    assert.deepEqual(t2.ledger.redactedIds, ["m_secret"], "compact redactedId handle must survive pruning");
+    assert.equal(t2.replayedCount, 1, "m_live must still replay byte-identically");
+    assert.equal(t2.messages[1]!.text, t1.messages[2]!.text);
+
+    // Turn 3: block covering m_secret is decompressed -> m_secret leaves coveredIds and re-enters live zone
+    const t3 = applyLiveZoneIngestClean([mSecret, mLive], {
+        config: cfg,
+        ledger: t2.ledger,
+        alreadySentIds: new Set(["m_secret", "m_live"]),
+        coveredIds: new Set(),
+        pruneAbsent: true,
+    });
+    assert.ok(!t3.messages[0]!.text!.includes(fakeToken), "decompressed secret tool output MUST re-redact with zero plaintext leak");
+    assert.ok(t3.messages[0]!.text!.includes("[REDACTED:github_token:"), "redaction placeholder must be re-applied");
+    assert.ok(Object.prototype.hasOwnProperty.call(t3.ledger.cleanedById, "m_secret"), "re-redacted live message re-enters cleanedById for subsequent cache-stable replay");
+
+    // Legacy ledger compatibility: a pre-redactedIds ledger carrying [REDACTED:...] in cleanedById still captures redactedIds on fold-prune
+    const legacyLedger = { cleanedById: { m_secret: t1.ledger.cleanedById["m_secret"]! }, seenIds: ["m_secret"] };
+    const tLegacyPruned = applyLiveZoneIngestClean([mSecret], {
+        config: cfg,
+        ledger: legacyLedger,
+        alreadySentIds: new Set(["m_secret"]),
+        coveredIds: new Set(["m_secret"]),
+        pruneAbsent: true,
+    });
+    assert.equal(Object.keys(tLegacyPruned.ledger.cleanedById).length, 0);
+    assert.deepEqual(tLegacyPruned.ledger.redactedIds, ["m_secret"]);
+    const tLegacyDecomp = applyLiveZoneIngestClean([mSecret], {
+        config: cfg,
+        ledger: tLegacyPruned.ledger,
+        alreadySentIds: new Set(["m_secret"]),
+    });
+    assert.ok(!tLegacyDecomp.messages[0]!.text!.includes(fakeToken), "legacy pruned secret entry must still re-redact on decompress");
+});

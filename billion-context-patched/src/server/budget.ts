@@ -567,7 +567,34 @@ export function emergencyNudgeArmed(
 }
 
 const PRESSURE_NUDGE_GATE_KEY = "pressureNudgeGate";
+const PRESSURE_STEP_BAND_FLOOR = 30_000;
 type PressureNudgeLevel = "over-limit" | "emergency";
+
+/** Cap repeat pressure-nudge cooldown step to half the model's
+ *  `maxContextLimit -> emergencyThreshold` band (floored at 30K, never exceeding
+ *  the configured `growthFloor`). Prevents large routine `growthFloor` values
+ *  (e.g. 180K on a 524K window) from locking out repeat OVER-LIMIT nudges until
+ *  past 100% of the context window. */
+export function computePressureGrowthStep(
+    modelContextLimit: number,
+    maxContextLimitPct: number,
+    emergencyThresholdPct: number,
+    growthFloor: number,
+): number {
+    const configured = Math.max(1, Number.isFinite(growthFloor) && growthFloor > 0 ? Math.round(growthFloor) : 50_000);
+    if (
+        !Number.isFinite(modelContextLimit) ||
+        modelContextLimit <= 0 ||
+        !Number.isFinite(maxContextLimitPct) ||
+        !Number.isFinite(emergencyThresholdPct) ||
+        emergencyThresholdPct <= maxContextLimitPct
+    ) {
+        return configured;
+    }
+    const halfBand = Math.round(modelContextLimit * (emergencyThresholdPct - maxContextLimitPct) * 0.5);
+    if (halfBand <= 0) return configured;
+    return Math.min(configured, Math.max(PRESSURE_STEP_BAND_FLOOR, halfBand));
+}
 
 /** Cooldown gate for kernel-armed OVER-LIMIT / EMERGENCY pressure nudges so
  *  ignored pressure nudges do not fire every single turn (breaking Google prefix

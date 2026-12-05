@@ -1766,7 +1766,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const rawLedger = ctx.session.metadata.ingestClean;
             if (icCfg?.enabled !== true || !rawLedger) return msgs;
             const ledger = normalizeIngestCleanLedger(rawLedger);
-            if (Object.keys(ledger.cleanedById).length === 0) return msgs;
+            if (Object.keys(ledger.cleanedById).length === 0 && (ledger.redactedIds?.length ?? 0) === 0) return msgs;
             return applyLiveZoneIngestClean(msgs as BiliMessage[], {
                 config: icCfg,
                 ledger,

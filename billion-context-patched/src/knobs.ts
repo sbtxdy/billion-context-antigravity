@@ -510,13 +510,16 @@ export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolea
 interface GcSettings {
     enabled: boolean;
     maxAgeMs: number;
+    /** Optional longer age threshold for idle sessions that carry compression blocks.
+     *  `null` preserves the legacy rule (compressed sessions are never auto-GC'd). */
+    maxAgeWithBlocksMs: number | null;
     maxTokens: number;
     intervalMs: number;
 }
 
 const GC_DAY_MS = 86_400_000;
 
-/** BILI_SESSION_GC{,_MAX_AGE_DAYS,_MAX_TOKENS,_INTERVAL_MS} > sessions.gc.* > off/7d/1M/1h. */
+/** BILI_SESSION_GC{,_MAX_AGE_DAYS,_MAX_AGE_DAYS_WITH_BLOCKS,_MAX_TOKENS,_INTERVAL_MS} > sessions.gc.* > off/7d/off/1M/1h. */
 export function gcSettings(): GcSettings {
     const gc = loadConfigFile().sessions?.gc ?? {};
     const envRaw = process.env.BILI_SESSION_GC;
@@ -524,11 +527,15 @@ export function gcSettings(): GcSettings {
         ? ["1", "true", "on"].includes(envRaw.toLowerCase())
         : gc.enabled === true;
     const ageDays = tIntLoose("BILI_SESSION_GC_MAX_AGE_DAYS", gc.maxAgeDays);
+    const ageWithBlocksDays = tIntLoose("BILI_SESSION_GC_MAX_AGE_DAYS_WITH_BLOCKS", gc.maxAgeDaysWithBlocks);
     const maxTokens = tIntLoose("BILI_SESSION_GC_MAX_TOKENS", gc.maxTokens);
     const intervalMs = tIntLoose("BILI_SESSION_GC_INTERVAL_MS", gc.intervalMs);
     return {
         enabled,
         maxAgeMs: (Number.isFinite(ageDays) && ageDays > 0 ? Math.floor(ageDays) : 7) * GC_DAY_MS,
+        maxAgeWithBlocksMs: Number.isFinite(ageWithBlocksDays) && Math.floor(ageWithBlocksDays) >= 1
+            ? Math.floor(ageWithBlocksDays) * GC_DAY_MS
+            : null,
         maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 1_000_000,
         intervalMs: Number.isFinite(intervalMs) && intervalMs > 0 ? Math.floor(intervalMs) : 3_600_000,
     };

@@ -674,7 +674,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && (req.url === "/__bili/storage/gc" || req.url?.startsWith("/__bili/storage/gc?"))) {
         try {
             const rawBody = (await readBody(req)).toString("utf8").trim();
-            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { archiveAfterDays?: unknown; vacuum?: unknown; mode?: unknown };
+            const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { archiveAfterDays?: unknown; maxAgeDaysWithBlocks?: unknown; vacuum?: unknown; mode?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
@@ -686,7 +686,12 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0
                     ? parsed.archiveAfterDays
                     : undefined;
-                const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays });
+                const maxAgeDaysWithBlocks = parsed.maxAgeDaysWithBlocks === null || parsed.maxAgeDaysWithBlocks === 0
+                    ? null
+                    : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
+                        ? Math.floor(parsed.maxAgeDaysWithBlocks)
+                        : undefined;
+                const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
                 const after = cachedStorageDiskSummary(store, true);
                 invalidateStorageDiskSummaryCache();
                 log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);

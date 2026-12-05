@@ -92,6 +92,20 @@ interface LedgerFold {
 const RECOVERY_BURST_MS = 10 * 60_000;
 const RECOVERY_STALE_MS = 30 * 60_000;
 const RECOVERY_CAP = 500;
+/** Retain heavy per-line forensic correlation fields (`bd`, `captureId`, `captureRound`)
+ *  only on the most recent N lines; older lines keep all accounting & stability fields
+ *  (`input`, `cached`, `be`, `bl`, `bs`, `cause`, ...) and full `#1489` row count. */
+const LEDGER_FORENSIC_DETAIL_TAIL = 32;
+
+function pruneOldLineForensics(lines: LedgerLine[]): void {
+    const cutoff = lines.length - LEDGER_FORENSIC_DETAIL_TAIL;
+    for (let i = 0; i < cutoff; i++) {
+        const line = lines[i]!;
+        if (line.bd !== undefined) delete line.bd;
+        if (line.captureId !== undefined) delete line.captureId;
+        if (line.captureRound !== undefined) delete line.captureRound;
+    }
+}
 
 type RecoveryEvent =
     | { kind: "n"; at: number; p: number; tier: number | null }
@@ -2162,6 +2176,7 @@ export function recordCacheSample(
         ...(smallDeltaTailReprocess ? { sdtr: 1 as const } : {}),
         cause: known && cause !== null ? cause : undefined,
     });
+    pruneOldLineForensics(led.lines);
     led.lastBoot = BOOT_ID;
     const agg = led.agg;
     agg.requests += 1;
@@ -2675,6 +2690,7 @@ export function settleUsageReport(
         sample.captureId = capture.requestId;
         sample.captureRound = capture.round;
     }
+    pruneOldLineForensics(led.lines);
     // #2131: per-call body-stability proof on the just-recorded line — the same
     // pairing detectSeam uses (this request's forwarded body vs the previous
     // settled one), so "prefix unchanged between calls" is stored data, not an

@@ -104,10 +104,11 @@ async function freePort(): Promise<number> {
 
 test("AC-1: bili-antigravity.json enables 7d session GC and stop script drain exceeds 10s", () => {
     const cfg = JSON.parse(readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
-        sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number } };
+        sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number; maxAgeDaysWithBlocks?: number } };
     };
     assert.equal(cfg.sessions?.gc?.enabled, true, "safe session GC enabled by default");
     assert.equal(cfg.sessions?.gc?.maxAgeDays, 7, "safe session GC retains 7 days");
+    assert.equal(cfg.sessions?.gc?.maxAgeDaysWithBlocks, 14, "cold compressed sessions expire after 14 days by default");
 
     const stopPs1 = readFileSync(path.join(repoRoot, "stop-bili-proxy.ps1"), "utf8");
     const timeoutParamMatch = /\$GracefulTimeoutMs\s*=\s*(\d+)/.exec(stopPs1);
@@ -259,12 +260,16 @@ test("AC-4: SQLite CAS compresses new blobs transparently, reads legacy sha256 r
         store = new SessionStore({ dir: gcDir, debounceMs: 0, enabled: true });
         const now = Date.now();
         const oldTs = now - 10 * 86_400_000;
+        const veryOldTs = now - 20 * 86_400_000;
         const oldUncompressed = makeSession("s-old-uncomp", { blocks: 0, lastSeen: oldTs });
         const oldCompressed = makeSession("s-old-comp", { blocks: 1, lastSeen: oldTs });
+        const veryOldCompressed = makeSession("s-very-old-comp", { blocks: 1, lastSeen: veryOldTs });
+        veryOldCompressed.metadata.rawInputTokens = 2_500_000; // exceeds 1M uncompressed token cap — must still expire via maxAgeDaysWithBlocks
         const freshUncompressed = makeSession("s-fresh-uncomp", { blocks: 0, lastSeen: now });
 
         await store.writeNow(oldUncompressed);
         await store.writeNow(oldCompressed);
+        await store.writeNow(veryOldCompressed);
         await store.writeNow(freshUncompressed);
 
         // Close store briefly so we can backdate updated_at directly in SQLite without lock contention
@@ -273,16 +278,31 @@ test("AC-4: SQLite CAS compresses new blobs transparently, reads legacy sha256 r
         const rawDb = new DatabaseSync(path.join(gcDir, "index.db"));
         try {
             rawDb.prepare("UPDATE sessions SET updated_at = ? WHERE session_id IN ('s-old-uncomp', 's-old-comp')").run(oldTs);
+            rawDb.prepare("UPDATE sessions SET updated_at = ? WHERE session_id = 's-very-old-comp'").run(veryOldTs);
         } finally {
             rawDb.close();
         }
 
         store = new SessionStore({ dir: gcDir, debounceMs: 0, enabled: true });
+        // Pass 1: without maxAgeDaysWithBlocks, compressed sessions are preserved regardless of age
         const res = await gcSessionFiles({ dir: gcDir, store, now, forceEnabled: true, maxAgeDays: 7 });
         assert.equal(res.unifiedRemoved, 1, "exactly 1 expired uncompressed SQLite session removed");
         assert.equal(store.loadSync("s-old-uncomp", oldUncompressed.meta), null, "expired uncompressed session removed");
-        assert.ok(store.loadSync("s-old-comp", oldCompressed.meta), "expired COMPRESSED session MUST be preserved");
+        assert.ok(store.loadSync("s-old-comp", oldCompressed.meta), "10d COMPRESSED session MUST be preserved when withBlocks GC is unset");
+        assert.ok(store.loadSync("s-very-old-comp", veryOldCompressed.meta), "20d COMPRESSED session MUST be preserved when withBlocks GC is unset");
         assert.ok(store.loadSync("s-fresh-uncomp", freshUncompressed.meta), "fresh uncompressed session MUST be preserved");
+
+        // Pass 2: fractional <1 day (e.g. 0.5) must NOT floor to 0ms and wipe compressed sessions
+        const resFrac = await gcSessionFiles({ dir: gcDir, store, now, forceEnabled: true, maxAgeDays: 7, maxAgeDaysWithBlocks: 0.5 });
+        assert.equal(resFrac.unifiedRemoved, 0, "fractional <1 day maxAgeDaysWithBlocks must be treated as disabled, not 0ms");
+        assert.ok(store.loadSync("s-very-old-comp", veryOldCompressed.meta), "20d compressed session survives invalid fractional threshold");
+
+        // Pass 3: with maxAgeDaysWithBlocks=14, 20d compressed session expires (even >1M rawInputTokens) while 10d compressed survives
+        const resDual = await gcSessionFiles({ dir: gcDir, store, now, forceEnabled: true, maxAgeDays: 7, maxAgeDaysWithBlocks: 14 });
+        assert.equal(resDual.unifiedRemoved, 1, "exactly 1 20d compressed session removed under 14d dual-threshold GC");
+        assert.equal(store.loadSync("s-very-old-comp", veryOldCompressed.meta), null, "20d cold compressed session removed");
+        assert.ok(store.loadSync("s-old-comp", oldCompressed.meta), "10d compressed session (<14d) MUST survive");
+        assert.ok(store.loadSync("s-fresh-uncomp", freshUncompressed.meta), "fresh uncompressed session MUST survive");
 
         // Regression: in shadow mode, Loop 2 MUST NOT run or bypass Loop 1's disk protection
         const prevUnified = process.env.BILI_STORAGE_UNIFIED;

@@ -31,7 +31,7 @@ import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
-import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
+import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -291,10 +291,14 @@ export async function prepareGoogle(
             const prevLedger = normalizeIngestCleanLedger(session.metadata.ingestClean);
             const prevSeenCount = prevLedger.seenIds.length;
             const prevCleanedKeys = new Set(Object.keys(prevLedger.cleanedById));
+            const prevRedactedCount = prevLedger.redactedIds?.length ?? 0;
+            const activeCoveredIds = coveredRealHistoryIds(session.state.blocks);
             const cleanRes = applyLiveZoneIngestClean(renderMsgs as BiliMessage[], {
                 config: resolvedCfg.ingestClean,
                 ledger: prevLedger,
                 alreadySentIds: knownRefsBefore,
+                coveredIds: activeCoveredIds,
+                pruneAbsent: renderMsgs.length >= REWRITE_MIN_INCOMING_TOTAL,
             });
             renderMsgs = cleanRes.messages;
             msgs = cleanRes.messages;
@@ -310,7 +314,8 @@ export async function prepareGoogle(
             if (
                 cleanRes.cleanedCount > 0 ||
                 cleanRes.ledger.seenIds.length !== prevSeenCount ||
-                Object.keys(cleanRes.ledger.cleanedById).length !== prevCleanedKeys.size
+                Object.keys(cleanRes.ledger.cleanedById).length !== prevCleanedKeys.size ||
+                (cleanRes.ledger.redactedIds?.length ?? 0) !== prevRedactedCount
             ) {
                 // Defer markDirty until after snapshotMessages so yieldToEventLoop()
                 // cannot flush the previous turn's folded lastMessages into SQLite.
@@ -494,6 +499,13 @@ export async function prepareGoogle(
                     Object.prototype.hasOwnProperty.call(ledger.cleanedById, m.id)
                 ) {
                     delete ledger.cleanedById[m.id];
+                    // CCR now holds the redacted canonical copy and L515+ syncs it every turn;
+                    // drop from redactedIds so Turn 2+ does not redundantly re-redact before CCR replaces it.
+                    if (ledger.redactedIds) {
+                        const idx = ledger.redactedIds.indexOf(m.id);
+                        if (idx >= 0) ledger.redactedIds.splice(idx, 1);
+                        if (ledger.redactedIds.length === 0) delete ledger.redactedIds;
+                    }
                     prunedCcrDupes++;
                 }
             }
@@ -641,7 +653,12 @@ export async function prepareGoogle(
             }
         }
         const nudgeLatchFull = !isTitleGen && !canLatchNudge(session.metadata);
-        const pressureGrowthStep = Math.max(1, loopConfig.nudge.growthFloor > 0 ? loopConfig.nudge.growthFloor : 50_000);
+        const pressureGrowthStep = computePressureGrowthStep(
+            config.modelContextLimit,
+            loopConfig.nudge.maxContextLimitPct,
+            loopConfig.nudge.emergencyThresholdPct,
+            loopConfig.nudge.growthFloor,
+        );
         const emergencyPressureStep = nudgeLatchFull ? pressureGrowthStep : Math.max(1, Math.round(pressureGrowthStep * 0.5));
         const activePressureStep = pressureLevel === "emergency" ? emergencyPressureStep : pressureGrowthStep;
         const emergencyGrowthStep = Math.max(

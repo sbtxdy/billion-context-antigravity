@@ -70,6 +70,7 @@ import { gcSettings as knobGcSettings } from "./knobs.js";
 interface GcConfig {
     enabled: boolean;
     maxAgeMs: number;
+    maxAgeWithBlocksMs: number | null;
     maxTokens: number;
     intervalMs: number;
 }
@@ -157,9 +158,12 @@ function contentStoreTokens(parsed: unknown): number | null {
     return tokens;
 }
 
-function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxTokens">): boolean {
+function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens">): boolean {
+    if (view.everCompressed) {
+        if (cfg.maxAgeWithBlocksMs === null) return false;
+        return now - view.savedAt >= cfg.maxAgeWithBlocksMs;
+    }
     if (now - view.savedAt < cfg.maxAgeMs) return false;
-    if (view.everCompressed) return false;
     // #1180: the companion store's lossless originals die with this file, so
     // its footprint joins the re-send size in the gate.
     const base = view.rawInputTokens !== null ? view.rawInputTokens : view.contextTokens;
@@ -244,6 +248,7 @@ export async function gcSessionFiles(opts?: {
     legacyRetrieveRoot?: string;
     forceEnabled?: boolean;
     maxAgeDays?: number;
+    maxAgeDaysWithBlocks?: number | null;
 }): Promise<GcResult> {
     const result: GcResult = {
         removed: 0,
@@ -258,12 +263,19 @@ export async function gcSessionFiles(opts?: {
         zeroRefDeleted: 0,
     };
     const envCfg = gcConfigFromEnv();
+    const maxAgeWithBlocksMs =
+        opts?.maxAgeDaysWithBlocks === null || opts?.maxAgeDaysWithBlocks === 0
+            ? null
+            : typeof opts?.maxAgeDaysWithBlocks === "number" && Number.isFinite(opts.maxAgeDaysWithBlocks) && Math.floor(opts.maxAgeDaysWithBlocks) >= 1
+                ? Math.floor(opts.maxAgeDaysWithBlocks) * DAY_MS
+                : envCfg.maxAgeWithBlocksMs;
     const cfg: GcConfig = {
         ...envCfg,
         enabled: opts?.forceEnabled === true ? true : envCfg.enabled,
         maxAgeMs: typeof opts?.maxAgeDays === "number" && Number.isFinite(opts.maxAgeDays) && opts.maxAgeDays > 0
             ? Math.floor(opts.maxAgeDays) * DAY_MS
             : envCfg.maxAgeMs,
+        maxAgeWithBlocksMs,
     };
     if (!cfg.enabled) return result;
     const store = opts?.store ?? getStore();
@@ -292,6 +304,7 @@ export async function gcSessionFiles(opts?: {
     const coDeleted = new Set<string>();
     const fileBackedSessionIds = new Set<string>();
     const fileBackedStems = new Set<string>();
+    const minFileAgeMs = cfg.maxAgeWithBlocksMs !== null ? Math.min(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs) : cfg.maxAgeMs;
     for (const file of sessionFiles) {
         fileBackedStems.add(path.basename(file, ".json"));
         let st;
@@ -300,7 +313,7 @@ export async function gcSessionFiles(opts?: {
         } catch {
             continue;
         }
-        if (!st.isFile() || now - st.mtimeMs < cfg.maxAgeMs) {
+        if (!st.isFile() || now - st.mtimeMs < minFileAgeMs) {
             // Protect this file-backed session from being deleted by the unified
             // SQLite sweep even when its basename stem differs from session.id.
             if (st.isFile()) {
@@ -595,13 +608,21 @@ export async function gcSessionFiles(opts?: {
     // never shadow-only) and skips any session backed by a legacy .json file on disk so
     // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
     if (store.isUnifiedAuthoritative()) {
-        const cutoffMs = now - cfg.maxAgeMs;
-        const candidates = store.unifiedListGcCandidates(cutoffMs);
+        const queryCutoffMs = cfg.maxAgeWithBlocksMs !== null
+            ? Math.max(now - cfg.maxAgeMs, now - cfg.maxAgeWithBlocksMs)
+            : now - cfg.maxAgeMs;
+        const candidates = store.unifiedListGcCandidates(queryCutoffMs);
         for (const c of candidates) {
             if (fileBackedSessionIds.has(c.sessionId) || fileBackedStems.has(c.sessionId)) {
                 continue;
             }
-            if (c.blockCount > 0 || c.orphanCount > 0) {
+            const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
+            if (hasBlocks) {
+                if (cfg.maxAgeWithBlocksMs === null || now - c.updatedAt < cfg.maxAgeWithBlocksMs) {
+                    result.kept++;
+                    continue;
+                }
+            } else if (now - c.updatedAt < cfg.maxAgeMs) {
                 result.kept++;
                 continue;
             }
@@ -618,13 +639,15 @@ export async function gcSessionFiles(opts?: {
                 result.unreadable++;
                 continue;
             }
-            const contextTokens = num(statsObj.contextTokens) ?? 0;
-            const rawInputTokens = num(metaObj.rawInputTokens);
-            const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
-            const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
-            if (baseTokens + ccrTokens > cfg.maxTokens) {
-                result.kept++;
-                continue;
+            if (!hasBlocks) {
+                const contextTokens = num(statsObj.contextTokens) ?? 0;
+                const rawInputTokens = num(metaObj.rawInputTokens);
+                const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
+                const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
+                if (baseTokens + ccrTokens > cfg.maxTokens) {
+                    result.kept++;
+                    continue;
+                }
             }
             const resident = peekSession(c.sessionId);
             if (resident) {
@@ -640,7 +663,14 @@ export async function gcSessionFiles(opts?: {
                 result.removed++;
                 result.unifiedRemoved++;
                 result.bytesFreed += freed;
-                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${Math.round((now - c.updatedAt) / DAY_MS)}d, blocks=0)`);
+                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${Math.round((now - c.updatedAt) / DAY_MS)}d, blocks=${c.blockCount}${c.orphanCount > 0 ? `, orphans=${c.orphanCount}` : ""})`);
+                const imgDir = opts?.imgRoot !== undefined
+                    ? path.join(opts.imgRoot, restoreExportDirName(c.sessionId))
+                    : restoreExportDir(c.sessionId);
+                if (await removeExportDirIfExists(imgDir)) {
+                    loggerLog("info", `[gc] removed image spills for unified session ${c.sessionId}: ${path.relative(stateDir(), imgDir)}`);
+                    result.imgDirsRemoved++;
+                }
                 const textDir = path.join(textRoot, restoreExportDirName(c.sessionId));
                 if (await removeExportDirIfExists(textDir)) {
                     loggerLog("info", `[gc] removed text exports for unified session ${c.sessionId}: ${path.relative(stateDir(), textDir)}`);
@@ -656,8 +686,9 @@ export async function gcSessionFiles(opts?: {
         }
     }
     if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.zeroRefDeleted > 0) {
+        const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }

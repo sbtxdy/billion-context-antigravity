@@ -414,24 +414,26 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
             u1.close();
         }
 
-        // Inspect raw SQLite: fresh b1 must be compressed with \0BCZ; also seed legacy uncompressed content + legacy plaintext block + zero-ref orphan
+        // Inspect raw SQLite: fresh b1 stores single-source CAS (summary_bytes=NULL, deflated in content);
+        // also seed legacy uncompressed content + legacy plaintext/CJK/\0BCZ duplicate blocks + diverged-CAS safety block + zero-ref orphan
         const legacySumHash = sha256Hex(legacySummaryBody);
+        const divergedInlineBody = JSON.stringify({
+            text: "Salvage-only inline block summary whose CAS row diverged and must never be dropped ".repeat(30),
+            count: 7,
+        });
         const raw = new DatabaseSync(dbPath);
         try {
             const b1Row = raw
-                .prepare("SELECT summary_bytes FROM blocks WHERE session_id = 's-compact' AND block_id = 'b1'")
-                .get() as { summary_bytes: Uint8Array };
-            assert.ok(b1Row.summary_bytes && b1Row.summary_bytes.byteLength > 4, "b1 inline summary_bytes must remain non-null (Ruling 7439-2)");
-            assert.equal(b1Row.summary_bytes[0], 0x00);
-            assert.equal(b1Row.summary_bytes[1], 0x42);
-            assert.equal(b1Row.summary_bytes[2], 0x43);
-            assert.equal(b1Row.summary_bytes[3], 0x5a);
+                .prepare("SELECT b.summary_bytes, c.algo, LENGTH(c.bytes) AS cas_len FROM blocks b JOIN content c ON c.hash = b.summary_hash WHERE b.session_id = 's-compact' AND b.block_id = 'b1'")
+                .get() as { summary_bytes: Uint8Array | null; algo: string; cas_len: number };
+            assert.equal(b1Row.summary_bytes, null, "fresh b1 must avoid double storage (summary_bytes=NULL, single source in content CAS)");
+            assert.equal(b1Row.algo, "sha256+deflate");
             assert.ok(
-                b1Row.summary_bytes.byteLength < Buffer.byteLength(bigSummary, "utf8") * 0.4,
-                `expected >=60% inline shrink, got ${b1Row.summary_bytes.byteLength}/${Buffer.byteLength(bigSummary, "utf8")}`,
+                b1Row.cas_len < Buffer.byteLength(bigSummary, "utf8") * 0.4,
+                `expected >=60% CAS deflate shrink, got ${b1Row.cas_len}/${Buffer.byteLength(bigSummary, "utf8")}`,
             );
 
-            // Seed legacy uncompressed content rows (30 copies with distinct text) + orphan row + legacy uncompressed block b2
+            // Seed legacy uncompressed content rows (30 copies with distinct text) + orphan row + legacy duplicate blocks b2/b3/b4 + diverged-CAS block b5
             for (let i = 0; i < 30; i++) {
                 const body = `${legacyContentBody}-${i}`;
                 const h = sha256Hex(body);
@@ -462,6 +464,15 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
                 `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes)
                  VALUES ('b3', 's-compact', 2, 0, 0, 1, 1, 1, ?, NULL, NULL, 1, 1700, 'cov-3', '{}', ?)`,
             ).run(cjkSumHash, cjkSummaryBody);
+            // Legacy block b4 whose CAS row diverged from its inline summary_bytes: compact must NOT drop inline bytes, instead compress in-place with \0BCZ
+            const divergedCasText = JSON.stringify({ text: "mismatched cas payload", count: 0 });
+            const divergedHash = sha256Hex(divergedInlineBody);
+            raw.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)")
+                .run(divergedHash, Buffer.byteLength(divergedCasText, "utf8"), Buffer.from(divergedCasText, "utf8"));
+            raw.prepare(
+                `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes)
+                 VALUES ('b4', 's-compact', 3, 0, 0, 1, 1, 1, ?, NULL, NULL, 1, 1800, 'cov-4', '{}', ?)`,
+            ).run(divergedHash, Buffer.from(divergedInlineBody, "utf8"));
             // Zero-ref orphan row
             const orphanBody = "orphan unused payload ".repeat(50);
             const orphanBuf = Buffer.from(orphanBody, "utf8");
@@ -524,7 +535,7 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
         assert.ok(typeof firstBody.backupPath === "string" && existsSync(firstBody.backupPath), "pre-compact backup file must exist");
         assert.ok(statSync(firstBody.backupPath).size > 0);
         assert.ok(firstBody.contentCompressed >= 31, `expected >=31 legacy content rows compacted, got ${firstBody.contentCompressed}`);
-        assert.equal(firstBody.blocksCompressed, 2, "expected legacy plaintext b2 + multi-byte CJK TEXT block b3 to be compacted");
+        assert.equal(firstBody.blocksCompressed, 3, "expected verified b2 + b3 deduplicated to NULL and diverged b4 inline-compressed");
         assert.equal(firstBody.zeroRefDeleted, 1, "expected zero-ref orphan to be collected");
         assert.equal(firstBody.vacuumed, "full");
         assert.ok(firstBody.bytesAfter < firstBody.bytesBefore, `expected file shrink: ${firstBody.bytesBefore} -> ${firstBody.bytesAfter}`);
@@ -553,16 +564,31 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
         const verifyDb = UnifiedStore.open(dbPath);
         try {
             const blocks = verifyDb.getBlocks("s-compact");
-            assert.equal(blocks.length, 3);
+            assert.equal(blocks.length, 4);
             assert.equal(blocks[0]!.summary, bigSummary);
             assert.equal(blocks[1]!.summary, legacySummaryBody);
             assert.ok(blocks[2]!.summary.includes("这是一段重复的中文压缩摘要记录"));
+            assert.equal(blocks[3]!.summary, divergedInlineBody, "diverged-CAS block must preserve inline summary via fallback compression");
             const msgs = verifyDb.getMessages("s-compact");
             assert.equal(msgs.length, 31);
             assert.equal(msgs[1]!.content, `${legacyContentBody}-0`);
             assert.equal(msgs[30]!.content, `${legacyContentBody}-29`);
         } finally {
             verifyDb.close();
+        }
+        const inspectAfter = new DatabaseSync(dbPath);
+        try {
+            const rows = inspectAfter
+                .prepare("SELECT block_id, summary_bytes FROM blocks WHERE session_id = 's-compact' ORDER BY block_id")
+                .all() as Array<{ block_id: string; summary_bytes: Uint8Array | null }>;
+            const byId = new Map(rows.map((r) => [r.block_id, r.summary_bytes]));
+            assert.equal(byId.get("b1"), null);
+            assert.equal(byId.get("b2"), null, "verified legacy b2 inline copy must be deduplicated to NULL");
+            assert.equal(byId.get("b3"), null, "verified legacy CJK b3 inline copy must be deduplicated to NULL");
+            const b4Bytes = byId.get("b4");
+            assert.ok(b4Bytes && b4Bytes.byteLength > 4 && b4Bytes[0] === 0x00 && b4Bytes[1] === 0x42 && b4Bytes[2] === 0x43 && b4Bytes[3] === 0x5a, "diverged-CAS b4 must retain \\0BCZ-compressed inline copy");
+        } finally {
+            inspectAfter.close();
         }
 
         // Dashboard page renders the new compact button

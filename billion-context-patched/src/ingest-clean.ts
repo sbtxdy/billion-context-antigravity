@@ -49,6 +49,10 @@ interface IngestCleanLedger {
     cleanedById: Record<string, string>;
     /** Bounded FIFO list of observed raw message ids (already seen / sent upstream). */
     seenIds: string[];
+    /** Compact FIFO list of message ids that had secrets redacted, so if their
+     *  heavy `cleanedById` entry is pruned after folding and the block is later
+     *  decompressed back into the live zone, secret redaction re-runs deterministically. */
+    redactedIds?: string[];
 }
 
 interface CleanTextResult {
@@ -63,6 +67,13 @@ interface ApplyIngestCleanOptions {
     ledger?: IngestCleanLedger;
     /** Message ids already sent to upstream Prompt Cache (never retroactively cleaned). */
     alreadySentIds?: ReadonlySet<string>;
+    /** Active compression-block covered ids — already hidden behind summaries, so
+     *  their heavy `cleanedById` entries can be pruned safely (preserving compact
+     *  `redactedIds` handles for zero-leak decompress re-entry). */
+    coveredIds?: ReadonlySet<string>;
+    /** When true (full inbound client history), prune `cleanedById` entries whose
+     *  message id is no longer present in `messages`. */
+    pruneAbsent?: boolean;
 }
 
 interface ApplyIngestCleanResult<T extends BiliMessage = BiliMessage> {
@@ -199,7 +210,17 @@ export function normalizeIngestCleanLedger(raw?: unknown): IngestCleanLedger {
             }
         }
     }
-    return { cleanedById, seenIds };
+    const redactedIds: string[] = [];
+    const redacted = new Set<string>();
+    if (Array.isArray(raw.redactedIds)) {
+        for (const item of raw.redactedIds) {
+            if (typeof item === "string" && item.length > 0 && !redacted.has(item)) {
+                redacted.add(item);
+                redactedIds.push(item);
+            }
+        }
+    }
+    return redactedIds.length > 0 ? { cleanedById, seenIds, redactedIds } : { cleanedById, seenIds };
 }
 
 function extractToolBasename(toolName: string): string {
@@ -879,6 +900,14 @@ function enforceLedgerBounds(ledger: IngestCleanLedger, maxEntries: number): voi
     if (ledger.seenIds.length > maxEntries) {
         ledger.seenIds = ledger.seenIds.slice(ledger.seenIds.length - maxEntries);
     }
+    if (ledger.redactedIds) {
+        const redactedCap = Math.max(maxEntries, 16_384);
+        if (ledger.redactedIds.length === 0) {
+            delete ledger.redactedIds;
+        } else if (ledger.redactedIds.length > redactedCap) {
+            ledger.redactedIds = ledger.redactedIds.slice(ledger.redactedIds.length - redactedCap);
+        }
+    }
     const keys = Object.keys(ledger.cleanedById);
     if (keys.length > maxEntries) {
         const dropCount = keys.length - maxEntries;
@@ -916,9 +945,41 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
     const nextLedger: IngestCleanLedger = {
         cleanedById: { ...baseLedger.cleanedById },
         seenIds: [...baseLedger.seenIds],
+        ...(baseLedger.redactedIds && baseLedger.redactedIds.length > 0 ? { redactedIds: [...baseLedger.redactedIds] } : {}),
     };
     const seenSet = new Set<string>(nextLedger.seenIds);
+    const redactedSet = new Set<string>(nextLedger.redactedIds ?? []);
+    const redactedIds = nextLedger.redactedIds ? [...nextLedger.redactedIds] : [];
+    const markRedacted = (id: string): void => {
+        if (!redactedSet.has(id)) {
+            redactedSet.add(id);
+            redactedIds.push(id);
+        }
+    };
     const alreadySent = opts.alreadySentIds;
+    const coveredIds = opts.coveredIds;
+    const pruneAbsent = opts.pruneAbsent === true && messages.length > 0;
+    if ((coveredIds !== undefined && coveredIds.size > 0) || pruneAbsent) {
+        let presentIds: Set<string> | undefined;
+        if (pruneAbsent) {
+            presentIds = new Set<string>();
+            for (let i = 0; i < messages.length; i++) {
+                const mid = messages[i]?.id;
+                if (typeof mid === "string" && mid.length > 0) presentIds.add(mid);
+            }
+        }
+        for (const key of Object.keys(nextLedger.cleanedById)) {
+            const isCovered = coveredIds !== undefined && coveredIds.has(key);
+            const isAbsent = presentIds !== undefined && !presentIds.has(key);
+            if (!isCovered && !isAbsent) continue;
+            // Preserve zero-leak secret redaction across future decompress / re-entry
+            // even for legacy ledgers written before `redactedIds` existed.
+            if (redactedSet.has(key) || nextLedger.cleanedById[key]!.includes("[REDACTED:")) {
+                markRedacted(key);
+            }
+            delete nextLedger.cleanedById[key];
+        }
+    }
 
     const out: T[] = new Array(messages.length);
     let cleanedCount = 0;
@@ -931,7 +992,19 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         const m = messages[i]!;
         const id = m.id;
 
-        // 0. Never overwrite a CCR stored placeholder or in-place absorbed
+        // 0a. Messages already covered by an active compression block are replaced
+        // by summaries downstream and never emitted on the wire — skip replaying or
+        // caching heavy cleaned payloads for them.
+        if (coveredIds !== undefined && typeof id === "string" && id.length > 0 && coveredIds.has(id)) {
+            if (!seenSet.has(id)) {
+                seenSet.add(id);
+                nextLedger.seenIds.push(id);
+            }
+            out[i] = m;
+            continue;
+        }
+
+        // 0b. Never overwrite a CCR stored placeholder or in-place absorbed
         // summary with raw or stale cleaned bytes (googleToCore keeps
         // rawGoogleParts carrying the original response).
         if (
@@ -960,12 +1033,21 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             continue;
         }
 
-        // 2. Never retroactively clean messages already sent raw to upstream Prompt Cache.
+        // 2. Never retroactively clean messages already sent raw to upstream Prompt Cache,
+        // EXCEPT previously secret-redacted messages returning to the live zone after a
+        // compression block was decompressed (re-redact secrets only, zero plaintext leak).
         const wasSentRaw =
             typeof id === "string" &&
             id.length > 0 &&
             (seenSet.has(id) || (alreadySent !== undefined && alreadySent.has(id)));
-        if (wasSentRaw) {
+        const needsDecompressReRedact =
+            wasSentRaw &&
+            cfg.redactSecrets &&
+            typeof id === "string" &&
+            redactedSet.has(id) &&
+            m.role === "tool" &&
+            !isSyntheticAcpMessage(m);
+        if (wasSentRaw && !needsDecompressReRedact) {
             if (!seenSet.has(id)) {
                 seenSet.add(id);
                 nextLedger.seenIds.push(id);
@@ -975,8 +1057,8 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             continue;
         }
 
-        // 3. Brand-new live-zone message: record as seen so future turns never retroactively clean it.
-        if (typeof id === "string" && id.length > 0) {
+        // 3. Brand-new live-zone message (or decompressed re-redaction): record as seen.
+        if (typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
             seenSet.add(id);
             nextLedger.seenIds.push(id);
         }
@@ -987,7 +1069,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         }
 
         const toolName = effectiveToolName(m);
-        const noiseClean = !isToolExcludedFromIngestClean(toolName, cfg.excludeTools);
+        const noiseClean = !needsDecompressReRedact && !isToolExcludedFromIngestClean(toolName, cfg.excludeTools);
         if (!noiseClean && !cfg.redactSecrets) {
             out[i] = m;
             continue;
@@ -998,6 +1080,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             if (cleaned) {
                 if (typeof id === "string" && id.length > 0) {
                     nextLedger.cleanedById[id] = cleaned.storedValue;
+                    if (cleaned.redactedCount > 0) markRedacted(id);
                 }
                 out[i] = cleaned.message;
                 cleanedCount++;
@@ -1016,6 +1099,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             if (res.changed) {
                 if (typeof id === "string" && id.length > 0) {
                     nextLedger.cleanedById[id] = res.text;
+                    if ((res.redactedCount ?? 0) > 0) markRedacted(id);
                 }
                 out[i] = applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text);
                 cleanedCount++;
@@ -1028,6 +1112,11 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         out[i] = m;
     }
 
+    if (redactedIds.length > 0) {
+        nextLedger.redactedIds = redactedIds;
+    } else {
+        delete nextLedger.redactedIds;
+    }
     enforceLedgerBounds(nextLedger, cfg.maxLedgerEntries);
 
     return {

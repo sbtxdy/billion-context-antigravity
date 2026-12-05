@@ -33,6 +33,7 @@ import { startServer } from "../src/server.ts";
 import {
     canArmPressureNudge,
     clampOutgoingOutput,
+    computePressureGrowthStep,
     countSystemAndToolsTokens,
     restorePressureNudgeGate,
     snapshotPressureNudgeGate,
@@ -1728,13 +1729,19 @@ test("self-heal nudge-idle: proxy-gated pressure-nudge-gate rounds do not premat
         assert.equal(readLatchedNudges(session.metadata).length, 1, "Turn 2 should inject & latch the 1st over-limit nudge");
         assert.ok(session.metadata.pressureNudgeGate, "pressure-nudge-gate must be armed after Turn 2");
 
-        // Turns 3..7: 5 consecutive turns at 81%-84% held by pressure-nudge-gate (nudgeOutcome='gated', NOT delivered to model)
+        // Turns 3..7: 5 consecutive turns at 81%-84% (+3K..+15K, below the ~31.5K band-capped step) held by pressure-nudge-gate
         for (let i = 3; i <= 7; i++) {
             await send(`t${i}`, 422_000 + (i - 2) * 3_000);
         }
         assert.equal(readLatchedNudges(session.metadata).length, 1, "pressure-nudge-gate must hold all 5 repeat turns without injecting new nudges");
         assert.equal(nudgeSuppressed(session), false, "5 proxy-gated rounds must NOT arm self-heal suppress-nudge");
         assert.equal(session.metadata.selfHeal, undefined, "selfHeal metadata must remain unarmed after gated-only streak");
+
+        // Turn 8 settles 456K (+38K over Turn 2's 418K baseline >= 31,457 band-capped step, still 87% < 90% emergency);
+        // Turn 9 prepares with that 456K baseline and re-arms a 2nd OVER-LIMIT nudge instead of deadlocking until +180K (598K > 100%).
+        await send("t8", 456_000);
+        await send("t9", 458_000);
+        assert.equal(readLatchedNudges(session.metadata).length, 2, "band-capped pressure-nudge-gate must re-arm a 2nd over-limit nudge after >=31.5K growth");
     } finally {
         proxy?.closeAllConnections?.();
         upstream.closeAllConnections?.();
@@ -1823,4 +1830,30 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
         0,
         `delta<10K must stay at debug logger only (not info ctx.log), got: ${JSON.stringify(smallDeltaLogs)}`,
     );
+});
+
+test("computePressureGrowthStep: caps large growthFloor to half the maxContextLimit->emergency band without raising small floors", () => {
+    // Gemini 524K (78% -> 90%, growthFloor=180K): half-band = round(524288 * 0.12 * 0.5) = 31,457
+    assert.equal(computePressureGrowthStep(524_288, 0.78, 0.90, 180_000), 31_457);
+    // Claude 840K (72% -> 88%, growthFloor=200K): half-band = round(840000 * 0.16 * 0.5) = 67,200
+    assert.equal(computePressureGrowthStep(840_000, 0.72, 0.88, 200_000), 67_200);
+    // Small window 200K (75% -> 90%, growthFloor=180K): half-band 15K floored at 30K
+    assert.equal(computePressureGrowthStep(200_000, 0.75, 0.90, 180_000), 30_000);
+    // Explicit small growthFloor is never increased by the 30K band floor
+    assert.equal(computePressureGrowthStep(524_288, 0.78, 0.90, 15_000), 15_000);
+    // Collapsed/invalid band falls back cleanly to configured growthFloor (or 50K default)
+    assert.equal(computePressureGrowthStep(524_288, 0.90, 0.90, 120_000), 120_000);
+    assert.equal(computePressureGrowthStep(0, 0.78, 0.90, 0), 50_000);
+});
+
+test("resetSessionCompression clears stale foldAnchors, foldAnchorOrder, and foldPositions", async () => {
+    const { createSession, resetSessionCompression } = await import("../src/session.ts");
+    const s = createSession("fold-anchor-reset-test");
+    s.metadata.foldAnchors = { m1: { r: "user", b: 10 } };
+    s.metadata.foldAnchorOrder = ["m1"];
+    s.metadata.foldPositions = { ids: ["m1"], canon: ["x"] };
+    resetSessionCompression(s);
+    assert.equal(s.metadata.foldAnchors, undefined);
+    assert.equal(s.metadata.foldAnchorOrder, undefined);
+    assert.equal(s.metadata.foldPositions, undefined);
 });

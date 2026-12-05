@@ -1807,7 +1807,7 @@ export class UnifiedStore {
                     supersedes_block_id = excluded.supersedes_block_id, active = excluded.active,
                     created_at = excluded.created_at, covered_hash = excluded.covered_hash,
                     payload_json = excluded.payload_json,
-                    summary_bytes = COALESCE(excluded.summary_bytes, blocks.summary_bytes),
+                    summary_bytes = excluded.summary_bytes,
                     start_msgid = COALESCE(excluded.start_msgid, blocks.start_msgid),
                     end_msgid = COALESCE(excluded.end_msgid, blocks.end_msgid)`,
             );
@@ -1817,7 +1817,10 @@ export class UnifiedStore {
                 const ex = storedBlocks.get(b.blockId);
                 const bStartMsgid = ex?.start_msgid ?? null;
                 const bEndMsgid = ex?.end_msgid ?? null;
-                const incomingSummaryBytes = b.summaryBytes ?? b.summary;
+                const explicitInline = typeof b.summaryBytes === "string" ? b.summaryBytes : null;
+                const inlineSummaryUnchanged = explicitInline !== null
+                    ? (ex?.summary_bytes !== null && ex?.summary_bytes !== undefined && decodeInlineBlockBytes(ex.summary_bytes) === explicitInline)
+                    : (ex?.summary_bytes === null || (ex?.summary_bytes !== undefined && decodeInlineBlockBytes(ex.summary_bytes) === b.summary));
                 if (ex &&
                     ex.ord === b.ord &&
                     (bStartSeq < 0 || bStartSeq === ex.start_seq) &&
@@ -1832,7 +1835,7 @@ export class UnifiedStore {
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
                     ex.payload_json === b.payloadJson &&
-                    (ex.summary_bytes === null ? null : decodeInlineBlockBytes(ex.summary_bytes)) === incomingSummaryBytes &&
+                    inlineSummaryUnchanged &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
                     (ex.end_msgid ?? null) === bEndMsgid) {
                     continue;
@@ -1873,7 +1876,7 @@ export class UnifiedStore {
                     b.createdAt,
                     b.coveredHash,
                     b.payloadJson,
-                    encodeInlineBlockBytes(incomingSummaryBytes),
+                    explicitInline !== null ? encodeInlineBlockBytes(explicitInline) : null,
                     bStartMsgid,
                     bEndMsgid,
                 );
@@ -3310,21 +3313,62 @@ export class UnifiedStore {
         blkIdCursor: string,
         batchSize: number,
     ): { done: boolean; nextSessCursor: string; nextIdCursor: string; compressed: number; savedBytes: number } {
-        const rows = selectBlocks.all(blkSessCursor, blkSessCursor, blkIdCursor, CONTENT_COMPRESS_MIN_BYTES, batchSize) as Array<{
+        const rows = selectBlocks.all(blkSessCursor, blkSessCursor, blkIdCursor, batchSize) as Array<{
             session_id: string;
             block_id: string;
             summary_hash: string;
             summary_bytes: Buffer | Uint8Array | string;
+            cas_bytes: Buffer | Uint8Array | string | null;
+            cas_algo: string | null;
         }>;
         if (rows.length === 0) return { done: true, nextSessCursor: blkSessCursor, nextIdCursor: blkIdCursor, compressed: 0, savedBytes: 0 };
         const last = rows[rows.length - 1]!;
-        const updates: Array<{ sessionId: string; blockId: string; summaryHash: string; stored: Buffer; saved: number }> = [];
+        const updates: Array<{ sessionId: string; blockId: string; summaryHash: string; stored: Buffer | null; saved: number }> = [];
         for (const row of rows) {
             const rawBuf = typeof row.summary_bytes === "string"
                 ? Buffer.from(row.summary_bytes, "utf8")
                 : Buffer.isBuffer(row.summary_bytes)
                     ? row.summary_bytes
                     : Buffer.from(row.summary_bytes);
+            // Primary path: deduplicate inline summary_bytes to NULL once the
+            // FK-backed `content` CAS row is verified byte-for-byte identical.
+            let casVerified = false;
+            let inlineText: string | null = null;
+            try {
+                inlineText = decodeInlineBlockBytes(rawBuf);
+            } catch {
+                inlineText = null;
+            }
+            if (inlineText !== null && row.cas_bytes !== null && row.cas_bytes !== undefined) {
+                try {
+                    const casRawBuf = typeof row.cas_bytes === "string"
+                        ? Buffer.from(row.cas_bytes, "utf8")
+                        : Buffer.isBuffer(row.cas_bytes)
+                            ? row.cas_bytes
+                            : Buffer.from(row.cas_bytes);
+                    const casBuf = decodeContentBytes(casRawBuf, row.cas_algo);
+                    const inlineMatchesCas = hasInlineBlockMagic(rawBuf)
+                        ? Buffer.compare(casBuf, Buffer.from(inlineText, "utf8")) === 0
+                        : Buffer.compare(casBuf, rawBuf) === 0;
+                    if (inlineMatchesCas && sha256Hex(casBuf) === row.summary_hash) {
+                        casVerified = true;
+                    }
+                } catch {
+                    casVerified = false;
+                }
+            }
+            if (casVerified) {
+                updates.push({
+                    sessionId: row.session_id,
+                    blockId: row.block_id,
+                    summaryHash: row.summary_hash,
+                    stored: null,
+                    saved: rawBuf.byteLength,
+                });
+                continue;
+            }
+            // Defensive salvage fallback: if the CAS row is missing or diverged,
+            // NEVER drop the inline copy — only compress plaintext inline rows.
             if (rawBuf.byteLength < CONTENT_COMPRESS_MIN_BYTES || hasInlineBlockMagic(rawBuf)) continue;
             const text = rawBuf.toString("utf8");
             const encoded = encodeInlineBlockBytes(text);
@@ -3512,11 +3556,13 @@ export class UnifiedStore {
         }
 
         const selectBlocks = this.db.prepare(
-            `SELECT session_id, block_id, summary_hash, summary_bytes FROM blocks
-             WHERE (session_id > ? OR (session_id = ? AND block_id > ?))
-               AND summary_bytes IS NOT NULL
-               AND LENGTH(CAST(summary_bytes AS BLOB)) >= ?
-             ORDER BY session_id, block_id LIMIT ?`,
+            `SELECT b.session_id, b.block_id, b.summary_hash, b.summary_bytes,
+                    c.bytes AS cas_bytes, c.algo AS cas_algo
+             FROM blocks b
+             LEFT JOIN content c ON c.hash = b.summary_hash
+             WHERE (b.session_id > ? OR (b.session_id = ? AND b.block_id > ?))
+               AND b.summary_bytes IS NOT NULL
+             ORDER BY b.session_id, b.block_id LIMIT ?`,
         );
         const updateBlock = this.db.prepare(
             `UPDATE blocks SET summary_bytes = ? WHERE session_id = ? AND block_id = ? AND summary_hash = ?`,
@@ -3593,11 +3639,13 @@ export class UnifiedStore {
         }
 
         const selectBlocks = this.db.prepare(
-            `SELECT session_id, block_id, summary_hash, summary_bytes FROM blocks
-             WHERE (session_id > ? OR (session_id = ? AND block_id > ?))
-               AND summary_bytes IS NOT NULL
-               AND LENGTH(CAST(summary_bytes AS BLOB)) >= ?
-             ORDER BY session_id, block_id LIMIT ?`,
+            `SELECT b.session_id, b.block_id, b.summary_hash, b.summary_bytes,
+                    c.bytes AS cas_bytes, c.algo AS cas_algo
+             FROM blocks b
+             LEFT JOIN content c ON c.hash = b.summary_hash
+             WHERE (b.session_id > ? OR (b.session_id = ? AND b.block_id > ?))
+               AND b.summary_bytes IS NOT NULL
+             ORDER BY b.session_id, b.block_id LIMIT ?`,
         );
         const updateBlock = this.db.prepare(
             `UPDATE blocks SET summary_bytes = ? WHERE session_id = ? AND block_id = ? AND summary_hash = ?`,

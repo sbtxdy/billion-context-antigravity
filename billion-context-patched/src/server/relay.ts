@@ -2012,7 +2012,7 @@ async function forwardCaptured(
                         const resolvedLoopCfg = loopConfig as ResolvedKernelConfig;
                         if (resolvedLoopCfg.ingestClean?.enabled === true && prepared.session.metadata.ingestClean) {
                             const cleanLedger = normalizeIngestCleanLedger(prepared.session.metadata.ingestClean);
-                            if (Object.keys(cleanLedger.cleanedById).length > 0) {
+                            if (Object.keys(cleanLedger.cleanedById).length > 0 || (cleanLedger.redactedIds?.length ?? 0) > 0) {
                                 out = applyLiveZoneIngestClean(out, {
                                     config: resolvedLoopCfg.ingestClean,
                                     ledger: cleanLedger,

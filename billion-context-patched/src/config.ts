@@ -2265,7 +2265,7 @@ type FileConfig = {
         warmMaxBytes?: number;
         residentMaxBytes?: number;
         hardMaxBytes?: number;
-        gc?: { enabled?: boolean; maxAgeDays?: number; maxTokens?: number; intervalMs?: number };
+        gc?: { enabled?: boolean; maxAgeDays?: number; maxAgeDaysWithBlocks?: number; maxTokens?: number; intervalMs?: number };
     };
     /** Plugin-surface knobs (#2017). `snapshotCapBytes` caps the raw
      *  wire-history snapshot retained per plugin session for the public

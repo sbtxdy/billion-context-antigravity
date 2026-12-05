@@ -1884,6 +1884,9 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.latchedNudges;
     delete session.metadata.latchedTails;
     delete session.metadata.pressureNudgeGate;
+    delete session.metadata.foldAnchors;
+    delete session.metadata.foldAnchorOrder;
+    delete session.metadata.foldPositions;
     if (session.transient) {
         delete session.transient.sysPromptNudgeDeferred;
         delete session.transient.unsettledArchiveSavingsByRawId;

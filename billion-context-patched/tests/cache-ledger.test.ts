@@ -1072,3 +1072,35 @@ test("Google v1internal proto3 zero-omission: mid-session cached=null on confirm
     const rOtherUp = buildSessionCacheReport(switched);
     assert.equal(rOtherUp.unmeasured.samples, 1, "unverified new upstream stays unmeasured until it reports cached > 0");
 });
+
+test("ledger trims heavy bd/captureId forensic fields older than the 32-line tail while preserving full #1489 rows and stability stats", () => {
+    const session = makeSession();
+    for (let i = 0; i < 45; i++) {
+        recordCacheSample(session, { at: T0 + 1000 * (i + 1), input: 10_000 + i * 100, cached: 9_000 + i * 90 });
+        const led = (session.metadata as Record<string, { lines: Array<Record<string, unknown>> }>)["cacheLedger"]!;
+        const last = led.lines[led.lines.length - 1]!;
+        last.bd = "a".repeat(64);
+        last.captureId = `req-${i}`;
+        last.captureRound = 1;
+        last.be = 1;
+    }
+    // Trigger one more sample so pruning runs against the 45th line as well
+    recordCacheSample(session, { at: T0 + 1000 * 46, input: 15_000, cached: 14_000 });
+    const led = (session.metadata as Record<string, { lines: Array<Record<string, unknown>> }>)["cacheLedger"]!;
+    assert.equal(led.lines.length, 46, "all #1489 ledger rows remain retained");
+    // Old lines (0..13) have heavy forensic correlation fields stripped, keeping be=1
+    for (let i = 0; i < 46 - 32; i++) {
+        assert.equal(led.lines[i]!.bd, undefined, `old line ${i} must strip bd`);
+        assert.equal(led.lines[i]!.captureId, undefined, `old line ${i} must strip captureId`);
+        assert.equal(led.lines[i]!.captureRound, undefined, `old line ${i} must strip captureRound`);
+        assert.equal(led.lines[i]!.be, 1, `old line ${i} must preserve body-equality stability flag`);
+    }
+    // Recent tail lines (14..44) keep bd/captureId intact
+    for (let i = 46 - 32; i < 45; i++) {
+        assert.equal(led.lines[i]!.bd, "a".repeat(64), `tail line ${i} must retain bd`);
+        assert.equal(led.lines[i]!.captureId, `req-${i}`, `tail line ${i} must retain captureId`);
+    }
+    const r = buildSessionCacheReport(session);
+    assert.equal(r.linesOmitted, 0);
+    assert.equal(r.stability.equal, 45);
+});
