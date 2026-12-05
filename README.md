@@ -25,7 +25,7 @@
 ### 3. 自研长会话与 Prompt Cache 增强（v2.0.0）
 - **CCR 报错豁免、结构化预览与切片拉取（`kernel/src/ccr-preview.ts`、`kernel/src/ccr.ts`）**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取，避免整文件回注撑爆上下文。
 - **Ingest Clean 与敏感凭证脱敏（`src/ingest-clean.ts`、`src/secret-redact.ts`）**：实时入站确定性清洗（折叠 ANSI、重复行与冗余空行），并在开启 `redactSecrets` 时对 live-zone 工具输出（含短 `.env` 与 `read_file` 结果）执行线性时间、幂等脱敏，配合前缀缓存安全冻结（replay freeze）避免破坏上游 Prompt Cache。
-- **Batch Prune 空闲冷缓存与无损 Emergency Snip（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并新增冷缓存空窗（`idleColdMinutes`）免费归档与高水位无损 Emergency Snip（Antigravity 默认启用 `idleColdMinutes: 0`，Gemini 4 512k 默认 `66% → 48%` 抢在 `75%` 紧急阈值前、Claude 840k 默认 `60% → 44%` 抢在 `70%` 紧急阈值前将旧大工具输出归档进 CCR 内容库，支持 Google Round 2+ 重放）。
+- **Batch Prune 空闲冷缓存与无损 Emergency Snip（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并新增冷缓存空窗（`idleColdMinutes`）免费归档与高水位无损 Emergency Snip（Antigravity 默认启用 `idleColdMinutes: 0`，Gemini 4 512k 默认 `88% → 74%` 抢在 `90%` 紧急阈值前、Claude 840k 默认 `84% → 70%` 抢在 `88%` 紧急阈值前将旧大工具输出归档进 CCR 内容库，支持 Google Round 2+ 重放）。
 - **轻量级零 LLM 压缩审计与相对日期锚定（`src/compress-audit.ts`、`src/stream.ts`）**：在 `compress` 提交前执行零 LLM 4 维质量审计（路径锚点、报错信号、幻觉 `mNNNNN` ref、退化占位检测），默认 `warn` 模式在回执附带非阻塞诊断（可切 `strict` 拦截严重缺陷）；同步对摘要中的敏感凭证脱敏，并按消息覆盖时间戳将中英文相对日期（如 `昨天`、`上周`、`yesterday`）幂等锚定为显式 ISO 日期。
 - **Metrics v2 离线评测框架（`benchmarks/`）**：内置 4 个确定性端到端压测场景（`npm run bench -- --assert`），量化 Token 缩减率、Prompt Cache 前缀一致率、报错/预览保真度、脱敏与审计精度、以及 SHA-256 无损切片还原效率。
 - **Anchored Summary & Self-Compact Rubric（`kernel/src/compression-rules.ts`、`kernel/src/prompts.ts`）**：可选开启的锚点槽位增量摘要（`anchoredSummary`）与自压缩触发准绳（`selfCompactRubric`），降低多轮压缩的信息衰减。
@@ -34,7 +34,7 @@
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
   - 提供更稳健的 `v1internal` SSE UTF-8 分帧解码与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀）。
-  - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及 7 天超龄未压缩会话自动安全清理（绝不触碰已压缩会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
+  - 本地 SQLite 存储支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（默认清理超过 7 天的未压缩临时会话与超过 14 天不活跃的含压缩块冷置会话，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
 
 ---
 
@@ -50,7 +50,7 @@
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
 ├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
-├── specs/                         # 6 份精简模块规格（不变量、Non-Goals 与核心验证入口）
+├── specs/                         # 模块规格文档（不变量与 Non-Goals）
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
     ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
@@ -137,9 +137,9 @@ cd ..
 
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
-- `sessions.gc`：默认开启安全自动清理（`enabled: true`, `maxAgeDays: 7`），仅清理超过 7 天且从未产生压缩块的纯临时会话并增量回收空间，所有已压缩会话永久保留。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标，共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff: 2`（及忽略提醒前缀留存保缓存）与 `batchPrune.idleColdMinutes: 0`；Gemini 4（512k / `524288`）默认 `nudgeMinUsage: "42%"`、`55%` 常规 / `66% → 48%` 无损 Snip / `75%` 紧急、`nudgeGrowthTokens: 100000`、`tierNudgeTokens.t1: 150000`、`priceProfile.r: 0.05`（覆盖 `neon`/`carbon`/`argon`/`helix`/`hydrogen` 及 `gemini-4-hydrogen-sonar` `output: 262144`）；Claude（840k / `840000`）默认 `nudgeMinUsage: "36%"`、`48%` 常规 / `60% → 44%` 无损 Snip / `70%` 紧急、`nudgeGrowthTokens: 140000`、`tierNudgeTokens.t1: 200000`、`priceProfile.r: 0.1`（覆盖 `claude-opus-5-5-high`/`claude-opus-5-5`/`claude-opus-4-6` `output: 128000` 与 `claude-sonnet-4-6`/`claude-sonnet-5-5` `output: 64000`），可按需调整。
+- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`compactPrompt`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
+- `sessions.gc`：默认开启双阈值安全自动清理（`enabled: true`, `maxAgeDays: 7`, `maxAgeDaysWithBlocks: 14`），清理超过 7 天的未压缩临时会话与超过 14 天不活跃的含压缩块冷置会话并增量回收空间（严格守护在途与常驻活会话）。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标，共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff: 2`、`deferInLoopFoldRefresh: true` 与 `batchPrune.idleColdMinutes: 0`；Gemini 4（512k / `524288`，覆盖 `neon`/`carbon`/`argon`/`helix`/`hydrogen` 系列）默认 `62%` 起提醒 / `78%` 常规 / `88% → 74%` 无损 Snip / `90%` 紧急；Claude（840k / `840000`，覆盖 `opus`/`sonnet`/`haiku`/`fable` 系列）默认 `56%` 起提醒 / `72%` 常规 / `84% → 70%` 无损 Snip / `88%` 紧急。完整模型清单与阈值以 [`bili-antigravity.json`](./bili-antigravity.json) 为真源，可按需调整。
 
 ---
 
