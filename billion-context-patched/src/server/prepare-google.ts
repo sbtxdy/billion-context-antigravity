@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
-import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges } from "acp-kernel";
+import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges, type NudgePromptSections } from "acp-kernel";
 import { noteEmergencyTruncateCommit } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
@@ -1079,7 +1079,27 @@ export async function prepareGoogle(
                 }
             };
             try {
-                const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
+                // When the standing compress system prompt is already injected in
+                // systemInstruction, avoid re-embedding ~7.6KB of duplicate
+                // compressPhilosophy + howToCompressRules into every nudge (and
+                // multiplying it across up to MAX_LATCHED_NUDGES latched entries).
+                // Explicit pack/caller overrides in surface.nudgeSections still win.
+                const slimNudgeDefaults: NudgePromptSections | undefined =
+                    laneDecisions.compressSurfaceOn && acpStandingPushed
+                        ? {
+                              efficiencyNote:
+                                  "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.",
+                              emergencyHeader:
+                                  "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.",
+                              howToCompress:
+                                  "Follow the Compression Philosophy & HOW TO COMPRESS rules in the system prompt.",
+                          }
+                        : undefined;
+                const effectiveNudgeSections: NudgePromptSections | undefined =
+                    slimNudgeDefaults
+                        ? { ...slimNudgeDefaults, ...(surface?.nudgeSections ?? {}) }
+                        : surface?.nudgeSections;
+                const rendered = renderNudgeText(turn.nudge, prompts, effectiveNudgeSections, "google");
                 if (rendered.text) {
                     deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, false), visibilityMarkers));
                 } else {

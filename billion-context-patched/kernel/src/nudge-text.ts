@@ -23,6 +23,11 @@ export interface NudgePromptSections {
   emergencyHeader?: string | null;
   t2Guidance?: string | null;
   t3Guidance?: string | null;
+  /** Override for the `HOW TO COMPRESS` block inside nudges:
+   *  `undefined` keeps `prompts.howToCompressRules`, `null` omits it,
+   *  a string replaces it (e.g. a 1-line pointer when the full rules are
+   *  already standing in `systemInstruction`). */
+  howToCompress?: string | null;
 }
 
 export interface RenderedNudge {
@@ -235,6 +240,14 @@ function tierGuidance(
   return tier === 2 ? DEFAULT_T2_GUIDANCE : DEFAULT_T3_GUIDANCE;
 }
 
+function howToCompressSection(
+  prompts: Prompts,
+  sections: NudgePromptSections,
+): string | null {
+  if (sections.howToCompress !== undefined) return sections.howToCompress;
+  return prompts.howToCompressRules;
+}
+
 function compact(parts: string[]): string[] {
   while (parts.length > 0 && parts[0] === "") parts.shift();
   return parts;
@@ -283,6 +296,7 @@ export function renderNudgeText(
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
+  const howTo = howToCompressSection(prompts, sections);
   const isEmergency =
     !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
 
@@ -309,8 +323,7 @@ export function renderNudgeText(
         ...(guidance === null ? [] : [guidance]),
         blockList,
         `Example: compress({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
-        "",
-        prompts.howToCompressRules,
+        ...(howTo === null ? [] : ["", howTo]),
         "",
         isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
         ...(laneNote === null ? [] : ["", laneNote]),
@@ -326,8 +339,7 @@ export function renderNudgeText(
         ...(head === null ? [] : [head]),
         "",
         breakdownStr,
-        "",
-        prompts.howToCompressRules,
+        ...(howTo === null ? [] : ["", howTo]),
         "",
         "Only use IDs from visible messages above. Compress older work first.",
         "",
@@ -347,8 +359,7 @@ export function renderNudgeText(
       ...(gentleHead === null ? [] : [gentleHead]),
       "",
       breakdownStr,
-      "",
-      prompts.howToCompressRules,
+      ...(howTo === null ? [] : ["", howTo]),
       "",
       rangesStr,
       ...(blockMapStr ? ["", blockMapStr] : []),

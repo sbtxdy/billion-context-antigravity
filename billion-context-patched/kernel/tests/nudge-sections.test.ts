@@ -119,3 +119,24 @@ test("custom prompts still flow through default framings", () => {
   assert.ok(gentle.text.includes("MY-PHILOSOPHY"));
   assert.ok(gentle.text.includes("MY-RULES"));
 });
+
+test("howToCompress override trims or omits duplicate HOW TO COMPRESS rules across all voices and tiers", () => {
+  const pointer = "Follow HOW TO COMPRESS in the system prompt.";
+  for (const opts of [{}, { emergency: true }, { tier: 2 as const }, { tier: 3 as const }]) {
+    const slim = renderNudgeText(decision(opts), undefined, {
+      efficiencyNote: "SHORT-EFF",
+      emergencyHeader: "SHORT-EMERG",
+      howToCompress: pointer,
+    });
+    assert.ok(slim.text.includes(pointer));
+    assert.ok(!slim.text.includes("KEEP VERBATIM"));
+    assert.ok(!slim.text.includes("Compression Philosophy:"));
+    assert.ok(!slim.text.includes("\n\n\n"));
+
+    const omitted = renderNudgeText(decision(opts), undefined, {
+      howToCompress: null,
+    });
+    assert.ok(!omitted.text.includes("KEEP VERBATIM"));
+    assert.ok(!omitted.text.includes("\n\n\n"));
+  }
+});

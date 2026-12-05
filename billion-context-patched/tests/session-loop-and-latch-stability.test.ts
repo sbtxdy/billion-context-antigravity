@@ -1273,3 +1273,60 @@ test("Fix 3b: prepareGoogle includes latchedNudges, latchedTails, and appended t
         `estimate-grade snipSizing must include latched nudge mass and fire emergency-snip; ledger=${JSON.stringify(sSnipLatched.metadata.batchPrune)} logs=\n${snipLogs.join("\n")}`,
     );
 });
+
+test("Google slim nudge: omits duplicate 7.6KB philosophy/how-to-compress rules when standing systemInstruction carries them, while honoring explicit pack overrides", async () => {
+    const modelLimit = 20_000;
+    const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19998", modelLimit, {
+        injectNudge: true,
+        outputHeadroomMaxPct: 0,
+        maxContextLimit: "50%",
+        emergencyThresholdPercent: "85%",
+        nudgeMinUsage: "10%",
+        nudgeGrowthTokens: 200,
+        tierNudgeTokens: { t1: 200 },
+        batchPrune: { enabled: false },
+        ccr: { enabled: false },
+    });
+    const core = createCore();
+    const prompts = defaultPrompts;
+    const contents = makeToolLoopContents(14, 3_000);
+    const body = {
+        contents,
+        systemInstruction: { parts: [{ text: "system base" }] },
+    };
+
+    // 1. Default surface: standing systemInstruction carries full rules -> nudge is slim (<2.5KB)
+    const sSlim = createSession("google-slim-nudge-default");
+    sSlim.stats.requests = 1;
+    sSlim.stats.lastInputTokens = 12_000;
+    sSlim.stats.lastInputTokensSource = "usage";
+    sSlim.state.nudge.lastPerMessageNudgeTokens = 1_000;
+    const pSlim = await prepareGoogle(
+        body, opts, core, kernelConfig, prompts, { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as any,
+        () => {}, sSlim, false, modelLimit, "gemini-4-neon-xhigh", true, false, "http://127.0.0.1:19998", fakeReq(),
+    );
+    const slimNudge = pSlim.pendingNudgeLatch?.text ?? "";
+    assert.ok(slimNudge.length > 0, `nudge must be delivered and pending latch (outcome=${pSlim.nudgeOutcome})`);
+    assert.ok(slimNudge.length < 2_500, `slim Google nudge must stay compact (<2500 chars), got ${slimNudge.length}`);
+    assert.ok(slimNudge.includes("Context limit reached"), "emergency header retained");
+    assert.ok(slimNudge.includes("Follow the Compression Philosophy & HOW TO COMPRESS rules in the system prompt."), "points back to standing system prompt");
+    assert.ok(slimNudge.includes("[ACP marker integrity:"), "preserves marker-integrity anchor for isNudgeEchoText");
+    assert.ok(!slimNudge.includes("KEEP VERBATIM"), "must not duplicate 6.5KB HOW TO COMPRESS body");
+    assert.ok(!slimNudge.includes("Compression Philosophy:\n"), "must not duplicate 1.2KB Compression Philosophy body");
+    const sysText = JSON.stringify((pSlim.parsedBody as any).systemInstruction);
+    assert.ok(sysText.includes("KEEP VERBATIM") && sysText.includes("Compression Philosophy:"), "full rules remain standing in systemInstruction");
+
+    // 2. Explicit surface.nudgeSections override still wins over slim defaults
+    const sCustom = createSession("google-slim-nudge-override");
+    sCustom.stats.requests = 1;
+    sCustom.stats.lastInputTokens = 12_000;
+    sCustom.stats.lastInputTokensSource = "usage";
+    sCustom.state.nudge.lastPerMessageNudgeTokens = 1_000;
+    const pCustom = await prepareGoogle(
+        body, opts, core, kernelConfig, prompts,
+        { toolPrompts: {}, promptSections: {}, nudgeSections: { howToCompress: "CUSTOM-PACK-HOWTO" } } as any,
+        () => {}, sCustom, false, modelLimit, "gemini-4-neon-xhigh", true, false, "http://127.0.0.1:19998", fakeReq(),
+    );
+    const customNudge = pCustom.pendingNudgeLatch?.text ?? "";
+    assert.ok(customNudge.includes("CUSTOM-PACK-HOWTO"), "explicit surface.nudgeSections.howToCompress must override slim default");
+});

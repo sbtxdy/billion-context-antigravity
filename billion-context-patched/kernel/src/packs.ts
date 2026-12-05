@@ -93,6 +93,7 @@ const NUDGE_SECTION_KEYS = [
   "emergencyHeader",
   "t2Guidance",
   "t3Guidance",
+  "howToCompress",
 ] as const;
 
 export function isValidPackName(name: string): boolean {

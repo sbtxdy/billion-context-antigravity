@@ -99,25 +99,25 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
     assert.equal(merged.modelContextLimit, 524_288);
-    assert.equal(merged.maxContextLimit, "55%");
-    assert.equal(merged.emergencyThresholdPercent, "75%");
-    assert.equal(merged.nudgeMinUsage, "42%");
+    assert.equal(merged.maxContextLimit, "78%");
+    assert.equal(merged.emergencyThresholdPercent, "90%");
+    assert.equal(merged.nudgeMinUsage, "62%");
     assert.equal(merged.nudgeIgnoredBackoff, 2);
-    assert.equal(merged.nudgeGrowthTokens, 100_000);
-    assert.equal(merged.tierNudgeTokens?.t1, 150_000);
-    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.66);
-    assert.equal(merged.batchPrune?.snipTargetRatio, 0.48);
+    assert.equal(merged.nudgeGrowthTokens, 180_000);
+    assert.equal(merged.tierNudgeTokens?.t1, 240_000);
+    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
+    assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
 
     const limit = 524_288;
     const kernelCfg = applyCompressSettings(defaultConfig(limit), limit, merged);
     assert.deepEqual(validateConfig(kernelCfg), []);
     assert.equal(kernelCfg.modelContextLimit, 524_288);
-    assert.equal(kernelCfg.nudge.minRoutineUsagePct, 0.42);
+    assert.equal(kernelCfg.nudge.minRoutineUsagePct, 0.62);
     assert.equal(kernelCfg.nudge.ignoredGrowthBackoffMultiplier, 2);
-    assert.equal(kernelCfg.nudge.growthFloor, 100_000);
-    assert.equal(kernelCfg.nudge.tierGrowthTokens?.t1, 150_000);
-    assert.equal(kernelCfg.nudge.maxContextLimitPct, 0.55);
-    assert.equal(kernelCfg.nudge.emergencyThresholdPct, 0.75);
+    assert.equal(kernelCfg.nudge.growthFloor, 180_000);
+    assert.equal(kernelCfg.nudge.tierGrowthTokens?.t1, 240_000);
+    assert.equal(kernelCfg.nudge.maxContextLimitPct, 0.78);
+    assert.equal(kernelCfg.nudge.emergencyThresholdPct, 0.90);
 
     // Claude 840k model-level override merges cleanly while inheriting provider guardrails
     const claudeModelParsed = parseCompressSettings(providerEntry?.models?.["claude-opus-5-5-high"]?.compress);
@@ -126,62 +126,62 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     const claudeCfg = applyCompressSettings(defaultConfig(840_000), 840_000, claudeMerged);
     assert.deepEqual(validateConfig(claudeCfg), []);
     assert.equal(claudeCfg.modelContextLimit, 840_000);
-    assert.equal(claudeCfg.nudge.minRoutineUsagePct, 0.36);
+    assert.equal(claudeCfg.nudge.minRoutineUsagePct, 0.56);
     assert.equal(claudeCfg.nudge.ignoredGrowthBackoffMultiplier, 2);
-    assert.equal(claudeCfg.nudge.growthFloor, 140_000);
-    assert.equal(claudeCfg.nudge.tierGrowthTokens?.t1, 200_000);
-    assert.equal(claudeCfg.nudge.maxContextLimitPct, 0.48);
-    assert.equal(claudeCfg.nudge.emergencyThresholdPct, 0.70);
+    assert.equal(claudeCfg.nudge.growthFloor, 200_000);
+    assert.equal(claudeCfg.nudge.tierGrowthTokens?.t1, 280_000);
+    assert.equal(claudeCfg.nudge.maxContextLimitPct, 0.72);
+    assert.equal(claudeCfg.nudge.emergencyThresholdPct, 0.88);
     assert.equal(claudeCfg.batchPrune?.idleColdMinutes, 0);
-    assert.equal(claudeCfg.batchPrune?.snipTriggerRatio, 0.60);
-    assert.equal(claudeCfg.batchPrune?.snipTargetRatio, 0.44);
+    assert.equal(claudeCfg.batchPrune?.snipTriggerRatio, 0.84);
+    assert.equal(claudeCfg.batchPrune?.snipTargetRatio, 0.70);
 
-    // End-to-end Google 512k preset trajectory: 35% held -> 43% fires once -> 48% backed off (floor 90K) -> 56% OVER-LIMIT fires
+    // End-to-end Google 512k preset trajectory: 55% held -> 63% fires once -> 68% backed off (floor 162K) -> 79% OVER-LIMIT fires
     const core = createCore();
-    const messages = makeHistory(24, 36_000); // ~180K+ pending
+    const messages = makeHistory(24, 54_000); // ~270K+ pending (>240K t1 bar)
     const initState = createInitialState();
     initState.nudge.lastPerMessageNudgeTokens = 30_000;
 
-    const at35 = core.processTurn({
+    const at55 = core.processTurn({
         messages,
         state: initState,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.35),
+        tokenCount: Math.round(limit * 0.55),
         tokenCountSource: "usage",
     });
-    assert.equal(at35.nudge?.shouldInject, false, "35% must be held below 42% routine floor");
+    assert.equal(at55.nudge?.shouldInject, false, "55% must be held below 62% routine floor");
 
-    const at43 = core.processTurn({
+    const at63 = core.processTurn({
         messages,
-        state: at35.state,
+        state: at55.state,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.43),
+        tokenCount: Math.round(limit * 0.63),
         tokenCountSource: "usage",
     });
-    assert.equal(at43.nudge?.shouldInject, true, "43% with >=150K pending must inject gentle T1 once");
-    assert.equal(at43.nudge?.tier, 1);
+    assert.equal(at63.nudge?.shouldInject, true, "63% with >=240K pending must inject gentle T1 once");
+    assert.equal(at63.nudge?.tier, 1);
 
-    // Model ignores gentle T1 at 43% (225.4K): 48% (251.6K, +26.2K < backoff floor 90K) stays silent
-    const at48 = core.processTurn({
+    // Model ignores gentle T1 at 63% (330.3K): 68% (356.5K, +26.2K < backoff floor 162K) stays silent
+    const at68 = core.processTurn({
         messages,
-        state: at43.state,
+        state: at63.state,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.48),
+        tokenCount: Math.round(limit * 0.68),
         tokenCountSource: "usage",
     });
-    assert.equal(at48.nudge?.shouldInject, false, "48% after ignored 43% nudge must not re-fire before 55%");
-    assert.equal(at48.nudge?.breakdown.growthFloor, 90_000);
+    assert.equal(at68.nudge?.shouldInject, false, "68% after ignored 63% nudge must not re-fire before 78%");
+    assert.equal(at68.nudge?.breakdown.growthFloor, 162_000);
 
-    // Crossing 55% immediately fires OVER-LIMIT
-    const at56 = core.processTurn({
+    // Crossing 78% immediately fires OVER-LIMIT
+    const at79 = core.processTurn({
         messages,
-        state: at48.state,
+        state: at68.state,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.56),
+        tokenCount: Math.round(limit * 0.79),
         tokenCountSource: "usage",
     });
-    assert.equal(at56.nudge?.shouldInject, true, "56% must bypass routine guard/backoff and fire OVER-LIMIT");
-    assert.match(at56.nudge?.reason ?? "", /^OVER-LIMIT/);
+    assert.equal(at79.nudge?.shouldInject, true, "79% must bypass routine guard/backoff and fire OVER-LIMIT");
+    assert.match(at79.nudge?.reason ?? "", /^OVER-LIMIT/);
 });
 
 test("Review P1-1: emergencyNudge and emergencyNudgeArmed respect routineUsageHeld and ignoredBackoff below maxContextLimitPct", () => {

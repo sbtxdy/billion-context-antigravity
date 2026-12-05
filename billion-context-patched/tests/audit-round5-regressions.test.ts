@@ -926,15 +926,15 @@ test("AC-R5-C4: bili-antigravity.json resolves claude-sonnet-5-5 and variant suf
 
         const merged = resolveCompress(routes, upstream, modelName, globalCompress);
         assert.equal(merged.modelContextLimit, 840_000);
-        assert.equal(merged.maxContextLimit, "48%");
-        assert.equal(merged.emergencyThresholdPercent, "70%");
-        assert.equal(merged.nudgeMinUsage, "36%");
+        assert.equal(merged.maxContextLimit, "72%");
+        assert.equal(merged.emergencyThresholdPercent, "88%");
+        assert.equal(merged.nudgeMinUsage, "56%");
         assert.deepEqual(merged.priceProfile, { w: 1.25, r: 0.1, q: 5 });
-        assert.equal(merged.batchPrune?.snipTriggerRatio, 0.60);
-        assert.equal(merged.batchPrune?.snipTargetRatio, 0.44);
+        assert.equal(merged.batchPrune?.snipTriggerRatio, 0.84);
+        assert.equal(merged.batchPrune?.snipTargetRatio, 0.70);
 
         const cfg = applyCompressSettings(defaultConfig(limit!), limit!, merged);
         assert.equal(cfg.modelContextLimit, 840_000);
-        assert.equal(cfg.nudge.minRoutineUsagePct, 0.36);
+        assert.equal(cfg.nudge.minRoutineUsagePct, 0.56);
     }
 });

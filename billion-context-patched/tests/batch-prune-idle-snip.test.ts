@@ -360,7 +360,7 @@ test("emergency snip triggers at 60%, stops at 48%, archives losslessly, preserv
     }
 });
 
-test("bili-antigravity.json parses cleanly and merges Antigravity 66%/48% Gemini and 60%/44% Claude snip overrides", () => {
+test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini and 84%/70% Claude snip overrides", () => {
     const rawJson = JSON.parse(
         readFileSync(path.resolve(import.meta.dirname, "../../bili-antigravity.json"), "utf8"),
     ) as {
@@ -370,14 +370,15 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 66%/48% Gemini
 
     const globalParsed = parseCompressSettings(rawJson.compress);
     assert.ok(globalParsed, "global compress settings must validate");
+    assert.equal(globalParsed.ccr?.minToolTokens, 24_000);
     assert.equal(globalParsed.ccr?.exemptErrors, true);
     assert.equal(globalParsed.ccr?.previewMode, "structured");
     assert.equal(globalParsed.ccr?.maxPreviewChars, 600);
     assert.equal(globalParsed.ccr?.maxPreviewLines, 12);
     assert.equal(globalParsed.batchPrune?.idleColdMinutes, 10);
     assert.equal(globalParsed.batchPrune?.snipEnabled, true);
-    assert.equal(globalParsed.batchPrune?.snipTriggerRatio, 0.85);
-    assert.equal(globalParsed.batchPrune?.snipTargetRatio, 0.72);
+    assert.equal(globalParsed.batchPrune?.snipTriggerRatio, 0.88);
+    assert.equal(globalParsed.batchPrune?.snipTargetRatio, 0.74);
 
     const antigravity = rawJson.providers["https://daily-cloudcode-pa.googleapis.com"];
     const antigravityRaw = antigravity?.compress;
@@ -389,17 +390,18 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 66%/48% Gemini
     assert.equal(merged.modelContextLimit, 524_288);
     assert.equal(merged.batchPrune?.idleColdMinutes, 0);
     assert.equal(merged.batchPrune?.snipEnabled, true);
-    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.66);
-    assert.equal(merged.batchPrune?.snipTargetRatio, 0.48);
+    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
+    assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
 
     const kernelCfg = applyCompressSettings(defaultConfig(524_288), 524_288, merged);
+    assert.equal(kernelCfg.ccr?.minToolTokens, 24_000);
     assert.equal(kernelCfg.ccr?.exemptErrors, true);
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
     assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 0);
-    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.66);
-    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.48);
+    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.88);
+    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.74);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
     assert.equal(kernelCfg.compressAudit?.enabled, true);
     assert.equal(kernelCfg.compressAudit?.mode, "warn");
@@ -413,8 +415,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 66%/48% Gemini
     const claudeMerged = mergeCompress(globalParsed, providerParsed, claudeModelParsed);
     assert.equal(claudeMerged.modelContextLimit, 840_000);
     assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 0);
-    assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.60);
-    assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.44);
+    assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.84);
+    assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.70);
 
     // Invalid values rejected
     assert.equal(parseCompressSettings({ ccr: { previewMode: "xml" } }), undefined);
