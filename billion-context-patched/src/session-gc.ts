@@ -6,6 +6,7 @@ import { defaultCountTokens } from "acp-kernel";
 import { getStore, relPathFor, type SessionStore } from "./persist.js";
 import { sessionsDir } from "./paths.js";
 import { dropSessionForGc, peekSession } from "./session.js";
+import { forgetAffinitySessions } from "./affinity-persist.js";
 import { stateDir } from "./paths.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
@@ -301,6 +302,7 @@ export async function gcSessionFiles(opts?: {
     }
     const matchingSessions = sessionSuffixLookup(sessionFiles);
     const deletedSessions = new Set<string>();
+    const deletedSessionIds = new Set<string>();
     const coDeleted = new Set<string>();
     const fileBackedSessionIds = new Set<string>();
     const fileBackedStems = new Set<string>();
@@ -426,6 +428,7 @@ export async function gcSessionFiles(opts?: {
         const hasSurvivingTwin = view.id !== null && matchingSessions(path.basename(relPathFor(view.id), ".json"))
             .some((candidate) => !deletedSessions.has(candidate));
         if (view.id !== null && !hasSurvivingTwin) {
+            deletedSessionIds.add(view.id);
             try {
                 const imgDir = opts?.imgRoot !== undefined
                     ? path.join(opts.imgRoot, restoreExportDirName(view.id))
@@ -659,6 +662,7 @@ export async function gcSessionFiles(opts?: {
             }
             const beforeStats = store.unifiedSessionStorageStats(c.sessionId);
             if (store.unifiedRemoveOnly(c.sessionId)) {
+                deletedSessionIds.add(c.sessionId);
                 const freed = beforeStats ? beforeStats.inlineBytes + beforeStats.casExclusiveBytes : 0;
                 result.removed++;
                 result.unifiedRemoved++;
@@ -684,6 +688,9 @@ export async function gcSessionFiles(opts?: {
                 result.zeroRefDeleted += swept.contentRowsDeleted;
             }
         }
+    }
+    if (deletedSessionIds.size > 0) {
+        forgetAffinitySessions(deletedSessionIds);
     }
     if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";

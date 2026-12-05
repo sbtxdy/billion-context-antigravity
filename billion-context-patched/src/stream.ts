@@ -2044,9 +2044,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const auditReceipt = formatAuditReceipt(auditReports, {
             blockOpsEnabled: false,
         });
+        const auditLogLine = auditReceipt !== "" ? `[compress-audit] ${formatAuditLogSummary(auditReports)}` : "";
         if (auditReceipt !== "") {
             msg += auditReceipt;
-            logMsg += `\n[compress-audit] ${formatAuditLogSummary(auditReports)}`;
         }
         // #189 staged compression (gated): a rewrite above the configured max
         // shrink is the shape that trips provider risk-control; steer the model
@@ -2082,6 +2082,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
+        if (auditLogLine !== "") ctx.log(auditLogLine);
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);

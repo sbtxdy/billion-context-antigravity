@@ -294,6 +294,11 @@ export interface LoopCtx {
      *  of the pre-compress view (stale view = model sees zero effect + a
      *  finished deliverable → wraps up and stops). */
      refreshFolded?: (current: CoreMessage[], opts?: { foldCommitted?: boolean }) => CoreMessage[] | Promise<CoreMessage[]>;
+    /** Opt-in: defer Round-2 refreshFolded after a round-1 compress when the
+     *  pre-fold view still has safe window headroom, letting Round 2 append
+     *  onto the warm Round-1 prefix and materializing the fold once on the next
+     *  client turn (avoids Google implicit-cache double cold writes). */
+    deferInLoopFoldRefresh?: boolean;
     /** #564/#2627: producer-recorded ordering-separator slots for the CURRENT
      *  round's body, read fresh for each continuity check. Round 2+ bodies are
      *  built from the fold this loop just materialized, so their separators are
@@ -561,6 +566,7 @@ function recordUsage(
     usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; thinkingTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
     round: number,
     ownedFoldEpoch?: number,
+    deferFoldClaim?: boolean,
 ): number {
     const prompt = usage.inputTokens;
     const cached = usage.cachedTokens;
@@ -583,14 +589,14 @@ function recordUsage(
     const hitPct =
         reportedCached !== null && total > 0 ? Math.round((reportedCached / total) * 100) : 0;
     const epochOwnsFold = ownedFoldEpoch === undefined || (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch;
-    const foldNew = epochOwnsFold && ctx.session.stats.pendingFoldUsage === true;
+    const foldNew = deferFoldClaim !== true && epochOwnsFold && ctx.session.stats.pendingFoldUsage === true;
     if (foldNew) ctx.session.stats.pendingFoldUsage = false;
     ctx.log(
         `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
     );
     const prevInputForWarn = ctx.session.stats.lastInputTokens;
     if (total > 0 || reportedCached !== null) {
-        settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens });
+        settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens, ...(deferFoldClaim === true ? { deferFoldClaim: true } : {}) });
     }
     if (reportedCached !== null) warnCacheCollapse(ctx.session, total, reportedCached, prevInputForWarn);
     return total;
@@ -652,6 +658,10 @@ export async function* runCompressLoop(
     let deferredFoldForNextTurn = false;
     let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
     const turnDeliveredRetrieveKeys = new Set<string>();
+    let round1ReportedInputTokens = 0;
+    let latestRoundInputTokens = 0;
+    let turnRetrieveHits = 0;
+    let turnRetrievedInlineTokens = 0;
     interface PersistentLoopBaseline {
         lastInputTokens: number;
         lastUsageGradeTokens: number | undefined;
@@ -660,12 +670,15 @@ export async function* runCompressLoop(
         localInputEstimate: number | undefined;
         contextEstimateTokens: number | undefined;
         contextEstimateCalibrated: boolean | undefined;
+        creditAtBaseline: number;
     }
     let persistentBaseline: PersistentLoopBaseline | undefined;
     let awaitingPostFoldBaseline = false;
     let ephemeralNonFoldRounds = 0;
     const noteRoundUsageSettled = (round: number, total: number): void => {
         if (total <= 0) return;
+        latestRoundInputTokens = total;
+        if (round === 1) round1ReportedInputTokens = total;
         if (round === 1 || awaitingPostFoldBaseline) {
             if (ctx.session.stats.lastInputTokensSource === "usage" && ctx.session.stats.lastInputTokens > 0) {
                 persistentBaseline = {
@@ -676,6 +689,7 @@ export async function* runCompressLoop(
                     localInputEstimate: ctx.session.stats.localInputEstimate,
                     contextEstimateTokens: ctx.session.stats.contextEstimateTokens,
                     contextEstimateCalibrated: ctx.session.stats.contextEstimateCalibrated,
+                    creditAtBaseline: ctx.session.stats.compressCreditTokens ?? 0,
                 };
                 awaitingPostFoldBaseline = false;
             }
@@ -1006,7 +1020,7 @@ export async function* runCompressLoop(
                     usage.outputTokens !== undefined ||
                     usage.cachedTokens !== undefined
                 ) {
-                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch));
+                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, round > 1 && deferredFoldForNextTurn));
                 }
             };
 
@@ -1478,7 +1492,7 @@ export async function* runCompressLoop(
                 usage.outputTokens !== undefined ||
                 usage.cachedTokens !== undefined
             ) {
-                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch));
+                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, round > 1 && deferredFoldForNextTurn));
             } else if (!signal?.aborted) {
                 diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
                 releaseNudgeHold(ctx.session);
@@ -1534,13 +1548,34 @@ export async function* runCompressLoop(
                         rawArgs = call.arguments;
                         parsedArgs = {};
                     }
-                    const result = await withSessionLock(ctx.session, async () => {
-                        const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
-                        const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, turnDeliveredRetrieveKeys);
-                        const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
-                        if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
-                        return r;
-                    });
+                    const isRetrieveCall = ccrEnabled(ctx.session) && call.name === retrieveToolName(ctx.session);
+                    const loopContextLimit = ctx.config.modelContextLimit ?? 0;
+                    const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
+                    let result: ProxyToolResult;
+                    if (
+                        isRetrieveCall &&
+                        round >= 2 &&
+                        turnRetrieveHits >= 2 &&
+                        loopContextLimit > 0 &&
+                        currentLoopTokens >= loopContextLimit * 0.90
+                    ) {
+                        ctx.log(`[acp-loop] round ${round}: blocked ${call.name} under high context pressure (${currentLoopTokens}/${loopContextLimit} tok, ${turnRetrieveHits} retrieve(s) / ~${turnRetrievedInlineTokens} tok already inline this turn)`);
+                        result = toolFail(
+                            `[${call.name} PAUSED: context is at ${Math.round((currentLoopTokens / loopContextLimit) * 100)}% (${currentLoopTokens}/${loopContextLimit} tok) after ${turnRetrieveHits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
+                        );
+                    } else {
+                        result = await withSessionLock(ctx.session, async () => {
+                            const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
+                            const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, turnDeliveredRetrieveKeys);
+                            const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
+                            if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
+                            return r;
+                        });
+                        if (isRetrieveCall && result.outcome === "success") {
+                            turnRetrieveHits += 1;
+                            turnRetrievedInlineTokens += Math.ceil(result.text.length / 4);
+                        }
+                    }
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
@@ -1926,26 +1961,48 @@ export async function* runCompressLoop(
                 const roundCommittedFold = proxyResults.some(
                     (pr) => pr.name === "compress" && compressResultCommitted(pr.result),
                 );
+                const roundCommittedAbsorb = proxyResults.some(
+                    (pr) => pr.name === absorbName && !proxyToolResultFailed(pr.result),
+                );
+                const roundHasDecompress = proxyResults.some((pr) => pr.name === "decompress");
+                const preFoldTokens = Math.max(round1ReportedInputTokens, persistentBaseline?.lastInputTokens ?? 0);
+                const foldWindowLimit = ctx.config.modelContextLimit ?? 0;
+                const deferFoldRefresh =
+                    willReRequest &&
+                    roundCommittedFold &&
+                    ctx.deferInLoopFoldRefresh === true &&
+                    round === 1 &&
+                    !roundCommittedAbsorb &&
+                    !roundHasDecompress &&
+                    foldWindowLimit > 0 &&
+                    preFoldTokens > 0 &&
+                    preFoldTokens + 32_000 < foldWindowLimit &&
+                    preFoldTokens < foldWindowLimit * 0.92;
                 if (roundCommittedFold) {
-                    if (willReRequest) {
+                    if (willReRequest && !deferFoldRefresh) {
                         inLoopFoldMaterialized = true;
                         deferredFoldForNextTurn = false;
                     } else {
                         deferredFoldForNextTurn = true;
                     }
                 }
-                if (
+                if (deferFoldRefresh) {
+                    ctx.log(`[acp-loop] round ${round}: deferring fold materialization to next turn (preFold≈${preFoldTokens}/${foldWindowLimit}, preserving warm prefix cache)`);
+                } else if (
                     willReRequest &&
                     ctx.refreshFolded &&
-                    (roundCommittedFold ||
-                        proxyResults.some((pr) => pr.name === absorbName && !proxyToolResultFailed(pr.result)))
+                    (roundCommittedFold || roundCommittedAbsorb)
                 ) {
-                    const foldCommitted = roundCommittedFold;
+                    const foldCommitted = roundCommittedFold || deferredFoldForNextTurn;
                     try {
                         const refreshed = await ctx.refreshFolded(coreMessages, { foldCommitted });
                         if (refreshed.length > 0) {
                             replaceMessages(coreMessages, refreshed);
                             awaitingPostFoldBaseline = true;
+                            if (foldCommitted) {
+                                inLoopFoldMaterialized = true;
+                                deferredFoldForNextTurn = false;
+                            }
                             // The fold has now materialized in a request the
                             // model actually sees — the next usage report is
                             // post-fold reality; keeping the credit would net
@@ -2285,25 +2342,33 @@ export async function* runCompressLoop(
             persistentBaseline !== undefined &&
             !awaitingPostFoldBaseline &&
             (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch &&
-            ctx.session.stats.lastInputTokensSource === "usage" &&
-            ctx.session.stats.lastInputTokens > persistentBaseline.lastInputTokens
+            ctx.session.stats.lastInputTokensSource === "usage"
         ) {
-            const inflated = ctx.session.stats.lastInputTokens;
-            ctx.session.stats.lastInputTokens = persistentBaseline.lastInputTokens;
-            ctx.session.stats.lastUsageGradeTokens = persistentBaseline.lastUsageGradeTokens;
-            ctx.session.stats.lastUsagePayloadUpper = persistentBaseline.lastUsagePayloadUpper;
-            ctx.session.stats.contextTokens = persistentBaseline.contextTokens;
-            ctx.session.stats.contextTokensSource = "usage";
-            ctx.session.stats.localInputEstimate = persistentBaseline.localInputEstimate;
-            ctx.session.stats.contextEstimateTokens = persistentBaseline.contextEstimateTokens;
-            ctx.session.stats.contextEstimateCalibrated = persistentBaseline.contextEstimateCalibrated;
-            markDirty(ctx.session);
-            const delta = inflated - persistentBaseline.lastInputTokens;
-            const msg = `[acp-loop] restored persistent baseline after ${ephemeralNonFoldRounds} ephemeral proxy round(s): ${inflated} -> ${persistentBaseline.lastInputTokens} tok`;
-            if (delta >= 10_000) {
-                ctx.log(msg);
-            } else {
-                loggerLog("debug", `[${ctx.session.id}] ${msg}`);
+            const deltaCredit = deferredFoldForNextTurn
+                ? Math.max(0, (ctx.session.stats.compressCreditTokens ?? 0) - persistentBaseline.creditAtBaseline)
+                : 0;
+            const targetLastInput = Math.max(0, persistentBaseline.lastInputTokens - deltaCredit);
+            if (ctx.session.stats.lastInputTokens > targetLastInput) {
+                const inflated = ctx.session.stats.lastInputTokens;
+                ctx.session.stats.lastInputTokens = targetLastInput;
+                ctx.session.stats.lastUsageGradeTokens =
+                    persistentBaseline.lastUsageGradeTokens !== undefined
+                        ? Math.max(0, persistentBaseline.lastUsageGradeTokens - deltaCredit)
+                        : undefined;
+                ctx.session.stats.lastUsagePayloadUpper = persistentBaseline.lastUsagePayloadUpper;
+                ctx.session.stats.contextTokens = Math.max(0, persistentBaseline.contextTokens - deltaCredit);
+                ctx.session.stats.contextTokensSource = "usage";
+                ctx.session.stats.localInputEstimate = persistentBaseline.localInputEstimate;
+                ctx.session.stats.contextEstimateTokens = persistentBaseline.contextEstimateTokens;
+                ctx.session.stats.contextEstimateCalibrated = persistentBaseline.contextEstimateCalibrated;
+                markDirty(ctx.session);
+                const delta = inflated - targetLastInput;
+                const msg = `[acp-loop] restored persistent baseline after ${ephemeralNonFoldRounds} ephemeral proxy round(s): ${inflated} -> ${targetLastInput} tok`;
+                if (delta >= 10_000) {
+                    ctx.log(msg);
+                } else {
+                    loggerLog("debug", `[${ctx.session.id}] ${msg}`);
+                }
             }
         }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.

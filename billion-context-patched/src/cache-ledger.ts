@@ -1571,7 +1571,7 @@ function observeTtlOutcome(led: CacheLedger): void {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
     } else if (
         gapMs >= 60_000 &&
-        (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append")))
+        (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
     ) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "cold", ts: line.at });
     }
@@ -1613,7 +1613,7 @@ export function getCacheLedger(session: Session): CacheLedger {
     return led;
 }
 
-type UsageSample = { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string };
+type UsageSample = { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string; deferFoldClaim?: boolean };
 type UsageForkRow = { at: number; S: number; sigma: number; X?: number; V?: number; Vp?: number; bid: string };
 
 function pushFold(led: CacheLedger, f: Omit<LedgerFold, "seq" | "T" | "hPct" | "requestsAfter" | "k">, closeFrom: number): void {
@@ -1877,7 +1877,7 @@ function googleUpstreamConfirmedCaching(led: CacheLedger, upstream: string | und
 
 export function recordCacheSample(
     session: Session,
-    s: { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string },
+    s: UsageSample,
 ): void {
     const led = getCacheLedger(session);
     detectNewFolds(session, led);
@@ -1914,9 +1914,11 @@ export function recordCacheSample(
     // this shape, 25–66s after a degenerate head fold).
     const warmLine =
         known && s.input > 0 && (effCached / s.input) * 100 >= FOLD_CLAIM_WARM_HIT_PCT;
-    const pendRefs = led.folds.filter(
-        (f) => f.at <= s.at && !f.retired && ((f.claims ?? 0) === 0 || !warmLine),
-    );
+    const pendRefs = s.deferFoldClaim === true
+        ? []
+        : led.folds.filter(
+            (f) => f.at <= s.at && !f.retired && ((f.claims ?? 0) === 0 || !warmLine),
+        );
     const pending: FoldEvent[] = pendRefs.map((f) => ({
         at: f.at,
         tokensCompressed: f.S,
@@ -1998,7 +2000,7 @@ export function recordCacheSample(
     // A warm line retires EVERY open window — claimed or not this sample
     // (#1847 discipline): it proves the provider re-cached, so a later cold
     // blip is a new, unrelated event and must not be swallowed by the fold.
-    if (known && warmLine) {
+    if (known && warmLine && s.deferFoldClaim !== true) {
         for (const f of led.folds) {
             if (f.at <= s.at && !f.retired) {
                 f.retired = true;
@@ -2063,6 +2065,7 @@ export function recordCacheSample(
     const lostLogged = (session.metadata[LOST_LOGGED_KEY] as Record<string, true> | undefined) ?? {};
     let lostDirty = false;
     for (const f of led.folds) {
+        if (s.deferFoldClaim === true && !f.retired && (f.claims ?? 0) === 0) continue;
         if (f.at <= s.at) {
             const cov = f.bid !== undefined ? covAll?.[f.bid] : undefined;
             let frac = 1;
@@ -2134,11 +2137,13 @@ export function recordCacheSample(
             : contWithin(led.invUp) ? "upstream"
             : null;
     const deltaInput = prevLine ? s.input - prevLine.input : 0;
+    const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
     const smallDeltaTailReprocess =
         known &&
         !noBaseline &&
         prevLine !== undefined &&
         isGemini4Model(model) &&
+        gapSincePrevMs < 300_000 &&
         deltaInput > 0 &&
         deltaInput < 2050 &&
         dec.missed > 0 &&
@@ -2517,7 +2522,7 @@ export function noteOutboundContextEstimates(
 
 export function settleUsageReport(
     session: Session,
-    s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number },
+    s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number; deferFoldClaim?: boolean },
     localTextEstimate?: number,
 ): void {
     // #793: a zero-total sample carries no information (gateway placeholder or
@@ -2682,7 +2687,7 @@ export function settleUsageReport(
     // prepare-responses, so on a non-responses settle it would leak the last
     // responses request's label into an inert-but-misleading line field.
     const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
-    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined };
+    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
     recordCacheSample(session, usageSample);
     const capture = captures.getStore();
     const sample = led.lines[led.lines.length - 1];

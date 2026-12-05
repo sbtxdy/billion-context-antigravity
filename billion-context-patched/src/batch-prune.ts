@@ -53,6 +53,10 @@ export interface BatchPruneConfig {
     snipKeepRecentMessages: number;
     /** Minimum tokens for a tool result to be archived during emergency snip (default 250). */
     snipMinToolTokens: number;
+    /** Opt-in: below hardCliffRatio, defer emergency-snip for 1 turn when a compress
+     *  nudge is actively being delivered so the model can compress semantically first
+     *  instead of triggering back-to-back snip + compress cache rebuilds. */
+    snipYieldToCompress?: boolean;
 }
 
 const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
@@ -75,6 +79,7 @@ const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
     snipTargetRatio: 0.72,
     snipKeepRecentMessages: 6,
     snipMinToolTokens: 250,
+    snipYieldToCompress: false,
 });
 
 const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
@@ -135,6 +140,7 @@ type BatchCommitGateReason =
     | "fold-piggyback"
     | "idle-cold-cache"
     | "emergency-snip"
+    | "awaiting-compress"
     | "cooldown"
     | "below-min-savings"
     | "cadoc-unprofitable"
@@ -228,6 +234,13 @@ interface ApplyBatchPruneOptions {
      *  prefix-floor gates (defaults to 0.92; hosts set min(0.92, truncate.threshold)
      *  so lossless CCR archiving rescues high-water turns before lossy truncation). */
     hardCliffRatio?: number;
+    /** True when the host is delivering a compress nudge on this turn; honored
+     *  when `config.snipYieldToCompress` is enabled and usage is below hardCliff. */
+    deferSnipForPendingCompress?: boolean;
+    /** Optional set of raw message IDs present on this full-history turn. Used
+     *  to garbage-collect committed stubs for permanently disappeared messages
+     *  so `metadata.batchPrune.committed` stays bounded. */
+    liveRawIds?: ReadonlySet<string>;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
 }
@@ -277,7 +290,7 @@ const BYTE_OFFSET_KEYS = ["byteOffset", "ByteOffset", "byte_offset"] as const;
 
 const DEDUP_READ_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
-const MAX_COMMITTED_ENTRIES = 4000;
+const MAX_COMMITTED_ENTRIES = 500;
 
 // Tightened fallback error patterns for edit/file-mutation tools whose failure
 // messages do not start with standard "Error:" prefixes (only scanned on
@@ -377,6 +390,10 @@ function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneCon
             0,
             DEFAULT_BATCH_PRUNE_CONFIG.snipMinToolTokens,
         ),
+        snipYieldToCompress:
+            typeof raw.snipYieldToCompress === "boolean"
+                ? raw.snipYieldToCompress
+                : DEFAULT_BATCH_PRUNE_CONFIG.snipYieldToCompress,
     };
 }
 
@@ -2285,7 +2302,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 let allowSnip = true;
                 let snipBlockReason: BatchCommitGateReason | null = null;
                 if (!hardCliff && !freeRewrite) {
-                    if (turnsSinceLastSnip < cfg.minCooldownTurns && plannedSnipSavings < cooldownBreakSavings) {
+                    if (cfg.snipYieldToCompress === true && opts.deferSnipForPendingCompress === true) {
+                        allowSnip = false;
+                        snipBlockReason = "awaiting-compress";
+                    } else if (turnsSinceLastSnip < cfg.minCooldownTurns && plannedSnipSavings < cooldownBreakSavings) {
                         allowSnip = false;
                         snipBlockReason = "cooldown";
                     } else if (prefixMinFloor > 0 && plannedSnipSavings < prefixMinFloor) {
@@ -2316,7 +2336,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         }
     }
 
-    if (committedNow > 0) {
+    if (opts.liveRawIds && opts.liveRawIds.size >= 8) {
+        for (const [id, entry] of Object.entries(nextCommitted)) {
+            if (!opts.liveRawIds.has(id) && nextTurn - entry.committedAtTurn >= 4) {
+                delete nextCommitted[id];
+            }
+        }
+    }
+    if (committedNow > 0 || Object.keys(nextCommitted).length > MAX_COMMITTED_ENTRIES) {
         boundCommittedEntries(nextCommitted);
     }
 

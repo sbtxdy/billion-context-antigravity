@@ -20,6 +20,15 @@ export const MARKER_INTEGRITY_NOTE =
 export const MARKER_SILENCE_CLAUSE =
     " Execute these calls silently: no announcement or preamble before the call, and no completion summary, status line, or marker-style line after it — when the tool returns, continue the task directly as if the call had not happened.]";
 
+// Compact marker-integrity anchor for nudges when the standing system prompt
+// already carries the full MARKER_INTEGRITY_NOTE verbatim. Retains the
+// "[ACP marker integrity:" prefix and is matched by isNudgeEchoText below.
+export const COMPACT_MARKER_INTEGRITY_NOTE =
+    "\n\n[ACP marker integrity: follow the marker-integrity rule in the system prompt — never emit proxy confirmation markers yourself.]";
+
+export const COMPACT_MARKER_INTEGRITY_SILENT_NOTE =
+    "\n\n[ACP marker integrity: follow the marker-integrity rule in the system prompt — run compress/decompress/search_context/acp_status silently and never emit proxy confirmation markers yourself.]";
+
 // Whole-message nudge echo (#2811 leak matrix, nudge_echo class). A rendered
 // nudge always ENDS with the integrity note (optionally followed by the
 // silence clause), regardless of which pack overrode the nudge's opening
@@ -33,5 +42,10 @@ export const MARKER_SILENCE_CLAUSE =
 export function isNudgeEchoText(text: string): boolean {
     const t = text.trim();
     if (t.length === 0) return false;
-    return t.endsWith(MARKER_INTEGRITY_NOTE) || t.endsWith(MARKER_SILENCE_CLAUSE);
+    return (
+        t.endsWith(MARKER_INTEGRITY_NOTE) ||
+        t.endsWith(MARKER_SILENCE_CLAUSE) ||
+        t.endsWith(COMPACT_MARKER_INTEGRITY_NOTE) ||
+        t.endsWith(COMPACT_MARKER_INTEGRITY_SILENT_NOTE)
+    );
 }

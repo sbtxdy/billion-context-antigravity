@@ -811,8 +811,14 @@ async function handleRequest(
                 //  neutral turns, so the append-only comparison would
                 //  misjudge a version migration as a shrink.
                 if (!tracked || tracked.hv !== 2 || fp.depth >= tracked.depth) {
-                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, fp.itemHashes, true, undefined, undefined, fp.normTailHash, fp.tailFrags);
-                    scheduleAffinityPersist();
+                    const chainChanged =
+                        !tracked ||
+                        tracked.hv !== 2 ||
+                        fp.depth !== tracked.depth ||
+                        fp.tailHash !== tracked.tailHash ||
+                        fp.normTailHash !== tracked.normTailHash;
+                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, fp.itemHashes, true, undefined, undefined, fp.normTailHash);
+                    if (chainChanged) scheduleAffinityPersist();
                 }
             }
         }

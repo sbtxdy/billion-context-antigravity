@@ -20,6 +20,7 @@ const MAX_CALIBRATED_TTL_MS = 3_600_000;
 const MIN_WARM_GAP_MS = 30_000;
 const MIN_COLD_GAP_MS = 60_000;
 const MAX_SAMPLES_PER_KEY = 64;
+const MAX_SAMPLES_PER_OUTCOME = 32;
 const MAX_KEYS = 32;
 
 interface TtlSample {
@@ -69,6 +70,24 @@ function clampMs(v: number, lo: number, hi: number): number {
     return Math.min(hi, Math.max(lo, v));
 }
 
+/** Keep separate FIFO quotas for warm and cold outcomes so high-frequency warm
+ *  hits never evict rare cold-miss upper-bound samples out of the bucket. */
+function capBalancedSamples(samples: readonly TtlSample[]): TtlSample[] {
+    const warm: TtlSample[] = [];
+    const cold: TtlSample[] = [];
+    for (const s of samples) {
+        if (s.outcome === "warm") warm.push(s);
+        else cold.push(s);
+    }
+    warm.sort((a, b) => a.ts - b.ts);
+    cold.sort((a, b) => a.ts - b.ts);
+    const keptWarm = warm.length > MAX_SAMPLES_PER_OUTCOME ? warm.slice(-MAX_SAMPLES_PER_OUTCOME) : warm;
+    const keptCold = cold.length > MAX_SAMPLES_PER_OUTCOME ? cold.slice(-MAX_SAMPLES_PER_OUTCOME) : cold;
+    const merged = [...keptWarm, ...keptCold];
+    merged.sort((a, b) => a.ts - b.ts);
+    return merged.length > MAX_SAMPLES_PER_KEY ? merged.slice(-MAX_SAMPLES_PER_KEY) : merged;
+}
+
 function parseBuckets(raw: unknown): Map<string, TtlSample[]> {
     const out = new Map<string, TtlSample[]>();
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
@@ -90,7 +109,7 @@ function parseBuckets(raw: unknown): Map<string, TtlSample[]> {
         }
         if (cleaned.length > 0) {
             cleaned.sort((a, b) => a.ts - b.ts);
-            out.set(k, cleaned.slice(-MAX_SAMPLES_PER_KEY));
+            out.set(k, capBalancedSamples(cleaned));
         }
     }
     return out;
@@ -108,7 +127,7 @@ function mergeSampleLists(a: readonly TtlSample[], b: readonly TtlSample[]): Ttl
         }
     }
     combined.sort((x, y) => x.ts - y.ts);
-    return combined.length > MAX_SAMPLES_PER_KEY ? combined.slice(-MAX_SAMPLES_PER_KEY) : combined;
+    return capBalancedSamples(combined);
 }
 
 function enforceBucketCap(map: Map<string, TtlSample[]>): void {
@@ -173,10 +192,8 @@ export function recordTtlObservation(input: {
     const existing = buckets.get(key) ?? [];
     if (buckets.has(key)) buckets.delete(key);
     existing.push({ gapMs, outcome: input.outcome, ts });
-    if (existing.length > MAX_SAMPLES_PER_KEY) {
-        existing.splice(0, existing.length - MAX_SAMPLES_PER_KEY);
-    }
-    buckets.set(key, existing);
+    const bounded = capBalancedSamples(existing);
+    buckets.set(key, bounded);
     enforceBucketCap(buckets);
     schedulePersist();
     return true;

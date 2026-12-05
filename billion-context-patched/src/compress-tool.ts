@@ -659,7 +659,12 @@ export function withFirstSightDrain(text: string, reason: string | undefined, ex
 // chain carriers and panel wrappers. Kept exported here for compatibility
 // with existing importers.
 export { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "./marker/anchors.js";
-import { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "./marker/anchors.js";
+import {
+    COMPACT_MARKER_INTEGRITY_NOTE,
+    COMPACT_MARKER_INTEGRITY_SILENT_NOTE,
+    MARKER_INTEGRITY_NOTE,
+    MARKER_SILENCE_CLAUSE,
+} from "./marker/anchors.js";
 
 /** Append the marker-integrity rule to a nudge or system-prompt text.
  *  The anti-forgery segment is unconditional (unlike withStagedCompressGuidance):
@@ -667,8 +672,12 @@ import { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "./marker/anchors.j
  *  history. The #862 silence clause rides along only while markers are
  *  visible (#913): with compress.visibilityMarkers=false the client never
  *  sees a marker, so there is nothing to imitate or narrate around, and the
- *  clause is dropped. */
-export function withMarkerIntegrityNote(text: string, visibilityMarkers = true): string {
+ *  clause is dropped. When `compact` is true (standing system prompt already
+ *  carries the full rule), appends the one-line anchor form instead. */
+export function withMarkerIntegrityNote(text: string, visibilityMarkers = true, compact = false): string {
+    if (compact) {
+        return text + (visibilityMarkers ? COMPACT_MARKER_INTEGRITY_SILENT_NOTE : COMPACT_MARKER_INTEGRITY_NOTE);
+    }
     return text + MARKER_INTEGRITY_NOTE + (visibilityMarkers ? MARKER_SILENCE_CLAUSE : "");
 }
 

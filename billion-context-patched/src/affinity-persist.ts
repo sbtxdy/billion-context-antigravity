@@ -70,6 +70,9 @@ let pendingSince: number | null = null;
  *  our own single-instance same-depth refresh apart from a true cross-instance
  *  fork (#1724). */
 const lastKnownDiskBySession = new Map<string, { depth: number; tailHash: string }>();
+/** Session IDs explicitly pruned by local GC since the last snapshot write so
+ *  mergeWithDisk does not resurrect them from the previous durable row. */
+const forgottenSessions = new Set<string>();
 
 function recordKnownDiskEntries(entries: readonly AffinitySnapshotEntry[]): void {
     lastKnownDiskBySession.clear();
@@ -110,9 +113,13 @@ function mergeWithDisk(
     mine: AffinitySnapshotEntry[],
     disk: AffinitySnapshotEntry[],
     knownDisk?: ReadonlyMap<string, { depth: number; tailHash: string }>,
+    forgotten?: ReadonlySet<string>,
 ): { entries: AffinitySnapshotEntry[]; forks: number } {
     const byId = new Map<string, AffinitySnapshotEntry>();
-    for (const e of disk) byId.set(e.sessionId, e);
+    for (const e of disk) {
+        if (forgotten?.has(e.sessionId)) continue;
+        byId.set(e.sessionId, e);
+    }
     let forks = 0;
     for (const m of mine) {
         const d = byId.get(m.sessionId);
@@ -135,9 +142,16 @@ function mergeWithDisk(
  *  chain that churns through the LRU cap over a process's lifetime. Mirror
  *  the store's semantics on the write path (#1724 permanence: chains never
  *  expire with time — only the LRU cap applies, most-recently-seen first). */
+function stripDeadFields(entry: AffinitySnapshotEntry): AffinitySnapshotEntry {
+    if (!entry.identified || !entry.tailFrags) return entry;
+    const { tailFrags: _dropped, ...rest } = entry;
+    return rest;
+}
+
 function normalizeForWrite(entries: AffinitySnapshotEntry[]): AffinitySnapshotEntry[] {
-    if (entries.length <= MAX_TRACKED_SESSIONS) return entries;
-    return [...entries].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, MAX_TRACKED_SESSIONS);
+    const cleaned = entries.map(stripDeadFields);
+    if (cleaned.length <= MAX_TRACKED_SESSIONS) return cleaned;
+    return [...cleaned].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, MAX_TRACKED_SESSIONS);
 }
 
 function writeSnapshotLegacy(): void {
@@ -146,8 +160,10 @@ function writeSnapshotLegacy(): void {
     try {
         const file = affinityFile();
         const mine = prefixAffinity.exportSnapshot();
+        const snapshotForgotten = new Set(forgottenSessions);
+        for (const m of mine) snapshotForgotten.delete(m.sessionId);
         const disk = readDiskEntries();
-        const merged = disk === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, disk, lastKnownDiskBySession);
+        const merged = disk === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, disk, lastKnownDiskBySession, snapshotForgotten);
         const entries = normalizeForWrite(merged.entries);
         const snapshot = { version: 1, entries };
         const tmp = `${file}.tmp`;
@@ -162,6 +178,10 @@ function writeSnapshotLegacy(): void {
             fs.closeSync(fd);
         }
         fs.renameSync(tmp, file);
+        for (const id of snapshotForgotten) forgottenSessions.delete(id);
+        for (const m of mine) {
+            if (prefixAffinity.peekChain(m.sessionId) !== undefined) forgottenSessions.delete(m.sessionId);
+        }
         recordKnownDiskEntries(entries);
         if (disk !== null) {
             const mineIds = new Set(mine.map((e) => e.sessionId));
@@ -192,9 +212,15 @@ function persistUnifiedNow(): Promise<void> {
         // untouched and let the outer handler select the legacy fallback.
         const live = parseStoreDoc(await store.getKvAsync(AFF_NS, AFF_KEY));
         const mine = prefixAffinity.exportSnapshot();
-        const merged = live === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, live, lastKnownDiskBySession);
+        const snapshotForgotten = new Set(forgottenSessions);
+        for (const m of mine) snapshotForgotten.delete(m.sessionId);
+        const merged = live === null ? { entries: mine, forks: 0 } : mergeWithDisk(mine, live, lastKnownDiskBySession, snapshotForgotten);
         const entries = normalizeForWrite(merged.entries);
         await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries });
+        for (const id of snapshotForgotten) forgottenSessions.delete(id);
+        for (const m of mine) {
+            if (prefixAffinity.peekChain(m.sessionId) !== undefined) forgottenSessions.delete(m.sessionId);
+        }
         recordKnownDiskEntries(entries);
         if (merged.forks > 0) {
             log("info", `[prefix-affinity] unified write resolved ${merged.forks} same-depth fork(s) across instances (#1724)`);
@@ -234,7 +260,8 @@ export async function hydrateAffinityUnified(): Promise<void> {
         // multi-MB) chain table into kv_store — the legacy file stays a
         // read-only hydration source; eg persistence is memory-only below.
         const kvIds = new Set(kvEntries.map((e) => e.sessionId));
-        if (!hadRow || fileEntries.some((e) => !kvIds.has(e.sessionId))) {
+        const hasDeadTailFrags = kvEntries.some((e) => e.identified === true && Array.isArray(e.tailFrags) && e.tailFrags.length > 0);
+        if (!hadRow || hasDeadTailFrags || fileEntries.some((e) => !kvIds.has(e.sessionId))) {
             const written = normalizeForWrite(merged.entries);
             await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries: written });
             recordKnownDiskEntries(written);
@@ -256,8 +283,29 @@ export function _resetAffinityPersistForTest(): void {
     writing = false;
     pendingSince = null;
     lastKnownDiskBySession.clear();
+    forgottenSessions.clear();
     if (timer) clearTimeout(timer);
     timer = null;
+}
+
+/** Drop GC-purged session IDs from in-memory and persisted prefix-affinity
+ *  snapshots so dead sessions do not linger as orphans in kv_store. */
+export function forgetAffinitySessions(sessionIds: Iterable<string>): number {
+    const ids: string[] = [];
+    for (const id of sessionIds) {
+        if (typeof id === "string" && id.length > 0) ids.push(id);
+    }
+    if (ids.length === 0) return 0;
+    const removed = prefixAffinity.forgetSessions(ids);
+    let touchedDisk = false;
+    for (const id of ids) {
+        forgottenSessions.add(id);
+        if (lastKnownDiskBySession.delete(id)) touchedDisk = true;
+    }
+    if (removed > 0 || touchedDisk) {
+        scheduleAffinityPersist();
+    }
+    return removed;
 }
 
 /** Debounced snapshot write — call after every affinity mutation. The

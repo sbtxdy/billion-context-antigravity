@@ -62,7 +62,8 @@
       "snipTriggerRatio": 0.88,
       "snipTargetRatio": 0.74,
       "snipKeepRecentMessages": 14,
-      "snipMinToolTokens": 250
+      "snipMinToolTokens": 250,
+      "snipYieldToCompress": true
     }
   },
   "guardrails": {
@@ -87,6 +88,7 @@
         "nudgeGrowthTokens": 180000,
         "tierNudgeTokens": { "t1": 240000 },
         "priceProfile": { "w": 1, "r": 0.05, "q": 5 },
+        "deferInLoopFoldRefresh": true,
         "batchPrune": {
           "idleColdMinutes": 0,
           "snipTriggerRatio": 0.88,

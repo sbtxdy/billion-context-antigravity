@@ -1929,7 +1929,7 @@ async function forwardCaptured(
         config,
         messages: prepared.originalMessages,
         session: prepared.session,
-        log: (msg: string) => log("info", `[${prepared.session.id}] ${msg}`),
+        log: (msg: string) => log(msg.startsWith("[warn:") ? "warn" : "info", `[${prepared.session.id}] ${msg}`),
         debug: opts.debug,
         lastNudge: prepared.nudge,
         absorbViewMode,
@@ -1963,12 +1963,13 @@ async function forwardCaptured(
                 ? buildAbsorbSystemPrompt(absorbToolName(loopConfig))
                 : "";
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
-            const visibilityMarkers = resolveCompress(
+            const resolvedLoopCompress = resolveCompress(
                 opts.routes,
                 loopBillingUpstream,
                 prepared.google?.model ?? (parsedReq as { model?: string }).model ?? prepared.model,
                 opts.compress,
-            ).visibilityMarkers ?? true;
+            );
+            const visibilityMarkers = resolvedLoopCompress.visibilityMarkers ?? true;
             const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
             const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true));
             const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "");
@@ -2203,6 +2204,7 @@ async function forwardCaptured(
                 textProtocol: false,
                 debug: opts.debug,
                 refreshFolded,
+                ...(resolvedLoopCompress.deferInLoopFoldRefresh === true ? { deferInLoopFoldRefresh: true } : {}),
                 sanctionedRewriteIds,
                 onTurnCleanComplete,
                 onTurnTruncatedComplete: () => {

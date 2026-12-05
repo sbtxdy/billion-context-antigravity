@@ -125,6 +125,7 @@ export function mergeCompress(
         anchoredSummary: pick("anchoredSummary"),
         selfCompactRubric: pick("selfCompactRubric"),
         compactPrompt: pick("compactPrompt"),
+        deferInLoopFoldRefresh: pick("deferInLoopFoldRefresh"),
         ingestClean: ingestCleanLevels.length > 0 ? Object.assign({}, ...ingestCleanLevels) : undefined,
         batchPrune: batchPruneLevels.length > 0 ? Object.assign({}, ...batchPruneLevels) : undefined,
         compressAudit: compressAuditLevels.length > 0 ? Object.assign({}, ...compressAuditLevels) : undefined,

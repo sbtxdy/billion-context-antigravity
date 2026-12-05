@@ -814,6 +814,8 @@ export type CompressSettings = {
     selfCompactRubric?: boolean;
     /** Opt-in compact standing system prompt & concise proxy-accurate tool schemas (saves ~60% fixed standing token tax without mid-session cache breaks). */
     compactPrompt?: boolean;
+    /** Opt-in: on a single-round in-loop compress with safe window headroom, keep the warm pre-fold prefix on Round 2 and materialize the fold once on the next client turn (eliminates Google implicit-cache double cold writes). */
+    deferInLoopFoldRefresh?: boolean;
     /** Live-zone deterministic tool-output cleaning with prefix-cache-safe replay freeze. */
     ingestClean?: Partial<IngestCleanConfig>;
     /** Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs, recoverable old images) gated by fold piggyback or CADOC breakeven. */
@@ -2426,7 +2428,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "maxSummaryLength", "minSummaryLength",
     // #7666: degenerate-terminal retry budget + nudge wording.
     "degenerateRetry",
-    "anchoredSummary", "selfCompactRubric", "compactPrompt", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
+    "anchoredSummary", "selfCompactRubric", "compactPrompt", "deferInLoopFoldRefresh", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
 ]);
 
 // Deduped per unique key set per process (same pattern as
@@ -3255,6 +3257,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (typeof obj.compactPrompt !== "boolean") ok = false;
         else out.compactPrompt = obj.compactPrompt;
     }
+    if ("deferInLoopFoldRefresh" in obj && obj.deferInLoopFoldRefresh !== undefined) {
+        if (typeof obj.deferInLoopFoldRefresh !== "boolean") ok = false;
+        else out.deferInLoopFoldRefresh = obj.deferInLoopFoldRefresh;
+    }
     if ("summaryModel" in obj && obj.summaryModel !== undefined) {
         if (typeof obj.summaryModel !== "string" || obj.summaryModel.trim().length === 0) ok = false;
         else out.summaryModel = obj.summaryModel.trim();
@@ -3295,7 +3301,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const bpo = bp as Record<string, unknown>;
             const cleaned: Partial<BatchPruneConfig> = {};
-            const boolKeys = new Set(["enabled", "dedupReads", "purgeErrorInputs", "shedOldMedia", "snipEnabled"]);
+            const boolKeys = new Set(["enabled", "dedupReads", "purgeErrorInputs", "shedOldMedia", "snipEnabled", "snipYieldToCompress"]);
             const intKeys = new Set([
                 "preserveRecentMessages",
                 "errorMinAgeTurns",

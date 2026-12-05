@@ -948,7 +948,11 @@ export class PrefixAffinityResolver {
         tracked.delete(sessionId);
         const storedSketches = !identified && sketches && sketches.length > 0 ? sketches.slice(0, SKETCH_MAX_DEPTH) : undefined;
         const storedUsers = storedSketches !== undefined && userFlags && userFlags.length > 0 ? userFlags.slice(-MAX_STORED_ITEMS) : undefined;
-        tracked.set(sessionId, { sessionId, hv: 2, depth, tailHash, itemHashes, lastSeen: Date.now(), identified, sketches: storedSketches, userFlags: storedUsers, ...(normTailHash ? { normTailHash } : {}), ...(tailFrags && tailFrags.length > 0 ? { tailFrags: tailFrags.slice(0, MAX_TURN_FRAGS) } : {}) });
+        // tailFrags is only consulted on anonymous hv2 entries (append-continuation
+        // rung skips entry.identified); omitting it on identified sessions avoids
+        // persisting ~1 MB of dead per-turn fragment hashes in prefix-affinity/v1.
+        const storedTailFrags = !identified && tailFrags && tailFrags.length > 0 ? tailFrags.slice(0, MAX_TURN_FRAGS) : undefined;
+        tracked.set(sessionId, { sessionId, hv: 2, depth, tailHash, itemHashes, lastSeen: Date.now(), identified, sketches: storedSketches, userFlags: storedUsers, ...(normTailHash ? { normTailHash } : {}), ...(storedTailFrags ? { tailFrags: storedTailFrags } : {}) });
         // #2265 sketch retention: bound how many chains carry sketches. A
         //  fresh note re-anchors the winner, so an eviction from the sketch
         //  window only degrades that chain to exact-hash resolution.
@@ -1191,6 +1195,14 @@ export class PrefixAffinityResolver {
         this.trackedChains.delete(sessionId);
     }
 
+    forgetSessions(sessionIds: Iterable<string>): number {
+        let removed = 0;
+        for (const id of sessionIds) {
+            if (this.trackedChains.delete(id)) removed++;
+        }
+        return removed;
+    }
+
     trackedSessionIds(): string[] {
         return [...this.trackedChains.keys()];
     }
@@ -1206,7 +1218,7 @@ export class PrefixAffinityResolver {
             lastSeen: e.lastSeen,
             identified: e.identified,
             ...(e.normTailHash ? { normTailHash: e.normTailHash } : {}),
-            ...(e.tailFrags && e.tailFrags.length > 0 ? { tailFrags: e.tailFrags } : {}),
+            ...(!e.identified && e.tailFrags && e.tailFrags.length > 0 ? { tailFrags: e.tailFrags } : {}),
             ...(e.sketches ? { sketches: e.sketches, ...(e.userFlags ? { userFlags: e.userFlags } : {}) } : {}),
         }));
     }
@@ -1265,7 +1277,7 @@ export class PrefixAffinityResolver {
             //  Whole-carrier validation like sketches/userFlags above: a
             //  filtered middle slot would shift later fragments onto the
             //  wrong source message.
-            if (hv === 2 && Array.isArray(e.tailFrags)) {
+            if (!entry.identified && hv === 2 && Array.isArray(e.tailFrags)) {
                 const frags: unknown[] = Array.from(e.tailFrags);
                 if (frags.every((f): f is string => typeof f === "string" && /^[0-9a-f]{64}$/.test(f)) &&
                     frags.length > 0) entry.tailFrags = frags.slice(0, MAX_TURN_FRAGS);

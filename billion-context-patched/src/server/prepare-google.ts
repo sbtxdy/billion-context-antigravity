@@ -814,6 +814,10 @@ export async function prepareGoogle(
                 };
             })();
             const snipCurrentTokens = snipSizing.currentTokens;
+            const liveRawIdsForPrune =
+                !isTitleGen && originalMessages.length >= 8
+                    ? new Set(originalMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0))
+                    : undefined;
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
@@ -842,6 +846,8 @@ export async function prepareGoogle(
                 currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
+                deferSnipForPendingCompress: willInjectNudge && turn.nudge?.shouldInject === true,
+                ...(liveRawIdsForPrune ? { liveRawIds: liveRawIdsForPrune } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (hasPendingFoldPrune) {
@@ -1119,7 +1125,14 @@ export async function prepareGoogle(
                         : surface?.nudgeSections;
                 const rendered = renderNudgeText(turn.nudge, prompts, effectiveNudgeSections, "google");
                 if (rendered.text) {
-                    deliverNudgeText(withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, false), visibilityMarkers));
+                    const useCompactIntegrityAnchor = laneDecisions.compressSurfaceOn && acpStandingPushed;
+                    deliverNudgeText(
+                        withMarkerIntegrityNote(
+                            withFirstSightDrain(rendered.text, turn.nudge.reason, false),
+                            visibilityMarkers,
+                            useCompactIntegrityAnchor,
+                        ),
+                    );
                 } else {
                     nudgeOutcome = "skipped";
                 }
