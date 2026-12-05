@@ -42,7 +42,7 @@
 
 ```text
 .
-├── AGENTS.md                        # 仓库工程红线与按需模块导航
+├── AGENTS.md                        # 仓库工程红线与操作坑点
 ├── bili-antigravity.json          # Antigravity 专用代理预设配置
 ├── launch-antigravity.cmd         # 终端入口：启动代理并以代理模式打开 Antigravity
 ├── launch-antigravity-silent.vbs  # 静默弹窗入口（适合放桌面快捷方式）
@@ -50,7 +50,6 @@
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
 ├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
-├── specs/                         # 模块规格文档（不变量与 Non-Goals）
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
     ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
