@@ -75,7 +75,10 @@ export function injectGoogleTool(tools: GoogleTool[] | undefined, extra?: { name
     for (const tool of tools ?? []) for (const decl of tool?.functionDeclarations ?? []) clientNames.push(decl?.name);
     const mode = ptcNoteMode(clientNames);
     const acp = withAcpNotes(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_GOOGLE : BILI_ACP_TOOLS_GOOGLE_NO_RANGE, toolPrompts) as GoogleFunctionDeclaration[], mode, packOwnsDescription(toolPrompts));
-    const wanted: { name: string }[] = extra ? [...acp, ...extra] : [...acp];
+    const extrasOut = extra && extra.length > 0
+        ? (applyAcpToolOverrides(extra as GoogleFunctionDeclaration[], toolPrompts) as { name: string }[])
+        : [];
+    const wanted: { name: string }[] = extrasOut.length > 0 ? [...acp, ...extrasOut] : [...acp];
     if (!Array.isArray(tools)) return [{ functionDeclarations: wanted as GoogleFunctionDeclaration[] }];
     const present = new Set<string>();
     for (const tool of tools) {

@@ -1840,6 +1840,27 @@ export function isGemini4Model(model: string | undefined): boolean {
  *  means the provider reported NO cache-hit tokens (unmeasurable): such samples
  *  are quarantined out of the closure totals instead of booking their whole
  *  billed prefix as an unexplained ttlRepay residual (#1536). */
+/** Google v1internal / Gemini API uses proto3 JSON serialization, which omits
+ *  `cachedContentTokenCount` whenever its value is 0 (0% cache hit — e.g. post-
+ *  compress fold, model switch, or TTL expiry). Once this session has observed
+ *  at least one positive Google cache report on the same upstream origin (proving
+ *  the upstream supports and reports implicit caching), a later `cached: null`
+ *  with `input > 0` is a real 0-cached sample, NOT an unmeasurable provider. */
+function googleUpstreamConfirmedCaching(led: CacheLedger, upstream: string | undefined): boolean {
+    const up = typeof upstream === "string" && upstream !== "" ? upstream : undefined;
+    for (let i = led.lines.length - 1; i >= 0; i--) {
+        const l = led.lines[i]!;
+        if (l.unk === 1 || l.proto !== "google" || l.cached <= 0) continue;
+        if (up !== undefined && l.up !== undefined && l.up !== up) continue;
+        return true;
+    }
+    return (
+        led.agg.cached > 0 &&
+        led.lastKnownProto === "google" &&
+        (up === undefined || led.lastKnownUp === undefined || led.lastKnownUp === up)
+    );
+}
+
 export function recordCacheSample(
     session: Session,
     s: { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string },
@@ -1853,7 +1874,16 @@ export function recordCacheSample(
     // #1536: unknown-cache samples still need a prev/cur pair so the fold chain
     // stays consistent, but decompose with cached=0 then QUARANTINE every derived
     // bucket (line missed/nc/cr/tr forced to 0 + excluded from agg below).
-    const known = s.cached !== null;
+    // Exception: on Google v1internal, proto3 JSON omits cachedContentTokenCount
+    // when it is 0; once the same Google upstream has proven cache reporting,
+    // mid-session omitted values are real 0%-hit samples so fold re-pays and
+    // switches are accounted for honestly instead of hidden in unknownSamples.
+    const promotedGoogleZero =
+        s.cached === null &&
+        s.protocol === "google" &&
+        s.input > 0 &&
+        googleUpstreamConfirmedCaching(led, s.upstream);
+    const known = s.cached !== null || promotedGoogleZero;
     const effCached: number = s.cached ?? 0;
     const eff = typeof s.effFp === "string" && s.effFp !== "" ? s.effFp : undefined;
     // Same window as buildCacheReport: a fold counts once its timestamp has
@@ -2605,8 +2635,15 @@ export function settleUsageReport(
     // provides none, so a stale pair can never be mispaired).
     session.stats.lastLocalTextEstimate = localTextEstimate;
     session.stats.lastLocalTextEstimateOrigin = localTextEstimate !== undefined ? normalizeUpstreamOrigin(s.upstream) : undefined;
-    if (s.reportedCached !== null && s.total > 0) {
-        session.stats.cachedTokens += s.reportedCached;
+    const led = getCacheLedger(session);
+    const effectiveReportedCached =
+        s.reportedCached !== null
+            ? s.reportedCached
+            : s.protocol === "google" && s.total > 0 && googleUpstreamConfirmedCaching(led, s.upstream)
+              ? 0
+              : null;
+    if (effectiveReportedCached !== null && s.total > 0) {
+        session.stats.cachedTokens += effectiveReportedCached;
         session.stats.cacheSamples += 1;
     }
     // #2131: the credential fingerprint captured at the send chokepoint rides
@@ -2630,8 +2667,7 @@ export function settleUsageReport(
     // prepare-responses, so on a non-responses settle it would leak the last
     // responses request's label into an inert-but-misleading line field.
     const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
-    const led = getCacheLedger(session);
-    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: s.reportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined };
+    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined };
     recordCacheSample(session, usageSample);
     const capture = captures.getStore();
     const sample = led.lines[led.lines.length - 1];

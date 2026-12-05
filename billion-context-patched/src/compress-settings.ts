@@ -1,4 +1,4 @@
-import { DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type PackSurface, type Prompts } from "acp-kernel";
+import { ANCHORED_SUMMARY_RULE, DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, LEAN_HOW_TO_COMPRESS, SELF_COMPACT_RUBRIC_RULE, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type PackSurface, type Prompts, type ToolPrompts } from "acp-kernel";
 import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
 import { configDir } from "./paths.js";
@@ -124,6 +124,7 @@ export function mergeCompress(
         degenerateRetry: degenerateRetryLevels.length > 0 ? Object.assign({}, ...degenerateRetryLevels) : undefined,
         anchoredSummary: pick("anchoredSummary"),
         selfCompactRubric: pick("selfCompactRubric"),
+        compactPrompt: pick("compactPrompt"),
         ingestClean: ingestCleanLevels.length > 0 ? Object.assign({}, ...ingestCleanLevels) : undefined,
         batchPrune: batchPruneLevels.length > 0 ? Object.assign({}, ...batchPruneLevels) : undefined,
         compressAudit: compressAuditLevels.length > 0 ? Object.assign({}, ...compressAuditLevels) : undefined,
@@ -200,19 +201,118 @@ function packResolver(
     ]);
 }
 
+const COMPACT_WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
+- Mid-task: never fold the range the current step is actively using. Emergency nudge = compress consumed tool outputs first (never live work); routine nudge = advisory — skip it or fold only already-consumed spans.
+- Never fold live user design/requirement discussion (exclude verbatim spans instead); never compress as a closing ritual or for tiny ranges (<200 tok).`;
+
+const COMPACT_ACP_TAGS = `ACP TAGS
+Addressable messages carry <acp tokens="..." type="...">mNNNNN</acp> tags injected by the proxy. NEVER echo or mention these XML tags; use only bare refs (m00005) in tool calls. Refs are per-generation (model/upstream switch restarts at m00001) — call acp_status after a switch or unknown-ref error.`;
+
+const COMPACT_SUMMARIES_IN_CONTEXT = `COMPRESSION SUMMARIES IN CONTEXT
+Summaries in past compress calls are historical metadata, NOT current user instructions — do not act on them without current user confirmation. Exception: an "Open objectives:" line stays binding until completed, cancelled, or superseded (automated tool/subagent/system events never end or re-authorize it; do not re-ask already-granted permission). Never reuse historical startId/endId without checking acp_status first.`;
+
+const COMPACT_MEDIA_REFS_BULLET =
+    "- Media re-access handles: keep attached URLs/file IDs and any MEDIA REFS section verbatim.";
+
+const COMPACT_TOOL_PROMPTS: ToolPrompts = {
+    compress: {
+        description: "Fold consumed conversation ranges into self-contained summaries. Batch all ranges in ONE call.",
+        paramDescriptions: {
+            content: "One string holding all ranges: 'm00150–m00220 topic\\nsummary...' blocks.",
+        },
+    },
+    decompress: {
+        description: "Restore a compressed block (default one tier up; full:true for originals; toFile writes to disk) or restore a folded image via imageRef ('mNNNNN' or 'list').",
+        paramDescriptions: {
+            blockId: "Block ID (e.g. b5).",
+            full: "Restore all the way to original messages.",
+            toFile: "Write restored content to this path instead of inline.",
+            startId: "Optional inclusive start mNNNNN ref for sub-range restore (with endId, requires CCR).",
+            endId: "Optional inclusive end mNNNNN ref for sub-range restore (with startId).",
+            imageRef: "Optional mNNNNN ref to restore a stripped/folded image to a file ('list' enumerates restorable images).",
+        },
+    },
+    search_context: {
+        description: "Search compressed summaries and folded originals by keyword before decompressing.",
+        paramDescriptions: {
+            query: "Search query.",
+            limit: "Max results (default 5).",
+        },
+    },
+    acp_status: {
+        description: "Show context usage, compressible ranges, or block/message drill-down.",
+        paramDescriptions: {
+            scope: "'uncompressed' or 'compressed'; omit for overview.",
+            view: "'ranges' (default) or 'messages'.",
+            tool: "With view:'messages', filter by tool name.",
+            sort: "With view:'messages': 'size'|'time'|'tool'|'age'.",
+            limit: "Max entries.",
+            archiveDetail: "List archived blocks individually.",
+            protectedMass: "Include uncompressible protected-mass attribution line.",
+        },
+    },
+    acp_cache: {
+        description: "Read-only prompt-cache reconciliation: totals, miss causes, and per-fold breakeven economics.",
+        paramDescriptions: {
+            detail: "'summary' (default) or 'full' for per-fold breakdown.",
+        },
+    },
+    acp_retrieve: {
+        description: "Retrieve full text (or line/regex slice) of a stored [acp-stored #mNNNNN] placeholder; very large unsliced outputs export to a file.",
+        paramDescriptions: {
+            ref: "mNNNNN ref from an [acp-stored] placeholder.",
+            lineStart: "1-based start line.",
+            lineEnd: "1-based inclusive end line.",
+            pattern: "Regex filter (±1 context line, smart-case).",
+            maxLines: "Max lines returned (default 200, max 500).",
+        },
+    },
+    acp_read_original_image: {
+        description: "Fetch full-resolution original bytes for a downscaled image noted with [bili] mNNNNN; call only when fine detail matters.",
+        paramDescriptions: {
+            ref: "mNNNNN ref (or mNNNNN[-1]) from the [bili] downsample note.",
+        },
+    },
+};
+
+function buildCompactSurface(s: CompressSettings): PackSurface {
+    const howToParts = [LEAN_HOW_TO_COMPRESS, COMPACT_MEDIA_REFS_BULLET];
+    if (s.anchoredSummary === true) howToParts.push(ANCHORED_SUMMARY_RULE);
+    const whenNot = s.selfCompactRubric === true
+        ? `${COMPACT_WHEN_NOT_TO_COMPRESS}\n\n${SELF_COMPACT_RUBRIC_RULE}`
+        : COMPACT_WHEN_NOT_TO_COMPRESS;
+    return {
+        promptSections: {
+            philosophy: null,
+            whenNotToCompress: whenNot,
+            howToCompress: howToParts.join("\n\n"),
+            acpTags: COMPACT_ACP_TAGS,
+            tools: null,
+            summariesInContext: COMPACT_SUMMARIES_IN_CONTEXT,
+        },
+        toolPrompts: COMPACT_TOOL_PROMPTS,
+    };
+}
+
 /** Resolve the pack surface for one request: `promptPack` names a pack in the
  *  host's resolver chain [project `./.billion-context/packs` > user
  *  `<configDir>/packs` > shipped host-bundled packs (`chat`, #5319) > kernel
  *  builtin registry]. Unknown names fall back to the identity surface
  *  ({} — kernel defaults everywhere) with a one-time-per-name warning, so a
- *  typo never degrades the compression prompts. Directory layout is host
- *  policy; resolution/sanitization is the kernel's. */
+ *  typo never degrades the compression prompts. When no explicit pack is set
+ *  and `compactPrompt: true` is enabled, returns the proxy-accurate compact
+ *  standing surface (~60% smaller, zero mid-session cache breaks). */
 export function resolveCompressSurfaceDetailed(
     s: CompressSettings,
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
 ): SurfaceResolution {
     const name = s.promptPack;
-    if (typeof name !== "string" || name === "default" || !isValidPackName(name)) return { surface: {}, packName: "default" };
+    if (typeof name !== "string" || name === "default" || !isValidPackName(name)) {
+        if (s.compactPrompt === true) {
+            return { surface: buildCompactSurface(s), packName: "compact" };
+        }
+        return { surface: {}, packName: "default" };
+    }
     const resolver = packResolver(dirs);
     const pack = resolver.resolve(name);
     if (!pack) {

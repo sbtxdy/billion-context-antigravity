@@ -16,7 +16,7 @@
    - 全部停机及异常退出路径须先经 `requestCompactAbortAndWait` 待在途瘦身安全退出，再在 SQLite 保持打开时刷新会话（防重入）、将 `prefix-affinity` / `safety-monitor` / `ttl-calibration` 刷盘至 `kv_store`，最后幂等关库，杜绝 `database is not open`；`SessionStore` 对并发重叠 `scheduleSave`/`writeNow` 的 `saveWritesInFlight` 采用引用计数，并在 `writeNow` 异常或 `writerOff` 时统一排空 `afterNextFlush` 等待者。
    - `affinity-persist` 记录本进程已知 `(sessionId → depth, tailHash)` 消除单实例同深度伪分叉日志同时保留真跨进程分叉检出；`served-markers` 对同本机 `origin` 且 `isPidAlive === false` 证实死亡的前任抑制伪 `[split-brain]` 告警（跨源及活 PID 仍报）。
 4. **增量缓存账本、断层取证与提醒恢复**：
-   - `cache-ledger` 与内核批处理 100% 闭合，冷启动/纯追加归入新内容桶；`>512KB` 或 `v1internal` 出站载荷按逐条及系统/工具指纹精确定位 `msgIndex` 与偏移，独立归因 `batch-prune` 与 `emergency-truncate`，豁免 Round 2+ 等长替换临时 `acp_loop_*` 帧。
+   - `cache-ledger` 与内核批处理 100% 闭合，冷启动/纯追加归入新内容桶；对已确认回报过缓存的同源 Google `v1internal` 上游，将 proto3 零值省略的 `cachedContentTokenCount`（`cached: null`）还原为 `0`（非同源/未确认缓存的代理与首轮冷启动仍隔离为 `unmeasured`），使压缩后重算、模型切换与断层真实归入 `compRepay` / `invalidation` / `cacheSamples`；`>512KB` 或 `v1internal` 出站载荷按逐条及系统/工具指纹精确定位 `msgIndex` 与偏移，独立归因 `batch-prune` 与 `emergency-truncate`，豁免 Round 2+ 等长替换临时 `acp_loop_*` 帧。
    - `invariant-judge` 豁免账本可证的 `ingestClean`/`batchPrune`/`absorb`/`[bili][resized]` 改写并修复思考分片 `carrier-drift` 游标，真缺陷保持红灯；`recordNudgeInject` 返回句柄 `NudgeRecoveryHandle`，仅发往上游前入账，干净完成或本请求真实折叠永久保留，未结算且零折叠中止时幂等摘除（首次创建且无剩余时删 `led.recovery` 键）。
 5. **管理面安全、配置热重载对称与强制脱敏**：
    - `/__bili/*` 拦截 DNS-rebinding、恶意 Host 与未知路径（本地 `404` 绝不转上游）；全部写端点（`POST`/`PUT`/`PATCH`/`DELETE`）叠加拦截 `Sec-Fetch-Site: cross-site|same-site`（`403`）、跨端口/错主机 `Origin`（`403`，兼容 SSH 同端口转发并放行无头 CLI）与浏览器非 `application/json`（`415`）。

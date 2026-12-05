@@ -1016,3 +1016,59 @@ test("AC-R3-H3: detectBatchPruneCommits matrix across legacy/mixed entries, two-
     assert.equal(repReloaded.seam.batchPrune.count, 3, "new-generation commit 0->1 after reset must attribute cleanly");
     assert.equal(repReloaded.seam.suspects, 2);
 });
+
+test("Google v1internal proto3 zero-omission: mid-session cached=null on confirmed Google upstream is billed as 0% hit, not hidden in unmeasured", () => {
+    const googleUp = "https://daily-cloudcode-pa.googleapis.com";
+
+    // 1. Non-caching Google relay (never reported cached > 0) stays quarantined as unmeasured
+    const nonCaching = makeSession();
+    nonCaching.metadata.lastModel = "gemini-4-neon-xhigh";
+    recordCacheSample(nonCaching, { at: T0 + 1000, input: 40_000, cached: null, protocol: "google", upstream: "https://no-cache-relay.example" });
+    recordCacheSample(nonCaching, { at: T0 + 2000, input: 45_000, cached: null, protocol: "google", upstream: "https://no-cache-relay.example" });
+    const rNon = buildSessionCacheReport(nonCaching);
+    assert.equal(rNon.unmeasured.samples, 2, "never-caching relay stays unmeasured");
+    assert.equal(rNon.totals.input, 0);
+
+    // 2. Confirmed Google upstream: Turn 1 cold (null) stays unmeasured; Turn 2 warm confirms caching;
+    //    Turn 3 post-fold (null = proto3 0) is promoted to cached=0 and charged to compRepay + fold.T!
+    const folded = makeSession();
+    withView20(folded);
+    folded.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    recordCacheSample(folded, { at: T0 + 1000, input: 50_000, cached: null, protocol: "google", upstream: googleUp });
+    recordCacheSample(folded, { at: T0 + 2000, input: 55_000, cached: 48_000, protocol: "google", upstream: googleUp });
+    recordCacheFoldsFromBlocks(folded, [block("b1", T0 + 2500, 25_000, 800, "m00001")]);
+    recordCacheSample(folded, { at: T0 + 3000, input: 32_000, cached: null, protocol: "google", upstream: googleUp });
+    const rFold = buildSessionCacheReport(folded);
+    assert.equal(rFold.unmeasured.samples, 1, "only Turn 1 cold start remains unmeasured; post-fold proto3 0 is measured");
+    const postFoldLine = rFold.lines.find((l) => l.seq === 3);
+    assert.ok(postFoldLine, "post-fold proto3 zero sample must appear in measured lines");
+    assert.equal(postFoldLine.cached, 0);
+    assert.equal(postFoldLine.hitPct, 0);
+    assert.equal(postFoldLine.foldSeq, 1, "post-fold proto3 zero must claim the pending fold");
+    assert.ok(rFold.totals.compRepay > 0, "post-fold re-pay must land in compRepay instead of unknownSamples");
+    const foldRow = rFold.folds.find((f) => f.seq === 1);
+    assert.ok(foldRow && foldRow.T > 0, "fold owner T must include the proto3 0%-hit post-fold re-pay");
+    assert.equal(rFold.totals.balanced, true);
+
+    // 3. Plan<->Execute model switch (cached=null) on confirmed Google upstream is charged to invalidation.model
+    //    and settleUsageReport increments session.stats.cacheSamples; switching to an unverified upstream stays unmeasured.
+    const switched = makeSession();
+    switched.stats.cachedTokens = 0;
+    switched.stats.cacheSamples = 0;
+    switched.metadata.lastModel = "gemini-4-neon-xhigh";
+    settleUsageReport(switched, { total: 100_000, reportedCached: 90_000, output: 100, protocol: "google", upstream: googleUp });
+    assert.equal(switched.stats.cacheSamples, 1);
+    switched.metadata.lastModel = "gemini-4-hydrogen-xhigh";
+    settleUsageReport(switched, { total: 105_000, reportedCached: null, output: 100, protocol: "google", upstream: googleUp });
+    assert.equal(switched.stats.cacheSamples, 2, "promoted Google proto3 0-cached sample must count toward cacheSamples");
+    const rSw = buildSessionCacheReport(switched);
+    assert.equal(rSw.unmeasured.samples, 0);
+    assert.equal(rSw.modelSwitches.count, 1);
+    assert.ok(rSw.invalidation.model >= 100_000, `model switch cold miss must be charged to invalidation.model, got ${rSw.invalidation.model}`);
+    assert.equal(rSw.totals.balanced, true);
+
+    // Switching to a brand-new unverified Google upstream must NOT falsely promote cached=null
+    settleUsageReport(switched, { total: 110_000, reportedCached: null, output: 100, protocol: "google", upstream: "https://unverified-relay.example" });
+    const rOtherUp = buildSessionCacheReport(switched);
+    assert.equal(rOtherUp.unmeasured.samples, 1, "unverified new upstream stays unmeasured until it reports cached > 0");
+});

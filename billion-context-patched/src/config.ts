@@ -812,6 +812,8 @@ export type CompressSettings = {
     anchoredSummary?: boolean;
     /** Opt-in SelfCompact trigger rubric rule (additive, does not require acknowledgePromptsRisk). */
     selfCompactRubric?: boolean;
+    /** Opt-in compact standing system prompt & concise proxy-accurate tool schemas (saves ~60% fixed standing token tax without mid-session cache breaks). */
+    compactPrompt?: boolean;
     /** Live-zone deterministic tool-output cleaning with prefix-cache-safe replay freeze. */
     ingestClean?: Partial<IngestCleanConfig>;
     /** Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs, recoverable old images) gated by fold piggyback or CADOC breakeven. */
@@ -2424,7 +2426,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "maxSummaryLength", "minSummaryLength",
     // #7666: degenerate-terminal retry budget + nudge wording.
     "degenerateRetry",
-    "anchoredSummary", "selfCompactRubric", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
+    "anchoredSummary", "selfCompactRubric", "compactPrompt", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
 ]);
 
 // Deduped per unique key set per process (same pattern as
@@ -3248,6 +3250,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("selfCompactRubric" in obj && obj.selfCompactRubric !== undefined) {
         if (typeof obj.selfCompactRubric !== "boolean") ok = false;
         else out.selfCompactRubric = obj.selfCompactRubric;
+    }
+    if ("compactPrompt" in obj && obj.compactPrompt !== undefined) {
+        if (typeof obj.compactPrompt !== "boolean") ok = false;
+        else out.compactPrompt = obj.compactPrompt;
     }
     if ("summaryModel" in obj && obj.summaryModel !== undefined) {
         if (typeof obj.summaryModel !== "string" || obj.summaryModel.trim().length === 0) ok = false;

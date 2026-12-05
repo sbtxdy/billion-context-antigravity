@@ -703,6 +703,8 @@ export function messageTimestampSections(
     if (!resolveMessageTimestamps(loadConfigFile().compress)) return sections;
     const out: CompressPromptSections = { ...sections };
     if (kind === "function" && out.acpTags === undefined) out.acpTags = FUNCTION_ACP_TAGS_TIMESTAMPED;
-    if (out.howToCompress === LEAN_HOW_TO_COMPRESS) out.howToCompress = LEAN_HOW_TO_COMPRESS_TIMESTAMPED;
+    if (typeof out.howToCompress === "string" && out.howToCompress.startsWith(LEAN_HOW_TO_COMPRESS)) {
+        out.howToCompress = LEAN_HOW_TO_COMPRESS_TIMESTAMPED + out.howToCompress.slice(LEAN_HOW_TO_COMPRESS.length);
+    }
     return out;
 }

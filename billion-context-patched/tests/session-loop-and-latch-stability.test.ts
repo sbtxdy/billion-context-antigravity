@@ -17,7 +17,7 @@ import {
 import { type BiliMessage, type GoogleContent } from "acp-kernel/wire";
 import { applyBatchPrunePass, createBatchPruneLedger } from "../src/batch-prune.ts";
 import { withCacheCapture, settleUsageReport } from "../src/cache-ledger.ts";
-import { applyCompressSettings } from "../src/compress-settings.ts";
+import { applyCompressSettings, mergeCompress, resolveCompressSurfaceDetailed } from "../src/compress-settings.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
 import { createGoogleAdapter, runCompressLoop } from "../src/loop/index.ts";
 import {
@@ -1329,4 +1329,59 @@ test("Google slim nudge: omits duplicate 7.6KB philosophy/how-to-compress rules 
     );
     const customNudge = pCustom.pendingNudgeLatch?.text ?? "";
     assert.ok(customNudge.includes("CUSTOM-PACK-HOWTO"), "explicit surface.nudgeSections.howToCompress must override slim default");
+});
+
+test("compactPrompt: parses/merges cleanly, cuts Google standing system+tools by >50% without Pi inline:true drift, and is enabled in bili-antigravity.json", async () => {
+    const rawCfg = JSON.parse(readFileSync(CONFIG_JSON, "utf8")) as Record<string, any>;
+    const parsedGlobal = parseCompressSettings(rawCfg.compress);
+    assert.ok(parsedGlobal);
+    assert.equal(parsedGlobal.compactPrompt, true, "bili-antigravity.json must enable compactPrompt");
+    assert.equal(parseCompressSettings({ compactPrompt: "yes" as any }), undefined, "non-boolean compactPrompt must fail validation");
+    assert.equal(mergeCompress({ compactPrompt: true }, { compactPrompt: false }, undefined).compactPrompt, false);
+
+    const compRes = resolveCompressSurfaceDetailed({ compactPrompt: true, anchoredSummary: true, selfCompactRubric: true });
+    assert.equal(compRes.packName, "compact");
+
+    const modelLimit = 200_000;
+    const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19998", modelLimit, {
+        injectNudge: false,
+        batchPrune: { enabled: false },
+        ccr: { enabled: true, minToolTokens: 24_000 },
+    });
+    const core = createCore();
+    const prompts = defaultPrompts;
+    const body = {
+        contents: makeToolLoopContents(3, 400),
+        systemInstruction: { parts: [{ text: "client base system" }] },
+    };
+
+    const sDef = createSession("compact-prompt-default");
+    storeEffectiveCcr(sDef, { enabled: true, minToolTokens: 24_000 });
+    const pDef = await prepareGoogle(
+        body, opts, core, kernelConfig, prompts, {} as any,
+        () => {}, sDef, false, modelLimit, "gemini-4-neon-xhigh", true, false, "http://127.0.0.1:19998", fakeReq(),
+    );
+
+    const sComp = createSession("compact-prompt-enabled");
+    storeEffectiveCcr(sComp, { enabled: true, minToolTokens: 24_000 });
+    const pComp = await prepareGoogle(
+        body, opts, core, kernelConfig, prompts, compRes.surface,
+        () => {}, sComp, false, modelLimit, "gemini-4-neon-xhigh", true, false, "http://127.0.0.1:19998", fakeReq(),
+    );
+
+    const defSys = JSON.stringify((pDef.parsedBody as any).systemInstruction);
+    const defTools = JSON.stringify((pDef.parsedBody as any).tools);
+    const compSys = JSON.stringify((pComp.parsedBody as any).systemInstruction);
+    const compTools = JSON.stringify((pComp.parsedBody as any).tools);
+    const defTotal = defSys.length + defTools.length;
+    const compTotal = compSys.length + compTools.length;
+
+    assert.ok(compTotal < defTotal * 0.52, `compactPrompt must cut standing system+tools by ~50%+, got ${compTotal} vs ${defTotal}`);
+    assert.ok(!compSys.includes("inline: true") && !compTools.includes("inline: true"), "proxy compact surface must never advertise Pi-only inline:true");
+    assert.ok(compSys.includes("KEEP VERBATIM"), "load-bearing verbatim rules preserved");
+    assert.ok(compSys.includes("ANCHORED SUMMARY STRUCTURE"), "anchoredSummary slot preserved");
+    assert.ok(compSys.includes("Self-Compact Trigger Rubric"), "selfCompactRubric preserved");
+    assert.ok(compSys.includes("MEDIA REFS"), "media re-access handle preservation rule kept");
+    assert.ok(compTools.includes("toFile"), "proxy decompress toFile param preserved");
+    assert.ok(compTools.includes("acp_retrieve"), "CCR retrieve tool preserved with compact schema");
 });

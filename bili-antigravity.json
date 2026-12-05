@@ -10,6 +10,7 @@
     "messageTimestamps": false,
     "anchoredSummary": true,
     "selfCompactRubric": true,
+    "compactPrompt": true,
     "absorb": {
       "enabled": false,
       "mediaOnly": true
