@@ -1494,7 +1494,9 @@ async function handleRequest(
                     if (countTokens) {
                         return prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model);
                     }
-                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild);
+                    const liveProvenReserve = provenCompletionReserve(session.stats, headroomOrigin, requestModel ?? (parsed as { model?: string }).model);
+                    const googleSeparateOutputBudget = liveProvenReserve === 0 && (headroomCap === 0 || skipForV1Internal);
+                    const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild, googleSeparateOutputBudget);
                     preparedOut.model = requestModel;
                     return preparedOut;
                 };
@@ -1530,29 +1532,21 @@ async function handleRequest(
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
                     session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
-                // #2155 self-heal round: one evaluation per request, on the
-                // nudge-carrying prepared result (bypass lanes have nudge
-                // undefined and the hook no-ops inside). Side requests
-                // (title-gen etc.) never carry a nudge, so they cannot burn
-                // zombie credit either. #3004: nudgeActive is the POST-GATE
-                // delivery fact (prepared.nudgeOutcome === "injected") — the
-                // pre-gate expression credited rounds whose nudge the decide
-                // gate later vetoed, arming suppress-nudge on a channel the
-                // model never received. Actual injection subsumes every factor
-                // the old expression listed: gated-off rounds (suppression /
-                // breaker / gate off / no arm) leave it undefined or yield
-                // "vetoed"/"skipped" — never "injected". #3461: "gated" joins
-                // "injected" as active — a pressure round held only by the
-                // emergency backoff still counts, otherwise the rate limit
-                // starves the streaks (#2155 zombie degrade, D1 suppression)
-                // that exist precisely for sessions pinned under continuous
-                // pressure.
+                // #2155/#3004 self-heal round: one evaluation per request, on
+                // the nudge-carrying prepared result (bypass lanes have nudge
+                // undefined and the hook no-ops inside). nudgeActive tracks
+                // actual delivery ("injected") only — rounds withheld by
+                // proxy-side cooldown/latch gates ("gated", e.g.
+                // pressure-nudge-gate or nudge-latch-cap) never reached the
+                // model and must not prematurely trip the 5-round nudge-idle
+                // suppressor while the proxy is intentionally preserving prefix
+                // cache.
                 if (!selfHealRoundDone && prepared.nudge !== undefined) {
                     selfHealRoundDone = true;
                     evaluateSelfHealRound(session, {
                         pluginHeaderPresent: false,
                         biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
-                        nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
+                        nudgeActive: prepared.nudgeOutcome === "injected",
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
                     }, log);

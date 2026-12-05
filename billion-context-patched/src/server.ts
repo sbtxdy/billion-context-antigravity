@@ -1936,11 +1936,11 @@ export type Prepared = {
       * the decision gate ran and nothing was injected (model declined or the
       * answer was unusable); "skipped": armed but nothing renderable (empty
       * nudge text / yes-with-no-live-range); "gated" (#3461): over-limit
-      * pressure admitted by every standing gate but held by the emergency
-      * backoff this round — a pressure fact for self-heal credit, not a
-      * delivery. Undefined = no arm this round, or the arm was gated off
-      * before delivery was attempted (suppression / breaker / gate off) —
-      * consumers test for "injected" (+ "gated" where pressure counts). */
+      * pressure admitted by standing gates but withheld this round by the
+      * proxy's own cooldown / latch-cap backoff (not delivered to the model,
+      * so self-heal `nudgeActive` counts `"injected"` only). Undefined = no
+      * arm this round, or the arm was gated off before delivery was attempted
+      * (suppression / breaker / gate off). */
      nudgeOutcome?: "injected" | "vetoed" | "skipped" | "gated";
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;

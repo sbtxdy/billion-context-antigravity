@@ -32,13 +32,14 @@ import { estimateCoreMessages } from "../src/preflight.ts";
 import { startServer } from "../src/server.ts";
 import {
     canArmPressureNudge,
+    clampOutgoingOutput,
     countSystemAndToolsTokens,
     restorePressureNudgeGate,
     snapshotPressureNudgeGate,
     stampPressureNudgeGate,
 } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import { SELF_HEAL_SUPPRESS_CAP_MS } from "../src/session-self-heal.ts";
+import { nudgeSuppressed, SELF_HEAL_SUPPRESS_CAP_MS } from "../src/session-self-heal.ts";
 import {
     _resetSessionsForTest,
     closeSessionStorage,
@@ -1384,4 +1385,442 @@ test("compactPrompt: parses/merges cleanly, cuts Google standing system+tools by
     assert.ok(compSys.includes("MEDIA REFS"), "media re-access handle preservation rule kept");
     assert.ok(compTools.includes("toFile"), "proxy decompress toFile param preserved");
     assert.ok(compTools.includes("acp_retrieve"), "CCR retrieve tool preserved with compact schema");
+});
+
+test("separateOutputBudget: skips window-subtraction clamp for outputHeadroomMaxPct=0 / bare v1internal (prevents 420K-444K xhigh MAX_TOKENS starvation), enforces ceiling, and re-engages on provenCompletionWall", async () => {
+    const WINDOW = 524_288;
+    const CEILING = 262_144;
+    const USAGE_84PCT = 440_562; // exact 5c4a2b33 incident point (previously crushed 262144 -> 6186)
+
+    // 1. Unit: clampOutgoingOutput with separateOutputBudget=true leaves <= ceiling untouched
+    {
+        const body: Record<string, unknown> = { generationConfig: { maxOutputTokens: CEILING } };
+        const clampedEvents: Array<{ raw: number; capped: number }> = [];
+        clampOutgoingOutput(
+            body,
+            "generationConfig.maxOutputTokens",
+            {
+                systemText: "",
+                tools: [],
+                processedMessages: [],
+                lastInputTokens: USAGE_84PCT,
+                lastInputTokensSource: "usage",
+                nativeWindow: WINDOW,
+                imageTokens: 0,
+                knownOutputCeiling: CEILING,
+                separateOutputBudget: true,
+            },
+            "unit-sep-untouched",
+            () => {},
+            (c) => clampedEvents.push({ raw: c.raw, capped: c.capped }),
+        );
+        assert.equal((body.generationConfig as any).maxOutputTokens, CEILING, "separate output budget must not crush 262K at 84% soft window");
+        assert.equal(clampedEvents.length, 0);
+    }
+
+    // 2. Unit: separateOutputBudget=true still enforces hard knownOutputCeiling (#3833)
+    {
+        const body: Record<string, unknown> = { generationConfig: { maxOutputTokens: 300_000 } };
+        const clampedEvents: Array<{ raw: number; capped: number; planningInput: number }> = [];
+        clampOutgoingOutput(
+            body,
+            "generationConfig.maxOutputTokens",
+            {
+                systemText: "",
+                tools: [],
+                processedMessages: [],
+                lastInputTokens: USAGE_84PCT,
+                lastInputTokensSource: "usage",
+                nativeWindow: WINDOW,
+                imageTokens: 0,
+                knownOutputCeiling: CEILING,
+                separateOutputBudget: true,
+            },
+            "unit-sep-ceiling",
+            () => {},
+            (c) => clampedEvents.push({ raw: c.raw, capped: c.capped, planningInput: c.planningInput }),
+        );
+        assert.equal((body.generationConfig as any).maxOutputTokens, CEILING, "hard model output ceiling still binds");
+        assert.deepEqual(clampedEvents, [{ raw: 300_000, capped: CEILING, planningInput: USAGE_84PCT }]);
+    }
+
+    // 3. prepareGoogle: outputHeadroomMaxPct=0 skips window clamp; provenCompletionWall re-engages it
+    {
+        const origin = "http://127.0.0.1:19997";
+        const { opts: rawOpts, kernelConfig } = makeGoogleTestOpts(origin, WINDOW, {
+            injectNudge: false,
+            outputHeadroomMaxPct: 0,
+            batchPrune: { enabled: false },
+            ccr: { enabled: false },
+        });
+        const opts: ProxyOptions = {
+            ...rawOpts,
+            routes: {
+                ...rawOpts.routes,
+                [origin]: {
+                    ...(rawOpts.routes[origin] ?? {}),
+                    models: { "gemini-4-hydrogen-tiered-xhigh": { context: WINDOW, output: CEILING } },
+                },
+            },
+        };
+        const core = createCore();
+        const body = {
+            contents: makeToolLoopContents(4, 400),
+            systemInstruction: { parts: [{ text: "sys" }] },
+            generationConfig: { maxOutputTokens: CEILING },
+        };
+        const s = createSession("prep-sep-output");
+        s.stats.lastInputTokens = USAGE_84PCT;
+        s.stats.lastInputTokensSource = "usage";
+
+        const pSep = await prepareGoogle(
+            body, opts, core, kernelConfig, defaultPrompts, {} as any,
+            () => {}, s, false, WINDOW, "gemini-4-hydrogen-tiered-xhigh", true, false, origin, fakeReq(),
+        );
+        assert.equal((pSep.parsedBody as any).generationConfig.maxOutputTokens, CEILING, "outputHeadroomMaxPct=0 keeps full 262K maxOutputTokens at 440K/524K");
+
+        // Upstream 400 proves a combined input+output wall -> window clamp re-engages immediately
+        s.stats.provenCompletionWall = 64_000;
+        s.stats.provenCompletionWallOrigin = origin;
+        s.stats.provenCompletionWallModel = "gemini-4-hydrogen-tiered-xhigh";
+        const pProven = await prepareGoogle(
+            body, opts, core, kernelConfig, defaultPrompts, {} as any,
+            () => {}, s, false, WINDOW, "gemini-4-hydrogen-tiered-xhigh", true, false, origin, fakeReq(),
+        );
+        assert.ok(
+            ((pProven.parsedBody as any).generationConfig.maxOutputTokens as number) < CEILING,
+            `provenCompletionWall must re-engage window clamp, got ${(pProven.parsedBody as any).generationConfig.maxOutputTokens}`,
+        );
+    }
+
+    // 4. Live HTTP v1internal: bare v1internal (no explicit outputHeadroomMaxPct) keeps 262K at 84%; explicit outputHeadroomMaxPct=0.25 clamps
+    const seenMaxOut: number[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as any;
+            seenMaxOut.push(parsed.request?.generationConfig?.maxOutputTokens);
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            const frame = {
+                response: {
+                    candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: USAGE_84PCT, candidatesTokenCount: 10, cachedContentTokenCount: 420_000 },
+                },
+            };
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upPort = (upstream.address() as { port: number }).port;
+    const upUrl = `http://127.0.0.1:${upPort}`;
+
+    const runLiveCheck = async (explicitHeadroomPct: number | undefined, convId: string): Promise<number> => {
+        _resetSessionsForTest();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        const baseOpts = loadOptions({});
+        const kCfg = applyCompressSettings(defaultConfig(WINDOW), WINDOW, { modelContextLimit: WINDOW });
+        const opts: ProxyOptions = {
+            ...baseOpts,
+            host: "127.0.0.1",
+            port: 0,
+            upstream: upUrl,
+            routes: {
+                [upUrl]: {
+                    compress: {
+                        modelContextLimit: WINDOW,
+                        ...(explicitHeadroomPct !== undefined ? { outputHeadroomMaxPct: explicitHeadroomPct } : {}),
+                    },
+                    models: {
+                        "gemini-4-hydrogen-tiered-xhigh": { context: WINDOW, output: CEILING },
+                    },
+                },
+            },
+            kernelConfig: kCfg,
+            compress: {
+                ...baseOpts.compress,
+                injectTool: true,
+                injectNudge: false,
+                batchPrune: { enabled: false },
+            },
+            log: false,
+            logFile: "off",
+            autoUpdate: false,
+            autoRestartOnUpdate: false,
+            advisoryCheck: false,
+            releaseNotesCheck: false,
+            mitm: { enabled: false, domains: [] },
+        };
+        const proxy = await startServer(opts);
+        if (!proxy.listening) await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        try {
+            const payload = (extraMsg?: string) => ({
+                project: "test-project",
+                requestId: `agent/${convId}`,
+                model: "gemini-4-hydrogen-tiered-xhigh",
+                userAgent: "antigravity",
+                requestType: "agent",
+                request: {
+                    contents: extraMsg
+                        ? [...makeToolLoopContents(2, 400), { role: "model", parts: [{ text: "ok" }] }, { role: "user", parts: [{ text: extraMsg }] }]
+                        : makeToolLoopContents(2, 400),
+                    systemInstruction: { parts: [{ text: `sys\n<user_information>\nConversation ID: ${convId}\n</user_information>` }] },
+                    generationConfig: { maxOutputTokens: CEILING },
+                    tools: [{ functionDeclarations: [{ name: "read_file", description: "r", parameters: { type: "OBJECT", properties: {} } }] }],
+                },
+            });
+            const url = `http://127.0.0.1:${proxyPort}/bili/${upUrl}/v1internal:streamGenerateContent?alt=sse`;
+            // Turn 1 seeds lastInputTokens = 440,562 (usage)
+            const r1 = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "antigravity/2.0" }, body: JSON.stringify(payload()) });
+            await r1.text();
+            assert.equal(r1.status, 200);
+            // Turn 2 runs with lastInputTokens = 440,562 / 524,288
+            const before = seenMaxOut.length;
+            const r2 = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "antigravity/2.0" }, body: JSON.stringify(payload("next")) });
+            await r2.text();
+            assert.equal(r2.status, 200);
+            return seenMaxOut[before]!;
+        } finally {
+            proxy.closeAllConnections?.();
+            await new Promise<void>((resolve) => proxy.close(() => resolve()));
+            await closeSessionStorage();
+            _resetStoreForTest();
+            _resetSessionsForTest();
+        }
+    };
+
+    try {
+        const bareMaxOut = await runLiveCheck(undefined, "22222222-2222-4222-8222-222222222221");
+        assert.equal(bareMaxOut, CEILING, `bare v1internal at 440K/524K must preserve maxOutputTokens=${CEILING}, got ${bareMaxOut}`);
+
+        const explicitReserveMaxOut = await runLiveCheck(0.25, "22222222-2222-4222-8222-222222222222");
+        assert.ok(explicitReserveMaxOut < CEILING, `explicit outputHeadroomMaxPct=0.25 must still clamp maxOutputTokens, got ${explicitReserveMaxOut}`);
+    } finally {
+        upstream.closeAllConnections?.();
+        upstream.close();
+    }
+});
+
+test("self-heal nudge-idle: proxy-gated pressure-nudge-gate rounds do not prematurely arm suppress-nudge over live v1internal HTTP", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const WINDOW = 524_288;
+    let promptTok = 400_000;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            const frame = {
+                response: {
+                    candidates: [{ content: { role: "model", parts: [{ text: "working..." }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: promptTok, candidatesTokenCount: 20, cachedContentTokenCount: promptTok - 1000 },
+                },
+            };
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upPort = (upstream.address() as { port: number }).port;
+    const upUrl = `http://127.0.0.1:${upPort}`;
+
+    const baseOpts = loadOptions({});
+    const kCfg = applyCompressSettings(defaultConfig(WINDOW), WINDOW, {
+        modelContextLimit: WINDOW,
+        maxContextLimit: "78%",
+        emergencyThresholdPercent: "90%",
+        nudgeMinUsage: "62%",
+        nudgeGrowthTokens: 180_000,
+        tierNudgeTokens: { t1: 1_000 },
+    }) as Config;
+    kCfg.preserveRecentMessages = 4;
+    kCfg.compress.minCompressRange = 2;
+    const opts: ProxyOptions = {
+        ...baseOpts,
+        host: "127.0.0.1",
+        port: 0,
+        upstream: upUrl,
+        routes: {
+            [upUrl]: {
+                compress: {
+                    modelContextLimit: WINDOW,
+                    maxContextLimit: "78%",
+                    emergencyThresholdPercent: "90%",
+                    outputHeadroomMaxPct: 0,
+                    nudgeMinUsage: "62%",
+                    nudgeGrowthTokens: 180_000,
+                    tierNudgeTokens: { t1: 1_000 },
+                    batchPrune: { enabled: false },
+                },
+                models: {
+                    "gemini-4-hydrogen-tiered-xhigh": { context: WINDOW, output: 262_144 },
+                },
+            },
+        },
+        modelContextLimit: WINDOW,
+        kernelConfig: kCfg,
+        compress: {
+            ...baseOpts.compress,
+            injectTool: true,
+            injectNudge: true,
+            maxContextLimit: "78%",
+            emergencyThresholdPercent: "90%",
+            outputHeadroomMaxPct: 0,
+            nudgeMinUsage: "62%",
+            nudgeGrowthTokens: 180_000,
+            tierNudgeTokens: { t1: 1_000 },
+            batchPrune: { enabled: false },
+        },
+        log: false,
+        logFile: "off",
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    };
+
+    let proxy: Awaited<ReturnType<typeof startServer>> | undefined;
+    const convId = "33333333-3333-4333-8333-333333333333";
+
+    try {
+        proxy = await startServer(opts);
+        if (!proxy.listening) await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        let history = makeToolLoopContents(16, 8_000);
+        const send = async (label: string, nextPromptTok: number) => {
+            promptTok = nextPromptTok;
+            history = [
+                ...history,
+                { role: "model", parts: [{ functionCall: { id: `call_${label}`, name: "read_file", args: { path: `src/${label}.ts` } }, thoughtSignature: `sig_${label}` }] },
+                { role: "user", parts: [{ functionResponse: { id: `call_${label}`, name: "read_file", response: { content: `out ${label} ` + "x".repeat(1_500) } } }] },
+            ];
+            const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/${upUrl}/v1internal:streamGenerateContent?alt=sse`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "user-agent": "antigravity/2.0" },
+                body: JSON.stringify({
+                    project: "test-project",
+                    requestId: `agent/${convId}`,
+                    model: "gemini-4-hydrogen-tiered-xhigh",
+                    userAgent: "antigravity",
+                    requestType: "agent",
+                    request: {
+                        contents: history,
+                        systemInstruction: { parts: [{ text: `sys\n<user_information>\nConversation ID: ${convId}\n</user_information>` }] },
+                        generationConfig: { maxOutputTokens: 262_144 },
+                        tools: [{ functionDeclarations: [{ name: "read_file", description: "r", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }],
+                    },
+                }),
+            });
+            await r.text();
+            assert.equal(r.status, 200);
+        };
+
+        // Turn 1: seed baseline at 418K (79.7%, over maxContextLimit 78%) -> Turn 2 injects 1st over-limit nudge and arms pressure-nudge-gate (+180K)
+        await send("t1", 418_000);
+        await send("t2", 422_000);
+        const session = getSession(convId)!;
+        assert.equal(readLatchedNudges(session.metadata).length, 1, "Turn 2 should inject & latch the 1st over-limit nudge");
+        assert.ok(session.metadata.pressureNudgeGate, "pressure-nudge-gate must be armed after Turn 2");
+
+        // Turns 3..7: 5 consecutive turns at 81%-84% held by pressure-nudge-gate (nudgeOutcome='gated', NOT delivered to model)
+        for (let i = 3; i <= 7; i++) {
+            await send(`t${i}`, 422_000 + (i - 2) * 3_000);
+        }
+        assert.equal(readLatchedNudges(session.metadata).length, 1, "pressure-nudge-gate must hold all 5 repeat turns without injecting new nudges");
+        assert.equal(nudgeSuppressed(session), false, "5 proxy-gated rounds must NOT arm self-heal suppress-nudge");
+        assert.equal(session.metadata.selfHeal, undefined, "selfHeal metadata must remain unarmed after gated-only streak");
+    } finally {
+        proxy?.closeAllConnections?.();
+        upstream.closeAllConnections?.();
+        if (proxy) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        await closeSessionStorage();
+        _resetStoreForTest();
+        _resetSessionsForTest();
+    }
+});
+
+test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and keeps <10K delta off ctx.log", async () => {
+    const core = createCore();
+    const baseCfg = defaultConfig(500_000);
+    const cfg: Config = {
+        ...baseCfg,
+        ccr: { ...baseCfg.ccr, enabled: true, toolName: "acp_retrieve", minToolTokens: 50, maxHeadChars: 80, maxPreviewChars: 80, exemptErrors: true, excludeTools: [] },
+    };
+    const bigTool = "LOG_DEDUP_DATA ".repeat(200);
+    const msgs: CoreMessage[] = [
+        { id: "u0", role: "user", contentType: "text", text: "inspect" },
+        { id: "a0", role: "assistant", contentType: "tool-call", text: "read_file", toolName: "read_file", toolCallId: "c0" },
+        { id: "t0", role: "tool", contentType: "tool-result", text: bigTool, toolName: "read_file", toolCallId: "c0" },
+        { id: "a1", role: "assistant", contentType: "text", text: "ok" },
+    ];
+    const t = core.processTurn({ messages: msgs, state: createInitialState(), config: cfg, tokenCount: 10_000, renderTags: "text-only" });
+    const ref0 = t.state.messageRefs.byRaw["t0"]!;
+
+    const runScenario = async (r1Prompt: number, r2Prompt: number): Promise<string[]> => {
+        const session = createSession(`baseline-log-${r2Prompt - r1Prompt}`);
+        session.state = t.state;
+        session.contentStore = t.contentStore;
+        storeEffectiveCcr(session, { enabled: true });
+
+        const upstream = http.createServer((_req, res) => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            const frame = {
+                candidates: [{ content: { role: "model", parts: [{ text: "done" }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: r2Prompt, candidatesTokenCount: 20, cachedContentTokenCount: r1Prompt },
+            };
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            res.end();
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const port = (upstream.address() as { port: number }).port;
+        const logs: string[] = [];
+        try {
+            const r1Frame = {
+                candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "q1", name: "acp_retrieve", args: { ref: ref0 } } }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: r1Prompt, candidatesTokenCount: 15, cachedContentTokenCount: r1Prompt - 1_000 },
+            };
+            const reqBody = { contents: [{ role: "user", parts: [{ text: "go" }] }] };
+            await withCacheCapture(session, async () => {
+                const loop = runCompressLoop(
+                    sseStreamFromChunks([`data: ${JSON.stringify(r1Frame)}\n\n`]),
+                    {
+                        core, config: cfg, messages: t.messages, compressMessages: t.messages, session, log: (m) => logs.push(m),
+                        upstreamOrigin: `http://127.0.0.1:${port}`, protocol: "google", textProtocol: false, debug: false, visibilityMarkers: false,
+                    },
+                    reqBody,
+                    { url: `http://127.0.0.1:${port}/v1internal:streamGenerateContent`, headers: { "content-type": "application/json" }, model: "gemini-4-neon" },
+                    createGoogleAdapter(reqBody, undefined, undefined, "gemini-4-neon"),
+                    "",
+                );
+                for await (const _ of loop) { /* drain */ }
+            });
+            assert.equal(session.stats.lastInputTokens, r1Prompt);
+            return logs;
+        } finally {
+            upstream.closeAllConnections?.();
+            upstream.close();
+        }
+    };
+
+    const bigDeltaLogs = await runScenario(300_000, 325_000);
+    assert.equal(
+        bigDeltaLogs.filter((l) => l.includes("restored persistent baseline")).length,
+        1,
+        `delta>=10K must emit exactly one ctx.log line, got: ${JSON.stringify(bigDeltaLogs)}`,
+    );
+
+    const smallDeltaLogs = await runScenario(300_000, 302_000);
+    assert.equal(
+        smallDeltaLogs.filter((l) => l.includes("restored persistent baseline")).length,
+        0,
+        `delta<10K must stay at debug logger only (not info ctx.log), got: ${JSON.stringify(smallDeltaLogs)}`,
+    );
 });

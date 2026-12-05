@@ -676,7 +676,12 @@ export function clampOutgoingOutput(
         *  same source chain as the #546 restore floor). Binds the clamp's cap so an
         *  outgoing max_tokens never exceeds it even when window headroom allows more
         *  — the hard upstream bound strict providers enforce with a 400. Absent →
-        *  byte-identical legacy window-only cap. */ knownOutputCeiling?: number },
+        *  byte-identical legacy window-only cap. */ knownOutputCeiling?: number;
+      /** Route enforces input and output limits separately (e.g. Antigravity
+        *  Cloud Code v1internal / outputHeadroomMaxPct=0 with no proven combined
+        *  completion wall). Skip the combined `nativeWindow - input` subtraction
+        *  that starves xhigh thinking on soft context caps, while still enforcing
+        *  `knownOutputCeiling` (#3833) when a request exceeds the model's output cap. */ separateOutputBudget?: boolean },
     sessionId: string,
     log: (level: string, msg: string) => void,
     /** #3148: optional visibility hook — invoked with the exact clamp event when
@@ -686,6 +691,21 @@ export function clampOutgoingOutput(
 ): void {
     const raw = readOutputBudget(rebuilt, field);
     if (typeof raw !== "number") return;
+    if (ctx.separateOutputBudget === true) {
+        const floored =
+            typeof ctx.knownOutputCeiling === "number" && Number.isFinite(ctx.knownOutputCeiling)
+                ? Math.floor(ctx.knownOutputCeiling)
+                : 0;
+        const ceiling = floored >= 1 ? floored : undefined;
+        if (ceiling !== undefined && raw > ceiling) {
+            const loadedToolTokens = field === "max_output_tokens" ? countLoadedToolTokens(rebuilt) : 0;
+            const inputEstimate = estimateInputTokens(ctx.processedMessages, ctx.systemText, ctx.tools, ctx.lastInputTokens, ctx.lastInputTokensSource, ctx.kFactor, ctx.kOrigin, ctx.origin, loadedToolTokens, ctx.imageTokens);
+            writeOutputBudget(rebuilt, field, ceiling);
+            log("info", `[${sessionId}] output budget clamped ${raw} -> ${ceiling} (model ceiling=${ceiling}; separate output budget skips window subtraction)`);
+            onClamped?.({ raw, capped: ceiling, window: ctx.nativeWindow, planningInput: inputEstimate, ledgerFloor: 0 });
+        }
+        return;
+    }
     // #488/#2558: images ride along in the rebuilt body but are invisible to the text
     // model — without them the cap is too generous and input+output can still overflow.
     // estimateInputTokens prices them onto the local-est arm only (a usage-grade baseline

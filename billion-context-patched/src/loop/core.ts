@@ -2300,8 +2300,11 @@ export async function* runCompressLoop(
             markDirty(ctx.session);
             const delta = inflated - persistentBaseline.lastInputTokens;
             const msg = `[acp-loop] restored persistent baseline after ${ephemeralNonFoldRounds} ephemeral proxy round(s): ${inflated} -> ${persistentBaseline.lastInputTokens} tok`;
-            ctx.log(msg);
-            loggerLog(delta >= 10_000 ? "info" : "debug", `[${ctx.session.id}] ${msg}`);
+            if (delta >= 10_000) {
+                ctx.log(msg);
+            } else {
+                loggerLog("debug", `[${ctx.session.id}] ${msg}`);
+            }
         }
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.

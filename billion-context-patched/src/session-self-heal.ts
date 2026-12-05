@@ -127,8 +127,8 @@ type SelfHealRoundInputs = {
     pluginHeaderPresent: boolean;
     /** the request's own tools array declares bili tools (live MCP lane) */
     biliToolsDeclared: boolean;
-    /** a nudge was injected into this round's payload, or the round carried
-     * admitted over-limit pressure held only by the #3461 backoff ("gated") */
+    /** a nudge was actually injected into this round's payload (proxy-held
+     *  "gated" cooldown rounds are excluded so throttling cannot self-suppress) */
     nudgeActive: boolean;
     /** bili tool_use entries in the re-sent history (plugin-mode evidence the agent is still compressing) */
     biliToolUses: number;

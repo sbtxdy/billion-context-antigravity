@@ -4,7 +4,7 @@ import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retriev
 import { noteEmergencyTruncateCommit } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin, provenCompletionReserve, resolveOutputHeadroomCap } from "../util.js";
 import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCountDetailed, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
 import { base64ImageCost } from "../image-tokens.js";
 import { isSubagentPrompt } from "../session-title.js";
@@ -30,7 +30,7 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
-import type { ResolvedKernelConfig } from "../compress-settings.js";
+import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
@@ -150,6 +150,7 @@ export async function prepareGoogle(
     upstreamOrigin: string,
     req: http.IncomingMessage,
     internalRebuild?: boolean,
+    separateOutputBudget?: boolean,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -1144,7 +1145,12 @@ export async function prepareGoogle(
                   })),
               ]
             : baseOutboundMsgs;
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages: outboundEstimateMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    const resolvedRouteCompress = resolveCompress(opts.routes, upstreamOrigin, model, opts.compress);
+    const effectiveSeparateOutputBudget =
+        separateOutputBudget ??
+        (provenCompletionReserve(session.stats, normalizeUpstreamOrigin(upstreamOrigin), model) === 0 &&
+            resolveOutputHeadroomCap(resolvedRouteCompress.outputHeadroomMaxPct) === 0);
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages: outboundEstimateMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model), separateOutputBudget: effectiveSeparateOutputBudget }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // #532: title-gen side requests carry their own tiny system — skip them.
     if (!isTitleGen && googleOutboundSystem !== undefined) {
         session.metadata.systemPromptTokens = countSystemAndToolsTokens(googleOutboundSystem, toolsOut);
