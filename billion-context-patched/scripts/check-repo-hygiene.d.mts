@@ -22,6 +22,15 @@ export function checkRootLayoutAndLicenses(repoRoot: string): {
     violations: HygieneViolation[];
 };
 
+export function checkForbiddenTrackedArtifacts(repoRoot: string): {
+    checkedTrackedFiles: number;
+    violations: HygieneViolation[];
+};
+
+export function checkArchitectureBoundaries(repoRoot: string): {
+    violations: HygieneViolation[];
+};
+
 export function checkRepoHygiene(repoRoot: string): {
     ok: boolean;
     checkedFiles: number;

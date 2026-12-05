@@ -54,6 +54,48 @@ const REQUIRED_LICENSE_MARKERS = [
     "https://github.com/ranxianglei/acp-kernel",
 ];
 
+const FORBIDDEN_ARTIFACT_PATTERNS = [
+    { re: /(?:^|\/)bili\.log(?:\..+)?$/i, label: "proxy log file" },
+    { re: /\.log$/i, label: "log file" },
+    { re: /\.pid$/i, label: "PID file" },
+    { re: /(?:^|\/)dist\//, label: "build output (dist/)" },
+    { re: /(?:^|\/)node_modules\//, label: "dependencies (node_modules/)" },
+    { re: /(?:^|\/)\.env(?:\..+)?$/, label: "local env file (.env*)" },
+    { re: /\.tgz$/i, label: "tarball archive (*.tgz)" },
+    { re: /\.db-(?:wal|shm)$/i, label: "SQLite runtime sidecar (*.db-wal/*.db-shm)" },
+];
+
+const FORBIDDEN_DB_DEPS = new Set([
+    "better-sqlite3",
+    "sql.js",
+    "mysql2",
+    "pg",
+    "@libsql/client",
+]);
+
+const RETIRED_PATHS = [
+    "pi-subagents",
+    "verif",
+    "billion-context-patched/pi-subagents",
+    "billion-context-patched/verif",
+    "billion-context-patched/src/storage/mysql.ts",
+    "billion-context-patched/src/encrypt.ts",
+    "billion-context-patched/src/nudge-decide.ts",
+    "billion-context-patched/src/fake-completion.ts",
+    "billion-context-patched/kernel/src/block-ops.ts",
+    "billion-context-patched/kernel/src/filter",
+];
+
+// Detects unsplit secret literals inside benchmark source files (must be
+// constructed dynamically at runtime so secret scanners never trip).
+const BENCHMARK_SECRET_PATTERNS = [
+    { re: /\bAKIA[0-9A-Z]{16}\b/, label: "AWS access key literal" },
+    { re: /\bAIza[0-9A-Za-z_-]{35}\b/, label: "Google API key literal" },
+    { re: /\bghp_[A-Za-z0-9]{36}\b/, label: "GitHub PAT literal" },
+    { re: /\bsk-[A-Za-z0-9]{20,}\b/, label: "sk- API key literal" },
+    { re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, label: "PEM private key literal" },
+];
+
 function listRepoFiles(repoRoot) {
     if (existsSync(path.join(repoRoot, ".git"))) {
         const raw = execFileSync(
@@ -285,11 +327,159 @@ export function checkRootLayoutAndLicenses(repoRoot) {
     return { checkedTopEntries: topEntries.size, violations };
 }
 
+export function checkForbiddenTrackedArtifacts(repoRoot) {
+    const violations = [];
+    let files;
+    if (existsSync(path.join(repoRoot, ".git"))) {
+        const raw = execFileSync(
+            "git",
+            ["ls-files", "--cached"],
+            { cwd: repoRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+        );
+        files = raw.split("\n").map((l) => l.replace(/\r$/, "")).filter(Boolean);
+    } else {
+        files = [];
+        const walk = (dir) => {
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === ".git") continue;
+                const full = path.join(dir, entry.name);
+                const rel = path.relative(repoRoot, full).replace(/\\/g, "/");
+                if (entry.isDirectory()) {
+                    if (entry.name === "dist" || entry.name === "node_modules") {
+                        files.push(`${rel}/`);
+                        continue;
+                    }
+                    walk(full);
+                } else if (entry.isFile()) {
+                    files.push(rel);
+                }
+            }
+        };
+        walk(repoRoot);
+    }
+
+    for (const rel of files) {
+        for (const { re, label } of FORBIDDEN_ARTIFACT_PATTERNS) {
+            if (re.test(rel)) {
+                violations.push({
+                    check: "forbidden-artifact",
+                    file: rel,
+                    message: `Runtime/build artifact must never be tracked in repo (${label}): ${rel}`,
+                });
+                break;
+            }
+        }
+    }
+
+    return { checkedTrackedFiles: files.length, violations };
+}
+
+function parseMinNodeVersion(spec) {
+    const m = />=\s*(\d+)\.(\d+)/.exec(String(spec ?? ""));
+    if (!m) return null;
+    return { major: Number(m[1]), minor: Number(m[2]) };
+}
+
+export function checkArchitectureBoundaries(repoRoot) {
+    const violations = [];
+
+    const pkgRel = "billion-context-patched/package.json";
+    const pkgPath = path.join(repoRoot, pkgRel);
+    if (existsSync(pkgPath)) {
+        try {
+            const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+            const runtimeDeps = Object.keys(pkg.dependencies ?? {});
+            if (runtimeDeps.length > 0) {
+                violations.push({
+                    check: "arch-boundary",
+                    file: pkgRel,
+                    message: `Runtime dependencies must stay empty (zero hard deps); found: ${runtimeDeps.join(", ")}`,
+                });
+            }
+            const nodeVer = parseMinNodeVersion(pkg.engines?.node);
+            if (!nodeVer || nodeVer.major < 22 || (nodeVer.major === 22 && nodeVer.minor < 13)) {
+                violations.push({
+                    check: "arch-boundary",
+                    file: pkgRel,
+                    message: `engines.node must require >=22.13 (native node:sqlite); found: ${String(pkg.engines?.node ?? "<missing>")}`,
+                });
+            }
+            for (const section of ["dependencies", "optionalDependencies", "devDependencies"]) {
+                const deps = pkg[section] ?? {};
+                for (const name of Object.keys(deps)) {
+                    if (FORBIDDEN_DB_DEPS.has(name)) {
+                        violations.push({
+                            check: "arch-boundary",
+                            file: pkgRel,
+                            message: `Forbidden multi-driver DB dependency "${name}" in ${section} (native node:sqlite only)`,
+                        });
+                    }
+                }
+            }
+        } catch (err) {
+            violations.push({
+                check: "arch-boundary",
+                file: pkgRel,
+                message: `Failed to parse ${pkgRel}: ${String(err)}`,
+            });
+        }
+    }
+
+    for (const retiredRel of RETIRED_PATHS) {
+        if (existsSync(path.join(repoRoot, retiredRel))) {
+            violations.push({
+                check: "arch-boundary",
+                file: retiredRel,
+                message: `Retired non-Antigravity directory/module must not be restored: ${retiredRel}`,
+            });
+        }
+    }
+
+    const benchDir = path.join(repoRoot, "billion-context-patched/benchmarks");
+    if (existsSync(benchDir)) {
+        const walkBench = (dir) => {
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    walkBench(full);
+                    continue;
+                }
+                if (!entry.isFile() || !/\.(?:ts|mts|mjs|js)$/i.test(entry.name)) continue;
+                const rel = path.relative(repoRoot, full).replace(/\\/g, "/");
+                const lines = readFileSync(full, "utf8").split(/\r?\n/);
+                for (let i = 0; i < lines.length; i++) {
+                    for (const { re, label } of BENCHMARK_SECRET_PATTERNS) {
+                        if (re.test(lines[i])) {
+                            violations.push({
+                                check: "arch-boundary",
+                                file: rel,
+                                line: i + 1,
+                                message: `Plaintext ${label} forbidden in benchmarks source (assemble dynamically at runtime)`,
+                            });
+                        }
+                    }
+                }
+            }
+        };
+        walkBench(benchDir);
+    }
+
+    return { violations };
+}
+
 export function checkRepoHygiene(repoRoot) {
     const enc = checkTextEncodings(repoRoot);
     const docs = checkDocPathRefs(repoRoot);
     const layout = checkRootLayoutAndLicenses(repoRoot);
-    const violations = [...enc.violations, ...docs.violations, ...layout.violations];
+    const artifacts = checkForbiddenTrackedArtifacts(repoRoot);
+    const arch = checkArchitectureBoundaries(repoRoot);
+    const violations = [
+        ...enc.violations,
+        ...docs.violations,
+        ...layout.violations,
+        ...artifacts.violations,
+        ...arch.violations,
+    ];
     return {
         ok: violations.length === 0,
         checkedFiles: enc.checkedFiles,

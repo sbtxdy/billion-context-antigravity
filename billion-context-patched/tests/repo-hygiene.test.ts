@@ -5,11 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+    checkArchitectureBoundaries,
     checkDocPathRefs,
+    checkForbiddenTrackedArtifacts,
     checkRepoHygiene,
     checkRootLayoutAndLicenses,
     checkTextEncodings,
 } from "../scripts/check-repo-hygiene.mjs";
+import { loadOptions } from "../src/config.ts";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PATCHED_DIR = path.resolve(TEST_DIR, "..");
@@ -125,4 +128,67 @@ test("checkRootLayoutAndLicenses detects unexpected root entries and stripped at
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
+});
+
+test("checkForbiddenTrackedArtifacts catches logs, pids, dist, .env, and tarballs", () => {
+    const tmp = makeTempRepo();
+    try {
+        mkdirSync(path.join(tmp, "billion-context-patched/dist"), { recursive: true });
+        writeFileSync(path.join(tmp, "bili.log"), "line\n", "utf8");
+        writeFileSync(path.join(tmp, "bili-proxy.pid"), "1234\n", "utf8");
+        writeFileSync(path.join(tmp, ".env.local"), "SECRET=1\n", "utf8");
+        writeFileSync(path.join(tmp, "release.tgz"), "tar\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/dist/index.js"), "// built\n", "utf8");
+
+        const res = checkForbiddenTrackedArtifacts(tmp);
+        const files = res.violations.map((v) => v.file);
+        assert.ok(files.includes("bili.log"));
+        assert.ok(files.includes("bili-proxy.pid"));
+        assert.ok(files.includes(".env.local"));
+        assert.ok(files.includes("release.tgz"));
+        assert.ok(files.includes("billion-context-patched/dist/"));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("checkArchitectureBoundaries enforces zero hard deps, native node:sqlite, retired paths, and dynamic benchmark keys", () => {
+    const tmp = makeTempRepo();
+    try {
+        mkdirSync(path.join(tmp, "billion-context-patched/src/storage"), { recursive: true });
+        mkdirSync(path.join(tmp, "billion-context-patched/benchmarks"), { recursive: true });
+        mkdirSync(path.join(tmp, "pi-subagents"), { recursive: true });
+        writeFileSync(
+            path.join(tmp, "billion-context-patched/package.json"),
+            JSON.stringify({
+                dependencies: { "better-sqlite3": "^11.0.0" },
+                engines: { node: ">=20.0" },
+            }),
+            "utf8",
+        );
+        writeFileSync(path.join(tmp, "billion-context-patched/src/storage/mysql.ts"), "export {};\n", "utf8");
+        // Assemble sample secret dynamically in test source so this test itself has zero secret literals.
+        const fakeAws = "AKIA" + "IOSFODNN7EXAMPLE";
+        writeFileSync(
+            path.join(tmp, "billion-context-patched/benchmarks/bad.ts"),
+            `export const leaked = "${fakeAws}";\n`,
+            "utf8",
+        );
+
+        const res = checkArchitectureBoundaries(tmp);
+        assert.ok(res.violations.some((v) => v.message.includes("Runtime dependencies must stay empty")));
+        assert.ok(res.violations.some((v) => v.message.includes("engines.node")));
+        assert.ok(res.violations.some((v) => v.message.includes("better-sqlite3")));
+        assert.ok(res.violations.some((v) => v.file === "pi-subagents"));
+        assert.ok(res.violations.some((v) => v.file === "billion-context-patched/src/storage/mysql.ts"));
+        assert.ok(res.violations.some((v) => v.file === "billion-context-patched/benchmarks/bad.ts" && v.message.includes("AWS")));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("loadOptions defaults to loopback host 127.0.0.1 and Antigravity upstream", () => {
+    const opts = loadOptions({});
+    assert.equal(opts.host, "127.0.0.1");
+    assert.equal(opts.upstream, "https://daily-cloudcode-pa.googleapis.com");
 });
