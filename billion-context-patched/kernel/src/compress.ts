@@ -884,6 +884,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // #3769: capture which blocks already exist so, after the loop, we can tell
     // which were created by THIS fold and where it starts (for the orphan sweep).
     const preFoldBlockIds = new Set(state.blocks.map((b) => b.blockId));
+    // Track blocks created or refolded in THIS SAME batch so later sibling
+    // ranges keep out of them instead of mistaking a pair-widened seam overlap
+    // for a #1592 re-fold and silently deactivating the sibling (losing its
+    // summary).
+    const sameBatchBlockIds = new Set<string>();
 
 
     for (const spec of input.ranges) {
@@ -911,6 +916,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
               blockIds: decision.blocks.map((block) => block.blockId),
               minFloorCovered: batchFloorByTotal,
             });
+            for (const block of decision.blocks) {
+              sameBatchBlockIds.add(block.blockId);
+            }
             blocksCreated += decision.blocks.length;
           } catch (error) {
             applyErrors.push(
@@ -964,8 +972,15 @@ export function createCore(ports: Ports = {}): CompressionCore {
           protectedMessageIds,
           countTokens,
           preExistingCoverage,
+          sameBatchBlockIds,
           minFloorCovered: batchFloorByTotal,
         });
+        if (outcome.createdBlockId) {
+          sameBatchBlockIds.add(outcome.createdBlockId);
+        }
+        if (outcome.refolded) {
+          for (const id of outcome.refolded) sameBatchBlockIds.add(id);
+        }
         blocksCreated += outcome.noop
           ? 0
           : outcome.refolded
@@ -2133,6 +2148,7 @@ interface SingleRangeInput {
   protectedMessageIds?: Set<string>;
   countTokens: (text: string) => number;
   preExistingCoverage: Set<string>;
+  sameBatchBlockIds?: ReadonlySet<string>;
   /** #5894: the caller's batch-level FLOOR check already covered this summary
    *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
    *  per-range min; EMPTY + MAX stay enforced. */
@@ -2142,6 +2158,7 @@ interface SingleRangeInput {
 interface SingleRangeOutcome {
   tokens: number;
   warnings: string[];
+  createdBlockId?: string;
   /** #400: set when the range ended as an in-place refold instead of creating
    * a fresh block — the ids of the blocks updated (caller counts these, not 1). */
   refolded?: string[];
@@ -2164,6 +2181,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     startRef: input.spec.startRef,
     endRef: input.spec.endRef,
     preExistingCoverage: input.preExistingCoverage,
+    sameBatchBlockIds: input.sameBatchBlockIds,
     protectedMessageIds: input.protectedMessageIds,
     warnings,
   });
@@ -2209,8 +2227,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   }
   const {
     filteredIds,
+    directMessageIds,
     consumedBlockIds,
     boundaryKeptBlockIds,
+    sameBatchKeptBlockIds,
     effectiveMessageIds,
     outputTier,
     isBlockBoundary,
@@ -2305,8 +2325,13 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
         [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id))) ||
       // #7770: the auto-split may have emptied effectiveMessageIds by stripping
       // the kept higher-tier block's coverage — that range IS the "already
-      // covered by active block(s)" class, not "protected or filtered".
-      (effectiveMessageIds.size === 0 && boundaryKeptBlockIds.length > 0);
+      // covered by active block(s)" class, not "protected or filtered". Same
+      // when a same-batch sibling already claimed the entire seam span (guarded
+      // by directMessageIds.length === 0 so ranges whose uncovered remainder
+      // was dropped by protection/media filters keep the protected wording).
+      (effectiveMessageIds.size === 0 &&
+        directMessageIds.length === 0 &&
+        (boundaryKeptBlockIds.length > 0 || sameBatchKeptBlockIds.length > 0));
     return {
       tokens: 0,
       warnings: [
@@ -2378,7 +2403,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     if (consumed) consumed.active = false;
   }
 
-  return { tokens: compressedTokens, warnings };
+  return { tokens: compressedTokens, warnings, createdBlockId: blockId };
 }
 
 /**

@@ -5,7 +5,7 @@
 ## 核心职责与不可违反不变量
 
 1. **三层不可变压缩/解压与配对保护**：
-   - `compress` 按解析边界成块（倒序范围自动归一化）并依三级合并配置按需注入 `anchoredSummary`、`selfCompactRubric` 与 `languagePreservation`；`decompress` 以不可变状态停用目标块并级联处理嵌套血缘。
+   - `compress` 按解析边界成块（倒序范围自动归一化）并依三级合并配置按需注入 `anchoredSummary`、`selfCompactRubric` 与 `languagePreservation`；同批多区间跨 tool/reasoning 配对接缝时遵循先到先得，后序区间仅剔除已归属同批 sibling 块的重叠消息而不将其误判为 `#1592` re-fold 吞噬；`decompress` 以不可变状态停用目标块并级联处理嵌套血缘。
    - 所有块状态变更必须维持 `tool_use`/`tool_result` 与 `reasoning`/`thinking` 配对完整，并严格尊重近期保护窗口。
 2. **无损 CCR 内容仓库、报错豁免与确定性预览**：
    - `storeOriginal` / `retrieveByRef` 对相同文本按内容哈希去重、同 `ref` 遵循 append-only 先写先得，还原后与原件 SHA-256 100% 一致。

@@ -88,6 +88,14 @@ export interface UnitProjectionInput {
    *  them. Set only by projectUnit's own shrink retry; external callers must
    *  never pass it. */
   excludeNestedBlockIds?: ReadonlySet<string>;
+  /** Block ids created (or refolded) earlier in THIS SAME applyCompression
+   *  batch. A later sibling range in the same batch must never swallow a
+   *  block created moments earlier when pair-boundary widening crosses the
+   *  seam between disjoint requested spans (doing so deactivates the sibling
+   *  and silently drops its summary). Keep out of these siblings during
+   *  pair-widening clamping, exclude them from consumedBlockIds, and strip
+   *  their coverage from effectiveMessageIds (first-come-first-served). */
+  sameBatchBlockIds?: ReadonlySet<string>;
 }
 
 export interface UnitProjectionFatal {
@@ -114,6 +122,10 @@ export interface UnitProjection {
   /** #7770: nested active blocks at a HIGHER tier than the fold target that
    *  the auto-split kept active and uncovered (see the strip above). */
   boundaryKeptBlockIds: string[];
+  /** Same-batch sibling active blocks whose overlapping coverage was kept
+   *  active and stripped from this range's effectiveMessageIds (never
+   *  swallowed by a later range in the same compress batch). */
+  sameBatchKeptBlockIds: string[];
   effectiveMessageIds: Set<string>;
   directMessageIds: string[];
   filteredIds: string[];
@@ -200,6 +212,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // quadratic the shared context exists to prevent.
     clampIndexById,
     clampBlockSpans,
+    input.sameBatchBlockIds,
   );
   const skippedCarrierIds = adjustedIds.filter((id) => liveCarrierIds.has(id));
   if (skippedCarrierIds.length > 0) {
@@ -240,9 +253,12 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   }
 
   const isBlockBoundary = resolved.boundaryKind === "block";
+  const targetTierNestedIds = input.sameBatchBlockIds?.size
+    ? resolved.nestedBlockIds.filter((id) => !input.sameBatchBlockIds!.has(id))
+    : resolved.nestedBlockIds;
   const targetTier = resolveTargetTier(
     input.state,
-    resolved.nestedBlockIds,
+    targetTierNestedIds,
     isBlockBoundary,
   );
   const outputTier = isBlockBoundary
@@ -261,6 +277,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     : [];
   let consumedBlockIds = resolved.nestedBlockIds.filter((id) => {
     if (input.excludeNestedBlockIds?.has(id)) return false;
+    if (input.sameBatchBlockIds?.has(id)) return false;
     const block = blockById(input.state, id);
     return block?.active && block.tier === targetTier;
   });
@@ -289,6 +306,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   // refusals stay reserved for protected-zone splits.
   const boundaryKeptBlockIds = resolved.nestedBlockIds.filter((id) => {
     if (input.excludeNestedBlockIds?.has(id)) return false;
+    if (input.sameBatchBlockIds?.has(id)) return false;
     const block = blockById(input.state, id);
     return block?.active === true && block.tier > targetTier;
   });
@@ -308,6 +326,23 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     warnings.push(
       `Auto-split at tier boundary: ${keptDesc} ${singular ? "sits" : "sit"} inside ${input.startRef}..${input.endRef} at a higher tier than the fold target (tier ${targetTier}) — ${singular ? "it stays" : "they stay"} active and ${singular ? "is" : "are"} NOT re-covered; the new block covers only the range's tier-${targetTier} content. To distill ${singular ? "it" : "them"} further, merge ${singular ? "it" : "each"} with same-tier block(s).`,
     );
+  }
+
+  // First-come-first-served same-batch sibling isolation: strip any ids already
+  // owned by active blocks created earlier in THIS SAME compress batch so
+  // effectiveMessageIds never overlaps a sibling (even when pair-widening pulled
+  // the sibling across the seam into this range's requested edge).
+  const sameBatchKeptBlockIds: string[] = [];
+  if (input.sameBatchBlockIds && input.sameBatchBlockIds.size > 0) {
+    for (const sameBatchId of input.sameBatchBlockIds) {
+      const sibling = blockById(input.state, sameBatchId);
+      if (!sibling || !sibling.active) continue;
+      let stripped = false;
+      for (const id of sibling.effectiveMessageIds) {
+        if (effectiveMessageIds.delete(id)) stripped = true;
+      }
+      if (stripped) sameBatchKeptBlockIds.push(sameBatchId);
+    }
   }
 
   const directMessageIds = [...effectiveMessageIds].filter(
@@ -873,6 +908,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       nestedBlockIds: [...resolved.nestedBlockIds],
       consumedBlockIds,
       boundaryKeptBlockIds,
+      sameBatchKeptBlockIds,
       effectiveMessageIds,
       directMessageIds,
       filteredIds,
@@ -978,6 +1014,7 @@ export function buildProjectionShared(
 /** Contiguous index span [start..end] one active block covers over the
  *  message array being projected. */
 export interface BlockIndexSpan {
+  blockId: string;
   start: number;
   end: number;
 }
@@ -1000,7 +1037,9 @@ function buildBlockIndexSpans(
       if (start === undefined || idx < start) start = idx;
       if (end === undefined || idx > end) end = idx;
     }
-    if (start !== undefined && end !== undefined) spans.push({ start, end });
+    if (start !== undefined && end !== undefined) {
+      spans.push({ blockId: block.blockId, start, end });
+    }
   }
   spans.sort((a, b) => a.start - b.start);
   return spans;
@@ -1128,6 +1167,10 @@ function clampAdjustmentAtCoverage(
    *  touched is a drag-in and stays out. Undefined (hand-built inputs,
    *  coverage-free spans) keeps the pure keep-out behavior. */
   blockSpans?: ReadonlyArray<BlockIndexSpan>,
+  /** Blocks created earlier in this same applyCompression batch: never treat
+   *  a seam overlap with them as a #1592 re-fold (always KEEP-OUT so the
+   *  earlier sibling stays active and its summary is preserved). */
+  sameBatchBlockIds?: ReadonlySet<string>,
 ): string[] {
   if (!coverage || coverage.size === 0 || adjustedIds.length === 0) {
     return adjustedIds;
@@ -1174,6 +1217,8 @@ function clampAdjustmentAtCoverage(
   //    (nested/consumed machinery resolves the drag to fold-nothing).
   const intersectsRequested = (span: BlockIndexSpan): boolean =>
     resolved.startIndex <= span.end && resolved.endIndex >= span.start;
+  const mayContainSpan = (span: BlockIndexSpan): boolean =>
+    !sameBatchBlockIds?.has(span.blockId) && intersectsRequested(span);
   // Pull the widened TAIL back to just before the first covered member of a
   // disjoint block, contain a re-folded one, and the widened HEAD likewise.
   // Only the WIDENED portion is clamped — covered ids inside the requested
@@ -1185,7 +1230,7 @@ function clampAdjustmentAtCoverage(
       continue;
     }
     const span = spanAt(i);
-    if (span && intersectsRequested(span)) {
+    if (span && mayContainSpan(span)) {
       if (endIdx < span.end) {
         endIdx = span.end;
         clamped = true;
@@ -1203,7 +1248,7 @@ function clampAdjustmentAtCoverage(
       continue;
     }
     const span = spanAt(i);
-    if (span && intersectsRequested(span)) {
+    if (span && mayContainSpan(span)) {
       if (startIdx > span.start) {
         startIdx = span.start;
         clamped = true;
