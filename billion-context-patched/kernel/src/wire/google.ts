@@ -542,7 +542,40 @@ function reasoningPart(m: BiliMessage): GooglePart | undefined {
 
 function toolCallPart(m: BiliMessage): GooglePart {
   const head = rawParts(m)[0];
-  if (head && head.functionCall) return head;
+  if (head && head.functionCall) {
+    // #8153: project retired line-form compress stubs onto rawGoogleParts so
+    // outbound Gemini payloads actually shed the 10-45KB original args while
+    // preserving head.thoughtSignature, functionCall.id, name, etc.
+    if (
+      typeof m.text === "string" &&
+      m.text.includes(STALE_CALL_STUB_ANCHOR)
+    ) {
+      const start = m.text.indexOf("{");
+      if (start >= 0) {
+        const rawArgs = m.text.slice(start);
+        const parsed = jsonValue(rawArgs);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          typeof (parsed as { content?: unknown }).content === "string" &&
+          (parsed as { content: string }).content.startsWith(
+            STALE_CALL_STUB_ANCHOR,
+          )
+        ) {
+          if (jsonText(head.functionCall.args) === rawArgs) return head;
+          return {
+            ...head,
+            functionCall: {
+              ...head.functionCall,
+              args: parsed,
+            },
+          };
+        }
+      }
+    }
+    return head;
+  }
   return {
     functionCall: {
       name: m.toolName ?? "unknown",
@@ -556,6 +589,9 @@ function toolCallPart(m: BiliMessage): GooglePart {
 const EMERGENCY_TRUNCATE_MARKER_RE =
   /\n\n\.\.\.\[truncated for context space\] — original ~\d+ tokens\]\.\.\.\n\n/;
 const ABSORB_APPEND_ANCHOR = "\n\n[ACP absorb] This tool result (";
+const STALE_CALL_STUB_ANCHOR = "[stale compress — summary archived";
+const STALE_RESULT_STUB_PREFIX =
+  "[Compressed — stale pair retired to a recall pointer;";
 
 function functionResponseCanonicalText(
   fr: NonNullable<GooglePart["functionResponse"]>,
@@ -631,6 +667,35 @@ function projectAbsorbIntoResponse(
   return { ...rec, acp_absorb: absorbSuffix };
 }
 
+function projectOutputTextIntoResponses(
+  raw: GooglePart[],
+  output: string,
+): GooglePart[] {
+  let changed = false;
+  const projected = raw.map((p) => {
+    const fr = p.functionResponse!;
+    const resp = fr.response;
+    if (
+      resp &&
+      typeof resp === "object" &&
+      !Array.isArray(resp) &&
+      Object.keys(resp as Record<string, unknown>).length === 1 &&
+      (resp as Record<string, unknown>).output === output
+    ) {
+      return p;
+    }
+    changed = true;
+    return {
+      ...p,
+      functionResponse: {
+        ...fr,
+        response: { output },
+      },
+    };
+  });
+  return changed ? projected : raw;
+}
+
 function toolResultParts(m: BiliMessage): GooglePart[] {
   const raw = rawParts(m);
   if (raw.length > 0 && raw.every((p) => p.functionResponse)) {
@@ -638,30 +703,7 @@ function toolResultParts(m: BiliMessage): GooglePart[] {
       // 1. CCR (or batch-prune) stored placeholder: project into response.output
       //    so rawGoogleParts never bypasses the kernel replacement with the raw payload.
       if (isStoredPlaceholderText(m.text)) {
-        const placeholder = m.text;
-        let changed = false;
-        const projected = raw.map((p) => {
-          const fr = p.functionResponse!;
-          const resp = fr.response;
-          if (
-            resp &&
-            typeof resp === "object" &&
-            !Array.isArray(resp) &&
-            Object.keys(resp as Record<string, unknown>).length === 1 &&
-            (resp as Record<string, unknown>).output === placeholder
-          ) {
-            return p;
-          }
-          changed = true;
-          return {
-            ...p,
-            functionResponse: {
-              ...fr,
-              response: { output: placeholder },
-            },
-          };
-        });
-        return changed ? projected : raw;
+        return projectOutputTextIntoResponses(raw, m.text);
       }
 
       // 2. Emergency truncation: when emergencyTruncateNode clipped m.text,
@@ -720,6 +762,13 @@ function toolResultParts(m: BiliMessage): GooglePart[] {
           };
         });
         if (changed) return projected;
+      }
+
+      // 4. Aged line-form compress receipt stub (#8153): project onto
+      //    functionResponse.response.output so outbound Google payloads shed
+      //    the retired full receipt while keeping name/id/parts intact.
+      if (m.text.startsWith(STALE_RESULT_STUB_PREFIX)) {
+        return projectOutputTextIntoResponses(raw, m.text);
       }
     }
     return raw;

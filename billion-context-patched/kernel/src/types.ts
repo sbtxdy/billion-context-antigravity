@@ -656,6 +656,11 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
+  /** #8153: denominator for the nudge percentage bands (usage, pressure,
+   *  escalation) — the UNRESERVED window the host declares, while
+   *  `modelContextLimit` may carry the output-headroom-reserved judging
+   *  window. Absent = bands judge against `modelContextLimit` (legacy). */
+  bandBaseLimit?: number;
   /** Instant tool-result absorption (see absorb.ts). Absent/disabled = feature off. */
   absorb?: AbsorbConfig;
   /** #5765: block-lifecycle tools (acp_retire/acp_restore/acp_rewrite).
@@ -814,6 +819,8 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
+   *   - escalationBand (1/0): the nudge was armed by the escalation band
+   *     [maxContextLimitPct - 0.05, maxContextLimitPct) (#8153).
    *   - pendingTokenScale: host calibration multiplier applied to pending
    *     tier mass threshold checks (omitted when 1).
    *   - pendingT1Calibrated: calibrated T1 pending tokens when scale != 1.
