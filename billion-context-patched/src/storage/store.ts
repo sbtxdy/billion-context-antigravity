@@ -19,8 +19,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import { log as loggerLog } from "../logger.js";
+import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent } from "./identity.js";
@@ -675,6 +677,37 @@ export function dbFileIsAlreadyWal(dbPath: string): boolean {
     }
 }
 
+function isSameFilesystemPath(a: string, b: string): boolean {
+    const ra = resolve(a);
+    const rb = resolve(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function isPathUnderTemp(targetPath: string): boolean {
+    const normTarget = resolve(targetPath);
+    const normTmp = resolve(tmpdir());
+    if (process.platform === "win32") {
+        const lt = normTarget.toLowerCase();
+        const lb = normTmp.toLowerCase();
+        const prefix = lb.endsWith(sep) ? lb : lb + sep;
+        return lt === lb || lt.startsWith(prefix);
+    }
+    const prefix = normTmp.endsWith(sep) ? normTmp : normTmp + sep;
+    return normTarget === normTmp || normTarget.startsWith(prefix);
+}
+
+function isSharedTopologyPath(dbPath: string): boolean {
+    if (!isSameFilesystemPath(dbPath, join(sessionsDir(), "index.db"))) return false;
+    if (
+        process.env.NODE_TEST_CONTEXT !== undefined &&
+        process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY !== "1" &&
+        isPathUnderTemp(dbPath)
+    ) {
+        return false;
+    }
+    return true;
+}
+
 export class UnifiedStore {
     readonly engine: SqliteEngineName;
     /** Where the engine came from (#2833): builtin / host / self-downloaded — logged at enable so field diagnosis can tell which acquisition path a lane ran on. */
@@ -693,6 +726,14 @@ export class UnifiedStore {
     private readonly foreignLockHolder: { pid: number } | null;
     private readonly lockPath: string | null;
     private readonly dbPath: string;
+    /** #8167: true when this store sits at the ONE path every bili peer
+     *  resolves by default (the machine-global sessions dir's index.db) —
+     *  the only place another process can target the SAME file. There,
+     *  close() skips the normal handle close: a kernel close of a shared WAL
+     *  connection can unlink a live peer's -wal/-shm. A store on any other
+     *  path has no possible peer, so it keeps the normal close and releases
+     *  its handle for caller cleanup (Windows EBUSY). */
+    readonly sharedTopology: boolean;
     private lastIntegrityOk = false;
     private sawForeignWriter = false;
     private releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null = null;
@@ -705,6 +746,7 @@ export class UnifiedStore {
         this.lockPath = lockPath;
         this.foreignLockHolder = foreignLockHolder;
         this.dbPath = dbPath;
+        this.sharedTopology = isSharedTopologyPath(dbPath);
     }
 
     static open(
@@ -713,6 +755,7 @@ export class UnifiedStore {
         opts?: { walJournalSizeLimitBytes?: number },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
+        const sharedHere = isSharedTopologyPath(path);
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -789,8 +832,12 @@ export class UnifiedStore {
                 // shadow's integrity guard (#4175) and left the corrupt set in
                 // place forever. Transient shapes (BUSY/IOERR/CANTOPEN) stay raw:
                 // quarantining a locked-but-healthy index would be the bug.
+                // #8167: same shared-topology rule as close() — a normal close
+                // of a connection whose WAL may be shared can unlink the peer's
+                // -wal/-shm; PRIVATE path closes normally (Windows EBUSY, #4347),
+                // SHARED path stays open until process exit.
                 recordIntegrityOutcome(path, false, Date.now() - started, String(err).slice(0, 400));
-                db.close();
+                if (!sharedHere) db.close();
                 const detail = sqliteCorruptionDetail(err);
                 if (detail !== null) {
                     // 2026-10-30 owner policy (final form): this FRESH in-boot
@@ -809,7 +856,9 @@ export class UnifiedStore {
                 // signal (shadow layer alarms + starts without the index),
                 // persist nothing — every future boot rechecks with its own
                 // live scan.
-                db.close();
+                // #8167 shared-topology rule: PRIVATE path closes, SHARED path
+                // stays open until process exit so it never unlinks a live peer's WAL.
+                if (!sharedHere) db.close();
                 throw new StorageIntegrityError(path, verdict.slice(0, 400));
             }
             // #7156 review: never cache an ok verdict stamped while a live
@@ -834,15 +883,18 @@ export class UnifiedStore {
         // withdrawn — no lane condition blocks anymore. The real hazard, two
         // instances writing the SAME session, has its own per-session alarm
         // (the #3923 split-brain contest). A dead pid means a stale lock:
-        // take it over.
+        // take it over. #8167: a LIVE foreign pid means the first writer owns
+        // the file — record it as our holder but do NOT overwrite it.
         const lockPath = `${path}.lock`;
         let foreignLockHolder: { pid: number } | null = null;
+        let stampLock = true;
         try {
             if (existsSync(lockPath)) {
                 const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
                 const pid = typeof parsed.pid === "number" ? parsed.pid : null;
                 if (pid !== null && pid !== process.pid && processAlive(pid)) {
                     foreignLockHolder = { pid };
+                    stampLock = false;
                     // When stale entries share the pid (restarted instance),
                     // the newest startedAt is the live one.
                     const peer = listInstances()
@@ -860,7 +912,7 @@ export class UnifiedStore {
                     recordSecondProcessOwner(pid, { lane: peer?.lane, instanceId: peer?.instanceId, benign: true });
                 }
             }
-            writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+            if (stampLock) writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
         } catch (err) {
             loggerLog("warn", `[storage] lockfile discipline skipped for ${path}: ${String(err)}`);
         }
@@ -915,7 +967,10 @@ export class UnifiedStore {
             // #5108/#4816: large stores (> sync threshold) skip the pre-migration
             // scan, so a corruption can surface HERE first — classify it the same
             // way instead of letting an unexplained raw driver error out.
-            db.close();
+            // #8167 shared-topology rule as in close(): PRIVATE path closes
+            // normally (frees file for Windows move-aside); SHARED path keeps
+            // handle open until process exit so it never unlinks a peer's WAL.
+            if (!sharedHere) db.close();
             const detail = sqliteCorruptionDetail(err);
             if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
             throw err;
@@ -993,6 +1048,9 @@ export class UnifiedStore {
         }
         this.webSummaryCache.clear();
         this.webSummaryDataVersion = null;
+        this.stateFieldCache.clear();
+        this.refsSyncMemo.clear();
+        this.retiredCountMemo.clear();
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation
         // as open(): a checkpoint hiccup logs and never throws — callers treat
@@ -1009,7 +1067,9 @@ export class UnifiedStore {
         } catch (err) {
             loggerLog("warn", `[storage] WAL checkpoint on close failed: ${String(err)}`);
         }
-        this.db.close();
+        if (!this.sharedTopology) {
+            this.db.close();
+        }
         // #4609: a clean close of a VERIFIED store refreshes the PASS memo onto
         // post-checkpoint stats so the next boot skips the rescan. FAIL verdicts
         // are alarm-only by owner policy (2026-10-30) and are never cached,
@@ -1038,14 +1098,20 @@ export class UnifiedStore {
                 loggerLog("info", `[storage] skipping the close-time integrity-cache refresh for ${this.dbPath}: a live foreign writer was seen during this lifetime — the file may have changed outside this process's verified writes, so the next boot re-scans fresh (#7156)`);
             }
         }
-        // #4175: release the ownership lockfile on a clean close so the next
-        // open in another process is not told a dead pid holds it. When a
-        // foreign holder was reported at open we never owned the lock — leave it.
-        if (this.lockPath !== null && this.foreignLockHolder === null) {
+        // #4175/#8167: only a lockfile that still records US may be unlinked —
+        // the file records the FIRST live writer (later openers no longer
+        // overwrite it), so whoever's pid the file holds owns its lifetime.
+        if (this.lockPath !== null) {
             try {
-                unlinkSync(this.lockPath);
+                const parsed = JSON.parse(readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
+                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
+                if (pid === process.pid) {
+                    unlinkSync(this.lockPath);
+                } else {
+                    loggerLog("info", `[storage] leaving ${this.lockPath} in place on close: it records pid ${pid}, not ours (${process.pid}) — the first live writer owns the file's lifetime (#8167)`);
+                }
             } catch {
-                /* best-effort: a stale lock is taken over at next open */
+                /* best-effort: a missing or unreadable lock needs no cleanup; a stale one is taken over at next open */
             }
         }
     }
@@ -1058,11 +1124,10 @@ export class UnifiedStore {
     /** #4612: a live pid besides ours currently writing this db — the union of
      *  two evidence sources: (1) the foreign holder captured at open, re-validated
      *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — every opener overwrites the lockfile with
-     *  its own pid on open, so this catches an instance that started AFTER us.
-     *  Null when no live foreign writer is provably present; an unreadable
-     *  lockfile means "no evidence" (fail-open) — callers need proof of
-     *  liveness to refuse, not certainty of absence. */
+     *  pointing at another live pid — #8167: the file records the FIRST live
+     *  writer (later openers no longer overwrite it), so this proves the first
+     *  writer's liveness even when we opened second. A LATER writer is invisible
+     *  to the file. Null when no live foreign writer is provably present. */
     activeForeignWriter(): number | null {
         if (this.foreignLockHolder !== null && processAlive(this.foreignLockHolder.pid)) {
             return this.foreignLockHolder.pid;
@@ -1224,34 +1289,39 @@ export class UnifiedStore {
      *  with no incoming rows keep their column copy (the read path falls
      *  back to it); rows always win over the column on read. */
     private applyStateFields(sessionId: string, fields: Record<string, string>): void {
-        const existing = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
+        const existing = this.stateFieldCache.get(sessionId) ?? this.readStateFieldRows(sessionId);
         const upsert = this.db.prepare(
             "INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
             "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
         );
-        for (const r of existing) {
-            if (fields[r.field] === undefined) {
-                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, r.field);
+        for (const field of Object.keys(existing)) {
+            if (fields[field] === undefined) {
+                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, field);
             }
         }
         for (const [field, valueJson] of Object.entries(fields)) {
-            const row = existing.find((r) => r.field === field);
-            if (row && row.value_json === valueJson) continue;
+            if (existing[field] === valueJson) continue;
             upsert.run(sessionId, field, valueJson);
         }
+        this.setStateFieldCache(sessionId, { ...fields });
+    }
+
+    private readStateFieldRows(sessionId: string): Record<string, string> {
+        const rows = this.db
+            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
+            .all(sessionId) as { field: string; value_json: string }[];
+        const out: Record<string, string> = {};
+        for (const r of rows) out[r.field] = r.value_json;
+        return out;
     }
 
     /** #6785 step 8: the unbounded CompressionState field rows (null when
      *  the session has none — legacy sessions read from the column). */
     getStateFields(sessionId: string): Record<string, string> | null {
-        const rows = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
-        if (rows.length === 0) return null;
-        const out: Record<string, string> = {};
-        for (const r of rows) out[r.field] = r.value_json;
+        const out = this.readStateFieldRows(sessionId);
+        const keys = Object.keys(out);
+        if (keys.length === 0) return null;
+        this.setStateFieldCache(sessionId, { ...out });
         return out;
     }
 
@@ -1344,6 +1414,47 @@ export class UnifiedStore {
      *  keep the authoritative-set discipline.
      */
 
+    /** Steady-state saves re-send the SAME ref array. Reading it back
+     *  (103k rows on a long session) and diffing it in JS was the last
+     *  per-save stall (~600 ms). The applied state is memoized as
+     *  (digest of the incoming set, stamp = count:max(ord) of the table);
+     *  when the DB still shows the memoized stamp and the incoming digest
+     *  matches, the reconcile is provably a no-op and is skipped whole. */
+    private refsSyncMemo = new Map<string, { digest: string; stamp: string }>();
+
+    /** The last state_fields map this process wrote or observed for a
+     *  session. The change check in applyStateFields otherwise re-reads every
+     *  field row on each save — a long session carries multi-megabyte
+     *  tsStamps/lastPassIds rows there, so the read alone cost ~150 ms per
+     *  save to discover that nothing had changed. Invalidated wherever the
+     *  rows are deleted, and dropped after a rolled-back ingest so the next
+     *  save re-reads instead of diffing against a snapshot that never
+     *  committed. */
+    private stateFieldCache = new Map<string, Record<string, string>>();
+
+    /** Retired-row signature (count:max(retired_at)) per session, recorded by
+     *  the last ingest — a change means a covered id's live span may have
+     *  moved, so the steady-state shortcut must not apply. */
+    private retiredCountMemo = new Map<string, string>();
+
+    private setStateFieldCache(sessionId: string, val: Record<string, string>): void {
+        this.stateFieldCache.delete(sessionId);
+        this.stateFieldCache.set(sessionId, val);
+        if (this.stateFieldCache.size > 128) {
+            const oldest = this.stateFieldCache.keys().next();
+            if (!oldest.done) this.stateFieldCache.delete(oldest.value);
+        }
+    }
+
+    private setRetiredCountMemo(sessionId: string, sig: string): void {
+        this.retiredCountMemo.delete(sessionId);
+        this.retiredCountMemo.set(sessionId, sig);
+        if (this.retiredCountMemo.size > 128) {
+            const oldest = this.retiredCountMemo.keys().next();
+            if (!oldest.done) this.retiredCountMemo.delete(oldest.value);
+        }
+    }
+
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
@@ -1351,7 +1462,7 @@ export class UnifiedStore {
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
-        const ok = this.db.transaction((): boolean => {
+        const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
             let existingActiveSeqs: Set<number> | undefined;
@@ -1778,9 +1889,54 @@ export class UnifiedStore {
             // sentinel — a [0,0] would read back as a REAL claim over seq 0
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
+            // Steady-state detection — every incoming block matches the stored
+            // row. Then nothing below can produce a write: the coverage span
+            // queries (40-50k covered ids on a long session, 400-600 ms) and
+            // the per-block re-stamp loop are both pure overhead.
+            let blocksUnchanged = !skipIncomingBlocks && storedBlocks.size === input.blocks.length;
+            if (blocksUnchanged) {
+                for (const b of input.blocks) {
+                    const ex = storedBlocks.get(b.blockId);
+                    const explicitInline = typeof b.summaryBytes === "string" ? b.summaryBytes : null;
+                    const inlineMatches = explicitInline !== null
+                        ? (ex?.summary_bytes !== null && ex?.summary_bytes !== undefined && decodeInlineBlockBytes(ex.summary_bytes) === explicitInline)
+                        : (ex?.summary_bytes === null || (ex?.summary_bytes !== undefined && decodeInlineBlockBytes(ex.summary_bytes) === b.summary));
+                    if (
+                        !ex ||
+                        ex.start_seq < 0 ||
+                        ex.end_seq < 0 ||
+                        ex.ord !== b.ord ||
+                        ex.tier !== b.tier ||
+                        ex.summary_hash !== b.summaryHash ||
+                        (ex.one_hash ?? null) !== (b.oneHash ?? null) ||
+                        ex.active !== (b.active ? 1 : 0) ||
+                        ex.created_at !== b.createdAt ||
+                        ex.covered_hash !== b.coveredHash ||
+                        ex.payload_json !== b.payloadJson ||
+                        (ex.supersedes_block_id ?? null) !== (b.supersedesBlockId ?? null) ||
+                        (ex.start_ref ?? null) !== (b.startRef ?? null) ||
+                        (ex.end_ref ?? null) !== (b.endRef ?? null) ||
+                        !inlineMatches
+                    ) {
+                        blocksUnchanged = false;
+                        break;
+                    }
+                }
+            }
+            // #4801 guard: a retirement/reactivation re-demotes covered ids
+            // (the stored bound may no longer be the live one), so always
+            // track the retired signature and force the exact path on change.
+            if (!skipIncomingBlocks && input.blocks.length > 0) {
+                const retiredRow = this.db
+                    .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(retired_at), 0) AS m FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
+                    .get(s.sessionId) as { c: number; m: number };
+                const retiredSig = `${Number(retiredRow.c)}:${Number(retiredRow.m)}`;
+                if (this.retiredCountMemo.get(s.sessionId) !== retiredSig) blocksUnchanged = false;
+                this.setRetiredCountMemo(s.sessionId, retiredSig);
+            }
             const seqSpanById = new Map<string, [number, number]>();
             const fastBlockBounds = new Map<string, [number, number]>();
-            if (!skipIncomingBlocks && input.blocks.length > 0) {
+            if (!blocksUnchanged && !skipIncomingBlocks && input.blocks.length > 0) {
                 // point query over the covered ids only (PR #4725 N3): a
                 // full-session scan per save taxed every session with blocks.
                 // On verified append-only delta saves, unchanged blocks with valid
@@ -1867,7 +2023,7 @@ export class UnifiedStore {
                     end_msgid = COALESCE(excluded.end_msgid, blocks.end_msgid)`,
             );
             for (const b of input.blocks) {
-                if (skipIncomingBlocks) continue;
+                if (blocksUnchanged || skipIncomingBlocks) continue;
                 const [bStartSeq, bEndSeq] = fastBlockBounds.get(b.blockId) ?? boundsForCovered(b.payloadJson);
                 const ex = storedBlocks.get(b.blockId);
                 const bStartMsgid = ex?.start_msgid ?? null;
@@ -1988,48 +2144,73 @@ export class UnifiedStore {
             // mid-batch and rolls the whole ingest back. If a future producer
             // can reorder survivors upward, add a delete-all fallback around
             // the write phase below.
-            const oldRefs = new Map<string, { ord: number; ref: string; refNum: number | null }>();
-            for (const row of this.db
-                .prepare("SELECT raw_id, ord, ref, ref_num FROM refs WHERE session_id = ?")
-                .all(s.sessionId) as Array<{ raw_id: string; ord: number; ref: string; ref_num: number | null }>) {
-                oldRefs.set(row.raw_id, { ord: row.ord, ref: row.ref, refNum: row.ref_num });
+            const refsParts: string[] = new Array(input.refs.length);
+            let refsMaxOrd = -1;
+            for (let i = 0; i < input.refs.length; i++) {
+                const r = input.refs[i];
+                if (r.ord > refsMaxOrd) refsMaxOrd = r.ord;
+                refsParts[i] = `${r.ord}\u0000${r.rawId}\u0000${r.ref}\u0000${r.refNum ?? ""}`;
             }
-            const goneRefIds: string[] = [];
-            const touchedRefs: RefRow[] = [];
-            for (const r of input.refs) {
-                const o = oldRefs.get(r.rawId);
-                if (!o || o.ord !== r.ord || o.ref !== r.ref || o.refNum !== r.refNum) {
-                    touchedRefs.push(r);
-                } else {
-                    oldRefs.delete(r.rawId); // matched and unmodified — consume it
+            const refsDigest = sha256Hex(refsParts.join("\u0001"));
+            const refsStampRow = this.db
+                .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(ord), -1) AS m FROM refs WHERE session_id = ?")
+                .get(s.sessionId) as { c: number; m: number };
+            const refsStamp = `${Number(refsStampRow.c)}:${Number(refsStampRow.m)}`;
+            const refsMemo = this.refsSyncMemo.get(s.sessionId);
+            const refsUnchanged =
+                refsMemo !== undefined && refsMemo.digest === refsDigest && refsMemo.stamp === refsStamp;
+            if (!refsUnchanged) {
+                const oldRefs = new Map<string, { ord: number; ref: string; refNum: number | null }>();
+                for (const row of this.db
+                    .prepare("SELECT raw_id, ord, ref, ref_num FROM refs WHERE session_id = ?")
+                    .all(s.sessionId) as Array<{ raw_id: string; ord: number; ref: string; ref_num: number | null }>) {
+                    oldRefs.set(row.raw_id, { ord: row.ord, ref: row.ref, refNum: row.ref_num });
                 }
-            }
-            for (const rawId of oldRefs.keys()) goneRefIds.push(rawId);
-            if (goneRefIds.length > 0) {
-                const perChunk = REF_STMT_MAX_PARAMS - 1; // reserve the leading session_id slot
-                for (let i = 0; i < goneRefIds.length; i += perChunk) {
-                    const ids = goneRefIds.slice(i, i + perChunk);
-                    this.db
-                        .prepare(
-                            "DELETE FROM refs WHERE session_id = ? AND raw_id IN (" + ids.map(() => "?").join(", ") + ")",
-                        )
-                        .run(s.sessionId, ...ids);
+                const goneRefIds: string[] = [];
+                const touchedRefs: RefRow[] = [];
+                for (const r of input.refs) {
+                    const o = oldRefs.get(r.rawId);
+                    if (!o || o.ord !== r.ord || o.ref !== r.ref || o.refNum !== r.refNum) {
+                        touchedRefs.push(r);
+                    } else {
+                        oldRefs.delete(r.rawId); // matched and unmodified — consume it
+                    }
                 }
-            }
-            if (touchedRefs.length > 0) {
-                const colsPerRow = 5;
-                const perChunk = Math.floor(REF_STMT_MAX_PARAMS / colsPerRow);
-                for (let i = 0; i < touchedRefs.length; i += perChunk) {
-                    const rows = touchedRefs.slice(i, i + perChunk);
-                    const params: unknown[] = [];
-                    for (const r of rows) params.push(s.sessionId, r.ord, r.rawId, r.ref, r.refNum);
-                    this.db
-                        .prepare(
-                            "INSERT INTO refs (session_id, ord, raw_id, ref, ref_num) VALUES " +
-                                rows.map(() => "(?, ?, ?, ?, ?)").join(", ") +
-                                " ON CONFLICT(session_id, raw_id) DO UPDATE SET ord = excluded.ord, ref = excluded.ref, ref_num = excluded.ref_num",
-                        )
-                        .run(...params);
+                for (const rawId of oldRefs.keys()) goneRefIds.push(rawId);
+                if (goneRefIds.length > 0) {
+                    const perChunk = REF_STMT_MAX_PARAMS - 1; // reserve the leading session_id slot
+                    for (let i = 0; i < goneRefIds.length; i += perChunk) {
+                        const ids = goneRefIds.slice(i, i + perChunk);
+                        this.db
+                            .prepare(
+                                "DELETE FROM refs WHERE session_id = ? AND raw_id IN (" + ids.map(() => "?").join(", ") + ")",
+                            )
+                            .run(s.sessionId, ...ids);
+                    }
+                }
+                if (touchedRefs.length > 0) {
+                    const colsPerRow = 5;
+                    const perChunk = Math.floor(REF_STMT_MAX_PARAMS / colsPerRow);
+                    for (let i = 0; i < touchedRefs.length; i += perChunk) {
+                        const rows = touchedRefs.slice(i, i + perChunk);
+                        const params: unknown[] = [];
+                        for (const r of rows) params.push(s.sessionId, r.ord, r.rawId, r.ref, r.refNum);
+                        this.db
+                            .prepare(
+                                "INSERT INTO refs (session_id, ord, raw_id, ref, ref_num) VALUES " +
+                                    rows.map(() => "(?, ?, ?, ?, ?)").join(", ") +
+                                    " ON CONFLICT(session_id, raw_id) DO UPDATE SET ord = excluded.ord, ref = excluded.ref, ref_num = excluded.ref_num",
+                            )
+                            .run(...params);
+                    }
+                }
+                this.refsSyncMemo.set(s.sessionId, {
+                    digest: refsDigest,
+                    stamp: `${input.refs.length}:${refsMaxOrd}`,
+                });
+                if (this.refsSyncMemo.size > 128) {
+                    const oldest = this.refsSyncMemo.keys().next();
+                    if (!oldest.done) this.refsSyncMemo.delete(oldest.value);
                 }
             }
 
@@ -2092,6 +2273,20 @@ export class UnifiedStore {
             }
             return true;
         });
+        let ok = false;
+        try {
+            ok = runIngest();
+        } finally {
+            // A throw rolls the transaction back but skips the explicit
+            // `ok === false` cleanup, leaving the caches holding values the
+            // database no longer has; the next successful save would then
+            // skip writing them.
+            if (!ok) {
+                this.stateFieldCache.delete(s.sessionId);
+                this.refsSyncMemo.delete(s.sessionId);
+                this.retiredCountMemo.delete(s.sessionId);
+            }
+        }
         if (ok) {
             this.webSummaryCache.delete(s.sessionId);
             this.maybeCheckpointWal(opts?.deferWalCheckpoint === true);
@@ -2594,6 +2789,9 @@ export class UnifiedStore {
                 this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.stateFieldCache.delete(sessionId);
+                this.refsSyncMemo.delete(sessionId);
+                this.retiredCountMemo.delete(sessionId);
                 this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
@@ -2742,9 +2940,9 @@ export class UnifiedStore {
      *  (#2671/#394) may hold a read transaction; busy_timeout already
      *  absorbs most contention. Throws when all attempts fail: the deletion
      *  itself is already committed, the caller reports the shrink as
-     *  partial. #7674 note: this stays TRUNCATE — vacuum is an explicit
-     *  operator request, so the reclaim is a requested shrink, not the
-     *  implicit engine-internal truncate that the corruption came from. */
+     *  partial. #7674/#8167 note: with NO known live peer this stays TRUNCATE
+     *  (explicit operator shrink); with a live peer PRESENT the checkpoint
+     *  degrades TRUNCATE→PASSIVE so it never reclaims WAL frames a peer still reads. */
     vacuum(mode: "full" | "incremental"): void {
         if (mode === "incremental") {
             this.db.exec("PRAGMA incremental_vacuum");
@@ -2754,7 +2952,12 @@ export class UnifiedStore {
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
                 this.db.exec("VACUUM");
-                this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                if (this.activeForeignWriter() === null) {
+                    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                } else {
+                    loggerLog("warn", `[storage] VACUUM checkpoint downgraded TRUNCATE→PASSIVE for ${this.dbPath}: a live bili peer may still need the WAL floor (#8167/#7156); the file will not shrink below its read horizon`);
+                    this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+                }
                 return;
             } catch (err) {
                 lastErr = err;
@@ -2851,6 +3054,9 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+            this.stateFieldCache.delete(sessionId);
+            this.refsSyncMemo.delete(sessionId);
+            this.retiredCountMemo.delete(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
@@ -3016,6 +3222,9 @@ export class UnifiedStore {
         }
         rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
         this.webSummaryCache.delete(sessionId);
+        this.stateFieldCache.delete(sessionId);
+        this.refsSyncMemo.delete(sessionId);
+        this.retiredCountMemo.delete(sessionId);
         loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
     }
@@ -3136,10 +3345,13 @@ export class UnifiedStore {
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
      *  the retention cutoff are archived (export + sweep); zero-ref content
      *  rows left by any path are collected. `vacuum: 'full'` additionally
-     *  rebuilds the database file. `vacuum: 'incremental'` hands the
-     *  freelist back without the rewrite, but only on a file whose header
-     *  says auto_vacuum=INCREMENTAL (see storagePragmas); on a file created
-     *  with auto_vacuum=0 it is a no-op until one full VACUUM converts it. */
+     *  rebuilds the database file — and since #8215 every opener arms
+     *  auto_vacuum=0, so the full rewrite is also the one-time migration
+     *  that converts a legacy INCREMENTAL-layout header to 0. `vacuum:
+     *  'incremental'` hands the freelist back without the rewrite, but only
+     *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
+     *  default 0-layout it is a no-op — reclamation there is the offline
+     *  full rewrite only. */
     gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that

@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 const { join } = path;
 import { StateStore, flatFileNameFor, type PersistedEnvelope } from "acp-kernel/persist";
 import type { BiliMessage } from "acp-kernel/wire";
-import { sessionsDir } from "./paths.js";
+import { sessionsDir, sessionsDirRelocated } from "./paths.js";
 import {
     persistEnabled as knobPersistEnabled,
     persistDebounceMs as knobPersistDebounceMs,
@@ -4398,8 +4399,41 @@ export function storageStatusLabel(): string {
         : "storage: full (unified-first reads, dual-write)";
 }
 
+let testRunnerStoreDir: string | undefined;
+function inTestRunnerTestFile(): boolean {
+    if (process.env.NODE_TEST_CONTEXT === undefined) return false;
+    const entry = process.argv[1];
+    if (entry === undefined) return false;
+    const base = path.basename(entry);
+    return base.endsWith(".test.ts") || base.endsWith(".test.mjs") || base.endsWith(".test.js") || base.endsWith(".test.cjs");
+}
+function ambientXdgUnderTemp(): boolean {
+    const xdg = process.env.XDG_DATA_HOME;
+    if (xdg === undefined || xdg === "") return false;
+    const resolvedXdg = path.resolve(xdg);
+    const resolvedBase = path.resolve(os.tmpdir());
+    if (process.platform === "win32") {
+        const lx = resolvedXdg.toLowerCase();
+        const lb = resolvedBase.toLowerCase();
+        return lx === lb || lx.startsWith(lb + path.sep);
+    }
+    return resolvedXdg === resolvedBase || resolvedXdg.startsWith(resolvedBase + path.sep);
+}
+function ensureTestRunnerStoreDir(): string {
+    if (testRunnerStoreDir === undefined) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "bili-test-store-"));
+        testRunnerStoreDir = path.join(root, "sessions");
+        mkdirSync(testRunnerStoreDir, { recursive: true });
+    }
+    return testRunnerStoreDir;
+}
 function defaultDir(): string {
+    if (inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp()) return ensureTestRunnerStoreDir();
     return sessionsDir();
+}
+/** #8167 test seam: the guard's decision, for the unit truth table. */
+export function _defaultDirForTest(): { guard: boolean; dir: string } {
+    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp(), dir: defaultDir() };
 }
 
 function defaultDebounce(): number {

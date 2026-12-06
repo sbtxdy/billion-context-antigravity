@@ -311,10 +311,11 @@ test("hot reload: rewriting the file between calls changes resolution", () => {
     assert.equal(knobs.streamKeepAliveMs(), 15_000);
 });
 
-test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
+test("dump GC caps: age defaults to 3 days, floors, explicit-off env wins (#2412)", () => {
     clearConfig();
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
-    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    // Default-on 3-day age cap (owner ruling 2026-12-04); the byte cap stays opt-in.
+    assert.equal(knobs.dumpGcMaxAgeMs(), 3 * 86_400_000);
 
     setConfig({ diagnostics: { maxTotalBytes: 8 * 1024 * 1024, maxAgeDays: 7 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), 8 * 1024 * 1024);
@@ -328,6 +329,14 @@ test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
     // 0/negative file values = off
     setConfig({ diagnostics: { maxTotalBytes: 0, maxAgeDays: -3 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+
+    // A present-but-non-numeric file value = off (the deliberate gate): it keeps
+    // the pre-#2412-default contract instead of silently upgrading to the 3-day
+    // default, so a malformed config never changes retention behavior.
+    setConfig({ diagnostics: { maxAgeDays: "7" } });
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    setConfig({ diagnostics: { maxAgeDays: true } });
     assert.equal(knobs.dumpGcMaxAgeMs(), null);
 
     // a SET env var always wins over the file tier — including explicit off
@@ -483,6 +492,36 @@ test("#3619 stagger knobs: undefined default (caller composes), ms file tier, du
     assert.equal(knobs.updateStaggerMinDelayMs(), undefined, "garbage file value = not set, never guessed");
     setConfig({ update: { staggerMinDelayMs: 0 } });
     assert.equal(knobs.updateStaggerMinDelayMs(), 0, "file tier 0 is a valid explicit opt-out");
+    clearConfig();
+});
+
+test("session-metadata retention & fast-resend caps: defaults, file tier, floors, env precedence (#8109)", () => {
+    clearConfig();
+    assert.equal(knobs.cacheLedgerLinesMax(), 0);
+    assert.equal(knobs.foldMaxOrder(), 32768);
+    assert.equal(knobs.foldFastResendDelta(), 512);
+
+    setConfig({ compress: { cacheLedgerLinesMax: 250, foldMaxOrder: 4096, foldFastResendDelta: 128 } });
+    assert.equal(knobs.cacheLedgerLinesMax(), 250);
+    assert.equal(knobs.foldMaxOrder(), 4096);
+    assert.equal(knobs.foldFastResendDelta(), 128);
+
+    // foldMaxOrder enforces floor 1024; cacheLedgerLinesMax allows 0; foldFastResendDelta requires > 0
+    setConfig({ compress: { cacheLedgerLinesMax: 0, foldMaxOrder: 100, foldFastResendDelta: 0 } });
+    assert.equal(knobs.cacheLedgerLinesMax(), 0);
+    assert.equal(knobs.foldMaxOrder(), 1024);
+    assert.equal(knobs.foldFastResendDelta(), 512);
+
+    withEnv({ BILI_CACHE_LEDGER_LINES_MAX: "100", BILI_FOLD_MAX_ORDER: "2048", BILI_FOLD_FAST_RESEND_DELTA: "64" }, () => {
+        assert.equal(knobs.cacheLedgerLinesMax(), 100);
+        assert.equal(knobs.foldMaxOrder(), 2048);
+        assert.equal(knobs.foldFastResendDelta(), 64);
+    });
+    withEnv({ BILI_CACHE_LEDGER_LINES_MAX: "junk", BILI_FOLD_MAX_ORDER: "junk", BILI_FOLD_FAST_RESEND_DELTA: "-5" }, () => {
+        assert.equal(knobs.cacheLedgerLinesMax(), 0);
+        assert.equal(knobs.foldMaxOrder(), 32768);
+        assert.equal(knobs.foldFastResendDelta(), 512);
+    });
     clearConfig();
 });
 

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildCacheReport, type CacheSample, type FoldEvent, type CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
+import { buildCacheReport, type CacheSample, type CoreMessage, type FoldEvent, type CompressionBlock } from "acp-kernel";
+import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, noteInboundMessages, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
 import { METADATA_CANONICAL_SYS_FP } from "../src/fold-reconcile.ts";
 import type { Session } from "../src/session.ts";
 
@@ -1184,4 +1184,54 @@ test("same-millisecond equal-remainder ties match buildCacheReport order regardl
         batch.folds.map((f) => f.T),
         "equal-timestamp remainder tie-breaks must match buildCacheReport exactly",
     );
+});
+
+test("originEvidenceJson strips server-minted h_* ids while preserving host-declared ids (#8195)", () => {
+    const bodyOf = (msgs: string[]) => JSON.stringify({ model: "m", messages: msgs.map((c) => ({ role: "user", content: c })) });
+
+    // Server-minted h_* id reminting (e.g. bootstrap h_ -> pin remint) must NOT blame client.
+    const sMinted = makeSession();
+    noteInboundMessages(sMinted, [
+        { id: "h_0123456789abcdef", role: "user", contentType: "text", text: "a" },
+        { id: "h_1111111111111111", role: "assistant", contentType: "text", text: "b" },
+        { id: "h_2222222222222222", role: "user", contentType: "text", text: "c" },
+    ] as unknown as CoreMessage[]);
+    noteForwardedBody(sMinted, bodyOf(["a", "b", "c"]));
+    settleUsageReport(sMinted, { total: 100_000, reportedCached: 99_000, output: 0, protocol: "openai", upstream: "http://u" });
+
+    noteInboundMessages(sMinted, [
+        { id: "h_fedcba9876543210_1", role: "user", contentType: "text", text: "a" },
+        { id: "h_1111111111111111", role: "assistant", contentType: "text", text: "b" },
+        { id: "h_2222222222222222", role: "user", contentType: "text", text: "c" },
+        { id: "h_3333333333333333", role: "assistant", contentType: "text", text: "d" },
+    ] as unknown as CoreMessage[]);
+    noteForwardedBody(sMinted, bodyOf(["a", "B2", "c", "d"]));
+    settleUsageReport(sMinted, { total: 100_000, reportedCached: 20_000, output: 0, protocol: "openai", upstream: "http://u" });
+
+    const mintedLine = getCacheLedger(sMinted).lines.at(-1)!;
+    assert.equal(mintedLine.seam, 1, "outbound mid-list divergence with only h_* remints stays seam");
+    assert.equal(mintedLine.prov, undefined, "server-minted id churn must not trigger client blame");
+
+    // Host-declared id changes remain real client-side evidence.
+    const sHost = makeSession();
+    noteInboundMessages(sHost, [
+        { id: "host-msg-0", role: "user", contentType: "text", text: "a" },
+        { id: "host-msg-1", role: "assistant", contentType: "text", text: "b" },
+        { id: "host-msg-2", role: "user", contentType: "text", text: "c" },
+    ] as unknown as CoreMessage[]);
+    noteForwardedBody(sHost, bodyOf(["a", "b", "c"]));
+    settleUsageReport(sHost, { total: 100_000, reportedCached: 99_000, output: 0, protocol: "openai", upstream: "http://u" });
+
+    noteInboundMessages(sHost, [
+        { id: "host-msg-0-renamed", role: "user", contentType: "text", text: "a" },
+        { id: "host-msg-1", role: "assistant", contentType: "text", text: "b" },
+        { id: "host-msg-2", role: "user", contentType: "text", text: "c" },
+        { id: "host-msg-3", role: "assistant", contentType: "text", text: "d" },
+    ] as unknown as CoreMessage[]);
+    noteForwardedBody(sHost, bodyOf(["a-renamed", "b", "c", "d"]));
+    settleUsageReport(sHost, { total: 100_000, reportedCached: 20_000, output: 0, protocol: "openai", upstream: "http://u" });
+
+    const hostLine = getCacheLedger(sHost).lines.at(-1)!;
+    assert.equal(hostLine.prov, "client", "host-declared id divergence still attributes client");
+    assert.equal(hostLine.seam, undefined);
 });

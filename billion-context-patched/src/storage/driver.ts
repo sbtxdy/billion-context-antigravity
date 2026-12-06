@@ -111,15 +111,20 @@ function adaptNodeSqliteStatement(stmt: NodeSqliteStatement): SqliteStatement {
     };
 }
 
-function openNodeSqlite(path: string): SqliteDatabase {
+function openNodeSqlite(path: string, readOnly = false): SqliteDatabase {
+    // #8167: readOnly helper connections must open read-only — SQLite's
+    // close-time WAL deletion is gated on taking the main file's EXCLUSIVE
+    // lock, and a read-only open can never reach that path, so a read-only
+    // close cannot unlink -wal/-shm out from under a live peer. The factory
+    // seam ignores readOnly by design.
     const db = databaseSyncFactoryForTests
         ? databaseSyncFactoryForTests(path)
         : (() => {
               // eslint-disable-next-line @typescript-eslint/no-require-imports
               const { DatabaseSync } = require("node:sqlite") as {
-                  DatabaseSync: new (path: string) => NodeSqliteDatabase;
+                  DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => NodeSqliteDatabase;
               };
-              return new DatabaseSync(path);
+              return readOnly ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);
           })();
     let closed = false;
     let depth = 0;
@@ -169,13 +174,16 @@ function openNodeSqlite(path: string): SqliteDatabase {
     };
 }
 
-export function openSqliteDatabase(path: string, _engine?: SqliteEngineName): OpenedDatabase {
+/** #8167: `readOnly` opens the handle read-only so helper readers can never
+ *  trigger close-time WAL checkpoint+unlink out from under a live peer. */
+export function openSqliteDatabase(path: string, _engine?: SqliteEngineName, options?: { readOnly?: boolean }): OpenedDatabase {
     if (enginesUnavailableForTests) {
         throw new SqliteDriverError("no SQLite engine available (requires Node.js >= 22.13 with built-in node:sqlite)", "node:sqlite");
     }
+    const readOnly = options?.readOnly === true;
     cachedEngine = { name: "node:sqlite", source: "builtin" };
     try {
-        return { db: openNodeSqlite(path), engine: "node:sqlite", source: "builtin" };
+        return { db: openNodeSqlite(path, readOnly), engine: "node:sqlite", source: "builtin" };
     } catch (err) {
         throw new SqliteDriverError(String(err), "node:sqlite");
     }

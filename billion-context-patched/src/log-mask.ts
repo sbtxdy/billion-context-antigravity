@@ -273,7 +273,7 @@ export function redactForPublish(text: string): string {
  *  0.0.0.0 identify bili's own local proxy, never an external party (same
  *  carve-out logic as maskIpsInText). Used where the masked value must stay
  *  actionable (attribution-health endpoints, host-side event lines). */
-function maskUrlForDiagnostics(url: string): string {
+export function maskUrlForDiagnostics(url: string): string {
     try {
         const u = new URL(url);
         // Node keeps the brackets in hostname for bracketed IPv6 ([::1]).
