@@ -1,5 +1,6 @@
 import type { SearchAlgorithm } from "./types.js";
 import { substringAlgorithm } from "./algorithms/substring.js";
+import { bm25CjkAlgorithm } from "./algorithms/bm25-cjk.js";
 
 const registry = new Map<string, SearchAlgorithm>();
 
@@ -18,3 +19,4 @@ export function listSearchAlgorithms(): SearchAlgorithm[] {
 }
 
 registerSearchAlgorithm(substringAlgorithm);
+registerSearchAlgorithm(bm25CjkAlgorithm);

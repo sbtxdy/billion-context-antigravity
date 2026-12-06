@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
-import { ccrEnabled, contentStoreOf } from "./store.js";
+import { ccrEnabled, contentStoreOf, retrieveToolName } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -737,15 +737,56 @@ function safeMidSlice(text: string, start: number, end: number): string {
     return text.slice(s, e);
 }
 
-function poolTermFrequency(pool: CompressionBlock[], terms: string[]): Map<string, number> {
+function textTermFrequency(texts: readonly string[], terms: readonly string[]): Map<string, number> {
     const freq = new Map<string, number>();
     const lower = terms.map((t) => t.toLowerCase()).filter(Boolean);
     for (const t of lower) if (!freq.has(t)) freq.set(t, 0);
-    for (const b of pool) {
-        const hay = `${b.topic ?? ""}\n${b.summary}`.toLowerCase();
+    for (const raw of texts) {
+        const hay = raw.toLowerCase();
         for (const t of lower) if (hay.includes(t)) freq.set(t, (freq.get(t) ?? 0) + 1);
     }
     return freq;
+}
+
+function poolTermFrequency(pool: CompressionBlock[], terms: string[]): Map<string, number> {
+    return textTermFrequency(
+        pool.map((b) => `${b.topic ?? ""}\n${b.summary}`),
+        terms,
+    );
+}
+
+const HIGHLIGHT_CJK_RUN_RE = /[\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{2ffff}]+/gu;
+const HIGHLIGHT_LATIN_COMPOUND_RE = /[a-z0-9]+(?:[._-][a-z0-9]+)+/g;
+
+function highlightTermsForQuery(query: string, baseTerms: readonly string[], usedBm25: boolean): string[] {
+    if (!usedBm25) return [...baseTerms];
+    const seen = new Set(baseTerms);
+    const out = [...baseTerms];
+    const lower = query.toLowerCase();
+    HIGHLIGHT_CJK_RUN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = HIGHLIGHT_CJK_RUN_RE.exec(lower)) !== null) {
+        const chars = Array.from(m[0]);
+        if (chars.length >= 3) {
+            for (let i = 0; i < chars.length - 1; i++) {
+                const bg = chars[i]! + chars[i + 1]!;
+                if (!seen.has(bg)) {
+                    seen.add(bg);
+                    out.push(bg);
+                }
+            }
+        }
+    }
+    HIGHLIGHT_LATIN_COMPOUND_RE.lastIndex = 0;
+    while ((m = HIGHLIGHT_LATIN_COMPOUND_RE.exec(lower)) !== null) {
+        for (const part of m[0].split(/[._-]+/)) {
+            if (part.length >= 2 && !seen.has(part)) {
+                seen.add(part);
+                out.push(part);
+            }
+        }
+    }
+    return out;
 }
 
 // Search uses the whole-string lowercase form (including contextual final
@@ -854,6 +895,46 @@ function originalTextsOf(session: Session): OriginalTextProvider {
     };
 }
 
+interface StoredContentEntry {
+    ref: string;
+    rawId: string;
+    kind: string;
+    toolName?: string;
+    tokens: number;
+    command?: string;
+    lines?: number;
+    retrieveToolName: string;
+    text: string;
+}
+
+type StoredContentProvider = () => StoredContentEntry[];
+
+function storedContentsOf(session: Session): StoredContentProvider {
+    return () => {
+        // Guard against #4599: never materialize an empty content store when CCR is disarmed.
+        if (!session.contentStore && !ccrEnabled(session)) return [];
+        const store = session.contentStore ?? contentStoreOf(session);
+        const retName = retrieveToolName(session);
+        const out: StoredContentEntry[] = [];
+        for (const [ref, entry] of Object.entries(store.byRef)) {
+            const raw = store.byHash[entry.hash];
+            if (typeof raw !== "string" || raw.length === 0) continue;
+            out.push({
+                ref,
+                rawId: entry.rawId,
+                kind: entry.kind,
+                ...(entry.toolName ? { toolName: entry.toolName } : {}),
+                tokens: entry.tokens,
+                ...(entry.command ? { command: entry.command } : {}),
+                ...(entry.lines !== undefined ? { lines: entry.lines } : {}),
+                retrieveToolName: retName,
+                text: stripAcpTags(raw),
+            });
+        }
+        return out;
+    };
+}
+
 export function executeSearchContext(
     args: Record<string, unknown>,
     _core: CompressionCore,
@@ -861,6 +942,7 @@ export function executeSearchContext(
     foreignSessionId?: string,
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
+    stored?: StoredContentProvider,
 ): ProxyToolResult {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
@@ -873,17 +955,23 @@ export function executeSearchContext(
     // of the active-only core.search wrapper. A consumed block's summary is
     // real history the model can still act on — it must stay findable, with
     // the render marking it inactive so decompress is the obvious next step.
-    // Algorithm = "substring" with a ~zero floor: the default "hybrid"
-    // algorithm's fuzzy n-gram component surfaces blocks for garbage queries
-    // (non-matches become weak matches), which would regress the #2751
-    // no-match answer; substring + minScore 1e-9 keeps the exact current
-    // semantics — one literal occurrence is a positive signal, never
-    // silently dropped (#2158), zero occurrences = no match.
+    // Algorithm = "substring" first so exact #2751/#2158/#816 semantics stay
+    // unchanged; if zero exact hits exist, fall back to "bm25-cjk" for
+    // unsegmented CJK phrases and compound-token recall (still zero-garbage).
     const blockById = new Map(state.blocks.map((b) => [b.blockId, b]));
-    const pool = searchBlocks(blockDocs(state), query, { limit: state.blocks.length, algorithm: "substring", minScore: 1e-9 })
+    const allBlockDocs = blockDocs(state);
+    let blockUsedBm25 = false;
+    let pool = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "substring", minScore: 1e-9 })
         .map((r) => blockById.get(r.ref))
         .filter((b): b is CompressionBlock => b !== undefined);
-    const freq = poolTermFrequency(pool, terms);
+    if (pool.length === 0 && state.blocks.length > 0) {
+        pool = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "bm25-cjk", minScore: 1e-9 })
+            .map((r) => blockById.get(r.ref))
+            .filter((b): b is CompressionBlock => b !== undefined);
+        blockUsedBm25 = pool.length > 0;
+    }
+    const blockHighlightTerms = highlightTermsForQuery(query, terms, blockUsedBm25);
+    const freq = poolTermFrequency(pool, blockHighlightTerms);
     let ranked = pool;
     let scored: Array<{ block: CompressionBlock; score: number }> | null = null;
     if (plan && !foreignSessionId && pool.length > limit) {
@@ -901,7 +989,7 @@ export function executeSearchContext(
     // host still holds. Capped at `limit` extra lines; blocks already ranked
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
-    const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
+    const origHits: Array<{ r: SearchResult; spanText: string | null; count: number; snippet: string }> = [];
     if (originals) {
         try {
             const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
@@ -914,15 +1002,30 @@ export function executeSearchContext(
                     blockId: e.blockId,
                     tier: blockById.get(e.blockId)?.tier ?? 1,
                 }));
+                const textByBlockId = new Map(entries.map((e) => [e.blockId, e.text]));
                 // #4154: skip blocks whose summary already earned a line above —
                 // the original-text corpus only ADDS hits, never repeats them.
                 const already = new Set(blocks.map((b) => b.blockId));
-                for (const r of searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 })) {
+                let origUsedBm25 = false;
+                let results = searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 });
+                if (results.length === 0) {
+                    results = searchBlocks(docs, query, { limit: entries.length, algorithm: "bm25-cjk", minScore: 1e-9 });
+                    origUsedBm25 = results.length > 0;
+                }
+                const origHighlightTerms = highlightTermsForQuery(query, terms, origUsedBm25);
+                const origFreq = origUsedBm25
+                    ? textTermFrequency(entries.map((e) => e.text), origHighlightTerms)
+                    : undefined;
+                for (const r of results) {
                     if (!r.blockId || already.has(r.blockId)) continue;
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
                     const span = coveredRefSpan(state, block);
-                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0 });
+                    const rawText = textByBlockId.get(r.blockId);
+                    const snippet = origUsedBm25 && rawText && origFreq
+                        ? evidenceSnippet(rawText, origHighlightTerms, origFreq).replace(/[\r\n\t]+/g, " ").trim()
+                        : r.preview;
+                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0, snippet });
                     if (origHits.length >= limit) break;
                 }
             }
@@ -930,15 +1033,79 @@ export function executeSearchContext(
             // originals are best-effort; never fail the search
         }
     }
-    if (blocks.length === 0 && origHits.length === 0) {
+    // Third corpus: CCR-archived tool outputs (contentStore.byRef), which may
+    // be archived before any compress fold exists (or across active turns).
+    let totalStoredCount = 0;
+    let totalCcrMatches = 0;
+    let ccrRetrieveTool = "acp_retrieve";
+    const ccrLines: string[] = [];
+    if (stored) {
+        try {
+            const storedEntries = stored().filter((e) => e.text.length > 0);
+            totalStoredCount = storedEntries.length;
+            if (storedEntries.length > 0) {
+                ccrRetrieveTool = storedEntries[0]!.retrieveToolName;
+                const entryByRef = new Map(storedEntries.map((e) => [e.ref, e]));
+                const ccrDocs: SearchDoc[] = storedEntries.map((e) => ({
+                    kind: "message",
+                    ref: e.ref,
+                    text: e.command ? `${e.command}\n${e.text}` : e.text,
+                    title: e.command ?? e.kind,
+                    tokens: e.tokens,
+                }));
+                const allCcrHits = searchBlocks(ccrDocs, query, {
+                    limit: storedEntries.length,
+                    algorithm: "bm25-cjk",
+                    minScore: 1e-9,
+                });
+                totalCcrMatches = allCcrHits.length;
+                const ccrHits = allCcrHits.slice(0, limit);
+                if (ccrHits.length > 0) {
+                    const ccrHighlightTerms = highlightTermsForQuery(query, terms, true);
+                    const matchedTexts = ccrHits
+                        .map((h) => entryByRef.get(h.ref)?.text)
+                        .filter((t): t is string => typeof t === "string");
+                    const ccrFreq = textTermFrequency(matchedTexts, ccrHighlightTerms);
+                    for (const hit of ccrHits) {
+                        const entry = entryByRef.get(hit.ref);
+                        if (!entry) continue;
+                        const metaParts = [entry.kind, `${entry.tokens.toLocaleString("en-US")} tok`];
+                        if (entry.lines !== undefined && entry.lines > 0) {
+                            metaParts.push(`${entry.lines.toLocaleString("en-US")} lines`);
+                        }
+                        if (entry.command) {
+                            metaParts.push(`\`${entry.command}\``);
+                        }
+                        const meta = metaParts.join(" · ");
+                        const actionNote = foreignSessionId
+                            ? ` [read-only in session ${foreignSessionId}]`
+                            : ` — call ${entry.retrieveToolName}({ ref: "${entry.ref}", pattern: "..." })`;
+                        const snippet = evidenceSnippet(entry.text, ccrHighlightTerms, ccrFreq)
+                            .replace(/[\r\n\t]+/g, " ")
+                            .trim();
+                        ccrLines.push(`#${entry.ref} (${meta})${actionNote}\n  ${snippet}`);
+                    }
+                }
+            }
+        } catch {
+            // stored CCR corpus is best-effort; never fail the search
+        }
+    }
+    if (blocks.length === 0 && origHits.length === 0 && ccrLines.length === 0) {
         // #1875: an empty result is a valid answer to a query, not a failure.
-        if (state.blocks.length === 0) return toolOk(`[No compressed blocks exist yet${scope} — nothing to search.]`);
+        if (state.blocks.length === 0 && totalStoredCount === 0) {
+            return toolOk(`[No compressed blocks exist yet${scope} — nothing to search.]`);
+        }
+        if (state.blocks.length === 0 && totalStoredCount > 0) {
+            return toolOk(`[No stored CCR payloads matched "${query}" among ${totalStoredCount} stored payload(s)${scope} (no compressed blocks exist yet). Scope = CCR stored tool outputs — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
+        }
         const origNote = originals ? " + the folded original text" : "";
-        return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
+        const ccrNote = totalStoredCount > 0 ? ` + ${totalStoredCount} stored CCR payload(s)` : "";
+        return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote}${ccrNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
     }
     const lines = blocks.map((b) => {
         const topic = b.topic ?? "(no topic)";
-        const preview = evidenceSnippet(b.summary, terms, freq);
+        const preview = evidenceSnippet(b.summary, blockHighlightTerms, freq);
         // #1179 CCR v2: covered message-ref span(s) — connect block space to
         // store space so the model can target acp_retrieve / range decompress
         // at individual messages instead of whole blocks.
@@ -949,8 +1116,8 @@ export function executeSearchContext(
         const inactiveNote = b.active ? "" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
         return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
     });
-    const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
+    const origLines = origHits.map(({ r, spanText, count, snippet }) =>
+        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${snippet}`
     );
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
@@ -965,13 +1132,21 @@ export function executeSearchContext(
     const origSection = origLines.length > 0
         ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
         : "";
+    const ccrTruncSuffix = totalCcrMatches > ccrLines.length ? ` (showing top ${ccrLines.length} of ${totalCcrMatches})` : "";
+    const ccrSection = ccrLines.length > 0
+        ? `\n\nStored CCR tool-output hit(s)${ccrTruncSuffix} — archived verbatim originals${foreignSessionId ? "" : `; call ${ccrRetrieveTool}({ ref, pattern }) for a targeted slice`}:\n${ccrLines.join("\n")}`
+        : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
         : "";
+    if (blocks.length === 0 && origHits.length === 0 && ccrLines.length > 0) {
+        const header = `Found 0 summary block(s) for "${query}"${scope} — but ${ccrLines.length} stored CCR payload(s) match${ccrTruncSuffix}:`;
+        return toolOk(`${header}\n\n${ccrLines.join("\n")}${note}`);
+    }
     const header = blocks.length === 0
         ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
-    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
+    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${ccrSection}${note}`);
 }
 
 // #841: resolve a requested session id to its compression state without
@@ -1000,18 +1175,23 @@ export function executeSearchContextTarget(
     // blockContents (resident or lazy-reloaded from the store) feeds the
     // folded-original-text corpus.
     const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
+    const ownStored = ctx ? storedContentsOf(ctx.session) : undefined;
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals);
+        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored);
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".
-        if (local.text.startsWith("[No compressed blocks exist yet") || local.text.startsWith('[No blocks matched "')) {
+        if (
+            local.text.startsWith("[No compressed blocks exist yet") ||
+            local.text.startsWith('[No blocks matched "') ||
+            local.text.startsWith('[No stored CCR payloads matched "')
+        ) {
             const self2 = peekSession(sessionId);
             if (self2) {
                 for (const anc of derivedAncestorSessions(self2)) {
-                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
+                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc), storedContentsOf(anc));
                     if (inherited.text.startsWith("Found ")) return inherited;
                 }
             }
@@ -1021,11 +1201,19 @@ export function executeSearchContextTarget(
     // A self-reference under an alias form (canonical pfa-* id) keeps plain
     // current-session semantics — no "historical session" framing.
     const self = peekSession(requested) ?? findSessionByCanonicalId(requested);
-    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals);
+    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored);
     const resident = self ?? undefined;
     const foreign = resolveForeignSessionState(requested);
     if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);
     // Store-only sessions have no Session object in memory — their folded
     // originals are not reachable here; the search degrades to summaries.
-    return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined);
+    return executeSearchContext(
+        args,
+        core,
+        foreign,
+        requested,
+        undefined,
+        resident ? originalTextsOf(resident) : undefined,
+        resident ? storedContentsOf(resident) : undefined,
+    );
 }

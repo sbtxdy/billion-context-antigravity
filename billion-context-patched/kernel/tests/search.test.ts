@@ -344,3 +344,106 @@ test("preview: anchored on FIRST hit term only", () => {
     `second hit term left out of window: ${preview}`,
   );
 });
+
+// ─────────────────────────────────────────────────────────────────────────
+// bm25-cjk algorithm: unsegmented CJK recall, IDF/length norm, anti-garbage
+// ─────────────────────────────────────────────────────────────────────────
+
+test("listSearchAlgorithms: includes bm25-cjk builtin", () => {
+  const names = listSearchAlgorithms().map((a) => a.name);
+  assert.ok(names.includes("bm25-cjk"));
+});
+
+test("bm25-cjk: matches unsegmented CJK phrase where exact substring misses", () => {
+  const docs = blockDocs(
+    stateWithBlocks(
+      makeBlock({
+        blockId: "b1",
+        topic: "压缩策略",
+        summary: "增量压缩会导致缓存前缀失效，需批量边界合并",
+      }),
+      makeBlock({
+        blockId: "b2",
+        topic: "无关日志",
+        summary: "今天压了一点普通配置修改，未涉及核心逻辑",
+      }),
+    ),
+  );
+  assert.equal(
+    searchBlocks(docs, "压缩缓存前缀失效", { algorithm: "substring" }).length,
+    0,
+  );
+  const hits = searchBlocks(docs, "压缩缓存前缀失效", { algorithm: "bm25-cjk" });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].ref, "b1");
+  assert.ok(hits[0].score > 0);
+});
+
+test("bm25-cjk: anti-garbage gate returns 0 on unrelated CJK/Latin docs", () => {
+  const docs = blockDocs(
+    stateWithBlocks(
+      makeBlock({
+        blockId: "b1",
+        summary: "数据库索引维护与连接池参数调整",
+      }),
+      makeBlock({
+        blockId: "b2",
+        summary: "ordinary authentication handler cleanup",
+      }),
+    ),
+  );
+  assert.equal(
+    searchBlocks(docs, "量子纠缠密码本", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  assert.equal(
+    searchBlocks(docs, "quantum-flux-capacitor", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  // Single shared CJK char inside a 3+ char phrase must NOT match
+  assert.equal(
+    searchBlocks(docs, "数据库不存在", { algorithm: "bm25-cjk" }).length,
+    1,
+  );
+  assert.equal(
+    searchBlocks(
+      blockDocs(stateWithBlocks(makeBlock({ blockId: "b3", summary: "文件已经存在" }))),
+      "不存在",
+      { algorithm: "bm25-cjk" },
+    ).length,
+    0,
+  );
+});
+
+test("bm25-cjk: concise rare-term doc outranks noisy verbose doc and works for N=1", () => {
+  const docs = blockDocs(
+    stateWithBlocks(
+      makeBlock({
+        blockId: "b-noisy",
+        summary: "cache ".repeat(40) + "general overview",
+      }),
+      makeBlock({
+        blockId: "b-concise",
+        summary: "vaultwarden-totp cache migration",
+      }),
+    ),
+  );
+  const ranked = searchBlocks(docs, "cache vaultwarden-totp", {
+    algorithm: "bm25-cjk",
+  });
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].ref, "b-concise");
+
+  // Single-document corpus (N = 1) still scores > 0 (#2158 parity)
+  const single = searchBlocks(
+    blockDocs(
+      stateWithBlocks(
+        makeBlock({ blockId: "b-only", summary: "unique-marker-2026 recorded" }),
+      ),
+    ),
+    "unique-marker-2026",
+    { algorithm: "bm25-cjk" },
+  );
+  assert.equal(single.length, 1);
+  assert.ok(single[0].score > 0);
+});
