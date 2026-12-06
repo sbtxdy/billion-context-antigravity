@@ -3342,7 +3342,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const bpo = bp as Record<string, unknown>;
             const cleaned: Partial<BatchPruneConfig> = {};
-            const boolKeys = new Set(["enabled", "dedupReads", "purgeErrorInputs", "shedOldMedia", "snipEnabled", "snipYieldToCompress"]);
+            const boolKeys = new Set(["enabled", "dedupReads", "dedupCommands", "purgeErrorInputs", "shedOldMedia", "snipEnabled", "snipYieldToCompress"]);
             const intKeys = new Set([
                 "preserveRecentMessages",
                 "errorMinAgeTurns",

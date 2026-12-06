@@ -22,6 +22,7 @@ import {
     type StoreSpec,
     type TokenCountFn,
 } from "acp-kernel";
+import { posix as posixPath } from "node:path";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
 import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
@@ -29,6 +30,7 @@ import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
 export interface BatchPruneConfig {
     enabled: boolean;
     dedupReads: boolean;
+    dedupCommands: boolean;
     purgeErrorInputs: boolean;
     shedOldMedia: boolean;
     preserveRecentMessages: number;
@@ -63,6 +65,7 @@ export interface BatchPruneConfig {
 const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
     enabled: false,
     dedupReads: true,
+    dedupCommands: true,
     purgeErrorInputs: true,
     shedOldMedia: true,
     preserveRecentMessages: 8,
@@ -91,6 +94,7 @@ const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Obje
 
 type PruneStrategyKind =
     | "dedup-read"
+    | "dedup-command"
     | "purge-error-input"
     | "shed-old-media"
     | "idle-tool-fold"
@@ -283,6 +287,7 @@ const PATH_ARG_KEYS = [
     "absolutePath",
     "target_file",
     "targetFile",
+    "TargetFile",
     "filename",
 ] as const;
 
@@ -294,8 +299,73 @@ const LIMIT_LINE_KEYS = ["limit", "Limit", "numLines", "line_count"] as const;
 const BYTE_OFFSET_KEYS = ["byteOffset", "ByteOffset", "byte_offset"] as const;
 
 const DEDUP_READ_MIN_CHARS = 600;
+const DEDUP_COMMAND_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
 const MAX_COMMITTED_ENTRIES = 500;
+
+const SHELL_COMMAND_TOOL_BASENAMES = new Set([
+    "run_command",
+    "exec",
+    "bash",
+    "shell",
+    "execute_command",
+    "run_shell_command",
+    "terminal",
+]);
+
+const FULL_WRITE_TOOL_BASENAMES = new Set(["write_file", "write_to_file", "write"]);
+const CONTENT_ARG_KEYS = ["Content", "content", "CodeContent", "codeContent"] as const;
+const CMD_ARG_KEYS = ["CommandLine", "commandLine", "command", "cmd"] as const;
+const CWD_ARG_KEYS = ["Cwd", "cwd", "workdir", "working_directory", "workingDirectory"] as const;
+
+const ASYNC_INCOMPLETE_CMD_RE =
+    /\b(?:TaskId|job_id)\b|\b(?:running in the background|backgrounded|still running|handed off|status:\s*running)\b/i;
+
+const GLOBAL_MUTATING_FLAGS = new Set([
+    "--fix",
+    "--write",
+    "--in-place",
+    "--delete",
+    "-delete",
+    "--prune",
+    "--force",
+    "--watch",
+    "--watchAll",
+    "--update",
+    "--apply",
+    "--exec",
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "--install",
+    "--uninstall",
+    "--output",
+]);
+
+const GIT_READONLY_SUBCMDS = new Set(["status", "diff", "log", "show", "ls-files", "rev-parse"]);
+const GIT_BRANCH_ALLOWED_FLAGS = new Set([
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--list",
+    "--show-current",
+]);
+const DIR_SEARCH_TOOLS = new Set([
+    "ls",
+    "dir",
+    "tree",
+    "pwd",
+    "rg",
+    "grep",
+    "fd",
+    "get-childitem",
+    "gci",
+    "find",
+]);
 
 // Tightened fallback error patterns for edit/file-mutation tools whose failure
 // messages do not start with standard "Error:" prefixes (only scanned on
@@ -332,6 +402,10 @@ function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneCon
     return {
         enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_BATCH_PRUNE_CONFIG.enabled,
         dedupReads: typeof raw.dedupReads === "boolean" ? raw.dedupReads : DEFAULT_BATCH_PRUNE_CONFIG.dedupReads,
+        dedupCommands:
+            typeof raw.dedupCommands === "boolean"
+                ? raw.dedupCommands
+                : DEFAULT_BATCH_PRUNE_CONFIG.dedupCommands,
         purgeErrorInputs:
             typeof raw.purgeErrorInputs === "boolean"
                 ? raw.purgeErrorInputs
@@ -421,6 +495,7 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
             const kind = entry.kind;
             if (
                 kind !== "dedup-read" &&
+                kind !== "dedup-command" &&
                 kind !== "purge-error-input" &&
                 kind !== "shed-old-media" &&
                 kind !== "idle-tool-fold" &&
@@ -1144,6 +1219,323 @@ function buildDedupReadStub(displayPath: string, rangeLabel: string, chars: numb
     return `[acp-pruned: superseded read of ${displayPath}${rangeLabel} (${chars} chars) — newer read present later in session]`;
 }
 
+function buildFullOverwriteReadStub(displayPath: string, rangeLabel: string, chars: number): string {
+    return `[acp-pruned: superseded read of ${displayPath}${rangeLabel} (${chars} chars) — file overwritten later in session]`;
+}
+
+function buildDedupCommandStub(
+    displayCmd: string,
+    chars: number,
+    archived?: { ref: string; retrieveToolName: string },
+): string {
+    if (archived) {
+        return `[acp-pruned: superseded read-only command \`${displayCmd}\` (${chars} chars) — newer run present later in session; archived at #${archived.ref}, call ${archived.retrieveToolName}("${archived.ref}") if needed]`;
+    }
+    return `[acp-pruned: superseded read-only command \`${displayCmd}\` (${chars} chars) — newer run present later in session]`;
+}
+
+function isShellCommandTool(toolName: string): boolean {
+    const base = toolBasename(toolName);
+    if (SHELL_COMMAND_TOOL_BASENAMES.has(base)) return true;
+    return base === "mcp_agyrs_agyrs_exec" || base === "agyrs_exec" || base.endsWith("_run_command") || base.endsWith("_execute_command");
+}
+
+function isFullWriteTool(toolName: string): boolean {
+    const base = toolBasename(toolName);
+    return FULL_WRITE_TOOL_BASENAMES.has(base) || base.endsWith("_write_file");
+}
+
+function isApplyEditsTool(toolName: string): boolean {
+    const base = toolBasename(toolName);
+    return base === "apply_edits" || base.endsWith("_apply_edits");
+}
+
+function hasNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): boolean {
+    for (const k of keys) {
+        const v = obj[k];
+        if (typeof v === "string" && v.length > 0) return true;
+    }
+    return false;
+}
+
+function firstNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): string | undefined {
+    for (const k of keys) {
+        const v = obj[k];
+        if (typeof v === "string" && v.trim().length > 0) return v.trim();
+    }
+    return undefined;
+}
+
+function isIncompleteAsyncCommandResult(text: string): boolean {
+    return ASYNC_INCOMPLETE_CMD_RE.test(text);
+}
+
+function trimTrailingSlashKeepDrive(p: string): string {
+    if (p.length <= 1) return p;
+    if (/^[a-z]:\/$/i.test(p)) return p;
+    return p.endsWith("/") ? p.slice(0, -1) : p;
+}
+
+function resolveEffectiveCwd(baseCwd: string, cdTarget?: string): string {
+    const baseNorm = baseCwd ? trimTrailingSlashKeepDrive(posixPath.normalize(normalizeFilePath(baseCwd))) : "";
+    if (!cdTarget) return baseNorm;
+    const targetNorm = normalizeFilePath(cdTarget);
+    if (targetNorm.startsWith("/") || /^[a-z]:\//i.test(targetNorm) || targetNorm.startsWith("//")) {
+        return trimTrailingSlashKeepDrive(posixPath.normalize(targetNorm));
+    }
+    if (baseNorm) {
+        return trimTrailingSlashKeepDrive(posixPath.normalize(`${baseNorm}/${targetNorm}`));
+    }
+    return `cd:${trimTrailingSlashKeepDrive(posixPath.normalize(targetNorm))}`;
+}
+
+/** Tokenize a single-command shell string while rejecting unquoted chaining,
+ *  pipes, redirections, or unbalanced quotes. */
+function tokenizeShellWords(cmd: string): string[] | null {
+    const tokens: string[] = [];
+    let current = "";
+    let hasToken = false;
+    let quote: '"' | "'" | null = null;
+
+    for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i]!;
+        if (quote !== null) {
+            if (quote === '"' && ch === "\\" && i + 1 < cmd.length && (cmd[i + 1] === '"' || cmd[i + 1] === "\\")) {
+                current += cmd[i + 1]!;
+                i++;
+                continue;
+            }
+            if (ch === quote) {
+                quote = null;
+                continue;
+            }
+            current += ch;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            hasToken = true;
+            continue;
+        }
+        if (ch === ";" || ch === "|" || ch === ">" || ch === "<" || ch === "&") {
+            return null;
+        }
+        if (/\s/.test(ch)) {
+            if (hasToken) {
+                tokens.push(current);
+                current = "";
+                hasToken = false;
+            }
+            continue;
+        }
+        current += ch;
+        hasToken = true;
+    }
+    if (quote !== null) return null;
+    if (hasToken) tokens.push(current);
+    return tokens;
+}
+
+function isAllowedIdempotentTokens(toks: readonly string[]): boolean {
+    if (toks.length === 0) return false;
+    for (const t of toks) {
+        if (GLOBAL_MUTATING_FLAGS.has(t) || t.startsWith("--output=") || t.startsWith("--fix=")) {
+            return false;
+        }
+    }
+    const head = toks[0]!.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+
+    if (head === "git") {
+        let idx = 1;
+        while (idx < toks.length && toks[idx] === "-C") {
+            if (!toks[idx + 1]) return false;
+            idx += 2;
+        }
+        const sub = toks[idx]?.toLowerCase();
+        if (!sub) return false;
+        if (GIT_READONLY_SUBCMDS.has(sub)) {
+            return !toks.slice(idx + 1).includes("-o");
+        }
+        const rest = toks.slice(idx + 1);
+        if (sub === "remote") {
+            return rest.length === 0 || (rest.length === 1 && (rest[0] === "-v" || rest[0] === "--verbose"));
+        }
+        if (sub === "branch") {
+            return rest.every((arg) => GIT_BRANCH_ALLOWED_FLAGS.has(arg));
+        }
+        if (sub === "tag") {
+            if (rest.length === 0) return true;
+            if (rest[0] !== "-l" && rest[0] !== "--list") return false;
+            return !rest.some((arg) => arg === "-d" || arg === "-a" || arg === "-f" || arg === "-s");
+        }
+        return false;
+    }
+
+    if (DIR_SEARCH_TOOLS.has(head)) {
+        if (head === "find") {
+            return !toks.slice(1).some((t) => /^-(?:delete|exec|execdir|ok|okdir|fprint.*|fprintf|fls)$/i.test(t));
+        }
+        if (head === "rg" || head === "grep" || head === "fd") {
+            return !toks.slice(1).some((t) => t === "-x" || t === "-X" || t === "--exec" || t === "--exec-batch" || t.startsWith("--exec="));
+        }
+        return true;
+    }
+
+    if (head === "npm") {
+        let idx = 1;
+        if (toks[idx] === "--prefix") {
+            if (!toks[idx + 1]) return false;
+            idx += 2;
+        } else if (toks[idx]?.startsWith("--prefix=")) {
+            idx += 1;
+        }
+        const sub = toks[idx]?.toLowerCase();
+        if (sub === "test") return true;
+        if (sub === "run" && toks[idx + 1]) {
+            const script = toks[idx + 1]!;
+            return (
+                script === "test" ||
+                script === "typecheck" ||
+                script === "lint" ||
+                script === "build" ||
+                script.startsWith("check:")
+            );
+        }
+        return false;
+    }
+
+    if (head === "npx" && toks[1]?.toLowerCase() === "tsc") {
+        return !toks.slice(2).some((t) => t === "-w" || t === "--watch");
+    }
+
+    if (head === "tsc") {
+        return !toks.slice(1).some((t) => t === "-w" || t === "--watch");
+    }
+
+    if (head === "cargo") {
+        const sub = toks[1]?.toLowerCase();
+        return sub === "test" || sub === "check" || sub === "clippy";
+    }
+
+    if (head === "pytest") {
+        return !toks.slice(1).some((t) => t === "-w" || t === "--watch" || t === "--looponfail");
+    }
+
+    if (head === "go") {
+        const sub = toks[1]?.toLowerCase();
+        return sub === "test" || sub === "vet";
+    }
+
+    if (head === "vitest") {
+        const rest = toks.slice(1);
+        return (rest.includes("run") || rest.includes("--run")) && !rest.some((t) => t === "-w" || t === "--watch");
+    }
+
+    if (head === "jest") {
+        return !toks.slice(1).some((t) => t === "-w" || t === "--watch" || t === "--watchAll");
+    }
+
+    if (head === "node") {
+        const rest = toks.slice(1);
+        return (
+            rest.includes("--test") &&
+            !rest.some((t) => t === "-e" || t === "--eval" || t === "-p" || t === "--print" || t === "-w" || t === "--watch")
+        );
+    }
+
+    return false;
+}
+
+function canonicalizeCommandOptionValue(value: unknown, seen = new Set<object>()): string | undefined {
+    if (value === null) return "null";
+    if (typeof value === "boolean") return value ? "true" : "false";
+    if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : undefined;
+    if (typeof value === "string") return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        if (seen.has(value)) return undefined;
+        seen.add(value);
+        const items: string[] = [];
+        for (const el of value) {
+            if (el === undefined) {
+                items.push("null");
+                continue;
+            }
+            const itemStr = canonicalizeCommandOptionValue(el, seen);
+            if (itemStr === undefined) {
+                seen.delete(value);
+                return undefined;
+            }
+            items.push(itemStr);
+        }
+        seen.delete(value);
+        return `[${items.join(",")}]`;
+    }
+    if (isPlainRecord(value)) {
+        if (seen.has(value)) return undefined;
+        seen.add(value);
+        const parts: string[] = [];
+        for (const k of Object.keys(value).sort()) {
+            const v = value[k];
+            if (v === undefined) continue;
+            const valStr = canonicalizeCommandOptionValue(v, seen);
+            if (valStr === undefined) {
+                seen.delete(value);
+                return undefined;
+            }
+            parts.push(`${JSON.stringify(k)}:${valStr}`);
+        }
+        seen.delete(value);
+        return `{${parts.join(",")}}`;
+    }
+    return undefined;
+}
+
+function extractCommandSpec(call: ExtractedCall): { key: string; displayCmd: string } | undefined {
+    if (!isShellCommandTool(call.toolName)) return undefined;
+    if (call.args.IsDaemon === true || call.args.isDaemon === true) return undefined;
+    if (call.args.login !== undefined && typeof call.args.login !== "boolean") return undefined;
+    if (call.args.stdin !== undefined && typeof call.args.stdin !== "string") return undefined;
+    const rawCmd = firstNonEmptyStringField(call.args, CMD_ARG_KEYS);
+    if (!rawCmd || /[\r\n]/.test(rawCmd)) return undefined;
+    if (/[`]|(?:\$\(|<\(|>\()/.test(rawCmd)) return undefined;
+
+    const baseCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
+    const shellVal = typeof call.args.shell === "string" ? call.args.shell.trim().toLowerCase() : "";
+    const loginVal = call.args.login === true ? "1" : "0";
+    const stdinVal = typeof call.args.stdin === "string" ? call.args.stdin : "";
+
+    let optionsKey = "";
+    if (call.args.options !== undefined && call.args.options !== null) {
+        if (!isPlainRecord(call.args.options)) return undefined;
+        const serialized = canonicalizeCommandOptionValue(call.args.options);
+        if (serialized === undefined) return undefined;
+        optionsKey = serialized === "{}" ? "" : serialized;
+    }
+
+    let effectiveCwd: string;
+    let restCmd: string;
+    const cdMatch = /^(?:cd(?:\s+\/d)?|Set-Location(?:\s+-Path)?)\s+(?:"([^"]+)"|'([^']+)'|([^\s&;|><]+))\s*&&\s*(.+)$/i.exec(rawCmd);
+    if (cdMatch) {
+        const cdTarget = (cdMatch[1] ?? cdMatch[2] ?? cdMatch[3] ?? "").trim();
+        if (!cdTarget) return undefined;
+        effectiveCwd = resolveEffectiveCwd(baseCwd, cdTarget);
+        restCmd = cdMatch[4]!.trim();
+    } else {
+        effectiveCwd = resolveEffectiveCwd(baseCwd);
+        restCmd = rawCmd;
+    }
+
+    const toks = tokenizeShellWords(restCmd);
+    if (!toks || !isAllowedIdempotentTokens(toks)) return undefined;
+
+    const normalizedCmd = restCmd.replace(/\s+/g, " ").trim();
+    const displayCmd = normalizedCmd.length <= 80 ? normalizedCmd : normalizedCmd.slice(0, 77) + "...";
+    return {
+        key: `${toolBasename(call.toolName)}\0${shellVal}\0${loginVal}\0${effectiveCwd}\0${normalizedCmd}\0${stdinVal}\0${optionsKey}`,
+        displayCmd,
+    };
+}
+
 function buildCrossFoldDedupReadStub(displayPath: string, blockId: string, chars: number): string {
     return `[acp-pruned: unchanged cross-fold re-read of ${displayPath} (${chars} chars) — already covered by folded block ${blockId}; use search_context/decompress({ blockId: "${blockId}" }) or a targeted line slice if needed]`;
 }
@@ -1401,7 +1793,7 @@ function scanBatchPruneCandidates(
 
     const { calls, resultByCall } = pairToolCallsAndResults(messages);
 
-    // Strategy 1: dedup-read
+    // Strategy 1: dedup-read (newer subsuming read OR newer non-error full-file overwrite)
     if (cfg.dedupReads) {
         interface ReadOccurrence {
             normPath: string;
@@ -1410,36 +1802,76 @@ function scanBatchPruneCandidates(
             result: ToolResultInfo;
         }
         const readsByPath = new Map<string, ReadOccurrence[]>();
+        const latestFullWriteIdxByPath = new Map<string, number>();
 
         for (const call of calls) {
-            if (!READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) continue;
-            const result = resultByCall.get(call);
-            if (!result || result.isError) continue;
-            // A previously pruned stub, absorbed summary, or CCR stored placeholder carries no verbatim file content and must not supersede or be pruned as a duplicate read.
-            if (
-                committedIds?.has(result.message.id) ||
-                result.text.startsWith("[acp-pruned:") ||
-                result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
-                isStoredPlaceholderText(result.text)
-            ) continue;
-            const pathInfo = extractPathArg(call.args);
-            if (!pathInfo) continue;
-            const range = extractLineRange(call.args);
-            const list = readsByPath.get(pathInfo.normPath);
-            const occ: ReadOccurrence = {
-                normPath: pathInfo.normPath,
-                displayPath: pathInfo.normPath,
-                range,
-                result,
-            };
-            if (list) list.push(occ);
-            else readsByPath.set(pathInfo.normPath, [occ]);
+            if (READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) {
+                const result = resultByCall.get(call);
+                if (!result || result.isError) continue;
+                // A previously pruned stub, absorbed summary, or CCR stored placeholder carries no verbatim file content and must not supersede or be pruned as a duplicate read.
+                if (
+                    committedIds?.has(result.message.id) ||
+                    result.text.startsWith("[acp-pruned:") ||
+                    result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
+                    isStoredPlaceholderText(result.text)
+                ) continue;
+                const pathInfo = extractPathArg(call.args);
+                if (!pathInfo) continue;
+                const range = extractLineRange(call.args);
+                const list = readsByPath.get(pathInfo.normPath);
+                const occ: ReadOccurrence = {
+                    normPath: pathInfo.normPath,
+                    displayPath: pathInfo.normPath,
+                    range,
+                    result,
+                };
+                if (list) list.push(occ);
+                else readsByPath.set(pathInfo.normPath, [occ]);
+                continue;
+            }
+
+            if (isFullWriteTool(call.toolName)) {
+                if (call.args.Append === true || call.args.append === true) continue;
+                if (!hasNonEmptyStringField(call.args, CONTENT_ARG_KEYS)) continue;
+                const pathInfo = extractPathArg(call.args);
+                if (!pathInfo) continue;
+                const writeRes = resultByCall.get(call);
+                if (!writeRes || writeRes.isError) continue;
+                const prev = latestFullWriteIdxByPath.get(pathInfo.normPath) ?? -1;
+                if (writeRes.messageIndex > prev) {
+                    latestFullWriteIdxByPath.set(pathInfo.normPath, writeRes.messageIndex);
+                }
+                continue;
+            }
+
+            if (isApplyEditsTool(call.toolName) && Array.isArray(call.args.edits)) {
+                if (call.args.dry_run === true || call.args.dryRun === true) continue;
+                const writeRes = resultByCall.get(call);
+                if (!writeRes || writeRes.isError) continue;
+                if (/\[effects:\s*rolled_back\]/i.test(writeRes.text)) continue;
+                const baseCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
+                for (const item of call.args.edits) {
+                    if (!isPlainRecord(item)) continue;
+                    if (typeof item.create !== "string" || item.create.length === 0 || item.overwrite !== true) {
+                        continue;
+                    }
+                    if (typeof item.rename_to === "string" && item.rename_to.trim().length > 0) {
+                        continue;
+                    }
+                    const pathInfo = extractPathArg(item);
+                    if (!pathInfo) continue;
+                    const normPath = baseCwd ? resolveEffectiveCwd(baseCwd, pathInfo.rawPath) : pathInfo.normPath;
+                    const prev = latestFullWriteIdxByPath.get(normPath) ?? -1;
+                    if (writeRes.messageIndex > prev) {
+                        latestFullWriteIdxByPath.set(normPath, writeRes.messageIndex);
+                    }
+                }
+            }
         }
 
         for (const list of readsByPath.values()) {
-            if (list.length < 2) continue;
             list.sort((a, b) => a.result.messageIndex - b.result.messageIndex);
-            for (let i = 0; i < list.length - 1; i++) {
+            for (let i = 0; i < list.length; i++) {
                 const older = list[i]!;
                 const msg = older.result.message;
                 if (!isEligibleTarget(older.result.messageIndex, msg)) continue;
@@ -1447,16 +1879,25 @@ function scanBatchPruneCandidates(
                 if (messageCarriesInlineImage(msg)) continue;
                 if (older.result.text.length < DEDUP_READ_MIN_CHARS) continue;
 
-                let superseded = false;
+                let supersededBy: "read" | "overwrite" | null = null;
                 for (let j = i + 1; j < list.length; j++) {
                     if (rangeSubsumes(list[j]!.range, older.range, list[j]!.result.text)) {
-                        superseded = true;
+                        supersededBy = "read";
                         break;
                     }
                 }
-                if (!superseded) continue;
+                if (!supersededBy) {
+                    const writeIdx = latestFullWriteIdxByPath.get(older.normPath);
+                    if (writeIdx !== undefined && writeIdx > older.result.messageIndex) {
+                        supersededBy = "overwrite";
+                    }
+                }
+                if (!supersededBy) continue;
 
-                const stub = buildDedupReadStub(older.displayPath, older.range.label, older.result.text.length);
+                const stub =
+                    supersededBy === "overwrite"
+                        ? buildFullOverwriteReadStub(older.displayPath, older.range.label, older.result.text.length)
+                        : buildDedupReadStub(older.displayPath, older.range.label, older.result.text.length);
                 const savedTokens = Math.max(0, countTokens(older.result.text) - countTokens(stub));
                 if (savedTokens <= 0) continue;
 
@@ -1508,6 +1949,105 @@ function scanBatchPruneCandidates(
                         stubText: stub,
                         savedTokens,
                     },
+                });
+            }
+        }
+    }
+
+    // Strategy 1b: dedup-command (conservative allowlisted read-only / check commands)
+    if (cfg.dedupCommands) {
+        interface CommandOccurrence {
+            call: ExtractedCall;
+            displayCmd: string;
+            result: ToolResultInfo;
+        }
+        const commandsByKey = new Map<string, CommandOccurrence[]>();
+        const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
+
+        for (const call of calls) {
+            const spec = extractCommandSpec(call);
+            if (!spec) continue;
+            const result = resultByCall.get(call);
+            if (!result || result.isError) continue;
+            if (
+                committedIds?.has(result.message.id) ||
+                result.text.startsWith("[acp-pruned:") ||
+                result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
+                isStoredPlaceholderText(result.text)
+            ) {
+                continue;
+            }
+            if (isIncompleteAsyncCommandResult(result.text)) continue;
+            const list = commandsByKey.get(spec.key);
+            const occ: CommandOccurrence = { call, displayCmd: spec.displayCmd, result };
+            if (list) list.push(occ);
+            else commandsByKey.set(spec.key, [occ]);
+        }
+
+        for (const list of commandsByKey.values()) {
+            if (list.length < 2) continue;
+            list.sort((a, b) => a.result.messageIndex - b.result.messageIndex);
+            for (let i = 0; i < list.length - 1; i++) {
+                const older = list[i]!;
+                const msg = older.result.message;
+                if (!isEligibleTarget(older.result.messageIndex, msg)) continue;
+                if (messageCarriesInlineImage(msg)) continue;
+                if (older.result.text.length < DEDUP_COMMAND_MIN_CHARS) continue;
+
+                const canArchive =
+                    opts.allowCcrArchive !== false &&
+                    opts.contentStore !== undefined &&
+                    isValidArchiveRef(opts.refByRawId?.[msg.id]) &&
+                    !isExcludedFromCcrArchive(older.call.toolName, toolNameForRetrieve, opts.excludeTools);
+                const ref = canArchive ? opts.refByRawId![msg.id]! : undefined;
+                const stub = buildDedupCommandStub(
+                    older.displayCmd,
+                    older.result.text.length,
+                    ref ? { ref, retrieveToolName: toolNameForRetrieve } : undefined,
+                );
+                const tokens = countTokens(older.result.text);
+                const stubTokens = countTokens(stub);
+                const savedTokens = Math.max(0, tokens - stubTokens);
+                if (savedTokens <= 0) continue;
+
+                let storeSpec: StoreSpec | undefined;
+                if (ref) {
+                    const maxHeadChars = opts.ccrPreview?.maxHeadChars ?? 96;
+                    const head = normalizeHead(older.result.text, maxHeadChars);
+                    const structured = buildStructuredPreview(older.result.text, {
+                        toolName: older.call.toolName,
+                        kind: "shell output",
+                        maxChars: opts.ccrPreview?.maxPreviewChars,
+                        maxLines: opts.ccrPreview?.maxPreviewLines,
+                    });
+                    storeSpec = {
+                        ref,
+                        rawId: msg.id,
+                        text: older.result.text,
+                        kind: "shell output",
+                        toolName: older.call.toolName,
+                        tokens,
+                        head,
+                        command: older.displayCmd,
+                        lines: structured.totalLines || countLinesFast(older.result.text),
+                        preview: structured.preview,
+                        previewTier: structured.tier,
+                    };
+                }
+
+                claimedMessageIds.add(msg.id);
+                candidates.push({
+                    messageId: msg.id,
+                    messageIndex: older.result.messageIndex,
+                    kind: "dedup-command",
+                    turnAge: turnAges[older.result.messageIndex]!,
+                    savedTokens,
+                    entry: {
+                        kind: "dedup-command",
+                        stubText: stub,
+                        savedTokens,
+                    },
+                    ...(storeSpec ? { storeSpec } : {}),
                 });
             }
         }
@@ -1959,6 +2499,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
 function applyCommittedEntry<T extends BiliMessage>(m: T, entry: CommittedPruneEntry): T {
     if (
         (entry.kind === "dedup-read" ||
+            entry.kind === "dedup-command" ||
             entry.kind === "idle-tool-fold" ||
             entry.kind === "emergency-snip") &&
         typeof entry.stubText === "string"
@@ -2065,6 +2606,26 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
                         undefined,
                         maxHeadChars,
                     );
+                    entry = { ...entry, stubText: updatedStub };
+                }
+            } else if (
+                entry.kind === "dedup-command" &&
+                typeof entry.stubText === "string" &&
+                opts?.refByRawId &&
+                opts?.contentStore
+            ) {
+                const liveRef = opts.refByRawId[m.id];
+                const refMatch = /archived at #(m\d{5,})\b/.exec(entry.stubText);
+                const oldRef = refMatch?.[1];
+                if (
+                    isValidArchiveRef(liveRef) &&
+                    oldRef &&
+                    oldRef !== liveRef &&
+                    opts.contentStore.byRef[liveRef]
+                ) {
+                    const updatedStub = entry.stubText
+                        .replace(`archived at #${oldRef}`, `archived at #${liveRef}`)
+                        .replace(`("${oldRef}")`, `("${liveRef}")`);
                     entry = { ...entry, stubText: updatedStub };
                 }
             }

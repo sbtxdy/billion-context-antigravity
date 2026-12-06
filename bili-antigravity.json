@@ -50,6 +50,7 @@
     "batchPrune": {
       "enabled": true,
       "dedupReads": true,
+      "dedupCommands": true,
       "purgeErrorInputs": true,
       "shedOldMedia": true,
       "minSavingsTokens": 8000,
