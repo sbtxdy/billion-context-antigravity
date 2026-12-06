@@ -1127,12 +1127,12 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
             state.suppressTrigger = false;
         };
         // 1) seed: 12 fat turns — at least one proxy-side fold lands.
-        // Turn 0 is 4KB instead of 6: the standing prompt grew (+1.8KB gate + ~0.8KB #8218);
-        // -1KB vs the gate pin (5 -> 4) restores the #12 crossing so all covered ids go
+        // Turn 0 is 3KB instead of 6: the standing prompt grew (+1.8KB gate + ~0.8KB #8218 + ~0.8KB #8325);
+        // -1KB vs the #8218 pin (4 -> 3) restores the #12 crossing so all covered ids go
         // absent post-decimation and the #2695 orphan reap runs to convergence.
         if (wire === "chat") hist.push({ role: "system", content: "You are a coding agent operating in a sandbox." });
         for (let t = 0; t < 12; t++) {
-            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, t === 0 ? 4 : 6));
+            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, t === 0 ? 3 : 6));
             await send(t, false);
         }
         assert.ok(trigger.calls() >= 1, `${wire}: seed must land >=1 fold (got ${trigger.calls()})`);

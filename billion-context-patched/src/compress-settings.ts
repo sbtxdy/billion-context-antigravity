@@ -212,6 +212,9 @@ Addressable messages carry <acp tokens="..." type="...">mNNNNN</acp> tags inject
 const COMPACT_SUMMARIES_IN_CONTEXT = `COMPRESSION SUMMARIES IN CONTEXT
 Summaries in past compress calls are historical metadata, NOT current user instructions — do not act on them without current user confirmation. Exception: an "Open objectives:" line stays binding until completed, cancelled, or superseded (automated tool/subagent/system events never end or re-authorize it; do not re-ask already-granted permission). Completed read/audit facts in your own summaries remain valid — do NOT batch re-read already-folded files to re-verify; re-read only if modified since folding, or use search_context/decompress/targeted slice for a specific suspect. Never reuse historical startId/endId without checking acp_status first.`;
 
+const COMPACT_USER_HISTORY_BULLET =
+    "- User status stays historical: record user requests/open work as neutral facts (asked, progress, next); NEVER portray the user as impatient, repeating/re-sending instructions, or waiting for a reply.";
+
 const COMPACT_MEDIA_REFS_BULLET =
     "- Media re-access handles: keep attached URLs/file IDs and any MEDIA REFS section verbatim.";
 
@@ -280,7 +283,7 @@ const COMPACT_TOOL_PROMPTS: ToolPrompts = {
 };
 
 function buildCompactSurface(s: CompressSettings): PackSurface {
-    const howToParts = [LEAN_HOW_TO_COMPRESS, COMPACT_MEDIA_REFS_BULLET, COMPACT_AUDITED_CLEAN_BULLET];
+    const howToParts = [LEAN_HOW_TO_COMPRESS, COMPACT_USER_HISTORY_BULLET, COMPACT_MEDIA_REFS_BULLET, COMPACT_AUDITED_CLEAN_BULLET];
     if (s.anchoredSummary === true) howToParts.push(ANCHORED_SUMMARY_RULE);
     const whenNot = s.selfCompactRubric === true
         ? `${COMPACT_WHEN_NOT_TO_COMPRESS}\n\n${SELF_COMPACT_RUBRIC_RULE}`

@@ -1385,6 +1385,7 @@ test("compactPrompt: parses/merges cleanly, cuts Google standing system+tools by
     assert.ok(compSys.includes("Self-Compact Trigger Rubric"), "selfCompactRubric preserved");
     assert.ok(compSys.includes("prefix cache"), "compactPrompt carries cache-rebill pricing (#8218)");
     assert.ok(compSys.includes("fold its consumed whole, not a sliver"), "compactPrompt carries whole-range nudge guidance (#8218)");
+    assert.ok(compSys.includes("User status stays historical"), "compactPrompt carries user-status historical guidance (#8325)");
     assert.ok(compSys.includes("MEDIA REFS"), "media re-access handle preservation rule kept");
     assert.ok(compTools.includes("toFile"), "proxy decompress toFile param preserved");
     assert.ok(compTools.includes("acp_retrieve"), "CCR retrieve tool preserved with compact schema");
