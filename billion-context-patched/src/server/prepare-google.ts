@@ -14,7 +14,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
-import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
+import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, rollbackBreakerRescued, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -617,6 +617,7 @@ export async function prepareGoogle(
             !!turn.nudge && (
                 turn.nudge.breakdown?.overLimit === 1 ||
                 turn.nudge.breakdown?.emergencyOverride === 1 ||
+                turn.nudge.breakdown?.escalationBand === 1 ||
                 turn.nudge.contextUsage >= loopConfig.nudge.maxContextLimitPct ||
                 turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct ||
                 emergencyEscalation
@@ -1222,6 +1223,9 @@ export async function prepareGoogle(
             } catch {
                 nudgeOutcome = "skipped";
             }
+            if (breakerRescueRollback && nudgeOutcome !== "injected" && rollbackBreakerRescued(session)) {
+                breakerRescueRollback = false;
+            }
         } else if ((emergencyPressureHeld || heldByLatchCap || heldByPressureCooldown) && !deferredForSysPromptChange && !nudgeHeldAfterReject) {
             nudgeOutcome = "gated";
         }
@@ -1240,6 +1244,9 @@ export async function prepareGoogle(
             }
         }
     } catch (err) {
+        if (breakerRescueRollback && rollbackBreakerRescued(session)) {
+            breakerRescueRollback = false;
+        }
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }

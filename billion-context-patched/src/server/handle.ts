@@ -18,6 +18,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { rollbackBreakerRescued } from "../stream.js";
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { restorePressureNudgeGate } from "./budget.js";
 import { compressFoldSignature } from "../nudge-latch.js";
@@ -1651,6 +1652,10 @@ async function handleRequest(
                         if (restorePressureNudgeGate(session, initialPrepared.pressureNudgeGateRollback)) {
                             dirtyAfterFailFast = true;
                         }
+                        if (initialPrepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                            initialPrepared.breakerRescueRollback = false;
+                            dirtyAfterFailFast = true;
+                        }
                         if (dirtyAfterFailFast) markDirty(session);
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
@@ -1793,7 +1798,15 @@ async function handleRequest(
                               if (next?.prepared?.pressureNudgeGateRollback && restorePressureNudgeGate(session, next.prepared.pressureNudgeGateRollback)) {
                                   markDirty(session);
                               }
+                              if (next?.prepared?.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                                  next.prepared.breakerRescueRollback = false;
+                                  markDirty(session);
+                              }
                               return null;
+                          }
+                          if (pendingForward.prepared?.breakerRescueRollback && pendingForward.prepared !== next.prepared && rollbackBreakerRescued(session)) {
+                              pendingForward.prepared.breakerRescueRollback = false;
+                              markDirty(session);
                           }
                           if (pendingForward.prepared?.sysPromptRollback && next.prepared && !next.prepared.sysPromptRollback) {
                               next.prepared.sysPromptRollback = pendingForward.prepared.sysPromptRollback;

@@ -76,6 +76,8 @@ test("detectErrorToolResult catches shell/build/test/JSON failures", () => {
   assert.equal(detectErrorToolResult("compiling...\nerror[E0308]: mismatched types\n", "cargo").isError, true);
   assert.equal(detectErrorToolResult("src/a.ts(10,5): error TS2345: bad arg\n", "exec").isError, true);
   assert.equal(detectErrorToolResult("some output\nProcess exited with code 1\n", "bash").isError, true);
+  assert.equal(detectErrorToolResult("Created At: 2026-12-07\nCompleted At: 2026-12-07\nCommand exited with code 1.\n\nCommand output:\n", "run_command").isError, true);
+  assert.equal(detectErrorToolResult("Command exited with code 127.\n", "run_command").isError, true);
   assert.equal(detectErrorToolResult('{"ok":false,"error":"boom"}', "mcp_tool").isError, true);
   assert.equal(detectErrorToolResult('{"isError":true,"message":"denied"}', "mcp_tool").isError, true);
   assert.equal(detectErrorToolResult("Running suite...\n3 failed, 12 passed\n", "bash").isError, true);
@@ -92,6 +94,7 @@ test("detectErrorToolResult avoids false positives on source reads and passing l
   ].join("\n");
   assert.equal(detectErrorToolResult(sourceCode, "read_file", "file read").isError, false);
   assert.equal(detectErrorToolResult("PASS tests/a.test.ts\n0 failed, 56 passed\nExit code: 0\n", "bash").isError, false);
+  assert.equal(detectErrorToolResult("Created At: 2026-12-07\nCompleted At: 2026-12-07\nCommand exited with code 0.\n\nCommand output:\nok\n", "run_command").isError, false);
 });
 
 test("buildStructuredPreview classifies json, diff, code, log, prose deterministically", () => {

@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import type http from "node:http";
+import { once } from "node:events";
+import http from "node:http";
 import { test } from "node:test";
 import { assignRefs, createCore, createInitialState, defaultConfig, emptyRefMap, resolvePrompts, type Config, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
+import { closeLogger } from "../src/logger.ts";
 import { MAX_LATCHED_NUDGES } from "../src/nudge-latch.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _resetForTest as resetRegistryForTest, _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { startServer } from "../src/server.ts";
 import { nudgeOn, type NudgeGateInputs } from "../src/server/lane-decisions.ts";
 import { stampPressureNudgeGate } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import { createSession, type Session } from "../src/session.ts";
+import { createSession, getSession, type Session } from "../src/session.ts";
 import {
     applyRanges,
     breakerRescueAvailable,
@@ -548,5 +552,147 @@ test("#8196/#8207 prepareGoogle: all 4 local defer/hold guards hold delivery WIT
         assert.equal(delivered.nudgeOutcome, "injected");
         assert.ok(extractTrailingUserText(String(delivered.body)).includes("[BREAKER RESCUE:"));
         assert.equal((session.metadata["compressFailStreak"] as { rescued?: boolean }).rescued, true);
+    }
+});
+
+test("prepareGoogle: escalationBand === 1 bypasses nudgeSuppressed", async () => {
+    const modelLimit = 1_000_000;
+    const { opts, kernelConfig } = makeTestOptsAndConfig(modelLimit, {
+        maxContextLimit: "40%",
+        emergencyThresholdPercent: "50%",
+        nudgeMinUsage: "20%",
+        nudgeGrowthTokens: 10_000,
+        tierNudgeTokens: { t1: 10_000, t2: 50_000, t3: 100_000 },
+    });
+    const core = createCore();
+    const prompts = resolvePrompts();
+    const req = makeFakeReq();
+    const session = createSession(`esc-band-suppress-${Date.now()}`);
+    // 8 turns = 17 messages (~1,000 tok/msg). Compressing 3 spans of 4 msgs leaves ~5,000 tok (< t1 10,000).
+    const contents = makeRichGoogleContents(8, 4_000);
+    const systemPrompt = "Stable Escalation Band Prompt ".repeat(60);
+
+    // Turn 1: assign refs and establish system prompt fingerprint below escalation band.
+    seedUsage(session, Math.round(modelLimit * 0.15));
+    const turn1 = await prepareGoogle(makeGoogleBody(systemPrompt, contents) as never, opts, core, kernelConfig, prompts, {}, () => {}, session, false, modelLimit, MODEL, true, true, ORIGIN, req);
+
+    // Create 3 genuine T1 folds (each summary ~2,500 tok < 4,000 tok source; total ~7,500 tok >= halfT1 5,000, < t2 50,000).
+    const folded = core.applyCompression({
+        ranges: [
+            { startRef: "m00001", endRef: "m00004", summary: "s".repeat(10_000) },
+            { startRef: "m00005", endRef: "m00008", summary: "s".repeat(10_000) },
+            { startRef: "m00009", endRef: "m00012", summary: "s".repeat(10_000) },
+        ],
+        messages: turn1.processedMessages,
+        state: session.state,
+        config: kernelConfig,
+    });
+    assert.equal(folded.state.blocks.length, 3, "three T1 blocks created");
+    session.state = folded.state;
+
+    // Arm suppress-nudge, then enter [35%, 40%) escalation band: escalationBand=1 must bypass suppression.
+    session.metadata["selfHeal"] = { detected: "nudge-idle", action: "suppress-nudge", since: Date.now() };
+    seedUsage(session, Math.round(modelLimit * 0.37));
+    const turn2 = await prepareGoogle(makeGoogleBody(systemPrompt, contents) as never, opts, core, kernelConfig, prompts, {}, () => {}, session, false, modelLimit, MODEL, true, true, ORIGIN, req);
+    assert.equal(turn2.nudge?.breakdown?.escalationBand, 1, `kernel armed escalationBand=1 (reason: ${turn2.nudge?.reason ?? "none"})`);
+    assert.equal(turn2.nudgeOutcome, "injected", "escalationBand=1 must bypass nudgeSuppressed");
+});
+
+test("#8196 server pipeline: preflight fail-fast and overflow 400 rollback preserve one-shot breaker rescue", async () => {
+    setRegistryForTest({});
+    // Mock upstream returning 400 context overflow on generateContent (and 500 if called as summary)
+    let upstreamHits = 0;
+    const mockUpstream = http.createServer((_req, res) => {
+        upstreamHits++;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+            error: { message: "The input token count exceeds the maximum number of tokens allowed (100)." },
+        }));
+    });
+    mockUpstream.listen(0, "127.0.0.1");
+    await once(mockUpstream, "listening");
+    const upPort = (mockUpstream.address() as { port: number }).port;
+    const upOrigin = `http://127.0.0.1:${upPort}`;
+
+    const modelLimit = 100_000;
+    const compress = {
+        ...parseCompressSettings({
+            maxContextLimit: "40%",
+            emergencyThresholdPercent: "50%",
+            outputHeadroomMaxPct: 0,
+            nudgeMinUsage: "30%",
+            nudgeGrowthTokens: 1000,
+            tierNudgeTokens: { t1: 1000 },
+            externalSummary: { enabled: false },
+        }),
+        injectTool: true,
+        injectNudge: true,
+    };
+    const kernelConfig = applyCompressSettings(defaultConfig(modelLimit), modelLimit, compress) as Config;
+    const opts = {
+        ...loadOptions({}),
+        port: 0,
+        host: "127.0.0.1",
+        upstream: upOrigin,
+        routes: {
+            [upOrigin]: {
+                models: { [MODEL]: { context: modelLimit, output: 8192 } },
+                compress,
+            },
+        },
+        sessionHeader: "x-acp-session",
+        modelContextLimit: modelLimit,
+        kernelConfig,
+        compress,
+        log: false,
+        logFile: "off",
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions;
+
+    const proxy = await startServer(opts);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+        const sid = `http-rb-${Date.now()}`;
+        const sess = getSession(sid, { protocol: "google", upstreamOrigin: upOrigin });
+        armBreaker(sess);
+        // Seed usage in emergency rescue window (42% > 40% maxContextLimit) and no usage-grade ceiling
+        // so forward happens and hits upstream 400 overflow -> relay overflowRefold cannot fold (no ext summary) -> passes 400 back.
+        sess.stats.lastInputTokens = Math.round(modelLimit * 0.42);
+        sess.stats.lastInputTokensSource = "usage";
+        sess.stats.lastUsageGradeTokens = sess.stats.lastInputTokens;
+        sess.stats.lastInputTokensOrigin = upOrigin;
+        sess.stats.lastInputTokensModel = MODEL;
+        sess.stats.contextTokens = sess.stats.lastInputTokens;
+        sess.stats.contextTokensSource = "usage";
+
+        const bodyStr = JSON.stringify(makeGoogleBody("System ".repeat(30), makeRichGoogleContents(2, 200)));
+        const resp = await fetch(`http://127.0.0.1:${proxyPort}/v1beta/models/${MODEL}:generateContent`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": sid },
+            body: bodyStr,
+        });
+        assert.equal(resp.status, 400);
+        assert.ok(upstreamHits >= 1);
+        assert.equal(
+            (sess.metadata["compressFailStreak"] as { rescued?: boolean }).rescued,
+            undefined,
+            "upstream 400 + overflowRefold failure must rollback one-shot rescue",
+        );
+        assert.equal(breakerRescueAvailable(sess), true, "rescue remains available after rejected turn");
+    } finally {
+        proxy.close();
+        proxy.closeAllConnections();
+        await once(proxy, "close");
+        mockUpstream.close();
+        mockUpstream.closeAllConnections();
+        await once(mockUpstream, "close");
+        await closeLogger();
+        resetRegistryForTest();
     }
 });

@@ -103,7 +103,7 @@ describe("fold-reconcile clean-resend fast path", () => {
         assert.equal(work, 2, "the fast path fingerprints only the appended tail");
         assert.strictEqual(session.metadata.foldCoverageByBlock, covBefore, "the fast path leaves coverage evidence untouched");
         const positions = session.metadata.foldPositions as { ids: string[]; canon: string[] };
-        assert.deepEqual(positions.ids, extended.slice(2).map((m) => m.id));
+        assert.deepEqual(positions.ids, extended.map((m) => m.id));
         assert.equal(positions.canon.length, positions.ids.length);
         assert.deepEqual(session.metadata.foldAnchorOrder, positions.ids);
         assert.deepEqual(
@@ -275,5 +275,85 @@ describe("fold-reconcile clean-resend fast path", () => {
         const work3 = fingerprintWork(() => { res3 = reconcileFoldCoverage(session, turn3, opts()); });
         assert.equal(res3.kind, "resend");
         assert.equal(work3, 2, "turn 3 resumes fast path after b2 was seeded");
+    });
+
+    test("repeated fast-resend keeps early covered ids in backbone so later drift can still reanchor", () => {
+        const turn1 = wire("m", 12);
+        const session = {
+            id: "s-keep-early",
+            state: {
+                blocks: [{
+                    active: true,
+                    blockId: "b1",
+                    effectiveMessageIds: ["m0", "m1"],
+                    directMessageIds: ["m0", "m1"],
+                }],
+                messageRefs: { byRaw: {}, byRef: {} },
+            },
+            metadata: {},
+        } as unknown as Session;
+
+        reconcileFoldCoverage(session, turn1, opts());
+        let current = turn1;
+        for (let r = 0; r < 6; r++) {
+            current = [...current, ...wire(`r${r}_`, 3)];
+            const res = reconcileFoldCoverage(session, current, opts());
+            assert.equal(res.kind, "resend");
+            const pos = session.metadata.foldPositions as { ids: string[] };
+            assert.equal(pos.ids[0], "m0", `pass ${r} must keep early m0 in backbone`);
+        }
+
+        // Now rewrite m0 under a new id with the same content: ladder must reanchor it
+        const mutated = [...current];
+        mutated[0] = msg("m0-rekeyed", "user", current[0]!.text as string);
+        const reanchored = reconcileFoldCoverage(session, mutated, opts());
+        assert.equal(reanchored.kind, "reanchored");
+        assert.equal(reanchored.claims, 1);
+    });
+
+    test("#6916 covered tool-result whose toolCallId changed falls back to claim ladder instead of fast-resend", () => {
+        const turn1: CoreMessage[] = [
+            msg("u0", "user", "run read"),
+            {
+                id: "tr-shared",
+                role: "tool",
+                contentType: "tool-result",
+                toolName: "read_file",
+                toolCallId: "tc-original",
+                text: "file body payload",
+            } as CoreMessage,
+            ...wire("m", 10),
+        ];
+        const session = {
+            id: "s-6916-fast",
+            state: {
+                blocks: [{
+                    active: true,
+                    blockId: "b1",
+                    effectiveMessageIds: ["u0", "tr-shared"],
+                    directMessageIds: ["u0", "tr-shared"],
+                }],
+                messageRefs: { byRaw: {}, byRef: {} },
+            },
+            metadata: {},
+        } as unknown as Session;
+
+        reconcileFoldCoverage(session, turn1, opts());
+        assert.equal(session.metadata.foldCleanPass, true);
+
+        // Wire still carries id "tr-shared" at slot 1, but its toolCallId changed to "tc-displaced"
+        const covBefore = session.metadata.foldCoverageByBlock;
+        const turn2: CoreMessage[] = [
+            turn1[0]!,
+            {
+                ...(turn1[1]!),
+                toolCallId: "tc-displaced",
+            } as CoreMessage,
+            ...turn1.slice(2),
+            ...wire("n", 2),
+        ];
+        const res = reconcileFoldCoverage(session, turn2, opts());
+        assert.notEqual(res.kind, "resend", "displaced toolCallId must bypass fast-resend");
+        assert.notStrictEqual(session.metadata.foldCoverageByBlock, covBefore, "fell back to claim ladder");
     });
 });

@@ -811,6 +811,7 @@ async function forwardCaptured(
             changed = true;
         }
         if (target.breakerRescueRollback && rollbackBreakerRescued(target.session)) {
+            target.breakerRescueRollback = false;
             changed = true;
         }
         rolledBackPrepared.add(target);
@@ -1610,6 +1611,10 @@ async function forwardCaptured(
                         }
                         if (prepared?.session && restorePressureNudgeGate(prepared.session, prepared.pressureNudgeGateRollback)) {
                             prepared.pressureNudgeGateRollback = undefined;
+                            markDirty(prepared.session);
+                        }
+                        if (prepared?.breakerRescueRollback && prepared.session && rollbackBreakerRescued(prepared.session)) {
+                            prepared.breakerRescueRollback = false;
                             markDirty(prepared.session);
                         }
                         const epochBeforeRefold = prepared?.session.transient?.foldEpoch ?? 0;

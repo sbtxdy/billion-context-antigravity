@@ -17,6 +17,7 @@ import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } 
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { extractAntigravityTaskMessage, stripAntigravityTitleEnvelope, subagentPromptTask } from "./session-title.js";
 import { listSessions, peekSession, restoreNudgeStamps, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, closeSessionStorage, totalInFlight, postRebuildAnchorTokens, setPostRebuildAnchor, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { rollbackBreakerRescued } from "./stream.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
 import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
@@ -29,7 +30,7 @@ import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, im
 import { reapOrphanBlocks } from "./orphan-gc.js";
 import { recordConflict } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, closeLogger, isStreamWriteError, isBenignSocketRaceError, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { log as loggerLog, logSyncOnExit, configureLogger, closeLogger, isStreamWriteError, isBenignSocketRaceError, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
@@ -1672,11 +1673,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const onExit = (code: number): void => {
         try {
             const state = shuttingDown ? "graceful-shutdown-in-flight" : "NO graceful shutdown started";
-            log("info", `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — if the host kept dialing this origin after this line, the sidecar is gone and the host's liveness check should have surfaced it`);
+            logSyncOnExit("info", `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — if the host kept dialing this origin after this line, the sidecar is gone and the host's liveness check should have surfaced it`);
         } catch {
-            // Defensive: log() normally never throws, but a rotation seal can
-            // fail mid-exit (disk full / perms) and bubble out — fall back to
-            // a raw stderr trace so the exit line still lands somewhere.
+            // Defensive: logSyncOnExit normally never throws, fall back to stderr.
             try { process.stderr.write(`[bili] process exiting (code ${code}; logger write failed)\n`); } catch { /* nothing left to write to */ }
         }
     };
@@ -3819,6 +3818,10 @@ export async function preflightCompressIfNeeded(
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
+            if (prepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                prepared.breakerRescueRollback = false;
+                markDirty(session);
+            }
             const probe = await runPrepare(true);
             session.stats.requests -= 1;
             pendingRebuild = probe;
@@ -3857,6 +3860,10 @@ export async function preflightCompressIfNeeded(
                     result.externalDispatch = { calls: prev.calls + corrective.externalDispatch.calls, attempts: prev.attempts + corrective.externalDispatch.attempts };
                 }
                 if (corrective.compressedRanges > 0) {
+                    if (pendingRebuild.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                        pendingRebuild.breakerRescueRollback = false;
+                        markDirty(session);
+                    }
                     pendingRebuild = undefined; // stale — the standard block below must rebuild fresh
                 }
             }
@@ -3866,6 +3873,10 @@ export async function preflightCompressIfNeeded(
         if (preflightThrew && pendingRebuild) {
             if (pendingRebuild.nudgeStampsBefore) restoreNudgeStamps(session, pendingRebuild.nudgeStampsBefore);
             if (restorePressureNudgeGate(session, pendingRebuild.pressureNudgeGateRollback)) markDirty(session);
+            if (pendingRebuild.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                pendingRebuild.breakerRescueRollback = false;
+                markDirty(session);
+            }
         }
         clearTimeout(holdTimer);
         stopHold?.();
@@ -3886,6 +3897,10 @@ export async function preflightCompressIfNeeded(
     let fits: boolean;
     let foldedCalibratedSize: number | undefined;
     if (result.compressedRanges > 0) {
+        if (pendingRebuild === undefined && prepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
+            prepared.breakerRescueRollback = false;
+            markDirty(session);
+        }
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
         const rebuilt = pendingRebuild ?? await runPrepare(true);
@@ -3968,6 +3983,10 @@ export async function preflightCompressIfNeeded(
         if (outbound !== prepared) {
             if (outbound.nudgeStampsBefore) restoreNudgeStamps(session, outbound.nudgeStampsBefore);
             if (restorePressureNudgeGate(session, outbound.pressureNudgeGateRollback)) markDirty(session);
+            if (outbound.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                outbound.breakerRescueRollback = false;
+                markDirty(session);
+            }
         }
     };
     const f = result.failure;

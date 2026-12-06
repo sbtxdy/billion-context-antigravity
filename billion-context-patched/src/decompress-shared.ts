@@ -1053,15 +1053,24 @@ export function executeSearchContext(
                     title: e.command ?? e.kind,
                     tokens: e.tokens,
                 }));
-                const allCcrHits = searchBlocks(ccrDocs, query, {
+                let ccrUsedBm25 = false;
+                let allCcrHits = searchBlocks(ccrDocs, query, {
                     limit: storedEntries.length,
-                    algorithm: "bm25-cjk",
+                    algorithm: "substring",
                     minScore: 1e-9,
                 });
+                if (allCcrHits.length === 0) {
+                    allCcrHits = searchBlocks(ccrDocs, query, {
+                        limit: storedEntries.length,
+                        algorithm: "bm25-cjk",
+                        minScore: 1e-9,
+                    });
+                    ccrUsedBm25 = allCcrHits.length > 0;
+                }
                 totalCcrMatches = allCcrHits.length;
                 const ccrHits = allCcrHits.slice(0, limit);
                 if (ccrHits.length > 0) {
-                    const ccrHighlightTerms = highlightTermsForQuery(query, terms, true);
+                    const ccrHighlightTerms = highlightTermsForQuery(query, terms, ccrUsedBm25);
                     const matchedTexts = ccrHits
                         .map((h) => entryByRef.get(h.ref)?.text)
                         .filter((t): t is string => typeof t === "string");

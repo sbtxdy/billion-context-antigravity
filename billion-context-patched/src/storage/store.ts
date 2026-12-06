@@ -18,9 +18,9 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, readdirSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
@@ -624,6 +624,54 @@ function processAlive(pid: number): boolean {
     }
 }
 
+function readLockPid(lockFilePath: string): { pid: number | null; alive: boolean } {
+    try {
+        if (!existsSync(lockFilePath)) return { pid: null, alive: false };
+        const parsed = JSON.parse(readFileSync(lockFilePath, "utf8")) as { pid?: unknown };
+        const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+        if (pid === null) return { pid: null, alive: false };
+        return { pid, alive: processAlive(pid) };
+    } catch {
+        return { pid: null, alive: false };
+    }
+}
+
+/** #4175/#8167: scan primary `<db>.lock` AND per-PID sibling `<db>.lock.<pid>`
+ *  peer lockfiles so a second writer remains visible even after the first writer
+ *  exits and unlinks the primary lock. Self-cleans dead/corrupt peer files. */
+export function findLiveForeignWriterPid(dbPath: string, excludePid: number = process.pid): number | null {
+    const lockPath = `${dbPath}.lock`;
+    const primary = readLockPid(lockPath);
+    if (primary.alive && primary.pid !== null && primary.pid !== excludePid) {
+        return primary.pid;
+    }
+    const dir = dirname(dbPath);
+    const peerPrefix = `${basename(dbPath)}.lock.`;
+    let entries: string[];
+    try {
+        entries = readdirSync(dir);
+    } catch {
+        return null;
+    }
+    for (const name of entries) {
+        if (!name.startsWith(peerPrefix)) continue;
+        const suffix = name.slice(peerPrefix.length);
+        if (!/^\d+$/.test(suffix)) continue;
+        const peerPath = join(dir, name);
+        const res = readLockPid(peerPath);
+        if (res.alive && res.pid !== null) {
+            if (res.pid !== excludePid) return res.pid;
+        } else {
+            try {
+                unlinkSync(peerPath);
+            } catch {
+                /* best-effort cleanup of stale peer lock */
+            }
+        }
+    }
+    return null;
+}
+
 /** @deprecated Public export surface only — no code path inside this repo
  *  throws it anymore (owner decision 2026-10-31: whatever lanes are involved,
  *  a second-writer condition NEVER blocks startup, it reports and coexists).
@@ -722,9 +770,11 @@ export class UnifiedStore {
     private pendingWalCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
     private webSummaryCache = new Map<string, { sig: string; row: WebSummaryRow }>();
     private webSummaryDataVersion: number | null = null;
-    /** #4175: the live foreign pid found holding <db>.lock at open, if any. */
+    private ingestDataVersion: number | null = null;
+    /** #4175: the live foreign pid found holding <db>.lock (or peer lock) at open, if any. */
     private readonly foreignLockHolder: { pid: number } | null;
     private readonly lockPath: string | null;
+    private readonly peerLockPath: string | null;
     private readonly dbPath: string;
     /** #8167: true when this store sits at the ONE path every bili peer
      *  resolves by default (the machine-global sessions dir's index.db) —
@@ -739,11 +789,12 @@ export class UnifiedStore {
     private releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null = null;
     private releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null = null;
 
-    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string) {
+    private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, peerLockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string) {
         this.db = db;
         this.engine = engine;
         this.engineSource = engineSource;
         this.lockPath = lockPath;
+        this.peerLockPath = peerLockPath;
         this.foreignLockHolder = foreignLockHolder;
         this.dbPath = dbPath;
         this.sharedTopology = isSharedTopologyPath(dbPath);
@@ -755,7 +806,6 @@ export class UnifiedStore {
         opts?: { walJournalSizeLimitBytes?: number },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
-        const sharedHere = isSharedTopologyPath(path);
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -797,17 +847,7 @@ export class UnifiedStore {
         // written by exactly such a scan while the wedged predecessor was
         // still writing). Fail-open like the #4175 block: unreadable means
         // "no evidence".
-        let foreignLockPidAtBoot: number | null = null;
-        try {
-            const bootLockPath = `${path}.lock`;
-            if (existsSync(bootLockPath)) {
-                const parsed = JSON.parse(readFileSync(bootLockPath, "utf8")) as { pid?: unknown };
-                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                if (pid !== null && pid !== process.pid && processAlive(pid)) foreignLockPidAtBoot = pid;
-            }
-        } catch {
-            /* unreadable lockfile: no evidence of a foreign writer */
-        }
+        const foreignLockPidAtBoot: number | null = findLiveForeignWriterPid(path, process.pid);
         let bootVerdictFresh = false; // this lifetime actually scanned ok (sync or background)
         const mode = integrityModeFor(path);
         if (mode.kind === "cached-ok") {
@@ -837,7 +877,7 @@ export class UnifiedStore {
                 // -wal/-shm; PRIVATE path closes normally (Windows EBUSY, #4347),
                 // SHARED path stays open until process exit.
                 recordIntegrityOutcome(path, false, Date.now() - started, String(err).slice(0, 400));
-                if (!sharedHere) db.close();
+                try { db.close(); } catch { /* ignore */ }
                 const detail = sqliteCorruptionDetail(err);
                 if (detail !== null) {
                     // 2026-10-30 owner policy (final form): this FRESH in-boot
@@ -856,9 +896,9 @@ export class UnifiedStore {
                 // signal (shadow layer alarms + starts without the index),
                 // persist nothing — every future boot rechecks with its own
                 // live scan.
-                // #8167 shared-topology rule: PRIVATE path closes, SHARED path
-                // stays open until process exit so it never unlinks a live peer's WAL.
-                if (!sharedHere) db.close();
+                // Release the just-opened local handle so Windows does not hold
+                // EBUSY on a corrupt store; normal close() keeps #8167 shared rule.
+                try { db.close(); } catch { /* ignore */ }
                 throw new StorageIntegrityError(path, verdict.slice(0, 400));
             }
             // #7156 review: never cache an ok verdict stamped while a live
@@ -886,33 +926,46 @@ export class UnifiedStore {
         // take it over. #8167: a LIVE foreign pid means the first writer owns
         // the file — record it as our holder but do NOT overwrite it.
         const lockPath = `${path}.lock`;
+        let peerLockPath: string | null = null;
         let foreignLockHolder: { pid: number } | null = null;
         let stampLock = true;
+        let wrotePrimaryLock = false;
+        let wrotePeerLock = false;
+        const noteForeignWriter = (pid: number): { pid: number } => {
+            // When stale entries share the pid (restarted instance),
+            // the newest startedAt is the live one.
+            const peer = listInstances()
+                .filter((e) => e.pid === pid)
+                .reduce<RegistryEntry | undefined>((best, e) => (best === undefined || (e.startedAt ?? 0) > (best.startedAt ?? 0) ? e : best), undefined);
+            // #5091/#5082 (owner decision 2026-10-31): reporting is
+            // INFORMATIONAL for every live foreign holder — whatever
+            // its lane identity (same lane, cross-lane, or unregistered
+            // inline/pre-#5046 marker). SQLite WAL multi-process open
+            // is safe on a local disk; the real hazard (two instances
+            // writing the SAME session) alarms separately (split-brain
+            // contest).
+            const peerOf = peer !== undefined ? ` (lane ${peer.lane ?? "?"}, instance ${peer.instanceId.slice(0, 8)})` : "";
+            loggerLog("info", `[storage] process pid ${pid}${peerOf} is also using ${path} — multiple instances sharing one sessions dir is the supported topology (#5082/#3923); two instances walking the SAME session alarm separately (split-brain contest)`);
+            recordSecondProcessOwner(pid, { lane: peer?.lane, instanceId: peer?.instanceId, benign: true });
+            return { pid };
+        };
         try {
-            if (existsSync(lockPath)) {
-                const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                if (pid !== null && pid !== process.pid && processAlive(pid)) {
-                    foreignLockHolder = { pid };
-                    stampLock = false;
-                    // When stale entries share the pid (restarted instance),
-                    // the newest startedAt is the live one.
-                    const peer = listInstances()
-                        .filter((e) => e.pid === pid)
-                        .reduce<RegistryEntry | undefined>((best, e) => (best === undefined || (e.startedAt ?? 0) > (best.startedAt ?? 0) ? e : best), undefined);
-                    // #5091/#5082 (owner decision 2026-10-31): reporting is
-                    // INFORMATIONAL for every live foreign holder — whatever
-                    // its lane identity (same lane, cross-lane, or unregistered
-                    // inline/pre-#5046 marker). SQLite WAL multi-process open
-                    // is safe on a local disk; the real hazard (two instances
-                    // writing the SAME session) alarms separately (split-brain
-                    // contest).
-                    const peerOf = peer !== undefined ? ` (lane ${peer.lane ?? "?"}, instance ${peer.instanceId.slice(0, 8)})` : "";
-                    loggerLog("info", `[storage] process pid ${pid}${peerOf} is also using ${path} — multiple instances sharing one sessions dir is the supported topology (#5082/#3923); two instances walking the SAME session alarm separately (split-brain contest)`);
-                    recordSecondProcessOwner(pid, { lane: peer?.lane, instanceId: peer?.instanceId, benign: true });
-                }
+            const primary = readLockPid(lockPath);
+            if (primary.alive && primary.pid !== null && primary.pid !== process.pid) {
+                stampLock = false;
+                foreignLockHolder = noteForeignWriter(primary.pid);
+                peerLockPath = `${lockPath}.${process.pid}`;
+                writeFileSync(peerLockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+                wrotePeerLock = true;
+            } else {
+                const livePeerPid = findLiveForeignWriterPid(path, process.pid);
+                if (livePeerPid !== null) foreignLockHolder = noteForeignWriter(livePeerPid);
             }
-            if (stampLock) writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+            if (stampLock) {
+                const hadOwnPrimary = primary.pid === process.pid;
+                writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+                if (!hadOwnPrimary) wrotePrimaryLock = true;
+            }
         } catch (err) {
             loggerLog("warn", `[storage] lockfile discipline skipped for ${path}: ${String(err)}`);
         }
@@ -967,15 +1020,20 @@ export class UnifiedStore {
             // #5108/#4816: large stores (> sync threshold) skip the pre-migration
             // scan, so a corruption can surface HERE first — classify it the same
             // way instead of letting an unexplained raw driver error out.
-            // #8167 shared-topology rule as in close(): PRIVATE path closes
-            // normally (frees file for Windows move-aside); SHARED path keeps
-            // handle open until process exit so it never unlinks a peer's WAL.
-            if (!sharedHere) db.close();
+            // Release the handle opened during this failed open() regardless of
+            // sharedTopology so Windows EBUSY does not block recovery.
+            try { db.close(); } catch { /* ignore */ }
+            if (wrotePeerLock && peerLockPath !== null) {
+                try { unlinkSync(peerLockPath); } catch { /* best-effort */ }
+            }
+            if (wrotePrimaryLock && readLockPid(lockPath).pid === process.pid) {
+                try { unlinkSync(lockPath); } catch { /* best-effort */ }
+            }
             const detail = sqliteCorruptionDetail(err);
             if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
             throw err;
         }
-        const store = new UnifiedStore(db, used, source, lockPath, foreignLockHolder, path);
+        const store = new UnifiedStore(db, used, source, lockPath, peerLockPath, foreignLockHolder, path);
         if (foreignLockHolder !== null) store.noteForeignWriterSeen(foreignLockHolder.pid);
         if (bootVerdictFresh) store.noteIntegrityOk();
         // #3250: converge the frames an unclean exit left behind (SIGKILL /
@@ -1048,6 +1106,7 @@ export class UnifiedStore {
         }
         this.webSummaryCache.clear();
         this.webSummaryDataVersion = null;
+        this.ingestDataVersion = null;
         this.stateFieldCache.clear();
         this.refsSyncMemo.clear();
         this.retiredCountMemo.clear();
@@ -1098,6 +1157,13 @@ export class UnifiedStore {
                 loggerLog("info", `[storage] skipping the close-time integrity-cache refresh for ${this.dbPath}: a live foreign writer was seen during this lifetime — the file may have changed outside this process's verified writes, so the next boot re-scans fresh (#7156)`);
             }
         }
+        if (this.peerLockPath !== null) {
+            try {
+                unlinkSync(this.peerLockPath);
+            } catch {
+                /* best-effort cleanup of own peer lock */
+            }
+        }
         // #4175/#8167: only a lockfile that still records US may be unlinked —
         // the file records the FIRST live writer (later openers no longer
         // overwrite it), so whoever's pid the file holds owns its lifetime.
@@ -1121,29 +1187,14 @@ export class UnifiedStore {
         return this.foreignLockHolder;
     }
 
-    /** #4612: a live pid besides ours currently writing this db — the union of
-     *  two evidence sources: (1) the foreign holder captured at open, re-validated
-     *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — #8167: the file records the FIRST live
-     *  writer (later openers no longer overwrite it), so this proves the first
-     *  writer's liveness even when we opened second. A LATER writer is invisible
-     *  to the file. Null when no live foreign writer is provably present. */
+    /** #4612: a live pid besides ours currently writing this db — checks the
+     *  foreign holder captured at open, `<db>.lock`, and any `<db>.lock.<pid>`
+     *  peer locks so later writers stay visible even after the first exits. */
     activeForeignWriter(): number | null {
         if (this.foreignLockHolder !== null && processAlive(this.foreignLockHolder.pid)) {
             return this.foreignLockHolder.pid;
         }
-        if (this.lockPath !== null) {
-            try {
-                if (existsSync(this.lockPath)) {
-                    const parsed = JSON.parse(readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
-                    const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                    if (pid !== null && pid !== process.pid && processAlive(pid)) return pid;
-                }
-            } catch {
-                /* unreadable lockfile: no evidence of a writer */
-            }
-        }
-        return null;
+        return findLiveForeignWriterPid(this.dbPath, process.pid);
     }
 
     private dbFileSize(): number {
@@ -1318,6 +1369,7 @@ export class UnifiedStore {
     /** #6785 step 8: the unbounded CompressionState field rows (null when
      *  the session has none — legacy sessions read from the column). */
     getStateFields(sessionId: string): Record<string, string> | null {
+        this.syncIngestCachesWithDataVersion();
         const out = this.readStateFieldRows(sessionId);
         const keys = Object.keys(out);
         if (keys.length === 0) return null;
@@ -1455,6 +1507,17 @@ export class UnifiedStore {
         }
     }
 
+    private syncIngestCachesWithDataVersion(): void {
+        const dvRow = this.db.prepare("PRAGMA data_version").get() as Record<string, unknown> | undefined;
+        const dv = dvRow ? Number(Object.values(dvRow)[0]) : null;
+        if (dv !== null && Number.isFinite(dv) && dv !== this.ingestDataVersion) {
+            this.stateFieldCache.clear();
+            this.refsSyncMemo.clear();
+            this.retiredCountMemo.clear();
+            this.ingestDataVersion = dv;
+        }
+    }
+
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
@@ -1463,6 +1526,7 @@ export class UnifiedStore {
     ): boolean {
         const s = input.session;
         const runIngest = (): boolean => this.db.transaction((): boolean => {
+            this.syncIngestCachesWithDataVersion();
             let messages: MessageRow[];
             let watermark: number | null;
             let existingActiveSeqs: Set<number> | undefined;

@@ -66,6 +66,7 @@ import { sessionsDir } from "./paths.js";
 import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
+import { findLiveForeignWriterPid } from "./storage/store.js";
 
 interface CmdResult {
     code: number;
@@ -171,23 +172,9 @@ export function quickCheckVerdict(path: string): { ok: boolean; detail: string; 
     }
 }
 
-/** #4175 pid discipline: the live foreign pid holding <db>.lock, if any.
- *  A dead pid (stale lock) or unreadable file = no live writer. */
+/** #4175 pid discipline: the live foreign pid holding <db>.lock or a peer lock, if any. */
 export function liveWriterPid(dbPath: string): number | null {
-    const lockPath = `${dbPath}.lock`;
-    if (!existsSync(lockPath)) return null;
-    try {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-        if (typeof parsed.pid !== "number") return null;
-        try {
-            process.kill(parsed.pid, 0);
-            return parsed.pid;
-        } catch {
-            return null; // ESRCH: stale lock
-        }
-    } catch {
-        return null;
-    }
+    return findLiveForeignWriterPid(dbPath, -1);
 }
 
 function indexDbPath(dir: string): string {
@@ -295,9 +282,14 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
 
 // --- quarantine / swap -------------------------------------------------------
 
-function quarantine(dbPath: string, ts: string): string[] {
+interface QuarantineEntry {
+    from: string;
+    to: string;
+}
+
+function quarantineEntries(dbPath: string, ts: string): QuarantineEntry[] {
     const base = `${dbPath}.corrupt-${ts}`;
-    const moved: string[] = [];
+    const moved: QuarantineEntry[] = [];
     const pairs: Array<[string, string]> = [
         [dbPath, base],
         [`${dbPath}-wal`, `${base}-wal`],
@@ -307,10 +299,26 @@ function quarantine(dbPath: string, ts: string): string[] {
     for (const [from, to] of pairs) {
         if (existsSync(from)) {
             renameSync(from, to);
-            moved.push(to);
+            moved.push({ from, to });
         }
     }
     return moved;
+}
+
+function restoreQuarantinedEntries(entries: QuarantineEntry[]): string[] {
+    const failures: string[] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const { from, to } = entries[i]!;
+        try {
+            if (existsSync(to)) {
+                if (existsSync(from)) rmSync(from, { force: true });
+                renameSync(to, from);
+            }
+        } catch (err) {
+            failures.push(`${to} -> ${from}: ${String((err as Error)?.message ?? err)}`);
+        }
+    }
+    return failures;
 }
 
 // --- repair ------------------------------------------------------------------
@@ -423,7 +431,8 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
         }
     }
 
-    const moved = quarantine(dbPath, ts);
+    const movedEntries = quarantineEntries(dbPath, ts);
+    const moved = movedEntries.map((e) => e.to);
     let sessionsVerified: number | null;
     try {
         if (hasWal) {
@@ -435,8 +444,13 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
             sessionsVerified = countSessions(dbPath);
         }
     } catch (err) {
-        discard(); // a mid-swap failure must not leave staging/pending debris
-        throw err;
+        const rbFailures = restoreQuarantinedEntries(movedEntries);
+        if (rbFailures.length === 0) {
+            discard(); // staging/pending cleaned up only after quarantine rollback succeeded
+            throw err;
+        }
+        const msg = String((err as Error)?.message ?? err);
+        throw new Error(`${msg} (quarantine rollback failed: ${rbFailures.join("; ")}; quarantined=${moved.join(", ")}${pending ? `; pending=${pending}` : ""})`);
     }
     discard(); // staging is surplus once the swap is done
     const after = quickCheckVerdict(dbPath);
@@ -842,15 +856,32 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
         return fail("cannot enumerate the corrupt database's tables (sqlite_master unreadable) — no salvage possible; restore from a backup if one exists");
     }
     const ordered = tableDependencyOrder(src, tables);
-    const tmpPath = `${dbPath}.salvage-${ts}`;
-    const { db: fresh } = openSqliteDatabase(tmpPath);
+    let tmpPath = "";
+    for (let n = 1; ; n++) {
+        const candidate = `${dbPath}.salvage-${ts}${n === 1 ? "" : `-${n}`}`;
+        try {
+            closeSync(openSync(candidate, "wx"));
+            tmpPath = candidate;
+            break;
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+            throw err;
+        }
+    }
     let reports: SalvageTableReport[] | null = null;
     try {
-        migrateSchema(fresh);
-        reports = ordered.map((t) => salvageTable(src, fresh, t));
-        fresh.close();
+        const { db: fresh } = openSqliteDatabase(tmpPath);
+        try {
+            migrateSchema(fresh);
+            reports = ordered.map((t) => salvageTable(src, fresh, t));
+        } finally {
+            try {
+                fresh.close();
+            } catch {
+                /* ignore */
+            }
+        }
     } catch (err) {
-        fresh.close();
         try {
             src.close();
         } catch {
@@ -886,8 +917,23 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
     // run is "complete" only when nothing was lost AND nothing had to be
     // de-duplicated.
     const complete = lost === 0 && dups === 0 && skipped.length === 0;
-    const moved = quarantine(dbPath, ts);
-    renameSync(tmpPath, dbPath);
+    const movedEntries = quarantineEntries(dbPath, ts);
+    const moved = movedEntries.map((e) => e.to);
+    try {
+        renameSync(tmpPath, dbPath);
+    } catch (err) {
+        const rbFailures = restoreQuarantinedEntries(movedEntries);
+        if (rbFailures.length === 0) {
+            try {
+                unlinkSync(tmpPath);
+            } catch {
+                /* ignore */
+            }
+            throw err;
+        }
+        const msg = String((err as Error)?.message ?? err);
+        throw new Error(`${msg} (quarantine rollback failed: ${rbFailures.join("; ")}; quarantined=${moved.join(", ")}; tmp=${tmpPath})`);
+    }
     const data = {
         ok: complete,
         mode: "salvage",

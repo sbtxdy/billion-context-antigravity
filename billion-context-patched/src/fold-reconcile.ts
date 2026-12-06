@@ -1974,16 +1974,31 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
         if (clean) {
             const absent: string[] = [];
-            for (const id of covered) if (!wireById.has(id)) absent.push(String(id));
-            absent.sort();
-            const priorRaw = session.metadata[METADATA_ABSENT_COVERED] as unknown;
-            if (priorRaw === undefined) {
-                if (absent.length !== 0) clean = false;
-            } else if (!Array.isArray(priorRaw) || priorRaw.length !== absent.length) {
-                clean = false;
-            } else {
-                for (let i = 0; i < absent.length; i++) {
-                    if (priorRaw[i] !== absent[i]) { clean = false; break; }
+            for (const id of covered) {
+                const present = wireById.get(id);
+                if (!present) {
+                    absent.push(String(id));
+                    continue;
+                }
+                // #6916: a covered tool-result id can be inherited by a later unfolded
+                // duplicate; a changed toolCallId must fall back to the claim ladder.
+                const t = anchors[id]?.t;
+                if (t !== undefined && present.toolCallId !== undefined && present.toolCallId !== "" && present.toolCallId !== t) {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) {
+                absent.sort();
+                const priorRaw = session.metadata[METADATA_ABSENT_COVERED] as unknown;
+                if (priorRaw === undefined) {
+                    if (absent.length !== 0) clean = false;
+                } else if (!Array.isArray(priorRaw) || priorRaw.length !== absent.length) {
+                    clean = false;
+                } else {
+                    for (let i = 0; i < absent.length; i++) {
+                        if (priorRaw[i] !== absent[i]) { clean = false; break; }
+                    }
                 }
             }
             if (session.metadata[METADATA_CLEAN_PASS] !== true) clean = false;
@@ -2010,8 +2025,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             }
         }
         if (clean) {
-            let nextIds = oldOrder.slice(appended);
-            let nextCanon = positions.canon.slice(appended);
+            let nextIds = oldOrder.slice();
+            let nextCanon = positions.canon.slice();
             for (let i = wireIds.length - appended; i < wireIds.length; i++) {
                 const m = wireById.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }

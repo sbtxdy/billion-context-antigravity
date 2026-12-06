@@ -332,6 +332,8 @@ const GLOBAL_MUTATING_FLAGS = new Set([
     "--watch",
     "--watchAll",
     "--update",
+    "--updateSnapshot",
+    "--update-snapshots",
     "--apply",
     "--exec",
     "-exec",
@@ -1428,11 +1430,11 @@ function isAllowedIdempotentTokens(toks: readonly string[]): boolean {
 
     if (head === "vitest") {
         const rest = toks.slice(1);
-        return (rest.includes("run") || rest.includes("--run")) && !rest.some((t) => t === "-w" || t === "--watch");
+        return (rest.includes("run") || rest.includes("--run")) && !rest.some((t) => t === "-w" || t === "--watch" || t === "-u");
     }
 
     if (head === "jest") {
-        return !toks.slice(1).some((t) => t === "-w" || t === "--watch" || t === "--watchAll");
+        return !toks.slice(1).some((t) => t === "-w" || t === "--watch" || t === "--watchAll" || t === "-u");
     }
 
     if (head === "node") {
@@ -1528,10 +1530,11 @@ function extractCommandSpec(call: ExtractedCall): { key: string; displayCmd: str
     const toks = tokenizeShellWords(restCmd);
     if (!toks || !isAllowedIdempotentTokens(toks)) return undefined;
 
+    const keyCmd = toks.map((t) => JSON.stringify(t)).join(" ");
     const normalizedCmd = restCmd.replace(/\s+/g, " ").trim();
     const displayCmd = normalizedCmd.length <= 80 ? normalizedCmd : normalizedCmd.slice(0, 77) + "...";
     return {
-        key: `${toolBasename(call.toolName)}\0${shellVal}\0${loginVal}\0${effectiveCwd}\0${normalizedCmd}\0${stdinVal}\0${optionsKey}`,
+        key: `${toolBasename(call.toolName)}\0${shellVal}\0${loginVal}\0${effectiveCwd}\0${keyCmd}\0${stdinVal}\0${optionsKey}`,
         displayCmd,
     };
 }
@@ -1832,6 +1835,7 @@ function scanBatchPruneCandidates(
 
             if (isFullWriteTool(call.toolName)) {
                 if (call.args.Append === true || call.args.append === true) continue;
+                if (call.args.Overwrite === false || call.args.overwrite === false) continue;
                 if (!hasNonEmptyStringField(call.args, CONTENT_ARG_KEYS)) continue;
                 const pathInfo = extractPathArg(call.args);
                 if (!pathInfo) continue;
@@ -1846,9 +1850,10 @@ function scanBatchPruneCandidates(
 
             if (isApplyEditsTool(call.toolName) && Array.isArray(call.args.edits)) {
                 if (call.args.dry_run === true || call.args.dryRun === true) continue;
+                if (call.args.best_effort === true || call.args.bestEffort === true) continue;
                 const writeRes = resultByCall.get(call);
                 if (!writeRes || writeRes.isError) continue;
-                if (/\[effects:\s*rolled_back\]/i.test(writeRes.text)) continue;
+                if (/\[effects:\s*(?:rolled_back|none|failed)\]/i.test(writeRes.text)) continue;
                 const baseCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
                 for (const item of call.args.edits) {
                     if (!isPlainRecord(item)) continue;
