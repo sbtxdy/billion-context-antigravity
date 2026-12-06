@@ -267,7 +267,7 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
 
 type PlainRecord = Record<string, unknown>;
 
-const READ_FILE_TOOL_BASENAMES = new Set(["read_file", "view_file", "read", "cat", "open", "get_file"]);
+export const READ_FILE_TOOL_BASENAMES = new Set(["read_file", "view_file", "read", "cat", "open", "get_file"]);
 
 const PATH_ARG_KEYS = [
     "path",
@@ -499,7 +499,7 @@ function isSyntheticAcpMessage(m: BiliMessage): boolean {
     );
 }
 
-function toolBasename(toolName: string): string {
+export function toolBasename(toolName: string): string {
     const trimmed = toolName.trim().toLowerCase();
     if (!trimmed) return "";
     const parts = trimmed.split(/(?::|\/|\.|__)+/).filter(Boolean);
@@ -843,7 +843,7 @@ function effectiveToolResultCallId(m: BiliMessage): string | undefined {
     return undefined;
 }
 
-function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
+export function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
     calls: ExtractedCall[];
     resultByCall: Map<ExtractedCall, ToolResultInfo>;
 } {
@@ -929,7 +929,7 @@ function normalizeFilePath(rawPath: string): string {
     return p;
 }
 
-function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
+export function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
     for (const key of PATH_ARG_KEYS) {
         const val = args[key];
         if (typeof val === "string" && val.trim().length > 0) {

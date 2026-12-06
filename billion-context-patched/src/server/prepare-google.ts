@@ -35,7 +35,8 @@ import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPr
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { canLatchNudge, findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
+import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
+import { analyzeCrossFoldRereads, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
     if (!Array.isArray(msg.rawGoogleParts)) return false;
@@ -1081,6 +1082,45 @@ export async function prepareGoogle(
                         contentType: "text",
                         text: renderedNotes,
                     });
+                }
+            }
+            if (internalRebuild !== true && laneDecisions.compressSurfaceOn) {
+                const foldSig = compressFoldSignature(session.state);
+                const reread = analyzeCrossFoldRereads({
+                    originalMessages: originalMessages as BiliMessage[],
+                    blocks: session.state.blocks,
+                    foldSig,
+                    prevStats: readCrossFoldRereadStats(session.metadata),
+                });
+                if (reread && reread.liveHitCount > 0) {
+                    if (writeCrossFoldRereadStats(session.metadata, reread.nextStats)) {
+                        markDirty(session);
+                    }
+                    let advisoryInjected = false;
+                    if (reread.shouldInjectAdvisory && reread.advisoryText && tailAnchorId) {
+                        const alreadyLatchedAdvisory = hasLatchedTailAt(
+                            session.metadata,
+                            tailAnchorId,
+                            reread.advisoryText,
+                        );
+                        if (!alreadyLatchedAdvisory && canLatchTail(session.metadata, tailAnchorId, reread.advisoryText)) {
+                            appendSanctionedTail(reread.advisoryText);
+                            pendingTailLatches.push({ anchorId: tailAnchorId, text: reread.advisoryText });
+                            attachedTailMessages.push({
+                                id: "acp_tail_reread_guard",
+                                role: "user",
+                                contentType: "text",
+                                text: reread.advisoryText,
+                            });
+                            advisoryInjected = true;
+                        }
+                    }
+                    if (reread.newHitsDelta > 0 || advisoryInjected) {
+                        log(
+                            "info",
+                            `[${sessionId}] [reread-guard] ${reread.liveHitCount} unmodified cross-fold file re-read(s) (${reread.distinctPaths.length} file(s), ~${reread.liveEstTokens} tok, blocks=${reread.blockIds.join(",")}; sample=${reread.sampleDisplayPaths.join(", ")})${advisoryInjected ? " — injected soft advisory" : ""}`,
+                        );
+                    }
                 }
             }
         }

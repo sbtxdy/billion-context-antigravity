@@ -49,6 +49,7 @@ import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADER
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatchedTailAt, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { commitCrossFoldRereadAdvisory, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
@@ -77,6 +78,9 @@ function settleGoogleTurnLatches(
                 if (coveredIds?.has(entry.anchorId)) continue;
                 if (commitLatchedTail(prepared.session.metadata, entry)) {
                     mutated = true;
+                    if (entry.text.startsWith(REREAD_GUARD_PREFIX)) {
+                        commitCrossFoldRereadAdvisory(prepared.session.metadata);
+                    }
                 }
                 if (hasLatchedTailAt(prepared.session.metadata, entry.anchorId, entry.text)) {
                     latchedTexts.add(entry.text);

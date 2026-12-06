@@ -221,6 +221,24 @@ export function hasLatchedTailAt(
     return hasEntryAtForKey(metadata, LATCHED_TAILS_KEY, anchorId, text);
 }
 
+/** Return true when a Google deferred tail can still be latched without exceeding
+ *  `MAX_LATCHED_TAILS` / `MAX_LATCHED_TAIL_CHARS` (or is already latched at `(anchorId, text)`). */
+export function canLatchTail(
+    metadata: Record<string, unknown> | undefined,
+    anchorId: string,
+    text: string,
+): boolean {
+    if (!anchorId || !text) return false;
+    const existing = readEntriesForKey(metadata, LATCHED_TAILS_KEY);
+    if (existing.some((e) => e.anchorId === anchorId && e.text === text)) {
+        return true;
+    }
+    if (existing.length >= MAX_LATCHED_TAILS) return false;
+    let totalChars = 0;
+    for (const e of existing) totalChars += e.text.length;
+    return totalChars + text.length <= MAX_LATCHED_TAIL_CHARS;
+}
+
 /** Commit a delivered nudge into sparse `session.metadata.latchedNudges`.
  *  Idempotent on `(anchorId, text)`; caps at `MAX_LATCHED_NUDGES` without
  *  evicting older entries. Returns `true` iff metadata was mutated. */
