@@ -242,3 +242,40 @@ test("search_context derived child falls back to parent CCR store when child has
     assert.match(res.text, new RegExp(`in session ${parent.id}`));
     assert.ok(res.text.includes("#m00009"));
 });
+
+test("search_context CCR corpus tries exact substring first and ignores Windows-path noise on bm25-cjk fallback", () => {
+    const session = createCcrSession("ccr-path-anti-noise");
+    const store = storeOriginal(createContentStore(), {
+        ref: "m00031",
+        rawId: "h_31",
+        text: "Compiling modules on drive d and c; unrelated logs without target file.\n" + "ok\n".repeat(30),
+        kind: "shell output",
+        toolName: "run_command",
+        tokens: 26_000,
+        head: "Compiling modules",
+        command: "npm run build",
+        lines: 31,
+    });
+    adoptContentStore(session, store);
+
+    const ctx = { config, messages: [], session, log: () => {} };
+    const missPath = executeSearchContextTarget({ query: "d:\\billion-context\\missing.ts" }, core, session.id, session.state, ctx);
+    assert.match(missPath.text, /^\[No stored CCR payloads matched/);
+
+    // Exact path hit still matches cleanly via substring first
+    const store2 = storeOriginal(store, {
+        ref: "m00032",
+        rawId: "h_32",
+        text: "Failed opening d:\\billion-context\\missing.ts: ENOENT\n",
+        kind: "shell output",
+        toolName: "run_command",
+        tokens: 26_000,
+        head: "Failed opening file",
+        command: "type file",
+        lines: 2,
+    });
+    adoptContentStore(session, store2);
+    const hitPath = executeSearchContextTarget({ query: "d:\\billion-context\\missing.ts" }, core, session.id, session.state, ctx);
+    assert.ok(hitPath.text.includes("#m00032"));
+    assert.ok(!hitPath.text.includes("#m00031"));
+});

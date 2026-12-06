@@ -475,3 +475,116 @@ test("bili-antigravity.json parses cleanly with dedupCommands: true", () => {
     assert.equal(merged.batchPrune?.dedupCommands, true);
     assert.equal(merged.batchPrune?.dedupReads, true);
 });
+
+test("dedupCommands treats Antigravity 'Command exited with code 1.' as error, preserves quoted whitespace, and blocks jest/vitest -u", () => {
+    const passOut = makeText("cmd-pass", 1200);
+    const failOut = `Created At: 2026-12-07\nCompleted At: 2026-12-07\nCommand exited with code 1.\n\nCommand output:\n${makeText("cmd-fail", 1200)}`;
+    const wsTwoOut = makeText("ws-two", 1200);
+    const wsOneOut = makeText("ws-one", 1200);
+    const jestUpdOld = makeText("jest-upd-old", 1200);
+    const jestUpdNew = makeText("jest-upd-new", 1200);
+    const diffUOld = makeText("diff-u-old", 1200);
+    const diffUNew = makeText("diff-u-new", 1200);
+
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "run commands"),
+        // 1. Failing Antigravity run_command must NOT be deduped against later passing run
+        makeGoogleAssistantCall("c_fail", "call_fail", "run_command", { CommandLine: "git status", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_fail", "call_fail", "run_command", failOut),
+        makeGoogleAssistantCall("c_ok", "call_ok", "run_command", { CommandLine: "git status", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_ok", "call_ok", "run_command", `Command exited with code 0.\n\n${passOut}`),
+        // 2. Quoted whitespace distinction: "a  b" vs "a b" must NOT collide
+        makeGoogleAssistantCall("c_ws2", "call_ws2", "run_command", { CommandLine: 'rg "a  b" src/', Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_ws2", "call_ws2", "run_command", wsTwoOut),
+        makeGoogleAssistantCall("c_ws1", "call_ws1", "run_command", { CommandLine: 'rg "a b" src/', Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_ws1", "call_ws1", "run_command", wsOneOut),
+        // 3. Mutating snapshot flag (-u) on jest must NOT dedup, while git diff -u stays readonly
+        makeGoogleAssistantCall("c_jest1", "call_jest1", "run_command", { CommandLine: "jest -u", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_jest1", "call_jest1", "run_command", jestUpdOld),
+        makeGoogleAssistantCall("c_jest2", "call_jest2", "run_command", { CommandLine: "jest -u", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_jest2", "call_jest2", "run_command", jestUpdNew),
+        makeGoogleAssistantCall("c_diff1", "call_diff1", "run_command", { CommandLine: "git diff -u", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_diff1", "call_diff1", "run_command", diffUOld),
+        makeGoogleAssistantCall("c_diff2", "call_diff2", "run_command", { CommandLine: "git diff -u", Cwd: "d:\\repo" }),
+        makeGoogleToolResult("r_diff2", "call_diff2", "run_command", diffUNew),
+        makeUserMsg("u2", "tail"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: false,
+            dedupCommands: true,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: 1_700_000_000_000,
+        countTokens,
+    });
+
+    assert.equal(res.committedNow, 1, "only git diff -u pair should dedup");
+    assert.equal(res.messages[2]!.text, failOut, "failing Command exited with code 1. stays untouched");
+    assert.equal(res.messages[6]!.text, wsTwoOut, 'rg "a  b" must not collide with rg "a b"');
+    assert.equal(res.messages[10]!.text, jestUpdOld, "jest -u must not dedup");
+    assert.ok(res.messages[14]!.text!.includes("[acp-pruned: superseded read-only command `git diff -u`"));
+});
+
+test("dedupReads ignores best_effort apply_edits, [effects: none|failed], and Overwrite: false write_to_file", () => {
+    const readBestEffort = makeText("read-be", 1200);
+    const readNone = makeText("read-none", 1200);
+    const readNoOverwrite = makeText("read-noow", 1200);
+    const body = makeText("replacement-body", 900);
+
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "reads"),
+        makeGoogleAssistantCall("cr_be", "call_rbe", "read_file", { Path: "d:\\repo\\be.ts" }),
+        makeGoogleToolResult("rr_be", "call_rbe", "read_file", readBestEffort),
+        makeGoogleAssistantCall("cr_none", "call_rnone", "read_file", { Path: "d:\\repo\\none.ts" }),
+        makeGoogleToolResult("rr_none", "call_rnone", "read_file", readNone),
+        makeGoogleAssistantCall("cr_noow", "call_rnoow", "read_file", { Path: "d:\\repo\\noow.ts" }),
+        makeGoogleToolResult("rr_noow", "call_rnoow", "read_file", readNoOverwrite),
+        makeGoogleAssistantCall("cw_be", "call_wbe", "mcp_agyrs_agyrs_apply_edits", {
+            cwd: "d:\\repo",
+            best_effort: true,
+            edits: [{ path: "be.ts", create: body, overwrite: true }],
+        }),
+        makeGoogleToolResult("rw_be", "call_wbe", "mcp_agyrs_agyrs_apply_edits", "Applied [effects: applied]"),
+        makeGoogleAssistantCall("cw_none", "call_wnone", "mcp_agyrs_agyrs_apply_edits", {
+            cwd: "d:\\repo",
+            edits: [{ path: "none.ts", create: body, overwrite: true }],
+        }),
+        makeGoogleToolResult("rw_none", "call_wnone", "mcp_agyrs_agyrs_apply_edits", "No-op [effects: none]"),
+        makeGoogleAssistantCall("cw_noow", "call_wnoow", "write_to_file", {
+            TargetFile: "d:\\repo\\noow.ts",
+            CodeContent: body,
+            Overwrite: false,
+        }),
+        makeGoogleToolResult("rw_noow", "call_wnoow", "write_to_file", "Skipped existing file"),
+        makeUserMsg("u2", "tail"),
+    ];
+
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: true,
+            dedupCommands: false,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: 1_700_000_000_000,
+        countTokens,
+    });
+
+    assert.equal(res.committedNow, 0);
+    assert.equal(res.messages[2]!.text, readBestEffort);
+    assert.equal(res.messages[4]!.text, readNone);
+    assert.equal(res.messages[6]!.text, readNoOverwrite);
+});

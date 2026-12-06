@@ -330,3 +330,29 @@ test("#8153 Google wire: non-stub calls with text mentioning stale marker stay u
   const outbound = coreToGoogle(msgs);
   assert.deepEqual(outbound, body.contents);
 });
+
+test("#8153 Google wire: tag-prefixed retired tool-result stub still projects onto response.output", () => {
+  const directTaggedResult: BiliMessage = {
+    id: "direct-res-1",
+    role: "tool",
+    contentType: "tool-result",
+    toolName: "compress",
+    toolCallId: "c-res-1",
+    text: `<acp tokens="24" type="compress">m00006</acp>\n[Compressed — stale pair retired to a recall pointer; summary archived in block(s) b1, restore with decompress; see the block ledger above for the full record`,
+    rawGoogleParts: [
+      {
+        functionResponse: {
+          id: "c-res-1",
+          name: "compress",
+          response: { output: `[Compressed m00001–m00005 → 1 block(s), ~3000 tokens saved.\n · b1 ${"R".repeat(4_000)}]` },
+        },
+      },
+    ],
+  };
+  const out = coreToGoogle([directTaggedResult]);
+  const fr = out[0]!.parts[0]!.functionResponse!;
+  assert.equal(fr.id, "c-res-1");
+  const resp = fr.response as { output: string };
+  assert.ok(resp.output.startsWith("[Compressed — stale pair retired to a recall pointer;"), resp.output);
+  assert.ok(!resp.output.includes("<acp "), "projected response.output must not carry XML tag prefix");
+});

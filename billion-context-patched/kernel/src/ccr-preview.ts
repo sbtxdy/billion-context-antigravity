@@ -66,7 +66,7 @@ const LEADING_ERROR_RE =
   /^(?:Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError|FAIL|FAILED|FATAL|PANIC|Exception|Traceback \(most recent call last\)|error\[E\d+\]|npm ERR!|ERR!|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ECONNREFUSED|ETIMEDOUT|Command failed|exit status [1-9]\d*|Exit code:?\s*[1-9]\d*)(?:\b|:|\s)/i;
 
 const NONZERO_EXIT_RE =
-  /(?:^|\n)\s*(?:exit(?:ed with)?\s+(?:code|status)|process exited with code|command exited with non-zero status|return\s*code)\s*[:=]?\s*[1-9]\d*\b/i;
+  /(?:^|\n)\s*(?:(?:command|process)\s+exited\s+with\s+(?:non-zero\s+status|code)|exit(?:ed with)?\s+(?:code|status)|return\s*code)\s*[:=]?\s*[1-9]\d*\b/i;
 
 const BODY_ERROR_LINE_RE =
   /(?:^|\n)(?:\s*(?:FAIL\s+|✖\s+|not ok \d+\b|error\[E\d+\]:|test result: FAILED\.|thread '[^']+' panicked at |Traceback \(most recent call last\):|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|UnhandledPromiseRejection|AssertionError\b|npm ERR!)|[^\n]*(?:\berror TS\d+:|:\s*error\[E\d+\]:|\b[1-9]\d*\s+failed\b))/;

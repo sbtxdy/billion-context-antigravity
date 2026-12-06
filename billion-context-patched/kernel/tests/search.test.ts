@@ -447,3 +447,47 @@ test("bm25-cjk: concise rare-term doc outranks noisy verbose doc and works for N
   assert.equal(single.length, 1);
   assert.ok(single[0].score > 0);
 });
+
+test("bm25-cjk: punctuation and Windows paths do not match unrelated docs via single-char OR terms", () => {
+  const docs = blockDocs(
+    stateWithBlocks(
+      makeBlock({
+        blockId: "b-noise",
+        summary: "ordinary discussion about database connections and c++ builds in section 1 第一部分 f x",
+      }),
+      makeBlock({
+        blockId: "b-path",
+        summary: "failed reading c:\\work\\billion-context\\target.ts during build",
+      }),
+    ),
+  );
+
+  // Drive letters ("d", "c") or single letters inside punctuation must not match unrelated docs.
+  assert.equal(
+    searchBlocks(docs, "d:\\billion-context\\missing.ts", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  assert.equal(
+    searchBlocks(docs, "a/missing-only-xyz", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  assert.equal(
+    searchBlocks(docs, "f(x)", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  assert.equal(
+    searchBlocks(docs, "第1章", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+  assert.equal(
+    searchBlocks(docs, "α1", { algorithm: "bm25-cjk" }).length,
+    0,
+  );
+
+  // Matching path still hits cleanly
+  const pathHits = searchBlocks(docs, "c:\\work\\billion-context\\target.ts", {
+    algorithm: "bm25-cjk",
+  });
+  assert.equal(pathHits.length, 1);
+  assert.equal(pathHits[0].ref, "b-path");
+});

@@ -37,7 +37,7 @@
  * masking in log-mask.ts. The programmatic capture hook receives the raw
  * message: it is an in-process test/diagnostic seam, not a log surface.
  */
-import { closeSync, createWriteStream, fstatSync, mkdirSync, openSync, statSync, type WriteStream } from "node:fs";
+import { appendFileSync, closeSync, createWriteStream, fstatSync, mkdirSync, openSync, statSync, type WriteStream } from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { VERSION } from "./version.js";
@@ -104,6 +104,7 @@ let writeProven = false;
 let logPath: string | undefined;
 let bytesWritten = 0;
 let reopenWarned = false;
+let loggerClosed = false;
 let capture: ((level: string, msg: string) => void) | null = null;
 
 // Exponential backoff when sealing an oversized active log fails (e.g. locked
@@ -393,6 +394,7 @@ function getStream(): WriteStream | undefined {
  * called earlier at the same startup boundary from the resolved knobs.
  */
 export function configureLogger(file?: string): string | undefined {
+    loggerClosed = false;
     resetRotationBackoff();
     if (!file || file === "off") {
         logPath = undefined;
@@ -453,8 +455,7 @@ export function logLevelStats(): { warnCount: number; errorCount: number; lastEr
     return { warnCount: logWarnCount, errorCount: logErrorCount, lastErrorAt: logLastErrorAt };
 }
 
-/** Log a line to file + stderr. */
-export const log: Logger = (level, msg) => {
+function formatLogLine(level: string, msg: string): string {
     if (level === "warn") logWarnCount++;
     else if (level === "error") {
         logErrorCount++;
@@ -474,9 +475,12 @@ export const log: Logger = (level, msg) => {
     // One prefix per PHYSICAL line (see header doc): multi-line payloads keep
     // timestamp + session + version attribution line by line. Fast path skips
     // the split for the common single-line message.
-    const line = safe.indexOf("\n") < 0
+    return safe.indexOf("\n") < 0
         ? `${head} ${safe}\n`
         : safe.split("\n").map((p) => `${head} ${p}`).join("\n") + "\n";
+}
+
+function writeStderrLine(line: string): void {
     // stderr (foreground terminal / shell redirect). MUST NOT throw and must
     // never re-enter its own error path: a sync failure (Windows) or the async
     // 'error' event (Linux, module-init listener above) both flip us to
@@ -489,6 +493,12 @@ export const log: Logger = (level, msg) => {
             markStderrDead(err);
         }
     }
+}
+
+/** Log a line to file + stderr. */
+export const log: Logger = (level, msg) => {
+    const line = formatLogLine(level, msg);
+    writeStderrLine(line);
     // file — durable record.
     let s = getStream();
     if (s) {
@@ -520,9 +530,25 @@ export const log: Logger = (level, msg) => {
     }
 };
 
+/** Synchronous exit-time logger: flushes straight via appendFileSync while the
+ *  file leg is still open (Node's `exit` event fires after async stream drains
+ *  are ignored) and never reopens a closed logger after `closeLogger()`. */
+export function logSyncOnExit(level: string, msg: string): void {
+    const line = formatLogLine(level, msg);
+    writeStderrLine(line);
+    if (!loggerClosed && logPath) {
+        try {
+            appendFileSync(logPath, line);
+        } catch {
+            /* best-effort on process exit */
+        }
+    }
+}
+
 /** Flush + close the log file. Call on shutdown; resolves once every buffered
  *  line has drained to disk, so awaiting it proves the durable record is complete. */
 export function closeLogger(): Promise<void> {
+    loggerClosed = true;
     const s = stream;
     stream = undefined;
     streamFd = undefined;

@@ -1,14 +1,15 @@
 // #8167: lockfile ownership, test-runner guard, and shared-topology close discipline.
 import assert from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
-import { UnifiedStore } from "../src/storage/store.ts";
+import { StorageIntegrityError, UnifiedStore } from "../src/storage/store.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { liveWriterPid } from "../src/storage-backup-repair.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -244,4 +245,127 @@ test("#8167: a private-path store keeps the normal close — WAL reclaimed, hand
     const row = raw.prepare("SELECT count(*) AS n FROM blocks WHERE session_id = ?").get("private") as { n: number };
     assert.equal(row.n, 4, "rows checkpointed into the main file");
     raw.close();
+});
+
+test("P1-6 (#8167): first writer exiting first keeps later writer visible via peer lock", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-8167-peer-"));
+    const dbPath = path.join(dir, "index.db");
+    const primaryLock = path.join(dir, "index.db.lock");
+    const children: ChildProcess[] = [];
+    t.after(() => {
+        for (const ch of children) {
+            try { ch.kill("SIGKILL"); } catch { /* already gone */ }
+        }
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
+    });
+
+    const ch1 = spawnChild(dir, "1");
+    children.push(ch1);
+    await waitFor(() => existsSync(path.join(dir, "ready-1")), 60000, "first writer");
+    const pid1 = Number(readFileSync(path.join(dir, "ready-1"), "utf8"));
+    assert.equal(lockPid(primaryLock), pid1);
+
+    const ch2 = spawnChild(dir, "2");
+    children.push(ch2);
+    await waitFor(() => existsSync(path.join(dir, "ready-2")), 60000, "second writer");
+    const pid2 = Number(readFileSync(path.join(dir, "ready-2"), "utf8"));
+    const peerLock2 = `${primaryLock}.${pid2}`;
+    assert.ok(existsSync(peerLock2), "second writer recorded its per-PID peer lockfile");
+    assert.equal(lockPid(peerLock2), pid2);
+
+    // First writer exits FIRST and unlinks primary lock
+    writeFileSync(path.join(dir, "close-1"), "1");
+    assert.equal(await exitOf(ch1), 0);
+    assert.ok(!existsSync(primaryLock), "first writer removed primary lock");
+    assert.ok(existsSync(peerLock2), "second writer's peer lock survived first writer's exit");
+
+    // Both liveWriterPid and a third opener must still detect pid2!
+    assert.equal(liveWriterPid(dbPath), pid2, "liveWriterPid still detects second writer via peer lock");
+    const store3 = UnifiedStore.open(dbPath);
+    assert.equal(store3.activeForeignWriter(), pid2, "third opener sees second writer as activeForeignWriter");
+    store3.close();
+    assert.ok(!existsSync(primaryLock), "third opener cleaned up its own primary lock on close");
+    assert.ok(existsSync(peerLock2), "third opener left second writer's peer lock intact");
+
+    // Finally stop second writer -> peer lock cleaned, zero locks left
+    writeFileSync(path.join(dir, "close-2"), "1");
+    assert.equal(await exitOf(ch2), 0);
+    assert.ok(!existsSync(peerLock2), "second writer cleaned up its own peer lock on exit");
+    assert.equal(liveWriterPid(dbPath), null);
+});
+
+test("P1-5: open() failure under sharedTopology releases handle so Windows rename/unlink succeeds", (t) => {
+    const sharedDir = mkdtempSync(path.join(os.tmpdir(), "bili-p1-5-shared-"));
+    const savedBsd = process.env.BILI_SESSIONS_DIR;
+    const savedForceShared = process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY;
+    process.env.BILI_SESSIONS_DIR = sharedDir;
+    process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY = "1";
+    const dbPath = path.join(sharedDir, "index.db");
+    t.after(() => {
+        if (savedBsd === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = savedBsd;
+        if (savedForceShared === undefined) delete process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY;
+        else process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY = savedForceShared;
+        rmSync(sharedDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    writeFileSync(dbPath, "corrupt-sqlite-header-bytes-".repeat(20));
+    assert.throws(
+        () => UnifiedStore.open(dbPath),
+        (err: unknown) => err instanceof StorageIntegrityError,
+        "corrupt shared index.db throws StorageIntegrityError",
+    );
+    // On Windows, a leaked handle in sharedTopology would fail renameSync with EBUSY.
+    const movedPath = `${dbPath}.moved`;
+    renameSync(dbPath, movedPath);
+    assert.ok(existsSync(movedPath), "handle was closed on open() failure so renameSync succeeded");
+});
+
+test("P1-7: cross-connection state_fields and same-cardinality refs updates invalidate caches via data_version", (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-p1-7-dv-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    const dbPath = path.join(dir, "index.db");
+
+    const storeA = UnifiedStore.open(dbPath);
+    const storeB = UnifiedStore.open(dbPath);
+    try {
+        const makeSession = (tag: string, rawId: string): LegacySessionLike => {
+            const base = seed8167("dv-sess");
+            base.state.messageRefs = { byRaw: { [rawId]: "m00001" }, byRef: { m00001: rawId } };
+            (base.state as unknown as Record<string, unknown>).lastNudgeShownTokens = tag === "A" ? 111 : 222;
+            return base;
+        };
+
+        // 1. storeA ingests initial state (warms stateFieldCache + refsSyncMemo with count=1, maxOrd=0)
+        const planA = planIngest(makeSession("A", "raw-A"));
+        planA.stateFields = { customKey: JSON.stringify("val-A") };
+        storeA.ingestSession(planA);
+        assert.equal(storeA.getStateFields("dv-sess")?.customKey, JSON.stringify("val-A"));
+
+        // 2. storeB (separate sqlite connection) overwrites customKey AND replaces raw-A with raw-B
+        //    Notice refs keep exact same COUNT(*)=1 and MAX(ord)=0!
+        const planB = planIngest(makeSession("B", "raw-B"));
+        planB.stateFields = { customKey: JSON.stringify("val-B") };
+        storeB.ingestSession(planB);
+
+        // 3. storeA reads stateFields -> data_version mismatch clears stale cache and reads val-B
+        assert.equal(storeA.getStateFields("dv-sess")?.customKey, JSON.stringify("val-B"));
+
+        // 4. storeA re-ingests planA ("val-A" + "raw-A") -> data_version must invalidate
+        //    stateFieldCache and refsSyncMemo so storeA actually writes "val-A" and "raw-A" back!
+        storeA.ingestSession(planA);
+
+        // Verify via storeB & raw SQLite that both state_fields and refs reflect storeA's write
+        assert.equal(storeB.getStateFields("dv-sess")?.customKey, JSON.stringify("val-A"));
+        const raw = openSqliteDatabase(dbPath, "node:sqlite", { readOnly: true }).db;
+        try {
+            const refRow = raw.prepare("SELECT raw_id FROM refs WHERE session_id = ?").get("dv-sess") as { raw_id: string };
+            assert.equal(refRow.raw_id, "raw-A", "refsSyncMemo invalidated so raw-A overwrote same-cardinality raw-B");
+        } finally {
+            raw.close();
+        }
+    } finally {
+        storeB.close();
+        storeA.close();
+    }
 });

@@ -892,3 +892,51 @@ test("AC-R3-S2: quickCheckVerdict flags 0-byte index.db as corrupt FAIL and repa
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("liveWriterPid detects peer lockfile and cleans dead peer lockfile", { skip: SKIP_NO_ENGINE }, () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = join(dir, "index.db");
+        writeFileSync(dbPath, "x");
+        const dead = freshDeadPid();
+        const deadPeer = `${dbPath}.lock.${dead}`;
+        writeFileSync(deadPeer, JSON.stringify({ pid: dead, boot: Date.now() }));
+        assert.equal(liveWriterPid(dbPath), null, "dead peer lock returns null");
+        assert.equal(existsSync(deadPeer), false, "dead peer lock is self-cleaned");
+
+        const livePeer = `${dbPath}.lock.${process.pid}`;
+        writeFileSync(livePeer, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+        assert.equal(liveWriterPid(dbPath), process.pid, "live peer lock detected when primary lock absent");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("salvageNoBackup reserves unique temp path via wx without colliding with pre-existing .salvage-<ts>", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        corruptAtThird(dbPath);
+        assert.equal(quickCheckVerdict(dbPath).ok, false);
+
+        // Pre-seed collisions for current and next UTC second so clock rollover cannot race
+        const now = Date.now();
+        const prePaths: string[] = [];
+        for (const deltaMs of [0, 1000, 2000]) {
+            const stamp = new Date(now + deltaMs).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+            const collision = `${dbPath}.salvage-${stamp}`;
+            writeFileSync(collision, "PRE-EXISTING-STALE-COLLISION");
+            prePaths.push(collision);
+        }
+
+        const r = await runStorageRepairCommand({ dir, json: true });
+        assert.ok(r.code === 0 || r.code === 1, r.text);
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "salvaged db verifies clean");
+        // Verify none of the pre-existing collision files were clobbered/opened as SQLite
+        for (const p of prePaths) {
+            assert.equal(readFileSync(p, "utf8"), "PRE-EXISTING-STALE-COLLISION");
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

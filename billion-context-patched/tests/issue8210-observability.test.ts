@@ -28,7 +28,7 @@ import os from "node:os";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { UnifiedShadow, INGEST_FAILURE_ESCALATION_STEPS } from "../src/storage/shadow.ts";
-import { setLogCapture, closeLogger } from "../src/logger.ts";
+import { setLogCapture, closeLogger, configureLogger, log, logSyncOnExit, isFileLoggingActive } from "../src/logger.ts";
 import { storageStatusWire, recordSidecarInstance, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
@@ -183,6 +183,8 @@ test("sidecar exit handler logs on every non-SIGKILL exit and is removed on clos
         const exitLines = lines.filter((l) => /process exiting/.test(l));
         assert.equal(exitLines.length, 1, "exit handler logged exactly one line");
         assert.match(exitLines[0], /code 0/, "names the exit code");
+        const diskAfterExit = fs.readFileSync(path.join(HERMETIC, "bili-8210.log"), "utf8");
+        assert.match(diskAfterExit, /process exiting \(code 0;/, "onExit flushes exit line synchronously to log file");
     } finally {
         if (server.listening) {
             const closed = once(server, "close");
@@ -196,4 +198,19 @@ test("sidecar exit handler logs on every non-SIGKILL exit and is removed on clos
         _resetStoreForTest();
         resetRegistryForTest();
     }
+});
+
+test("logSyncOnExit never reopens log stream or appends after closeLogger() (#8210)", async () => {
+    const file = path.join(HERMETIC, "bili-8210-closed.log");
+    configureLogger(file);
+    log("info", "before-close-marker");
+    await closeLogger();
+    assert.equal(isFileLoggingActive(), false, "stream closed after closeLogger");
+    const contentBefore = fs.readFileSync(file, "utf8");
+    assert.match(contentBefore, /before-close-marker/);
+
+    logSyncOnExit("info", "after-close-should-not-write");
+    assert.equal(isFileLoggingActive(), false, "logSyncOnExit must not reopen file stream after closeLogger");
+    const contentAfter = fs.readFileSync(file, "utf8");
+    assert.equal(contentAfter, contentBefore, "logSyncOnExit must not write to closed log file");
 });

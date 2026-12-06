@@ -592,6 +592,7 @@ const ABSORB_APPEND_ANCHOR = "\n\n[ACP absorb] This tool result (";
 const STALE_CALL_STUB_ANCHOR = "[stale compress — summary archived";
 const STALE_RESULT_STUB_PREFIX =
   "[Compressed — stale pair retired to a recall pointer;";
+const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>m\d+<\/acp>\r?\n?/;
 
 function functionResponseCanonicalText(
   fr: NonNullable<GooglePart["functionResponse"]>,
@@ -767,8 +768,11 @@ function toolResultParts(m: BiliMessage): GooglePart[] {
       // 4. Aged line-form compress receipt stub (#8153): project onto
       //    functionResponse.response.output so outbound Google payloads shed
       //    the retired full receipt while keeping name/id/parts intact.
-      if (m.text.startsWith(STALE_RESULT_STUB_PREFIX)) {
-        return projectOutputTextIntoResponses(raw, m.text);
+      //    Strip any leading <acp> tag added by renderTags="all" symmetrically
+      //    with toolCallPart.
+      const strippedResultText = m.text.replace(LEADING_ACP_TAG_RE, "");
+      if (strippedResultText.startsWith(STALE_RESULT_STUB_PREFIX)) {
+        return projectOutputTextIntoResponses(raw, strippedResultText);
       }
     }
     return raw;
