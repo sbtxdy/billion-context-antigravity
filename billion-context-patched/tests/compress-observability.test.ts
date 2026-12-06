@@ -297,3 +297,33 @@ test("#189: withStagedCompressGuidance appends only when the switch is on", () =
         else process.env.BILI_MAX_SHRINK_PER_COMPRESS = prev;
     }
 });
+
+test("degenerate-fold warn skips healthy ~85% folds (postCtx >= 8000) and fires on >=92% or near-empty tail", () => {
+    const applyFold = (foldChars: number, tailChars: number): string[] => {
+        const ctx = withRefs(makeCtx([
+            textMsg("raw_1", "user", "x".repeat(foldChars * 2)),
+            textMsg("raw_2", "assistant", "x".repeat(foldChars * 2)),
+            textMsg("raw_3", "user", "x".repeat(tailChars)),
+            textMsg("raw_4", "assistant", "x".repeat(tailChars)),
+            textMsg("raw_5", "user", "x".repeat(tailChars)),
+            textMsg("raw_6", "assistant", "x".repeat(tailChars)),
+        ]));
+        ctx.config.preserveRecentMessages = 2;
+        ctx.config.preserveRecentTokens = 0;
+        const out = runApply(ctx, COMPRESS_ARGS);
+        assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out}`);
+        return ctx.logs;
+    };
+
+    // 85,000 / 100,000 = 85% with postCtx = 15,000 >= 8,000 -> healthy marathon fold, no warn.
+    const healthy85Logs = applyFold(85_000, 15_000);
+    assert.equal(healthy85Logs.some((l) => l.includes("[warn: degenerate-fold]")), false, "healthy 85% fold leaving 15K tail must not warn");
+
+    // 92,000 / 100,000 = 92% with postCtx = 8,000 -> >= 92% triggers warn.
+    const high92Logs = applyFold(92_000, 8_000);
+    assert.equal(high92Logs.some((l) => l.includes("[warn: degenerate-fold]")), true, "92% coverage fold must warn");
+
+    // 8,500 / 10,000 = 85% with postCtx = 1,500 < 8,000 -> near-empty tail triggers warn.
+    const tinyTail85Logs = applyFold(8_500, 1_500);
+    assert.equal(tinyTail85Logs.some((l) => l.includes("[warn: degenerate-fold]")), true, "85% fold with <8K remaining tail must warn");
+});

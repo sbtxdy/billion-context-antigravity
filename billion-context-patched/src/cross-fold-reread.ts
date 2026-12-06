@@ -29,6 +29,14 @@ const ADVISORY_ESCALATION_STEP = 5;
 /** Hard cap on soft advisories injected per fold epoch so the guard never spams. */
 const MAX_ADVISORIES_PER_EPOCH = 2;
 
+/** Bounded set of counted reread keys persisted so cross-fold epochs never double-count. */
+const MAX_COUNTED_HIT_KEYS = 64;
+
+export interface CrossFoldRereadTarget {
+    blockId: string;
+    displayPath: string;
+}
+
 const FILE_MUTATION_TOOL_BASENAMES = new Set([
     "edit_file",
     "write_file",
@@ -57,6 +65,7 @@ interface CrossFoldRereadStats {
     epochRecordedDistinct: number;
     epochAdvisoriesSent: number;
     epochLastAdvisoryDistinct: number;
+    countedHitKeys?: string[];
 }
 
 interface CrossFoldRereadAnalysis {
@@ -98,6 +107,9 @@ export function readCrossFoldRereadStats(
     const raw = metadata?.[METADATA_KEY];
     if (!isPlainRecord(raw)) return undefined;
     if (typeof raw.lastFoldSig !== "string") return undefined;
+    const countedHitKeys = Array.isArray(raw.countedHitKeys)
+        ? raw.countedHitKeys.filter((k): k is string => typeof k === "string" && k.length > 0).slice(-MAX_COUNTED_HIT_KEYS)
+        : undefined;
     return {
         totalHits: nonNegInt(raw.totalHits),
         totalEstTokens: nonNegInt(raw.totalEstTokens),
@@ -108,6 +120,7 @@ export function readCrossFoldRereadStats(
         epochRecordedDistinct: nonNegInt(raw.epochRecordedDistinct),
         epochAdvisoriesSent: nonNegInt(raw.epochAdvisoriesSent),
         epochLastAdvisoryDistinct: nonNegInt(raw.epochLastAdvisoryDistinct),
+        ...(countedHitKeys !== undefined ? { countedHitKeys } : {}),
     };
 }
 
@@ -237,12 +250,25 @@ function formatAdvisoryText(params: {
  * - Advisory only triggers when at least one confirmed redundant re-read landed
  *   in the trailing tool-result batch and distinct files reach the threshold.
  */
-export function analyzeCrossFoldRereads(params: {
+interface CrossFoldHit {
+    hitKey: string;
+    resultMessageId: string;
+    callMessageIndex: number;
+    normPath: string;
+    displayPath: string;
+    blockId: string;
+    estTokens: number;
+}
+
+function scanCrossFoldHits(params: {
     originalMessages: readonly BiliMessage[];
     blocks: readonly CompressionBlock[];
-    foldSig: string;
-    prevStats?: CrossFoldRereadStats;
-}): CrossFoldRereadAnalysis | undefined {
+    prunedMessageIds?: ReadonlySet<string>;
+}): {
+    hits: CrossFoldHit[];
+    trailingAssistantRunStart: number;
+    lastAssistantIdx: number;
+} | undefined {
     const blockByMsgId = buildActiveBlockMap(params.blocks);
     if (blockByMsgId.size === 0 || params.originalMessages.length === 0) {
         return undefined;
@@ -268,12 +294,7 @@ export function analyzeCrossFoldRereads(params: {
 
     // Map normPath -> Map<contentFp, blockId> for folded reads not invalidated by later edits.
     const foldedByPath = new Map<string, Map<string, string>>();
-    const distinctPathSet = new Set<string>();
-    const sampleDisplayPaths: string[] = [];
-    const blockIdSet = new Set<string>();
-    let liveHitCount = 0;
-    let liveEstTokens = 0;
-    let hasNewHitInTrailingBatch = false;
+    const hits: CrossFoldHit[] = [];
 
     for (const call of calls) {
         if (isFileMutationTool(call.toolName)) {
@@ -315,36 +336,172 @@ export function analyzeCrossFoldRereads(params: {
             continue;
         }
 
+        if (params.prunedMessageIds?.has(result.message.id)) continue;
+
         const matchedBlockId = foldedByPath.get(pathInfo.normPath)?.get(fp);
         if (matchedBlockId === undefined) continue;
 
+        const hitKey = createHash("sha256")
+            .update(`${call.messageId}\0${call.subIndex}\0${pathInfo.normPath}\0${fp}`, "utf8")
+            .digest("hex")
+            .slice(0, 12);
+
+        hits.push({
+            hitKey,
+            resultMessageId: result.message.id,
+            callMessageIndex: call.messageIndex,
+            normPath: pathInfo.normPath,
+            displayPath: shortDisplayPath(pathInfo.normPath),
+            blockId: matchedBlockId,
+            estTokens: defaultCountTokens(normBody),
+        });
+    }
+
+    return { hits, trailingAssistantRunStart, lastAssistantIdx };
+}
+
+function mergeCountedHitKeys(
+    prevKeys: readonly string[],
+    liveKeysInOrder: readonly string[],
+): string[] {
+    const liveSet = new Set(liveKeysInOrder);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const priorNonLive = prevKeys.filter((k) => !liveSet.has(k));
+    const priorBudget = Math.max(0, MAX_COUNTED_HIT_KEYS - liveKeysInOrder.length);
+    for (const k of priorNonLive.slice(-priorBudget)) {
+        if (!seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+        }
+    }
+    for (const k of liveKeysInOrder) {
+        if (!seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+            if (out.length >= MAX_COUNTED_HIT_KEYS) break;
+        }
+    }
+    return out;
+}
+
+function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+/** Map live unmodified cross-fold file re-read message IDs to their folded block target
+ *  so `batch-prune` can reclaim superseded re-reads at cache-safe batch boundaries. */
+export function findCrossFoldRereadMatches(params: {
+    originalMessages: readonly BiliMessage[];
+    blocks: readonly CompressionBlock[];
+}): Map<string, CrossFoldRereadTarget> {
+    const targets = new Map<string, CrossFoldRereadTarget>();
+    const scanned = scanCrossFoldHits(params);
+    if (!scanned) return targets;
+    for (const hit of scanned.hits) {
+        if (!targets.has(hit.resultMessageId)) {
+            targets.set(hit.resultMessageId, {
+                blockId: hit.blockId,
+                displayPath: hit.displayPath,
+            });
+        }
+    }
+    return targets;
+}
+
+/**
+ * Inspect `originalMessages` against active compressed blocks to detect
+ * unmodified cross-fold file re-reads.
+ *
+ * False-positive guards:
+ * - Requires identical normalized file content fingerprint (strips volatile
+ *   `Created At:` / `Completed At:` headers), so modified files, pagination
+ *   continuations (`L801-L1600`), and targeted verification slices (`L120-L160`)
+ *   are NEVER flagged.
+ * - Any intervening file-mutation tool call (`edit_file`, `write_file`,
+ *   `apply_edits`, etc.) clears prior folded reads for that path.
+ * - Advisory only triggers when at least one confirmed redundant re-read landed
+ *   in the trailing tool-result batch and distinct files reach the threshold.
+ */
+export function analyzeCrossFoldRereads(params: {
+    originalMessages: readonly BiliMessage[];
+    blocks: readonly CompressionBlock[];
+    foldSig: string;
+    prevStats?: CrossFoldRereadStats;
+    prunedMessageIds?: ReadonlySet<string>;
+}): CrossFoldRereadAnalysis | undefined {
+    const scanned = scanCrossFoldHits(params);
+    if (!scanned) return undefined;
+
+    const { hits, trailingAssistantRunStart, lastAssistantIdx } = scanned;
+    const prev = params.prevStats;
+    const sameEpoch = prev !== undefined && prev.lastFoldSig === params.foldSig;
+    const hasCountedKeys = prev?.countedHitKeys !== undefined;
+    const prevCountedKeys = prev?.countedHitKeys ?? [];
+    const prevCountedSet = new Set(prevCountedKeys);
+
+    const distinctPathSet = new Set<string>();
+    const sampleDisplayPaths: string[] = [];
+    const blockIdSet = new Set<string>();
+    const liveHitKeys: string[] = [];
+    let liveHitCount = 0;
+    let liveEstTokens = 0;
+    let uncountedHits = 0;
+    let uncountedEstTokens = 0;
+    let hasAnyHitInTrailingBatch = false;
+    let hasUncountedHitInTrailingBatch = false;
+
+    for (const hit of hits) {
         liveHitCount += 1;
-        liveEstTokens += defaultCountTokens(normBody);
-        blockIdSet.add(matchedBlockId);
-        if (!distinctPathSet.has(pathInfo.normPath)) {
-            distinctPathSet.add(pathInfo.normPath);
+        liveEstTokens += hit.estTokens;
+        liveHitKeys.push(hit.hitKey);
+        blockIdSet.add(hit.blockId);
+        if (!distinctPathSet.has(hit.normPath)) {
+            distinctPathSet.add(hit.normPath);
             if (sampleDisplayPaths.length < 4) {
-                sampleDisplayPaths.push(shortDisplayPath(pathInfo.normPath));
+                sampleDisplayPaths.push(hit.displayPath);
             }
+        }
+        const isUncounted = !prevCountedSet.has(hit.hitKey);
+        if (isUncounted) {
+            uncountedHits += 1;
+            uncountedEstTokens += hit.estTokens;
         }
         if (
             lastAssistantIdx >= 0 &&
-            call.messageIndex >= trailingAssistantRunStart &&
-            call.messageIndex <= lastAssistantIdx
+            hit.callMessageIndex >= trailingAssistantRunStart &&
+            hit.callMessageIndex <= lastAssistantIdx
         ) {
-            hasNewHitInTrailingBatch = true;
+            hasAnyHitInTrailingBatch = true;
+            if (isUncounted) hasUncountedHitInTrailingBatch = true;
         }
     }
 
-    const prev = params.prevStats;
-    const sameEpoch = prev !== undefined && prev.lastFoldSig === params.foldSig;
     const prevEpochHits = sameEpoch ? prev.epochRecordedHits : 0;
     const prevEpochTokens = sameEpoch ? prev.epochRecordedEstTokens : 0;
     const epochAdvisoriesSent = sameEpoch ? prev.epochAdvisoriesSent : 0;
     const epochLastAdvisoryDistinct = sameEpoch ? prev.epochLastAdvisoryDistinct : 0;
 
-    const newHitsDelta = Math.max(0, liveHitCount - prevEpochHits);
-    const newTokensDelta = Math.max(0, liveEstTokens - prevEpochTokens);
+    // Cross-epoch deduplication: never re-count live reads already recorded under an earlier foldSig.
+    const newHitsDelta =
+        prev === undefined || hasCountedKeys
+            ? uncountedHits
+            : Math.max(0, liveHitCount - prev.epochRecordedHits);
+    const newTokensDelta =
+        prev === undefined || hasCountedKeys
+            ? uncountedEstTokens
+            : Math.max(0, liveEstTokens - prev.epochRecordedEstTokens);
+
+    const nextCountedHitKeys = mergeCountedHitKeys(prevCountedKeys, liveHitKeys);
+    const hasNewHitInTrailingBatch =
+        prev === undefined || sameEpoch || !hasCountedKeys
+            ? hasAnyHitInTrailingBatch
+            : hasUncountedHitInTrailingBatch;
 
     const nextStats: CrossFoldRereadStats = {
         totalHits: (prev?.totalHits ?? 0) + newHitsDelta,
@@ -356,6 +513,7 @@ export function analyzeCrossFoldRereads(params: {
         epochRecordedDistinct: Math.max(sameEpoch ? prev.epochRecordedDistinct : 0, distinctPathSet.size),
         epochAdvisoriesSent,
         epochLastAdvisoryDistinct,
+        countedHitKeys: nextCountedHitKeys,
     };
 
     const distinctCount = distinctPathSet.size;
@@ -406,7 +564,8 @@ export function writeCrossFoldRereadStats(
         prev.epochRecordedEstTokens === next.epochRecordedEstTokens &&
         prev.epochRecordedDistinct === next.epochRecordedDistinct &&
         prev.epochAdvisoriesSent === next.epochAdvisoriesSent &&
-        prev.epochLastAdvisoryDistinct === next.epochLastAdvisoryDistinct
+        prev.epochLastAdvisoryDistinct === next.epochLastAdvisoryDistinct &&
+        stringArraysEqual(prev.countedHitKeys, next.countedHitKeys)
     ) {
         return false;
     }

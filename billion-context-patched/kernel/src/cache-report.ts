@@ -73,6 +73,42 @@ export interface PriceProfile {
  *  the window (same threshold as the host's WARM_HIT_PCT). */
 export const FOLD_CLAIM_WARM_HIT_PCT = 85;
 export const FOLD_CLAIM_COLD_ROUNDS = 4;
+/** Folds stamped within 1s of each other belong to the same multi-range batch
+ *  and share its compRepay cliff proportionally by net saved tokens. */
+export const SAME_BATCH_FOLD_WINDOW_MS = 1000;
+
+/** Allocate `compRepay` across same-batch folds proportionally to `weights`
+ *  using largest-remainder integer apportionment so Σ shares === compRepay. */
+export function splitBatchCompRepay(
+  compRepay: number,
+  weights: readonly number[],
+): number[] {
+  if (weights.length === 0) return [];
+  if (weights.length === 1) return [compRepay];
+  if (compRepay <= 0) return weights.map(() => 0);
+  const clean = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  const sum = clean.reduce((a, b) => a + b, 0);
+  const effective = sum > 0 ? clean : weights.map(() => 1);
+  const totalW = sum > 0 ? sum : effective.length;
+  if (!Number.isInteger(compRepay)) {
+    return effective.map((w) => (compRepay * w) / totalW);
+  }
+  const rows = effective.map((w, idx) => {
+    const exact = (compRepay * w) / totalW;
+    const base = Math.floor(exact);
+    return { idx, base, rem: exact - base };
+  });
+  const shares = rows.map((r) => r.base);
+  let leftover = compRepay - shares.reduce((a, b) => a + b, 0);
+  if (leftover > 0) {
+    const order = [...rows].sort((a, b) => b.rem - a.rem || a.idx - b.idx);
+    for (let i = 0; i < order.length && leftover > 0; i++) {
+      shares[order[i]!.idx]! += 1;
+      leftover -= 1;
+    }
+  }
+  return shares;
+}
 
 export interface SampleDecomposition {
   missed: number;
@@ -347,6 +383,7 @@ export function buildCacheReport(
   // subsequent cold samples until a warm line (>= FOLD_CLAIM_WARM_HIT_PCT)
   // proves re-cache or it has claimed FOLD_CLAIM_COLD_ROUNDS samples. A warm
   // sample is never claimed as a continuation (it proves the damage is over).
+  const foldT: number[] = folds.map(() => 0);
   const foldClaims: number[] = folds.map(() => 0);
   const foldRetired: boolean[] = folds.map(() => false);
   for (let i = 0; i < samples.length; i++) {
@@ -373,6 +410,26 @@ export function buildCacheReport(
       ...d,
       foldSeq: d.foldIndex !== null ? pendingBase + d.foldIndex + 1 : null,
     });
+    if (d.compRepay > 0 && d.foldIndex !== null) {
+      const ownerGlobal = pendingIdx[d.foldIndex]!;
+      const ownerFold = folds[ownerGlobal]!;
+      const ownerClaims = foldClaims[ownerGlobal]!;
+      const cohort = pendingIdx.filter(
+        (g) =>
+          foldClaims[g] === ownerClaims &&
+          Math.abs(folds[g]!.at - ownerFold.at) <= SAME_BATCH_FOLD_WINDOW_MS,
+      );
+      const netWeights = cohort.map((g) =>
+        Math.max(0, folds[g]!.tokensCompressed - (folds[g]!.summaryTokens ?? 0)),
+      );
+      const weights = netWeights.some((w) => w > 0)
+        ? netWeights
+        : cohort.map((g) => Math.max(0, folds[g]!.tokensCompressed));
+      const shares = splitBatchCompRepay(d.compRepay, weights);
+      for (let k = 0; k < cohort.length; k++) {
+        foldT[cohort[k]!] = foldT[cohort[k]!]! + shares[k]!;
+      }
+    }
     for (const j of pendingIdx) {
       foldClaims[j] = foldClaims[j]! + 1;
       if (foldClaims[j]! >= FOLD_CLAIM_COLD_ROUNDS) foldRetired[j] = true;
@@ -435,10 +492,7 @@ export function buildCacheReport(
     const seq = j + 1;
     const S = f.tokensCompressed;
     const sigma = f.summaryTokens ?? 0;
-    const T = decs.reduce(
-      (n, d) => (d.foldSeq === seq ? n + d.compRepay : n),
-      0,
-    );
+    const T = foldT[j]!;
     // First sample strictly after the fold = the request that materialized it.
     let hPct: number | null = null;
     let requestsAfter = 0;

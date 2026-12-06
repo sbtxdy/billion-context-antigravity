@@ -7,6 +7,8 @@ import {
     FOLD_CLAIM_COLD_ROUNDS,
     FOLD_CLAIM_WARM_HIT_PCT,
     formatCacheReport,
+    SAME_BATCH_FOLD_WINDOW_MS,
+    splitBatchCompRepay,
     summarizeFoldEconomics,
     type CacheReport,
     type CacheReportLine,
@@ -1983,6 +1985,18 @@ export function recordCacheSample(
         : rawDec;
     let foldSeq: number | null = null;
     if (known && dec.foldIndex !== null) foldSeq = pendRefs[dec.foldIndex]?.seq ?? null;
+    let repayCohort: typeof pendRefs = [];
+    if (known && dec.compRepay > 0 && dec.foldIndex !== null) {
+        const ownerRef = pendRefs[dec.foldIndex];
+        if (ownerRef) {
+            const ownerClaims = ownerRef.claims ?? 0;
+            repayCohort = pendRefs
+                .filter(
+                    (f) => (f.claims ?? 0) === ownerClaims && Math.abs(f.at - ownerRef.at) <= SAME_BATCH_FOLD_WINDOW_MS,
+                )
+                .sort((a, b) => a.at - b.at || a.S - b.S);
+        }
+    }
     // Advance the claim window only for measurable samples: an unknown
     // sample must not eat a fold, or its compRepay would never reach a fold owner.
     // #2929: each claimed sample bumps the fold's claim count; warm line or
@@ -2091,7 +2105,14 @@ export function recordCacheSample(
         }
     }
     if (lostDirty) session.metadata[LOST_LOGGED_KEY] = lostLogged;
-    if (foldSeq !== null) {
+    if (repayCohort.length > 0 && dec.compRepay > 0) {
+        const netWeights = repayCohort.map((f) => Math.max(0, f.S - f.sigma));
+        const weights = netWeights.some((w) => w > 0) ? netWeights : repayCohort.map((f) => Math.max(0, f.S));
+        const shares = splitBatchCompRepay(dec.compRepay, weights);
+        for (let i = 0; i < repayCohort.length; i++) {
+            repayCohort[i]!.T += shares[i]!;
+        }
+    } else if (foldSeq !== null) {
         const owner = led.folds.find((f) => f.seq === foldSeq);
         if (owner) owner.T += dec.compRepay;
     }

@@ -24,6 +24,7 @@ import {
 } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
+import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
 
 export interface BatchPruneConfig {
     enabled: boolean;
@@ -196,6 +197,8 @@ interface ScanBatchPruneOptions {
     retrieveToolName?: string;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
+    /** Live unmodified cross-fold file re-reads keyed by result message ID. */
+    crossFoldRereads?: ReadonlyMap<string, CrossFoldRereadTarget>;
 }
 
 interface ApplyBatchPruneOptions {
@@ -243,6 +246,8 @@ interface ApplyBatchPruneOptions {
     liveRawIds?: ReadonlySet<string>;
     countTokens?: TokenCountFn;
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
+    /** Live unmodified cross-fold file re-reads keyed by result message ID. */
+    crossFoldRereads?: ReadonlyMap<string, CrossFoldRereadTarget>;
 }
 
 interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
@@ -1139,6 +1144,10 @@ function buildDedupReadStub(displayPath: string, rangeLabel: string, chars: numb
     return `[acp-pruned: superseded read of ${displayPath}${rangeLabel} (${chars} chars) — newer read present later in session]`;
 }
 
+function buildCrossFoldDedupReadStub(displayPath: string, blockId: string, chars: number): string {
+    return `[acp-pruned: unchanged cross-fold re-read of ${displayPath} (${chars} chars) — already covered by folded block ${blockId}; use search_context/decompress({ blockId: "${blockId}" }) or a targeted line slice if needed]`;
+}
+
 function buildErrorInputFieldStub(key: string, len: number, toolName: string): string {
     return `[acp-pruned: oversized input field "${key}" (${len} chars) of failed ${toolName} call; error result preserved]`;
 }
@@ -1457,6 +1466,42 @@ function scanBatchPruneCandidates(
                     messageIndex: older.result.messageIndex,
                     kind: "dedup-read",
                     turnAge: turnAges[older.result.messageIndex]!,
+                    savedTokens,
+                    entry: {
+                        kind: "dedup-read",
+                        stubText: stub,
+                        savedTokens,
+                    },
+                });
+            }
+        }
+
+        if (opts.crossFoldRereads && opts.crossFoldRereads.size > 0) {
+            for (let idx = 0; idx < protectedStartIndex; idx++) {
+                const msg = messages[idx]!;
+                if (!isEligibleTarget(idx, msg)) continue;
+                if (messageCarriesInlineImage(msg)) continue;
+                const target = opts.crossFoldRereads.get(msg.id);
+                if (!target) continue;
+                const text = readMessageText(msg);
+                if (
+                    text.length < DEDUP_READ_MIN_CHARS ||
+                    text.startsWith("[acp-pruned:") ||
+                    text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
+                    isStoredPlaceholderText(text)
+                ) {
+                    continue;
+                }
+                const stub = buildCrossFoldDedupReadStub(target.displayPath, target.blockId, text.length);
+                const savedTokens = Math.max(0, countTokens(text) - countTokens(stub));
+                if (savedTokens <= 0) continue;
+
+                claimedMessageIds.add(msg.id);
+                candidates.push({
+                    messageId: msg.id,
+                    messageIndex: idx,
+                    kind: "dedup-read",
+                    turnAge: turnAges[idx]!,
                     savedTokens,
                     entry: {
                         kind: "dedup-read",
@@ -2105,6 +2150,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         retrieveToolName: toolNameForRetrieve,
         countTokens,
         estimateImageTokens,
+        crossFoldRereads: opts.crossFoldRereads,
     });
     const pendingSavingsTokens = candidates.reduce((sum, c) => sum + c.savedTokens, 0);
 

@@ -57,7 +57,7 @@ const STORAGE_LOG_TAIL_LINES = 12;
 // verbatim and is the reliable channel; the prefilled issues/new URL embeds
 // the same blob in its query string, which on worst-case (full-budget,
 // CJK-heavy) logs can still outgrow conservative proxy request-line limits.
-const CONFIG_SECTION_MAX_CHARS = 1600;
+export const CONFIG_SECTION_MAX_CHARS = 3200;
 const CONFLICT_LOG_TAIL_LINES = 20;
 const LOG_LINE_MAX_CHARS = 240;
 // #4649: display budget for the observed-UA lines (the registry itself is
@@ -258,6 +258,68 @@ function maskSecretValues(node: unknown, key?: string): unknown {
     return node;
 }
 
+function compactModelsRecord(models: Record<string, unknown>): Record<string, unknown> {
+    const entries = Object.entries(models);
+    if (entries.length < 4) return models;
+    const bySig = new Map<string, { names: string[]; value: unknown }>();
+    const order: string[] = [];
+    for (const [name, cfg] of entries) {
+        const sig = JSON.stringify(cfg) ?? "undefined";
+        let group = bySig.get(sig);
+        if (!group) {
+            group = { names: [], value: cfg };
+            bySig.set(sig, group);
+            order.push(sig);
+        }
+        group.names.push(name);
+    }
+    const out: Record<string, unknown> = {};
+    for (const sig of order) {
+        const group = bySig.get(sig)!;
+        if (group.names.length === 1) {
+            out[group.names[0]!] = group.value;
+        } else {
+            const label =
+                group.names.length === 2
+                    ? `[2 models: ${group.names[0]}, ${group.names[1]}]`
+                    : `[${group.names.length} models: ${group.names[0]}, ${group.names[1]} (+${group.names.length - 2})]`;
+            out[label] = group.value;
+        }
+    }
+    return out;
+}
+
+function compactOverlongModelsForDiagnostics(node: unknown): unknown {
+    if (node === null || typeof node !== "object" || Array.isArray(node)) return node;
+    const root = node as Record<string, unknown>;
+    const out: Record<string, unknown> = { ...root };
+    for (const tableKey of ["providers", "routes"] as const) {
+        const table = root[tableKey];
+        if (table !== null && typeof table === "object" && !Array.isArray(table)) {
+            const nextTable: Record<string, unknown> = {};
+            for (const [k, entry] of Object.entries(table as Record<string, unknown>)) {
+                if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+                    const entryObj = entry as Record<string, unknown>;
+                    const models = entryObj.models;
+                    if (models !== null && typeof models === "object" && !Array.isArray(models)) {
+                        nextTable[k] = {
+                            ...entryObj,
+                            models: compactModelsRecord(models as Record<string, unknown>),
+                        };
+                        continue;
+                    }
+                }
+                nextTable[k] = entry;
+            }
+            out[tableKey] = nextTable;
+        }
+    }
+    if (root.models !== null && typeof root.models === "object" && !Array.isArray(root.models)) {
+        out.models = compactModelsRecord(root.models as Record<string, unknown>);
+    }
+    return out;
+}
+
 function configSectionLines(): string[] {
     const lines: string[] = ["--- bili config (secrets masked) ---"];
     const file = configFile();
@@ -285,7 +347,11 @@ function configSectionLines(): string[] {
         // (upstream/proxy) or a providers-table KEY, drops userinfo/query/hash
         // (subsuming the old userinfo-only strip), AND scrubs credential shapes.
         // Always on: the blob is publish-boundary.
-        text = redactForPublish(JSON.stringify(maskSecretValues(parsed)));
+        const masked = maskSecretValues(parsed);
+        text = redactForPublish(JSON.stringify(masked));
+        if (text.length > CONFIG_SECTION_MAX_CHARS) {
+            text = redactForPublish(JSON.stringify(compactOverlongModelsForDiagnostics(masked)));
+        }
     } catch {
         lines.push("(config could not be serialized)");
         return lines;

@@ -516,6 +516,9 @@ export interface FoldBlockCoverage {
      *  the substrate is taken for destroyed by an unannounced client rewrite
      *  and the block is reaped (reapDestroyedSubstrate, src/session.ts). */
     z?: number;
+    /** Compaction-orphan latch (set only on dormant post-compaction orphans so
+     *  multi-pass reap survives epochProtected without affecting normal blocks). */
+    o?: 1;
 }
 
 const seenInvalidEnv = new Set<string>();
@@ -883,6 +886,7 @@ function liteToolAnchorFrom(message: CoreMessage): FoldAnchor {
 interface BlockLike {
     blockId?: string;
     active?: boolean;
+    createdAt?: number;
     effectiveMessageIds?: string[];
     directMessageIds?: string[];
     /** Host-decompressed block — the kernel keeps it inactive by design. */
@@ -2289,6 +2293,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         || (totalDrift && nonReasoningUnmatched >= FOLD_DRIFT_ESCALATE_MIN_UNMATCHED);
     const prevCov = (session.metadata[METADATA_FOLD_COVERAGE] as Record<string, FoldBlockCoverage> | undefined) ?? {};
     const nextCov: Record<string, FoldBlockCoverage> = {};
+    const preArchive = session.metadata.preCompactionArchive as Record<string, unknown> | undefined;
+    const boundaryArchivedAt = typeof (session.metadata.compactionBoundary as { archivedAt?: unknown } | undefined)?.archivedAt === "number"
+        ? (session.metadata.compactionBoundary as { archivedAt: number }).archivedAt
+        : undefined;
+    const compactionOrphans = new Set<string>();
     let covCount = 0;
     for (const block of blocks) {
         const bid = block.blockId;
@@ -2308,7 +2317,20 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             else if (plan.claims.has(id)) r++;
         }
         const rec: FoldBlockCoverage = { p, r, t: ids.length };
-        if (prevCov[bid]?.e === 1 || p + r > 0) rec.e = 1;
+        const isCompactionOrphan =
+            !block.expanded &&
+            p + r === 0 &&
+            (preArchive?.[bid] !== undefined ||
+                (block.active === false &&
+                    boundaryArchivedAt !== undefined &&
+                    typeof block.createdAt === "number" &&
+                    block.createdAt <= boundaryArchivedAt &&
+                    (prevCov[bid]?.o === 1 || prevCov[bid]?.e !== 1)));
+        if (prevCov[bid]?.e === 1 || p + r > 0 || isCompactionOrphan) rec.e = 1;
+        if (isCompactionOrphan) {
+            rec.o = 1;
+            compactionOrphans.add(bid);
+        }
         // #2695: zombie streak — strict majority of covered ids absent, only
         // for VERIFIED substrates (e === 1). Never-represent substrates keep
         // their #2202 structural-absence semantics (no streak, no reap).
@@ -2356,11 +2378,12 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // only (warn observes). Runs BEFORE the backbone persistence below so
     // the reaped ids are stripped from the same objects that get stored.
     let reapedCount = 0;
-    if (mode === "repair" && session.metadata.pluginAgent === undefined && !epochProtected) {
+    if (mode === "repair" && session.metadata.pluginAgent === undefined) {
         const ripe = new Set<string>();
         for (const block of blocks) {
             const bid = block.blockId;
-            if (bid !== undefined && (nextCov[bid]?.z ?? 0) >= FOLD_DRIFT_ESCALATE_PASSES) ripe.add(bid);
+            if (bid === undefined || (nextCov[bid]?.z ?? 0) < FOLD_DRIFT_ESCALATE_PASSES) continue;
+            if (!epochProtected || compactionOrphans.has(bid)) ripe.add(bid);
         }
         if (ripe.size > 0) {
             const liveRawIds = new Set(msgs.map((m) => m.id));

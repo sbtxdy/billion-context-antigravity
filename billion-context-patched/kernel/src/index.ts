@@ -139,6 +139,8 @@ export {
   FOLD_CLAIM_COLD_ROUNDS,
   FOLD_CLAIM_WARM_HIT_PCT,
   formatCacheReport,
+  SAME_BATCH_FOLD_WINDOW_MS,
+  splitBatchCompRepay,
   summarizeFoldEconomics,
 } from "./cache-report.js";
 export type {

@@ -6,6 +6,8 @@ import {
   decomposeSample,
   FOLD_CLAIM_COLD_ROUNDS,
   formatCacheReport,
+  SAME_BATCH_FOLD_WINDOW_MS,
+  splitBatchCompRepay,
   type CacheSample,
   type FoldEvent,
 } from "../src/cache-report.js";
@@ -609,4 +611,36 @@ test("#2929 fold cold-tail claim: a warm FIRST post-fold sample claims once and 
   assert.equal(r.lines[1]!.foldSeq, 1, "first claim is unconditional even on a warm line");
   assert.equal(r.lines[2]!.foldSeq, null, "retired by the warm first sample");
   assert.ok(r.lines[2]!.ttlRepay > 0);
+});
+
+test("same-batch multi-range folds split compRepay proportionally by net saved tokens", () => {
+  const batchAt = T0 + 0.5 * min;
+  const samples: CacheSample[] = [
+    sample(0, 150_000, 145_000),
+    sample(1, 30_000, 5_000), // missed=25_000, growth=0 -> compRepay=25_000 across batch
+  ];
+  for (let i = 2; i <= 16; i++) {
+    samples.push(sample(i, 30_000 + i * 100, 29_000 + i * 100));
+  }
+  const folds: FoldEvent[] = [
+    { at: batchAt, tokensCompressed: 8_000, summaryTokens: 400, firstFoldStartTokens: 5_000 },
+    { at: batchAt + 1, tokensCompressed: 50_000, summaryTokens: 1_500, firstFoldStartTokens: 3_000 },
+    { at: batchAt + 2, tokensCompressed: 70_000, summaryTokens: 2_000, firstFoldStartTokens: 1_000 },
+  ];
+  const r = buildCacheReport(samples, folds);
+  const [f1, f2, f3] = r.folds;
+  assert.ok(f1 && f2 && f3);
+  assert.equal(f1.T + f2.T + f3.T, 25_000, "all compRepay apportioned with exact closure");
+  assert.equal(r.totals.residual, 0);
+  assert.equal(r.totals.balanced, true);
+  assert.ok(f1.T > 0 && f2.T > 0 && f3.T > 0, "every same-batch fold receives a share");
+  assert.ok(f1.T < f2.T && f2.T < f3.T, "shares scale strictly with net saved tokens");
+  assert.equal(f1.paidBack, true);
+  assert.equal(f2.paidBack, true);
+  assert.equal(f3.paidBack, true);
+  assert.equal(r.economics.notPaidBackCount, 0);
+
+  // Unit check for splitBatchCompRepay integer apportionment & SAME_BATCH_FOLD_WINDOW_MS constant.
+  assert.equal(SAME_BATCH_FOLD_WINDOW_MS, 1000);
+  assert.deepEqual(splitBatchCompRepay(10, [1, 1, 1]), [4, 3, 3]);
 });

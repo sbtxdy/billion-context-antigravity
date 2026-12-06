@@ -11,7 +11,7 @@ import { closeLogger, configureLogger } from "../src/logger.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { startServer } from "../src/server.js";
 import { getSession, _resetSessionsForTest } from "../src/session.js";
-import { buildDiagnostics } from "../src/web/diagnostics.js";
+import { buildDiagnostics, CONFIG_SECTION_MAX_CHARS } from "../src/web/diagnostics.js";
 import { makeOpts } from "./corrupt-index-child.js";
 
 const ENV_KEYS = ["BILI_CONFIG_FILE", "BILI_SESSIONS_DIR", "DSH_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] as const;
@@ -75,7 +75,7 @@ function prepare(fixture: Fixture, source: Source, boundary: Boundary): { topic?
     }
     if (source === "config") {
         const prefix = '{"notes":"';
-        const value = boundedValue(prefix, 1599, boundary);
+        const value = boundedValue(prefix, CONFIG_SECTION_MAX_CHARS - 1, boundary);
         const document = { notes: value.input.slice(prefix.length) };
         const serialized = JSON.stringify(document);
         writeFileSync(fixture.config, serialized);
@@ -138,3 +138,48 @@ for (const source of ["config", "topic"] as const) {
         });
     });
 }
+
+test("diagnostics compacts identical provider model configs when JSON exceeds CONFIG_SECTION_MAX_CHARS", async () => {
+    await withFixture(async (fixture) => {
+        const sharedModelCfg = {
+            context: 1_000_000,
+            output: 65_536,
+            compress: {
+                triggerRatio: 0.72,
+                targetRatio: 0.45,
+                preserveRecentTokens: 16_000,
+                batchPrune: { enabled: true, dedupReads: true, snipEnabled: true },
+            },
+        };
+        const models: Record<string, unknown> = {
+            "gemini-4-special-unique": { context: 500_000, output: 32_768 },
+        };
+        for (let i = 1; i <= 20; i++) {
+            models[`gemini-4-identical-variant-with-long-name-${i}`] = sharedModelCfg;
+        }
+        const cfg = {
+            host: "127.0.0.1",
+            port: 8787,
+            compress: { compactPrompt: true, anchoredSummary: true },
+            providers: {
+                google: {
+                    upstream: "https://example.invalid/v1internal",
+                    models,
+                },
+            },
+        };
+        const rawLen = JSON.stringify(cfg).length;
+        assert.ok(rawLen > CONFIG_SECTION_MAX_CHARS, `fixture must exceed ${CONFIG_SECTION_MAX_CHARS} chars (got ${rawLen})`);
+        writeFileSync(fixture.config, JSON.stringify(cfg));
+
+        const report = await buildDiagnostics();
+        const cfgHeaderIdx = report.blob.indexOf("--- bili config (secrets masked) ---");
+        assert.ok(cfgHeaderIdx >= 0);
+        const cfgLine = report.blob.slice(cfgHeaderIdx).split("\n")[1]!;
+        assert.ok(cfgLine.length <= CONFIG_SECTION_MAX_CHARS, `compacted config line must fit within ${CONFIG_SECTION_MAX_CHARS} chars (got ${cfgLine.length})`);
+        assert.equal(cfgLine.includes("… (truncated"), false, "compacted multi-model config must not truncate");
+        assert.ok(cfgLine.includes("[20 models:"), "identical models must collapse under grouped label");
+        assert.ok(cfgLine.includes('"gemini-4-special-unique"'), "unique model entry must stay intact");
+        assert.ok(cfgLine.includes('"compactPrompt":true'), "top-level compress settings must stay visible");
+    });
+});

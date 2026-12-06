@@ -1847,3 +1847,142 @@ test("ingestClean stores compact deterministic reclean recipe for >4KB payloads 
     });
     assert.equal(p2Blank.messages[0]!.text, p1Blank.messages[0]!.text, "pass-2 already-cleaned maxConsecutiveBlankLines=0 output must NOT drift");
 });
+
+test("prepareGoogle: 1-msg deactivation turn followed by 11-msg unannounced rewrite rebases zombie blocks (91ef5685 regression)", async () => {
+    const { prepareGoogle } = await import("../src/server/prepare-google.ts");
+    const { loadOptions } = await import("../src/config.ts");
+    const { resolvePrompts } = await import("acp-kernel");
+
+    const baseOpts = loadOptions({});
+    const prompts = resolvePrompts(undefined);
+    const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+    const cfg = applyCompressSettings(defaultConfig(200_000), 200_000, {}) as Config;
+    cfg.preserveRecentMessages = 2;
+    cfg.preserveRecentTokens = 200;
+
+    const core = createCore();
+    const session = getSession(`zombie-91ef5685-${Math.random().toString(36).slice(2)}`);
+
+    const earlyPayload = { role: "user", parts: [{ text: "early folded payload with unique marker text_wait_rs_hash_seed " + "a".repeat(900) }] };
+    const turn1Contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [earlyPayload];
+    for (let i = 1; i < 24; i++) {
+        turn1Contents.push({
+            role: i % 2 === 1 ? "model" : "user",
+            parts: [{ text: `turn1 history message ${i} ` + "b".repeat(800) }],
+        });
+    }
+
+    const p1 = await prepareGoogle(
+        { contents: structuredClone(turn1Contents) },
+        baseOpts,
+        core,
+        cfg,
+        prompts,
+        {},
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-neon-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+
+    const startRef = session.state.messageRefs.byRaw[p1.originalMessages[0]!.id]!;
+    const endRef = session.state.messageRefs.byRaw[p1.originalMessages[9]!.id]!;
+    const foldRes = applyRanges(
+        parseCompressInput({
+            content: [{
+                startId: startRef,
+                endId: endRef,
+                topic: "Early folded segment",
+                summary: "Folded early turns including text_wait_rs_hash_seed before unannounced client history rewrite.",
+            }],
+        }),
+        {
+            core,
+            config: cfg,
+            messages: p1.processedMessages,
+            compressMessages: p1.originalMessages,
+            session,
+            log: () => {},
+        },
+    );
+    assert.equal(foldRes.outcome, "applied");
+    assert.equal(session.state.blocks.filter((b) => b.active).length, 1);
+
+    // Turn 2: Client sends 1 unrelated message (< REWRITE_MIN_INCOMING_TOTAL), deactivating b1 via syncBlocks without firing rewrite.
+    await prepareGoogle(
+        { contents: [{ role: "user", parts: [{ text: "single ping turn" }] }] },
+        baseOpts,
+        core,
+        cfg,
+        prompts,
+        {},
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-neon-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+    assert.equal(session.state.blocks.some((b) => b.active), false, "Turn 2 deactivates block without firing rewrite");
+
+    // Turn 3: Client sends 11 messages (1 known surviving message + 10 brand-new messages).
+    const turn3Contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+        structuredClone(turn1Contents[turn1Contents.length - 1]!),
+    ];
+    for (let i = 1; i <= 10; i++) {
+        turn3Contents.push({
+            role: i % 2 === 1 ? "model" : "user",
+            parts: [{ text: `rewritten session turn ${i} ` + "c".repeat(400) }],
+        });
+    }
+    await prepareGoogle(
+        { contents: structuredClone(turn3Contents) },
+        baseOpts,
+        core,
+        cfg,
+        prompts,
+        {},
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-neon-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+
+    const boundary = session.metadata.compactionBoundary as { preTurnRebase?: boolean; archivedBlocks?: string[] } | undefined;
+    assert.equal(boundary?.preTurnRebase, true, "Turn 3 must trigger pre-turn rewrite rebase even when blocks were deactivated");
+    assert.equal(session.state.blocks.length, 0, "pre-turn rebase must clear deactivated zombie blocks");
+    assert.ok(boundary?.archivedBlocks?.includes("b1"), "b1 must be archived");
+
+    // Turn 4: Same content-hash payload from Turn 1 re-appears in the new history — must NOT resurrect b1.
+    await prepareGoogle(
+        { contents: [...turn3Contents, structuredClone(earlyPayload)] },
+        baseOpts,
+        core,
+        cfg,
+        prompts,
+        {},
+        () => {},
+        session,
+        false,
+        200_000,
+        "gemini-4-neon-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:9999",
+        fakeReq,
+    );
+    assert.equal(session.state.blocks.length, 0, "re-appearance of previously covered hash must not resurrect archived block");
+});

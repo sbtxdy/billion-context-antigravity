@@ -15,10 +15,12 @@ import { loadOptions, parseCompressSettings } from "../src/config.js";
 import {
     analyzeCrossFoldRereads,
     commitCrossFoldRereadAdvisory,
+    findCrossFoldRereadMatches,
     readCrossFoldRereadStats,
     REREAD_GUARD_PREFIX,
     writeCrossFoldRereadStats,
 } from "../src/cross-fold-reread.js";
+import { applyBatchPrunePass, createBatchPruneLedger } from "../src/batch-prune.js";
 import {
     canLatchTail,
     commitLatchedTail,
@@ -377,9 +379,18 @@ test("cross-fold reread cadence: retry-safe idempotency, settlement commit, esca
     assert.equal(a4.nextStats.totalHits, 12);
     writeCrossFoldRereadStats(metadata, a4.nextStats);
 
-    // New fold epoch resets per-epoch advisory budget while preserving lifetime totals.
-    const aNewEpoch = analyzeCrossFoldRereads({ originalMessages: msgs1, blocks: [block], foldSig: "b1:r1|b2:r2", prevStats: readCrossFoldRereadStats(metadata) });
+    // Cross-epoch replay of already-counted live reads must NOT double-count when foldSig changes (Bug B).
+    const aReplayNewEpoch = analyzeCrossFoldRereads({ originalMessages: msgs1, blocks: [block], foldSig: "b1:r1|b2:r2", prevStats: readCrossFoldRereadStats(metadata) });
+    assert.ok(aReplayNewEpoch);
+    assert.equal(aReplayNewEpoch.newHitsDelta, 0, "existing live reads must not double-count on foldSig change");
+    assert.equal(aReplayNewEpoch.nextStats.totalHits, 12);
+    assert.equal(aReplayNewEpoch.shouldInjectAdvisory, false);
+    writeCrossFoldRereadStats(metadata, aReplayNewEpoch.nextStats);
+
+    // Brand-new post-fold re-reads DO count and reset the per-epoch advisory budget.
+    const aNewEpoch = analyzeCrossFoldRereads({ originalMessages: [...foldedPairs, ...makeBatch("t5", [0, 1, 2])], blocks: [block], foldSig: "b1:r1|b2:r2", prevStats: readCrossFoldRereadStats(metadata) });
     assert.ok(aNewEpoch);
+    assert.equal(aNewEpoch.newHitsDelta, 3);
     assert.equal(aNewEpoch.shouldInjectAdvisory, true);
     assert.equal(aNewEpoch.nextStats.totalHits, 15);
     assert.equal(aNewEpoch.nextStats.advisoriesSent, 2);
@@ -520,4 +531,65 @@ test("prepareGoogle injects cache-safe latched reread advisory, preserves byte-i
     assert.equal(canLatchTail(fullMeta, "a_new", `${REREAD_GUARD_PREFIX} notice`), false);
     assert.equal(canLatchTail(fullMeta, "a_0", "tail_0"), true);
     assert.equal(compressFoldSignature(session.state), "b1:run_b1");
+});
+
+test("findCrossFoldRereadMatches integrates with batch-prune safely and suppresses pruned hits from reread-guard", () => {
+    const f1 = "C:\\Users\\Alice\\repo\\src\\old_module.ts";
+    const f2 = "C:\\Users\\Alice\\repo\\src\\recent_module.ts";
+    const body1 = makeFileBody("old_mod", 40);
+    const body2 = makeFileBody("recent_mod", 40);
+
+    const [fc1, fr1] = makeReadPair(1, f1, body1, { createdAt: "2026-12-06T09:00:00+08:00" });
+    const [fc2, fr2] = makeReadPair(2, f2, body2, { createdAt: "2026-12-06T09:00:01+08:00" });
+    const [lc1, lr1] = makeReadPair(3, f1, body1, { createdAt: "2026-12-06T10:00:00+08:00" });
+    const [lc2, lr2] = makeReadPair(4, f2, body2, { createdAt: "2026-12-06T10:05:00+08:00" });
+    const tailUser: BiliMessage = { id: "u_tail", role: "user", contentType: "text", text: "keep going" };
+    const tailAsst: BiliMessage = { id: "a_tail", role: "assistant", contentType: "text", text: "continuing" };
+
+    const block = makeActiveBlock("b1", [fc1.id, fr1.id, fc2.id, fr2.id]);
+    const originalMessages: BiliMessage[] = [fc1, fr1, fc2, fr2, lc1, lr1, lc2, lr2, tailUser, tailAsst];
+    const egressMessages: BiliMessage[] = [lc1, lr1, lc2, lr2, tailUser, tailAsst];
+
+    const matches = findCrossFoldRereadMatches({ originalMessages, blocks: [block] });
+    assert.equal(matches.size, 2);
+    assert.equal(matches.get(lr1.id)?.blockId, "b1");
+    assert.ok(!matches.get(lr1.id)?.displayPath.includes("Alice"), "displayPath must redact username");
+
+    // Warm cache below CADOC breakeven must defer pruning (0 cache bust).
+    const warmDefer = applyBatchPrunePass(egressMessages, {
+        config: { enabled: true, dedupReads: true, preserveRecentMessages: 4, minSavingsTokens: 200 },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: false,
+        cachedPrefixTokens: 200_000,
+        crossFoldRereads: matches,
+    });
+    assert.equal(warmDefer.committedNow, 0);
+    assert.equal(warmDefer.pendingCount, 1, "only lr1 outside preserveRecentMessages is pending");
+
+    // On fold-piggyback commit, older lr1 is pruned while tail lr2 stays verbatim.
+    const committed = applyBatchPrunePass(egressMessages, {
+        config: { enabled: true, dedupReads: true, preserveRecentMessages: 4, minSavingsTokens: 200 },
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        cachedPrefixTokens: 200_000,
+        crossFoldRereads: matches,
+    });
+    assert.equal(committed.committedNow, 1);
+    assert.equal(committed.gateReason, "fold-piggyback");
+    const prunedLr1 = committed.messages.find((m) => m.id === lr1.id)!;
+    const keptLr2 = committed.messages.find((m) => m.id === lr2.id)!;
+    assert.match(prunedLr1.text ?? "", /^\[acp-pruned: unchanged cross-fold re-read of .* already covered by folded block b1/);
+    assert.ok(!(prunedLr1.text ?? "").includes("Alice"), "pruned stub must not leak username");
+    assert.equal(keptLr2.text, lr2.text, "protected tail re-read must remain verbatim");
+
+    // analyzeCrossFoldRereads suppresses committed pruned messages.
+    const postPrune = analyzeCrossFoldRereads({
+        originalMessages,
+        blocks: [block],
+        foldSig: "b1:run_b1",
+        prunedMessageIds: new Set(Object.keys(committed.ledger.committed)),
+    });
+    assert.ok(postPrune);
+    assert.equal(postPrune.liveHitCount, 1);
+    assert.deepEqual(postPrune.distinctPaths, ["c:/Users/Alice/repo/src/recent_module.ts"]);
 });

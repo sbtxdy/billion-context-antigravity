@@ -36,7 +36,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
-import { analyzeCrossFoldRereads, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
+import { analyzeCrossFoldRereads, findCrossFoldRereadMatches, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
     if (!Array.isArray(msg.rawGoogleParts)) return false;
@@ -249,7 +249,7 @@ export async function prepareGoogle(
         // short-tail full-window recuts) BEFORE processTurn so stale active
         // blocks cannot shred compacted parallel functionCall turns into 400s
         // or poison the turn via a stale snapshot view.
-        if (!isTitleGen && !preTurnRewriteHandled && session.state.blocks.some((b) => b.active)) {
+        if (!isTitleGen && !preTurnRewriteHandled && session.state.blocks.length > 0) {
             const preRewrite = detectPreTurnHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (preRewrite.churnExplained) {
                 recordConflict(session, "id-churn-adoption", `${preRewrite.knownIncoming}/${preRewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${preRewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
@@ -819,6 +819,13 @@ export async function prepareGoogle(
                 !isTitleGen && originalMessages.length >= 8
                     ? new Set(originalMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0))
                     : undefined;
+            const crossFoldRereads =
+                resolvedCfg.batchPrune?.dedupReads !== false && session.state.blocks.some((b) => b.active)
+                    ? findCrossFoldRereadMatches({
+                          originalMessages: originalMessages as BiliMessage[],
+                          blocks: session.state.blocks,
+                      })
+                    : undefined;
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: resolvedCfg.batchPrune,
                 ledger: bpLedger,
@@ -849,6 +856,7 @@ export async function prepareGoogle(
                 ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
                 deferSnipForPendingCompress: willInjectNudge && turn.nudge?.shouldInject === true,
                 ...(liveRawIdsForPrune ? { liveRawIds: liveRawIdsForPrune } : {}),
+                ...(crossFoldRereads && crossFoldRereads.size > 0 ? { crossFoldRereads } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (hasPendingFoldPrune) {
@@ -863,6 +871,7 @@ export async function prepareGoogle(
                 markDirty(session);
             }
             if (bpRes.committedNow > 0) {
+                if (session.transient) delete session.transient.lastBatchPruneDeferredSig;
                 if (tokenCountSource === "usage" && !internalRebuild && !postRebuildAnchor) {
                     const unsettledMap = (session.transient ??= {}).unsettledArchiveSavingsByRawId ??= new Map();
                     for (const c of bpRes.newlyCommitted) {
@@ -874,7 +883,13 @@ export async function prepareGoogle(
                 const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok` : "";
                 log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}), replayed ${bpRes.replayedCount}`);
             } else if (bpRes.pendingCount > 0) {
-                log("debug", `[${sessionId}] [batch-prune] deferred ${bpRes.pendingCount} candidate(s) (~${bpRes.pendingSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
+                const sig = `${bpRes.pendingCount}:${bpRes.pendingSavingsTokens}:${bpRes.gateReason}:${bpRes.replayedCount}`;
+                if (session.transient?.lastBatchPruneDeferredSig !== sig) {
+                    (session.transient ??= {}).lastBatchPruneDeferredSig = sig;
+                    log("debug", `[${sessionId}] [batch-prune] deferred ${bpRes.pendingCount} candidate(s) (~${bpRes.pendingSavingsTokens} tok, gate=${bpRes.gateReason}), replayed ${bpRes.replayedCount}`);
+                }
+            } else if (session.transient) {
+                delete session.transient.lastBatchPruneDeferredSig;
             }
             if (deferTruncateToPostSnip) {
                 const postSnipTokens = Math.max(
@@ -1086,11 +1101,15 @@ export async function prepareGoogle(
             }
             if (internalRebuild !== true && laneDecisions.compressSurfaceOn) {
                 const foldSig = compressFoldSignature(session.state);
+                const committedPruneIds = new Set(
+                    Object.keys((session.metadata.batchPrune as { committed?: Record<string, unknown> } | undefined)?.committed ?? {}),
+                );
                 const reread = analyzeCrossFoldRereads({
                     originalMessages: originalMessages as BiliMessage[],
                     blocks: session.state.blocks,
                     foldSig,
                     prevStats: readCrossFoldRereadStats(session.metadata),
+                    ...(committedPruneIds.size > 0 ? { prunedMessageIds: committedPruneIds } : {}),
                 });
                 if (reread && reread.liveHitCount > 0) {
                     if (writeCrossFoldRereadStats(session.metadata, reread.nextStats)) {

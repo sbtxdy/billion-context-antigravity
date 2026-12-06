@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { applyCompactionArchive, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
-import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
+import { applyCompactionArchive, detectPreTurnHistoryRewrite, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
+import { METADATA_FOLD_COVERAGE, reconcileFoldCoverage } from "../src/fold-reconcile.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { executeProxyTool, type LoopCtx } from "../src/loop/core.ts";
@@ -219,4 +219,115 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     assert.match(out, /decompress FAILED: block bReap is an archived block/);
     assert.match(out, /unannounced client history rewrite \(#2695\)/);
     assert.doesNotMatch(out, /not found/);
+});
+
+test("compaction archive: pre-deactivated blocks whose covered ids drop on boundary are archived (not skipped)", () => {
+    const { session, blockId, tail } = sessionWithActiveBlock();
+    // Simulate a 1-message client ping prior to the compaction boundary that causes syncBlocks to deactivate blockId.
+    runShortenedTurn(session, [tail[0]!], false);
+    assert.equal(session.state.blocks.find((b) => b.blockId === blockId)?.active, false);
+    assert.equal(preCompactionArchiveOf(session)[blockId], undefined);
+
+    // Subsequent compaction boundary sees activeBefore empty, yet covered refs dropped with 0 survivors.
+    const logs: string[] = [];
+    runShortenedTurn(session, tail.slice(1), true, (_level, msg) => logs.push(msg));
+    const archive = preCompactionArchiveOf(session);
+    assert.ok(archive[blockId] !== undefined, "pre-deactivated covered block must be archived when covered refs are dropped");
+    const boundary = session.metadata.compactionBoundary as { archivedBlocks?: string[] };
+    assert.ok(boundary.archivedBlocks?.includes(blockId), "boundary archivedBlocks must record pre-deactivated block");
+});
+
+test("zombie reap defense-in-depth: dormant post-compaction orphan without e=1 is reaped even under totalDrift", () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const session = makeSession();
+    const ids = Array.from({ length: 10 }, (_, i) => `orphan_cov_${i}`);
+    session.state.blocks.push({
+        active: false,
+        blockId: "bOrphan",
+        effectiveMessageIds: ids,
+        createdAt: 1000,
+        compressedTokens: 4000,
+        summary: "dormant post-compaction block".repeat(20),
+    } as never);
+    session.metadata.compactionBoundary = { at: 2000, pending: false, archivedAt: 2000, archivedBlocks: [] };
+    const cov = (m: CoreMessage[]) => reconcileFoldCoverage(session, m, { sessionId: session.id, mode: "repair" });
+    const filler = (tag: string) =>
+        Array.from({ length: 12 }, (_, i) => ({
+            id: `${tag}_${i}`,
+            role: "user",
+            contentType: "text",
+            text: `unrelated post-compaction filler turn ${tag} index ${i} padding words`,
+        }) as CoreMessage);
+
+    cov(filler("p1"));
+    cov(filler("p2"));
+    cov(filler("p3"));
+    assert.equal(session.state.blocks.length, 0, "dormant post-compaction orphan must be reaped after 3 total-loss passes");
+    assert.ok(preCompactionArchiveOf(session)["bOrphan"] !== undefined, "reaped orphan must be recorded in preCompactionArchive");
+});
+
+test("detectPreTurnHistoryRewrite ignores already-archived blocks on 3..9 message follow-ups", () => {
+    const { session, blockId, tail } = sessionWithActiveBlock();
+    runShortenedTurn(session, tail, true);
+    assert.ok(preCompactionArchiveOf(session)[blockId] !== undefined);
+    // Seed >=20 known refs so REWRITE_MIN_KNOWN_REFS passes.
+    for (let i = 0; i < 22; i++) {
+        session.state.messageRefs.byRaw[`seed_${i}`] = `m${String(100 + i).padStart(5, "0")}`;
+    }
+    const knownBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
+    const res = detectPreTurnHistoryRewrite(
+        session,
+        knownBefore,
+        ["seed_0", "fresh_1", "fresh_2", "fresh_3"],
+        { kind: "noop", unmatched: 3 },
+    );
+    assert.equal(res.detected, false, "already-archived block must not trigger short-tail pre-turn rebase");
+});
+
+test("zombie reap defense-in-depth preserves expanded blocks and previously-live blocks under epochProtected", () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const session = makeSession();
+    const expandedIds = Array.from({ length: 10 }, (_, i) => `exp_${i}`);
+    const survivedIds = Array.from({ length: 10 }, (_, i) => `surv_${i}`);
+    session.state.blocks.push(
+        {
+            active: false,
+            expanded: true,
+            blockId: "bExpanded",
+            effectiveMessageIds: expandedIds,
+            createdAt: 1000,
+            compressedTokens: 4000,
+            summary: "expanded block summary ".repeat(15),
+        } as never,
+        {
+            active: false,
+            blockId: "bSurvived",
+            effectiveMessageIds: survivedIds,
+            createdAt: 1000,
+            compressedTokens: 4000,
+            summary: "survived past earlier compaction ".repeat(15),
+        } as never,
+    );
+    session.metadata.compactionBoundary = { at: 2000, pending: false, archivedAt: 2000, archivedBlocks: [] };
+    // Simulate #3641 epochProtected (previously-live block with verified e=1).
+    session.metadata.foldEpochConfirmPending = true;
+    session.metadata[METADATA_FOLD_COVERAGE] = {
+        bSurvived: { p: 10, r: 0, t: 10, e: 1, z: 0 },
+    };
+
+    const cov = (m: CoreMessage[]) => reconcileFoldCoverage(session, m, { sessionId: session.id, mode: "repair" });
+    const filler = (tag: string) =>
+        Array.from({ length: 12 }, (_, i) => ({
+            id: `${tag}_${i}`,
+            role: "user",
+            contentType: "text",
+            text: `unrelated epochProtected filler ${tag} index ${i} words`,
+        }) as CoreMessage);
+
+    cov(filler("f1"));
+    cov(filler("f2"));
+    cov(filler("f3"));
+    assert.equal(session.state.blocks.length, 2, "neither expanded nor previously-live blocks may bypass epochProtected");
+    assert.equal(preCompactionArchiveOf(session)["bExpanded"], undefined);
+    assert.equal(preCompactionArchiveOf(session)["bSurvived"], undefined);
 });

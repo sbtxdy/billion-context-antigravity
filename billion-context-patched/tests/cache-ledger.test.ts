@@ -1104,3 +1104,84 @@ test("ledger trims heavy bd/captureId forensic fields older than the 32-line tai
     assert.equal(r.linesOmitted, 0);
     assert.equal(r.stability.equal, 45);
 });
+
+test("same-batch 3-range fold splits T proportionally with exact incremental vs batch parity", () => {
+    const session = makeSession();
+    withView20(session);
+    const batchAt = T0 + 1500;
+    recordCacheSample(session, { at: T0 + 1000, input: 150_000, cached: 145_000 });
+    recordCacheFoldsFromBlocks(session, [
+        block("b1", batchAt, 8_000, 1_600, "m00001"),
+        block("b2", batchAt + 1, 50_000, 6_000, "m00008"),
+        block("b3", batchAt + 2, 70_000, 8_000, "m00020"),
+    ]);
+    recordCacheSample(session, { at: T0 + 2000, input: 30_000, cached: 5_000 });
+    for (let i = 3; i <= 18; i++) {
+        recordCacheSample(session, { at: T0 + i * 1000, input: 30_000 + i * 100, cached: 29_000 + i * 100 });
+    }
+
+    const rawSamples: CacheSample[] = [
+        { at: T0 + 1000, input: 150_000, cached: 145_000 },
+        { at: T0 + 2000, input: 30_000, cached: 5_000 },
+        ...Array.from({ length: 16 }, (_, k) => ({
+            at: T0 + (k + 3) * 1000,
+            input: 30_000 + (k + 3) * 100,
+            cached: 29_000 + (k + 3) * 100,
+        })),
+    ];
+    const led = getCacheLedger(session);
+    const rawFolds: FoldEvent[] = led.folds.map((f) => ({
+        at: f.at,
+        tokensCompressed: f.S,
+        summaryTokens: f.sigma,
+        firstFoldStartTokens: f.X,
+    }));
+
+    const inc = buildSessionCacheReport(session);
+    const batch = buildCacheReport(rawSamples, rawFolds);
+    assert.equal(inc.folds.length, 3);
+    assert.equal(inc.folds.reduce((sum, f) => sum + f.T, 0), 25_000);
+    for (let i = 0; i < 3; i++) {
+        for (const key of ["seq", "at", "S", "sigma", "T", "breakevenTurns", "paidBack"] as const) {
+            assert.deepEqual(inc.folds[i]![key], batch.folds[i]![key], `fold ${i} ${key}`);
+        }
+    }
+    for (const key of ["folds", "grossSaved", "repayCost", "summaryCost", "netTokens", "paidBackCount", "notPaidBackCount", "unobservedCount"] as const) {
+        assert.deepEqual(inc.economics[key], batch.economics[key], `economics.${key}`);
+    }
+    assert.equal(inc.economics.notPaidBackCount, 0);
+});
+
+test("same-millisecond equal-remainder ties match buildCacheReport order regardless of block creation order", () => {
+    const session = makeSession();
+    withView20(session);
+    const batchAt = T0 + 1500;
+    recordCacheSample(session, { at: T0 + 1000, input: 100_000, cached: 95_000 });
+    // Creation order has larger S first (30K, 10K, 10K) at the exact same millisecond.
+    recordCacheFoldsFromBlocks(session, [
+        block("b1", batchAt, 30_000, 0, "m00001"),
+        block("b2", batchAt, 10_000, 0, "m00008"),
+        block("b3", batchAt, 10_000, 0, "m00015"),
+    ]);
+    // Missed = 10_003 across weights [10_000, 10_000, 30_000] -> exact [2000.6, 2000.6, 6001.8] (equal-remainder tie on the two 10K blocks).
+    recordCacheSample(session, { at: T0 + 2000, input: 15_003, cached: 5_000 });
+
+    const led = getCacheLedger(session);
+    const rawFolds: FoldEvent[] = led.folds.map((f) => ({
+        at: f.at,
+        tokensCompressed: f.S,
+        summaryTokens: f.sigma,
+        firstFoldStartTokens: f.X,
+    }));
+    const rawSamples: CacheSample[] = [
+        { at: T0 + 1000, input: 100_000, cached: 95_000 },
+        { at: T0 + 2000, input: 15_003, cached: 5_000 },
+    ];
+    const inc = buildSessionCacheReport(session);
+    const batch = buildCacheReport(rawSamples, rawFolds);
+    assert.deepEqual(
+        [...inc.folds].sort((a, b) => a.at - b.at || a.S - b.S).map((f) => f.T),
+        batch.folds.map((f) => f.T),
+        "equal-timestamp remainder tie-breaks must match buildCacheReport exactly",
+    );
+});

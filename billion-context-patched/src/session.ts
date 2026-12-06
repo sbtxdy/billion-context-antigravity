@@ -1,4 +1,4 @@
-import { createInitialState, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -400,6 +400,8 @@ export type Session = {
         sendSeq?: number;
         /** Monotonic compression-fold epoch for this session (guards out-of-lock pendingFold* cleanup). */
         foldEpoch?: number;
+        /** Dedup signature for `[batch-prune] deferred ...` debug logs within a session. */
+        lastBatchPruneDeferredSig?: string;
         /** Guards concurrent first-turn fork/resume adoption before stats.requests increments. */
         firstTurnInitDone?: boolean;
         /** #6963: the exact inner request bytes the last v1internal egress
@@ -1887,10 +1889,13 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.foldAnchors;
     delete session.metadata.foldAnchorOrder;
     delete session.metadata.foldPositions;
+    delete session.metadata.foldCoverageByBlock;
+    delete session.metadata.crossFoldRereads;
     if (session.transient) {
         delete session.transient.sysPromptNudgeDeferred;
         delete session.transient.unsettledArchiveSavingsByRawId;
         delete session.transient.v1ContinuationReplay;
+        delete session.transient.lastBatchPruneDeferredSig;
     }
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;
@@ -2049,6 +2054,14 @@ export function gcRedundantRefFloor(session: Session): boolean {
     return false;
 }
 
+function consumedBlockIds(blocks: readonly CompressionBlock[]): Set<string> {
+    const consumed = new Set<string>();
+    for (const b of blocks) {
+        for (const childId of b.directBlockIds ?? []) consumed.add(childId);
+    }
+    return consumed;
+}
+
 export function applyCompactionArchive(
     session: Session,
     activeBefore: Set<string>,
@@ -2059,10 +2072,26 @@ export function applyCompactionArchive(
     if (!boundary || typeof boundary !== "object" || !(boundary as Record<string, unknown>).pending) {
         return;
     }
+    const { byRaw, byRef } = session.state.messageRefs;
+    // #4131: name what the prune costs — ref(s) about to be dropped that still
+    // sit under some block's coverage, so silent coverage loss is auditable.
+    const droppedIds = new Set(Object.keys(byRaw).filter((id) => id !== REF_FLOOR_RAW_ID && !liveRawIds.has(id)));
     const activeAfter = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     const deactivated = [...activeBefore].filter((id) => !activeAfter.has(id));
+    const deactivatedSet = new Set(deactivated);
+    const consumed = consumedBlockIds(session.state.blocks);
+    const existingArchive = readPreCompactionArchive(session);
+    for (const b of session.state.blocks) {
+        if (activeAfter.has(b.blockId) || deactivatedSet.has(b.blockId)) continue;
+        if (b.expanded || consumed.has(b.blockId) || existingArchive[b.blockId] !== undefined) continue;
+        const eff = b.effectiveMessageIds ?? [];
+        if (eff.some((id) => droppedIds.has(id)) && !eff.some((id) => liveRawIds.has(id))) {
+            deactivated.push(b.blockId);
+            deactivatedSet.add(b.blockId);
+        }
+    }
     if (deactivated.length > 0) {
-        const archive = readPreCompactionArchive(session);
+        const archive = { ...existingArchive };
         const at = Date.now();
         for (const id of deactivated) {
             archive[id] = { at, reason: "content replaced by client native compaction summary" };
@@ -2070,10 +2099,6 @@ export function applyCompactionArchive(
         session.metadata.preCompactionArchive = archive;
     }
 
-    const { byRaw, byRef } = session.state.messageRefs;
-    // #4131: name what the prune costs — ref(s) about to be dropped that still
-    // sit under some block's coverage, so silent coverage loss is auditable.
-    const droppedIds = new Set(Object.keys(byRaw).filter((id) => id !== REF_FLOOR_RAW_ID && !liveRawIds.has(id)));
     let coverageNote = "";
     if (droppedIds.size > 0) {
         const affectedBlocks = session.state.blocks.filter((b) => (b.effectiveMessageIds ?? []).some((id) => droppedIds.has(id))).map((b) => b.blockId);
@@ -2276,9 +2301,14 @@ export function detectPreTurnHistoryRewrite(
         return { ...base, compactShortCut: false };
     }
     const { knownBefore, incomingTotal, knownIncoming } = base;
+    const consumed = consumedBlockIds(session.state.blocks);
+    const existingArchive = readPreCompactionArchive(session);
+    const hasPreCompactionBlocks = session.state.blocks.some(
+        (b) => !b.expanded && !consumed.has(b.blockId) && existingArchive[b.blockId] === undefined,
+    );
     const shortCutDetected =
         knownBefore >= REWRITE_MIN_KNOWN_REFS &&
-        session.state.blocks.some((b) => b.active) &&
+        hasPreCompactionBlocks &&
         incomingTotal >= REWRITE_SHORT_TAIL_MIN_INCOMING &&
         incomingTotal < REWRITE_MIN_INCOMING_TOTAL &&
         knownIncoming > 0 &&
@@ -2316,11 +2346,16 @@ export function applyPreTurnRewriteRebase(
     log: (level: string, msg: string) => void,
 ): PreTurnRewriteRebaseResult {
     const now = Date.now();
+    const consumed = consumedBlockIds(session.state.blocks);
+    const existingArchive = readPreCompactionArchive(session);
     const archivedBlocks = session.state.blocks
-        .filter((b) => b.active)
+        .filter((b) => {
+            if (b.expanded || consumed.has(b.blockId) || existingArchive[b.blockId] !== undefined) return false;
+            return b.active || (b.effectiveMessageIds ?? []).some((id) => !liveRawIds.has(id));
+        })
         .map((b) => b.blockId);
     if (archivedBlocks.length > 0) {
-        const archive = readPreCompactionArchive(session);
+        const archive = { ...existingArchive };
         for (const id of archivedBlocks) {
             archive[id] = {
                 at: now,

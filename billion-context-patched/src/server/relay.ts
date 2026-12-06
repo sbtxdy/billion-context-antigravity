@@ -49,7 +49,7 @@ import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADER
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatchedTailAt, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages } from "../nudge-latch.js";
-import { commitCrossFoldRereadAdvisory, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
+import { commitCrossFoldRereadAdvisory, findCrossFoldRereadMatches, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
@@ -2103,6 +2103,14 @@ async function forwardCaptured(
                                 const bpImageTarget = loopBillingUpstream ?? targetOrigin;
                                 const bpImageBilling = imageBillingFor(opts, bpImageTarget);
                                 const bpImageCap = imageTokenCapFor(opts, bpImageTarget);
+                                const crossFoldRereads =
+                                    resolvedLoopCfg.batchPrune.dedupReads !== false &&
+                                    prepared.session.state.blocks.some((b) => b.active)
+                                        ? findCrossFoldRereadMatches({
+                                              originalMessages: prepared.originalMessages as BiliMessage[],
+                                              blocks: prepared.session.state.blocks,
+                                          })
+                                        : undefined;
                                 const bpRes = applyBatchPrunePass(out, {
                                     config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0 },
                                     ledger: bpLedger,
@@ -2124,6 +2132,7 @@ async function forwardCaptured(
                                               maxPreviewLines: resolvedLoopCfg.ccr.maxPreviewLines,
                                           }
                                         : undefined,
+                                    ...(crossFoldRereads && crossFoldRereads.size > 0 ? { crossFoldRereads } : {}),
                                     estimateImageTokens: (info) => base64ImageCost(info.base64, bpImageBilling, bpImageCap),
                                 });
                                 prepared.session.stats.pendingFoldPrune = false;
