@@ -581,6 +581,13 @@ export function createGoogleAdapter(
             };
             let callIndex = 0;
             let sawReasoning = false;
+            let sawStandaloneSignature = false;
+            let sawOpaqueOutput = false;
+            let signedTextChars = 0;
+            const hasThinkingSignal = (): boolean =>
+                sawReasoning ||
+                sawStandaloneSignature ||
+                (latestThinkingTokens !== undefined && latestThinkingTokens > 0);
             let toolCallsEmitted = 0;
             let degenerateWarned = false;
             let lastUsage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number } | null = null;
@@ -588,16 +595,25 @@ export function createGoogleAdapter(
             let sawDone = false;
             let sawRealToolCall = false;
             const maybeWarnDegenerate = (reason: string | undefined) => {
-                if (degenerateWarned) return;
+                if (degenerateWarned || sawOpaqueOutput) return;
                 // #1881: the gate reads the TEXT channel only — thought
                 // presence reaches it via sawReasoning, and counting thought
                 // chars as visible output would silence a tag-echo-only turn.
+                const baseText = tagFilter.stats();
+                const textStats =
+                    signedTextChars > 0
+                        ? {
+                              ...baseText,
+                              inputChars: baseText.inputChars + signedTextChars,
+                              outputChars: baseText.outputChars + signedTextChars,
+                          }
+                        : baseText;
                 const msg = degenerateTurnWarning({
                     reason,
                     terminalReason: "STOP",
                     toolCalls: toolCallsEmitted,
-                    text: tagFilter.stats(),
-                    sawThinking: sawReasoning,
+                    text: textStats,
+                    sawThinking: hasThinkingSignal(),
                     wire: "google",
                 });
                 if (msg) {
@@ -865,20 +881,34 @@ export function createGoogleAdapter(
                         });
                         continue;
                     }
-                    if (typeof part.text !== "string" || part.text.length === 0) continue;
                     if (part.thought === true) {
                         sawReasoning = true;
-                        // #1960: thought parts replay VERBATIM — never filtered
-                        // (thoughtSignature is verified byte-for-byte; see the
-                        // makeFilter note above).
-                        partEvents.push({
-                            kind: "reasoning",
-                            delta: part.text,
-                            rawHandled: true,
-                            ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
-                                ? { signature: part.thoughtSignature }
-                                : {}),
-                        });
+                        if (typeof part.text === "string" && part.text.length > 0) {
+                            // #1960: thought parts replay VERBATIM — never filtered
+                            // (thoughtSignature is verified byte-for-byte; see the
+                            // makeFilter note above).
+                            partEvents.push({
+                                kind: "reasoning",
+                                delta: part.text,
+                                rawHandled: true,
+                                ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
+                                    ? { signature: part.thoughtSignature }
+                                    : {}),
+                            });
+                        }
+                        continue;
+                    }
+                    if (typeof part.text !== "string" || part.text.length === 0) {
+                        if (
+                            part.inlineData !== undefined ||
+                            part.inline_data !== undefined ||
+                            part.fileData !== undefined ||
+                            part.file_data !== undefined ||
+                            part.executableCode !== undefined ||
+                            part.codeExecutionResult !== undefined
+                        ) {
+                            sawOpaqueOutput = true;
+                        }
                         continue;
                     }
                     // A signature may belong to ordinary text, without thought:true.
@@ -891,6 +921,7 @@ export function createGoogleAdapter(
                         // signature. Only its fence lines are tracked.
                         bleed.fenceSync(part.text);
                         clean = part.text;
+                        if (clean.trim().length > 0) signedTextChars += clean.length;
                     } else {
                         const fed = bleed.feed(part.text);
                         if (fed.bled) turnBled = true;
@@ -934,6 +965,7 @@ export function createGoogleAdapter(
                 if (callIndexes.length === 0) {
                     const sigParts = standaloneSigParts(parsed);
                     if (sigParts.length > 0) {
+                        sawStandaloneSignature = true;
                         for (const sp of sigParts) {
                             yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
                         }
@@ -955,6 +987,11 @@ export function createGoogleAdapter(
                     maybeWarnDegenerate(finishReason);
                     maybeSummarizeStrips();
                     const truncated = finishReason === "MAX_TOKENS";
+                    const thinking =
+                        !sawRealToolCall &&
+                        !sawOpaqueOutput &&
+                        finishReason === "STOP" &&
+                        hasThinkingSignal();
                     if (sawRealToolCall) {
                         // A finish chunk that also carried the functionCall was
                         // already replayed by settleToolCalls; re-sending it
@@ -969,7 +1006,12 @@ export function createGoogleAdapter(
                         yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     } else {
-                        yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield {
+                            kind: "done",
+                            finishReason,
+                            ...(truncated ? { truncated: true } : {}),
+                            ...(thinking ? { thinking: true } : {}),
+                        } as ParsedStreamEvent;
                     }
                 }
                 // #7416: the turn bled — stop reading the upstream here; the

@@ -411,7 +411,13 @@ export function installV1ResponseFramer(res: http.ServerResponse): void {
         }
         buf = normalizeSseLineEndings(buf + decodeChunk(chunk));
         const s = flushFrames();
-        if (s.length > 0) return origWrite(s, cb);
+        const anyRes = res as unknown as { __biliKeepaliveBoundary?: boolean };
+        if (s.length > 0) {
+            const ok = origWrite(s, cb);
+            if (anyRes.__biliKeepaliveBoundary !== undefined) anyRes.__biliKeepaliveBoundary = buf.length === 0;
+            return ok;
+        }
+        if (anyRes.__biliKeepaliveBoundary !== undefined) anyRes.__biliKeepaliveBoundary = buf.length === 0;
         if (cb) setImmediate(cb);
         return true;
     }) as typeof res.write;
@@ -1916,7 +1922,7 @@ async function forwardCaptured(
         prepared?.stream === true &&
         (upstream.headers.get("content-type") ?? "").includes("text/event-stream")
     ) {
-        beginStreamKeepalive(res, prepared.session.id, log);
+        beginStreamKeepalive(res, prepared.session.id, log, prepared.protocol);
     }
     // #1536: origin of the URL fetched for THIS request — cache-invalidation
     // attribution identity shared by the plugin pipes below and the compress

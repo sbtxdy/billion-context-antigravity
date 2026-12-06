@@ -2838,10 +2838,26 @@ function localRefusalCovers(metadata: Record<string, unknown>, origin: string | 
  *  compression. Returns a stop() ending the keep-alive, or undefined when
  *  nothing could be committed (headers already sent / socket gone — the
  *  existing res "close" abort then handles cancellation). */
-function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (level: string, msg: string) => void): (() => void) | undefined {
+/** #8300 / #8286: the SSE frame the #568 / #1647 holds write. An SSE comment
+ *  is the spec-level no-op every other wire accepts, but the Google wire has
+ *  no comment concept: Antigravity CLI's Gemini parser fails the turn on one
+ *  ("invalid stream chunk: : bili-keepalive"), and Google's own SDK pings are
+ *  empty payloads, not comments. An empty Gemini chunk is inert for a native
+ *  parser and still resets the client's inactivity timer, so the holds keep
+ *  working there instead of being dropped. When preflight holds a v1internal
+ *  stream before installV1ResponseFramer is attached, emit the enveloped empty
+ *  frame (`{"response":{}}`). */
+function keepaliveFrame(protocol: WireProtocol, name: string, v1Wrapped = false): string {
+    if (protocol === "google") {
+        return v1Wrapped ? "data: {\"response\":{}}\n\n" : "data: {}\n\n";
+    }
+    return `: bili-${name}\n\n`;
+}
+
+function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (level: string, msg: string) => void, v1Meta?: Record<string, unknown>): (() => void) | undefined {
     if (res.headersSent || res.destroyed || res.writableEnded) return undefined;
     const sid = prepared.session.id;
-    const keepAlive = prepared.stream ? ": bili-preflight\n\n" : " ";
+    const keepAlive = prepared.stream ? keepaliveFrame(prepared.protocol, "preflight", v1Meta !== undefined) : " ";
     try {
         if (prepared.stream) {
             res.writeHead(200, {
@@ -2889,7 +2905,7 @@ function streamKeepaliveMs(): number {
     return knobStreamKeepAliveMs();
 }
 
-export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void): void {
+export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void, protocol: WireProtocol = "anthropic"): void {
     const idleMs = streamKeepaliveMs();
     if (idleMs <= 0 || res.destroyed || res.writableEnded) return;
     const sock = res.socket;
@@ -2952,7 +2968,7 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             // skips — effective cadence ≈ 2×interval. Harmless vs the 300s
             // budget; noted here so the 2× isn't mistaken for a bug.)
             if (anyRes.__biliKeepaliveBoundary === false) return;
-            res.write(": bili-keepalive\n\n");
+            res.write(keepaliveFrame(protocol, "keepalive"));
             if (!warned) {
                 warned = true;
                 log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);
@@ -3756,7 +3772,7 @@ export async function preflightCompressIfNeeded(
     const started = Date.now();
     let stopHold: (() => void) | undefined;
     const holdTimer = setTimeout(() => {
-        stopHold = beginPreflightHold(res, prepared, log);
+        stopHold = beginPreflightHold(res, prepared, log, v1Meta);
     }, preflightHoldGraceMs());
     holdTimer.unref();
     // #2133: compress.streamSummary (same three-level cascade as this request's
