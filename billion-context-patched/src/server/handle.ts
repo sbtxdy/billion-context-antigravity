@@ -10,7 +10,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveContextLimit, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { contextFromRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { clientFamilyOf, recordClientUa } from "../client-ua-registry.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
@@ -1207,9 +1207,13 @@ async function handleRequest(
             // reply. Fall back to the model's declared max output — per-route
             // config first (operator-declared, outranks auto-fetched data, same
             // order as the window resolution #344), then the models.dev registry
-            // ceiling (cache-only + bundled-snapshot floor, never fetches — the
-            // source preflight's summary cap uses, #853) — through the SAME capped
-            // reservation below. Unknown model → 0 → today's behavior.
+            // ceiling — through the SAME capped reservation below. Unknown model
+            // → 0 → today's behavior.
+            // The registry tier reads the BUILD-TIME FLOOR, not the mutable
+            // runtime cache (#8093): loadRegistry() upgrades that cache
+            // asynchronously, so a cross-provider scan that later picks up a
+            // larger ceiling (e.g. ≥ window) would hit reserveOutputHeadroom's
+            // degenerate cliff and flip headroom reservation off mid-session.
             // Output headroom fallback: launcher > configured > registry
             if (!(maxOutput > 0)) {
                 // Launcher env channel (#971): the client's OWN config declares
@@ -1235,7 +1239,7 @@ async function handleRequest(
                     let host: string | undefined;
                     try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }
                     const cfgOut = resolveConfiguredOutputLimit(opts.routes, providerDestUrl, fbModel);
-                    const regOut = peekRegistryOutputLimit(fbModel, host);
+                    const regOut = bundledSnapshotOutputLimit(fbModel, host);
                     const budget = cfgOut !== undefined ? cfgOut : regOut;
                     if (typeof budget === "number" && budget > 0) {
                         maxOutput = budget;
@@ -1294,7 +1298,14 @@ async function handleRequest(
                 if (provenWindow < reserved) reserved = provenWindow;
             }
             if (reserved !== reqConfig.modelContextLimit) {
-                reqConfig = { ...reqConfig, modelContextLimit: reserved };
+                // #8153: the nudge percentage bands (usage / pressure /
+                // escalation) judge against the UNRESERVED window — a 48K
+                // output reservation must not pull the 70%/75% lines down by
+                // the same amount. The kernel keeps the reserved window for its
+                // absolute token budgets (truncate thresholds); bandBaseLimit
+                // is band-only. Absent bandBaseLimit = legacy (bands judge
+                // modelContextLimit), so non-reserved paths are byte-identical.
+                reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
                 // #2096: the [window] line above already went out with the
                 // pre-reservation base — surface the value nudge/preflight
                 // actually judge against, once per model|value. The clamp's
@@ -1303,7 +1314,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
                 }
             }
         }
@@ -1516,7 +1527,10 @@ async function handleRequest(
                 // "target 1048576" coexist in the same second). Downward only
                 // — a stated ceiling above the declaration never loosens it.
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
-                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
+                    // #8153: the band base moves with the wall — the %-bands
+                    // (nudge, host ESC, PRESSURE NOTE) must judge the same
+                    // one-wall-per-request window the preflight folds on.
+                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
                 const initialAttempt = respondFailFast;
                 prepared = await runPrepare(!initialAttempt);

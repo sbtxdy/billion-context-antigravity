@@ -208,7 +208,7 @@ const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
 // design (config-surface discipline, same as COMPRESS_LOOP_THRESHOLD above).
 const COMPRESS_LOOP_DISCHARGE_MIN_TOKENS = 500;
 
-type CompressLoopStreak = { n: number; lastAt: number; cause?: string };
+type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
 
 function readCompressLoopStreak(session: Session): CompressLoopStreak | undefined {
     const v = session.metadata[COMPRESS_LOOP_KEY];
@@ -219,6 +219,7 @@ function readCompressLoopStreak(session: Session): CompressLoopStreak | undefine
         n: Math.max(0, Math.floor(o["n"] as number)),
         lastAt: o["lastAt"] as number,
         ...(typeof o["cause"] === "string" && (o["cause"] as string).length > 0 ? { cause: o["cause"] as string } : {}),
+        ...(o["rescued"] === true ? { rescued: true } : {}),
     };
 }
 
@@ -267,6 +268,65 @@ function armedRefusalReceipt(n: number, decayMinutes: number): string {
     return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures) — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown, using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
 }
 
+// #8193: short refusal for GATE-REJECTED receipts (the ranges parsed, the
+// kernel gate refused them) once the breaker has climbed past its arm moment
+// (n > threshold). Same invariants: the arm-moment receipt (n == threshold)
+// keeps its verbatim paragraph (#4812), and substrate-destruction failures are
+// NEVER collapsed (#2432: the acp_status recovery step must stay visible).
+// Self-contained and carries no refs (no echo channel, #2146).
+function armedGateRefusalReceipt(n: number, decayMinutes: number): string {
+    return `[Compression refused: the compress circuit breaker is still armed (${n} consecutive failures) and this range folded nothing — while it stays armed, ranges like it keep failing identically and their diagnostics are withheld. Do not re-issue any previously refused range. If an emergency nudge has named a larger compressible range, fold that one instead: one substantial fold clears the breaker (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call disarm it. Otherwise continue your task without compressing.]`;
+}
+
+// #8193/#8205: each armed streak carries a one-shot rescue permission so ONE
+// kernel-named or host-armed emergency nudge may punch through the armed gate
+// and name foldable mass. Consumed when the nudge text reaches the wire;
+// dies with the streak (substantial success / 10 min quiet / cause flip).
+const BREAKER_RESCUE_SUFFIX = ` [BREAKER RESCUE: the compress circuit breaker is still armed from earlier failures. This nudge overrides its STOP order for ONE call: compress one of the ranges it names. One substantial fold clears the breaker (a trivial one that saves almost nothing does not count); if that call fails, stop compressing and continue your task.]`;
+
+/** #8193: the one-shot rescue permission — armed AND not yet rescued this
+ *  streak. */
+export function breakerRescueAvailable(session: Session): boolean {
+    return compressBreakerDetail(session) !== undefined && readCompressLoopStreak(session)?.rescued !== true;
+}
+
+/** #8193: consume the one-shot rescue permission on the live armed streak.
+ *  No-op when the breaker is not armed (or already consumed). */
+export function markBreakerRescued(session: Session): void {
+    const s = readCompressLoopStreak(session);
+    if (!s || s.n < COMPRESS_LOOP_THRESHOLD || Date.now() - s.lastAt > COMPRESS_LOOP_DECAY_MS || s.rescued) return;
+    writeCompressLoopStreak(session, { ...s, rescued: true });
+}
+
+/** Roll back a one-shot rescue consumption when an armed turn never dispatched
+ *  or failed before reaching upstream. */
+export function rollbackBreakerRescued(session: Session): boolean {
+    const s = readCompressLoopStreak(session);
+    if (!s || s.rescued !== true) return false;
+    const { rescued: _drop, ...rest } = s;
+    writeCompressLoopStreak(session, rest);
+    return true;
+}
+
+/** #8205: one-shot rescue grant — armed AND unspent AND the nudge channel
+ *  actually has a decision to inject (`modelWantsIt`, either a kernel-driven
+ *  `shouldInject` pick or a host emergency arm). Refuses when the streak's
+ *  cause is `substrate-destruction` (#2432). */
+export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
+    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
+    return modelWantsIt && breakerRescueAvailable(session);
+}
+
+/** #8193/#8205: append the rescue framing to a nudge the breakerRescue
+ *  permission let through and consume the permission. No-op — text
+ *  untouched — when disarmed or when the one-shot permission is already
+ *  spent. */
+export function withBreakerRescueSuffix(session: Session, wireText: string): string {
+    if (!breakerRescueAvailable(session)) return wireText;
+    markBreakerRescued(session);
+    return `${wireText}${BREAKER_RESCUE_SUFFIX}`;
+}
+
 // #5986 review fix: the observed failure mode after a compress rejection is the
 // model getting entangled in compression bookkeeping and then stopping out —
 // every parse-failure receipt ends with this explicit return-to-task instruction
@@ -299,7 +359,7 @@ function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: stri
     // from kernel error text would misattribute a gate refusal to content.
     const freshCause = forcedCause ?? (errs !== undefined ? compressFailureCause(errs, ctx.session) : "");
     const cause = freshCause !== "" ? freshCause : streak?.cause;
-    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}) });
+    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}), ...(streak?.rescued ? { rescued: true } : {}) });
     if (n < COMPRESS_LOOP_THRESHOLD) return "";
     const label = specLabel || "unparseable call";
     if (n === COMPRESS_LOOP_THRESHOLD) {
@@ -1882,6 +1942,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // above keeps the full kernel text for operators.
             const receiptErrs = loopGuard === "" ? errs : scrubKernelRetryGuidance(errs);
             const cause = compressFailureCause(errs, ctx.session);
+            // #8193: past the arm moment, a gate-rejected range re-broadcasts
+            // its full diagnostics on every sliding retry — collapse to the
+            // short refusal while keeping the full kernel text in ctx.log above.
+            // Substrate-destruction stays on the full receipt (#2432), and the
+            // arm moment (n == threshold) keeps its verbatim paragraph (#4812).
+            const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
+            if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD && !armedDetail.cause?.startsWith("substrate-destruction")) {
+                ctx.log(`[acp-proxy: gate-rejected receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, ${gateReason})]`);
+                return compressResult(armedGateRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, gateReason);
+            }
             let receipt = `[Compression FAILED: ${receiptErrs}${cause ? ` [cause: ${cause}]` : ""}${revNote}${hints}${dropped ? " " + dropped : ""}${applyErrorNote(r)}]`;
             // #2146: when every requested ref is provably stale-generation, the
             // kernel's per-range error text hands those exact phantom numbers

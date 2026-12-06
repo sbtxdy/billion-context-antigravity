@@ -296,6 +296,13 @@ export interface NudgeGateInputs {
     readonly suppressionBypassed: boolean;
     /** compressBreakerArmed(session). */
     readonly breakerArmed: boolean;
+    /** #8193/#8205: one-shot rescue permission — an armed breaker may still
+     * inject ONE nudge when the nudge channel has something to say: a
+     * kernel-driven decision (modelWantsIt via shouldInject — the
+     * escalation-band / OVER-LIMIT max-pending picks) or a host emergency
+     * arm, AND the one-shot permission is unspent (breakerRescueGrant).
+     * Absent / false keeps the pre-#8193 behavior: never inject while armed. */
+    readonly breakerRescue?: boolean;
     /** autoFoldEngaged(loopConfig, session). */
     readonly autoFoldEngaged: boolean;
     /** growthFoldingArmed(loopConfig, healthWindow?) — precomputed with the
@@ -307,8 +314,11 @@ export interface NudgeGateInputs {
 }
 
 export function nudgeOn(i: NudgeGateInputs): boolean {
+    // #8193/#8205: the armed breaker seals normal turns via breakerArmed,
+    // while admitting a one-shot rescue (breakerRescue) for kernel-driven
+    // decisions or host emergency arms so a session never bleeds to overflow.
     return i.injectNudge && i.hasNudgePlan && i.compressSurfaceOn && !i.compactionTrigger
-        && i.suppressionBypassed && !i.breakerArmed
+        && i.suppressionBypassed && (!i.breakerArmed || i.breakerRescue === true)
         && !(i.autoFoldEngaged && i.growthFoldingArmed)
         && i.modelWantsIt;
 }

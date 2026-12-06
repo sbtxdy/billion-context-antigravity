@@ -14,7 +14,7 @@ import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
-import { compressBreakerArmed } from "../stream.js";
+import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -209,6 +209,7 @@ export async function prepareGoogle(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     let sysPromptRollback: SysPromptRollback | undefined;
     let pressureNudgeGateRollback: Prepared["pressureNudgeGateRollback"];
+    let breakerRescueRollback = false;
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -626,8 +627,6 @@ export async function prepareGoogle(
                 turn.nudge.contextUsage >= loopConfig.nudge.emergencyThresholdPct
             );
         const suppressionBypassed = !nudgeSuppressed(session) || isEmergencyPressureNudge;
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && suppressionBypassed && !compressBreakerArmed(session);
-        const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
         const canDeferForSysPrompt = sysPromptDeferEligible && !isTrueEmergencyNudge;
         const isKernelPressureNudge =
             !!turn.nudge &&
@@ -679,6 +678,15 @@ export async function prepareGoogle(
                 emergencyGrowthStep,
                 loopConfig.nudge.maxContextLimitPct,
             );
+        const breakerArmed = compressBreakerArmed(session);
+        const wouldWantNudge = turn.nudge !== undefined && (turn.nudge.shouldInject || wouldArmEmergency);
+        const nudgeEligible =
+            opts.compress.injectNudge &&
+            !!turn.nudge &&
+            laneDecisions.compressSurfaceOn &&
+            suppressionBypassed &&
+            (!breakerArmed || breakerRescueGrant(session, wouldWantNudge));
+        const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
         const heldByLatchCap =
             nudgeEligible &&
             nudgeLatchFull &&
@@ -715,16 +723,26 @@ export async function prepareGoogle(
                 deferredThisTurn: deferredForSysPromptChange,
             };
         }
-        const willInjectNudge = !nudgeHeldAfterReject && !deferredForSysPromptChange && !heldByLatchCap && !heldByPressureCooldown && nudgeOn({
+        // #8193/#8205: hoist the emergency-bar check (only when no local hold/
+        // defer blocks delivery so deferred/cooldown turns never mutate
+        // emergencyNudgeGate) so breakerRescue and modelWantsIt share ONE call
+        // to emergencyNudgeArmed(...).
+        const localNudgeHold = nudgeHeldAfterReject || deferredForSysPromptChange || heldByLatchCap || heldByPressureCooldown;
+        const nudgeEmergency = localNudgeHold || turn.nudge === undefined || turn.nudge.shouldInject
+            ? false
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, effectiveTokenCount, emergencyGrowthStep, loopConfig.nudge.maxContextLimitPct);
+        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
+        const willInjectNudge = !localNudgeHold && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
             suppressionBypassed,
-            breakerArmed: compressBreakerArmed(session),
+            breakerArmed,
+            breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: false,
             growthFoldingArmed: false,
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, effectiveTokenCount, emergencyGrowthStep, loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt,
         });
         const caLine = recordNudgeObservation(sessionId, turn, effectiveTokenCount, config.modelContextLimit, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -1185,13 +1203,19 @@ export async function prepareGoogle(
                 const rendered = renderNudgeText(turn.nudge, prompts, effectiveNudgeSections, "google");
                 if (rendered.text) {
                     const useCompactIntegrityAnchor = laneDecisions.compressSurfaceOn && acpStandingPushed;
-                    deliverNudgeText(
+                    const rescueWasAvailable = breakerRescueAvailable(session);
+                    const framedNudge = withBreakerRescueSuffix(
+                        session,
                         withMarkerIntegrityNote(
                             withFirstSightDrain(rendered.text, turn.nudge.reason, false),
                             visibilityMarkers,
                             useCompactIntegrityAnchor,
                         ),
                     );
+                    if (rescueWasAvailable && !breakerRescueAvailable(session)) {
+                        breakerRescueRollback = true;
+                    }
+                    deliverNudgeText(framedNudge);
                 } else {
                     nudgeOutcome = "skipped";
                 }
@@ -1262,7 +1286,7 @@ export async function prepareGoogle(
     // this revision; re-arm the debounce only if the session mutated since
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

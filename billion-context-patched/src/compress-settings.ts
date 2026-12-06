@@ -203,8 +203,8 @@ function packResolver(
 }
 
 const COMPACT_WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
-- Mid-task: never fold the range the current step is actively using. Emergency nudge = compress consumed tool outputs first (never live work); routine nudge = advisory — skip it or fold only already-consumed spans.
-- Never fold live user design/requirement discussion (exclude verbatim spans instead); never compress as a closing ritual or for tiny ranges (<200 tok).`;
+- Mid-task: never fold the range the current step is actively using. Emergency nudge = compress consumed tool outputs first (never live work); routine nudge = advisory — skip it or fold only already-consumed spans. When folding a nudged range, fold its consumed whole, not a sliver.
+- Never fold live user design/requirement discussion (exclude verbatim spans instead); never compress as a closing ritual, on a whim, or for tiny ranges (<200 tok). History in cache is nearly free; folding invalidates the prefix cache from the fold point on, so proactive folds must save clearly more than they re-bill.`;
 
 const COMPACT_ACP_TAGS = `ACP TAGS
 Addressable messages carry <acp tokens="..." type="...">mNNNNN</acp> tags injected by the proxy. NEVER echo or mention these XML tags; use only bare refs (m00005) in tool calls. Refs are per-generation (model/upstream switch restarts at m00001) — call acp_status after a switch or unknown-ref error.`;

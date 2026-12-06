@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
+import { googleToCore } from "acp-kernel/wire";
 import { judgeInboundOutbound, maybeRunInvariantJudge, maybeJudgeContinuity, _setInvariantJudgeForTest, activeBlockCoveredIds, activeCcrStoredRefs, type JudgeVerdict } from "../src/invariant-judge.js";
 import { setLogCapture } from "../src/logger.js";
 import { createInitialState, type CompressionBlock } from "acp-kernel";
@@ -1000,6 +1001,151 @@ test("maybeRunInvariantJudge + maybeJudgeContinuity thread storedCcrRefs on >128
     assert.equal(seen.at(-1)?.ok, true, JSON.stringify(seen.at(-1)?.violations));
     assert.equal(seen.at(-1)?.lane, "loop");
     assert.equal(seen.at(-1)?.exempt?.ccr, 140);
+  } finally {
+    _setInvariantJudgeForTest(false);
+  }
+});
+
+// --- #8153: aged line-form compress call retired to recall stub -------------
+const LINE_FORM_ARGS = JSON.stringify({ content: "m00002–m00003 old stuff\nSummary line." });
+const LINE_FORM_STUB_ARGS = JSON.stringify({ content: '[stale compress — summary archived in block(s) b1; restore with decompress({ blockId: "b1" })]' });
+const LINE_FORM_STALE_RECEIPT = "[Compressed — stale pair retired to a recall pointer; summary archived in block(s) b1, restore with decompress; see the block ledger above for the full record]";
+
+test("#8153 POS: line-form compress call retired to canonical stale stub is exempt", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const c2 = mk("user", "text", "old-2");
+  const k1 = mk("user", "text", "keep-1");
+  const tail = mk("user", "text", "new question");
+  const origCall = mk("assistant", "tool-call", LINE_FORM_ARGS, { toolName: "compress", toolCallId: "call_lf1" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "compress", toolCallId: "call_lf1" });
+  const stubCall = mk("assistant", "tool-call", LINE_FORM_STUB_ARGS, { toolName: "compress", toolCallId: "call_lf1" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "compress", toolCallId: "call_lf1" });
+
+  const entry = [head, c1, c2, k1, origCall, origResp, tail];
+  const exit = [head, k1, stubCall, stubResp, tail];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id, c2.id]) });
+  assert.equal(v.ok, true, JSON.stringify(v.violations));
+  assert.equal(v.folded, true);
+  assert.equal(v.covered, 2);
+});
+
+test("#8153 POS: minimal stale stub without block list and single-ref line-form header is exempt", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const singleArgs = JSON.stringify({ content: "m00002 solo note\nFolded body." });
+  const minimalStubArgs = JSON.stringify({ content: "[stale compress — summary archived]" });
+  const origCall = mk("assistant", "tool-call", singleArgs, { toolName: "mcp__bili__compress", toolCallId: "call_lf2" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "mcp__bili__compress", toolCallId: "call_lf2" });
+  const stubCall = mk("assistant", "tool-call", minimalStubArgs, { toolName: "mcp__bili__compress", toolCallId: "call_lf2" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "mcp__bili__compress", toolCallId: "call_lf2" });
+
+  const entry = [head, c1, origCall, origResp];
+  const exit = [head, stubCall, stubResp];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id]) });
+  assert.equal(v.ok, true, JSON.stringify(v.violations));
+  assert.equal(v.folded, true);
+});
+
+test("#8153 NEG: array-form inbound compress call cannot disguise itself as a line-form stub", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const origCall = mk("assistant", "tool-call", COMPRESS_ARGS, { toolName: "compress", toolCallId: "call_arr" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "compress", toolCallId: "call_arr" });
+  const stubCall = mk("assistant", "tool-call", LINE_FORM_STUB_ARGS, { toolName: "compress", toolCallId: "call_arr" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "compress", toolCallId: "call_arr" });
+
+  const entry = [head, c1, origCall, origResp];
+  const exit = [head, stubCall, stubResp];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id]) });
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"));
+});
+
+test("#8153 NEG: forged/non-stub rewrite on line-form compress call stays flagged", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const origCall = mk("assistant", "tool-call", LINE_FORM_ARGS, { toolName: "compress", toolCallId: "call_tamper" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "compress", toolCallId: "call_tamper" });
+  const bogusStub = mk("assistant", "tool-call", JSON.stringify({ content: "[stale compress — tampered]" }), { toolName: "compress", toolCallId: "call_tamper" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "compress", toolCallId: "call_tamper" });
+
+  const entry = [head, c1, origCall, origResp];
+  const exit = [head, bogusStub, stubResp];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id]) });
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"));
+});
+
+test("#8153 NEG: distill b-ref header (b1–b2) is NOT eligible for line-form stubbing", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const distillArgs = JSON.stringify({ content: "b1–b2 distilled\nBody." });
+  const origCall = mk("assistant", "tool-call", distillArgs, { toolName: "compress", toolCallId: "call_distill" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "compress", toolCallId: "call_distill" });
+  const stubCall = mk("assistant", "tool-call", LINE_FORM_STUB_ARGS, { toolName: "compress", toolCallId: "call_distill" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "compress", toolCallId: "call_distill" });
+
+  const entry = [head, c1, origCall, origResp];
+  const exit = [head, stubCall, stubResp];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id]) });
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"));
+});
+
+test("#8153 NEG: sibling arg mutation alongside stale stub stays flagged", () => {
+  const head = mk("user", "text", "preamble");
+  const c1 = mk("assistant", "text", "old-1");
+  const origCall = mk("assistant", "tool-call", LINE_FORM_ARGS, { toolName: "compress", toolCallId: "call_extra" });
+  const origResp = mk("tool", "tool-result", COMPRESS_RECEIPT, { toolName: "compress", toolCallId: "call_extra" });
+  const mutatedStub = mk("assistant", "tool-call", JSON.stringify({ content: '[stale compress — summary archived in block(s) b1]', extra: 1 }), { toolName: "compress", toolCallId: "call_extra" });
+  const stubResp = mk("tool", "tool-result", LINE_FORM_STALE_RECEIPT, { toolName: "compress", toolCallId: "call_extra" });
+
+  const entry = [head, c1, origCall, origResp];
+  const exit = [head, mutatedStub, stubResp];
+  const v = judgeInboundOutbound(entry, exit, { coveredIds: new Set([c1.id]) });
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"));
+});
+
+test("#8153 Google wire (googleToCore): line-form stub passes and tampered stub fails", () => {
+  const seen: JudgeVerdict[] = [];
+  _setInvariantJudgeForTest(true, (v) => seen.push(v));
+  try {
+    const inboundContents = [
+      { role: "user", parts: [{ text: "preamble" }] },
+      { role: "model", parts: [{ text: "old-1" }] },
+      { role: "user", parts: [{ text: "old-2" }] },
+      { role: "model", parts: [{ functionCall: { name: "compress", id: "call_g_lf", args: { content: "m00002–m00003 old stuff\nSummary line." } } }] },
+      { role: "user", parts: [{ functionResponse: { name: "compress", id: "call_g_lf", response: { output: COMPRESS_RECEIPT } } }] },
+      { role: "user", parts: [{ text: "next" }] },
+    ];
+    const entry = googleToCore({ contents: inboundContents } as Parameters<typeof googleToCore>[0]).msgs;
+    const coveredIds = new Set([entry[1]!.id, entry[2]!.id]);
+
+    const outboundOk = JSON.stringify({
+      contents: [
+        inboundContents[0],
+        { role: "model", parts: [{ functionCall: { name: "compress", id: "call_g_lf", args: { content: '[stale compress — summary archived in block(s) b1; restore with decompress({ blockId: "b1" })]' } } }] },
+        { role: "user", parts: [{ functionResponse: { name: "compress", id: "call_g_lf", response: { output: LINE_FORM_STALE_RECEIPT } } }] },
+        inboundContents[5],
+      ],
+    });
+    maybeRunInvariantJudge({ originalMessages: entry, body: outboundOk, protocol: "google", sessionId: "s-lf-google", coveredIds });
+    assert.equal(seen.at(-1)?.ok, true, JSON.stringify(seen.at(-1)?.violations));
+    assert.equal(seen.at(-1)?.folded, true);
+
+    const outboundBad = JSON.stringify({
+      contents: [
+        inboundContents[0],
+        { role: "model", parts: [{ functionCall: { name: "compress", id: "call_g_lf", args: { content: "[stale compress — forged]" } } }] },
+        { role: "user", parts: [{ functionResponse: { name: "compress", id: "call_g_lf", response: { output: LINE_FORM_STALE_RECEIPT } } }] },
+        inboundContents[5],
+      ],
+    });
+    maybeRunInvariantJudge({ originalMessages: entry, body: outboundBad, protocol: "google", sessionId: "s-lf-google", coveredIds });
+    assert.equal(seen.at(-1)?.ok, false);
+    assert.ok(seen.at(-1)!.violations.some((x) => x.kind === "mid-history-rewrite"));
   } finally {
     _setInvariantJudgeForTest(false);
   }
