@@ -218,13 +218,18 @@ test("invariant: every emitted batch alone clears minChars", () => {
   // tokenizer where tokens ≈ chars.
   const cjk = (n: number): CompressibleRange =>
     makeRange({ tokens: n, chars: n, count: Math.max(1, Math.round(n / 50)) });
-  for (const [ranges, minChars] of [
-    [[cjk(600), cjk(700), cjk(50)], 5000],
-    [[cjk(3000), cjk(3000)], 5000],
-    [[cjk(6000), cjk(2000), cjk(2000)], 5000],
-    [[cjk(100), cjk(100)], 5000],
-  ] as Array<[CompressibleRange[], number]>) {
+  for (const [ranges, minChars, expectNonEmpty] of [
+    [[cjk(600), cjk(700), cjk(50)], 5000, false],
+    [[cjk(3000), cjk(3000)], 5000, true],
+    [[cjk(6000), cjk(2000), cjk(2000)], 5000, true],
+    [[cjk(100), cjk(100)], 5000, false],
+  ] as Array<[CompressibleRange[], number, boolean]>) {
     const out = mergeRangesToThreshold(ranges, minChars);
+    if (expectNonEmpty) {
+      assert.ok(out.length > 0, `expected non-empty batches for total >= ${minChars}`);
+    } else {
+      assert.equal(out.length, 0, `expected empty batches for total < ${minChars}`);
+    }
     for (const r of out) {
       assert.ok(
         r.chars >= minChars,

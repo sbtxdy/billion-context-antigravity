@@ -160,7 +160,7 @@ test("graceful shutdown keeps signal handlers until the process exits", async ()
         sendSignal("SIGTERM");
         await new Promise((resolve) => setImmediate(resolve));
         assertSameListeners(serving);
-        assert.ok(exits.length <= 1);
+        assert.equal(exits.length, 1, "shutdown chain must invoke process.exit exactly once");
     } finally {
         restoreListeners(before);
         // This is the file's LAST test: if the shutdown chain has not reached

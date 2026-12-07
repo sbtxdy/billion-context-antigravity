@@ -48,6 +48,7 @@ test("fingerprint ids survive client reordering (reordering keeps ids bound to c
     );
     const idsA = new Map(anthropicToCore(bodyA).msgs.map((m) => [m.text, m.id]));
     const msgsB = anthropicToCore(bodyB).msgs;
+    assert.equal(msgsB.length, 3, "reordered subset must yield 3 messages");
     for (const m of msgsB) {
         assert.equal(m.id, idsA.get(m.text), `id for "${m.text}" follows the content, not the position`);
     }

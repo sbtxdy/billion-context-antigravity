@@ -194,9 +194,15 @@ test("#3823 wiring: an unopenable index.db REFUSES TO START with the platform-ap
 // 0444 regular file (root bypasses permission bits, so skip under root;
 // chmod is inert on win32, so skip there — the win32 branch of the hint is
 // unit-pinned above with a platform stub instead).
-test("#4614 wiring: an unwritable existing index.db REFUSES TO START carrying the readonly signature (2026-10-30)", () => {
-    if (process.platform === "win32") return;
-    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+test("#4614 wiring: an unwritable existing index.db REFUSES TO START carrying the readonly signature (2026-10-30)", (t) => {
+    if (process.platform === "win32") {
+        t.skip("POSIX 0444 chmod semantics are inert on win32");
+        return;
+    }
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+        t.skip("root bypasses 0444 permission bits");
+        return;
+    }
     const base = mkdtempSync(path.join(tmpdir(), "readonly-hint-"));
     const sessions = path.join(base, "sessions");
     mkdirSync(sessions, { recursive: true });

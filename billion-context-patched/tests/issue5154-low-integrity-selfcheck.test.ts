@@ -82,15 +82,17 @@ test("#5154 hints: unrelated errno codes stay silent", () => {
     assert.equal(startupFailureHints("not an error"), undefined);
 });
 
-test("#5154 self-check: non-Windows is a no-op — no spawn, no log, no throw", async () => {
+test("#5154 self-check: non-Windows is a no-op — no spawn, no log, no throw", async (t) => {
+    if (process.platform === "win32") {
+        t.skip("non-win32 no-op test skipped on win32");
+        return;
+    }
     const captured: Array<{ level: string; msg: string }> = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
     try {
         warnIfLowIntegrityRuntime(); // returns synchronously on non-win32
         await new Promise((r) => setTimeout(r, 50)); // nothing async may appear either
-        if (process.platform !== "win32") {
-            assert.equal(captured.length, 0, "self-check must stay silent off win32");
-        }
+        assert.equal(captured.length, 0, "self-check must stay silent off win32");
     } finally {
         setLogCapture(null);
     }

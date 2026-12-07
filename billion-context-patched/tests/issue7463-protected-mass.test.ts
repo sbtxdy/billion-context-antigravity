@@ -137,6 +137,7 @@ test("#7463 P1b: hard-protected messages never leak into the uncovered runs (no 
     const ctx = withRefs(makeCtx(buildSession(12, 8000, "bash"), { preserveRecentMessages: 3, preserveRecentTokens: 100 }));
     block(ctx, 20);
     const audit = auditOf(ctx);
+    assert.ok(audit.runs.length > 0, "expected uncovered runs around the blocked message");
     const num = 21; // index 20 -> m00021
     for (const r of audit.runs) {
         const a = Number(r.startRef.replace(/\D/g, ""));
