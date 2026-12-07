@@ -146,7 +146,7 @@ test("#4793: LIVE sibling holds the target bytes → retired before the adopting
 
         const store = fx.openStore();
         const ok = store.ingestSession(fullInput(fx.sessionId, G2));
-        assert.ok(ok === true || ok === undefined, `ingest must not fail on the collision class, got ${String(ok)}`);
+        assert.equal(ok, true, `ingest must succeed on collision class, got ${String(ok)}`);
 
         const rows = store.getMessages(fx.sessionId);
         assert.equal(rows.length, 1, "exactly one live row survives");
@@ -156,9 +156,10 @@ test("#4793: LIVE sibling holds the target bytes → retired before the adopting
         // identity sibling before the repairs loop ran; either way it must
         // not remain LIVE under the same msg_id + target hash.
         const all = store.getMessages(fx.sessionId, { includeRetired: true });
+        assert.equal(all.filter((r) => r.seq !== 0 && r.retiredAt === null).length, 0, "no live sibling duplicate survives");
         const sib = all.find((r) => r.seq === 1);
-        assert.equal(sib?.contentHash, undefined, "byte-identical live sibling is gone");
         if (sib !== undefined) {
+            assert.equal(sib.contentHash, H2);
             assert.ok(sib.retiredAt !== null, "a surviving duplicate carries a retire tombstone");
         }
     } finally {
@@ -177,7 +178,7 @@ test("#4793: RETIRED duplicate holds the target bytes → constraint still spans
 
         const store = fx.openStore();
         const ok = store.ingestSession(fullInput(fx.sessionId, G2));
-        assert.ok(ok === true || ok === undefined, `ingest must not fail on the collision class, got ${String(ok)}`);
+        assert.equal(ok, true, `ingest must succeed on collision class, got ${String(ok)}`);
 
         const rows = store.getMessages(fx.sessionId, { includeRetired: true });
         assert.equal(rows.length, 1, "the retired byte-identical duplicate is dropped");

@@ -707,8 +707,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 const { status, headers, body } = buildProxyFailureResponse(msg, err);
                 res.writeHead(status, headers);
                 res.end(body);
-            } else {
-                res.end();
+            } else if (!res.writableEnded && !res.destroyed) {
+                if (typeof res.destroy === "function") {
+                    res.destroy(err instanceof Error ? err : new Error(msg));
+                } else {
+                    res.end();
+                }
             }
         }
     };
@@ -3769,14 +3773,21 @@ export async function preflightCompressIfNeeded(
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
     const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const prevAbort = requestAborts.get(res);
     const clientAbort = new AbortController();
+    const onPrevAbort = () => clientAbort.abort();
+    if (prevAbort) {
+        if (prevAbort.signal.aborted) clientAbort.abort();
+        else prevAbort.signal.addEventListener("abort", onPrevAbort, { once: true });
+    }
     registerRequestAbort(res, clientAbort);
-    res.on("close", () => {
+    const onClose = () => {
         if (!res.writableEnded) {
             clientAbort.abort();
             noteClientAbort(session);
         }
-    });
+    };
+    res.on("close", onClose);
     const started = Date.now();
     let stopHold: (() => void) | undefined;
     const holdTimer = setTimeout(() => {
@@ -3889,6 +3900,12 @@ export async function preflightCompressIfNeeded(
         }
         clearTimeout(holdTimer);
         stopHold?.();
+        prevAbort?.signal.removeEventListener("abort", onPrevAbort);
+        res.off("close", onClose);
+        if (prevAbort) {
+            if (clientAbort.signal.aborted && !prevAbort.signal.aborted) prevAbort.abort();
+            requestAborts.set(res, prevAbort);
+        }
     }
     // #726: a preflight that did not end in failure clears any dead-end marker
     // — the state changed (conversation shrank, upstream recovered).

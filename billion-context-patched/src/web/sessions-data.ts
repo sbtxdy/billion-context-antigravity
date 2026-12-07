@@ -651,6 +651,19 @@ export function _resetDiskCacheForTest(): void {
     detailInFlight.clear();
 }
 
+export function invalidateSessionWebCache(sessionId?: string): void {
+    if (sessionId !== undefined) {
+        contentCache.delete(sessionId);
+        byId?.delete(sessionId);
+        resolvedPristine = false;
+        return;
+    }
+    contentCache.clear();
+    byId = null;
+    byFile = null;
+    resolvedPristine = false;
+}
+
 export function _diskScanStatsForTest(): { files: number; decodedTotal: number; detailDecodes: number } {
     let files = 0;
     if (byFile) for (const e of byFile.values()) if (e.summary) files += 1;

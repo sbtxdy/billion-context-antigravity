@@ -1540,7 +1540,7 @@ export function parseNamedProviderRecipe(value: unknown): NamedProviderRecipe {
 
 /** True when the entry carries recipe fields (used to re-scope the inert
  *  warning: on a recipe entry `models` is a registry, not routing). */
-function isNamedProviderRecipeShape(value: unknown): boolean {
+export function isNamedProviderRecipeShape(value: unknown): boolean {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const obj = value as Record<string, unknown>;
     return obj.baseUrl !== undefined || obj.api !== undefined;

@@ -34,13 +34,13 @@ import { diagnoseSuccessWithoutUsage, markDirty, nextSendSeq, releaseNudgeHold, 
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, commitRetrievalsWithRollback, contentStoreOf, dropRetrievals, retrieveToolName, rollbackCommittedRetrievals, type CommittedRetrievalRollback } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
-import { finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
+import { createSseFramer, finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
 import { stripV1ContinuationTokens, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rollbackBreakerRescued, type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { acquireUpstreamCircuitPermit, clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, releaseUpstreamCircuitProbe, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";
 import { describeUpstreamFailure, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
-import { markExpectedFailFast, skippedProxySuffix, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
+import { buildProxyFailureResponse, markExpectedFailFast, skippedProxySuffix, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo } from "../util.js";
 import { billOutputUsage } from "../billing.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
@@ -52,6 +52,33 @@ import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatche
 import { commitCrossFoldRereadAdvisory, findCrossFoldRereadMatches, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+
+function throwOrDeliverPostHoldFailure(
+    res: http.ServerResponse,
+    prepared: Prepared | null,
+    streamErrorShape: ProxyOptions["streamErrorShape"],
+    err: unknown,
+): void {
+    if (!res.headersSent) throw err;
+    if (res.writableEnded || res.destroyed) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (prepared?.stream) {
+        emitStreamError(res, prepared.protocol, msg, (m) => loggerLog("warn", m), streamErrorShape);
+        return;
+    }
+    if (prepared && !prepared.stream) {
+        const { body } = buildProxyFailureResponse(msg, err);
+        try {
+            res.end(body);
+        } catch { /* client gone */ }
+        return;
+    }
+    if (typeof res.destroy === "function") {
+        res.destroy(err instanceof Error ? err : new Error(msg));
+    } else {
+        res.end();
+    }
+}
 
 function extractModelFromBody(body: string | Buffer): string | undefined {
     try {
@@ -270,9 +297,7 @@ async function pipeGoogleWithTagStrip(
     const filter = createTagEchoFilter(() => { droppedCount++; });
     const reader = body.getReader();
     const decoder = new StringDecoder("utf8");
-    let buf = "";
     let sawWrapped = false;
-    let lastChunk = "";
     let sawDone = false;
     let sawValidFinish = false;
     let sawMaxTokens = false;
@@ -335,21 +360,23 @@ async function pipeGoogleWithTagStrip(
         } catch { /* non-JSON SSE frame — pass verbatim */ }
         await writeOut(frame + "\n\n");
     };
+    const framer = createSseFramer(false);
     let completed = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            buf += normalizeSseLineEndings(decoder.write(Buffer.from(value)));
-            let idx: number;
-            while ((idx = buf.indexOf("\n\n")) !== -1) {
-                const frame = buf.slice(0, idx);
-                buf = buf.slice(idx + 2);
+            for (const frame of framer.push(decoder.write(Buffer.from(value)))) {
                 await processFrame(frame);
             }
         }
-        lastChunk = buf + normalizeSseLineEndings(decoder.end());
-        if (lastChunk.trim().length > 0) await processFrame(lastChunk.replace(/\n+$/, ""));
+        for (const frame of framer.push(decoder.end())) {
+            await processFrame(frame);
+        }
+        for (const frame of framer.finish()) {
+            const clean = finalizeSseLineEndings(frame).replace(/\n+$/, "");
+            if (clean.trim().length > 0) await processFrame(clean);
+        }
         await flushTail();
         completed = true;
         if (sawError || sawErrorFinish) return "failed";
@@ -1319,16 +1346,22 @@ async function forwardCaptured(
         // dead endpoint in the client-facing `error`, answer 503 + Retry-After, and
         // skip its per-request [error] (markExpectedFailFast) since the throttled
         // warn above is the canonical record.
-        throw markExpectedFailFast(withUpstreamFailure(new Error(`upstream circuit open: ${circuitBlock}`), {
-            ...(lastKind !== undefined ? { kind: lastKind as UpstreamFailureKind } : {}),
-            ...(displayHost !== undefined ? { host: displayHost } : {}),
-            circuitOpen: true,
-            ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
-            // #8173: the fail-fast hint is the ONLY client-facing text while the
-            // circuit is open — carry the skipped-proxy suffix when the circuit
-            // recorded one, so the actionable "which proxy was skipped" survives.
-            hint: `upstream circuit open — the endpoint is unreachable and bili is failing fast instead of resending full context until a probe succeeds${skippedProxySuffix(upstreamCircuitSkippedProxy(upstreamUrl))}`,
-        }));
+        throwOrDeliverPostHoldFailure(
+            res,
+            prepared,
+            opts.streamErrorShape,
+            markExpectedFailFast(withUpstreamFailure(new Error(`upstream circuit open: ${circuitBlock}`), {
+                ...(lastKind !== undefined ? { kind: lastKind as UpstreamFailureKind } : {}),
+                ...(displayHost !== undefined ? { host: displayHost } : {}),
+                circuitOpen: true,
+                ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
+                // #8173: the fail-fast hint is the ONLY client-facing text while the
+                // circuit is open — carry the skipped-proxy suffix when the circuit
+                // recorded one, so the actionable "which proxy was skipped" survives.
+                hint: `upstream circuit open — the endpoint is unreachable and bili is failing fast instead of resending full context until a probe succeeds${skippedProxySuffix(upstreamCircuitSkippedProxy(upstreamUrl))}`,
+            })),
+        );
+        return;
     }
     const throttleModel = throttleModelHint ?? (typeof prepared?.model === "string" ? prepared.model : extractModelFromBody(wireBody));
     let upstreamResult: Awaited<ReturnType<typeof fetchWithTimeout>>;
@@ -1386,7 +1419,13 @@ async function forwardCaptured(
             markDirty(prepared.session);
         }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
-        throw withUpstreamFailure(Object.assign(new Error(`upstream request failed: ${failure.message}`, { cause: error }), { biliTransportFailure: true }), failure.detail);
+        throwOrDeliverPostHoldFailure(
+            res,
+            prepared,
+            opts.streamErrorShape,
+            withUpstreamFailure(Object.assign(new Error(`upstream request failed: ${failure.message}`, { cause: error }), { biliTransportFailure: true }), failure.detail),
+        );
+        return;
     }
     // #987/#1195: arm the one-shot emergency shrink (declared window unchanged,
     // nothing persisted/learned) — extracted so the same-request overflow retry
@@ -2435,7 +2474,19 @@ async function forwardCaptured(
             // is already the unwrapped standard shape (usageMetadata visible to
             // the accounting below); res.end hands the bare JSON to the v1
             // framer, which re-wraps it for the client.
-            const buf = responseBody ? Buffer.from(await new Response(responseBody).arrayBuffer()) : Buffer.alloc(0);
+            let buf: Buffer;
+            try {
+                buf = responseBody ? Buffer.from(await new Response(responseBody).arrayBuffer()) : Buffer.alloc(0);
+            } catch (readErr) {
+                const err = readErr instanceof Error ? readErr : new Error(String(readErr));
+                log("warn", `[${prepared.session.id}] non-stream upstream body read failed after headers: ${err.message}`);
+                if (res.headersSent && !res.writableEnded && !res.destroyed) {
+                    if (typeof res.destroy === "function") res.destroy(err);
+                    else res.end();
+                    return;
+                }
+                throw err;
+            }
             let text = Buffer.from(buf).toString("utf8");
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;

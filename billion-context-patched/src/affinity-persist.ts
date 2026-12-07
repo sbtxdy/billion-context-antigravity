@@ -251,8 +251,11 @@ export async function hydrateAffinityUnified(): Promise<void> {
         if (fileEntries.length === 0) merged = { entries: kvEntries, forks: 0 };
         else if (kvEntries.length === 0) merged = { entries: fileEntries, forks: 0 };
         else merged = mergeWithDisk(fileEntries, kvEntries);
-        if (merged.entries.length > 0) {
-            const imported = prefixAffinity.importSnapshot(merged.entries);
+        const snapshotForgotten = new Set(forgottenSessions);
+        const entries = merged.entries.filter((e) => !snapshotForgotten.has(e.sessionId));
+        const droppedForgotten = entries.length !== merged.entries.length;
+        if (entries.length > 0) {
+            const imported = prefixAffinity.importSnapshot(entries);
             if (imported > 0) log("info", `[prefix-affinity] hydrated ${imported} chain(s) from unified storage (kv_store namespace "${AFF_NS}") (#5753)`);
         }
         // One-time migration: file rows missing from the store travel up once.
@@ -261,15 +264,19 @@ export async function hydrateAffinityUnified(): Promise<void> {
         // read-only hydration source; eg persistence is memory-only below.
         const kvIds = new Set(kvEntries.map((e) => e.sessionId));
         const hasDeadTailFrags = kvEntries.some((e) => e.identified === true && Array.isArray(e.tailFrags) && e.tailFrags.length > 0);
-        if (!hadRow || hasDeadTailFrags || fileEntries.some((e) => !kvIds.has(e.sessionId))) {
-            const written = normalizeForWrite(merged.entries);
+        if (!hadRow || hasDeadTailFrags || droppedForgotten || fileEntries.some((e) => !snapshotForgotten.has(e.sessionId) && !kvIds.has(e.sessionId))) {
+            const written = normalizeForWrite(entries);
             await store.setKvAsync(AFF_NS, AFF_KEY, { version: 1, entries: written });
             recordKnownDiskEntries(written);
-            if (!hadRow && merged.entries.length > 0) log("info", `[prefix-affinity] migrated ${merged.entries.length} chain(s) from the legacy JSON file into unified storage`);
+            for (const id of snapshotForgotten) {
+                if (prefixAffinity.peekChain(id) === undefined) forgottenSessions.delete(id);
+            }
+            if (!hadRow && entries.length > 0) log("info", `[prefix-affinity] migrated ${entries.length} chain(s) from the legacy JSON file into unified storage`);
         } else {
             recordKnownDiskEntries(kvEntries);
         }
         kvReady = true;
+        if (forgottenSessions.size > 0) scheduleAffinityPersist();
     } catch (err) {
         kvWarnOnce("hydrate", err);
     }
@@ -357,9 +364,10 @@ export function hydratePrefixAffinity(): void {
         const file = affinityFile();
         if (!fs.existsSync(file)) return;
         const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-        const imported = prefixAffinity.importSnapshot(parsed.entries);
         const diskEntries = parseStoreDoc(parsed);
-        if (diskEntries) recordKnownDiskEntries(diskEntries);
+        const liveDiskEntries = diskEntries ? diskEntries.filter((e) => !forgottenSessions.has(e.sessionId)) : null;
+        const imported = prefixAffinity.importSnapshot(liveDiskEntries ?? parsed.entries);
+        if (liveDiskEntries) recordKnownDiskEntries(liveDiskEntries);
         if (imported > 0) log("info", `[prefix-affinity] hydrated ${imported} chain(s) from ${path.basename(file)} — anonymous sessions reattach across restarts`);
     } catch (e) {
         log("warn", `[prefix-affinity] hydrate failed (${e instanceof Error ? e.message : String(e)}); starting with empty affinity`);

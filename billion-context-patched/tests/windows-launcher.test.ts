@@ -232,10 +232,14 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     assert.ok(Number.isFinite(nudgeMinPct) && nudgeMinPct < maxPct && maxPct < emergencyPct, "Gemini nudgeMinUsage < maxContextLimit < emergencyThresholdPercent");
     assert.ok(snipTarget > 0 && snipTarget < snipTrigger, "snipTargetRatio must be below snipTriggerRatio");
     assert.ok(snipTrigger * 100 < emergencyPct, "lossless snip must trigger before hard emergency threshold");
+    let geminiModelCount = 0;
+    let claudeModelCount = 0;
     for (const [mName, mCfg] of Object.entries(agyProvider.models ?? {}) as [string, any][]) {
         if (mName.startsWith("gemini-4-")) {
+            geminiModelCount++;
             assert.equal(mCfg.context, 524_288, `${mName} must enforce 512k context`);
         } else if (mName.startsWith("claude-")) {
+            claudeModelCount++;
             assert.equal(mCfg.context, 840_000, `${mName} must enforce 840k context`);
             assert.equal(mCfg.compress?.modelContextLimit, 840_000, `${mName} compress.modelContextLimit must enforce 840k`);
             const cNudgeMin = Number.parseFloat(String(mCfg.compress?.nudgeMinUsage ?? ""));
@@ -247,6 +251,8 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
             assert.ok(cSnipTgt > 0 && cSnipTgt < cSnipTrig && cSnipTrig * 100 < cEmergency, `${mName} snip watermarks must precede emergency`);
         }
     }
+    assert.ok(geminiModelCount > 0, "expected >=1 gemini-4-* model in bili-antigravity.json");
+    assert.ok(claudeModelCount > 0, "expected >=1 claude-* model in bili-antigravity.json");
 });
 
 test("PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines", async (t) => {

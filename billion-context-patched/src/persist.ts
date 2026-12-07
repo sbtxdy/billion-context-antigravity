@@ -1932,6 +1932,27 @@ export class SessionStore {
                     this.log("info", `[persist] remapped ${imgMoves.length} incoming-image index entries onto ledger-aligned refs for ${session.id}`);
                 }
             }
+            if (outcome.superseded.size > 0 && Array.isArray(state.blocks) && state.blocks.length > 0) {
+                const oldToNew = new Map<string, string>();
+                const byRawNow = state.messageRefs.byRaw;
+                for (const [oldRef, rawId] of outcome.superseded) {
+                    const nextRef = byRawNow[rawId];
+                    if (typeof nextRef === "string" && nextRef !== oldRef && nextRef !== "m?????") {
+                        oldToNew.set(oldRef, nextRef);
+                    }
+                }
+                if (oldToNew.size > 0) {
+                    for (const b of state.blocks) {
+                        if (typeof b.summary !== "string" || !b.summary.includes("[folded images:")) continue;
+                        b.summary = b.summary.replace(/\[folded images:[^\r\n]*/g, (line) =>
+                            line.replace(/\b(m\d{5,})(-\d+)?\b/g, (full, base: string, suffix = "") => {
+                                const mapped = oldToNew.get(base);
+                                return mapped ? `${mapped}${suffix}` : full;
+                            }),
+                        );
+                    }
+                }
+            }
             state.refLedgerAligned = true;
             this.log("info", `[persist] ledger-aligned refs for ${session.id}: kept=${outcome.kept} restamped=${outcome.restamped} rehomed=${outcome.rehomed} blocked=${outcome.blocked} superseded=${outcome.superseded.size} (#4316 PR3/3)`);
             this.scheduleSave(session);
@@ -2162,11 +2183,17 @@ export class SessionStore {
      *  collection + optional vacuum) through the live sidecar. Returns null
      *  when the unified store is unavailable (legacy-only lanes). The
      *  archive dir defaults to <sessions>/archive next to the envelopes. */
-    unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string } = {}): { archived: number; contentRowsDeleted: number } | null {
+    unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void } = {}): { archived: number; contentRowsDeleted: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
         try {
             const days = opts.archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
-            return this.shadow.gc({ archiveAfterDays: days, archiveDir: opts.archiveDir ?? join(this.sessionsDir, "archive"), vacuum: opts.vacuum });
+            return this.shadow.gc({
+                archiveAfterDays: days,
+                archiveDir: opts.archiveDir ?? join(this.sessionsDir, "archive"),
+                vacuum: opts.vacuum,
+                ...(opts.excludeSessionIds ? { excludeSessionIds: opts.excludeSessionIds } : {}),
+                ...(opts.onArchived ? { onArchived: opts.onArchived } : {}),
+            });
         } catch (err) {
             this.log("warn", `[persist] unified gc failed: ${String(err)}`);
             return null;
@@ -2892,19 +2919,41 @@ export class SessionStore {
      *  build, in which case the disk record is exactly the one this builder
      *  chain last wrote (or converged to), and the in-process comparison
      *  below (monotonic counters, same session object) is sufficient. */
-    private staleDiskPayload(incoming: PersistedSession): PersistedSession | null {
+    private staleDiskResolution(incoming: PersistedSession): { payload: PersistedSession; fromUnified: boolean } | null {
         if (this.ownershipFastPath(incoming)) return null;
         this.staleGuardFullReads++;
-        const envelope = this.loadEnvelope(incoming.id, incoming.meta);
-        if (!envelope) return null;
-        const disk = envelope.payload;
-        const diskRequests = disk.stats?.requests ?? disk.requests ?? 0;
         const incRequests = incoming.stats?.requests ?? incoming.requests ?? 0;
-        if (incRequests < diskRequests) return disk;
+        const incBlocks = incoming.state?.nextBlockId ?? 0;
+        const envelope = this.loadEnvelope(incoming.id, incoming.meta);
+        let disk = envelope?.payload ?? null;
+        let fromUnified = false;
+        if (this.shadow?.readsUnified) {
+            let uniCounters: { requests: number; nextBlockId: number } | null = null;
+            try {
+                uniCounters = this.shadow.sessionCounters(incoming.id);
+            } catch {
+                uniCounters = null;
+            }
+            if (uniCounters) {
+                const envRequests = disk ? (disk.stats?.requests ?? disk.requests ?? 0) : -1;
+                const envBlocks = disk ? (disk.state?.nextBlockId ?? 0) : -1;
+                const uniAheadOfEnv = !disk || uniCounters.requests > envRequests || (uniCounters.requests === envRequests && uniCounters.nextBlockId > envBlocks);
+                const uniAheadOfInc = uniCounters.requests > incRequests || (uniCounters.requests === incRequests && uniCounters.nextBlockId > incBlocks);
+                if (uniAheadOfEnv && uniAheadOfInc) {
+                    const unified = this.loadUnified(incoming.id);
+                    if (unified) {
+                        disk = viewToRecord(unified);
+                        fromUnified = true;
+                    }
+                }
+            }
+        }
+        if (!disk) return null;
+        const diskRequests = disk.stats?.requests ?? disk.requests ?? 0;
+        if (incRequests < diskRequests) return { payload: disk, fromUnified };
         if (incRequests === diskRequests) {
             const diskBlocks = disk.state?.nextBlockId ?? 0;
-            const incBlocks = incoming.state?.nextBlockId ?? 0;
-            if (incBlocks < diskBlocks) return disk;
+            if (incBlocks < diskBlocks) return { payload: disk, fromUnified };
         }
         return null;
     }
@@ -3038,8 +3087,8 @@ export class SessionStore {
         const stamp = this.liveStorageStamp;
         return () => {
             const record = this.buildRecordForSave(session, stamp);
-            const disk = this.staleDiskPayload(record);
-            if (disk === null) {
+            const stale = this.staleDiskResolution(record);
+            if (stale === null) {
                 // #3301: external-converter import payload rides exactly ONE
                 // save into the unified index (first-open imports take the
                 // importRecord path), then is consumed so steady saves keep
@@ -3077,6 +3126,7 @@ export class SessionStore {
                 this.noteOwnCommit(session.id, record);
                 return record;
             }
+            const disk = stale.payload;
             const now = Date.now();
             const last = this.staleWarnAt.get(record.id) ?? 0;
             if (now - last >= STALE_WARN_THROTTLE_MS) {
@@ -3093,9 +3143,11 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            const diskRecorded = this.shadow?.record(disk);
-            if (opts?.requireShadowSuccess && this.shadow !== undefined && diskRecorded === false) {
-                throw new Error(`unified shadow.record (converge) failed for ${session.id}`);
+            if (!stale.fromUnified) {
+                const diskRecorded = this.shadow?.record(disk);
+                if (opts?.requireShadowSuccess && this.shadow !== undefined && diskRecorded === false) {
+                    throw new Error(`unified shadow.record (converge) failed for ${session.id}`);
+                }
             }
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
@@ -3213,8 +3265,9 @@ export class SessionStore {
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
-            const disk = this.staleDiskPayload(record);
-            if (disk !== null) {
+            const stale = this.staleDiskResolution(record);
+            if (stale !== null) {
+                const disk = stale.payload;
                 // #2401/#405: disk is strictly newer — converge + ingest the disk view
                 // (same as the debounced path, minus the envelope rewrite). Log the same
                 // "rejected stale snapshot" line (throttled identically) so the
@@ -3230,11 +3283,13 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                const diskOk = this.shadow.record(disk, undefined, undefined, { deferWalCheckpoint: true });
-                if (diskOk === false) {
-                    this.durabilityArms.delete(session.id);
-                    this.log("warn", `[persist] ingestRowsNow did not land for ${session.id} (shadow.record returned false) — deferring to coalesced retry`);
-                    return;
+                if (!stale.fromUnified) {
+                    const diskOk = this.shadow.record(disk, undefined, undefined, { deferWalCheckpoint: true });
+                    if (diskOk === false) {
+                        this.durabilityArms.delete(session.id);
+                        this.log("warn", `[persist] ingestRowsNow did not land for ${session.id} (shadow.record returned false) — deferring to coalesced retry`);
+                        return;
+                    }
                 }
                 this.noteOwnCommit(session.id, disk);
                 if (armSkip) this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
@@ -4138,6 +4193,21 @@ export class SessionStore {
         return this.jsonWriterOff && this.shadow !== undefined;
     }
 
+
+    /** Cancel any debounced or microtask-queued pending save for a single session
+     *  without disturbing sibling sessions (e.g., before online GC or restore). */
+    cancelPendingSave(id: string): void {
+        const timer = this.saveTimers.get(id);
+        if (timer) clearTimeout(timer);
+        this.saveTimers.delete(id);
+        this.saveBuilders.delete(id);
+        this.writerOffPending.delete(id);
+        this.durabilityArms.delete(id);
+        this.ownCommit.delete(id);
+        if (!this.saveWritesInFlight.has(id)) {
+            this.drainFlushWaiters(id, false);
+        }
+    }
 
     /** Cancel all pending writes without flushing (e.g. for tests). */
     cancelAll(): void {

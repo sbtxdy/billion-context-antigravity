@@ -1098,7 +1098,7 @@ export async function* runCompressLoop(
                         // unsigned block a truncation can poison (#2501).
                         if (!ctx.textProtocol && !ev.withheld) {
                             if (ev.raw || ev.rawHandled) {
-                                recordReplyText("reasoning", ev.delta);
+                                if (ev.delta.length > 0) recordReplyText("reasoning", ev.delta);
                                 if (ev.raw) yield fwd(ev.raw);
                             } else if (round > 1 && ev.delta.length > 0 && adapter.emitReasoning) {
                                 recordReplyText("reasoning", ev.delta);
@@ -1641,7 +1641,8 @@ export async function* runCompressLoop(
                 let sigIdx = 0;
                 for (const part of roundParts) {
                     if (part.kind === "reasoning") {
-                        if (part.text.length === 0 || (requiresThinkingSignature && part.signature.length === 0)) continue;
+                        const preserveSignedEmptyGoogleThought = ctx.protocol === "google" && part.signature.length > 0;
+                        if ((part.text.length === 0 && !preserveSignedEmptyGoogleThought) || (requiresThinkingSignature && part.signature.length === 0)) continue;
                         reasoningIdx += 1;
                         const reasoningMsg: BiliMessage = {
                             id: reasoningIdx === 1 ? `acp_loop_r${frameRound}_reasoning` : `acp_loop_r${frameRound}_reasoning_${reasoningIdx}`,

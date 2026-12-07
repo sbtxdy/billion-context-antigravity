@@ -977,6 +977,7 @@ test("AC-R4-5: compress-audit excludes ../ relative import specifiers and prefer
     );
     const missing = report.findings.find((f) => f.code === "missing_paths");
     const details = missing?.details ?? [];
+    assert.ok(details.length > 0, "expected aaa/* missing paths to be reported while excluding ../ relative imports");
     for (const d of details) {
         assert.ok(!d.includes("../"), `relative import specifier must never appear in missing_paths (got ${d})`);
     }

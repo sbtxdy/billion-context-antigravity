@@ -670,6 +670,7 @@ export function createGoogleAdapter(
                 const ps = (cands?.[0]?.content as { parts?: GooglePart[] } | undefined)?.parts;
                 if (!Array.isArray(ps)) return [];
                 return ps.filter((p): p is GooglePart & { thoughtSignature: string } => !!p && typeof p === "object" && p.functionCall === undefined
+                    && p.thought !== true
                     && (typeof p.text !== "string" || p.text.length === 0)
                     && typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0);
             };
@@ -878,6 +879,7 @@ export function createGoogleAdapter(
                     }
                     if (part.thought === true) {
                         sawReasoning = true;
+                        const sig = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0 ? part.thoughtSignature : undefined;
                         if (typeof part.text === "string" && part.text.length > 0) {
                             // #1960: thought parts replay VERBATIM — never filtered
                             // (thoughtSignature is verified byte-for-byte; see the
@@ -886,9 +888,18 @@ export function createGoogleAdapter(
                                 kind: "reasoning",
                                 delta: part.text,
                                 rawHandled: true,
-                                ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
-                                    ? { signature: part.thoughtSignature }
-                                    : {}),
+                                ...(sig ? { signature: sig } : {}),
+                            });
+                        } else if (sig) {
+                            // Empty-text thought-only signature frame (e.g. closing
+                            // thoughtSignature carrier): stay in the reasoning channel
+                            // so thought:true attaches to the thinking block instead of
+                            // leaking through standaloneSigParts without thought:true.
+                            partEvents.push({
+                                kind: "reasoning",
+                                delta: "",
+                                rawHandled: true,
+                                signature: sig,
                             });
                         }
                         continue;

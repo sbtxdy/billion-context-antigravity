@@ -4680,10 +4680,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const button = $(buttonId);
             if (button) button.addEventListener("click", async () => {
                 busy(button, true);
+                const ac = new AbortController();
+                const dlTimer = setTimeout(() => ac.abort(), all ? 60_000 : 30_000);
                 try {
                     const q = ($("log-search").value || "").trim();
                     const query = all ? "raw=1&all=1" : "raw=1&q=" + encodeURIComponent(q) + "&lines=2000" + logViewExtras();
-                    const response = await fetch(API_ROOT + "/logs?" + query);
+                    const response = await fetch(API_ROOT + "/logs?" + query, { signal: ac.signal });
                     if (!response.ok) throw new Error("HTTP " + response.status);
                     const unreadable = response.headers.get("x-bili-log-incomplete");
                     if (unreadable) toast(t("logs.incomplete", { n: unreadable }), "err");
@@ -4698,6 +4700,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 } catch (e) {
                     toast(t("toast.failed", { msg: e.message }), "err");
                 } finally {
+                    clearTimeout(dlTimer);
                     busy(button, false);
                 }
             });

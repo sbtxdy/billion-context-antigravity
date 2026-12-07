@@ -211,11 +211,14 @@ test("S15: citation-space alignment defers from cold load to the next fold save 
         // scheduleSave consumes the marker BEFORE serializing anything.
         (reloaded as { pendingLedgerAlign?: boolean }).pendingLedgerAlign = true;
         assert.ok(store2.flushSync(reloaded), "post-fold save commits");
-        // The alignment ran in that single pass: refs settled onto seq+1,
-        // the superseded map published for stale-citation refusal.
+        // The alignment ran in that single pass: e moved onto seq4+1 (m00005),
+        // while d (whose target m00004 was vacating in the same pass) parked
+        // cleanly on m00006 so live byRef and superseded have zero overlap.
         const refs2 = reloaded.state.messageRefs;
-        assert.equal(refs2.byRaw.d, "m00004", "d re-stamped to seq3+1");
+        assert.equal(refs2.byRaw.d, "m00006", "d parked on fresh ref without colliding on e's vacated m00004");
         assert.equal(refs2.byRaw.e, "m00005", "e re-stamped to seq4+1");
+        assert.equal(refs2.byRef.m00003, undefined, "m00003 vacated cleanly");
+        assert.equal(refs2.byRef.m00004, undefined, "m00004 vacated cleanly (no live/superseded collision)");
         assert.equal((reloaded.state as { refLedgerAligned?: boolean }).refLedgerAligned, true);
         const rs = reloaded as { restampSuperseded?: Map<string, string> };
         assert.ok(rs.restampSuperseded instanceof Map);
@@ -234,7 +237,7 @@ test("S15: citation-space alignment defers from cold load to the next fold save 
         _setStoreForTest(store3);
         const again = store3.loadSync("pr3-restamp");
         assert.ok(again);
-        assert.equal(again.state.messageRefs.byRaw.d, "m00004", "aligned refs stable across reloads");
+        assert.equal(again.state.messageRefs.byRaw.d, "m00006", "aligned refs stable across reloads");
         assert.equal(again.state.messageRefs.byRaw.e, "m00005");
         // Fresh process: no superseded map — refs behave normally.
         assert.equal(again.restampSuperseded, undefined);

@@ -649,7 +649,7 @@ export class UnifiedShadow {
         try {
             const unified = store.readSnapshot(() => {
                 const sessionRow = store.getSessionRow(id);
-                if (!sessionRow) return null;
+                if (!sessionRow || sessionRow.status === "archived") return null;
                 const builder = new LegacyViewBuilder(sessionRow, store.getRefs(id), store.getDeadRefs(id));
                 for (let offset = 0; ; offset += VIEW_READ_BATCH_SIZE) {
                     const blocks = store.getBlocks(id, { limit: VIEW_READ_BATCH_SIZE, offset });
@@ -831,7 +831,7 @@ export class UnifiedShadow {
         return this.sync.backupInto(dstPath, opts);
     }
 
-    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental"; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void }): { archived: number; contentRowsDeleted: number } {
         if (this.sync === null) return { archived: 0, contentRowsDeleted: 0 };
         return this.sync.gc(opts);
     }

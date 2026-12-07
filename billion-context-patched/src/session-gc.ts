@@ -487,8 +487,13 @@ export async function gcSessionFiles(opts?: {
         result.removed++;
         result.bytesFreed += st.size;
         deletedSessions.add(file);
+        const revivedDuringRm = view.id !== null && (peekSession(view.id) !== undefined || store.hasPending(view.id));
         if (view.id !== null && store.replicasAvailable()) {
-            store.unifiedRemoveOnly(view.id);
+            if (revivedDuringRm) {
+                loggerLog("info", `[gc] skipped unified removal for ${view.id}: session became active during file removal`);
+            } else {
+                store.unifiedRemoveOnly(view.id);
+            }
         }
         // #1995 review ②: the image-restore spill tree
         // (<state>/retrieve/img/<sessionId>/) shares this session's lifecycle —
@@ -498,7 +503,7 @@ export async function gcSessionFiles(opts?: {
         // stale-mtime pass below.
         const hasSurvivingTwin = view.id !== null && matchingSessions(path.basename(relPathFor(view.id), ".json"))
             .some((candidate) => !deletedSessions.has(candidate));
-        if (view.id !== null && !hasSurvivingTwin) {
+        if (view.id !== null && !hasSurvivingTwin && !revivedDuringRm) {
             deletedSessionIds.add(view.id);
             try {
                 const imgDir = opts?.imgRoot !== undefined

@@ -404,6 +404,8 @@ export type Session = {
         lastBatchPruneDeferredSig?: string;
         /** Guards concurrent first-turn fork/resume adoption before stats.requests increments. */
         firstTurnInitDone?: boolean;
+        /** Guards cold-load derived lineage reconciliation (avoid repeat store scans per resident lifecycle). */
+        derivedReconcileChecked?: boolean;
         /** #6963: the exact inner request bytes the last v1internal egress
          *  carried — what upstream minted any continuationToken for. A
          *  continuation leg replays them byte-identical (splicing back only

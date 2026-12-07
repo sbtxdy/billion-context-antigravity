@@ -28,7 +28,7 @@ function stateWith(
   return state;
 }
 
-test("S13a: re-stamp aligns refs to seq+1, BLOCKED stays, once, superseded recorded", () => {
+test("S13a: re-stamp aligns refs to seq+1, BLOCKED stays, once, superseded strictly disjoint", () => {
   // Rows: seq0=a, seq1=b, seq2=c(protected), seq3=d, seq4=e.
   // Legacy counter refs: c is BLOCKED (no number), so d/e run one ahead of seq+1.
   const state = stateWith(
@@ -43,26 +43,26 @@ test("S13a: re-stamp aligns refs to seq+1, BLOCKED stays, once, superseded recor
     ["e", 4],
   ]);
   const out = restampRefsToLedger(state, seqByRaw);
-  // a/b were already aligned (seq+1); d/e shift by one; c stays BLOCKED.
+  // a/b were already aligned (seq+1); c stays BLOCKED; e moves onto m5 (free),
+  // while d's target m4 is in e's vacating slot so d parks fresh on m6 —
+  // avoiding any byRef[m4] vs superseded[m4] collision regardless of map order.
   assert.equal(state.messageRefs.byRaw.a, "m00001");
   assert.equal(state.messageRefs.byRaw.b, "m00002");
   assert.equal(state.messageRefs.byRaw.c, "BLOCKED");
-  assert.equal(state.messageRefs.byRaw.d, "m00004");
+  assert.equal(state.messageRefs.byRaw.d, "m00006");
   assert.equal(state.messageRefs.byRaw.e, "m00005");
-  // byRef mirrors the new ownership.
-  assert.equal(state.messageRefs.byRef.m00004, "d");
+  // byRef mirrors the new ownership with zero overlap against superseded.
+  assert.equal(state.messageRefs.byRef.m00006, "d");
   assert.equal(state.messageRefs.byRef.m00005, "e");
   assert.equal(state.messageRefs.byRef.m00003, undefined);
-  // counters: 2 aligned before, 2 re-stamped, 1 blocked.
+  assert.equal(state.messageRefs.byRef.m00004, undefined);
+  // counters: 2 aligned before, 1 re-stamped, 1 rehomed, 1 blocked.
   assert.equal(out.kept, 2);
-  assert.equal(out.restamped, 2);
+  assert.equal(out.restamped, 1);
+  assert.equal(out.rehomed, 1);
   assert.equal(out.blocked, 1);
-  // superseded: d's old number now means something else (nothing) — recorded
-  // so a replayed compress call holding the pre-restart mapping is rejected
-  // instead of silently folding the wrong range.
   // superseded: every old ref→rawId mapping that changed hands — a replayed
-  // compress call holding pre-restart refs gets rejected instead of silently
-  // folding the wrong range.
+  // compress call or retrieve holding pre-restart refs resolves strictly.
   assert.equal(out.superseded.get("m00003"), "d");
   assert.equal(out.superseded.get("m00004"), "e");
   // once-flag set; a second call is a no-op.
@@ -71,32 +71,28 @@ test("S13a: re-stamp aligns refs to seq+1, BLOCKED stays, once, superseded recor
   assert.equal(again.restamped, 0);
   assert.equal(again.kept, 0);
   // The derived cursor (highestUsedIndex+1, the compress.ts:1047 pattern)
-  // advances past the highest stamp: e now holds m00005 → next mint is m00006.
-  assert.ok(highestUsedIndex(state.messageRefs) >= 5);
+  // advances past the highest stamp: d now holds m00006 → next mint is m00007.
+  assert.ok(highestUsedIndex(state.messageRefs) >= 6);
 });
 
-test("S13b: swapped refs re-stamp — the first mover aligns, the second parks (#5196)", () => {
-  // a lives at seq0 but holds m00002; b at seq1 holds m00001 (swapped by history).
-  // Pre-#5196 both sides moved atomically; now whichever mover stamps first
-  // retires its FROM-slot, so the other's seat is taken over only if it was
-  // never vacated — here b's target m2 was retired by a's stamp → b PARKS on
-  // a fresh number instead of swapping. No live ref may carry two identities.
+test("S13b: swapped refs re-stamp — mutual vacating targets park fresh without overlap", () => {
+  // a lives at seq0 (m00002) wanting m00001; b at seq1 (m00001) wanting m00002.
+  // Both m00001 and m00002 are vacating in this pass, so neither seat may be
+  // re-occupied while its superseded alias is emitted: both park on fresh refs.
   const state = stateWith({ a: "m00002", b: "m00001" }, { nextIndex: 3 });
   const seqByRaw = new Map<string, number>([
     ["a", 0],
     ["b", 1],
   ]);
   const out = restampRefsToLedger(state, seqByRaw);
-  // a lands on its ledger seat; its old slot m2 stays retired.
-  assert.equal(state.messageRefs.byRaw.a, "m00001");
-  assert.equal(state.messageRefs.byRef.m00001, "a");
-  // b must NOT take m2 — parked fresh, alias m1 still names b.
-  assert.notEqual(state.messageRefs.byRaw.b, "m00002");
-  assert.match(state.messageRefs.byRaw.b!, /^m\d{5,}$/);
-  assert.equal(refToIndex(state.messageRefs.byRaw.b!)!, 3);
+  assert.equal(state.messageRefs.byRef.m00001, undefined);
   assert.equal(state.messageRefs.byRef.m00002, undefined);
-  assert.equal(out.restamped, 1);
-  assert.equal(out.rehomed, 1);
+  assert.match(state.messageRefs.byRaw.a!, /^m\d{5,}$/);
+  assert.match(state.messageRefs.byRaw.b!, /^m\d{5,}$/);
+  assert.equal(refToIndex(state.messageRefs.byRaw.a!)!, 3);
+  assert.equal(refToIndex(state.messageRefs.byRaw.b!)!, 4);
+  assert.equal(out.restamped, 0);
+  assert.equal(out.rehomed, 2);
   assert.equal(out.superseded.get("m00001"), "b");
   assert.equal(out.superseded.get("m00002"), "a");
 });
@@ -169,12 +165,10 @@ test("#5196: an intra-pass seat reuse is refused — the vacated slot stays owne
   assert.equal(state.refLedgerAligned, true);
 });
 
-test("#5196: a vacate chain parks the follower of a retired seat; untouched seats stay reusable", () => {
-  // x(s0,m00002) stamps m1 → retires its FROM-slot m2. y(s1,m00003) wants
-  // exactly m2 → parks fresh (its FROM-slot m3 is NOT retired: only the seats
-  // a mover vacated WHILE STAMPING retire). z(s2,m00004) wants m3 → lands:
-  // m3's alias still names y via superseded, live-first + translation compose
-  // safely, exactly one park, no double identity.
+test("#5196: a vacate chain parks every follower whose target is vacating in the same pass", () => {
+  // x(s0,m00002) stamps m1 → retires m2. Both y(s1,m00003) -> m2 and
+  // z(s2,m00004) -> m3 target slots that are vacating in this pass, so both
+  // park fresh regardless of iteration order — zero byRef/superseded overlap.
   const state = stateWith(
     { x: "m00002", y: "m00003", z: "m00004" },
     { nextIndex: 5 },
@@ -186,15 +180,16 @@ test("#5196: a vacate chain parks the follower of a retired seat; untouched seat
   ]);
   const out = restampRefsToLedger(state, seqByRaw);
   assert.equal(state.messageRefs.byRaw.x, "m00001");
-  // y's seat m2 was retired by x's stamp → y parks fresh, keeps superseded[m3]=y.
+  assert.equal(state.messageRefs.byRef.m00002, undefined);
+  assert.equal(state.messageRefs.byRef.m00003, undefined);
+  assert.equal(state.messageRefs.byRef.m00004, undefined);
   assert.notEqual(state.messageRefs.byRaw.y, "m00002");
+  assert.notEqual(state.messageRefs.byRaw.z, "m00003");
+  assert.equal(out.superseded.get("m00002"), "x");
   assert.equal(out.superseded.get("m00003"), "y");
-  // z still lands on its true seat m3 (y moved off it; a mover never retires
-  // the slot it LEAVES unless it stamped somewhere else first — here y did not
-  // stamp, so m3 is clean ground for z).
-  assert.equal(state.messageRefs.byRaw.z, "m00003");
-  // Exactly one park, no double-identity ref anywhere.
-  assert.equal(out.rehomed, 1);
+  assert.equal(out.superseded.get("m00004"), "z");
+  assert.equal(out.restamped, 1);
+  assert.equal(out.rehomed, 2);
 });
 
 test("#5196: the parked layout survives the next cold load untouched", () => {

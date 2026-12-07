@@ -312,9 +312,13 @@ test("#6457 D (AC-P4): truncateV1ContentsForBudget signs ALL surviving unsigned 
     // Claude target on Vertex must NOT receive Gemini's thoughtSignature bypass
     const claudeRes = truncateV1ContentsForBudget(contents, 1100, { model: "claude-opus-4-6-thinking" });
     assert.equal(claudeRes.truncated, true);
-    for (const mt of claudeRes.contents.filter((c) => c.role === "model")) {
+    assert.equal(claudeRes.fits, true);
+    const claudeModels = claudeRes.contents.filter((c) => c.role === "model");
+    assert.ok(claudeModels.length >= 2, `expected >=2 surviving Claude model turns, got ${claudeModels.length}`);
+    for (const mt of claudeModels) {
         const fcPart = (mt.parts as Array<Record<string, unknown>>).find((p) => p.functionCall !== undefined);
-        assert.equal(fcPart?.thoughtSignature, undefined, "Claude model must not be stamped with Gemini thoughtSignature");
+        assert.ok(fcPart, "Claude model turn must retain functionCall");
+        assert.equal(fcPart.thoughtSignature, undefined, "Claude model must not be stamped with Gemini thoughtSignature");
     }
 });
 

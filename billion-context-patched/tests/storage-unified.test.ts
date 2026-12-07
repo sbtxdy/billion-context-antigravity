@@ -232,7 +232,14 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
     const prev = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "1";
     try {
-        for (const name of ["folded", "fork-receipt", "deadrefs", "ccr"]) {
+        let overrideCount = 0;
+        for (const [name, injectLiveTail] of [
+            ["folded", false],
+            ["folded", true],
+            ["fork-receipt", false],
+            ["deadrefs", false],
+            ["ccr", false],
+        ] as const) {
             const meta = CASE_META[name]!;
             // Copy the corpus case out first: loading in place would converge
             // lastSeen and save back into the golden corpus (and open a shadow
@@ -245,6 +252,14 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
                 const loaded = loadStore.loadSync(meta.id, { protocol: meta.protocol, upstreamOrigin: "http://127.0.0.1:8199" });
                 assert.ok(loaded, `${name}: loadSync returned null`);
                 loadStore.cancelAll();
+                if (injectLiveTail) {
+                    loaded.lastMessages = [
+                        ...(loaded.lastMessages ?? []),
+                        { id: "live_tail_u", role: "user", contentType: "text", text: "live unfolded user message" },
+                        { id: "live_tail_a", role: "assistant", contentType: "text", text: "live unfolded assistant reply" },
+                    ];
+                    loaded.lastMessagesFolded = false;
+                }
 
                 const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
                 // #3050 R3 ②a: writeNow folds an idle session's resident raw
@@ -284,6 +299,7 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
                     // envelope view — the oracle must compare against exactly
                     // what the override received, whichever that is.
                     const overridePresent = !!liveTail && liveTail.length > 0 && liveFolded !== true;
+                    if (overridePresent) overrideCount++;
                     assert.equal(
                         sessionDigest(loadLegacyView(rows, unified.getCcrEntries(loaded.id), unified.getStateFields(loaded.id))),
                         overridePresent
@@ -321,6 +337,7 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
                 try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows: an ephemeral stray handle must not fail CI */ }
             }
         }
+        assert.ok(overrideCount >= 1, `expected >=1 live-override shadow reconciliation, got ${overrideCount}`);
     } finally {
         if (prev === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prev;

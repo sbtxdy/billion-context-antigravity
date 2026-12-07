@@ -16,14 +16,14 @@ import { configFile, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
-import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
+import { dropSessionForGc, listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
-import { listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
+import { invalidateSessionWebCache, listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
@@ -724,6 +724,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                             ? Math.floor(parsed.maxAgeDaysWithBlocks)
                             : undefined;
                     const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
+                    invalidateSessionWebCache();
                     const after = cachedStorageDiskSummary(store, true);
                     invalidateStorageDiskSummaryCache();
                     log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
@@ -755,15 +756,29 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                     return;
                 }
             }
-            const result = await store.unifiedGc({
+            const archivedIds: string[] = [];
+            const excludeSessionIds = new Set(
+                listSessions()
+                    .filter((s) => s.inFlight > 0 || store.hasPending(s.id))
+                    .map((s) => s.id),
+            );
+            const result = store.unifiedGc({
                 archiveAfterDays: typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays >= 0 ? parsed.archiveAfterDays : undefined,
                 vacuum,
+                excludeSessionIds,
+                onArchived: (id) => archivedIds.push(id),
             });
             if (!result) {
                 res.writeHead(503, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "unified store unavailable mid-call" }));
                 return;
             }
+            for (const id of archivedIds) {
+                store.cancelPendingSave(id);
+                dropSessionForGc(id);
+                invalidateSessionWebCache(id);
+            }
+            if (archivedIds.length > 0) invalidateSessionWebCache();
             invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
             res.writeHead(200, { "content-type": "application/json" });
@@ -877,8 +892,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "restore requires the unified store" }));
                 return;
             }
-            const result = await store.unifiedRestoreArchived(parsed.sessionId, typeof parsed.archiveDir === "string" && parsed.archiveDir ? parsed.archiveDir : undefined);
-            if (result?.ok) invalidateStorageDiskSummaryCache();
+            const live = peekSession(parsed.sessionId);
+            if ((live && live.inFlight > 0) || store.hasPending(parsed.sessionId)) {
+                res.writeHead(409, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: `session ${parsed.sessionId} has an active request or pending disk flush; retry once idle` }));
+                return;
+            }
+            const result = store.unifiedRestoreArchived(parsed.sessionId, typeof parsed.archiveDir === "string" && parsed.archiveDir ? parsed.archiveDir : undefined);
+            if (result?.ok) {
+                store.cancelPendingSave(parsed.sessionId);
+                dropSessionForGc(parsed.sessionId);
+                invalidateSessionWebCache(parsed.sessionId);
+                invalidateStorageDiskSummaryCache();
+            }
             log("info", `[admin] POST /__bili/storage/restore ${parsed.sessionId} → ${JSON.stringify(result)}`);
             res.writeHead(result?.ok ? 200 : 404, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") }));

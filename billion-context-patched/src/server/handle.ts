@@ -32,7 +32,7 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { emitPreflightError } from "../stream-error.js";
 import { affinityToken, clientConversationHeader } from "../session-id.js";
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
-import { maybeAdoptForkBlocks, maybeAdoptResume } from "../fork-adoption.js";
+import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "../fork-adoption.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
 import { checkTunnelDestination, tunnelAllowlistFromEnv } from "../tunnel-guard.js";
@@ -921,6 +921,35 @@ async function handleRequest(
                         : session.metadata.publicForkReceipt !== undefined ? "publicForkReceipt"
                         : "resumeInheritance=false";
                     log("debug", `[${sessionId}] [resume-inheritance] skipped: ${skipReason} (#4264)`);
+                }
+            });
+        }
+        // Cold-loaded derived sessions (sessionWarmMax()=0 skips boot sweep):
+        // reconcile parent blocks once on first resident touch before preflight.
+        if (
+            opts.resumeInheritance !== false
+            && session.transient?.derivedReconcileChecked !== true
+            && session.state.blocks.length === 0
+            && typeof session.metadata.derivedFromSessionId === "string"
+            && session.metadata.derivedBlocksAdopted !== true
+            && Object.keys(session.state.messageRefs.byRaw).length > 0
+        ) {
+            await withSessionLock(session, async () => {
+                if (
+                    session.transient?.derivedReconcileChecked === true
+                    || session.state.blocks.length > 0
+                    || typeof session.metadata.derivedFromSessionId !== "string"
+                    || session.metadata.derivedBlocksAdopted === true
+                    || Object.keys(session.state.messageRefs.byRaw).length === 0
+                ) {
+                    return;
+                }
+                (session.transient ??= {}).derivedReconcileChecked = true;
+                try {
+                    const adopted = await reconcileDerivedLineage([session], { log, adoptionEnabled: true });
+                    if (adopted > 0) markDirty(session);
+                } catch (err) {
+                    log("warn", `[lineage-reconcile] cold-load adoption failed for ${session.id} (${err instanceof Error ? err.message : String(err)})`);
                 }
             });
         }

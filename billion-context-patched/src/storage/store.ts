@@ -3275,6 +3275,10 @@ export class UnifiedStore {
         }
         const sess: NonNullable<typeof dump.session> = dump.session;
         this.db.transaction(() => {
+            // Clear any residual child rows (e.g. if an archived tombstone was
+            // previously reopened into a partial session) while leaving pinned
+            // checkpoints intact, preventing PK collisions and refcount leaks.
+            this.clearResidualSessionRowsForRestore(sessionId);
             const references = new Map<string, number>();
             const addRef = (hash: unknown): void => {
                 if (typeof hash === "string") references.set(hash, (references.get(hash) ?? 0) + 1);
@@ -3367,6 +3371,42 @@ export class UnifiedStore {
         this.retiredCountMemo.delete(sessionId);
         loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
+    }
+
+    private clearResidualSessionRowsForRestore(sessionId: string): void {
+        const rel: string[] = [];
+        for (const m of this.db.prepare("SELECT content_hash FROM messages WHERE session_id = ?").all(sessionId) as { content_hash: string }[]) {
+            rel.push(m.content_hash);
+        }
+        for (const mm of this.db.prepare("SELECT media_hash FROM message_media WHERE session_id = ?").all(sessionId) as { media_hash: string }[]) {
+            rel.push(mm.media_hash);
+        }
+        for (const b of this.db.prepare("SELECT summary_hash, one_hash FROM blocks WHERE session_id = ?").all(sessionId) as { summary_hash: string; one_hash: string | null }[]) {
+            rel.push(b.summary_hash);
+            if (b.one_hash !== null) rel.push(b.one_hash);
+        }
+        for (const e of this.db.prepare("SELECT content_hash, orig_hash FROM ccr_entries WHERE session_id = ?").all(sessionId) as { content_hash: string; orig_hash: string | null }[]) {
+            rel.push(e.content_hash);
+            if (e.orig_hash !== null) rel.push(e.orig_hash);
+        }
+        for (const cp of this.db.prepare("SELECT cp_id, state_hash FROM checkpoints WHERE session_id = ? AND pinned = 0").all(sessionId) as { cp_id: string; state_hash: string }[]) {
+            this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id);
+            rel.push(cp.state_hash);
+        }
+        this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+        this.stateFieldCache.delete(sessionId);
+        this.refsSyncMemo.delete(sessionId);
+        this.retiredCountMemo.delete(sessionId);
+        this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
+        this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
+        for (const hash of rel) this.releaseContent(hash);
+        if (rel.length > 0) this.collectZeroRefIn(rel);
     }
 
     /** #5312: full historical transcript ids for a session — live AND retired
@@ -3492,7 +3532,7 @@ export class UnifiedStore {
      *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
      *  default 0-layout it is a no-op — reclamation there is the offline
      *  full rewrite only. */
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental"; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
         // another live process is writing starves that process until its storage
@@ -3513,8 +3553,12 @@ export class UnifiedStore {
             const cutoff = now - opts.archiveAfterDays * 86_400_000;
             const stale = this.db.prepare("SELECT session_id, updated_at FROM sessions WHERE status = 'active' AND updated_at < ?").all(cutoff) as { session_id: string; updated_at: number }[];
             for (const s of stale) {
+                if (opts.excludeSessionIds?.has(s.session_id)) continue;
                 const r = this.archiveSession(s.session_id, { archiveDir: opts.archiveDir });
-                if (r.ok) archived++;
+                if (r.ok) {
+                    archived++;
+                    opts.onArchived?.(s.session_id);
+                }
                 if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
             }
         }
@@ -4719,14 +4763,14 @@ export class UnifiedStore {
     /** Small arbitration fields for lazy reads; no serialized session surfaces. */
     getLoadHeader(sessionId: string): { requests: number; nextBlockId: number; activeBlockCount: number; mappedRefCount: number } | null {
         const row = this.db.prepare(`
-            SELECT next_block_id, stats_json,
+            SELECT status, next_block_id, stats_json,
                 (SELECT COUNT(*) FROM blocks WHERE session_id = ? AND active = 1) AS active_blocks,
                 (SELECT COUNT(DISTINCT ref) FROM refs WHERE session_id = ? AND ref <> 'BLOCKED') AS mapped_refs
             FROM sessions WHERE session_id = ?
         `).get(sessionId, sessionId, sessionId) as {
-            next_block_id: number; stats_json: string; active_blocks: number; mapped_refs: number;
+            status: string; next_block_id: number; stats_json: string; active_blocks: number; mapped_refs: number;
         } | undefined;
-        if (!row) return null;
+        if (!row || row.status === "archived") return null;
         try {
             const stats = JSON.parse(row.stats_json) as { requests?: unknown };
             return {

@@ -252,6 +252,18 @@ export function restampRefsToLedger(
   const displaced: string[] = [];
   const retiredThisPass = new Set<string>();
   const leftovers: string[] = [];
+  // Pre-collect every slot that belongs to a backed mover vacating in this
+  // pass. Without this, upward/chain shifts iterated in seq order stamp onto
+  // an adjacent mover's from-slot before that mover leaves, leaving byRef[slot]
+  // and out.superseded[slot] colliding on two distinct messages.
+  const willVacate = new Set<string>();
+  for (const [rawId, seq] of seqByRawId) {
+    const current = byRaw[rawId];
+    if (current === undefined || current === BLOCKED_REF) continue;
+    const targetIndex = seq + 1;
+    if (targetIndex < MIN_INDEX || targetIndex > MAX_INDEX) continue;
+    if (current !== indexToRef(targetIndex)) willVacate.add(current);
+  }
   // MessageRefMap carries no cursor field — the caller recomputes it from the
   // highest used index (compress.ts:1047 pattern). We still track a local
   // cursor for free-number allocation during this pass.
@@ -274,13 +286,11 @@ export function restampRefsToLedger(
       if (targetIndex + 1 > nextIndex) nextIndex = targetIndex + 1;
       continue;
     }
-    // #5196: if this pass already retired the target slot (another mover
-    // vacated it into its own seq+1), stamping here would put us in a slot
-    // whose superseded mapping still names its previous occupant — a stale
-    // citation would resolve live-first to US. Park on a fresh number instead
-    // and retire nothing extra: our own from-slot simply goes live-free and
-    // below the cursor, exactly like every normal move.
-    if (retiredThisPass.has(target)) {
+    // #5196: if this pass already retired OR will vacate the target slot,
+    // stamping here would put us in a slot whose superseded mapping names its
+    // previous occupant — a stale citation would resolve live-first to US.
+    // Park on a fresh number instead.
+    if (retiredThisPass.has(target) || willVacate.has(target)) {
       leftovers.push(rawId);
       continue;
     }

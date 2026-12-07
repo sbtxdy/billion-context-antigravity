@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { configFile } from "../paths.js";
 import {
     diffRestartRequiredKeys,
+    isNamedProviderRecipeShape,
     isUrlLikeKey,
     parseBiliConfig,
     parseCacheKeepaliveSettings,
@@ -193,7 +194,7 @@ export async function handleConfigPut(
                 // references below can only fail on dangling names. Classify
                 // URL lanes via the runtime's isUrlLikeKey (incl. mitm://), not
                 // an https-only regex, or documented lanes mis-fail (#5620).
-                if (!isUrlLikeKey(url)) {
+                if (!isUrlLikeKey(url) && isNamedProviderRecipeShape(value)) {
                     try { parseNamedProviderRecipe(value); } catch (error) {
                         return sendError(res, 400, `invalid recipe on named provider "${url}": ${String(error)}`);
                     }
@@ -250,7 +251,7 @@ export async function handleConfigPut(
                 return sendError(res, 400, `invalid provider entry for ${url || "(empty)"}: ${String(error)}`);
             }
             if (!url || !route) return sendError(res, 400, `invalid provider entry: ${url || "(empty)"}`);
-            if (!isUrlLikeKey(url)) {
+            if (!isUrlLikeKey(url) && isNamedProviderRecipeShape(value)) {
                 try { parseNamedProviderRecipe(value); } catch (error) {
                     return sendError(res, 400, `invalid recipe on named provider "${url}": ${String(error)}`);
                 }

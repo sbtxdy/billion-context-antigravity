@@ -102,7 +102,16 @@ $AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.
 
 function Test-ProxyHealthy {
     try {
-        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        $iwrParams = @{
+            Uri             = $HealthUrl
+            UseBasicParsing = $true
+            TimeoutSec      = 2
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+        }
+        $resp = Invoke-WebRequest @iwrParams
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false
@@ -111,7 +120,16 @@ function Test-ProxyHealthy {
 
 function Get-ProxyHealth {
     try {
-        $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        $iwrParams = @{
+            Uri             = $HealthUrl
+            UseBasicParsing = $true
+            TimeoutSec      = 2
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+        }
+        $resp = Invoke-WebRequest @iwrParams
         if ($resp.StatusCode -ne 200) { return $null }
         if ($resp.Content) {
             try { return ($resp.Content | ConvertFrom-Json) } catch {}

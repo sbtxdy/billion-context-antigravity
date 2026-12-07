@@ -165,6 +165,56 @@ function Test-PortListening {
     return $false
 }
 
+function Get-UnverifiedListenerNodePids {
+    param([int[]]$Ports)
+    $unverified = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($p in @($Ports)) {
+        if ($p -lt 1 -or $p -gt 65535) { continue }
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $p -State Listen -ErrorAction SilentlyContinue)
+                foreach ($conn in $listeners) {
+                    $ownerPid = [int]$conn.OwningProcess
+                    if ($ownerPid -le 0) { continue }
+                    $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                    if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+                    $cmdLine = $null
+                    try {
+                        $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                        if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+                    } catch {}
+                    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+                        $null = $unverified.Add($ownerPid)
+                    }
+                }
+            } catch {}
+        }
+    }
+    if ($unverified.Count -eq 0 -and (Test-Path $PidFile) -and (Test-AnyPortListening -Ports $Ports)) {
+        $rawPid = Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $rawPid) {
+            $cleanPid = $rawPid.Trim().TrimStart([char]0xFEFF)
+            $parsedPid = 0
+            if ([int]::TryParse($cleanPid, [ref]$parsedPid) -and $parsedPid -gt 0) {
+                $pidProc = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
+                if ($pidProc -and $pidProc.ProcessName -eq 'node') {
+                    $cmdLine = $null
+                    try {
+                        $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$parsedPid" -ErrorAction SilentlyContinue
+                        if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+                    } catch {}
+                    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+                        $null = $unverified.Add($parsedPid)
+                    }
+                }
+            }
+        }
+    }
+    $out = [System.Collections.Generic.List[int]]::new()
+    foreach ($id in $unverified) { $out.Add($id) }
+    return $out.ToArray()
+}
+
 function ConvertTo-LoopbackUrlHost {
     param([string]$Address)
     if (-not $Address) { return $null }
@@ -321,7 +371,17 @@ foreach ($ep in $shutdownCandidates) {
     }
     $epUrl = "http://$($ep.UrlHost):$($ep.Port)/__bili/shutdown"
     try {
-        $resp = Invoke-WebRequest -Uri $epUrl -Method Post -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+        $iwrParams = @{
+            Uri             = $epUrl
+            Method          = 'Post'
+            UseBasicParsing = $true
+            TimeoutSec      = 3
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+        }
+        $resp = Invoke-WebRequest @iwrParams
         if ($resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
             $shutdownRequested = $true
             $stopped = $true
@@ -369,16 +429,17 @@ if ($remaining.Count -gt 0) {
 }
 
 $afterPids = @(Get-BiliProxyPids)
+$unverifiedNodePids = @(Get-UnverifiedListenerNodePids -Ports $watchPortArr)
 if ($initialPids.Count -gt 0 -and $afterPids.Count -lt $initialPids.Count) {
     $stopped = $true
 }
 
-# 4. Clean up PID file only after all proxy processes have exited
-if ($afterPids.Count -eq 0) {
+# 4. Clean up PID file only after all verified and unverified node listeners have exited
+if ($afterPids.Count -eq 0 -and $unverifiedNodePids.Count -eq 0) {
     if (Test-Path $PidFile) {
         Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
     }
-} else {
+} elseif ($afterPids.Count -gt 0) {
     try {
         [System.IO.File]::WriteAllText($PidFile, "$($afterPids[0])`n", [System.Text.UTF8Encoding]::new($false))
     } catch {}
@@ -386,6 +447,9 @@ if ($afterPids.Count -eq 0) {
 
 if ($afterPids.Count -gt 0) {
     Write-Host "[WARN] 仍有残留 billion-context 代理进程未能退出 (PID=$($afterPids -join ', '))，已保留 bili-proxy.pid 以便排查。" -ForegroundColor Yellow
+} elseif ($unverifiedNodePids.Count -gt 0) {
+    Write-Host "[ERROR] 代理端口 ($($watchPortArr -join ', ')) 仍被无法读取命令行的 node 进程占用 (PID=$($unverifiedNodePids -join ', '))，已保留 bili-proxy.pid 以便排查。" -ForegroundColor Red
+    exit 1
 } elseif ($stopped) {
     Write-Host "[OK] billion-context 本地代理已停止。" -ForegroundColor Green
 } else {

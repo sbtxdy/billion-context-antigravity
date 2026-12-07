@@ -219,6 +219,7 @@ test("#3192: a dropped message's DEAD ref is never re-advertised by the receipt 
     // pin that source so the two surfaces cannot drift apart again (#2778 promise).
     const live = liveCompressionRanges(ctx);
     assert.ok(live);
+    assert.ok(live.ranges.length > 0, "expected >=1 live compression range around dead ref");
     for (const r of live.ranges) {
         assert.ok(!spanContains(r.startRef, r.endRef, 5), `${r.startRef}..${r.endRef} must not span the dead ref m00005`);
     }
