@@ -61,6 +61,10 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
   const rng = mulberry32(0x4b91e207);
   const core = createCore({ countTokens: defaultCountTokens });
 
+  let t1CreatedTotal = 0;
+  let t2CreatedCount = 0;
+  let retiredCheckedCount = 0;
+
   for (let trial = 0; trial < 50; trial++) {
     const cfg = lsmConfig();
     let state = createInitialState();
@@ -152,6 +156,7 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
       }
 
       state = applied.state;
+      t1CreatedTotal += applied.result.blocksCreated;
       assertDisjointActiveBlocks(state, `trial=${trial} step=${s}`);
 
       // Clone-preservation invariant: on noop (blocksCreated === 0), viewLatches / digest /
@@ -245,26 +250,22 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
     if (activeBeforeT2.length >= 2) {
       const b1 = activeBeforeT2[0]!;
       const b2 = activeBeforeT2[1]!;
-      const startRef = b1.startRef ?? state.messageRefs.byRaw[b1.effectiveMessageIds[0]!]!;
-      const endRef = b2.endRef ?? state.messageRefs.byRaw[b2.effectiveMessageIds[b2.effectiveMessageIds.length - 1]!]!;
-      if (startRef && endRef && startRef !== "m?????" && endRef !== "m?????") {
-        const t2Out = core.applyCompression({
-          state,
-          messages,
-          config: cfg,
-          compressCallId: `cmp_t2_${trial}`,
-          ranges: [{ startRef, endRef, summary: `T2 distilled ${trial}`, topic: "t2" }],
-        });
-        const t2Block = t2Out.state.blocks.find((b) => b.tier >= 2 && b.active);
-        if (t2Block) {
-          const collected = collectBlockContent(t2Out.state, t2Block.blockId, { full: false });
-          assert.ok(collected.blocksUsed.length >= 2, `trial=${trial}: T2 collectBlockContent({full:false}) must include child blocks even though active===false`);
-          for (const childId of t2Block.directBlockIds) {
-            const child = t2Out.state.blocks.find((b) => b.blockId === childId);
-            if (child && !child.expanded && !child.restoredInline) {
-              assert.ok(collected.content.includes(child.summary), `trial=${trial}: T2 content must include child ${childId} summary`);
-            }
-          }
+      const t2Out = core.applyCompression({
+        state,
+        messages,
+        config: cfg,
+        compressCallId: `cmp_t2_${trial}`,
+        ranges: [{ startRef: b1.blockId, endRef: b2.blockId, summary: `T2 distilled ${trial}`, topic: "t2" }],
+      });
+      const t2Block = t2Out.state.blocks.find((b) => b.tier >= 2 && b.active);
+      assert.ok(t2Block, `trial=${trial}: merging active blocks ${b1.blockId}..${b2.blockId} must create an active T2 block`);
+      t2CreatedCount++;
+      const collected = collectBlockContent(t2Out.state, t2Block, messages, { full: false });
+      assert.ok(collected.count >= 2, `trial=${trial}: T2 collectBlockContent({full:false}) must include child blocks even though active===false`);
+      for (const childId of t2Block.directBlockIds) {
+        const child = t2Out.state.blocks.find((b) => b.blockId === childId);
+        if (child && !child.expanded && !child.restoredInline) {
+          assert.ok(collected.text.includes(child.summary), `trial=${trial}: T2 text must include child ${childId} summary`);
         }
       }
     }
@@ -290,14 +291,14 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
         contentType: "tool-result",
         toolName: "compress",
         toolCallId: call1.toolCallId!,
-        text: "Compressed",
+        text: `[Compressed ${older.blockId}: older summary saved]`,
       };
       const call2: CoreMessage = {
         id: `call_line_2_${trial}`,
         role: "assistant",
         contentType: "tool-call",
         toolName: "compress",
-        toolCallId: newer.compressCallId ?? `cmp_${trial}_1`,
+        toolCallId: newer.compressCallId && newer.compressCallId !== call1.toolCallId ? newer.compressCallId : `cmp_${trial}_1_distinct`,
         text: JSON.stringify({ content: `${newer.startRef ?? "m00003"}–${newer.endRef ?? "m00004"} newer\n${newer.summary}` }),
       };
       const res2: CoreMessage = {
@@ -306,7 +307,7 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
         contentType: "tool-result",
         toolName: "compress",
         toolCallId: call2.toolCallId!,
-        text: "Compressed",
+        text: `[Compressed ${newer.blockId}: newer summary saved]`,
       };
       const wire = [...messages, call1, res1, call2, res2, { id: `tail_${trial}`, role: "user", contentType: "text", text: `follow up ${tailMsg.id}` } as CoreMessage];
       // Exercise real buildNodes pipeline order: prune runs BEFORE hideConsumedCompressCalls
@@ -318,10 +319,14 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
       const hidden = hideConsumedCompressCalls(state, wire, (n) => n === "compress");
       const retiredCall = hidden.messages.find((m) => m.id === call1.id);
       if (retiredCall && isRetiredCompressCallStub(retiredCall.text)) {
+        retiredCheckedCount++;
         const pruned = prune(hidden.messages, state, { isCompressTool: (n) => n === "compress" });
         const summaryIds = new Set(pruned.filter((m) => isSummaryMessageId(m.id)).map((m) => summaryBlockIdOf(m.id)));
         assert.ok(summaryIds.has(older.blockId), `trial=${trial}: retired call1 stub must NOT suppress ${summaryMessageId(older.blockId)} in prune`);
       }
     }
   }
+  assert.ok(t1CreatedTotal >= 20, `expected >=20 T1 blocks across 50 trials, got ${t1CreatedTotal}`);
+  assert.ok(t2CreatedCount >= 10, `expected >=10 T2 merge checks across 50 trials, got ${t2CreatedCount}`);
+  assert.ok(retiredCheckedCount >= 10, `expected >=10 retired compress stub checks across 50 trials, got ${retiredCheckedCount}`);
 });

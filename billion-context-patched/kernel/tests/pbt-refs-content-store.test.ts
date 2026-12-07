@@ -113,11 +113,12 @@ test("PBT: restampRefsToLedger + restampContentStore preserves live bijection, n
       assert.equal(afterRaw[rId], ref, `seed=${SEED} case=${c}: byRaw[${rId}] must point back to ${ref}`);
     }
 
-    // Invariant 2: #5196 / S13c slot retirement & ownership rule:
+    // Invariant 2: #5196 / S13c slot retirement & strict zero-overlap rule:
     // - Every superseded oldRef is no longer held by its previous owner.
-    // - If an oldRef still appears in afterRef, it must have been claimed by a
-    //   mover whose authoritative ledger seat (seq+1) IS oldRef — never by a
-    //   re-homed/parked mover or a third party taking an already-vacated seat.
+    // - When prevRawId is a backed mover (present in seqByRawId), its vacated
+    //   oldRef stays retired (afterRef[oldRef] === undefined) regardless of map order.
+    // - When prevRawId is an unbacked occupant displaced by a backed mover (S13c),
+    //   any new occupant must have seq+1 === oldRef.
     for (const [oldRef, prevRawId] of outcome.superseded) {
       assert.notEqual(
         afterRaw[prevRawId],
@@ -125,7 +126,13 @@ test("PBT: restampRefsToLedger + restampContentStore preserves live bijection, n
         `seed=${SEED} case=${c}: ${prevRawId} still holds its superseded ref ${oldRef}`,
       );
       const currentOwner = afterRef[oldRef];
-      if (currentOwner !== undefined) {
+      if (seqByRawId.has(prevRawId)) {
+        assert.equal(
+          currentOwner,
+          undefined,
+          `seed=${SEED} case=${c}: vacated backed mover ref ${oldRef} (from ${prevRawId}) was reused by ${currentOwner}`,
+        );
+      } else if (currentOwner !== undefined) {
         const ownerSeq = seqByRawId.get(currentOwner);
         assert.ok(
           ownerSeq !== undefined && indexToRef(ownerSeq + 1) === oldRef,

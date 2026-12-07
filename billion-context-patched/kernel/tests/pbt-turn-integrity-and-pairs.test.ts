@@ -33,6 +33,7 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
   const rng = mulberry32(0x9e3779b1);
   const core = createCore({ countTokens: defaultCountTokens });
   const cfg = pairConfig();
+  let createdBlocksTotal = 0;
 
   for (let trial = 0; trial < 50; trial++) {
     const messages: CoreMessage[] = [];
@@ -139,6 +140,7 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
           ranges: [{ startRef: refA, endRef: refB, summary: `pair-safe summary ${trial}/${f}`, topic: "pbt" }],
         });
         state = res.state;
+        createdBlocksTotal += res.result.blocksCreated;
       } catch {
         // BoundaryNotFoundError or invalid partial boundary is acceptable; check state invariants below
       }
@@ -201,4 +203,5 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
       }
     }
   }
+  assert.ok(createdBlocksTotal >= 15, `expected >=15 real folds across 50 trials, got ${createdBlocksTotal}`);
 });
