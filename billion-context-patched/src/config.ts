@@ -3355,7 +3355,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const bpo = bp as Record<string, unknown>;
             const cleaned: Partial<BatchPruneConfig> = {};
-            const boolKeys = new Set(["enabled", "dedupReads", "dedupCommands", "purgeErrorInputs", "shedOldMedia", "snipEnabled", "snipYieldToCompress"]);
+            const boolKeys = new Set(["enabled", "dedupReads", "dedupCommands", "purgeErrorInputs", "shedOldMedia", "idleColdUseCalibratedTtl", "snipEnabled", "snipYieldToCompress"]);
             const intKeys = new Set([
                 "preserveRecentMessages",
                 "errorMinAgeTurns",
@@ -3384,6 +3384,9 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 } else if (floatNonNegKeys.has(key)) {
                     if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = v;
+                } else if (key === "idleColdTtlMultiplier") {
+                    if (typeof v !== "number" || !Number.isFinite(v) || v < 1 || v > 4) { ok = false; continue; }
+                    cleaned.idleColdTtlMultiplier = v;
                 } else if (ratioKeys.has(key)) {
                     if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > 1) { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = v;

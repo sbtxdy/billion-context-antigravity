@@ -2212,7 +2212,7 @@ async function forwardCaptured(
                                           })
                                         : undefined;
                                 const bpRes = applyBatchPrunePass(out, {
-                                    config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0 },
+                                    config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0, idleColdUseCalibratedTtl: false },
                                     ledger: bpLedger,
                                     foldJustCommitted: true,
                                     advanceTurn: false,

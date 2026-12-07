@@ -32,6 +32,11 @@ import { _resetSessionsForTest, acquireInFlight, createSession, getSession, mark
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 import { applyRanges } from "../src/stream.js";
 import { parseCompressInput } from "../src/compress-tool.js";
+import {
+    _resetTtlCalibrationForTest,
+    getConfirmedColdThresholdMs,
+    recordTtlObservation,
+} from "../src/ttl-calibration.js";
 
 const countTokens = (text: string) => Math.ceil(text.length / 4);
 
@@ -389,6 +394,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
     assert.equal(merged.modelContextLimit, 524_288);
     assert.equal(merged.batchPrune?.idleColdMinutes, 0);
+    assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
+    assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(merged.batchPrune?.snipEnabled, true);
     assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
@@ -400,6 +407,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
     assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 0);
+    assert.equal(kernelCfg.batchPrune?.idleColdUseCalibratedTtl, true);
+    assert.equal(kernelCfg.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.88);
     assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.74);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
@@ -415,6 +424,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     const claudeMerged = mergeCompress(globalParsed, providerParsed, claudeModelParsed);
     assert.equal(claudeMerged.modelContextLimit, 840_000);
     assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 0);
+    assert.equal(claudeMerged.batchPrune?.idleColdUseCalibratedTtl, true);
+    assert.equal(claudeMerged.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.84);
     assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.70);
 
@@ -425,6 +436,9 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.equal(parseCompressSettings({ batchPrune: { snipTriggerRatio: 0.5, snipTargetRatio: 0.7 } }), undefined);
     assert.equal(parseCompressSettings({ batchPrune: { horizonTurns: 0 } }), undefined);
     assert.equal(parseCompressSettings({ batchPrune: { idleColdMinutes: -5 } }), undefined);
+    assert.equal(parseCompressSettings({ batchPrune: { idleColdUseCalibratedTtl: "yes" } }), undefined);
+    assert.equal(parseCompressSettings({ batchPrune: { idleColdTtlMultiplier: 0.9 } }), undefined);
+    assert.equal(parseCompressSettings({ batchPrune: { idleColdTtlMultiplier: 4.5 } }), undefined);
 });
 
 test("P0/P1 guards: ingestClean preserves CCR placeholders, replay deducts snip baseline, ACP tools & allowCcrArchive gated", () => {
@@ -2330,4 +2344,389 @@ test("AC-15: emergency-snip prioritizes non-excluded tools then losslessly archi
     });
     assert.equal(idleRes.committedNow, 0, "idle-tool-fold must still skip excludeTools (read_file)");
     assert.equal(idleRes.messages[8]!.text, oldRead1);
+});
+
+test("getConfirmedColdThresholdMs enforces minimum samples, isolates model families, resists fluke evictions, and caps overnight outliers", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const neon = "gemini-4-neon-xhigh";
+        const hydrogen = "gemini-4-hydrogen-xhigh";
+        const noisyModel = "gemini-4-argon-xhigh";
+        const overnightModel = "gemini-4-carbon-xhigh";
+        const min = 60_000;
+        let ts = 1_700_000_000_000;
+
+        // 1. Uncalibrated -> null
+        assert.equal(getConfirmedColdThresholdMs(origin, neon), null);
+
+        // Fewer than 3 warm or fewer than 2 cold above warmP90 -> null
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 5 * min, outcome: "warm", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 15 * min, outcome: "warm", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 35 * min, outcome: "cold", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 38 * min, outcome: "cold", ts: ts += 1000 });
+        assert.equal(getConfirmedColdThresholdMs(origin, neon), null, "<3 warm hits must return null");
+
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 25 * min, outcome: "warm", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 28 * min, outcome: "warm", ts: ts += 1000 });
+        const neonThresh = getConfirmedColdThresholdMs(origin, neon);
+        assert.ok(neonThresh, "Neon calibrated with 4 warm + 2 clean cold");
+        assert.equal(neonThresh.coldAnchorMs, 38 * min);
+        assert.equal(neonThresh.warmBoundMs, 28 * min);
+        assert.equal(neonThresh.thresholdMs, Math.round(38 * min * 1.15)); // 43.7m
+
+        // 2. Same origin, shorter-TTL model family (Hydrogen ~5m) stays completely isolated
+        for (const g of [1 * min, 2 * min, 4 * min]) {
+            recordTtlObservation({ upstream: origin, model: hydrogen, gapMs: g, outcome: "warm", ts: ts += 1000 });
+        }
+        for (const g of [6 * min, 7 * min]) {
+            recordTtlObservation({ upstream: origin, model: hydrogen, gapMs: g, outcome: "cold", ts: ts += 1000 });
+        }
+        const hydroThresh = getConfirmedColdThresholdMs(origin, hydrogen);
+        assert.ok(hydroThresh);
+        assert.equal(hydroThresh.coldAnchorMs, 7 * min);
+        assert.equal(hydroThresh.thresholdMs, Math.round(7 * min * 1.15)); // 8.05m
+        assert.equal(getConfirmedColdThresholdMs(origin, neon)?.thresholdMs, Math.round(38 * min * 1.15));
+
+        // 3. Single fluke early eviction inside warm window (e.g. 4m) does not collapse Neon threshold
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 29 * min, outcome: "warm", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model: neon, gapMs: 4 * min, outcome: "cold", ts: ts += 1000 });
+        const neonAfterFluke = getConfirmedColdThresholdMs(origin, neon);
+        assert.ok(neonAfterFluke, "one fluke eviction out of 3 cold samples still clears >=50% guard");
+        assert.equal(neonAfterFluke.coldAnchorMs, 38 * min);
+        assert.equal(neonAfterFluke.thresholdMs, Math.round(38 * min * 1.15));
+
+        // 4. Noisy non-TTL relay (>=50% cold misses inside warmP90) -> null
+        for (const g of [5 * min, 15 * min, 25 * min]) {
+            recordTtlObservation({ upstream: origin, model: noisyModel, gapMs: g, outcome: "warm", ts: ts += 1000 });
+        }
+        for (const g of [2 * min, 4 * min, 6 * min, 35 * min, 38 * min]) {
+            recordTtlObservation({ upstream: origin, model: noisyModel, gapMs: g, outcome: "cold", ts: ts += 1000 });
+        }
+        assert.equal(getConfirmedColdThresholdMs(origin, noisyModel), null, "noisy relay dominated by mid-window misses must return null");
+
+        // 5. Overnight-only cold misses (8h / 10h) cap coldAnchorMs at 60m (69m @ 1.15x),
+        //    unless an actual warm hit >60m (75m) raises the floor
+        for (const g of [10 * min, 20 * min, 25 * min]) {
+            recordTtlObservation({ upstream: origin, model: overnightModel, gapMs: g, outcome: "warm", ts: ts += 1000 });
+        }
+        for (const g of [480 * min, 600 * min]) {
+            recordTtlObservation({ upstream: origin, model: overnightModel, gapMs: g, outcome: "cold", ts: ts += 1000 });
+        }
+        const overnightCapped = getConfirmedColdThresholdMs(origin, overnightModel);
+        assert.ok(overnightCapped);
+        assert.equal(overnightCapped.coldAnchorMs, 60 * min);
+        assert.equal(overnightCapped.thresholdMs, Math.round(60 * min * 1.15)); // 69m
+
+        recordTtlObservation({ upstream: origin, model: overnightModel, gapMs: 75 * min, outcome: "warm", ts: ts += 1000 });
+        const overnightWarmRaised = getConfirmedColdThresholdMs(origin, overnightModel);
+        assert.ok(overnightWarmRaised);
+        assert.equal(overnightWarmRaised.warmBoundMs, 75 * min);
+        assert.equal(overnightWarmRaised.coldAnchorMs, 75 * min);
+        assert.equal(overnightWarmRaised.thresholdMs, Math.round(75 * min * 1.15)); // 86.25m
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("applyBatchPrunePass honors calibratedIdleColdMs, lastUpstreamAtMs freshness, and static-minutes fallback precedence", () => {
+    const t0 = 1_700_000_000_000;
+    const min = 60_000;
+    const oldOut = makeText("old-calibrated-tool", 4_000);
+    const recentOut = makeText("recent-calibrated-tool", 800);
+    const messages: BiliMessage[] = [
+        makeUserMsg("u1", "start"),
+        makeGoogleAssistantCall("c1", "call1", "bash", { cmd: "cat big.log" }),
+        makeGoogleToolResult("r1", "call1", "bash", oldOut),
+        makeUserMsg("u2", "next"),
+        makeGoogleAssistantCall("c2", "call2", "bash", { cmd: "git status" }),
+        makeGoogleToolResult("r2", "call2", "bash", recentOut),
+    ];
+    const refByRawId = { r1: "m00003", r2: "m00006" };
+    const calibratedThresholdMs = Math.round(38 * min * 1.15); // 43.7m
+
+    const baseCfg = {
+        enabled: true,
+        dedupReads: false,
+        dedupCommands: false,
+        purgeErrorInputs: false,
+        shedOldMedia: false,
+        snipEnabled: false,
+        preserveRecentMessages: 2,
+        idleColdMinutes: 0,
+        idleColdUseCalibratedTtl: true,
+        idleColdTtlMultiplier: 1.15,
+        idleMinToolTokens: 500,
+        idleKeepRecentTools: 1,
+        minSavingsTokens: 500,
+        minCooldownTurns: 10,
+    };
+
+    // 1. Uncalibrated (calibratedIdleColdMs undefined) with idleColdMinutes=0 never fires even after 2h
+    const prime = applyBatchPrunePass(messages, {
+        config: baseCfg,
+        ledger: createBatchPruneLedger(),
+        nowMs: t0,
+        contentStore: createContentStore(),
+        refByRawId,
+        countTokens,
+    });
+    const afterTwoHoursUncalibrated = applyBatchPrunePass(messages, {
+        config: baseCfg,
+        ledger: prime.ledger,
+        nowMs: t0 + 120 * min,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(afterTwoHoursUncalibrated.committedNow, 0);
+    assert.equal(afterTwoHoursUncalibrated.idleColdTriggered, false);
+    assert.equal(afterTwoHoursUncalibrated.idleColdSource, undefined);
+
+    // 2. Calibrated threshold stays off below 43.7m and respects minSavingsTokens
+    const belowCalibrated = applyBatchPrunePass(messages, {
+        config: baseCfg,
+        ledger: prime.ledger,
+        nowMs: t0 + 40 * min,
+        calibratedIdleColdMs: calibratedThresholdMs,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(belowCalibrated.committedNow, 0);
+    assert.equal(belowCalibrated.idleColdTriggered, false);
+
+    // 3. lastUpstreamAtMs newer than ledger.lastPassAtMs prevents false idle trigger
+    const guardedByUpstream = applyBatchPrunePass(messages, {
+        config: baseCfg,
+        ledger: { ...prime.ledger, lastPassAtMs: t0 },
+        nowMs: t0 + 45 * min,
+        lastUpstreamAtMs: t0 + 40 * min,
+        calibratedIdleColdMs: calibratedThresholdMs,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(guardedByUpstream.committedNow, 0);
+    assert.equal(guardedByUpstream.idleColdTriggered, false);
+
+    // 4. Calibrated threshold overrides static idleColdMinutes=10 (blocked at 15m, fires at 45m)
+    const staticOverridden = applyBatchPrunePass(messages, {
+        config: { ...baseCfg, idleColdMinutes: 10 },
+        ledger: { ...prime.ledger, lastPassAtMs: t0 },
+        nowMs: t0 + 15 * min,
+        calibratedIdleColdMs: calibratedThresholdMs,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(staticOverridden.committedNow, 0);
+    assert.equal(staticOverridden.idleColdTriggered, false);
+
+    // 5. Fallback to static idleColdMinutes=10 when calibratedIdleColdMs is omitted
+    const staticFallback = applyBatchPrunePass(messages, {
+        config: { ...baseCfg, idleColdMinutes: 10 },
+        ledger: { ...prime.ledger, lastPassAtMs: t0 },
+        nowMs: t0 + 15 * min,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(staticFallback.gateReason, "idle-cold-cache");
+    assert.equal(staticFallback.idleColdTriggered, true);
+    assert.equal(staticFallback.idleColdSource, "static-minutes");
+    assert.equal(staticFallback.idleColdThresholdMs, 10 * min);
+    assert.equal(staticFallback.idleColdElapsedMs, 15 * min);
+
+    // 6. Calibrated idle-cold-cache fires at >= 43.7m and archives losslessly to CCR
+    const blockedSmall = applyBatchPrunePass(messages, {
+        config: { ...baseCfg, minSavingsTokens: 50_000 },
+        ledger: { ...prime.ledger, lastPassAtMs: t0 },
+        nowMs: t0 + 45 * min,
+        calibratedIdleColdMs: calibratedThresholdMs,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(blockedSmall.committedNow, 0);
+    assert.equal(blockedSmall.gateReason, "below-min-savings");
+    assert.equal(blockedSmall.idleColdTriggered, false);
+
+    const calibratedFired = applyBatchPrunePass(messages, {
+        config: baseCfg,
+        ledger: { ...prime.ledger, lastPassAtMs: t0 },
+        nowMs: t0 + 45 * min,
+        lastUpstreamAtMs: t0,
+        calibratedIdleColdMs: calibratedThresholdMs,
+        contentStore: prime.contentStore,
+        refByRawId,
+        countTokens,
+    });
+    assert.equal(calibratedFired.gateReason, "idle-cold-cache");
+    assert.equal(calibratedFired.idleColdTriggered, true);
+    assert.equal(calibratedFired.idleColdSource, "calibrated-ttl");
+    assert.equal(calibratedFired.idleColdThresholdMs, calibratedThresholdMs);
+    assert.equal(calibratedFired.idleColdElapsedMs, 45 * min);
+    assert.equal(calibratedFired.committedNow, 1);
+    assert.ok(isStoredPlaceholderText(calibratedFired.messages[2]!.text!));
+    const ret = applyRetrieve({ store: calibratedFired.contentStore!, ref: "m00003" });
+    assert.equal(ret.ok && ret.text, oldOut);
+});
+
+test("prepareGoogle wires calibrated TTL idle-cold-cache end-to-end while guarding uncalibrated sessions and internalRebuild turns", async () => {
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-neon-xhigh";
+        const core = createCore();
+        const prompts = resolvePrompts(undefined);
+        const baseOpts = loadOptions({});
+        const fakeReq = { headers: {} } as unknown as import("node:http").IncomingMessage;
+        const ccrCfg = { enabled: true, minToolTokens: 50_000 };
+        const bpCfg = applyCompressSettings(defaultConfig(524_288), 524_288, {
+            ccr: ccrCfg,
+            batchPrune: {
+                enabled: true,
+                dedupReads: false,
+                dedupCommands: false,
+                purgeErrorInputs: false,
+                shedOldMedia: false,
+                snipEnabled: false,
+                preserveRecentMessages: 2,
+                idleColdMinutes: 0,
+                idleColdUseCalibratedTtl: true,
+                idleColdTtlMultiplier: 1.15,
+                idleMinToolTokens: 250,
+                idleKeepRecentTools: 1,
+                minSavingsTokens: 500,
+                minCooldownTurns: 10,
+            },
+        }) as Config;
+
+        const oldBashOut = makeText("old-e2e-bash", 12_000);
+        const recentBashOut = makeText("recent-e2e-bash", 1_600);
+        const makeBody = () => ({
+            contents: [
+                { role: "user", parts: [{ text: "investigate logs" }] },
+                { role: "model", parts: [{ functionCall: { id: "c_old", name: "bash", args: { cmd: "cat app.log" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_old", name: "bash", response: { output: oldBashOut } } }] },
+                { role: "model", parts: [{ functionCall: { id: "c_new", name: "bash", args: { cmd: "git status" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "c_new", name: "bash", response: { output: recentBashOut } } }] },
+                { role: "user", parts: [{ text: "back after break" }] },
+            ],
+        });
+
+        // 1. Uncalibrated bucket: 2h idle does NOT trigger idle-cold-cache
+        const uncalSession = getSession("ttl-e2e-uncalibrated");
+        storeEffectiveCcr(uncalSession, ccrCfg);
+        uncalSession.metadata.batchPrune = {
+            ...createBatchPruneLedger(),
+            lastPassAtMs: Date.now() - 120 * 60_000,
+        };
+        const uncalPrep = await prepareGoogle(
+            makeBody(),
+            baseOpts,
+            core,
+            bpCfg,
+            prompts,
+            {},
+            () => {},
+            uncalSession,
+            false,
+            524_288,
+            model,
+            true,
+            false,
+            origin,
+            fakeReq,
+        );
+        const uncalBp = uncalPrep.session.metadata.batchPrune as { committed?: Record<string, { kind: string }> };
+        assert.equal(Object.keys(uncalBp.committed ?? {}).length, 0, "uncalibrated bucket must not trigger idle-cold-cache");
+
+        // Calibrate Neon bucket (~38m cold -> ~43.7m threshold)
+        const min = 60_000;
+        let sampleTs = Date.now() - 200 * min;
+        for (const g of [5 * min, 15 * min, 25 * min, 28 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "warm", ts: sampleTs += 1000 });
+        }
+        for (const g of [35 * min, 38 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "cold", ts: sampleTs += 1000 });
+        }
+
+        // 2. internalRebuild=true must NEVER trigger idle-cold-cache even when calibrated & idle >= threshold
+        const rebuildSession = getSession("ttl-e2e-internal-rebuild");
+        storeEffectiveCcr(rebuildSession, ccrCfg);
+        rebuildSession.metadata.batchPrune = {
+            ...createBatchPruneLedger(),
+            lastPassAtMs: Date.now() - 60 * min,
+        };
+        const rebuildPrep = await prepareGoogle(
+            makeBody(),
+            baseOpts,
+            core,
+            bpCfg,
+            prompts,
+            {},
+            () => {},
+            rebuildSession,
+            false,
+            524_288,
+            model,
+            true,
+            false,
+            origin,
+            fakeReq,
+            true,
+        );
+        const rebuildBp = rebuildPrep.session.metadata.batchPrune as { committed?: Record<string, { kind: string }> };
+        assert.equal(Object.keys(rebuildBp.committed ?? {}).length, 0, "internalRebuild must never trigger idle-cold-cache");
+
+        // 3. Normal turn after calibrated threshold fires idle-tool-fold & logs calibrated-ttl
+        const calSession = getSession("ttl-e2e-calibrated");
+        storeEffectiveCcr(calSession, ccrCfg);
+        const idleStart = Date.now() - 60 * min;
+        calSession.metadata.batchPrune = {
+            ...createBatchPruneLedger(),
+            lastPassAtMs: idleStart,
+        };
+        calSession.metadata.cacheLedger = { lines: [{ at: idleStart }] };
+        const infoLogs: string[] = [];
+        const calPrep = await prepareGoogle(
+            makeBody(),
+            baseOpts,
+            core,
+            bpCfg,
+            prompts,
+            {},
+            (level, msg) => {
+                if (level === "info") infoLogs.push(msg);
+            },
+            calSession,
+            false,
+            524_288,
+            model,
+            true,
+            false,
+            origin,
+            fakeReq,
+        );
+        const calBp = calPrep.session.metadata.batchPrune as { committed?: Record<string, { kind: string }> };
+        const committedEntries = Object.values(calBp.committed ?? {});
+        assert.equal(committedEntries.length, 1);
+        assert.equal(committedEntries[0]?.kind, "idle-tool-fold");
+        const storeRefs = Object.keys(contentStoreOf(calPrep.session)?.byRef ?? {});
+        assert.equal(storeRefs.length, 1);
+        const recovered = applyRetrieve({ store: contentStoreOf(calPrep.session)!, ref: storeRefs[0]! });
+        assert.equal(recovered.ok && recovered.text, oldBashOut);
+        assert.ok(
+            infoLogs.some((m) => m.includes("gate=idle-cold-cache") && m.includes("calibrated-ttl")),
+            `expected calibrated-ttl idle log, got: ${infoLogs.join(" | ")}`,
+        );
+    } finally {
+        _resetTtlCalibrationForTest();
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
 });

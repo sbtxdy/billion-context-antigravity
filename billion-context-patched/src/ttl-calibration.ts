@@ -22,6 +22,17 @@ const MIN_COLD_GAP_MS = 60_000;
 const MAX_SAMPLES_PER_KEY = 64;
 const MAX_SAMPLES_PER_OUTCOME = 32;
 const MAX_KEYS = 32;
+const DEFAULT_COLD_SAFETY_MULTIPLIER = 1.15;
+const MIN_COLD_SAFETY_MULTIPLIER = 1;
+const MAX_COLD_SAFETY_MULTIPLIER = 4;
+
+interface ConfirmedColdThreshold {
+    thresholdMs: number;
+    coldAnchorMs: number;
+    warmBoundMs: number;
+    warmSamples: number;
+    coldSamples: number;
+}
 
 interface TtlSample {
     gapMs: number;
@@ -270,6 +281,63 @@ export function getEffectiveTtlThresholdMs(upstream?: string, model?: string): n
     if (!samples || samples.length === 0) return DEFAULT_LEDGER_TTL_GAP_MS;
     const est = computeInterval(samples);
     return est.source === "calibrated" ? est.effectiveTtlMs : DEFAULT_LEDGER_TTL_GAP_MS;
+}
+
+/**
+ * Conservative empirical threshold after which the upstream prompt cache for
+ * `(upstream, modelFamily)` is reliably past its TTL expiry. Requires at least
+ * 3 warm hits and 2 clean cold misses above the p90 warm bound (filtering out
+ * mid-window random evictions), taking an upper median capped at 60 min (or
+ * `warmMaxMs` when larger) times a safety multiplier so hot caches are never
+ * broken prematurely. Returns `null` when uncalibrated or noisy.
+ */
+export function getConfirmedColdThresholdMs(
+    upstream?: string,
+    model?: string,
+    safetyMultiplier = DEFAULT_COLD_SAFETY_MULTIPLIER,
+): ConfirmedColdThreshold | null {
+    const samples = buckets.get(ttlBucketKey(upstream, model));
+    if (!samples || samples.length === 0) return null;
+
+    const warmGaps = samples
+        .filter((s) => s.outcome === "warm" && s.gapMs >= MIN_WARM_GAP_MS)
+        .map((s) => s.gapMs)
+        .sort((a, b) => a - b);
+    const coldGaps = samples
+        .filter((s) => s.outcome === "cold" && s.gapMs >= MIN_COLD_GAP_MS)
+        .map((s) => s.gapMs)
+        .sort((a, b) => a - b);
+
+    if (warmGaps.length < 3 || coldGaps.length < 2) return null;
+
+    const warmP90Ms =
+        warmGaps.length >= 5
+            ? warmGaps[Math.floor((warmGaps.length - 1) * 0.9)]!
+            : warmGaps[warmGaps.length - 1]!;
+    const warmMaxMs = warmGaps[warmGaps.length - 1]!;
+
+    const coldAboveWarm = coldGaps.filter((g) => g > warmP90Ms);
+    if (coldAboveWarm.length < 2 || coldAboveWarm.length < Math.ceil(coldGaps.length * 0.5)) {
+        return null;
+    }
+
+    const medianIdx = Math.ceil((coldAboveWarm.length - 1) * 0.5);
+    const rawColdAnchorMs = coldAboveWarm[medianIdx]!;
+    const cappedColdAnchorMs = Math.min(rawColdAnchorMs, Math.max(MAX_CALIBRATED_TTL_MS, warmMaxMs));
+    const anchorMs = Math.max(cappedColdAnchorMs, warmMaxMs, MIN_CALIBRATED_TTL_MS);
+    const rawMult =
+        typeof safetyMultiplier === "number" && Number.isFinite(safetyMultiplier)
+            ? safetyMultiplier
+            : DEFAULT_COLD_SAFETY_MULTIPLIER;
+    const mult = clampMs(rawMult, MIN_COLD_SAFETY_MULTIPLIER, MAX_COLD_SAFETY_MULTIPLIER);
+
+    return {
+        thresholdMs: Math.round(anchorMs * mult),
+        coldAnchorMs: cappedColdAnchorMs,
+        warmBoundMs: warmMaxMs,
+        warmSamples: warmGaps.length,
+        coldSamples: coldAboveWarm.length,
+    };
 }
 
 export function getTtlStatus(

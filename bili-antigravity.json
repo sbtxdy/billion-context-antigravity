@@ -92,6 +92,8 @@
         "deferInLoopFoldRefresh": true,
         "batchPrune": {
           "idleColdMinutes": 0,
+          "idleColdUseCalibratedTtl": true,
+          "idleColdTtlMultiplier": 1.15,
           "snipTriggerRatio": 0.88,
           "snipTargetRatio": 0.74
         }

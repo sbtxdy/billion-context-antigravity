@@ -30,6 +30,7 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
+import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
@@ -845,11 +846,30 @@ export async function prepareGoogle(
                           blocks: session.state.blocks,
                       })
                     : undefined;
+            const effectiveBpConfig =
+                internalRebuild === true
+                    ? { ...resolvedCfg.batchPrune, idleColdMinutes: 0, idleColdUseCalibratedTtl: false }
+                    : resolvedCfg.batchPrune;
+            const ttlModelName =
+                model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined);
+            const confirmedCold =
+                internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true
+                    ? getConfirmedColdThresholdMs(upstreamOrigin, ttlModelName, effectiveBpConfig.idleColdTtlMultiplier)
+                    : null;
+            const ledMeta = session.metadata?.cacheLedger as { lines?: Array<{ at?: number }> } | undefined;
+            const lastLedgerAt =
+                Array.isArray(ledMeta?.lines) && ledMeta.lines.length > 0
+                    ? ledMeta.lines[ledMeta.lines.length - 1]?.at
+                    : undefined;
             const bpRes = applyBatchPrunePass(egressMessages, {
-                config: resolvedCfg.batchPrune,
+                config: effectiveBpConfig,
                 ledger: bpLedger,
                 foldJustCommitted: hasPendingFoldPrune,
                 advanceTurn: internalRebuild !== true,
+                ...(confirmedCold ? { calibratedIdleColdMs: confirmedCold.thresholdMs } : {}),
+                ...(typeof lastLedgerAt === "number" && Number.isFinite(lastLedgerAt) && lastLedgerAt > 0
+                    ? { lastUpstreamAtMs: lastLedgerAt }
+                    : {}),
                 cachedPrefixTokens:
                     session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0
                         ? session.stats.lastInputTokens
@@ -900,7 +920,11 @@ export async function prepareGoogle(
                     }
                 }
                 const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok` : "";
-                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}), replayed ${bpRes.replayedCount}`);
+                const idleDetail =
+                    bpRes.idleColdTriggered && bpRes.idleColdThresholdMs !== undefined
+                        ? `, idle=${Math.round((bpRes.idleColdElapsedMs ?? 0) / 60_000)}m>=${Math.round(bpRes.idleColdThresholdMs / 60_000)}m[${bpRes.idleColdSource ?? "static"}]`
+                        : "";
+                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}${idleDetail}), replayed ${bpRes.replayedCount}`);
             } else if (bpRes.pendingCount > 0) {
                 const sig = `${bpRes.pendingCount}:${bpRes.pendingSavingsTokens}:${bpRes.gateReason}:${bpRes.replayedCount}`;
                 if (session.transient?.lastBatchPruneDeferredSig !== sig) {

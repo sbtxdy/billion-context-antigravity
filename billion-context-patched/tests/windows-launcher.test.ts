@@ -229,6 +229,9 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     const snipTrigger = Number(agyProvider.compress?.batchPrune?.snipTriggerRatio);
     const snipTarget = Number(agyProvider.compress?.batchPrune?.snipTargetRatio);
     assert.equal(agyProvider.compress?.batchPrune?.idleColdMinutes, 0);
+    assert.equal(agyProvider.compress?.batchPrune?.idleColdUseCalibratedTtl, true);
+    const mult = Number(agyProvider.compress?.batchPrune?.idleColdTtlMultiplier);
+    assert.ok(Number.isFinite(mult) && mult >= 1 && mult <= 4, "idleColdTtlMultiplier must be in [1, 4]");
     assert.ok(Number.isFinite(nudgeMinPct) && nudgeMinPct < maxPct && maxPct < emergencyPct, "Gemini nudgeMinUsage < maxContextLimit < emergencyThresholdPercent");
     assert.ok(snipTarget > 0 && snipTarget < snipTrigger, "snipTargetRatio must be below snipTriggerRatio");
     assert.ok(snipTrigger * 100 < emergencyPct, "lossless snip must trigger before hard emergency threshold");

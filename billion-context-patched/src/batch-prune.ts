@@ -42,6 +42,10 @@ export interface BatchPruneConfig {
     minCooldownTurns: number;
     /** Idle minutes after which upstream Prompt Cache is presumed cold (0 = disabled). */
     idleColdMinutes: number;
+    /** Use empirical calibrated cold-cache TTL threshold when provided by host (false = static idleColdMinutes only). */
+    idleColdUseCalibratedTtl?: boolean;
+    /** Safety multiplier applied to calibrated cold TTL threshold (clamped to [1, 4], default 1.15). */
+    idleColdTtlMultiplier?: number;
     /** Minimum tokens for an aged tool result to be archived on idle cold-cache passes. */
     idleMinToolTokens: number;
     /** Number of most recent tool results preserved verbatim during idle cold-cache folding. */
@@ -76,6 +80,8 @@ const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
     horizonTurns: 6,
     minCooldownTurns: 8,
     idleColdMinutes: 0,
+    idleColdUseCalibratedTtl: false,
+    idleColdTtlMultiplier: 1.15,
     idleMinToolTokens: 500,
     idleKeepRecentTools: 5,
     snipEnabled: false,
@@ -218,6 +224,10 @@ interface ApplyBatchPruneOptions {
     refByRawId?: Readonly<Record<string, string>>;
     /** Current wall-clock timestamp in epoch ms for idle cold-cache detection. */
     nowMs?: number;
+    /** Optional empirically calibrated cold-cache threshold in ms (honored when `idleColdUseCalibratedTtl` is true). */
+    calibratedIdleColdMs?: number;
+    /** Optional epoch ms of last real upstream request/usage sample; combined via max() with `ledger.lastPassAtMs`. */
+    lastUpstreamAtMs?: number;
     /** Per-session content store for lossless archiving during idle fold / emergency snip. */
     contentStore?: MessageContentStore;
     /** Model-facing retrieve tool name (default acp_retrieve). */
@@ -268,6 +278,9 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     contentStore?: MessageContentStore;
     contentStoreChanged: boolean;
     idleColdTriggered: boolean;
+    idleColdSource?: "calibrated-ttl" | "static-minutes";
+    idleColdElapsedMs?: number;
+    idleColdThresholdMs?: number;
     snipCommittedCount: number;
     snipSavingsTokens: number;
     /** Newly committed entries from this pass (excludes replayed prior commits). */
@@ -395,6 +408,10 @@ function finiteRatioInUnit(v: unknown, fallback: number): number {
     return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
 }
 
+function finiteClamped(v: unknown, min: number, max: number, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+}
+
 function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
     if (!raw || typeof raw !== "object") {
         return { ...DEFAULT_BATCH_PRUNE_CONFIG };
@@ -448,6 +465,16 @@ function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneCon
             DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
         ),
         idleColdMinutes: finiteNonNegative(raw.idleColdMinutes, DEFAULT_BATCH_PRUNE_CONFIG.idleColdMinutes),
+        idleColdUseCalibratedTtl:
+            typeof raw.idleColdUseCalibratedTtl === "boolean"
+                ? raw.idleColdUseCalibratedTtl
+                : DEFAULT_BATCH_PRUNE_CONFIG.idleColdUseCalibratedTtl,
+        idleColdTtlMultiplier: finiteClamped(
+            raw.idleColdTtlMultiplier,
+            1,
+            4,
+            DEFAULT_BATCH_PRUNE_CONFIG.idleColdTtlMultiplier ?? 1.15,
+        ),
         idleMinToolTokens: finiteIntAtLeast(
             raw.idleMinToolTokens,
             0,
@@ -2727,12 +2754,37 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             : undefined;
     const nextPassAtMs = nowMs ?? baseLedger.lastPassAtMs;
 
-    const idleThresholdMs = cfg.idleColdMinutes > 0 ? cfg.idleColdMinutes * 60_000 : Number.POSITIVE_INFINITY;
+    let idleThresholdMs = Number.POSITIVE_INFINITY;
+    let idleColdSource: "calibrated-ttl" | "static-minutes" | undefined;
+    if (
+        cfg.idleColdUseCalibratedTtl === true &&
+        typeof opts.calibratedIdleColdMs === "number" &&
+        Number.isFinite(opts.calibratedIdleColdMs) &&
+        opts.calibratedIdleColdMs > 0
+    ) {
+        idleThresholdMs = opts.calibratedIdleColdMs;
+        idleColdSource = "calibrated-ttl";
+    } else if (cfg.idleColdMinutes > 0) {
+        idleThresholdMs = cfg.idleColdMinutes * 60_000;
+        idleColdSource = "static-minutes";
+    }
+    const prevPassAtMs =
+        typeof baseLedger.lastPassAtMs === "number" && Number.isFinite(baseLedger.lastPassAtMs) && baseLedger.lastPassAtMs > 0
+            ? baseLedger.lastPassAtMs
+            : undefined;
+    const prevUpstreamAtMs =
+        typeof opts.lastUpstreamAtMs === "number" && Number.isFinite(opts.lastUpstreamAtMs) && opts.lastUpstreamAtMs > 0
+            ? opts.lastUpstreamAtMs
+            : undefined;
+    const refActivityAtMs =
+        prevPassAtMs !== undefined && prevUpstreamAtMs !== undefined
+            ? Math.max(prevPassAtMs, prevUpstreamAtMs)
+            : (prevPassAtMs ?? prevUpstreamAtMs);
     const elapsedIdleMs =
-        nowMs !== undefined && typeof baseLedger.lastPassAtMs === "number" && Number.isFinite(baseLedger.lastPassAtMs)
-            ? Math.max(0, nowMs - baseLedger.lastPassAtMs)
+        nowMs !== undefined && refActivityAtMs !== undefined
+            ? Math.max(0, nowMs - refActivityAtMs)
             : 0;
-    const isIdleColdCache = cfg.idleColdMinutes > 0 && elapsedIdleMs >= idleThresholdMs;
+    const isIdleColdCache = idleColdSource !== undefined && elapsedIdleMs >= idleThresholdMs;
     const allowCcrArchive = opts.allowCcrArchive !== false;
     const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
 
@@ -3008,6 +3060,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         boundCommittedEntries(nextCommitted, effectiveLiveIds);
     }
 
+    const idleColdTriggered = isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache";
     return {
         messages: out,
         ledger: {
@@ -3028,7 +3081,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         gateReason,
         contentStore: nextStore,
         contentStoreChanged: nextStore !== opts.contentStore,
-        idleColdTriggered: isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache",
+        idleColdTriggered,
+        ...(idleColdTriggered && idleColdSource !== undefined
+            ? {
+                  idleColdSource,
+                  idleColdElapsedMs: elapsedIdleMs,
+                  idleColdThresholdMs: idleThresholdMs,
+              }
+            : {}),
         snipCommittedCount,
         snipSavingsTokens,
         newlyCommitted,
