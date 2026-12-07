@@ -306,15 +306,28 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     if (!parsedRef) {
         return toolFail(`[decompress FAILED: invalid imageRef "${raw}" — pass an mNNNNN ref (or mNNNNN[-k] for multi-image messages) or "list".]`);
     }
-    const imgs = index.get(parsedRef.baseRef);
+    let effectiveBaseRef = parsedRef.baseRef;
+    let imgs = index.get(effectiveBaseRef);
+    let redirectPrefix = "";
+    if ((!imgs || imgs.length === 0) && ctx.session.state.messageRefs?.byRef?.[effectiveBaseRef] === undefined) {
+        const supersededRaw = ctx.session.restampSuperseded?.get(effectiveBaseRef);
+        const liveRef = supersededRaw !== undefined ? ctx.session.state.messageRefs?.byRaw?.[supersededRaw] : undefined;
+        const liveImgs = typeof liveRef === "string" && liveRef !== effectiveBaseRef ? index.get(liveRef) : undefined;
+        if (liveImgs && liveImgs.length > 0 && typeof liveRef === "string") {
+            redirectPrefix = `[Note: #${effectiveBaseRef} -> #${liveRef} after ledger alignment]\n`;
+            effectiveBaseRef = liveRef;
+            imgs = liveImgs;
+        }
+    }
     if (!imgs || imgs.length === 0) {
         return toolFail(`[decompress FAILED: no restorable image for ref "${raw}" (it carries no image, is URL-sourced with no stored bytes, or is not in this request's history). Call decompress({ imageRef: "list" }) to see what is available.]`);
     }
+    const effectiveRefLabel = parsedRef.index !== undefined ? `${effectiveBaseRef}[-${parsedRef.index}]` : effectiveBaseRef;
     let selected: IndexedImage[];
     if (parsedRef.index !== undefined) {
         if (parsedRef.index < 0 || parsedRef.index >= imgs.length) {
-            const available = imgs.map((_, i) => (i === 0 ? parsedRef.baseRef : `${parsedRef.baseRef}[-${i}]`)).join(", ");
-            return toolFail(`[decompress FAILED: image index ${parsedRef.index} is out of range for "${parsedRef.baseRef}" (${imgs.length} restorable image(s): ${available}).]`);
+            const available = imgs.map((_, i) => (i === 0 ? effectiveBaseRef : `${effectiveBaseRef}[-${i}]`)).join(", ");
+            return toolFail(`[decompress FAILED: image index ${parsedRef.index} is out of range for "${effectiveBaseRef}" (${imgs.length} restorable image(s): ${available}).]`);
         }
         selected = [imgs[parsedRef.index]!];
     } else {
@@ -331,8 +344,8 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     if (paths.length === 0) {
         return toolFail(`[decompress FAILED: the restored image(s) for "${raw}" are no longer on disk (evicted/cleaned since indexing). They will be re-spilled automatically on the next request.]`);
     }
-    ctx.log(`[acp-image-restore] ${raw}: located ${paths.length} image(s) at ${paths.join(", ")}${missing ? ` (${missing} missing)` : ""}`);
-    return toolOk(`[Restored ${paths.length} image(s) for ${raw}:\n${paths.map((p) => `  ${p}`).join("\n")}\nOpen them with the read tool to view the pixels.${missing ? `\n(${missing} image(s) could not be located on disk.)` : ""}]`);
+    ctx.log(`[acp-image-restore] ${effectiveRefLabel}: located ${paths.length} image(s) at ${paths.join(", ")}${missing ? ` (${missing} missing)` : ""}`);
+    return toolOk(`${redirectPrefix}[Restored ${paths.length} image(s) for ${effectiveRefLabel}:\n${paths.map((p) => `  ${p}`).join("\n")}\nOpen them with the read tool to view the pixels.${missing ? `\n(${missing} image(s) could not be located on disk.)` : ""}]`);
 }
 
 // #1294 P2: close the loop on an inline restore — kernel K2 updates the
@@ -407,17 +420,31 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
         }
         return toolFail("[decompress FAILED: range restore (startId/endId) requires CCR — enable compress.ccr.enabled]");
     }
-    const sb = parseBoundary(startRaw);
-    const eb = parseBoundary(endRaw);
+    const resolveSupersededEndpoint = (ref: string): string => {
+        const superseded = ctx.session.restampSuperseded;
+        if (!superseded || superseded.size === 0) return ref;
+        const byRef = ctx.session.state.messageRefs?.byRef;
+        const byRaw = ctx.session.state.messageRefs?.byRaw;
+        if (!byRef || !byRaw) return ref;
+        if (byRef[ref] !== undefined) return ref;
+        const rawId = superseded.get(ref);
+        if (rawId === undefined) return ref;
+        const next = byRaw[rawId];
+        return typeof next === "string" && next !== ref && byRef[next] === rawId ? next : ref;
+    };
+    const startEff = resolveSupersededEndpoint(startRaw);
+    const endEff = resolveSupersededEndpoint(endRaw);
+    const sb = parseBoundary(startEff);
+    const eb = parseBoundary(endEff);
     if (!sb || sb.kind !== "message" || !eb || eb.kind !== "message") {
         return toolFail(`[decompress FAILED: startId/endId must be mNNNNN message refs (got "${startRaw}", "${endRaw}") — block ids (bN) are not valid here]`);
     }
-    if (sb.numericId > eb.numericId) return toolFail(`[decompress FAILED: startId ${startRaw} is after endId ${endRaw} — swap them]`);
+    if (sb.numericId > eb.numericId) return toolFail(`[decompress FAILED: startId ${startEff} is after endId ${endEff} — swap them]`);
     const state = ctx.session.state;
     const cov = coveredMessages(state, block);
     if (!cov) return toolFail(`[decompress FAILED: ${block.blockId} has no per-message coverage recorded (older block) — use plain decompress {blockId} for the whole block]`);
     const pickedSet = new Set(cov.raws.filter(({ num }) => num >= sb.numericId && num <= eb.numericId).map(({ raw }) => raw));
-    if (pickedSet.size === 0) return toolFail(`[decompress FAILED: ${block.blockId} covers no messages in ${startRaw}–${endRaw} (its coverage is ${cov.text})]`);
+    if (pickedSet.size === 0) return toolFail(`[decompress FAILED: ${block.blockId} covers no messages in ${startEff}–${endEff} (its coverage is ${cov.text})]`);
     const parts: string[] = [];
     let restoredFromStore = 0;
     // [#1283] Per-ref source selection supersedes the all-or-nothing fallback
@@ -452,9 +479,10 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
         parts.push(m.toolName && m.contentType !== "text" ? `[${m.role} • ${m.toolName}]\n${m.text ?? ""}` : `[${m.role}]\n${m.text ?? ""}`);
     }
     if (parts.length === 0) {
-        return toolFail(`[decompress FAILED: originals for ${startRaw}–${endRaw} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
+        return toolFail(`[decompress FAILED: originals for ${startEff}–${endEff} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
     }
-    const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${parts.length} item(s)]`;
+    const redirectLabel = startEff !== startRaw || endEff !== endRaw ? ` (mapped from ${startRaw}–${endRaw})` : "";
+    const header = `[Block ${block.blockId} content — ${startEff}–${endEff}${redirectLabel} — ${parts.length} item(s)]`;
     let injText: string;
     const body = parts.join("\n\n");
     const toFileOut = toFilePointer(args, ctx, header, body);

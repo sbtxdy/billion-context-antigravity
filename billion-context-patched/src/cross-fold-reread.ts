@@ -7,9 +7,12 @@ import {
 } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import {
+    CWD_ARG_KEYS,
     READ_FILE_TOOL_BASENAMES,
     extractPathArg,
+    firstNonEmptyStringField,
     pairToolCallsAndResults,
+    resolveEffectiveCwd,
     toolBasename,
 } from "./batch-prune.js";
 import { maskPathsForPublish } from "./log-mask.js";
@@ -169,21 +172,34 @@ function isFileMutationTool(toolName: string): boolean {
     );
 }
 
+function extractRenameTarget(obj: Record<string, unknown>): string | undefined {
+    if (typeof obj.rename_to === "string" && obj.rename_to.trim().length > 0) return obj.rename_to;
+    if (typeof obj.renameTo === "string" && obj.renameTo.trim().length > 0) return obj.renameTo;
+    return undefined;
+}
+
 /** Extract all normalized target paths touched by an edit/write tool call
- *  (supports both single-path tools and multi-file `apply_edits` arrays). */
+ *  (supports both single-path tools, rename_file/move_file, and multi-file `apply_edits` arrays). */
 function extractMutationPaths(args: Record<string, unknown>): string[] {
     const out: string[] = [];
+    const baseCwd = firstNonEmptyStringField(args, CWD_ARG_KEYS) ?? "";
+    const resolveTarget = (pathInfo: { rawPath: string; normPath: string }): string =>
+        baseCwd ? resolveEffectiveCwd(baseCwd, pathInfo.rawPath) : pathInfo.normPath;
+    const pushRename = (obj: Record<string, unknown>): void => {
+        const renameRaw = extractRenameTarget(obj);
+        if (!renameRaw) return;
+        const dest = extractPathArg({ path: renameRaw });
+        if (dest) out.push(resolveTarget(dest));
+    };
     const direct = extractPathArg(args);
-    if (direct) out.push(direct.normPath);
+    if (direct) out.push(resolveTarget(direct));
+    pushRename(args);
     if (Array.isArray(args.edits)) {
         for (const item of args.edits) {
             if (!isPlainRecord(item)) continue;
             const p = extractPathArg(item);
-            if (p) out.push(p.normPath);
-            if (typeof item.renameTo === "string" && item.renameTo.trim().length > 0) {
-                const dest = extractPathArg({ path: item.renameTo });
-                if (dest) out.push(dest.normPath);
-            }
+            if (p) out.push(resolveTarget(p));
+            pushRename(item);
         }
     }
     return out;
@@ -317,6 +333,8 @@ function scanCrossFoldHits(params: {
 
         const pathInfo = extractPathArg(call.args);
         if (!pathInfo) continue;
+        const callCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
+        const normPath = callCwd ? resolveEffectiveCwd(callCwd, pathInfo.rawPath) : pathInfo.normPath;
 
         const normBody = normalizeReadResultBody(result.text);
         if (normBody.length < MIN_REREAD_BODY_CHARS) continue;
@@ -326,10 +344,10 @@ function scanCrossFoldHits(params: {
             blockByMsgId.get(call.messageId) ?? blockByMsgId.get(result.message.id);
 
         if (coveringBlockId !== undefined) {
-            let fps = foldedByPath.get(pathInfo.normPath);
+            let fps = foldedByPath.get(normPath);
             if (!fps) {
                 fps = new Map<string, string>();
-                foldedByPath.set(pathInfo.normPath, fps);
+                foldedByPath.set(normPath, fps);
             }
             // Prefer the most recent active block covering this exact content.
             fps.set(fp, coveringBlockId);
@@ -338,11 +356,11 @@ function scanCrossFoldHits(params: {
 
         if (params.prunedMessageIds?.has(result.message.id)) continue;
 
-        const matchedBlockId = foldedByPath.get(pathInfo.normPath)?.get(fp);
+        const matchedBlockId = foldedByPath.get(normPath)?.get(fp);
         if (matchedBlockId === undefined) continue;
 
         const hitKey = createHash("sha256")
-            .update(`${call.messageId}\0${call.subIndex}\0${pathInfo.normPath}\0${fp}`, "utf8")
+            .update(`${call.messageId}\0${call.subIndex}\0${normPath}\0${fp}`, "utf8")
             .digest("hex")
             .slice(0, 12);
 
@@ -350,8 +368,8 @@ function scanCrossFoldHits(params: {
             hitKey,
             resultMessageId: result.message.id,
             callMessageIndex: call.messageIndex,
-            normPath: pathInfo.normPath,
-            displayPath: shortDisplayPath(pathInfo.normPath),
+            normPath,
+            displayPath: shortDisplayPath(normPath),
             blockId: matchedBlockId,
             estTokens: defaultCountTokens(normBody),
         });

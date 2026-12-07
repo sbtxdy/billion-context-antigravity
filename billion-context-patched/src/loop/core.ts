@@ -427,7 +427,7 @@ export type ParsedStreamEvent =
     // a synthetic completion, so anything not carried here vanishes from the
     // client's view.
     | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown> }
-    | { kind: "error"; message: string }
+    | { kind: "error"; message: string; noRetry?: boolean }
 | { kind: "diag"; level: "info" | "warn"; message: string }
     // #1455: stateless marks an inert keep-alive frame (anthropic ping) whose
     // forwarding creates no client-side stream state — a re-fetched response
@@ -1033,6 +1033,7 @@ export async function* runCompressLoop(
                 usage = {};
                 finishReason = undefined;
                 streamError = undefined;
+                let streamErrorNoRetry = false;
                 sawDone = false;
                 suppressCompletion = false;
                 truncatedDone = false;
@@ -1140,6 +1141,7 @@ export async function* runCompressLoop(
                         // Preserve it as an error path; never let the absence of
                         // choices fall through to a synthetic successful stop.
                     streamError = ev.message;
+                    if (ev.noRetry) streamErrorNoRetry = true;
                 } else if (ev.kind === "diag") {
                     ctx.log(ev.message);
                     if (ev.level === "warn") loggerLog("warn", `[${ctx.session.id}] ${ev.message}`);
@@ -1234,6 +1236,7 @@ export async function* runCompressLoop(
                     calls.length === 0 &&
                     !(ctx.textProtocol && assistantText.length > 0) &&
                     !signal?.aborted &&
+                    !streamErrorNoRetry &&
                     !truncationRetried &&
                     !unsignedThinkingBarsRefetch &&
                     // #2701: on a threads-continue turn a byte-identical re-send

@@ -247,7 +247,10 @@ export async function handleConfigPut(
         }
         mode = parseUpstreamProxyMode(body.upstreamProxyMode);
     }
-    if (mode === "manual" && !proxy && !readUpstreamSettings().proxy) {
+    const existingUpstream = readUpstreamSettings();
+    const effectiveMode = hasMode ? mode : existingUpstream.mode;
+    const effectiveProxy = hasProxy ? proxy : existingUpstream.proxy;
+    if (effectiveMode === "manual" && !effectiveProxy) {
         return sendError(res, 400, "manual mode requires an upstream proxy URL");
     }
 

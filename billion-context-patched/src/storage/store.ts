@@ -2873,6 +2873,47 @@ export class UnifiedStore {
         this.webSummaryCache.delete(sessionId);
     }
 
+    clearConflictEventsInDb(sessionId?: string): { events: number; sessions: number; found: boolean; clearedById: Record<string, number> } {
+        const rows = sessionId !== undefined
+            ? (this.db.prepare("SELECT session_id, metadata_json FROM sessions WHERE session_id = ?").all(sessionId) as Array<{ session_id: string; metadata_json: string }>)
+            : (this.db.prepare(`SELECT session_id, metadata_json FROM sessions WHERE metadata_json LIKE '%"conflictEvents"%'`).all() as Array<{ session_id: string; metadata_json: string }>);
+        const found = sessionId !== undefined ? rows.length > 0 : true;
+        const updates: Array<{ sessionId: string; metadataJson: string; clearedEvents: number }> = [];
+        const clearedById: Record<string, number> = {};
+        let events = 0;
+        for (const r of rows) {
+            let meta: Record<string, unknown>;
+            try {
+                const parsed: unknown = JSON.parse(r.metadata_json);
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+                meta = parsed as Record<string, unknown>;
+            } catch {
+                continue;
+            }
+            const raw = meta.conflictEvents;
+            if (!Array.isArray(raw) || raw.length === 0) continue;
+            delete meta.conflictEvents;
+            updates.push({
+                sessionId: r.session_id,
+                metadataJson: JSON.stringify(meta),
+                clearedEvents: raw.length,
+            });
+            clearedById[r.session_id] = raw.length;
+            events += raw.length;
+        }
+        if (updates.length > 0) {
+            const stmt = this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?");
+            this.db.transaction(() => {
+                for (const u of updates) stmt.run(u.metadataJson, u.sessionId);
+            });
+            for (const u of updates) {
+                this.webSummaryCache.delete(u.sessionId);
+                this.stateFieldCache.delete(u.sessionId);
+            }
+        }
+        return { events, sessions: updates.length, found, clearedById };
+    }
+
     /** #3928: per-session storage footprint for `bili sessions ls`. Counts
      *  never cascade into each other: inline bytes cover only JSON columns,
      *  CAS bytes only content-addressed blobs; the CAS split compares the
@@ -3506,7 +3547,8 @@ export class UnifiedStore {
             // the corruption came from. A busy checkpoint loses nothing — the
             // next batch retries.
             try {
-                this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+                const checkpointMode = this.activeForeignWriter() === null ? "TRUNCATE" : "PASSIVE";
+                this.db.prepare(`PRAGMA wal_checkpoint(${checkpointMode})`).get();
             } catch { /* best-effort; retried by the next batch */ }
             if (batchNo % 10 === 0 || hashes.length < batchSize) {
                 loggerLog("info", `[#4796] gc: collected ${deleted} zero-ref content rows so far (batch ${batchNo})`);

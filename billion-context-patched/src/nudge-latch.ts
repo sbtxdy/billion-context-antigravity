@@ -353,11 +353,15 @@ export function replayLatchedNudgesToMessages<T extends CoreMessage>(
         while (runEnd + 1 < messages.length && messages[runEnd + 1]?.role !== "assistant") {
             runEnd++;
         }
-        // Idempotency guard: skip if the same synthetic nudge text already sits in this run.
+        // Idempotency guard: skip if the same synthetic nudge or tail note already sits in this run.
         let alreadyInRun = false;
         for (let k = anchorIdx; k <= runEnd; k++) {
             const cur = messages[k];
-            if (cur && cur.id.startsWith(LATCHED_MSG_ID_PREFIX) && cur.text === entry.text) {
+            if (
+                cur &&
+                (cur.id.startsWith(LATCHED_MSG_ID_PREFIX) || cur.id.startsWith("acp_tail_")) &&
+                cur.text === entry.text
+            ) {
                 alreadyInRun = true;
                 break;
             }

@@ -1288,11 +1288,11 @@ export async function prepareGoogle(
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    // #5874 P2-final: only arm durabilitySkip when this tick is actually going to markDirty;
+    // otherwise the arm would sit across the async upstream request and skip a later abort-restore save.
+    const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
+    getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
+    if (willMarkDirty) markDirty(session);
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
 }
 

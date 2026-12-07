@@ -546,7 +546,18 @@ export class SessionStore {
      *  (~1.3s of #6780's pre-forward cost on a 23k-message session). Any
      *  mismatch falls through to the full build; the arm is a hint, never a
      *  commitment. */
-    private readonly durabilityArms = new Map<string, { epoch: number; messagesRef: CoreMessage[] | undefined; metadata: Record<string, unknown>; metadataFp: string }>();
+    private readonly durabilityArms = new Map<string, {
+        epoch: number;
+        messagesRef: CoreMessage[] | undefined;
+        metadata: Record<string, unknown>;
+        metadataFp: string;
+        statsFp: string;
+        metaFp: string;
+        stateRef: CompressionState;
+        stateBlocksLen: number;
+        stateNextBlockId: number;
+        stateNextRunId: number;
+    }>();
     /** #5408: per-session cooldown for the frozen-skip ERROR log (epoch ms of
      *  the last notice) — a live session saves every turn, so without it the
      *  line would spam; one notice per cooldown still makes the freeze loud. */
@@ -2704,6 +2715,11 @@ export class SessionStore {
         return this.liveShadow().deleteKv(namespace, key);
     }
 
+    clearPersistedConflictEvents(sessionId?: string): { events: number; sessions: number; found: boolean; clearedById: Record<string, number> } {
+        if (!this.shadow) return { events: 0, sessions: 0, found: false, clearedById: {} };
+        return this.shadow.clearConflictEvents(sessionId);
+    }
+
     setKvAsync(namespace: string, key: string, value: unknown): Promise<void> {
         this.liveShadow().setKv(namespace, key, value);
         return Promise.resolve();
@@ -3151,8 +3167,9 @@ export class SessionStore {
      *  escalation. Before this, a frozen session saved silently for hours —
      *  the freeze was only discoverable by grepping old drift lines. */
 
-    ingestRowsNow(session: Session): void {
+    ingestRowsNow(session: Session, opts?: { armSkip?: boolean }): void {
         if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
+        const armSkip = opts?.armSkip !== false;
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
@@ -3173,21 +3190,35 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk, undefined, undefined, { deferWalCheckpoint: true });
+                const diskOk = this.shadow.record(disk, undefined, undefined, { deferWalCheckpoint: true });
+                if (diskOk === false) {
+                    this.durabilityArms.delete(session.id);
+                    this.log("warn", `[persist] ingestRowsNow did not land for ${session.id} (shadow.record returned false) — deferring to coalesced retry`);
+                    return;
+                }
                 this.noteOwnCommit(session.id, disk);
-                this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
+                if (armSkip) this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
+                else this.durabilityArms.delete(session.id);
                 return;
             }
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
             const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-            this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+            const ok = this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                     : undefined, session.contentStore ?? undefined, { deferWalCheckpoint: true });
+            if (ok === false) {
+                if (payload !== undefined && session.decompositionLog === undefined) session.decompositionLog = payload;
+                this.durabilityArms.delete(session.id);
+                this.log("warn", `[persist] ingestRowsNow did not land for ${session.id} (shadow.record returned false) — deferring to coalesced retry`);
+                return;
+            }
             this.noteOwnCommit(session.id, record);
-            this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
+            if (armSkip) this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
+            else this.durabilityArms.delete(session.id);
         } catch (err) {
+            this.durabilityArms.delete(session.id);
             this.log("warn", `[persist] ingestRowsNow failed for ${session.id}: ${String(err)} — the debounced save retries the full path`);
         }
     }
@@ -3207,6 +3238,12 @@ export class SessionStore {
             // fingerprint is stable as long as nothing else touches the
             // metadata before the coalesced build runs.
             metadataFp: JSON.stringify(session.metadata),
+            statsFp: JSON.stringify(session.stats),
+            metaFp: JSON.stringify(session.meta),
+            stateRef: session.state,
+            stateBlocksLen: session.state.blocks.length,
+            stateNextBlockId: session.state.nextBlockId,
+            stateNextRunId: session.state.nextRunId,
         });
     }
 
@@ -3260,7 +3297,13 @@ export class SessionStore {
                     session.decompositionLog === undefined &&
                     !session.contentStoreDirty &&
                     session.pendingLedgerAlign === undefined &&
-                    JSON.stringify(session.metadata) === armed.metadataFp;
+                    session.state === armed.stateRef &&
+                    session.state.blocks.length === armed.stateBlocksLen &&
+                    session.state.nextBlockId === armed.stateNextBlockId &&
+                    session.state.nextRunId === armed.stateNextRunId &&
+                    JSON.stringify(session.metadata) === armed.metadataFp &&
+                    JSON.stringify(session.stats) === armed.statsFp &&
+                    JSON.stringify(session.meta) === armed.metaFp;
                 // #6780 P0 (review F2): single-shot arm — this run made the
                 // decision; the arm must not survive to justify a skip for a
                 // LATER save (a stale arm could match any later epoch exactly

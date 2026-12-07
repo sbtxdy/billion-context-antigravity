@@ -494,14 +494,14 @@ export class UnifiedShadow {
         rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean },
         liveCcr?: MessageContentStore,
         opts?: { deferWalCheckpoint?: boolean },
-    ): void {
+    ): boolean {
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
         let sessionId: string | undefined;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) return;
+            if (!loaded) return false;
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
@@ -566,8 +566,10 @@ export class UnifiedShadow {
                 loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
             }
             this.consecutiveFailures = 0;
+            return true;
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
+            return false;
         }
     }
 
@@ -1014,6 +1016,11 @@ export class UnifiedShadow {
     webSummaryRows(): WebSummaryRow[] {
         if (this.sync === null) return [];
         return this.sync.webSummaryRows();
+    }
+
+    clearConflictEvents(sessionId?: string): { events: number; sessions: number; found: boolean; clearedById: Record<string, number> } {
+        if (this.sync === null) return { events: 0, sessions: 0, found: false, clearedById: {} };
+        return this.sync.clearConflictEventsInDb(sessionId);
     }
 
     // ------------------------------------------------------------------

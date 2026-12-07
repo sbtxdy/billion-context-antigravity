@@ -52,6 +52,19 @@ export function captureRestartConfigValues(
         ? (raw.compress as CompressSettings)
         : undefined;
     out["compress.messageTimestamps"] = String(resolveMessageTimestamps(rawCompress, env));
+    const rawObjVal = (obj: unknown, key: string): string => {
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "__undefined__";
+        const val = (obj as Record<string, unknown>)[key];
+        return val === undefined ? "__undefined__" : JSON.stringify(val);
+    };
+    out["persist.debounceMs"] = rawObjVal(raw.persist, "debounceMs");
+    const rawSessions = raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)
+        ? (raw.sessions as Record<string, unknown>)
+        : undefined;
+    out["sessions.gc.intervalMs"] = rawObjVal(rawSessions?.gc, "intervalMs");
+    out["compress.cacheLedgerLinesMax"] = rawObjVal(rawCompress, "cacheLedgerLinesMax");
+    out["compress.foldMaxOrder"] = rawObjVal(rawCompress, "foldMaxOrder");
+    out["compress.foldFastResendDelta"] = rawObjVal(rawCompress, "foldFastResendDelta");
     return out;
 }
 

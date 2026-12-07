@@ -242,7 +242,11 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
                 res.writeHead(504, { "content-type": "application/json", "connection": "close" });
                 res.end(JSON.stringify({ error: { type: "gateway_timeout", message: `billion-context watchdog: no output within ${Math.round(budgetMs / 1000)}s; retry the request` } }));
             } else if (!res.writableEnded) {
-                res.end();
+                if (typeof res.destroy === "function") {
+                    if (!res.destroyed) res.destroy();
+                } else {
+                    res.end();
+                }
             }
         } catch { /* client already gone */ }
     };

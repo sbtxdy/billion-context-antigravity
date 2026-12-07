@@ -235,10 +235,20 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         || sliceArgs.lineEnd !== undefined
         || sliceArgs.pattern !== undefined;
     const store = contentStoreOf(session);
-    const entry = store.byRef[ref];
+    let effectiveRef = ref;
+    let redirectNote = "";
+    if (!store.byRef[effectiveRef] && session.state.messageRefs?.byRef?.[effectiveRef] === undefined) {
+        const rawId = session.restampSuperseded?.get(effectiveRef);
+        const liveRef = rawId !== undefined ? session.state.messageRefs?.byRaw?.[rawId] : undefined;
+        if (typeof liveRef === "string" && liveRef !== effectiveRef && store.byRef[liveRef]) {
+            redirectNote = `[Note: #${effectiveRef} was renumbered to #${liveRef} after ledger alignment — serving #${liveRef}]\n`;
+            effectiveRef = liveRef;
+        }
+    }
+    const entry = store.byRef[effectiveRef];
     const entryHash = entry?.hash;
-    const nextSliceCount = hasSlice ? getSessionHashCount(sliceRetrieveCountsBySession, session, ref, entryHash) + 1 : 0;
-    const exactKey = retrieveCallKey(ref, sliceArgs);
+    const nextSliceCount = hasSlice ? getSessionHashCount(sliceRetrieveCountsBySession, session, effectiveRef, entryHash) + 1 : 0;
+    const exactKey = retrieveCallKey(effectiveRef, sliceArgs);
     const nextExactCount = entryHash !== undefined
         ? getSessionHashCount(exactRetrieveCountsBySession, session, exactKey, entryHash) + 1
         : 0;
@@ -255,20 +265,20 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         const limit = inlineTokenLimit ?? DEFAULT_CCR_CONFIG.retrieveInlineTokens ?? 4000;
         let exportHint = "";
         if (entry.tokens >= limit) {
-            const exportPath = join(retrievalExportDir(session.id), `${ref}.txt`);
+            const exportPath = join(retrievalExportDir(session.id), `${effectiveRef}.txt`);
             const rawText = store.byHash[entryHash]!;
             if (writeRetrievalExport({ path: exportPath, text: rawText })) {
                 exportHint = ` Exported file: ${exportPath}.`;
             }
         }
-        loggerLog("warn", `[ccr] blocked repeated identical retrieve ${ref} (${nextExactCount}× this session)`);
+        loggerLog("warn", `[ccr] blocked repeated identical retrieve ${effectiveRef} (${nextExactCount}× this session)`);
         return toolFail(
-            `[${toolName} BLOCKED: #${ref} was already retrieved ${nextExactCount - 1}× with identical parameters this session (${entry.kind}${subject ? ` · ${subject}` : ""}). Retrieved payloads are ephemeral across turns and repeated identical calls waste context/cache. Use facts already gathered, pass narrower lineStart/lineEnd/pattern slices, or read the source/exported file directly.${exportHint}]`,
+            `[${toolName} BLOCKED: #${effectiveRef} was already retrieved ${nextExactCount - 1}× with identical parameters this session (${entry.kind}${subject ? ` · ${subject}` : ""}). Retrieved payloads are ephemeral across turns and repeated identical calls waste context/cache. Use facts already gathered, pass narrower lineStart/lineEnd/pattern slices, or read the source/exported file directly.${exportHint}]`,
         );
     }
     const result = applyRetrieve({
         store,
-        ref,
+        ref: effectiveRef,
         exportDir: retrievalExportDir(session.id),
         ...(inlineTokenLimit !== undefined ? { inlineTokenLimit } : {}),
         ...(hasSlice && nextSliceCount >= REPEAT_SLICE_EXPORT_THRESHOLD
@@ -279,38 +289,38 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
-        loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
+        loggerLog("info", `[ccr] retrieve ${effectiveRef}: miss (${result.reason})`);
         return toolFail(result.toolResultText);
     }
     session.stats.retrieveHits = (session.stats.retrieveHits ?? 0) + 1;
     session.state = noteRetrieval(session.state);
-    recordRetrieveHit(session, ref);
+    recordRetrieveHit(session, effectiveRef);
     const isOutOfRangeSlice =
         hasSlice
         && result.text === ""
         && result.toolResultText.includes("· out of range:");
     if (isOutOfRangeSlice) {
         const plain = result.export !== undefined
-            ? applyRetrieve({ store, ref, ...sliceArgs })
+            ? applyRetrieve({ store, ref: effectiveRef, ...sliceArgs })
             : result;
         const text = plain.ok ? plain.toolResultText : result.toolResultText;
         recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, result.entry.hash);
         session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
-        loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars, out-of-range slice)`);
-        return toolOk(text);
+        loggerLog("info", `[ccr] retrieve ${effectiveRef} (${result.entry.tokens} tok, ${result.entry.chars} chars, out-of-range slice)`);
+        return toolOk(`${redirectNote}${text}`);
     }
     if (hasSlice) {
-        recordSessionHashCount(sliceRetrieveCountsBySession, session, ref, result.entry.hash);
+        recordSessionHashCount(sliceRetrieveCountsBySession, session, effectiveRef, result.entry.hash);
     }
     if (result.export !== undefined && !writeRetrievalExport(result.export)) {
         if (hasSlice) {
             // Degrade cleanly to the requested inline slice without a dead file pointer.
-            const fallback = applyRetrieve({ store, ref, ...sliceArgs });
+            const fallback = applyRetrieve({ store, ref: effectiveRef, ...sliceArgs });
             if (fallback.ok) {
                 recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, fallback.entry.hash);
                 session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
-                loggerLog("info", `[ccr] retrieve ${ref} (${fallback.entry.tokens} tok, ${fallback.entry.chars} chars, repeat-slice export failed — delivered slice only)`);
-                return toolOk(fallback.toolResultText);
+                loggerLog("info", `[ccr] retrieve ${effectiveRef} (${fallback.entry.tokens} tok, ${fallback.entry.chars} chars, repeat-slice export failed — delivered slice only)`);
+                return toolOk(`${redirectNote}${fallback.toolResultText}`);
             }
         }
         // The pointer names a file we could not write — degrade to a bounded
@@ -322,8 +332,8 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     // lifecycle is retired for CCR): the hit is delivered the moment this
     // returns, so it counts as delivered now — nothing left to queue.
     session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
-    loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
-    return toolOk(result.toolResultText);
+    loggerLog("info", `[ccr] retrieve ${effectiveRef} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
+    return toolOk(`${redirectNote}${result.toolResultText}`);
 }
 
 /** Host side of the kernel RetrievalExport effect: exports land under

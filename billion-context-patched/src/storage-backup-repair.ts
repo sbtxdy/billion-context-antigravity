@@ -218,7 +218,7 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
         // VACUUM INTO: consistent snapshot, source untouched, no exclusive
         // lock — safe while a proxy serves the same dir (unlike `storage gc
         // --vacuum full`, which #4612 correctly keeps offline-only).
-        const { db } = openSqliteDatabase(dbPath);
+        const { db } = openSqliteDatabase(dbPath, undefined, { readOnly: true });
         try {
             // Wait up to 5s if the live proxy holds a short WAL write transaction.
             db.exec("PRAGMA busy_timeout = 5000;");

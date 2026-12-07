@@ -7,7 +7,7 @@ import type { ProxyOptions } from "../config.js";
 import { captureRestartConfigValues, loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
-import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
+import { clearConflictEvents, conflictEventsOf, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logLevelStats, logRetentionStatus } from "../logger.js";
@@ -929,15 +929,31 @@ async function sendCacheReport(res: http.ServerResponse, url: string): Promise<v
 // Gated by the /__bili/* admin gate above (loopback + trusted origin only);
 // wiping loses no conversation data, only the evidence notes (#1206 design).
 function handleConflictsClear(url: string, res: http.ServerResponse, log: (level: string, msg: string) => void): void {
-    const sessionId = new URL(url, "http://localhost").searchParams.get("session");
+    const rawSessionId = new URL(url, "http://localhost").searchParams.get("session");
+    const targetId = rawSessionId || undefined;
     const sessions = listSessions();
-    if (sessionId !== null && sessionId !== "" && !sessions.some((s) => s.id === sessionId)) {
+    const inMemory = targetId !== undefined && sessions.some((s) => s.id === targetId);
+    const liveClearedIds = new Set<string>(
+        sessions
+            .filter((s) => (targetId === undefined || s.id === targetId) && conflictEventsOf(s).length > 0)
+            .map((s) => s.id),
+    );
+    const liveCleared = clearConflictEvents(sessions, targetId);
+    const persistedCleared = getStore().clearPersistedConflictEvents(targetId);
+    if (targetId !== undefined && !inMemory && !persistedCleared.found) {
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: `unknown session: ${sessionId}` }, null, 2));
+        res.end(JSON.stringify({ error: `unknown session: ${targetId}` }, null, 2));
         return;
     }
-    const cleared = clearConflictEvents(sessions, sessionId || undefined);
-    log("info", `[conflict] ledger cleared via web UI: ${cleared.events} event(s) across ${cleared.sessions} session(s)${sessionId ? ` (session ${sessionId})` : ""}`);
+    let totalEvents = liveCleared.events;
+    let totalSessions = liveCleared.sessions;
+    for (const [sid, count] of Object.entries(persistedCleared.clearedById)) {
+        if (liveClearedIds.has(sid)) continue;
+        totalEvents += count;
+        totalSessions += 1;
+    }
+    const cleared = { events: totalEvents, sessions: totalSessions };
+    log("info", `[conflict] ledger cleared via web UI: ${cleared.events} event(s) across ${cleared.sessions} session(s)${targetId ? ` (session ${targetId})` : ""}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, cleared }, null, 2));
 }

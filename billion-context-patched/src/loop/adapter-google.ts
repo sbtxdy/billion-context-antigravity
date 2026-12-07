@@ -178,13 +178,7 @@ async function* iterGoogleChunks(stream: ReadableStream<Uint8Array>): AsyncGener
     let arrayDone = false;
     try {
         while (true) {
-            let done: boolean;
-            let value: Uint8Array | undefined;
-            try {
-                ({ done, value } = await reader.read());
-            } catch {
-                break;
-            }
+            const { done, value } = await reader.read();
             if (done) break;
             buf += decoder.decode(value, { stream: true });
             if (mode === "unknown") {
@@ -777,7 +771,8 @@ export function createGoogleAdapter(
                 pending.clear();
             };
 
-            for await (const { frame, json } of iterGoogleChunks(upstream)) {
+            try {
+                for await (const { frame, json } of iterGoogleChunks(upstream)) {
                 let parsed: Record<string, unknown>;
                 try {
                     parsed = JSON.parse(json) as Record<string, unknown>;
@@ -1017,6 +1012,41 @@ export function createGoogleAdapter(
                 // #7416: the turn bled — stop reading the upstream here; the
                 // post-loop block settles the round with STOP.
                 if (turnBled) break;
+            }
+            } catch (err) {
+                yield* flushBleed();
+                yield* flushFilter();
+                if (lastUsage && !usageEmitted) {
+                    usageEmitted = true;
+                    yield usageEvent();
+                }
+                const errObj = err && typeof err === "object" ? (err as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown }) : undefined;
+                const causeObj = errObj?.cause && typeof errObj.cause === "object"
+                    ? (errObj.cause as { name?: unknown; code?: unknown; message?: unknown })
+                    : undefined;
+                const isAbortOrTimeoutLike = (node: { name?: unknown; code?: unknown } | undefined): boolean =>
+                    node !== undefined && (
+                        node.name === "AbortError" ||
+                        node.name === "TimeoutError" ||
+                        node.code === "ABORT_ERR" ||
+                        node.code === "UND_ERR_BODY_TIMEOUT" ||
+                        node.code === "UND_ERR_HEADERS_TIMEOUT" ||
+                        node.code === "ETIMEDOUT"
+                    );
+                const isAbortOrTimeout = isAbortOrTimeoutLike(errObj) || isAbortOrTimeoutLike(causeObj);
+                const baseMsg = err instanceof Error ? err.message : String(err);
+                const causeCode = typeof causeObj?.code === "string" ? causeObj.code : undefined;
+                const causeMsg = typeof causeObj?.message === "string" ? causeObj.message : undefined;
+                const errCode = typeof errObj?.code === "string" ? errObj.code : undefined;
+                const parts: string[] = [];
+                if (errObj?.name && typeof errObj.name === "string") parts.push(errObj.name);
+                if (errCode) parts.push(`[${errCode}]`);
+                parts.push(baseMsg);
+                if (causeCode && !baseMsg.includes(causeCode)) parts.push(`cause=${causeCode}`);
+                else if (causeMsg && !baseMsg.includes(causeMsg)) parts.push(`(${causeMsg})`);
+                const message = parts.filter(Boolean).join(" ") || "upstream stream read failed";
+                yield { kind: "error", message, ...(isAbortOrTimeout ? { noRetry: true } : {}) } as ParsedStreamEvent;
+                return;
             }
 
             // #7416: a hallucinated turn bleed ends the round here. The

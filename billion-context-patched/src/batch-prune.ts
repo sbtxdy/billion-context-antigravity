@@ -316,7 +316,7 @@ const SHELL_COMMAND_TOOL_BASENAMES = new Set([
 const FULL_WRITE_TOOL_BASENAMES = new Set(["write_file", "write_to_file", "write"]);
 const CONTENT_ARG_KEYS = ["Content", "content", "CodeContent", "codeContent"] as const;
 const CMD_ARG_KEYS = ["CommandLine", "commandLine", "command", "cmd"] as const;
-const CWD_ARG_KEYS = ["Cwd", "cwd", "workdir", "working_directory", "workingDirectory"] as const;
+export const CWD_ARG_KEYS = ["Cwd", "cwd", "workdir", "working_directory", "workingDirectory"] as const;
 
 const ASYNC_INCOMPLETE_CMD_RE =
     /\b(?:TaskId|job_id)\b|\b(?:running in the background|backgrounded|still running|handed off|status:\s*running)\b/i;
@@ -1260,7 +1260,7 @@ function hasNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): bool
     return false;
 }
 
-function firstNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): string | undefined {
+export function firstNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): string | undefined {
     for (const k of keys) {
         const v = obj[k];
         if (typeof v === "string" && v.trim().length > 0) return v.trim();
@@ -1278,7 +1278,7 @@ function trimTrailingSlashKeepDrive(p: string): string {
     return p.endsWith("/") ? p.slice(0, -1) : p;
 }
 
-function resolveEffectiveCwd(baseCwd: string, cdTarget?: string): string {
+export function resolveEffectiveCwd(baseCwd: string, cdTarget?: string): string {
     const baseNorm = baseCwd ? trimTrailingSlashKeepDrive(posixPath.normalize(normalizeFilePath(baseCwd))) : "";
     if (!cdTarget) return baseNorm;
     const targetNorm = normalizeFilePath(cdTarget);
@@ -2535,12 +2535,43 @@ function estimatePrefixTokens(
     return total;
 }
 
-function boundCommittedEntries(committed: Record<string, CommittedPruneEntry>): void {
+function boundCommittedEntries(
+    committed: Record<string, CommittedPruneEntry>,
+    liveRawIds?: ReadonlySet<string>,
+): void {
     const keys = Object.keys(committed);
     if (keys.length <= MAX_COMMITTED_ENTRIES) return;
-    const drop = keys.length - MAX_COMMITTED_ENTRIES;
-    for (let i = 0; i < drop; i++) {
-        delete committed[keys[i]!];
+    const dropCount = keys.length - MAX_COMMITTED_ENTRIES;
+    const isCcrBacked = (kind: CommittedPruneEntry["kind"]): boolean =>
+        kind === "idle-tool-fold" || kind === "emergency-snip";
+    const ranked = keys.map((key, idx) => {
+        const entry = committed[key]!;
+        const live = liveRawIds ? liveRawIds.has(key) : false;
+        // Eviction priority:
+        // 0 = offline (!live) entries first
+        // 1 = live CCR-backed entries (contentStore can re-project placeholder)
+        // 2 = live non-CCR entries (dedup-read / dedup-command / purge-error-input / shed-old-media)
+        const tier = !live ? 0 : isCcrBacked(entry.kind) ? 1 : 2;
+        return {
+            key,
+            idx,
+            tier,
+            committedAtTurn: entry.committedAtTurn,
+            savedTokens: entry.savedTokens,
+        };
+    });
+    ranked.sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        if (a.tier === 0) {
+            if (a.committedAtTurn !== b.committedAtTurn) return a.committedAtTurn - b.committedAtTurn;
+            return a.idx - b.idx;
+        }
+        if (a.savedTokens !== b.savedTokens) return a.savedTokens - b.savedTokens;
+        if (a.committedAtTurn !== b.committedAtTurn) return a.committedAtTurn - b.committedAtTurn;
+        return a.idx - b.idx;
+    });
+    for (let i = 0; i < dropCount; i++) {
+        delete committed[ranked[i]!.key];
     }
 }
 
@@ -2631,6 +2662,21 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
                     const updatedStub = entry.stubText
                         .replace(`archived at #${oldRef}`, `archived at #${liveRef}`)
                         .replace(`("${oldRef}")`, `("${liveRef}")`);
+                    entry = { ...entry, stubText: updatedStub };
+                }
+            } else if (
+                entry.kind === "shed-old-media" &&
+                typeof entry.stubText === "string" &&
+                opts?.refByRawId
+            ) {
+                const liveRef = opts.refByRawId[m.id];
+                const refMatch = /imageRef:\s*"(m\d{5,})(?:\[-\d+\])?"/.exec(entry.stubText);
+                const oldRef = refMatch?.[1];
+                if (isValidArchiveRef(liveRef) && oldRef && oldRef !== liveRef) {
+                    const updatedStub = entry.stubText.replace(
+                        new RegExp(`(imageRef:\\s*")${oldRef}((?:\\[-\\d+\\])?")`, "g"),
+                        `$1${liveRef}$2`,
+                    );
                     entry = { ...entry, stubText: updatedStub };
                 }
             }
@@ -2956,7 +3002,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         }
     }
     if (committedNow > 0 || Object.keys(nextCommitted).length > MAX_COMMITTED_ENTRIES) {
-        boundCommittedEntries(nextCommitted);
+        const effectiveLiveIds = opts.liveRawIds ?? new Set(
+            messages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0),
+        );
+        boundCommittedEntries(nextCommitted, effectiveLiveIds);
     }
 
     return {
