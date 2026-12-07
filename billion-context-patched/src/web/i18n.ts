@@ -566,7 +566,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "ov.ag_gc_btn": "立即安全清理",
         "ov.ag_backup_ok": "数据库已备份（{size}）：{path}",
         "ov.ag_compact_ok": "瘦身完成：压缩 {c} 条内容、{b} 个压缩块（{before} → {after}），已自动备份",
-        "ov.ag_compact_confirm": "会先自动备份数据库，再把历史大内容和压缩块原地无损压缩并回收空闲空间（不删除任何聊天记录），期间代理会短暂停顿数秒。继续执行？",
+        "ov.ag_compact_confirm": "会先自动备份数据库，再把历史大内容和压缩块原地无损压缩并做增量空间回收（不删除任何聊天记录，也不会长时间锁死代理；如需彻底物理缩容请停机后离线执行 VACUUM）。继续执行？",
         "ov.ag_gc_ok": "安全清理完成：清理 {n} 个过期未压缩会话、{z} 条孤立记录（{before} → {after}）",
         "ov.ag_gc_confirm": "仅清理超期且从未压缩过的旧会话与孤立数据，已压缩的长期会话绝对保留。继续执行安全清理？",
         "ov.ag_all_priced": "全部已定价（{total} 个模型）",

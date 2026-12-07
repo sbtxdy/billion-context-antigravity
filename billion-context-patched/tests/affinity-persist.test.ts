@@ -69,11 +69,14 @@ test("flush writes the snapshot file; hydrate reattaches after a restart", async
 });
 
 test("hydrate on a missing or corrupt file is a no-op", () => {
+    const beforeIds = prefixAffinity.trackedSessionIds();
     hydratePrefixAffinity();
+    assert.deepEqual(prefixAffinity.trackedSessionIds(), beforeIds, "missing file hydrate leaves tracked chains unchanged");
     const file = path.join(tmp, "billion-context", "prefix-affinity.json");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "{not json");
     hydratePrefixAffinity();
+    assert.deepEqual(prefixAffinity.trackedSessionIds(), beforeIds, "corrupt JSON hydrate leaves tracked chains unchanged");
 });
 
 test("scheduled write lands within the short quiesce window (#1834)", async () => {

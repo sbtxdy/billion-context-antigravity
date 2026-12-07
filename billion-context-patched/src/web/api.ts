@@ -139,6 +139,31 @@ export async function handleConfigPut(
     const hasBilling = Object.prototype.hasOwnProperty.call(body, "billing");
     const hasFile = Object.prototype.hasOwnProperty.call(body, "file");
     if (!hasProviders && !hasProxy && !hasMode && !hasCompress && !hasPassthrough && !hasDsh && !hasBilling && !hasFile) return sendError(res, 400, "expected providers, upstream proxy, compress, billing, passthrough, or the full config file");
+    const commitConfigWithRollback = (
+        next: ConfigShape,
+        prev: ConfigShape,
+        hadConfigFile: boolean,
+        restartRequired: boolean,
+    ): boolean => {
+        try {
+            atomicWriteConfig(next);
+        } catch (error) {
+            sendError(res, 500, `failed to write config: ${String(error)}`);
+            return false;
+        }
+        try {
+            onChanged?.({ restartRequired });
+            return true;
+        } catch (error) {
+            try {
+                if (hadConfigFile) atomicWriteConfig(prev);
+                else unlinkSync(configFile());
+            } catch { /* best-effort rollback */ }
+            const msg = error instanceof Error ? error.message : String(error);
+            sendError(res, 400, `invalid config: ${msg}`);
+            return false;
+        }
+    };
     // Raw whole-file save (web config card): validate the known fields exactly like the
     // structured payload, then replace the ENTIRE config — preserving unknown keys such
     // as promptPack/ccr that per-field PUTs cannot touch.
@@ -156,7 +181,7 @@ export async function handleConfigPut(
             return sendError(res, 400, `file is not valid JSON: ${String(error)}`);
         }
         if (next.providers !== undefined) {
-            if (typeof next.providers !== "object" || Array.isArray(next.providers)) return sendError(res, 400, "providers must be an object");
+            if (next.providers === null || typeof next.providers !== "object" || Array.isArray(next.providers)) return sendError(res, 400, "providers must be an object");
             for (const [url, value] of Object.entries(next.providers as Record<string, unknown>)) {
                 let route: ReturnType<typeof parseRouteEntry>;
                 try { route = parseRouteEntry(value); } catch (error) {
@@ -187,18 +212,20 @@ export async function handleConfigPut(
         if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
         if (next.passthrough !== undefined && next.passthrough !== null && typeof next.passthrough !== "boolean") return sendError(res, 400, "passthrough must be a boolean or null");
         if (next.passthrough === true && passthroughState(process.env).source === "env") return sendError(res, 409, "passthrough is forced by the ACP_PASSTHROUGH environment variable (or --passthrough flag); unset it and restart to change here");
+        if (next.port !== undefined && next.port !== null && (typeof next.port !== "number" || !Number.isSafeInteger(next.port) || next.port < 1 || next.port > 65535)) {
+            return sendError(res, 400, "port must be an integer between 1 and 65535");
+        }
+        if (next.host !== undefined && next.host !== null && (typeof next.host !== "string" || next.host.trim().length === 0)) {
+            return sendError(res, 400, "host must be a non-empty string");
+        }
         // #3666: dsh.* settings were removed — whole-file saves preserve any
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
+        const hadConfigFile = existsSync(configFile());
         const prev = readConfig();
         const restartKeys = diffRestartRequiredKeys(prev, next);
         const restartRequired = restartKeys.length > 0;
-        try {
-            atomicWriteConfig(next);
-            onChanged?.({ restartRequired });
-        } catch (error) {
-            return sendError(res, 500, `failed to apply config: ${String(error)}`);
-        }
+        if (!commitConfigWithRollback(next, prev, hadConfigFile, restartRequired)) return;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true, restartKeys } : {}) }, null, 2));
         return;
@@ -223,6 +250,11 @@ export async function handleConfigPut(
                 return sendError(res, 400, `invalid provider entry for ${url || "(empty)"}: ${String(error)}`);
             }
             if (!url || !route) return sendError(res, 400, `invalid provider entry: ${url || "(empty)"}`);
+            if (!isUrlLikeKey(url)) {
+                try { parseNamedProviderRecipe(value); } catch (error) {
+                    return sendError(res, 400, `invalid recipe on named provider "${url}": ${String(error)}`);
+                }
+            }
             try { validateHttpProxy(route.proxy, biliPort); } catch (error) {
                 return sendError(res, 400, `invalid provider proxy for ${url}: ${String(error)}`);
             }
@@ -288,6 +320,7 @@ export async function handleConfigPut(
         return sendError(res, 400, "dsh.* settings were removed (#3651): dsh native compaction is refused unconditionally — delete the key(s) from your config");
     }
 
+    const hadConfigFile = existsSync(configFile());
     const prev = readConfig();
     const config = structuredClone(prev);
     if (hasProviders) config.providers = rawProviders;
@@ -310,12 +343,7 @@ export async function handleConfigPut(
     }
     const restartKeys = diffRestartRequiredKeys(prev, config);
     const restartRequired = restartKeys.length > 0;
-    try {
-        atomicWriteConfig(config);
-        onChanged?.({ restartRequired });
-    } catch (error) {
-        return sendError(res, 500, `failed to apply config: ${String(error)}`);
-    }
+    if (!commitConfigWithRollback(config, prev, hadConfigFile, restartRequired)) return;
     const changed: string[] = [];
     if (hasProviders) changed.push(`${Object.keys(rawProviders ?? {}).length} routes`);
     if (hasProxy || hasMode) changed.push("network");

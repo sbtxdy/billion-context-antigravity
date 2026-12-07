@@ -334,6 +334,67 @@ export function restampRefsToLedger(
 
   state.messageRefs = { byRaw, byRef };
   state.refLedgerAligned = true;
+  if (out.superseded.size > 0) {
+    const movedRawIds = new Set(out.superseded.values());
+    for (const block of state.blocks) {
+      if (
+        !block.startRef ||
+        !block.endRef ||
+        refToIndex(block.startRef) === null ||
+        refToIndex(block.endRef) === null
+      ) {
+        continue;
+      }
+      const touched =
+        out.superseded.has(block.startRef) ||
+        out.superseded.has(block.endRef) ||
+        block.effectiveMessageIds.some((id) => movedRawIds.has(id));
+      if (!touched) continue;
+      const mappedRefs = block.effectiveMessageIds
+        .map((id) => byRaw[id])
+        .filter((r): r is string => r !== undefined && refToIndex(r) !== null)
+        .sort((a, b) => (refToIndex(a) ?? 0) - (refToIndex(b) ?? 0));
+      if (mappedRefs.length > 0) {
+        block.startRef = mappedRefs[0]!;
+        block.endRef = mappedRefs[mappedRefs.length - 1]!;
+      } else {
+        const startRaw = out.superseded.get(block.startRef);
+        const endRaw = out.superseded.get(block.endRef);
+        const mappedStart = startRaw !== undefined ? byRaw[startRaw] : undefined;
+        const mappedEnd = endRaw !== undefined ? byRaw[endRaw] : undefined;
+        const nextStart =
+          mappedStart && refToIndex(mappedStart) !== null
+            ? mappedStart
+            : block.startRef;
+        const nextEnd =
+          mappedEnd && refToIndex(mappedEnd) !== null
+            ? mappedEnd
+            : block.endRef;
+        const [orderedStart, orderedEnd] = orderedRefPair(nextStart, nextEnd);
+        block.startRef = orderedStart;
+        block.endRef = orderedEnd;
+      }
+    }
+    if (Array.isArray(state.emergencyTruncateLatch)) {
+      for (const entry of state.emergencyTruncateLatch) {
+        const rawId = out.superseded.get(entry.ref);
+        if (rawId === undefined) continue;
+        const nextRef = byRaw[rawId];
+        if (nextRef !== undefined && refToIndex(nextRef) !== null) {
+          entry.ref = nextRef;
+        }
+      }
+    }
+    if (Array.isArray(state.deadRefs) && state.deadRefs.length > 0) {
+      const updatedDead = new Set<string>();
+      for (const dead of state.deadRefs) {
+        const rawId = out.superseded.get(dead);
+        const mapped = rawId !== undefined ? byRaw[rawId] : undefined;
+        updatedDead.add(mapped && refToIndex(mapped) !== null ? mapped : dead);
+      }
+      state.deadRefs = [...updatedDead];
+    }
+  }
   // #5608-C: alignment moves OLD refs up onto higher ledger seats (seq+1);
   // raise the visibility mark so none of them suddenly gains a time attribute
   // without a real fold (that would rewrite cached prefix bytes — exactly the

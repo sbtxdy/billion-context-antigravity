@@ -321,16 +321,50 @@ function staleCallStub(blockIds: string): string {
   });
 }
 
+/** True when a compress call's args have already been retired into an #8153
+ *  recall-pointer stub (carrier summary moved back to acp_summary_<id>). */
+export function isRetiredCompressCallStub(text: string | undefined): boolean {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
+  }
+  const content = (parsed as Record<string, unknown>).content;
+  return typeof content === "string" && content.startsWith("[stale compress");
+}
+
 function staleResultStub(blockIds: string): string {
   return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
 }
 
-export function hideConsumedCompressCalls(
+type CompressCallFate = "active" | "inactive" | "orphan";
+
+interface HideConsumedAnalysis {
+  infos: { isCompressCall: boolean; fate: CompressCallFate }[];
+  fateByCallId: Map<string, CompressCallFate>;
+  hiddenCallIds: Set<string>;
+  keepCallIds: Set<string>;
+  liveRangeKeysByCallId: Map<string, Set<string>>;
+  legacyLiveByCallId: Set<string>;
+  activeRangeKeys: Set<string>;
+  newlySweptCallIds: string[];
+  staleLineFormCallIds: Set<string>;
+  staleBlockIdsByCall: Map<string, string>;
+}
+
+function analyzeHideConsumed(
   state: CompressionState,
   messages: CoreMessage[],
   isCompressTool: (toolName: string) => boolean = (name) =>
     name === COMPRESS_TOOL_NAME,
-): HideConsumedResult {
+): HideConsumedAnalysis {
   const allBlockCallIds = new Set<string>();
   const activeCallIds = new Set<string>();
   const liveRangeKeysByCallId = new Map<string, Set<string>>();
@@ -596,6 +630,50 @@ export function hideConsumedCompressCalls(
       staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
     }
   }
+
+  return {
+    infos,
+    fateByCallId,
+    hiddenCallIds,
+    keepCallIds,
+    liveRangeKeysByCallId,
+    legacyLiveByCallId,
+    activeRangeKeys,
+    newlySweptCallIds,
+    staleLineFormCallIds,
+    staleBlockIdsByCall,
+  };
+}
+
+/** Tool-call ids of aged line-form compress pairs that hideConsumedCompressCalls
+ *  will retire into recall-pointer stubs on this view. */
+export function findStaleLineFormCallIds(
+  state: CompressionState,
+  messages: CoreMessage[],
+  isCompressTool: (toolName: string) => boolean = (name) =>
+    name === COMPRESS_TOOL_NAME,
+): Set<string> {
+  return analyzeHideConsumed(state, messages, isCompressTool).staleLineFormCallIds;
+}
+
+export function hideConsumedCompressCalls(
+  state: CompressionState,
+  messages: CoreMessage[],
+  isCompressTool: (toolName: string) => boolean = (name) =>
+    name === COMPRESS_TOOL_NAME,
+): HideConsumedResult {
+  const {
+    infos,
+    fateByCallId,
+    hiddenCallIds,
+    keepCallIds,
+    liveRangeKeysByCallId,
+    legacyLiveByCallId,
+    activeRangeKeys,
+    newlySweptCallIds,
+    staleLineFormCallIds,
+    staleBlockIdsByCall,
+  } = analyzeHideConsumed(state, messages, isCompressTool);
 
   let hidden = 0;
   const hiddenOrphanRefs: string[] = [];

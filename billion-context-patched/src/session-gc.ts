@@ -4,6 +4,7 @@ import path from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { defaultCountTokens } from "acp-kernel";
 import { getStore, relPathFor, type SessionStore } from "./persist.js";
+import type { UnifiedGcCandidate } from "./storage/store.js";
 import { sessionsDir } from "./paths.js";
 import { dropSessionForGc, peekSession } from "./session.js";
 import { forgetAffinitySessions } from "./affinity-persist.js";
@@ -103,6 +104,41 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 
 function num(v: unknown): number | null {
     return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function isUnifiedCandidateEligible(
+    c: UnifiedGcCandidate,
+    now: number,
+    cfg: GcConfig,
+): "eligible" | "keep" | "unreadable" {
+    const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
+    if (hasBlocks) {
+        if (cfg.maxAgeWithBlocksMs === null || now - c.updatedAt < cfg.maxAgeWithBlocksMs) {
+            return "keep";
+        }
+    } else if (now - c.updatedAt < cfg.maxAgeMs) {
+        return "keep";
+    }
+    let statsObj: Record<string, unknown> | null = null;
+    let metaObj: Record<string, unknown> | null = null;
+    try {
+        statsObj = asRecord(JSON.parse(c.statsJson));
+        metaObj = asRecord(JSON.parse(c.metadataJson));
+    } catch {
+        return "unreadable";
+    }
+    if (!statsObj || !metaObj) {
+        return "unreadable";
+    }
+    if (!hasBlocks) {
+        const contextTokens = num(statsObj.contextTokens) ?? 0;
+        const rawInputTokens = num(metaObj.rawInputTokens);
+        const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
+        const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
+        if (baseTokens + ccrTokens > cfg.maxTokens) {
+            return "keep";
+        }
+    }
+    return "eligible";
 }
 
 /** Interpret a parsed session record (v3 envelope or legacy flat, grouped-then-
@@ -390,6 +426,40 @@ export async function gcSessionFiles(opts?: {
             result.kept++;
             continue;
         }
+        let dbCandidate: UnifiedGcCandidate | null = null;
+        if (view.id !== null && store.isUnifiedAuthoritative()) {
+            dbCandidate = typeof store.unifiedGetGcCandidate === "function"
+                ? store.unifiedGetGcCandidate(view.id)
+                : null;
+            if (dbCandidate !== null) {
+                const verdict = isUnifiedCandidateEligible(dbCandidate, now, cfg);
+                if (verdict === "unreadable") {
+                    result.unreadable++;
+                    continue;
+                }
+                if (verdict === "keep") {
+                    const writerOff = typeof store.isWriterOff === "function" && store.isWriterOff();
+                    if (writerOff && !compSt) {
+                        // In pure-sqlite mode legacy .json files are frozen; prune
+                        // only the stale legacy file while keeping the live SQLite session.
+                        try {
+                            await rm(file, { force: true });
+                            deletedSessions.add(file);
+                            fileBackedSessionIds.delete(view.id);
+                            const stem = path.basename(file, ".json");
+                            if (!matchingSessions(stem).some((s) => !deletedSessions.has(s))) {
+                                fileBackedStems.delete(stem);
+                            }
+                            loggerLog("info", `[gc] pruned stale legacy json ${path.relative(dir, file)} (${st.size} B, kept active sqlite session ${view.id})`);
+                            const parent = path.dirname(file);
+                            if (parent !== dir) await rmdir(parent).catch(() => {});
+                        } catch { /* keep file on error */ }
+                    }
+                    result.kept++;
+                    continue;
+                }
+            }
+        }
         if (view.id !== null) {
             const resident = peekSession(view.id);
             if (resident) {
@@ -397,7 +467,8 @@ export async function gcSessionFiles(opts?: {
                 // in-flight request, or pending debounced save) → deleting the
                 // file would lose live state or be undone by the writer. Defer
                 // to the next sweep.
-                if (resident.inFlight > 0 || store.hasPending(view.id) || resident.lastSeen > view.savedAt + 1000) {
+                const freshCutoff = Math.max(view.savedAt, dbCandidate?.updatedAt ?? 0) + 1000;
+                if (resident.inFlight > 0 || store.hasPending(view.id) || resident.lastSeen > freshCutoff) {
                     result.kept++;
                     continue;
                 }
@@ -619,38 +690,14 @@ export async function gcSessionFiles(opts?: {
             if (fileBackedSessionIds.has(c.sessionId) || fileBackedStems.has(c.sessionId)) {
                 continue;
             }
-            const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
-            if (hasBlocks) {
-                if (cfg.maxAgeWithBlocksMs === null || now - c.updatedAt < cfg.maxAgeWithBlocksMs) {
-                    result.kept++;
-                    continue;
-                }
-            } else if (now - c.updatedAt < cfg.maxAgeMs) {
+            const verdict = isUnifiedCandidateEligible(c, now, cfg);
+            if (verdict === "unreadable") {
+                result.unreadable++;
+                continue;
+            }
+            if (verdict === "keep") {
                 result.kept++;
                 continue;
-            }
-            let statsObj: Record<string, unknown> | null = null;
-            let metaObj: Record<string, unknown> | null = null;
-            try {
-                statsObj = asRecord(JSON.parse(c.statsJson));
-                metaObj = asRecord(JSON.parse(c.metadataJson));
-            } catch {
-                result.unreadable++;
-                continue;
-            }
-            if (!statsObj || !metaObj) {
-                result.unreadable++;
-                continue;
-            }
-            if (!hasBlocks) {
-                const contextTokens = num(statsObj.contextTokens) ?? 0;
-                const rawInputTokens = num(metaObj.rawInputTokens);
-                const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
-                const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
-                if (baseTokens + ccrTokens > cfg.maxTokens) {
-                    result.kept++;
-                    continue;
-                }
             }
             const resident = peekSession(c.sessionId);
             if (resident) {

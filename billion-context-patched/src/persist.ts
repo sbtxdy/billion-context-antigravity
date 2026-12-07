@@ -1917,6 +1917,21 @@ export class SessionStore {
                     this.log("info", `[persist] remapped ${moves.length} token-snapshot entries onto ledger-aligned refs for ${session.id} (#4599)`);
                 }
             }
+            if (session.incomingImageIndex && outcome.superseded.size > 0) {
+                const byRawNow = state.messageRefs.byRaw;
+                const imgMoves: Array<[oldRef: string, newRef: string, entries: NonNullable<Session["incomingImageIndex"]> extends Map<string, infer V> ? V : never]> = [];
+                for (const [oldRef, rawId] of outcome.superseded) {
+                    const entries = session.incomingImageIndex.get(oldRef);
+                    const newRef = byRawNow[rawId];
+                    if (!entries || entries.length === 0 || newRef === undefined || newRef === oldRef) continue;
+                    imgMoves.push([oldRef, newRef, entries]);
+                }
+                if (imgMoves.length > 0) {
+                    for (const [oldRef] of imgMoves) session.incomingImageIndex.delete(oldRef);
+                    for (const [, newRef, entries] of imgMoves) session.incomingImageIndex.set(newRef, entries);
+                    this.log("info", `[persist] remapped ${imgMoves.length} incoming-image index entries onto ledger-aligned refs for ${session.id}`);
+                }
+            }
             state.refLedgerAligned = true;
             this.log("info", `[persist] ledger-aligned refs for ${session.id}: kept=${outcome.kept} restamped=${outcome.restamped} rehomed=${outcome.rehomed} blocked=${outcome.blocked} superseded=${outcome.superseded.size} (#4316 PR3/3)`);
             this.scheduleSave(session);
@@ -2241,6 +2256,19 @@ export class SessionStore {
         } catch {
             return [];
         }
+    }
+
+    unifiedGetGcCandidate(sessionId: string): import("./storage/store.js").UnifiedGcCandidate | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.getGcCandidateById(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
+    isWriterOff(): boolean {
+        return this.writerOffActive();
     }
 
     unifiedStorageDiskSummary(): import("./storage/store.js").StorageDiskSummary | null {
@@ -2996,7 +3024,7 @@ export class SessionStore {
         }
     }
 
-    private guardedBuild(session: Session): () => PersistedSession {
+    private guardedBuild(session: Session, opts?: { requireShadowSuccess?: boolean }): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
         // the caller (serialized chains, #2674), and the stamp must describe
@@ -3033,10 +3061,19 @@ export class SessionStore {
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-                this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+                const recorded = this.shadow?.record(
+                    payload !== undefined ? { ...record, decompositionLog: payload } : record,
                     tail && tail.length > 0
                         ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                        : undefined, session.contentStore ?? undefined);
+                        : undefined,
+                    session.contentStore ?? undefined,
+                );
+                if (opts?.requireShadowSuccess && this.shadow !== undefined && recorded === false) {
+                    if (payload !== undefined && session.decompositionLog === undefined) {
+                        session.decompositionLog = payload;
+                    }
+                    throw new Error(`unified shadow.record failed for ${session.id}`);
+                }
                 this.noteOwnCommit(session.id, record);
                 return record;
             }
@@ -3056,7 +3093,10 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            this.shadow?.record(disk);
+            const diskRecorded = this.shadow?.record(disk);
+            if (opts?.requireShadowSuccess && this.shadow !== undefined && diskRecorded === false) {
+                throw new Error(`unified shadow.record (converge) failed for ${session.id}`);
+            }
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3314,7 +3354,7 @@ export class SessionStore {
                 try {
                     const recMeta = durabilitySkip && armed
                         ? armed.metadata
-                        : this.guardedBuild(session)().metadata ?? {};
+                        : this.guardedBuild(session, { requireShadowSuccess: true })().metadata ?? {};
                     this.maybeCutForkBase(session);
                     this.noteMetaFp(session.id, recMeta); // #5506: index-only build landed
                     // #4788 D2: the index-only build landed synchronously —
@@ -3336,6 +3376,7 @@ export class SessionStore {
                     // ("the index can represent everything I write") holds
                     // without a JSON-envelope escape hatch.
                 } catch (err) {
+                    this.lastSaveLanded.set(session.id, false);
                     // Kernel-store never-throw save discipline: an uncaughtException
                     // escaping this microtask is fatal in embedded/plugin hosts
                     // without process-level handlers; the next markDirty retries.
@@ -3566,7 +3607,7 @@ export class SessionStore {
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             let rec: PersistedSession;
             try {
-                rec = this.guardedBuild(session)();
+                rec = this.guardedBuild(session, { requireShadowSuccess: true })();
             } catch (err) {
                 this.lastSaveLanded.set(session.id, false);
                 if (!this.saveWritesInFlight.has(session.id)) {
@@ -3896,14 +3937,17 @@ export class SessionStore {
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             let rec: PersistedSession | null = null;
             try {
-                rec = this.guardedBuild(session)();
+                rec = this.guardedBuild(session, { requireShadowSuccess: true })();
             } catch (err) {
+                this.lastSaveLanded.set(session.id, false);
                 // Same never-throw flush contract as the kernel-store branch
                 // below: evictOldest (src/session.ts) calls this without an
                 // error boundary and relies on false to keep the session
                 // resident — a throw would escape the sync eviction path.
                 this.log("error", `[persist] writerOff flushSync build failed for ${session.id}: ${String(err)}`);
-                if (hadWriterOffPending) this.drainFlushWaiters(session.id, false);
+                if (!this.saveWritesInFlight.has(session.id)) {
+                    this.drainFlushWaiters(session.id, false);
+                }
                 return false;
             }
             this.maybeCutForkBase(session);

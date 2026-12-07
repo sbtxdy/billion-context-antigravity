@@ -309,9 +309,9 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     let effectiveBaseRef = parsedRef.baseRef;
     let imgs = index.get(effectiveBaseRef);
     let redirectPrefix = "";
-    if ((!imgs || imgs.length === 0) && ctx.session.state.messageRefs?.byRef?.[effectiveBaseRef] === undefined) {
-        const supersededRaw = ctx.session.restampSuperseded?.get(effectiveBaseRef);
-        const liveRef = supersededRaw !== undefined ? ctx.session.state.messageRefs?.byRaw?.[supersededRaw] : undefined;
+    if ((!imgs || imgs.length === 0) && ctx.session?.state?.messageRefs?.byRef?.[effectiveBaseRef] === undefined) {
+        const supersededRaw = ctx.session?.restampSuperseded?.get(effectiveBaseRef);
+        const liveRef = supersededRaw !== undefined ? ctx.session?.state?.messageRefs?.byRaw?.[supersededRaw] : undefined;
         const liveImgs = typeof liveRef === "string" && liveRef !== effectiveBaseRef ? index.get(liveRef) : undefined;
         if (liveImgs && liveImgs.length > 0 && typeof liveRef === "string") {
             redirectPrefix = `[Note: #${effectiveBaseRef} -> #${liveRef} after ledger alignment]\n`;

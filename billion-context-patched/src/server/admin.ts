@@ -34,6 +34,8 @@ import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 import { getSafetyMonitorSummary } from "../safety-monitor.js";
 
+let safeGcInProgress = false;
+
 interface AdminCtx {
     opts: ProxyOptions;
     core: CompressionCore;
@@ -705,30 +707,40 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             if (parsed.mode === "safe") {
-                const before = cachedStorageDiskSummary(store, true);
-                const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0
-                    ? parsed.archiveAfterDays
-                    : undefined;
-                const maxAgeDaysWithBlocks = parsed.maxAgeDaysWithBlocks === null || parsed.maxAgeDaysWithBlocks === 0
-                    ? null
-                    : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
-                        ? Math.floor(parsed.maxAgeDaysWithBlocks)
+                if (safeGcInProgress) {
+                    res.writeHead(409, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: false, inProgress: true, error: "storage gc is already in progress — please wait for the active run to finish" }));
+                    return;
+                }
+                safeGcInProgress = true;
+                try {
+                    const before = cachedStorageDiskSummary(store, true);
+                    const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0
+                        ? parsed.archiveAfterDays
                         : undefined;
-                const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
-                const after = cachedStorageDiskSummary(store, true);
-                invalidateStorageDiskSummaryCache();
-                log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({
-                    ok: true,
-                    mode: "safe",
-                    removedSessions: gcRes.removed,
-                    unifiedRemoved: gcRes.unifiedRemoved,
-                    zeroRefDeleted: gcRes.zeroRefDeleted,
-                    bytesBefore: before?.totalBytes ?? null,
-                    bytesAfter: after?.totalBytes ?? null,
-                }));
-                return;
+                    const maxAgeDaysWithBlocks = parsed.maxAgeDaysWithBlocks === null || parsed.maxAgeDaysWithBlocks === 0
+                        ? null
+                        : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
+                            ? Math.floor(parsed.maxAgeDaysWithBlocks)
+                            : undefined;
+                    const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
+                    const after = cachedStorageDiskSummary(store, true);
+                    invalidateStorageDiskSummaryCache();
+                    log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
+                    res.writeHead(200, { "content-type": "application/json" });
+                    res.end(JSON.stringify({
+                        ok: true,
+                        mode: "safe",
+                        removedSessions: gcRes.removed,
+                        unifiedRemoved: gcRes.unifiedRemoved,
+                        zeroRefDeleted: gcRes.zeroRefDeleted,
+                        bytesBefore: before?.totalBytes ?? null,
+                        bytesAfter: after?.totalBytes ?? null,
+                    }));
+                    return;
+                } finally {
+                    safeGcInProgress = false;
+                }
             }
             const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
             const vacuum = qVacuum === "full" || qVacuum === "incremental" ? qVacuum : parsed.vacuum === "full" ? "full" : parsed.vacuum === "incremental" ? "incremental" : undefined;
@@ -888,7 +900,16 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
 function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (level: string, msg: string) => void, reloadState: ConfigReloadState): void {
     // Hot-reload config from disk into the running process via the single
     // shared applyHotReloadedOptions sink (identical field set to PUT /__bili/config).
-    const { routeNames } = applyHotReloadedOptions(opts, log, reloadState, "config reload");
+    let routeNames: string[];
+    try {
+        ({ routeNames } = applyHotReloadedOptions(opts, log, reloadState, "config reload"));
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log("warn", `[acp-web] config reload rejected: ${message}`);
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: message }));
+        return;
+    }
     log("info", `[acp-web] routes hot-reloaded (${routeNames.length} providers): ${routeNames.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({

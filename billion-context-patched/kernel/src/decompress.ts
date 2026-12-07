@@ -188,13 +188,15 @@ export function collectBlockContent(
     return { text: msgs.map(formatMessage).join("\n\n"), count: msgs.length };
   }
 
-  // One tier up: messages covered by nested ACTIVE children stay folded
-  // (their summaries shown); the block's own direct messages shown in full.
+  // One tier up: messages covered by nested folded children stay folded
+  // (their summaries shown — note consumed children have active=false because
+  // this parent superseded them, and stay collapsed unless explicitly
+  // expanded or inline-restored); the block's own direct messages show in full.
   const nestedChildren: CompressionBlock[] = [];
   const nestedCovered = new Set<string>();
   for (const childId of block.directBlockIds) {
     const child = state.blocks.find((b) => b.blockId === childId);
-    if (!child?.active) continue;
+    if (!child || child.expanded || child.restoredInline) continue;
     nestedChildren.push(child);
     for (const id of child.effectiveMessageIds) nestedCovered.add(id);
   }

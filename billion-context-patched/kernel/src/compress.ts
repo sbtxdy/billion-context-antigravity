@@ -2385,8 +2385,19 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // claim ownership the block does not have (two active blocks with overlapping
   // recorded spans, refold "partially covered" on the real coverage). Record
   // the covered frontier instead; untouched folds keep the requested refs.
+  const startRaw = !isBlockBoundary
+    ? input.state.messageRefs.byRef[input.spec.startRef]
+    : undefined;
+  const endRaw = !isBlockBoundary
+    ? input.state.messageRefs.byRef[input.spec.endRef]
+    : undefined;
+  const clipped =
+    boundaryKeptBlockIds.length > 0 ||
+    sameBatchKeptBlockIds.length > 0 ||
+    (startRaw !== undefined && !effectiveMessageIds.has(startRaw)) ||
+    (endRaw !== undefined && !effectiveMessageIds.has(endRaw));
   const coveredRefs =
-    boundaryKeptBlockIds.length > 0
+    !isBlockBoundary && clipped
       ? [...effectiveMessageIds]
           .map((id) => refForRaw(input.state.messageRefs, id))
           .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
@@ -3272,6 +3283,19 @@ function cloneState(state: CompressionState): CompressionState {
         : {}),
     ...(state.suppressMintingOnce !== undefined
         ? { suppressMintingOnce: state.suppressMintingOnce }
+        : {}),
+    ...(state.renderDeferredRefs !== undefined
+        ? { renderDeferredRefs: [...state.renderDeferredRefs] }
+        : {}),
+    ...(state.viewLatches !== undefined
+        ? {
+            viewLatches: Object.fromEntries(
+              Object.entries(state.viewLatches).map(([k, v]) => [k, { ...v }]),
+            ),
+          }
+        : {}),
+    ...(state.viewLatchConfigDigest !== undefined
+        ? { viewLatchConfigDigest: state.viewLatchConfigDigest }
         : {}),
   };
 }

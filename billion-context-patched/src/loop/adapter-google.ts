@@ -971,9 +971,52 @@ export function createGoogleAdapter(
                 }
 
                 if (finishReason && !sawDone) {
-                    yield* flushBleed();
-                    yield* flushFilter();
-                    yield* settleToolCalls();
+                    if (rawCallChunks.length > 0) {
+                        let tailText = "";
+                        const nonTextTailEvents: ParsedStreamEvent[] = [];
+                        for (const ev of flushBleed()) {
+                            if (ev.kind === "text") tailText += ev.delta;
+                            else nonTextTailEvents.push(ev);
+                        }
+                        for (const ev of flushFilter()) {
+                            if (ev.kind === "text") tailText += ev.delta;
+                            else nonTextTailEvents.push(ev);
+                        }
+                        if (tailText.length > 0) {
+                            const target = rawCallChunks[rawCallChunks.length - 1]!;
+                            const cands = target.parsed.candidates as Array<Record<string, unknown>> | undefined;
+                            const origParts = (cands?.[0]?.content as { parts?: GooglePart[] } | undefined)?.parts;
+                            const partsCopy: GooglePart[] = Array.isArray(origParts) ? origParts.map((p) => ({ ...p })) : [];
+                            const firstFcIdx = partsCopy.findIndex((p) => p && typeof p === "object" && p.functionCall !== undefined);
+                            const searchEnd = firstFcIdx >= 0 ? firstFcIdx : partsCopy.length;
+                            let mergedIdx = -1;
+                            for (let pi = searchEnd - 1; pi >= 0; pi--) {
+                                const part = partsCopy[pi]!;
+                                const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
+                                if (!signed && part.thought !== true && typeof part.text === "string" && part.functionCall === undefined) {
+                                    mergedIdx = pi;
+                                    break;
+                                }
+                            }
+                            if (mergedIdx >= 0) {
+                                partsCopy[mergedIdx] = { ...partsCopy[mergedIdx], text: `${partsCopy[mergedIdx]!.text ?? ""}${tailText}` };
+                            } else {
+                                partsCopy.splice(searchEnd, 0, { text: tailText });
+                            }
+                            const updated = cloneChunk(target.parsed, { parts: partsCopy });
+                            target.parsed = updated;
+                            target.json = JSON.stringify(updated);
+                        }
+                        yield* settleToolCalls();
+                        if (tailText.length > 0) {
+                            yield { kind: "text", delta: tailText, rawHandled: true } as ParsedStreamEvent;
+                        }
+                        yield* nonTextTailEvents;
+                    } else {
+                        yield* flushBleed();
+                        yield* flushFilter();
+                        yield* settleToolCalls();
+                    }
                     if (lastUsage && !usageEmitted) {
                         usageEmitted = true;
                         yield usageEvent();

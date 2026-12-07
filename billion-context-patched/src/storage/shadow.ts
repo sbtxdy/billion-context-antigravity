@@ -893,6 +893,11 @@ export class UnifiedShadow {
         return this.sync.listGcCandidates(cutoffMs);
     }
 
+    getGcCandidateById(sessionId: string): import("./store.ts").UnifiedGcCandidate | null {
+        if (this.sync === null) return null;
+        return this.sync.getGcCandidateById(sessionId);
+    }
+
     storageDiskSummary(): import("./store.ts").StorageDiskSummary | null {
         if (this.sync === null) return null;
         return this.sync.storageDiskSummary();

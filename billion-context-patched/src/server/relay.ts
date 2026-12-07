@@ -223,9 +223,24 @@ async function pipeGoogleWithTagStrip(
     res: http.ServerResponse,
     isStream: boolean,
     logFn: (msg: string) => void,
+    opts?: { clientAborted?: () => boolean; streamErrorShape?: ProxyOptions["streamErrorShape"] },
 ): Promise<GoogleStripOutcome> {
     if (!isStream) {
-        const raw = await readStreamToBuffer(body);
+        let raw: Buffer;
+        try {
+            raw = Buffer.from(await new Response(body).arrayBuffer());
+        } catch (err) {
+            if (!res.writableEnded && !res.destroyed) {
+                if (opts?.clientAborted?.()) {
+                    logFn("[stream] client disconnected during non-rewriter Google response");
+                    res.end();
+                } else {
+                    logFn(`[stream-error] non-rewriter Google non-stream body read failed: ${(err as Error)?.message ?? String(err)}`);
+                    res.destroy();
+                }
+            }
+            return "failed";
+        }
         const text = raw.toString("utf8");
         let outcome: GoogleStripOutcome = "failed";
         try {
@@ -320,6 +335,7 @@ async function pipeGoogleWithTagStrip(
         } catch { /* non-JSON SSE frame — pass verbatim */ }
         await writeOut(frame + "\n\n");
     };
+    let completed = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
@@ -335,13 +351,35 @@ async function pipeGoogleWithTagStrip(
         lastChunk = buf + normalizeSseLineEndings(decoder.end());
         if (lastChunk.trim().length > 0) await processFrame(lastChunk.replace(/\n+$/, ""));
         await flushTail();
+        completed = true;
         if (sawError || sawErrorFinish) return "failed";
         if (sawMaxTokens) return "max_tokens";
         return sawValidFinish || sawDone ? "clean" : "failed";
+    } catch (err) {
+        if (!res.writableEnded && !res.destroyed) {
+            if (opts?.clientAborted?.()) {
+                logFn("[stream] client disconnected during non-rewriter Google stream");
+                res.end();
+            } else {
+                emitStreamError(
+                    res,
+                    "google",
+                    (err as Error)?.message ?? String(err),
+                    (m) => logFn(`[stream-error] ${m}`),
+                    opts?.streamErrorShape,
+                );
+                if (!res.writableEnded && !res.destroyed) res.destroy();
+            }
+        }
+        return "failed";
     } finally {
         reader.releaseLock();
         if (droppedCount > 0) logFn(`[tag-echo] stripped ${droppedCount} echoed <acp> tag(s) from non-rewriter Google stream`);
-        if (!res.writableEnded && !res.destroyed) res.end();
+        if (completed) {
+            if (!res.writableEnded && !res.destroyed) res.end();
+        } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+        }
     }
 }
 
@@ -1980,7 +2018,13 @@ async function forwardCaptured(
             }
         }
         if (prepared !== null && responseBody) {
-            const completion = await pipeGoogleWithTagStrip(responseBody, res, prepared.stream, (msg) => log("info", `[${prepared.session.id}] ${msg}`));
+            const completion = await pipeGoogleWithTagStrip(
+                responseBody,
+                res,
+                prepared.stream,
+                (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape },
+            );
             if (!prepared.sidePassthrough && !isCountTokensReq && !clientAbort.signal.aborted && !res.destroyed) {
                 if (completion === "clean") {
                     settleTurnBooking(prepared);

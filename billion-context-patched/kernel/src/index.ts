@@ -160,7 +160,10 @@ export type {
 export { renderHandoff, renderMessage, matchSession } from "./handoff.js";
 export type { HandoffInput, HandoffMeta, HandoffBlockFull } from "./handoff.js";
 export { isToolMessage } from "./message-kind.js";
-export { hideConsumedCompressCalls } from "./hide-consumed.js";
+export {
+  hideConsumedCompressCalls,
+  isRetiredCompressCallStub,
+} from "./hide-consumed.js";
 export type { HideConsumedResult } from "./hide-consumed.js";
 export {
   ABSORB_TOOL_NAME,

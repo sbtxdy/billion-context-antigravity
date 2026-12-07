@@ -4616,7 +4616,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (typeof confirm === 'function' && !confirm(t("ov.ag_compact_confirm"))) return;
             busy(agCompactBtn, true);
             try {
-                const r = await json(API_ROOT + '/storage/compact', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vacuum: 'full' }), timeoutMs: 180000 });
+                const r = await json(API_ROOT + '/storage/compact', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vacuum: 'incremental' }), timeoutMs: 180000 });
                 toast(t("ov.ag_compact_ok", {
                     c: String((r && r.contentCompressed) || 0),
                     b: String((r && r.blocksCompressed) || 0),
@@ -4635,14 +4635,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (typeof confirm === 'function' && !confirm(t("ov.ag_gc_confirm"))) return;
             busy(agGcBtn, true);
             try {
-                const r = await json(API_ROOT + '/storage/gc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'safe' }) });
+                const r = await json(API_ROOT + '/storage/gc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'safe' }), timeoutMs: 180000 });
                 toast(t("ov.ag_gc_ok", {
                     n: String((r && r.removedSessions) || 0),
                     z: String((r && r.zeroRefDeleted) || 0),
                     before: fmtBytes(r && r.bytesBefore),
                     after: fmtBytes(r && r.bytesAfter),
                 }), 'ok');
-                await loadOverview(true);
+                await Promise.all([loadOverview(true), loadDashboardHealth()]);
             } catch (e) {
                 toast(t("toast.failed", { msg: e.message }), 'err');
             } finally {
@@ -4906,11 +4906,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (mapBusy) return true;
         const view = $("tree-graph");
         if (!view || view.hidden) return true; // list mode: nothing live to repaint
-        const m = location.hash.match(new RegExp("^#/session/(.+)$"));
+        const m = location.hash.match(new RegExp("^#/sessions?/(.+)$"));
         if (!m) return true;
+        let sid = m[1];
+        try { sid = decodeURIComponent(sid); } catch { /* keep raw if malformed */ }
         mapBusy = true;
         try {
-            const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(m[1]) + "/tree");
+            const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(sid) + "/tree");
             if (r && Array.isArray(r.blocks)) {
                 const sig = r.blocks.map(function (b) { return b.blockId + String(b.tier) + (b.active ? "a" : "") + ":" + (b.directBlockIds || []).join(","); }).join("|");
                 if (sig !== lastMapSig) {

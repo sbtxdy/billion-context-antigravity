@@ -73,18 +73,65 @@ function hasGoogleThoughtSignature(msg: CoreMessage): boolean {
  *
  * @returns disjoint member-id arrays; a message appears in at most one group.
  */
-export function computeTurnGroups(messages: CoreMessage[]): string[][] {
-  const resultIdByCallId = new Map<string, string>();
+function pushGroupedId(
+  map: Map<string, string[]>,
+  key: string,
+  id: string,
+): void {
+  const arr = map.get(key);
+  if (arr) arr.push(id);
+  else map.set(key, [id]);
+}
+
+/**
+ * Pair each assistant tool-call message id (`m.id`) to its matching
+ * tool-result message id(s) in message order so reused `toolCallId` values
+ * across separate turns (e.g. sequential ids `"0"` / `"call_1"`, or retries)
+ * stay bound to their own turn's call instead of colliding on the first result.
+ */
+function pairCallsToResults(messages: CoreMessage[]): Map<string, string[]> {
+  const resultIdsByCallMessageId = new Map<string, string[]>();
+  const pendingCallsByCallId = new Map<string, string[]>();
+  const lastCallByCallId = new Map<string, string>();
+  const unmatchedResultsByCallId = new Map<string, string[]>();
+
   for (const msg of messages) {
-    if (
-      msg.contentType === "tool-result" &&
-      typeof msg.toolCallId === "string" &&
-      msg.id
-    ) {
-      if (!resultIdByCallId.has(msg.toolCallId))
-        resultIdByCallId.set(msg.toolCallId, msg.id);
+    if (!msg.id || typeof msg.toolCallId !== "string") continue;
+    if (msg.role === "assistant" && msg.contentType === "tool-call") {
+      lastCallByCallId.set(msg.toolCallId, msg.id);
+      const unmatched = unmatchedResultsByCallId.get(msg.toolCallId);
+      if (unmatched && unmatched.length > 0) {
+        unmatchedResultsByCallId.delete(msg.toolCallId);
+        for (const rid of unmatched) {
+          pushGroupedId(resultIdsByCallMessageId, msg.id, rid);
+        }
+      } else {
+        pushGroupedId(pendingCallsByCallId, msg.toolCallId, msg.id);
+      }
+    } else if (msg.contentType === "tool-result") {
+      const pending = pendingCallsByCallId.get(msg.toolCallId);
+      if (pending && pending.length > 0) {
+        const callMsgId = pending.shift()!;
+        if (pending.length === 0) pendingCallsByCallId.delete(msg.toolCallId);
+        pushGroupedId(resultIdsByCallMessageId, callMsgId, msg.id);
+      } else {
+        const fallbackCallMsgId = lastCallByCallId.get(msg.toolCallId);
+        if (fallbackCallMsgId !== undefined) {
+          pushGroupedId(resultIdsByCallMessageId, fallbackCallMsgId, msg.id);
+        } else {
+          pushGroupedId(unmatchedResultsByCallId, msg.toolCallId, msg.id);
+        }
+      }
     }
   }
+  return resultIdsByCallMessageId;
+}
+
+export function computeTurnGroups(
+  messages: CoreMessage[],
+  prePaired?: Map<string, string[]>,
+): string[][] {
+  const resultIdsByCallMessageId = prePaired ?? pairCallsToResults(messages);
 
   const grouped = new Set<string>();
   const groups: string[][] = [];
@@ -143,8 +190,10 @@ export function computeTurnGroups(messages: CoreMessage[]): string[][] {
         m.contentType === "tool-call" &&
         typeof m.toolCallId === "string"
       ) {
-        const rid = resultIdByCallId.get(m.toolCallId);
-        if (rid) members.add(rid);
+        const rids = resultIdsByCallMessageId.get(m.id);
+        if (rids) {
+          for (const rid of rids) members.add(rid);
+        }
       }
     }
     for (const id of members) grouped.add(id);
@@ -179,6 +228,7 @@ export interface IntegrityPre {
   callMessages: CoreMessage[];
   callIdByMessageId: Map<string, string>;
   resultIdByCallId: Map<string, string>;
+  resultIdsByCallMessageId: Map<string, string[]>;
   groups: string[][];
 }
 
@@ -207,13 +257,15 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
       }
     }
   }
+  const resultIdsByCallMessageId = pairCallsToResults(messages);
   return {
     reasoningIds,
     callIds,
     callMessages,
     callIdByMessageId,
     resultIdByCallId,
-    groups: computeTurnGroups(messages),
+    resultIdsByCallMessageId,
+    groups: computeTurnGroups(messages, resultIdsByCallMessageId),
   };
 }
 
@@ -263,8 +315,7 @@ export function computeIntegrityWithdrawals(
   const built = pre ?? buildIntegrityPre(messages);
   const reasoningIds = built.reasoningIds;
   const callIds = built.callIds;
-  const callIdByMessageId = built.callIdByMessageId;
-  const resultIdByCallId = built.resultIdByCallId;
+  const resultIdsByCallMessageId = built.resultIdsByCallMessageId;
   const groups = built.groups;
   let changed = true;
   while (changed) {
@@ -293,17 +344,19 @@ export function computeIntegrityWithdrawals(
     }
 
     for (const m of built.callMessages) {
-      const callId = callIdByMessageId.get(m.id);
-      if (callId === undefined || handledPairs.has(callId)) continue;
-      const resultId = resultIdByCallId.get(callId);
-      if (resultId === undefined) continue;
-      if (remaining.has(m.id) === remaining.has(resultId)) continue;
-      handledPairs.add(callId);
-      remaining.delete(m.id);
-      remaining.delete(resultId);
-      withdrawn.add(m.id);
-      withdrawn.add(resultId);
-      changed = true;
+      const resultIds = resultIdsByCallMessageId.get(m.id);
+      if (!resultIds || resultIds.length === 0) continue;
+      for (const resultId of resultIds) {
+        const pairKey = `${m.id}\0${resultId}`;
+        if (handledPairs.has(pairKey)) continue;
+        if (remaining.has(m.id) === remaining.has(resultId)) continue;
+        handledPairs.add(pairKey);
+        remaining.delete(m.id);
+        remaining.delete(resultId);
+        withdrawn.add(m.id);
+        withdrawn.add(resultId);
+        changed = true;
+      }
     }
   }
 

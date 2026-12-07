@@ -771,19 +771,10 @@ async function handleRequest(
             && noteUnresolvedModelSession(reqModelId, session.id)) {
             log("warn", `[window] model=${reqModelId} still unresolved after ${UNRESOLVED_MODEL_SESSION_THRESHOLD}+ sessions (no table/registry/configured evidence; anonymous default ${reqConfig.modelContextLimit} in force) — declare providers.<upstream>.models.${reqModelId}.context (and .output) to stop sizing against the guess (#5490)`);
         }
-        session.meta.activePack = reqSurfacePack;
-        delete session.meta.summaryInstructions;
-        // #1082: rebuild-cost signal for the session-file GC — token estimate
-        // of the RAW wire payload (full history as received, pre-fold/injection).
-        // Text + images: image bytes are skipped by estimateRawBodyTokens but
-        // they DO ride every re-send, so an image-heavy idle session must not
-        // look cheap to the sweep (review: 400K image + 50K text was recorded
-        // as 50K). Latest wins: history grows monotonically within a session
-        // and shrinks after native compaction boundaries, which is when the
-        // re-send really gets cheaper.
-        if (parsed !== null && typeof parsed === "object") {
-            session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
-        }
+        const pendingRawInputTokens =
+            parsed !== null && typeof parsed === "object"
+                ? estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin))
+                : undefined;
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
             scheduleAffinityPersist();
@@ -967,10 +958,9 @@ async function handleRequest(
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
         const pluginMode = false;
-        storeEffectiveCcr(session, opts.compress.injectTool && resolvedCcrCfg?.enabled === true ? resolvedCcrCfg : undefined);
+        const pendingCcrCfg = opts.compress.injectTool && resolvedCcrCfg?.enabled === true ? resolvedCcrCfg : undefined;
         const imageRescaleArmed = imageRescaleEnabled() && opts.compress.injectTool;
-        storeEffectiveImageRescale(session, imageRescaleArmed || undefined);
-        storeEffectiveSearchPlanAware(session, resolvedSearchPlanAware);
+        const pendingImageRescale = imageRescaleArmed || undefined;
         const demotedSide = false;
         // #2500: Claude Code's WebSearch sub-request is a host-internal utility
         // call under the MAIN session id (single message, every tool a
@@ -1138,6 +1128,7 @@ async function handleRequest(
         // self-heal above handles the resulting overflow. Feeds reqConfig (→
         // processTurn `config`), so diagNudge shows the reserved window (no extra log).
         let nativeWindow = reqConfig.modelContextLimit;
+        let pendingWindowFallback: { model: string; window: number } | undefined;
         // C4 (PR #7684): window ratchet — a model with no declared window rides
         // the anonymous default until this session's own billing proves the
         // upstream window bigger: settleUsageReport raises
@@ -1163,7 +1154,7 @@ async function handleRequest(
             }
             // Record what window THIS request judged the model on: the billing
             // funnel compares the next successful report against this number.
-            session.metadata.windowFallbackModels = { ...((session.metadata.windowFallbackModels ?? {}) as Record<string, number>), [ratchetableWindowModel]: nativeWindow };
+            pendingWindowFallback = { model: ratchetableWindowModel, window: nativeWindow };
         }
         const headroomOrigin = normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin);
         // #3450 follow-up (#3973): a 400 that stated a completion share disproves
@@ -1197,6 +1188,7 @@ async function handleRequest(
                 log("info", `[headroom] model=${skipModel}: no output reservation — the codex-aligned window ${reqConfig.modelContextLimit} already nets out codex's own output headroom (effective_context_window_percent); set compress.outputHeadroomMaxPct to reserve anyway`);
             }
         }
+        let pendingWindowResolution: { m: string; s: string; b: number } | undefined;
         if (reserveByProtocol || provenReserve > 0) {
             const p = parsed as Record<string, unknown>;
             const rawMax = p.max_tokens ?? p.max_completion_tokens ?? p.max_output_tokens;
@@ -1279,7 +1271,7 @@ async function handleRequest(
                     const landsOnAnonymousDefault = curRes.s === "default" && nativeFromFallback;
                     log(landsOnAnonymousDefault ? "warn" : "info", `[${session.id}] [window-change] ${prevRes.m}/${prevRes.s}/${prevRes.b} -> ${curRes.m}/${curRes.s}/${curRes.b} (mid-session window resolution changed; nudge/preflight now judge against base ${curRes.b} pre-output-headroom, source=${curRes.s})${landsOnAnonymousDefault ? ` LANDING ON THE ANONYMOUS DEFAULT: model=${curRes.m} has no window evidence — the session now judges against the guessed base until it is declared (providers.<upstream>.models.${curRes.m}.context) (#5490)` : ""} (#2283)`);
                 }
-                if (session.metadata) session.metadata.lastWindowResolution = curRes;
+                pendingWindowResolution = curRes;
             }
             let reserved = reserveOutputHeadroom(reqConfig.modelContextLimit, maxOutput, headroomCap);
             // Fallback-derived windows are optimistic guesses: never let the
@@ -1319,35 +1311,7 @@ async function handleRequest(
                 }
             }
         }
-        // #4205 caliber: status surfaces record the UNRESERVED window (post
-        // self-heal, pre output-headroom) — the wall the client/upstream
-        // declares, stable across turns regardless of per-request max_tokens.
-        // The reserved judging window (what nudge/truncate/preflight actually
-        // judge against) rides reqConfig into the kernel AND the per-request
-        // twin below: request-scoped consumers read the twin instead (#3738's
-        // arm clamp must clamp to the limit the kernel judges, not display N).
-        // #393: both were previously one value set post-self-heal only for
-        // plugin sessions, so wire-mode panels fell back to a hardcoded 200K.
-        session.metadata.effectiveContextLimit = nativeWindow;
-        session.metadata.reservedContextLimit = reqConfig.modelContextLimit;
-        // #955 runtime-info: record the model id + window source for this
-        // session so /__bili/plugin/status can show them pre-first-request and
-        // post-hoc forensics can tell which source sized the window.
-        if (reqModelId !== undefined) session.metadata.lastModel = reqModelId;
-        session.metadata.lastWindowSource = wsSourceForLog ?? null;
-        // #833: remember the FINAL resolved Config (post self-heal + headroom,
-        // same instant as effectiveContextLimit above) so request-context-free
-        // display paths (/__bili/plugin/status Nudge line, plugin tool API)
-        // render from the values the kernel actually used this turn.
-        // #2446/#2419/#2447/#2481: per-lane durable-state carriers, projected
-        // to `durable/<name>` virtual tool paths (KDD#9 evidence-permitlist).
-        // Stamp the CLONE-SAFE config first — a function inside
-        // session.metadata.effectiveConfig would break fork-adoption structuredClone
-        // and disk persistence — then attach the classifier+default policy to this
-        // turn's reqConfig so processTurn protects the carriers now.
-        // effectiveConfig() re-resolves both from the lane id at read time, so
-        // /__bili/plugin/tool sees them too.
-        storeEffectiveConfig(session, reqConfig);
+        const requestEffectiveConfig = reqConfig;
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
@@ -1380,6 +1344,33 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                if (decodingSignal.aborted || res.destroyed || res.writableEnded) {
+                    return null;
+                }
+                if (overflowWindow === undefined) {
+                    session.meta.activePack = reqSurfacePack;
+                    delete session.meta.summaryInstructions;
+                    if (pendingRawInputTokens !== undefined) {
+                        session.metadata.rawInputTokens = pendingRawInputTokens;
+                    }
+                    storeEffectiveCcr(session, pendingCcrCfg);
+                    storeEffectiveImageRescale(session, pendingImageRescale);
+                    storeEffectiveSearchPlanAware(session, resolvedSearchPlanAware);
+                    if (pendingWindowFallback !== undefined) {
+                        session.metadata.windowFallbackModels = {
+                            ...((session.metadata.windowFallbackModels ?? {}) as Record<string, number>),
+                            [pendingWindowFallback.model]: pendingWindowFallback.window,
+                        };
+                    }
+                    if (pendingWindowResolution !== undefined && session.metadata) {
+                        session.metadata.lastWindowResolution = pendingWindowResolution;
+                    }
+                    session.metadata.effectiveContextLimit = nativeWindow;
+                    session.metadata.reservedContextLimit = requestEffectiveConfig.modelContextLimit;
+                    if (reqModelId !== undefined) session.metadata.lastModel = reqModelId;
+                    session.metadata.lastWindowSource = wsSourceForLog ?? null;
+                    storeEffectiveConfig(session, requestEffectiveConfig);
+                }
                 // #6963: a v1internal continuation leg (continuationToken present)
                 // must reach upstream BYTE-IDENTICAL to the input the token was
                 // minted for — bili's own leg-1 egress. Re-running the stateful
@@ -1613,9 +1604,31 @@ async function handleRequest(
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
+                const rollbackPreparedOnAbort = (target: Prepared, foldSig: string): void => {
+                    let dirtyAfterAbort = false;
+                    if (target.nudgeStampsBefore && compressFoldSignature(session.state) === foldSig) {
+                        restoreNudgeStamps(session, target.nudgeStampsBefore);
+                        dirtyAfterAbort = true;
+                    }
+                    if (rollbackSystemPromptFingerprint(session, target.sysPromptRollback)) {
+                        dirtyAfterAbort = true;
+                    }
+                    if (restorePressureNudgeGate(session, target.pressureNudgeGateRollback)) {
+                        dirtyAfterAbort = true;
+                    }
+                    if (target.breakerRescueRollback && rollbackBreakerRescued(session)) {
+                        target.breakerRescueRollback = false;
+                        dirtyAfterAbort = true;
+                    }
+                    if (dirtyAfterAbort) markDirty(session);
+                };
                 if (!countTokens && !responsesCompact) {
                     const initialPrepared = prepared;
                     const foldSigBeforePreflight = compressFoldSignature(session.state);
+                    if (decodingSignal.aborted || res.destroyed || res.writableEnded) {
+                        rollbackPreparedOnAbort(initialPrepared, foldSigBeforePreflight);
+                        return null;
+                    }
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
@@ -1641,22 +1654,7 @@ async function handleRequest(
                         !respondFailFast,
                     );
                     if (isPreflightFailFast(outcome)) {
-                        let dirtyAfterFailFast = false;
-                        if (initialPrepared.nudgeStampsBefore && compressFoldSignature(session.state) === foldSigBeforePreflight) {
-                            restoreNudgeStamps(session, initialPrepared.nudgeStampsBefore);
-                            dirtyAfterFailFast = true;
-                        }
-                        if (rollbackSystemPromptFingerprint(session, initialPrepared.sysPromptRollback)) {
-                            dirtyAfterFailFast = true;
-                        }
-                        if (restorePressureNudgeGate(session, initialPrepared.pressureNudgeGateRollback)) {
-                            dirtyAfterFailFast = true;
-                        }
-                        if (initialPrepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
-                            initialPrepared.breakerRescueRollback = false;
-                            dirtyAfterFailFast = true;
-                        }
-                        if (dirtyAfterFailFast) markDirty(session);
+                        rollbackPreparedOnAbort(initialPrepared, foldSigBeforePreflight);
                         // #301: the payload still overflows the window and
                         // preflight could not fix it — answer with a
                         // structured error instead of forwarding.

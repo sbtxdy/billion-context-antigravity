@@ -146,7 +146,11 @@ export async function pipeThrough(stream: ReadableStream<Uint8Array>, res: http.
         // A tee branch can wait for its sibling's cancellation. Do not hold cleanup on it.
         if (!completed) cancel();
         reader.releaseLock();
-        res.end();
+        if (completed) {
+            if (!res.writableEnded && !res.destroyed) res.end();
+        } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+        }
     }
 }
 

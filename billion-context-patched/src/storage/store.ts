@@ -487,6 +487,41 @@ export interface UnifiedGcCandidate {
     ccrBytes: number;
 }
 
+interface GcCandidateRow {
+    session_id: string;
+    updated_at: number;
+    stats_json: string;
+    metadata_json: string;
+    block_count: number;
+    orphan_count: number;
+    ccr_bytes: number;
+}
+
+function mapGcCandidateRow(r: GcCandidateRow): UnifiedGcCandidate {
+    return {
+        sessionId: r.session_id,
+        updatedAt: r.updated_at,
+        statsJson: r.stats_json,
+        metadataJson: r.metadata_json,
+        blockCount: r.block_count,
+        orphanCount: r.orphan_count,
+        ccrBytes: r.ccr_bytes,
+    };
+}
+
+const GC_CANDIDATE_SELECT =
+    `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
+            (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
+            (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
+            (SELECT COALESCE(SUM(c.byte_len), 0)
+             FROM (
+                 SELECT content_hash AS hash FROM ccr_entries WHERE session_id = s.session_id
+                 UNION
+                 SELECT orig_hash AS hash FROM ccr_entries WHERE session_id = s.session_id AND orig_hash IS NOT NULL
+             ) h
+             JOIN content c ON c.hash = h.hash) AS ccr_bytes
+     FROM sessions s`;
+
 /** Disk footprint and CAS compression summary for the dashboard health card. */
 export interface StorageDiskSummary {
     dbPath: string;
@@ -3596,37 +3631,21 @@ export class UnifiedStore {
      *  pure-SQLite safe GC (only never-compressed sessions qualify). */
     listGcCandidates(cutoffMs: number): UnifiedGcCandidate[] {
         const rows = this.db.prepare(
-            `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
-                    (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
-                    (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
-                    (SELECT COALESCE(SUM(c.byte_len), 0)
-                     FROM (
-                         SELECT content_hash AS hash FROM ccr_entries WHERE session_id = s.session_id
-                         UNION
-                         SELECT orig_hash AS hash FROM ccr_entries WHERE session_id = s.session_id AND orig_hash IS NOT NULL
-                     ) h
-                     JOIN content c ON c.hash = h.hash) AS ccr_bytes
-             FROM sessions s
+            `${GC_CANDIDATE_SELECT}
              WHERE s.status = 'active' AND s.updated_at < ?
              ORDER BY s.updated_at ASC`,
-        ).all(cutoffMs) as Array<{
-            session_id: string;
-            updated_at: number;
-            stats_json: string;
-            metadata_json: string;
-            block_count: number;
-            orphan_count: number;
-            ccr_bytes: number;
-        }>;
-        return rows.map((r) => ({
-            sessionId: r.session_id,
-            updatedAt: r.updated_at,
-            statsJson: r.stats_json,
-            metadataJson: r.metadata_json,
-            blockCount: r.block_count,
-            orphanCount: r.orphan_count,
-            ccrBytes: r.ccr_bytes,
-        }));
+        ).all(cutoffMs) as GcCandidateRow[];
+        return rows.map(mapGcCandidateRow);
+    }
+
+    /** Single-session lookup for Loop 1 cross-check so stale legacy .json files
+     *  cannot trigger deletion of an active or block-bearing SQLite session. */
+    getGcCandidateById(sessionId: string): UnifiedGcCandidate | null {
+        const row = this.db.prepare(
+            `${GC_CANDIDATE_SELECT}
+             WHERE s.status = 'active' AND s.session_id = ?`,
+        ).get(sessionId) as GcCandidateRow | undefined;
+        return row ? mapGcCandidateRow(row) : null;
     }
 
     /** Disk footprint + CAS compression statistics for the dashboard health card. */

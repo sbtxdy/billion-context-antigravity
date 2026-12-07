@@ -828,21 +828,34 @@ export async function executeReadOriginalImage(
     if (!parsed) {
         return toolFail(`acp_read_original_image: invalid ref "${ref}" — pass the mNNNNN (or mNNNNN[-k] for multi-image messages) message ref quoted in the [bili] note beside the shrunken image.`);
     }
-    const entries = session.incomingImageIndex?.get(parsed.baseRef);
+    let effectiveBaseRef = parsed.baseRef;
+    let entries = session.incomingImageIndex?.get(effectiveBaseRef);
+    let redirectPrefix = "";
+    if ((!entries || entries.length === 0) && session.state.messageRefs?.byRef?.[effectiveBaseRef] === undefined) {
+        const supersededRaw = session.restampSuperseded?.get(effectiveBaseRef);
+        const liveRef = supersededRaw !== undefined ? session.state.messageRefs?.byRaw?.[supersededRaw] : undefined;
+        const liveEntries = typeof liveRef === "string" && liveRef !== effectiveBaseRef ? session.incomingImageIndex?.get(liveRef) : undefined;
+        if (liveEntries && liveEntries.length > 0 && typeof liveRef === "string") {
+            redirectPrefix = `[Note: #${effectiveBaseRef} -> #${liveRef} after ledger alignment]\n`;
+            effectiveBaseRef = liveRef;
+            entries = liveEntries;
+        }
+    }
     if (!entries || entries.length === 0) {
         return toolFail(`acp_read_original_image: no original image stored for ${ref} (it may no longer ride the conversation history). Work from the downscaled version you already have.`);
     }
+    const effectiveRefLabel = parsed.index !== undefined ? `${effectiveBaseRef}[-${parsed.index}]` : effectiveBaseRef;
     const idx = parsed.index ?? 0;
     if (idx < 0 || idx >= entries.length) {
-        const available = entries.map((_, i) => (i === 0 ? parsed.baseRef : `${parsed.baseRef}[-${i}]`)).join(", ");
-        return toolFail(`acp_read_original_image: image index ${idx} is out of range for ${parsed.baseRef} (${entries.length} stored image(s): ${available}).`);
+        const available = entries.map((_, i) => (i === 0 ? effectiveBaseRef : `${effectiveBaseRef}[-${i}]`)).join(", ");
+        return toolFail(`acp_read_original_image: image index ${idx} is out of range for ${effectiveBaseRef} (${entries.length} stored image(s): ${available}).`);
     }
     const entry = entries[idx]!;
     let buf: Buffer;
     try {
         buf = await readFile(entry.path);
     } catch {
-        return toolFail(`acp_read_original_image: the original for ${ref} was evicted from local storage; it becomes readable again while the image rides the resent history.`);
+        return toolFail(`acp_read_original_image: the original for ${effectiveRefLabel} was evicted from local storage; it becomes readable again while the image rides the resent history.`);
     }
     const counterMeta = session.metadata.imageRescaleReads;
     const counter = counterMeta && typeof counterMeta === "object"
@@ -851,14 +864,14 @@ export async function executeReadOriginalImage(
     counter.count += 1;
     counter.bytes += buf.length;
     session.metadata.imageRescaleReads = counter;
-    log("info", `[${session.id}] [image-rescale] acp_read_original_image ${ref}: ${entry.width ?? "?"}x${entry.height ?? "?"}/${formatKb(buf.length)}KB session-cumulative ${counter.count} read(s)/${formatKb(counter.bytes)}KB`);
+    log("info", `[${session.id}] [image-rescale] acp_read_original_image ${effectiveRefLabel}: ${entry.width ?? "?"}x${entry.height ?? "?"}/${formatKb(buf.length)}KB session-cumulative ${counter.count} read(s)/${formatKb(counter.bytes)}KB`);
     // The receipt always names the local spill path: on the loop/injection
     // lanes the bytes also ride an ephemeral carrier message (see the loop's
     // proxyResults handling), but on the plugin lane the string tool protocol
     // carries TEXT only — the host agent opens this file with its own tools.
     const dims = `${entry.width ?? "?"}x${entry.height ?? "?"}`;
     return {
-        ...toolOk(`Original image for ${ref} restored (${dims}, ${formatKb(buf.length)}KB${entry.mediaType ? `, ${entry.mediaType}` : ""}). Local copy: ${entry.path}. It is larger than the downscaled copy you saw — use it for fine detail (small text, colors, alignment).\nBillion original image receipt v1 sha256=${createHash("sha256").update(buf).digest("hex")}`),
+        ...toolOk(`${redirectPrefix}Original image for ${effectiveRefLabel} restored (${dims}, ${formatKb(buf.length)}KB${entry.mediaType ? `, ${entry.mediaType}` : ""}). Local copy: ${entry.path}. It is larger than the downscaled copy you saw — use it for fine detail (small text, colors, alignment).\nBillion original image receipt v1 sha256=${createHash("sha256").update(buf).digest("hex")}`),
         image: { base64: buf.toString("base64"), mediaType: entry.mediaType },
     };
 }

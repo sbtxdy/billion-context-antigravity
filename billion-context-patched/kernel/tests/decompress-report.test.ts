@@ -11,6 +11,8 @@ import {
 import { buildStatusReport } from "../src/report.js";
 import { createInitialState } from "../src/state.js";
 import { defaultCountTokens } from "../src/tokenize.js";
+import { createCore } from "../src/compress.js";
+import { defaultConfig } from "../src/config.js";
 import type {
   CompressionBlock,
   CompressionState,
@@ -172,7 +174,7 @@ test("buildStatusReport compressed scope lists blocks with details", () => {
 });
 
 
-test("collectBlockContent: full=false shows nested active child summary + direct messages", () => {
+test("collectBlockContent: full=false shows consumed child summary + direct messages", () => {
   const messages: CoreMessage[] = [
     { id: "m1", role: "user", contentType: "text", text: "hello" },
     {
@@ -188,17 +190,18 @@ test("collectBlockContent: full=false shows nested active child summary + direct
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
-      // T1 child covering m1,m2 — stays folded, its summary shown
+      // Real T2 distillation marks consumed T1 child active=false
       block({
         blockId: "b1",
         effectiveMessageIds: ["m1", "m2"],
-        active: true,
+        active: false,
         summary: "child summary",
         topic: "intro",
       }),
       // T2 parent covering m1..m4, consumes b1
       block({
         blockId: "b2",
+        tier: 2,
         effectiveMessageIds: ["m1", "m2", "m3", "m4"],
         directBlockIds: ["b1"],
         active: true,
@@ -211,7 +214,7 @@ test("collectBlockContent: full=false shows nested active child summary + direct
   // child summary rendered with topic label
   assert.match(result.text, /\[Compressed conversation section\] — b1: intro/);
   assert.ok(result.text.includes("child summary"));
-  // m1,m2 NOT shown (covered by active child); m3,m4 shown in full
+  // m1,m2 NOT shown (covered by folded child); m3,m4 shown in full
   assert.ok(!result.text.includes("hello"));
   assert.ok(!result.text.includes("file a"));
   assert.ok(result.text.includes("found bug"));
@@ -258,36 +261,99 @@ test("collectBlockContent: full=true recurses to all original messages", () => {
   assert.ok(!result.text.includes("[Compressed"));
 });
 
-test("collectBlockContent: full=false with inactive nested child shows child's messages directly", () => {
-  // If the nested child is inactive (e.g. already decompressed), its messages
-  // are NOT considered covered and are shown in full — only ACTIVE children fold.
+test("collectBlockContent: full=false with expanded or inline-restored nested child shows child's messages directly", () => {
   const messages: CoreMessage[] = [
     { id: "m1", role: "user", contentType: "text", text: "hello" },
     { id: "m2", role: "assistant", contentType: "text", text: "world" },
   ];
-  const state: CompressionState = {
-    ...createInitialState(),
-    blocks: [
-      block({
-        blockId: "b1",
-        effectiveMessageIds: ["m1"],
-        active: false,
-        summary: "inactive child",
-      }),
-      block({
-        blockId: "b2",
-        effectiveMessageIds: ["m1", "m2"],
-        directBlockIds: ["b1"],
-        active: true,
-      }),
+  for (const childFlags of [{ expanded: true }, { restoredInline: true }] as const) {
+    const state: CompressionState = {
+      ...createInitialState(),
+      blocks: [
+        block({
+          blockId: "b1",
+          effectiveMessageIds: ["m1"],
+          active: false,
+          summary: "decompressed child",
+          ...childFlags,
+        }),
+        block({
+          blockId: "b2",
+          tier: 2,
+          effectiveMessageIds: ["m1", "m2"],
+          directBlockIds: ["b1"],
+          active: true,
+        }),
+      ],
+    };
+    const parent = state.blocks.find((b) => b.blockId === "b2")!;
+    const result = collectBlockContent(state, parent, messages);
+    assert.equal(result.count, 2);
+    assert.ok(result.text.includes("hello"));
+    assert.ok(result.text.includes("world"));
+    assert.ok(!result.text.includes("decompressed child"));
+  }
+});
+
+test("collectBlockContent: real T1->T2 applyCompression flow renders child summary on full=false and originals on full=true", () => {
+  const core = createCore();
+  const cfg = defaultConfig(200000, {
+    compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 },
+    preserveRecentMessages: 0,
+    preserveRecentTokens: 0,
+  });
+  const messages: CoreMessage[] = [
+    { id: "u1", role: "user", contentType: "text", text: "step1 secret detail" },
+    { id: "u2", role: "assistant", contentType: "text", text: "step2 secret detail" },
+    { id: "u3", role: "user", contentType: "text", text: "step3 direct tail" },
+  ];
+  const t0 = core.processTurn({
+    messages,
+    state: createInitialState(),
+    config: cfg,
+    tokenCount: 5000,
+  });
+  const t1 = core.applyCompression({
+    ranges: [
+      {
+        startRef: t0.state.messageRefs.byRaw["u1"]!,
+        endRef: t0.state.messageRefs.byRaw["u2"]!,
+        topic: "early",
+        summary: "child t1 summary text",
+      },
     ],
-  };
-  const parent = state.blocks.find((b) => b.blockId === "b2")!;
-  const result = collectBlockContent(state, parent, messages);
-  assert.equal(result.count, 2);
-  assert.ok(result.text.includes("hello"));
-  assert.ok(result.text.includes("world"));
-  assert.ok(!result.text.includes("inactive child"));
+    messages,
+    state: t0.state,
+    config: cfg,
+  });
+  assert.equal(t1.result.blocksCreated, 1);
+  const t2 = core.applyCompression({
+    ranges: [
+      {
+        startRef: "b1",
+        endRef: t1.state.messageRefs.byRaw["u3"]!,
+        topic: "combined",
+        summary: "parent t2 summary text",
+      },
+    ],
+    messages,
+    state: t1.state,
+    config: cfg,
+  });
+  assert.equal(t2.result.blocksCreated, 1);
+  const b2 = t2.state.blocks.find((b) => b.blockId === "b2")!;
+  assert.equal(t2.state.blocks.find((b) => b.blockId === "b1")!.active, false);
+
+  const oneTier = collectBlockContent(t2.state, b2, messages, { full: false });
+  assert.ok(oneTier.text.includes("child t1 summary text"));
+  assert.ok(!oneTier.text.includes("step1 secret detail"));
+  assert.ok(oneTier.text.includes("step3 direct tail"));
+
+  const fullRestore = collectBlockContent(t2.state, b2, messages, { full: true });
+  assert.equal(fullRestore.count, 3);
+  assert.ok(fullRestore.text.includes("step1 secret detail"));
+  assert.ok(fullRestore.text.includes("step2 secret detail"));
+  assert.ok(fullRestore.text.includes("step3 direct tail"));
 });
 
 test("collectBlockContent: does not mutate state", () => {

@@ -1,5 +1,9 @@
 import { activeBlocks, coveredMessageIds } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
+import {
+  findStaleLineFormCallIds,
+  isRetiredCompressCallStub,
+} from "./hide-consumed.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
 
@@ -191,12 +195,22 @@ export function prune(
   // covers similar ground still renders its own summary.
   const visibleCompressCallIds = new Set<string>();
   if (inject) {
-    for (const message of messages) {
+    const survivingMessages = messages.filter(
+      (message) => !isCovered(message.id, coveredBases),
+    );
+    const retiringCallIds = findStaleLineFormCallIds(
+      state,
+      survivingMessages,
+      isCompressTool,
+    );
+    for (const message of survivingMessages) {
       if (
         message.contentType === "tool-call" &&
         message.toolCallId &&
         typeof message.toolName === "string" &&
-        isCompressTool(message.toolName)
+        isCompressTool(message.toolName) &&
+        !isRetiredCompressCallStub(message.text) &&
+        !retiringCallIds.has(message.toolCallId)
       ) {
         visibleCompressCallIds.add(message.toolCallId);
       }
