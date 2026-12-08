@@ -641,6 +641,18 @@ export class UnifiedShadow {
         }
     }
 
+    /** True when the session holds an archived tombstone in SQLite, so cold
+     *  loads never silently revive it from a stale legacy .json file. */
+    isArchived(id: string): boolean {
+        const store = this.sync;
+        if (store === null) return false;
+        try {
+            return store.getSessionRow(id)?.status === "archived";
+        } catch {
+            return false;
+        }
+    }
+
     /** Loads the unified view of one session (full mode read path).
      *  Returns null on miss — the caller falls back to the legacy file. */
     viewFor(id: string): LegacySessionLike | null {

@@ -831,12 +831,6 @@ export function storeLargeResults(
       return message;
     }
     if (
-      toolName &&
-      cfg.excludeTools.some((pattern) => matchToolPattern(toolName, pattern))
-    ) {
-      return message;
-    }
-    if (
       isMessageProtectedWithPairing(
         message,
         input.config,
@@ -846,8 +840,11 @@ export function storeLargeResults(
     )
       return message;
     if (!ref || ref === BLOCKED_REF) return message;
+    // Re-project existing CCR placeholders BEFORE cfg.excludeTools so items
+    // archived by emergency-snip / idle-tool-fold keep their placeholders even
+    // after ledger eviction, while strictly verifying rawId ownership (#R4-2/#R4-5).
     const existing = current.byRef[ref];
-    if (existing) {
+    if (existing && existing.rawId === message.id) {
       return {
         ...message,
         text: restoreStoredPlaceholderText(
@@ -859,6 +856,12 @@ export function storeLargeResults(
         ),
       };
     }
+    if (
+      toolName &&
+      cfg.excludeTools.some((pattern) => matchToolPattern(toolName, pattern))
+    ) {
+      return message;
+    }
     const tokens = input.countTokens(text);
     if (tokens < cfg.minToolTokens) return message;
     const kind = classifyKind(toolName);
@@ -868,6 +871,14 @@ export function storeLargeResults(
         detectErrorToolResult(text, toolName, kind).isError)
     ) {
       return message;
+    }
+    if (existing) {
+      if (input.state.messageRefs.byRaw[existing.rawId] === ref) {
+        return message;
+      }
+      const nextByRef = { ...current.byRef };
+      delete nextByRef[ref];
+      current = { ...current, byRef: nextByRef };
     }
     const head = normalizeHead(text, cfg.maxHeadChars);
     const command = extractCommand(

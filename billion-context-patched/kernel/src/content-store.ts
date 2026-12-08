@@ -149,6 +149,10 @@ export function restampContentStore(
   store: MessageContentStore,
   byRaw: Record<string, string>,
 ): MessageContentStore {
+  const liveOwnedRefs = new Set<string>();
+  for (const ref of Object.values(byRaw)) {
+    if (ref && ref !== "BLOCKED") liveOwnedRefs.add(ref);
+  }
   const next: Record<string, StoredEntry> = {};
   // Live mappings claim their keys first; a dead raw id's frozen alias may
   // never shadow a live mapping that now owns that number.
@@ -161,7 +165,7 @@ export function restampContentStore(
   for (const [ref, entry] of Object.entries(store.byRef)) {
     const live = byRaw[entry.rawId];
     if (live !== undefined && live !== "BLOCKED") continue;
-    if (next[ref] === undefined) {
+    if (next[ref] === undefined && !liveOwnedRefs.has(ref)) {
       next[ref] = entry;
     } else {
       changed = true; // frozen alias shadowed by a live mapping — dropped

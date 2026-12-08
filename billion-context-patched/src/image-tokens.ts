@@ -267,14 +267,73 @@ function googleInlineMime(inline: Record<string, unknown>): string | undefined {
 
 const MAX_INLINE_TEXT_DECODE_B64_CHARS = 262_144;
 
+interface InlineTextStats {
+    tokens: number;
+    chars: number;
+    bytes: number;
+}
+
+const inlineTextStatsMemo = new WeakMap<object, InlineTextStats>();
+
+function estimateBase64TextStats(b64: string): InlineTextStats {
+    if (b64.length === 0) return { tokens: 0, chars: 0, bytes: 0 };
+    if (b64.length <= MAX_INLINE_TEXT_DECODE_B64_CHARS) {
+        const buf = Buffer.from(b64, "base64");
+        const decoded = buf.toString("utf8");
+        const tokens = defaultCountTokens(decoded);
+        return {
+            tokens,
+            chars: Math.max(tokens, decoded.length),
+            bytes: buf.length,
+        };
+    }
+    const approxBytes = Math.floor((b64.length * 3) / 4);
+    const tokens = Math.ceil(approxBytes / 4);
+    return {
+        tokens,
+        chars: Math.max(tokens, approxBytes),
+        bytes: approxBytes,
+    };
+}
+
 /** Estimate tokens for a base64-encoded text payload using UTF-8 decode +
  *  CJK-aware defaultCountTokens (capped to avoid large decode spikes). */
 export function estimateBase64TextTokens(b64: string): number {
-    if (b64.length === 0) return 0;
-    if (b64.length <= MAX_INLINE_TEXT_DECODE_B64_CHARS) {
-        return defaultCountTokens(Buffer.from(b64, "base64").toString("utf8"));
+    return estimateBase64TextStats(b64).tokens;
+}
+
+function googleMessageInlineTextStats(msg: unknown): InlineTextStats | undefined {
+    if (!isObj(msg) || !Array.isArray(msg.rawGoogleParts)) return undefined;
+    const rawParts = msg.rawGoogleParts;
+    const cached = inlineTextStatsMemo.get(rawParts);
+    if (cached !== undefined) return cached;
+    let tokens = 0;
+    let chars = 0;
+    let bytes = 0;
+    for (const part of googleMediaParts(rawParts)) {
+        const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
+        if (inline && typeof inline.data === "string" && isTextInlineMime(googleInlineMime(inline))) {
+            const st = estimateBase64TextStats(inline.data);
+            tokens += st.tokens;
+            chars += st.chars;
+            bytes += st.bytes;
+        }
     }
-    return Math.ceil(Math.floor((b64.length * 3) / 4) / 4);
+    const result = { tokens, chars, bytes };
+    inlineTextStatsMemo.set(rawParts, result);
+    return result;
+}
+
+export function googleInlineTextTokensInMessage(msg: unknown): number {
+    return googleMessageInlineTextStats(msg)?.tokens ?? 0;
+}
+
+export function googleInlineTextCharsInMessage(msg: unknown): number {
+    return googleMessageInlineTextStats(msg)?.chars ?? 0;
+}
+
+export function googleInlineTextBytesInMessage(msg: unknown): number {
+    return googleMessageInlineTextStats(msg)?.bytes ?? 0;
 }
 
 /** Sum text tokens of text-MIME Google inlineData/inline_data parts across

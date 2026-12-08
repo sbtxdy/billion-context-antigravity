@@ -1752,6 +1752,7 @@ export class SessionStore {
                 }
                 return this.afterLoad(id, unified, readOnly);
             }
+            if (this.shadow.isArchived(id)) return null;
             // Miss (or sidecar failure): organic import from the legacy file,
             // then serve from the index; fall back to the plain legacy load
             // when even the import cannot run.
@@ -2291,6 +2292,15 @@ export class SessionStore {
             return this.shadow.getGcCandidateById(sessionId);
         } catch {
             return null;
+        }
+    }
+
+    unifiedIsArchived(sessionId: string): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            return this.shadow.isArchived(sessionId);
+        } catch {
+            return false;
         }
     }
 

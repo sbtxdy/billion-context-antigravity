@@ -3930,6 +3930,25 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (p && objOf(p.compress) && Object.keys(p.compress).length === 0) delete p.compress;
             if (objOf(d.compress) && Object.keys(d.compress).length === 0) delete d.compress;
         }
+        function agModelCompressEntries(d) {
+            const p = agProviderOf(d);
+            const ms = p ? objOf(p.models) : null;
+            if (!ms) return [];
+            const out = [];
+            Object.keys(ms).forEach((name) => {
+                const m = objOf(ms[name]);
+                const mc = m ? objOf(m.compress) : null;
+                if (mc) out.push([name, mc]);
+            });
+            return out;
+        }
+        function modelsOverridingQuickKeys(d, keys) {
+            const hits = [];
+            agModelCompressEntries(d).forEach(([name, mc]) => {
+                if (keys.some((k) => mc[k] !== undefined)) hits.push(name);
+            });
+            return hits;
+        }
         function sessionsGcOf(d) {
             const s = objOf(d.sessions);
             return s ? objOf(s.gc) : null;
@@ -3944,10 +3963,29 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         scopeNote.hidden = true;
         scopeNote.textContent = t("cfg.q_ag_scope");
         box.appendChild(scopeNote);
+        const modelNote = document.createElement("div");
+        modelNote.id = "quick-ag-model-note";
+        modelNote.className = "banner warn";
+        modelNote.style.cssText = "margin:0;padding:8px 12px;font-size:12px";
+        modelNote.hidden = true;
+        box.appendChild(modelNote);
+        const syncModelsRow = document.createElement("div");
+        syncModelsRow.style.cssText = "display:flex;gap:8px;align-items:center;font-size:12px";
+        syncModelsRow.hidden = true;
+        const syncModelsLab = document.createElement("label");
+        syncModelsLab.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer";
+        const syncModelsInp = document.createElement("input");
+        syncModelsInp.type = "checkbox";
+        syncModelsInp.id = "quick-sync-model-overrides";
+        syncModelsLab.appendChild(syncModelsInp);
+        syncModelsLab.append(document.createTextNode(t("cfg.q_sync_models")));
+        syncModelsRow.appendChild(syncModelsLab);
+        box.appendChild(syncModelsRow);
         const brokenNote = document.createElement("div");
         brokenNote.style.cssText = "min-height:16px;font-size:12px;color:#cf222e";
         box.appendChild(brokenNote);
         const qCtrls = [];
+        qCtrls.push(syncModelsInp);
         function quickBroken(on) {
             brokenNote.textContent = on ? t("cfg.q_parse_err") : "";
             qCtrls.forEach((el) => { el.disabled = !!on; });
@@ -3963,6 +4001,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const hasAgProv = Boolean(agProviderOf(draft));
             scopeNote.hidden = !hasAgProv;
             scopeNote.classList.toggle("show", hasAgProv);
+            const modelHits = modelsOverridingQuickKeys(draft, ["nudgeGrowthTokens", "tierNudgeTokens"]);
+            const showModelNote = hasAgProv && modelHits.length > 0;
+            modelNote.hidden = !showModelNote;
+            modelNote.classList.toggle("show", showModelNote);
+            syncModelsRow.hidden = !showModelNote;
+            if (showModelNote) {
+                modelNote.textContent = t("cfg.q_ag_model_override", {
+                    count: modelHits.length,
+                    first: modelHits[0],
+                });
+            }
             dbg.inp.checked = draft.debug === true;
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
@@ -4308,6 +4357,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 const v = parseInt(nudge.value, 10);
                 if (!isNaN(v) && v > 0 && (v !== NUDGE_DEFAULT || topHasNudge)) target.nudgeGrowthTokens = v;
                 else { delete target.nudgeGrowthTokens; cleanupEmptyCompress(d); }
+                if (syncModelsInp.checked && !isNaN(v) && v > 0) {
+                    agModelCompressEntries(d).forEach(([, mc]) => {
+                        if (mc.nudgeGrowthTokens !== undefined) mc.nudgeGrowthTokens = v;
+                    });
+                }
             });
             refreshTierInputs();
         }
@@ -4374,13 +4428,26 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 const topTiers = (topCp && target !== topCp) ? objOf(topCp.tierNudgeTokens) : null;
                 const dv = tierDerivedOf(d);
                 const next = {};
+                const parsedVals = {};
                 ["t1", "t2", "t3"].forEach((k) => {
                     const v = parseInt(tierInps[k].value, 10);
                     if (isNaN(v) || v < 1) { tierInps[k].value = String(dv[k]); return; }
+                    parsedVals[k] = v;
                     if (v !== dv[k] || (topTiers && typeof topTiers[k] === "number")) next[k] = v;
                 });
                 if (Object.keys(next).length === 0) { delete target.tierNudgeTokens; cleanupEmptyCompress(d); }
                 else target.tierNudgeTokens = next;
+                if (syncModelsInp.checked) {
+                    agModelCompressEntries(d).forEach(([, mc]) => {
+                        const mcTt = objOf(mc.tierNudgeTokens);
+                        if (!mcTt) return;
+                        ["t1", "t2", "t3"].forEach((k) => {
+                            if (typeof mcTt[k] === "number" && parsedVals[k] !== undefined) {
+                                mcTt[k] = parsedVals[k];
+                            }
+                        });
+                    });
+                }
             });
         }
         function tierBtn(k, delta) {
@@ -4431,10 +4498,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const list = ptInp.value.split(",").map((s) => s.trim()).filter(Boolean);
             const target = ensureAgCompress(d);
             const topC = compressOf(d);
-            const topHas = Boolean(topC && topC !== target && Array.isArray(topC.protectedTools) && topC.protectedTools.length > 0);
             if (list.length === 0) {
-                if (topHas) target.protectedTools = [];
-                else delete target.protectedTools;
+                delete target.protectedTools;
+                if (topC && topC !== target) delete topC.protectedTools;
                 cleanupEmptyCompress(d);
             } else {
                 target.protectedTools = list;

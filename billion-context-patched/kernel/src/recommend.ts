@@ -800,9 +800,11 @@ export function screenRecommendedUnits(
       }
       return false;
     }
+    const hasKeptBlocks = projection.boundaryKeptBlockIds.length > 0;
     if (
       projection.filteredIds.length === 0 &&
-      projection.consumedBlockIds.length === 0
+      projection.consumedBlockIds.length === 0 &&
+      !hasKeptBlocks
     ) {
       warnScreenDrop(
         warn,
@@ -822,7 +824,7 @@ export function screenRecommendedUnits(
     // as the apply-side guard.
     if (
       projection.filteredIds.length === 0 &&
-      projection.consumedBlockIds.length > 0 &&
+      (projection.consumedBlockIds.length > 0 || hasKeptBlocks) &&
       !projection.isBlockBoundary &&
       evaluateRefold(state, unit).kind !== "refold"
     ) {

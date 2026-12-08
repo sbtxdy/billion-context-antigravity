@@ -3336,16 +3336,70 @@ export class UnifiedStore {
             for (const o of dump.orphanBlocks ?? []) insOrphan.run(sessionId, o.block_id, o.one_json ?? null, o.full_json);
             const insStateField = this.db.prepare("INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) ON CONFLICT(session_id, field) DO NOTHING");
             for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
-            this.db
-                .prepare(`UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
-                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
+            const nowMs = Date.now();
+            const sessRes = this.db
+                .prepare(
+                    `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin,
+                        status, created_at, updated_at, next_block_id, next_run_id,
+                        meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                        parent_session_id = excluded.parent_session_id,
+                        fork_point_seq = excluded.fork_point_seq,
+                        fork_egress_watermark = excluded.fork_egress_watermark,
+                        protocol = excluded.protocol,
+                        label = excluded.label,
+                        title = excluded.title,
+                        host_title = excluded.host_title,
+                        namespace = excluded.namespace,
+                        origin = excluded.origin,
+                        status = 'active',
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at,
+                        next_block_id = excluded.next_block_id,
+                        next_run_id = excluded.next_run_id,
+                        meta_json = excluded.meta_json,
+                        stats_json = excluded.stats_json,
+                        metadata_json = excluded.metadata_json,
+                        kstate_json = excluded.kstate_json,
+                        tail_json = excluded.tail_json,
+                        ccr_json = excluded.ccr_json,
+                        last_ingested_seq = excluded.last_ingested_seq,
+                        orphans_json = excluded.orphans_json`,
+                )
                 .run(
-                    sess.parentSessionId ?? null, sess.forkPointSeq ?? null, sess.protocol ?? null, sess.label ?? null,
-                    sess.title ?? null, sess.hostTitle ?? null, sess.namespace ?? "proxy", sess.origin ?? null,
-                    sess.createdAt, sess.updatedAt, sess.nextBlockId, sess.nextRunId,
-                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson, sess.ccrJson ?? null,
-                    sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
+                    sessionId,
+                    sess.parentSessionId ?? null,
+                    sess.forkPointSeq ?? null,
+                    sess.forkEgressWatermark ?? null,
+                    sess.protocol ?? null,
+                    sess.label ?? null,
+                    sess.title ?? null,
+                    sess.hostTitle ?? null,
+                    sess.namespace ?? "proxy",
+                    sess.origin ?? null,
+                    sess.createdAt ?? nowMs,
+                    sess.updatedAt ?? nowMs,
+                    sess.nextBlockId ?? 1,
+                    sess.nextRunId ?? 1,
+                    sess.metaJson ?? "{}",
+                    sess.statsJson ?? "{}",
+                    sess.metadataJson ?? "{}",
+                    sess.kstateJson ?? "{}",
+                    sess.tailJson ?? "{}",
+                    sess.ccrJson ?? null,
+                    sess.lastIngestedSeq ?? null,
+                    sess.orphansJson ?? null,
                 );
+            if (sessRes.changes < 1) {
+                throw new Error(`restore failed to upsert session row for ${sessionId}`);
+            }
+            this.db
+                .prepare(
+                    "INSERT INTO conversations (namespace, conversation_id, session_id, claimed_at) VALUES (?, ?, ?, ?) " +
+                        "ON CONFLICT(namespace, conversation_id) DO NOTHING",
+                )
+                .run(sess.namespace ?? "proxy", sessionId, sessionId, sess.updatedAt ?? nowMs);
         });
         // Drop the restored session's line(s) from the JSONL. #6317: a
         // pre-fix failed archive can leave more than one line; restore now

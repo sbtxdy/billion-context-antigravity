@@ -801,8 +801,18 @@ async function forwardCaptured(
             mcpDialectNote: s.mcpDialectNote ?? prev?.mcpDialectNote,
             renderTags: s.renderTags ?? prev?.renderTags,
             systemNotes: s.systemNotes ?? prev?.systemNotes,
-            dropReasoning: s.dropReasoning ?? prev?.dropReasoning,
-            attachedTailMessages: s.attachedTailMessages ?? prev?.attachedTailMessages,
+            dropReasoning:
+                s.dropReasoning !== undefined
+                    ? s.dropReasoning
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.dropReasoning,
+            attachedTailMessages:
+                s.attachedTailMessages !== undefined
+                    ? s.attachedTailMessages
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.attachedTailMessages,
             sanctionedLatchedTexts:
                 s.sanctionedLatchedTexts !== undefined
                     ? s.sanctionedLatchedTexts

@@ -4,7 +4,6 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration } from "../util.js";
-import { googleInlineTextTokens } from "../image-tokens.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -347,8 +346,7 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
     }
     return defaultCountTokens(sysText)
         + defaultCountTokens(JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []))
-        + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0)
-        + (protocol === "google" ? googleInlineTextTokens(parsed) : 0);
+        + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
 }
 
 /** Output-budget cap so input+output <= window. Returns the clamped budget, or

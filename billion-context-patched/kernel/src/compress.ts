@@ -2265,14 +2265,15 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   if (
     !isBlockBoundary &&
     filteredIds.length === 0 &&
-    consumedBlockIds.length > 0
+    (consumedBlockIds.length > 0 || boundaryKeptBlockIds.length > 0)
   ) {
     // Refold-in-place under full-log hosts (#398/#400): the range RESOLVED
     // (inline-restored originals are still in the view) yet adds no NEW
     // direct messages — the pruned-host equivalent of this range classifies
     // as "consumed". Consult the same restored-inline rule here so both host
     // worlds share one entry point: a valid refold updates the in-span
-    // blocks in place; everything else keeps the legacy rejection verbatim.
+    // blocks in place (including T2/T3 blocks placed in boundaryKeptBlockIds
+    // when targetTier defaults to 1); everything else keeps existing behavior.
     const decision = evaluateRefold(input.state, input.spec);
     if (decision.kind === "refold") {
       applyRefolds({
@@ -2285,28 +2286,32 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
       });
       return {
         tokens: 0,
-        warnings,
+        warnings: warnings.filter(
+          (w) => !w.startsWith("Auto-split at tier boundary:"),
+        ),
         refolded: decision.blocks.map((block) => block.blockId),
       };
     }
-    const first = consumedBlockIds[0]!;
-    const last = consumedBlockIds[consumedBlockIds.length - 1]!;
-    // #4521: full-log hosts resolve covered spans as "ok" (never classified
-    // consumed), so an idempotent resubmit of an already-folded range used to
-    // land HERE and reject the whole batch ("Batch rejected before folding any
-    // range") — the dominant retry-loop driver on pi/plugin sessions. A
-    // covered span with nothing new is a no-op success: zero blocks, zero
-    // errors, one warning that names the covering blocks and how to rewrite
-    // them if that was the intent.
-    return {
-      tokens: 0,
-      warnings: [
-        `Range ${input.spec.startRef}..${input.spec.endRef} folded nothing — every message in it is already covered by active block(s) ${consumedBlockIds.join(
-          ", ",
-        )}. Nothing failed and nothing needed redoing; do not resend this range. To rewrite or merge those blocks, reference them by block ID (${first}..${last}) instead.`,
-      ],
-      noop: true,
-    };
+    if (consumedBlockIds.length > 0) {
+      const first = consumedBlockIds[0]!;
+      const last = consumedBlockIds[consumedBlockIds.length - 1]!;
+      // #4521: full-log hosts resolve covered spans as "ok" (never classified
+      // consumed), so an idempotent resubmit of an already-folded range used to
+      // land HERE and reject the whole batch ("Batch rejected before folding any
+      // range") — the dominant retry-loop driver on pi/plugin sessions. A
+      // covered span with nothing new is a no-op success: zero blocks, zero
+      // errors, one warning that names the covering blocks and how to rewrite
+      // them if that was the intent.
+      return {
+        tokens: 0,
+        warnings: [
+          `Range ${input.spec.startRef}..${input.spec.endRef} folded nothing — every message in it is already covered by active block(s) ${consumedBlockIds.join(
+            ", ",
+          )}. Nothing failed and nothing needed redoing; do not resend this range. To rewrite or merge those blocks, reference them by block ID (${first}..${last}) instead.`,
+        ],
+        noop: true,
+      };
+    }
   }
 
   validateCompressionRange(input);

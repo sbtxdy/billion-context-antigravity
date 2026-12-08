@@ -150,21 +150,25 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       });
     }
 
-    // 2. Thinking parts.
+    // 2. Thinking parts (including textless signed thought frames).
     for (const part of parts) {
-      if (part.thought !== true || typeof part.text !== "string") continue;
+      if (!isGoogleThoughtPart(part)) continue;
+      const thoughtText = typeof part.text === "string" ? part.text : "";
       const base = deriveCanonicalMessageId(
         "assistant",
         "reasoning",
-        part.text,
+        thoughtText,
       );
       msgs.push({
         id: clusters.next(base),
         role: "assistant",
         contentType: "reasoning",
-        text: part.text,
+        text: thoughtText,
         rawGoogleParts: [part],
-        ...signatureField("googleThoughtSignature", part.thoughtSignature),
+        ...signatureField(
+          "googleThoughtSignature",
+          googleThoughtSignatureOf(part),
+        ),
       });
     }
 
@@ -527,7 +531,10 @@ export function conversationSignalGoogle(
 function reasoningPart(m: BiliMessage): GooglePart | undefined {
   const text = m.text ?? "";
   const head = rawParts(m)[0];
-  if (head) return { ...head, text, thought: true };
+  if (head) {
+    if (head.text === undefined && text === "") return { ...head, thought: true };
+    return { ...head, text, thought: true };
+  }
   if (m.googleThoughtSignature)
     return {
       text,
@@ -850,12 +857,27 @@ function textPartsOf(parts: GooglePart[]): GooglePart[] {
   return parts.filter((p) => typeof p.text === "string" && p.thought !== true);
 }
 
+function googleThoughtSignatureOf(part: GooglePart): string | undefined {
+  const camel = part.thoughtSignature;
+  if (typeof camel === "string") return camel;
+  const snake = (part as { thought_signature?: unknown }).thought_signature;
+  return typeof snake === "string" ? snake : undefined;
+}
+
+function isGoogleThoughtPart(part: GooglePart): boolean {
+  return (
+    part.thought === true &&
+    (typeof part.text === "string" ||
+      googleThoughtSignatureOf(part) !== undefined)
+  );
+}
+
 /** Parts a text/media core owns: everything that is not a tool pair member or
- *  a thinking part with text (which get cores of their own). */
+ *  a thinking part (which get cores of their own). */
 function isContentPart(part: GooglePart): boolean {
   if (part.functionCall !== undefined || part.functionResponse !== undefined)
     return false;
-  if (part.thought === true && typeof part.text === "string") return false;
+  if (isGoogleThoughtPart(part)) return false;
   return true;
 }
 

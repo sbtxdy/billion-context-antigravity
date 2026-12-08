@@ -14,6 +14,9 @@ import {
 } from "../src/wire/google.js";
 import { hasUnrecoverableMediaPayload } from "../src/protected.js";
 import { extractMediaRefs } from "../src/media-refs.js";
+import { createCore } from "../src/compress.js";
+import { defaultConfig } from "../src/config.js";
+import { createInitialState } from "../src/state.js";
 
 const IMG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -749,5 +752,67 @@ test("AC-H4: google snake_case inline_data / file_data matches camelCase inlineD
       true,
       `${v.label}: ephemeral fileData/file_data must be marked unrecoverable so it cannot be silently folded away`,
     );
+  }
+});
+
+test("textless signed thought parts route through reasoning channel, stay untagged, keep order, and avoid injecting text field", () => {
+  const core = createCore();
+  for (const [label, secondModelPart] of [
+    ["preceding-text", { text: "Visible answer text." }],
+    ["preceding-functionCall", { functionCall: { name: "read_file", args: { path: "a.ts" }, id: "fc_1" } }],
+  ] as const) {
+    const body: GoogleRequestBody = {
+      contents: [
+        { role: "user", parts: [{ text: "Start task" }] },
+        {
+          role: "model",
+          parts: [
+            { thought: true, thoughtSignature: "sig_opaque_only" },
+            secondModelPart,
+          ],
+        },
+        ...(label === "preceding-functionCall"
+          ? [
+              {
+                role: "user" as const,
+                parts: [{ functionResponse: { name: "read_file", id: "fc_1", response: { output: "file body" } } }],
+              },
+            ]
+          : []),
+      ],
+    };
+
+    const flat = googleToCore(body);
+    const reasoningMsg = flat.msgs.find((m) => m.contentType === "reasoning");
+    assert.ok(reasoningMsg, `${label}: textless signed thought part must produce a reasoning core`);
+    assert.equal(reasoningMsg!.text, "");
+    assert.equal(reasoningMsg!.googleThoughtSignature, "sig_opaque_only");
+    assert.equal(
+      flat.msgs.filter((m) => m.role === "assistant").indexOf(reasoningMsg!),
+      0,
+      `${label}: reasoning core must precede sibling assistant payload`,
+    );
+
+    const turnOut = core.processTurn({
+      messages: flat.msgs,
+      state: createInitialState(),
+      config: defaultConfig(200_000),
+      tokenCount: 1_000,
+      renderTags: "text-only",
+    });
+    const renderedReasoning = turnOut.messages.find((m) => m.id === reasoningMsg!.id);
+    assert.ok(renderedReasoning);
+    assert.equal(renderedReasoning!.text, "", `${label}: render-refs must not inject <acp> tag onto textless thought`);
+
+    const rebuilt = coreToGoogle(turnOut.messages as typeof flat.msgs, { model: "gemini-3-pro-preview" });
+    const modelTurn = rebuilt.find((c) => c.role === "model")!;
+    assert.equal(modelTurn.parts[0]!.thought, true, `${label}: thought part must remain first`);
+    assert.equal(modelTurn.parts[0]!.thoughtSignature, "sig_opaque_only");
+    assert.equal(Object.hasOwn(modelTurn.parts[0]!, "text"), false, `${label}: must not synthesize empty text field`);
+    if (label === "preceding-text") {
+      assert.ok(typeof modelTurn.parts[1]?.text === "string" && modelTurn.parts[1]!.text.includes("Visible answer text."));
+    } else {
+      assert.equal(modelTurn.parts[1]?.functionCall?.name, "read_file");
+    }
   }
 });

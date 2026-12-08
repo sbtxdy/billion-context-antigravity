@@ -31,6 +31,7 @@ import { applyEstimateCalibration, currentCalibrationFactor } from "./util.js";
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { wrapV1Internal } from "./v1internal.js";
+import { googleInlineTextBytesInMessage, googleInlineTextCharsInMessage, googleInlineTextTokensInMessage } from "./image-tokens.js";
 
 function summaryLengthBudgetClause(lengthBudget: number | undefined, minChars: number): string {
     if (lengthBudget === undefined || lengthBudget < minChars) return "";
@@ -439,21 +440,22 @@ export function estimateCoreMessages(messages: CoreMessage[]): number {
     let tokens = 0;
     for (const m of messages) {
         const id = m.id;
+        const inlineTextTokens = googleInlineTextTokensInMessage(m);
         if (KERNEL_MINTED_ID.test(id)) {
             const textLength = m.text === undefined ? -1 : m.text.length;
             const key = `${id}|${textLength}|${m.thinkingTokens ?? ""}`;
             const cached = messageTokenMemo.get(key)?.deref();
             if (cached !== undefined && cached.text === m.text) {
-                tokens += cached.tokens;
+                tokens += cached.tokens + inlineTextTokens;
                 continue;
             }
             const counted = countMessageTokens(m, defaultCountTokens);
             if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) messageTokenMemo.clear();
             const entry = { text: m.text, tokens: counted };
             messageTokenMemo.set(key, new WeakRef(entry));
-            tokens += counted;
+            tokens += counted + inlineTextTokens;
         } else {
-            tokens += countMessageTokens(m, defaultCountTokens);
+            tokens += countMessageTokens(m, defaultCountTokens) + inlineTextTokens;
         }
     }
     return tokens;
@@ -614,7 +616,7 @@ export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
 // trigger and the fit checks and get forwarded raw.
 export function estimateCoreMessagesUpper(messages: CoreMessage[]): number {
     let chars = 0;
-    for (const m of messages) chars += (m.text ?? "").length;
+    for (const m of messages) chars += (m.text ?? "").length + googleInlineTextCharsInMessage(m);
     return chars;
 }
 
@@ -627,7 +629,7 @@ export function estimateCoreMessagesUpper(messages: CoreMessage[]): number {
 // forwarding it "to acquire evidence" is a guaranteed 400, not an experiment.
 export function estimateCoreMessagesUpperBytes(messages: CoreMessage[]): number {
     let bytes = 0;
-    for (const m of messages) bytes += Buffer.byteLength(m.text ?? "", "utf8");
+    for (const m of messages) bytes += Buffer.byteLength(m.text ?? "", "utf8") + googleInlineTextBytesInMessage(m);
     return bytes;
 }
 

@@ -14,6 +14,7 @@ import {
     settleUsageReport,
     withCacheCapture,
 } from "../src/cache-ledger.ts";
+import { googleToCore } from "acp-kernel/wire";
 import {
     countImagesInParsedBody,
     countImagesInRawBody,
@@ -24,6 +25,7 @@ import {
     isTextInlineMime,
 } from "../src/image-tokens.ts";
 import { _resetStoreForTest, _setStoreForTest, SessionStore } from "../src/persist.ts";
+import { estimateCoreMessages } from "../src/preflight.ts";
 import { estimateWireOverhead } from "../src/server/budget.ts";
 import { sideRequestGuard } from "../src/server/side-request.ts";
 import { createSession } from "../src/session.ts";
@@ -89,7 +91,16 @@ test("Google text-MIME inlineData is priced as text rather than an image, keepin
         estimateBase64TextTokens(jsonB64);
     assert.equal(googleInlineTextTokens(textOnlyBody), expectedInlineText);
     assert.ok(expectedInlineText > 100 && expectedInlineText < 2_500, `expected realistic text token count, got ${expectedInlineText}`);
-    assert.ok(estimateWireOverhead("google", textOnlyBody) >= expectedInlineText);
+    // estimateWireOverhead keeps only fold-invariant overhead (system + tools),
+    // while live message text-MIME inlineData is priced on CoreMessage[] via estimateCoreMessages.
+    const liveCoreMsgs = googleToCore(textOnlyBody).msgs;
+    assert.ok(estimateWireOverhead("google", textOnlyBody) < expectedInlineText);
+    assert.ok(estimateCoreMessages(liveCoreMsgs) >= expectedInlineText);
+    const postFoldMsgs = [{ id: "acp_summary_b1", role: "user" as const, contentType: "text" as const, text: "folded summary" }];
+    assert.ok(
+        estimateCoreMessages(postFoldMsgs) + estimateWireOverhead("google", textOnlyBody) < expectedInlineText,
+        "folding text inlineData message must shed its token cost instead of remaining pinned as wire overhead",
+    );
 
     const v1Res = truncateV1ContentsForBudget(textOnlyBody.contents, 5_000, { imageBilling: "pixels" });
     assert.equal(v1Res.truncated, false);

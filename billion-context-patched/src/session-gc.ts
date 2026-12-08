@@ -431,6 +431,27 @@ export async function gcSessionFiles(opts?: {
             dbCandidate = typeof store.unifiedGetGcCandidate === "function"
                 ? store.unifiedGetGcCandidate(view.id)
                 : null;
+            if (dbCandidate === null && typeof store.unifiedIsArchived === "function" && store.unifiedIsArchived(view.id)) {
+                const writerOff = typeof store.isWriterOff === "function" && store.isWriterOff();
+                if (writerOff && !compSt) {
+                    // In pure-sqlite mode legacy .json files are frozen; prune
+                    // only the stale legacy file while preserving the archived SQLite tombstone.
+                    try {
+                        await rm(file, { force: true });
+                        deletedSessions.add(file);
+                        fileBackedSessionIds.delete(view.id);
+                        const stem = path.basename(file, ".json");
+                        if (!matchingSessions(stem).some((s) => !deletedSessions.has(s))) {
+                            fileBackedStems.delete(stem);
+                        }
+                        loggerLog("info", `[gc] pruned stale legacy json ${path.relative(dir, file)} (${st.size} B, kept archived sqlite tombstone ${view.id})`);
+                        const parent = path.dirname(file);
+                        if (parent !== dir) await rmdir(parent).catch(() => {});
+                    } catch { /* keep file on error */ }
+                }
+                result.kept++;
+                continue;
+            }
             if (dbCandidate !== null) {
                 const verdict = isUnifiedCandidateEligible(dbCandidate, now, cfg);
                 if (verdict === "unreadable") {
@@ -489,8 +510,11 @@ export async function gcSessionFiles(opts?: {
         deletedSessions.add(file);
         const revivedDuringRm = view.id !== null && (peekSession(view.id) !== undefined || store.hasPending(view.id));
         if (view.id !== null && store.replicasAvailable()) {
+            const archived = typeof store.unifiedIsArchived === "function" && store.unifiedIsArchived(view.id);
             if (revivedDuringRm) {
                 loggerLog("info", `[gc] skipped unified removal for ${view.id}: session became active during file removal`);
+            } else if (archived) {
+                loggerLog("info", `[gc] skipped unified removal for ${view.id}: session is archived in sqlite`);
             } else {
                 store.unifiedRemoveOnly(view.id);
             }

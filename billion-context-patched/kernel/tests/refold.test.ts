@@ -8,6 +8,8 @@ import {
   collectBlockContent,
   activeAncestorIds,
 } from "../src/decompress.js";
+import { screenRecommendedUnits } from "../src/recommend.js";
+import { prune } from "../src/prune.js";
 import type {
   CompressionBlock,
   CompressionState,
@@ -786,4 +788,90 @@ test("a block-ref range (b1..b1) over a restored hidden block refolds in place",
   assert.equal(block.summary, NEW_SUMMARY);
   assert.equal(block.restoredInline, false);
   assert.equal(result.state.nextBlockId, 2, "no new block id allocated");
+});
+
+test("T2/T3 restoredInline refold succeeds on non-empty originalMessages and prune views without auto-split warning", () => {
+  const core = createCore();
+  const messages = makeMessages(12);
+  const t1AIds = messages.slice(0, 4).map((m) => m.id);
+  const t1BIds = messages.slice(4, 8).map((m) => m.id);
+  const combinedIds = [...t1AIds, ...t1BIds];
+
+  for (const tier of [2, 3] as const) {
+    const baseState = makeState(messages, [
+      makeBlock({
+        blockId: "b1",
+        tier: 1,
+        active: false,
+        effectiveMessageIds: t1AIds,
+        directMessageIds: t1AIds,
+        startRef: "m00001",
+        endRef: "m00004",
+      }),
+      makeBlock({
+        blockId: "b2",
+        tier: 1,
+        active: false,
+        effectiveMessageIds: t1BIds,
+        directMessageIds: t1BIds,
+        startRef: "m00005",
+        endRef: "m00008",
+      }),
+      makeBlock({
+        blockId: "b3",
+        tier,
+        active: true,
+        effectiveMessageIds: combinedIds,
+        directMessageIds: [],
+        directBlockIds: ["b1", "b2"],
+        startRef: "m00001",
+        endRef: "m00008",
+      }),
+    ]);
+
+    // Blocked when not restoredInline: screenRecommendedUnits drops it.
+    const blockedScreened = screenRecommendedUnits(
+      [{ startRef: "m00001", endRef: "m00008", tokenCount: 200 }],
+      messages,
+      baseState,
+      config(),
+      new Set(),
+    );
+    assert.equal(blockedScreened.length, 0, `tier ${tier} non-restored unit must stay screened out`);
+
+    const { state: marked } = markBlockRestoredInline(baseState, "b3");
+
+    // Restored inline: screenRecommendedUnits must keep the T2/T3 refoldable unit.
+    const allowedScreened = screenRecommendedUnits(
+      [{ startRef: "m00001", endRef: "m00008", tokenCount: 200 }],
+      messages,
+      marked,
+      config(),
+      new Set(),
+    );
+    assert.equal(allowedScreened.length, 1, `tier ${tier} restoredInline unit must pass screenRecommendedUnits`);
+
+    for (const [viewLabel, viewMsgs] of [
+      ["originalMessages", messages],
+      ["pruneView", prune(messages, marked)],
+    ] as const) {
+      const result = core.applyCompression({
+        ranges: [{ startRef: "m00001", endRef: "m00008", summary: NEW_SUMMARY }],
+        messages: viewMsgs,
+        state: marked,
+        config: config(),
+      });
+      assert.deepEqual(result.result.errors, [], `tier ${tier} (${viewLabel}) refold errors`);
+      assert.equal(result.result.blocksCreated, 1, `tier ${tier} (${viewLabel}) must refold 1 block, not noop`);
+      assert.ok(
+        !result.result.warnings.some((w) => w.startsWith("Auto-split at tier boundary:")),
+        `tier ${tier} (${viewLabel}) must not emit misleading auto-split warning on refold: ${JSON.stringify(result.result.warnings)}`,
+      );
+      const b3 = result.state.blocks.find((b) => b.blockId === "b3")!;
+      assert.equal(b3.summary, NEW_SUMMARY);
+      assert.equal(b3.restoredInline, false);
+      assert.equal(b3.tier, tier);
+      assert.equal(result.state.nextBlockId, 4, "in-place refold must not allocate a new block id");
+    }
+  }
 });

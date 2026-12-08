@@ -2565,6 +2565,7 @@ function estimatePrefixTokens(
 function boundCommittedEntries(
     committed: Record<string, CommittedPruneEntry>,
     liveRawIds?: ReadonlySet<string>,
+    storedRawIds?: ReadonlySet<string>,
 ): void {
     const keys = Object.keys(committed);
     if (keys.length <= MAX_COMMITTED_ENTRIES) return;
@@ -2576,9 +2577,10 @@ function boundCommittedEntries(
         const live = liveRawIds ? liveRawIds.has(key) : false;
         // Eviction priority:
         // 0 = offline (!live) entries first
-        // 1 = live CCR-backed entries (contentStore can re-project placeholder)
-        // 2 = live non-CCR entries (dedup-read / dedup-command / purge-error-input / shed-old-media)
-        const tier = !live ? 0 : isCcrBacked(entry.kind) ? 1 : 2;
+        // 1 = live CCR-backed entries actually present in contentStore (can re-project)
+        // 2 = live non-CCR entries or CCR entries lacking a live contentStore backup
+        const backed = isCcrBacked(entry.kind) && (storedRawIds?.has(key) ?? false);
+        const tier = !live ? 0 : backed ? 1 : 2;
         return {
             key,
             idx,
@@ -3057,7 +3059,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         const effectiveLiveIds = opts.liveRawIds ?? new Set(
             messages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0),
         );
-        boundCommittedEntries(nextCommitted, effectiveLiveIds);
+        const storedRawIds = nextStore
+            ? new Set(Object.values(nextStore.byRef).map((e) => e.rawId))
+            : undefined;
+        boundCommittedEntries(nextCommitted, effectiveLiveIds, storedRawIds);
     }
 
     const idleColdTriggered = isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache";
