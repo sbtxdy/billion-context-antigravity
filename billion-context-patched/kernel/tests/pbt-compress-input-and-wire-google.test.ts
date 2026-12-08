@@ -65,21 +65,35 @@ test("PBT: parseCompressArgs multi-shape roundtrip, forbidden separator narrowin
   }
 });
 
-test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, tool pairing, Gemini 3+ signatures, non-Claude user order, and steady-state idempotency", () => {
+test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, tool pairing, Gemini 3+ & Claude rules, textless thoughts, inline attachments, and steady-state idempotency", () => {
   const SEED = 0x9b70e415;
   const rng = mulberry32(SEED);
+  const samplePngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const sampleTextB64 = Buffer.from("log line 1\nlog line 2", "utf8").toString("base64");
 
   for (let c = 0; c < 60; c++) {
+    const model = c % 2 === 0 ? "gemini-3-pro-preview" : "claude-sonnet-4-6";
+    const isClaude = model.startsWith("claude-");
     const turns = 3 + Math.floor(rng() * 5);
     const contents: GoogleContent[] = [
-      { role: "user", parts: [{ text: `Initial prompt ${c}` }] },
+      {
+        role: "user",
+        parts: [
+          { text: `Initial prompt ${c}` },
+          ...(rng() < 0.4 ? [{ inlineData: { mimeType: "text/plain", data: sampleTextB64 } }] : []),
+          ...(rng() < 0.3 ? [{ fileData: { fileUri: "https://files.example.com/spec.pdf", mimeType: "application/pdf" } }] : []),
+        ],
+      },
     ];
 
     for (let t = 0; t < turns; t++) {
       const callCount = 1 + Math.floor(rng() * 3);
       const modelParts: Array<Record<string, unknown>> = [];
-      if (rng() < 0.5) {
+      if (rng() < 0.4) {
         modelParts.push({ text: `thought ${t}`, thought: true, thoughtSignature: `tsig_${c}_${t}` });
+      } else if (rng() < 0.5) {
+        // Textless signed thought frame (#R4-8)
+        modelParts.push({ thought: true, thoughtSignature: `tsig_notext_${c}_${t}` });
       }
       const responseParts: Array<Record<string, unknown>> = [];
       for (let k = 0; k < callCount; k++) {
@@ -89,11 +103,18 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
           functionCall: { name, args: { i: k }, id: callId },
           ...(k === 0 ? { thoughtSignature: `fsig_${c}_${t}` } : {}),
         });
+        const frParts: Array<Record<string, unknown>> = [];
+        if (rng() < 0.35) frParts.push({ inlineData: { mimeType: "text/plain", data: sampleTextB64 } });
+        if (rng() < 0.25) frParts.push({ inline_data: { mime_type: "image/png", data: samplePngB64 } });
         responseParts.push({
-          functionResponse: { name, id: callId, response: { output: `res_${t}_${k}` } },
+          functionResponse: {
+            name,
+            id: callId,
+            response: { output: `res_${t}_${k}` },
+            ...(frParts.length > 0 ? { parts: frParts } : {}),
+          },
         });
       }
-      // Optionally add user prose after functionResponse to test normalizeGoogleUserPartOrder
       if (rng() < 0.5) {
         responseParts.push({ text: `follow-up user note ${t}` });
       }
@@ -104,7 +125,6 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
     const flat = googleToCore({ contents });
     const state = createInitialState();
 
-    // Randomly fold either an earlier turn pair (or whole prefix up to a safe turn boundary)
     if (flat.msgs.length >= 4 && rng() < 0.7) {
       const cutEnd = 1 + Math.floor(rng() * Math.max(1, flat.msgs.length - 3));
       const directIds = flat.msgs.slice(1, cutEnd + 1).map((m) => m.id);
@@ -126,9 +146,8 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
     }
 
     const pruned = prune(flat.msgs as CoreMessage[], state) as BiliMessage[];
-    const encoded = coreToGoogle(pruned, { model: "gemini-3-pro-preview" });
+    const encoded = coreToGoogle(pruned, { model });
 
-    // Invariant 1: Strict role alternation (no empty parts, no consecutive identical roles)
     assert.ok(encoded.length > 0, `seed=${SEED} case=${c}: encoded must not be empty`);
     for (let i = 0; i < encoded.length; i++) {
       const turn = encoded[i]!;
@@ -136,15 +155,18 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
       if (i > 0) {
         assert.notEqual(turn.role, encoded[i - 1]!.role, `seed=${SEED} case=${c}: adjacent same roles at ${i}`);
       }
-      // Invariant 2: Gemini 3+ model turn with functionCall carries at least one thoughtSignature
-      if (turn.role === "model" && turn.parts.some((p) => p.functionCall !== undefined)) {
+      if (turn.role === "model" && turn.parts.some((p) => p.functionCall !== undefined) && !isClaude) {
         assert.ok(
           turn.parts.some((p) => typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0),
           `seed=${SEED} case=${c}: Gemini 3+ functionCall turn ${i} missing thoughtSignature`,
         );
       }
-      // Invariant 3: Non-Claude user turn keeps text before functionResponse
-      if (turn.role === "user") {
+      for (const p of turn.parts) {
+        if (p.thought === true && !Object.hasOwn(p, "text")) {
+          assert.equal(typeof p.thoughtSignature, "string", `seed=${SEED} case=${c}: textless thought part must keep thoughtSignature`);
+        }
+      }
+      if (turn.role === "user" && !isClaude) {
         let sawFr = false;
         for (const p of turn.parts) {
           if (p.functionResponse !== undefined) sawFr = true;
@@ -155,7 +177,6 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
       }
     }
 
-    // Invariant 4: Every functionCall has matching functionResponse in immediate next user turn (and vice versa)
     for (let i = 0; i < encoded.length; i++) {
       const turn = encoded[i]!;
       const calls = turn.parts.filter((p) => p.functionCall !== undefined);
@@ -167,13 +188,12 @@ test("PBT: googleToCore -> prune -> coreToGoogle preserves alternating turns, to
       }
     }
 
-    // Invariant 5: Steady-state roundtrip idempotency on second pass with no new blocks
     const flat2 = googleToCore({ contents: encoded });
-    const encoded2 = coreToGoogle(flat2.msgs, { model: "gemini-3-pro-preview" });
+    const encoded2 = coreToGoogle(flat2.msgs, { model });
     assert.equal(
       JSON.stringify(encoded2),
       JSON.stringify(encoded),
-      `seed=${SEED} case=${c}: steady-state google roundtrip not byte-identical`,
+      `seed=${SEED} case=${c} (${model}): steady-state google roundtrip not byte-identical`,
     );
   }
 });

@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { defaultConfig } from "../src/config.js";
-import { collectBlockContent } from "../src/decompress.js";
+import { collectBlockContent, markBlockRestoredInline } from "../src/decompress.js";
+import { screenRecommendedUnits } from "../src/recommend.js";
 import {
   hideConsumedCompressCalls,
   isRetiredCompressCallStub,
@@ -329,4 +330,127 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
   assert.ok(t1CreatedTotal >= 20, `expected >=20 T1 blocks across 50 trials, got ${t1CreatedTotal}`);
   assert.ok(t2CreatedCount >= 10, `expected >=10 T2 merge checks across 50 trials, got ${t2CreatedCount}`);
   assert.ok(retiredCheckedCount >= 10, `expected >=10 retired compress stub checks across 50 trials, got ${retiredCheckedCount}`);
+});
+
+test("PBT: T1/T2/T3 non-empty-view refold, prune-view bN..bM merge, and multi-range disjoint batch apply preserve invariants", () => {
+  const rng = mulberry32(0x71c4a91b);
+  const core = createCore({ countTokens: defaultCountTokens });
+  let t2RefoldCount = 0;
+  let t3RefoldCount = 0;
+  let batchMultiCount = 0;
+
+  for (let trial = 0; trial < 36; trial++) {
+    const cfg = lsmConfig({ tiers: { enabled: true, tier2Trigger: 2, tier3Trigger: 3 } });
+    const messages: CoreMessage[] = Array.from({ length: 18 }, (_, i) => ({
+      id: `m_t_${trial}_${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      contentType: "text",
+      text: `step ${i} ` + "k".repeat(48),
+    }));
+    let state = core.processTurn({ state: createInitialState(), messages, config: cfg, tokenCount: 2000 }).state;
+
+    // Multi-range batch fold of 4 disjoint T1 spans in one applyCompression call
+    const batchOut = core.applyCompression({
+      state,
+      messages,
+      config: cfg,
+      compressCallId: `cmp_batch_${trial}`,
+      ranges: [
+        { startRef: "m00001", endRef: "m00004", summary: `T1-A ${trial}` },
+        { startRef: "m00005", endRef: "m00008", summary: `T1-B ${trial}` },
+        { startRef: "m00009", endRef: "m00012", summary: `T1-C ${trial}` },
+        { startRef: "m00013", endRef: "m00016", summary: `T1-D ${trial}` },
+      ],
+    });
+    assert.equal(batchOut.result.errors.length, 0);
+    assert.equal(batchOut.result.blocksCreated, 4);
+    batchMultiCount++;
+    state = batchOut.state;
+    assertDisjointActiveBlocks(state, `t3-pbt batch trial=${trial}`);
+
+    // Merge T1 pairs via bN..bM on prune(messages, state) view -> two T2 blocks
+    const t2Merge = core.applyCompression({
+      state,
+      messages: prune(messages, state),
+      config: cfg,
+      compressCallId: `cmp_t2_${trial}`,
+      ranges: [
+        { startRef: "b1", endRef: "b2", summary: `T2-AB ${trial}` },
+        { startRef: "b3", endRef: "b4", summary: `T2-CD ${trial}` },
+      ],
+    });
+    assert.equal(t2Merge.result.errors.length, 0);
+    assert.equal(t2Merge.result.blocksCreated, 2);
+    state = t2Merge.state;
+    assertDisjointActiveBlocks(state, `t3-pbt t2 trial=${trial}`);
+
+    const t2Blocks = activeBlocks(state).filter((b) => b.tier === 2);
+    assert.equal(t2Blocks.length, 2);
+
+    // Pick either T2 refold or promote to T3 then refold
+    if (rng() < 0.5) {
+      const target = t2Blocks[trial % 2]!;
+      const markedOut = markBlockRestoredInline(state, target.blockId);
+      state = markedOut.state;
+      const spanStart = markedOut.result!.restoredStartRef!;
+      const spanEnd = markedOut.result!.restoredEndRef!;
+      const screened = screenRecommendedUnits(
+        [{ startRef: spanStart, endRef: spanEnd, tokenCount: 300 }],
+        messages,
+        state,
+        cfg,
+        new Set(),
+      );
+      assert.equal(screened.length, 1, `trial=${trial}: restored T2 block must pass recommendation screen`);
+      const view = rng() < 0.5 ? messages : prune(messages, state);
+      const refoldOut = core.applyCompression({
+        state,
+        messages: view,
+        config: cfg,
+        compressCallId: `cmp_refold_t2_${trial}`,
+        ranges: [{ startRef: spanStart, endRef: spanEnd, summary: `Refolded T2 ${trial}` }],
+      });
+      assert.equal(refoldOut.result.errors.length, 0);
+      assert.equal(refoldOut.result.blocksCreated, 1);
+      assert.ok(!refoldOut.result.warnings.some((w) => w.startsWith("Auto-split at tier boundary:")));
+      const updated = refoldOut.state.blocks.find((b) => b.blockId === target.blockId)!;
+      assert.equal(updated.restoredInline, false);
+      assertDisjointActiveBlocks(refoldOut.state, `t3-pbt t2-refold trial=${trial}`);
+      t2RefoldCount++;
+    } else {
+      const t3Merge = core.applyCompression({
+        state,
+        messages: prune(messages, state),
+        config: cfg,
+        compressCallId: `cmp_t3_${trial}`,
+        ranges: [{ startRef: t2Blocks[0]!.blockId, endRef: t2Blocks[1]!.blockId, summary: `T3-ALL ${trial}` }],
+      });
+      assert.equal(t3Merge.result.errors.length, 0);
+      assert.equal(t3Merge.result.blocksCreated, 1);
+      state = t3Merge.state;
+      const t3Block = activeBlocks(state).find((b) => b.tier === 3)!;
+      assert.ok(t3Block);
+      const markedT3 = markBlockRestoredInline(state, t3Block.blockId);
+      state = markedT3.state;
+      const spanStart = markedT3.result!.restoredStartRef!;
+      const spanEnd = markedT3.result!.restoredEndRef!;
+      const view = rng() < 0.5 ? messages : prune(messages, state);
+      const refoldOut = core.applyCompression({
+        state,
+        messages: view,
+        config: cfg,
+        compressCallId: `cmp_refold_t3_${trial}`,
+        ranges: [{ startRef: spanStart, endRef: spanEnd, summary: `Refolded T3 ${trial}` }],
+      });
+      assert.equal(refoldOut.result.errors.length, 0);
+      assert.equal(refoldOut.result.blocksCreated, 1);
+      assert.ok(!refoldOut.result.warnings.some((w) => w.startsWith("Auto-split at tier boundary:")));
+      const updated = refoldOut.state.blocks.find((b) => b.blockId === t3Block.blockId)!;
+      assert.equal(updated.restoredInline, false);
+      assertDisjointActiveBlocks(refoldOut.state, `t3-pbt t3-refold trial=${trial}`);
+      t3RefoldCount++;
+    }
+  }
+  assert.ok(batchMultiCount === 36);
+  assert.ok(t2RefoldCount >= 8 && t3RefoldCount >= 8, `expected both T2(${t2RefoldCount}) and T3(${t3RefoldCount}) refolds`);
 });

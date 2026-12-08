@@ -205,3 +205,122 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
   }
   assert.ok(createdBlocksTotal >= 15, `expected >=15 real folds across 50 trials, got ${createdBlocksTotal}`);
 });
+
+test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anchor retention preserve turn integrity", () => {
+  const rng = mulberry32(0x31415926);
+  const core = createCore({ countTokens: defaultCountTokens });
+  const base = defaultConfig(300_000);
+  const cfg: Config = {
+    ...base,
+    tiers: { enabled: true, tier2Trigger: 2, tier3Trigger: 3 },
+    promotionThreshold: 2,
+    compress: { minCompressRange: 5, maxSummaryLength: 20_000, minSummaryLength: 1 },
+    protectedTools: ["pin_tool"],
+    preserveRecentMessages: 2,
+    preserveRecentTokens: 0,
+  };
+  let t2Merges = 0;
+
+  for (let trial = 0; trial < 30; trial++) {
+    const messages: CoreMessage[] = [];
+    const spanEndpoints: Array<{ start: string; end: string }> = [];
+    const turnGroups: Array<{ ids: string[]; hasSignature: boolean }> = [];
+    const turns = 6 + Math.floor(rng() * 3);
+
+    for (let t = 0; t < turns; t++) {
+      const uId = `tu_${trial}_${t}`;
+      messages.push({ id: uId, role: "user", contentType: "text", text: `turn ${t}` });
+      const cid = `tcid_${trial}_${t}`;
+      const rId = `trsn_${trial}_${t}`;
+      const tcId = `ttc_${trial}_${t}`;
+      const trId = `ttr_${trial}_${t}`;
+      const hasSig = rng() < 0.7;
+      messages.push({
+        id: rId,
+        role: "assistant",
+        contentType: "reasoning",
+        text: "",
+        ...(hasSig ? { googleThoughtSignature: `sig_turn_${trial}_${t}` } : {}),
+      });
+      messages.push({
+        id: tcId,
+        role: "assistant",
+        contentType: "tool-call",
+        toolName: t === turns - 1 && rng() < 0.4 ? "pin_tool" : "grep",
+        toolCallId: cid,
+        text: `{"q":"${t}"}`,
+        ...(hasSig ? { googleThoughtSignature: `sig_call_${trial}_${t}` } : {}),
+      });
+      messages.push({
+        id: trId,
+        role: "tool",
+        contentType: "tool-result",
+        toolName: t === turns - 1 ? "grep" : "grep",
+        toolCallId: cid,
+        text: `res ${t} ` + "x".repeat(40),
+      });
+      turnGroups.push({ ids: [rId, tcId, trId], hasSignature: hasSig });
+      if (t < turns - 1) spanEndpoints.push({ start: uId, end: trId });
+    }
+
+    let state = core.processTurn({ state: createInitialState(), messages, config: cfg, tokenCount: 4000 }).state;
+    const t1Ranges = spanEndpoints
+      .filter((_, idx) => idx < 4)
+      .map((ep, idx) => ({
+        startRef: state.messageRefs.byRaw[ep.start]!,
+        endRef: state.messageRefs.byRaw[ep.end]!,
+        summary: `T1 turn ${idx}`,
+      }));
+
+    if (t1Ranges.length >= 2) {
+      const t1Out = core.applyCompression({
+        state,
+        messages,
+        config: cfg,
+        compressCallId: `cmp_ladder_t1_${trial}`,
+        ranges: t1Ranges,
+      });
+      state = t1Out.state;
+      const t1Live = activeBlocks(state);
+      if (t1Live.length >= 2) {
+        const t2Out = core.applyCompression({
+          state,
+          messages: prune(messages, state),
+          config: cfg,
+          compressCallId: `cmp_ladder_t2_${trial}`,
+          ranges: [{ startRef: t1Live[0]!.blockId, endRef: t1Live[1]!.blockId, summary: `T2 merge ${trial}` }],
+        });
+        state = t2Out.state;
+        if (t2Out.result.blocksCreated > 0) t2Merges++;
+      }
+    }
+
+    const covered = new Set<string>();
+    for (const blk of activeBlocks(state)) {
+      for (const id of blk.effectiveMessageIds) {
+        assert.equal(covered.has(id), false, `trial=${trial}: overlapping coverage for ${id}`);
+        covered.add(id);
+      }
+    }
+    const pruned = prune(messages, state);
+    const visibleIds = new Set(pruned.map((m) => m.id));
+    for (let i = 0; i < pruned.length; i++) {
+      const m = pruned[i]!;
+      if (m.contentType === "tool-result" && m.toolCallId) {
+        assert.ok(
+          pruned.slice(0, i).some((p) => p.contentType === "tool-call" && p.toolCallId === m.toolCallId),
+          `trial=${trial}: orphaned tool-result ${m.id} after tiered merge`,
+        );
+      }
+    }
+    for (const grp of turnGroups) {
+      if (grp.hasSignature && grp.ids.some((id) => visibleIds.has(id))) {
+        assert.ok(
+          visibleIds.has(grp.ids[0]!),
+          `trial=${trial}: signed turn left visible tool-call without reasoning anchor ${grp.ids[0]}`,
+        );
+      }
+    }
+  }
+  assert.ok(t2Merges >= 20, `expected >=20 tiered T2 merges, got ${t2Merges}`);
+});

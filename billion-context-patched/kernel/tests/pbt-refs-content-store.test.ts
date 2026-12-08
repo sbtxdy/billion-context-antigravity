@@ -12,7 +12,11 @@ import {
   storeOriginal,
   type MessageContentStore,
 } from "../src/content-store.js";
+import { storeLargeResults } from "../src/ccr.js";
+import { defaultConfig } from "../src/config.js";
 import { createInitialState } from "../src/state.js";
+import { defaultCountTokens } from "../src/tokenize.js";
+import type { CoreMessage } from "../src/types.js";
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -72,7 +76,9 @@ test("PBT: restampRefsToLedger + restampContentStore preserves live bijection, n
       }
     }
 
-    // Also inject a dead/unmapped rawId in contentStore whose old ref may be claimed by a live message
+    // Also inject dead/unmapped rawIds in contentStore — both an uncollided ref
+    // ("m00099") AND a ref that collides inside the active/new live ref interval!
+    let liveCollisionRef = "m00099";
     if (rawIds.length > 0 && byRaw[rawIds[0]!] !== BLOCKED_REF) {
       cs = storeOriginal(cs, {
         ref: "m00099",
@@ -84,6 +90,20 @@ test("PBT: restampRefsToLedger + restampContentStore preserves live bijection, n
         tokens: 50,
         chars: 20,
       });
+      const candidateNum = 1 + Math.floor(rng() * Math.max(2, n));
+      liveCollisionRef = indexToRef(candidateNum);
+      if (cs.byRef[liveCollisionRef] === undefined) {
+        cs = storeOriginal(cs, {
+          ref: liveCollisionRef,
+          rawId: `dead_collide_${c}`,
+          hash: `h_dead_col_${c}`,
+          kind: "tool-result",
+          toolName: "read_file",
+          text: `DEAD_COLLIDING_PAYLOAD_${c}`,
+          tokens: 50,
+          chars: 24,
+        });
+      }
     }
 
     // Build randomized seqByRawId (subset of rawIds, non-sequential seqs to stress rehoming/cycles)
@@ -162,6 +182,57 @@ test("PBT: restampRefsToLedger + restampContentStore preserves live bijection, n
     const secondStore = restampContentStore(restampedStore, state.messageRefs.byRaw);
     assert.deepEqual(secondStore, restampedStore, `seed=${SEED} case=${c}: restampContentStore changed content on second pass`);
 
+    // Invariant 5: Dead frozen aliases never shadow live refs after restamp, and storeLargeResults
+    // strictly enforces entry.rawId === message.id (both on restampedStore and un-restamped store).
+    const liveMsgs: CoreMessage[] = [];
+    for (const [rId, ref] of Object.entries(afterRaw)) {
+      if (ref === BLOCKED_REF) continue;
+      if (restampedStore.byRef[ref] !== undefined) {
+        assert.equal(
+          restampedStore.byRef[ref]!.rawId,
+          rId,
+          `seed=${SEED} case=${c}: live ref ${ref} owned by ${rId} was shadowed by ${restampedStore.byRef[ref]!.rawId}`,
+        );
+      }
+      const isExcluded = rId.endsWith("_0");
+      const text = expectedTextByRaw.get(rId) ?? `LIVE_SMALL_${rId}`;
+      liveMsgs.push({
+        id: rId,
+        role: "tool",
+        contentType: "tool-result",
+        toolName: isExcluded ? "read_file" : "bash",
+        toolCallId: `cid_${rId}`,
+        text,
+      });
+    }
+    const ccrCfg = defaultConfig(200_000, {
+      ccr: {
+        enabled: true,
+        toolName: "acp_retrieve",
+        minToolTokens: 500,
+        excludeTools: ["read_file"],
+        maxHeadChars: 64,
+        retrieveInlineTokens: 500,
+      },
+      preserveRecentMessages: 0,
+      preserveRecentTokens: 0,
+    });
+    const afterCcr = storeLargeResults({
+      messages: liveMsgs,
+      state,
+      store: restampedStore,
+      config: ccrCfg,
+      countTokens: defaultCountTokens,
+    });
+    for (const m of afterCcr.messages) {
+      assert.ok(!m.text?.includes("DEAD_COLLIDING_PAYLOAD") && !m.text?.includes("DEAD_ORIGINAL"), `seed=${SEED} case=${c}: dead entry leaked into ${m.id}`);
+      const r = afterRaw[m.id];
+      if (r && r !== BLOCKED_REF && !expectedTextByRaw.has(m.id)) {
+        assert.equal(m.text, `LIVE_SMALL_${m.id}`, `seed=${SEED} case=${c}: non-CCR live message ${m.id} at ${r} must keep its own text`);
+      }
+    }
+
+    void liveCollisionRef;
     void snapshotRefsBefore;
   }
 });
