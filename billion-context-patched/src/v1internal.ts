@@ -20,6 +20,8 @@ import { defaultCountTokens } from "acp-kernel";
 import { signLeadingFunctionCall, type GooglePart } from "acp-kernel/wire";
 import {
     base64ImageCost,
+    estimateBase64TextTokens,
+    isTextInlineMime,
     REMOTE_IMAGE_TOKENS,
     resolveImageBilling,
     type ImageBillingMode,
@@ -263,6 +265,9 @@ function v1InlineDataTokens(val: unknown, billing: V1BillingOpts): number {
     const data = typeof obj.data === "string" ? obj.data : undefined;
     const mime = typeof obj.mimeType === "string" ? obj.mimeType : typeof obj.mime_type === "string" ? obj.mime_type : undefined;
     if (data !== undefined) {
+        if (isTextInlineMime(mime)) {
+            return estimateBase64TextTokens(data) + (mime ? defaultCountTokens(mime) * 2 : 0) + 16;
+        }
         // Align with sideRequestGuard's Google image billing (base64ImageCost
         // in pixels or bytes mode + optional cap) plus mime text and a small
         // structural cushion, without stringifying multi-MB base64 blobs.

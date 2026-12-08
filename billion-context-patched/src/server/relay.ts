@@ -8,7 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, defaultCountTokens, defaultPrompts } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
-import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, recordNudgeInject, restoreOutboundContextEstimatesOnAbort, rollbackNudgeInject, settleNudgeInject, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibrationPair, noteClientAbort, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, noteOutboundContextEstimates, noteUpstreamErrorForTtl, recordNudgeInject, restoreOutboundContextEstimatesOnAbort, rollbackNudgeInject, settleNudgeInject, settleOverflowCalibration, settleUsageReport, snapshotOutboundContextEstimates, withCacheCapture, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
@@ -1333,6 +1333,7 @@ async function forwardCaptured(
         }
         // Fail-fast sends zero bytes to the upstream, so it can never be a
         // context-overflow rejection; do not arm emergency shrink.
+        if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
         rollbackUnsettledNudge(prepared);
         if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
             markDirty(prepared.session);
@@ -1369,6 +1370,7 @@ async function forwardCaptured(
     try {
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
         const fetchPromise = fetchWithTransportRetry(upstreamUrl, init, undefined, clientAbort.signal, (info) => {
+            if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
             log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
         });
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
@@ -1393,6 +1395,7 @@ async function forwardCaptured(
             // double-writing or mislabeling as user cancel.
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, { isProbe: circuitPermit.isProbe, skipped: skippedProxy });
+            if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
             rollbackUnsettledNudge(prepared);
             if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, preSendEstimateSnapshot)) {
                 markDirty(prepared.session);
@@ -1403,6 +1406,7 @@ async function forwardCaptured(
         recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
         const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
         recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, { isProbe: circuitPermit.isProbe, skipped: skippedProxy });
+        if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
         const netBreakdown =
             prepared && !isCountTokensReq && req.method !== "GET" && req.method !== "HEAD"
                 ? outboundPayloadBreakdown(prepared, opts, route, req.url ?? "")
@@ -1902,6 +1906,9 @@ async function forwardCaptured(
         // here depends on it.
         const terminalCause = rejectionDiagnosticSuffix(bodyText);
         loggerLog("warn", `[${errSid}] ← upstream ${upstream.status}${reqIdText}: ${snippet}${terminalCause}`);
+        if (prepared?.session && !isCountTokensReq && (upstream.status >= 500 || upstream.status === 429)) {
+            noteUpstreamErrorForTtl(prepared.session);
+        }
         // #7537 (owner ruling 2026-11-22): local estimate-refusals are gone —
         // when the UPSTREAM itself rejects the body as too large, its verdict
         // is authoritative. bili logs its own measurement as evidence and marks

@@ -11,7 +11,7 @@ import { persistDebounceMs, persistMaxDelayMs } from "./knobs.js";
 import { normalizeUpstreamOrigin } from "./util.js";
 
 const TTL_NS = "ttl-calibration";
-const TTL_KEY = "v1";
+const TTL_KEY = "v2";
 
 const DEFAULT_STATUS_TTL_MS = 300_000;
 const DEFAULT_LEDGER_TTL_GAP_MS = 600_000;
@@ -21,6 +21,9 @@ const MIN_WARM_GAP_MS = 30_000;
 const MIN_COLD_GAP_MS = 60_000;
 const MAX_SAMPLES_PER_KEY = 64;
 const MAX_SAMPLES_PER_OUTCOME = 32;
+const WARM_HIGH_BAND_MIN_MS = [3 * 60_000, 8 * 60_000, 15 * 60_000, 30 * 60_000] as const;
+const MAX_WARM_PER_HIGH_BAND = 4;
+const MAX_SAMPLE_AGE_RELATIVE_MS = 7 * 24 * 60 * 60_000;
 const MAX_KEYS = 32;
 const DEFAULT_COLD_SAFETY_MULTIPLIER = 1.15;
 const MIN_COLD_SAFETY_MULTIPLIER = 1;
@@ -59,6 +62,7 @@ const buckets = new Map<string, TtlSample[]>();
 let timer: NodeJS.Timeout | null = null;
 let pendingSince: number | null = null;
 let hydrated = false;
+let legacyV1Cleaned = false;
 let kvChain: Promise<void> = Promise.resolve();
 
 function normalizeModelFamily(model: string | undefined): string {
@@ -81,18 +85,54 @@ function clampMs(v: number, lo: number, hi: number): number {
     return Math.min(hi, Math.max(lo, v));
 }
 
-/** Keep separate FIFO quotas for warm and cold outcomes so high-frequency warm
- *  hits never evict rare cold-miss upper-bound samples out of the bucket. */
+function warmHighBand(gapMs: number): number {
+    for (let b = WARM_HIGH_BAND_MIN_MS.length - 1; b >= 0; b--) {
+        if (gapMs >= WARM_HIGH_BAND_MIN_MS[b]!) return b;
+    }
+    return -1;
+}
+
+/** Keep separate quotas for warm and cold outcomes so high-frequency warm hits
+ *  never evict rare cold-miss upper-bound samples, and stratify warm retention
+ *  across high-gap bands so active short-gap turns never evict long-gap warm
+ *  survival evidence. Also drops samples older than 7d relative to the bucket's
+ *  newest observation so stale telemetry decays automatically. */
 function capBalancedSamples(samples: readonly TtlSample[]): TtlSample[] {
+    let latestTs = 0;
+    for (const s of samples) {
+        if (s.ts > latestTs) latestTs = s.ts;
+    }
+    const freshCutoff = latestTs > 0 ? latestTs - MAX_SAMPLE_AGE_RELATIVE_MS : 0;
     const warm: TtlSample[] = [];
     const cold: TtlSample[] = [];
     for (const s of samples) {
+        if (s.ts < freshCutoff) continue;
         if (s.outcome === "warm") warm.push(s);
         else cold.push(s);
     }
     warm.sort((a, b) => a.ts - b.ts);
     cold.sort((a, b) => a.ts - b.ts);
-    const keptWarm = warm.length > MAX_SAMPLES_PER_OUTCOME ? warm.slice(-MAX_SAMPLES_PER_OUTCOME) : warm;
+    let keptWarm: TtlSample[];
+    if (warm.length <= MAX_SAMPLES_PER_OUTCOME) {
+        keptWarm = warm;
+    } else {
+        const bandIndices: number[][] = WARM_HIGH_BAND_MIN_MS.map(() => []);
+        for (let i = 0; i < warm.length; i++) {
+            const band = warmHighBand(warm[i]!.gapMs);
+            if (band >= 0) bandIndices[band]!.push(i);
+        }
+        const chosen = new Set<number>();
+        for (const indices of bandIndices) {
+            const keep = indices.slice(-MAX_WARM_PER_HIGH_BAND);
+            for (const idx of keep) chosen.add(idx);
+        }
+        for (let i = warm.length - 1; i >= 0 && chosen.size < MAX_SAMPLES_PER_OUTCOME; i--) {
+            chosen.add(i);
+        }
+        keptWarm = Array.from(chosen)
+            .sort((a, b) => a - b)
+            .map((idx) => warm[idx]!);
+    }
     const keptCold = cold.length > MAX_SAMPLES_PER_OUTCOME ? cold.slice(-MAX_SAMPLES_PER_OUTCOME) : cold;
     const merged = [...keptWarm, ...keptCold];
     merged.sort((a, b) => a.ts - b.ts);
@@ -167,7 +207,11 @@ function persistSnapshotNow(): Promise<void> {
             buckets.set(k, localList ? mergeSampleLists(remoteList, localList) : remoteList);
         }
         enforceBucketCap(buckets);
-        await store.setKvAsync(TTL_NS, TTL_KEY, { version: 1, buckets: serializeBuckets() });
+        await store.setKvAsync(TTL_NS, TTL_KEY, { version: 2, buckets: serializeBuckets() });
+        if (!legacyV1Cleaned && typeof store.deleteKvAsync === "function") {
+            legacyV1Cleaned = true;
+            await store.deleteKvAsync(TTL_NS, "v1").catch(() => {});
+        }
     }).catch(() => {
         // Fail-open: never disturb proxy traffic on kv_store write contention.
     });
@@ -232,14 +276,23 @@ function computeInterval(samples: readonly TtlSample[]): {
         warmGaps.length === 0
             ? null
             : warmGaps.length >= 5
-                ? warmGaps[Math.floor((warmGaps.length - 1) * 0.9)]!
+                ? Math.max(warmGaps[Math.floor((warmGaps.length - 1) * 0.9)]!, warmGaps[warmGaps.length - 2]!)
                 : warmGaps[warmGaps.length - 1]!;
+    const coldAboveLower = lowerBoundMs !== null
+        ? coldGaps.filter((g) => g > lowerBoundMs)
+        : coldGaps;
+    const cleanColdGaps =
+        lowerBoundMs !== null &&
+        coldAboveLower.length >= 2 &&
+        coldAboveLower.length >= Math.ceil(coldGaps.length * 0.5)
+            ? coldAboveLower
+            : coldGaps;
     const upperBoundMs =
-        coldGaps.length === 0
+        cleanColdGaps.length === 0
             ? null
-            : coldGaps.length >= 5
-                ? coldGaps[Math.floor((coldGaps.length - 1) * 0.1)]!
-                : coldGaps[0]!;
+            : cleanColdGaps.length >= 5
+                ? cleanColdGaps[Math.max(1, Math.floor((cleanColdGaps.length - 1) * 0.1))]!
+                : cleanColdGaps[0]!;
 
     if (warmGaps.length >= 3 && coldGaps.length >= 2 && lowerBoundMs !== null && upperBoundMs !== null && lowerBoundMs < upperBoundMs) {
         return {
@@ -286,10 +339,10 @@ export function getEffectiveTtlThresholdMs(upstream?: string, model?: string): n
 /**
  * Conservative empirical threshold after which the upstream prompt cache for
  * `(upstream, modelFamily)` is reliably past its TTL expiry. Requires at least
- * 3 warm hits and 2 clean cold misses above the p90 warm bound (filtering out
- * mid-window random evictions), taking an upper median capped at 60 min (or
- * `warmMaxMs` when larger) times a safety multiplier so hot caches are never
- * broken prematurely. Returns `null` when uncalibrated or noisy.
+ * 3 warm hits and 2 clean cold misses above the observed warm bound (`warmMaxMs`,
+ * filtering out mid-window random evictions), taking an upper median capped at
+ * 60 min (or `warmMaxMs` when larger) times a safety multiplier so hot caches
+ * are never broken prematurely. Returns `null` when uncalibrated or noisy.
  */
 export function getConfirmedColdThresholdMs(
     upstream?: string,
@@ -310,13 +363,9 @@ export function getConfirmedColdThresholdMs(
 
     if (warmGaps.length < 3 || coldGaps.length < 2) return null;
 
-    const warmP90Ms =
-        warmGaps.length >= 5
-            ? warmGaps[Math.floor((warmGaps.length - 1) * 0.9)]!
-            : warmGaps[warmGaps.length - 1]!;
     const warmMaxMs = warmGaps[warmGaps.length - 1]!;
 
-    const coldAboveWarm = coldGaps.filter((g) => g > warmP90Ms);
+    const coldAboveWarm = coldGaps.filter((g) => g > warmMaxMs);
     if (coldAboveWarm.length < 2 || coldAboveWarm.length < Math.ceil(coldGaps.length * 0.5)) {
         return null;
     }
@@ -384,6 +433,10 @@ export async function hydrateTtlCalibration(): Promise<void> {
         }
         enforceBucketCap(buckets);
         hydrated = true;
+        if (!legacyV1Cleaned && typeof store.deleteKvAsync === "function") {
+            legacyV1Cleaned = true;
+            await store.deleteKvAsync(TTL_NS, "v1").catch(() => {});
+        }
     } catch {
         // Fail-open on boot hydration errors.
     }
@@ -401,6 +454,7 @@ export async function flushTtlCalibration(): Promise<void> {
 export function _resetTtlCalibrationForTest(): void {
     buckets.clear();
     hydrated = false;
+    legacyV1Cleaned = false;
     pendingSince = null;
     if (timer) {
         clearTimeout(timer);

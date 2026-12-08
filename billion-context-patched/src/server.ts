@@ -2361,6 +2361,15 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     const floor = b["growthFloor"] ?? 0;
     const interval = b["nudgeGrowthTokens"] ?? 0;
     const pendingT1 = b["pendingT1"] ?? 0;
+    const t1Threshold =
+        typeof b["tier1Threshold"] === "number" && Number.isFinite(b["tier1Threshold"]) && b["tier1Threshold"] > 0
+            ? b["tier1Threshold"]
+            : interval;
+    const pendingT1Cal = b["pendingT1Calibrated"];
+    const pendingT1Text =
+        typeof pendingT1Cal === "number" && Number.isFinite(pendingT1Cal) && pendingT1Cal !== pendingT1
+            ? `${pendingT1}(cal ${pendingT1Cal})`
+            : `${pendingT1}`;
     const ref = b["growthReference"] ?? 0;
     // "INJECT" only when the nudge actually reaches the upstream payload. When
     // armed but suppressed by config/mode, say so explicitly so the log never
@@ -2376,7 +2385,7 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     // the observed top-level tools so the next omnibus rename is greppable here
     // (`surface=off(top-level=[...])`) instead of arriving as a user incident.
     const offTag = surfaceOff ? `, ${surfaceOff}` : "";
-    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1}/${interval}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
+    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1Text}/${t1Threshold}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
 }
 
 // Zero-baseline sessions are judged conservatively ONLY when they arrived

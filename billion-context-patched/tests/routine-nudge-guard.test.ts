@@ -8,7 +8,7 @@ import { applyCompressSettings, mergeCompress, resolveRequestConfig } from "../s
 import { loadOptions, parseCompressSettings, parseRouteEntry, type CompressSettings, type ProviderRoutes } from "../src/config.ts";
 import { emergencyNudgeArmed, emergencyNudgeForConfig } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import type { ProxyOptions } from "../src/server.ts";
+import { diagNudge, type ProxyOptions } from "../src/server.ts";
 import { _resetSessionsForTest, createSession, getSession, type Session } from "../src/session.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
@@ -635,4 +635,103 @@ test("AC-22: prepareGoogle replays 1f3cf632 read_file burst on 512k window with 
         _resetSessionsForTest();
         _resetStoreForTest();
     }
+});
+
+test("diagNudge prints configured tier1Threshold and pendingT1Calibrated when present", () => {
+    const lineCustom = diagNudge(
+        {
+            nudge: {
+                shouldInject: false,
+                reason: "max compressible 163339 < threshold 240000",
+                contextUsage: 0.65,
+                tier: null,
+                breakdown: {
+                    growth: 295_833,
+                    growthFloor: 81_000,
+                    growthReference: 39_395,
+                    nudgeGrowthTokens: 180_000,
+                    tier1Threshold: 240_000,
+                    pendingT1: 163_339,
+                },
+            },
+        },
+        "sess-diag-1",
+        342_787,
+        524_288,
+        "gemini-4-neon-xhigh",
+        false,
+    );
+    assert.ok(lineCustom.includes("interval=180000"), `expected interval=180000, got: ${lineCustom}`);
+    assert.ok(lineCustom.includes("pendingT1=163339/240000"), `expected pendingT1=163339/240000, got: ${lineCustom}`);
+
+    const lineCal = diagNudge(
+        {
+            nudge: {
+                shouldInject: true,
+                reason: "T1 mass ready",
+                contextUsage: 0.62,
+                tier: 1,
+                breakdown: {
+                    growth: 208_373,
+                    growthFloor: 81_000,
+                    growthReference: 118_243,
+                    nudgeGrowthTokens: 180_000,
+                    tier1Threshold: 240_000,
+                    pendingT1: 225_461,
+                    pendingT1Calibrated: 315_645,
+                },
+            },
+        },
+        "sess-diag-2",
+        326_616,
+        524_288,
+        "gemini-4-neon-xhigh",
+        true,
+    );
+    assert.ok(lineCal.includes("pendingT1=225461(cal 315645)/240000"), `expected calibrated pendingT1, got: ${lineCal}`);
+
+    const lineDefault = diagNudge(
+        {
+            nudge: {
+                shouldInject: false,
+                reason: "idle",
+                contextUsage: 0.5,
+                tier: null,
+                breakdown: {
+                    growth: 50_000,
+                    growthFloor: 81_000,
+                    growthReference: 200_000,
+                    nudgeGrowthTokens: 180_000,
+                    pendingT1: 100_000,
+                },
+            },
+        },
+        "sess-diag-3",
+        262_144,
+        524_288,
+        "gemini-4-neon-xhigh",
+        false,
+    );
+    assert.ok(lineDefault.includes("pendingT1=100000/180000"), `expected fallback to interval=180000, got: ${lineDefault}`);
+
+    // End-to-end kernel breakdown populates tier1Threshold when tierNudgeTokens.t1 != nudgeGrowthTokens
+    const core = createCore();
+    const cfg = applyCompressSettings(defaultConfig(524_288), 524_288, {
+        nudgeMinUsage: "62%",
+        nudgeGrowthTokens: 180_000,
+        tierNudgeTokens: { t1: 240_000 },
+    });
+    const state = createInitialState();
+    state.nudge.lastPerMessageNudgeTokens = 40_000;
+    const turn = core.processTurn({
+        state,
+        messages: makeHistory(24, 24_000),
+        tokenCount: 340_000,
+        config: cfg,
+    });
+    assert.equal(turn.nudge?.breakdown.nudgeGrowthTokens, 180_000);
+    assert.equal(turn.nudge?.breakdown.tier1Threshold, 240_000);
+    const rendered = diagNudge(turn, "sess-diag-e2e", 340_000, 524_288, "gemini-4-neon-xhigh", false);
+    assert.ok(rendered.includes("interval=180000"), `expected interval=180000, got: ${rendered}`);
+    assert.ok(rendered.includes("/240000"), `expected /240000 denominator, got: ${rendered}`);
 });

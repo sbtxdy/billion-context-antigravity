@@ -10,7 +10,7 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../marker/status-body.js";
-import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
@@ -818,6 +818,9 @@ export async function* runCompressLoop(
             undefined,
             signal,
             (info) => {
+                if (info.status >= 500 || info.status === 429) {
+                    noteUpstreamErrorForTtl(ctx.session);
+                }
                 const lc = lastCompressSuffix(ctx.session.lastCompress);
                 ctx.log(`[acp-proxy: upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
                 loggerLog("warn", `[acp-loop] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);

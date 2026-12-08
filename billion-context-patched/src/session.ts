@@ -362,6 +362,9 @@ export type Session = {
          *  rolled back, and no nudge rides until a request succeeds (the nudge may
          *  be what drew the rejection). Cleared by settleUsageReport. */
         nudgeHeldAfterReject?: boolean;
+        /** Upstream 5xx/429/transport error occurred since the last settled usage report:
+         *  suppresses false cold TTL calibration if the retry lands on a cold replica. */
+        upstreamErrorSinceLastSettle?: boolean;
         /** Anti-starvation latch for 1-turn non-emergency nudge deferral after a
          *  system-prompt fingerprint jump: set when a turn actually defers, and
          *  cleared only once a subsequent turn arrives with a stable system prompt. */

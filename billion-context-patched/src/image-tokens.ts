@@ -1,3 +1,5 @@
+import { defaultCountTokens } from "acp-kernel";
+
 // #488: images are invisible to the kernel's token model (wire codecs move them
 // out of CoreMessage.text into sidecars), yet they ARE forwarded verbatim — so
 // every fit decision built on the text-only estimate undercounts image-bearing
@@ -244,6 +246,56 @@ export function* googleMediaParts(parts: unknown[]): Generator<Record<string, un
     }
 }
 
+const TEXT_INLINE_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|ecmascript|x-yaml|yaml|toml|csv|sql)\b)/i;
+
+/** Returns true for inline payloads carrying plain/structured text (e.g.
+ *  text/plain, text/markdown; charset=utf-8, application/json) so they are
+ *  billed as text instead of falling back to the 16,384-token image prior. */
+export function isTextInlineMime(mime: string | undefined): boolean {
+    if (typeof mime !== "string") return false;
+    const base = mime.split(";", 1)[0]?.trim();
+    return Boolean(base && TEXT_INLINE_MIME_RE.test(base));
+}
+
+function googleInlineMime(inline: Record<string, unknown>): string | undefined {
+    return typeof inline.mimeType === "string"
+        ? inline.mimeType
+        : typeof inline.mime_type === "string"
+            ? inline.mime_type
+            : undefined;
+}
+
+const MAX_INLINE_TEXT_DECODE_B64_CHARS = 262_144;
+
+/** Estimate tokens for a base64-encoded text payload using UTF-8 decode +
+ *  CJK-aware defaultCountTokens (capped to avoid large decode spikes). */
+export function estimateBase64TextTokens(b64: string): number {
+    if (b64.length === 0) return 0;
+    if (b64.length <= MAX_INLINE_TEXT_DECODE_B64_CHARS) {
+        return defaultCountTokens(Buffer.from(b64, "base64").toString("utf8"));
+    }
+    return Math.ceil(Math.floor((b64.length * 3) / 4) / 4);
+}
+
+/** Sum text tokens of text-MIME Google inlineData/inline_data parts across
+ *  contents[].parts (including nested functionResponse.parts). */
+export function googleInlineTextTokens(body: unknown): number {
+    if (!isObj(body)) return 0;
+    const contents = body.contents;
+    if (!Array.isArray(contents)) return 0;
+    let total = 0;
+    for (const c of contents) {
+        if (!isObj(c) || !Array.isArray(c.parts)) continue;
+        for (const part of googleMediaParts(c.parts)) {
+            const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
+            if (inline && typeof inline.data === "string" && isTextInlineMime(googleInlineMime(inline))) {
+                total += estimateBase64TextTokens(inline.data);
+            }
+        }
+    }
+    return total;
+}
+
 export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "responses" | "google", body: unknown, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
     if (!isObj(body)) return 0;
     let total = 0;
@@ -257,7 +309,12 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
             if (!isObj(c) || !Array.isArray(c.parts)) continue;
             for (const part of googleMediaParts(c.parts)) {
                 const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
-                if (inline && typeof inline.data === "string") { total += base64ImageCost(inline.data, billing, configuredCap); continue; }
+                if (inline && typeof inline.data === "string") {
+                    if (!isTextInlineMime(googleInlineMime(inline))) {
+                        total += base64ImageCost(inline.data, billing, configuredCap);
+                    }
+                    continue;
+                }
                 const file = isObj(part.fileData) ? part.fileData : isObj(part.file_data) ? part.file_data : undefined;
                 const fileUri = file ? (typeof file.fileUri === "string" ? file.fileUri : typeof file.file_uri === "string" ? file.file_uri : undefined) : undefined;
                 if (fileUri !== undefined) { total += costForUrl(fileUri, billing, configuredCap); continue; }
@@ -418,7 +475,12 @@ export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "resp
             if (!isObj(c) || !Array.isArray(c.parts)) continue;
             for (const part of googleMediaParts(c.parts)) {
                 const inline = isObj(part.inlineData) ? part.inlineData : isObj(part.inline_data) ? part.inline_data : undefined;
-                if (inline && typeof inline.data === "string") { n += 1; continue; }
+                if (inline && typeof inline.data === "string") {
+                    if (!isTextInlineMime(googleInlineMime(inline))) {
+                        n += 1;
+                    }
+                    continue;
+                }
                 const file = isObj(part.fileData) ? part.fileData : isObj(part.file_data) ? part.file_data : undefined;
                 const fileUri = file ? (typeof file.fileUri === "string" ? file.fileUri : typeof file.file_uri === "string" ? file.file_uri : undefined) : undefined;
                 if (fileUri !== undefined) { n += 1; continue; }

@@ -35,6 +35,7 @@ import { parseCompressInput } from "../src/compress-tool.js";
 import {
     _resetTtlCalibrationForTest,
     getConfirmedColdThresholdMs,
+    getTtlStatus,
     recordTtlObservation,
 } from "../src/ttl-calibration.js";
 
@@ -2424,6 +2425,76 @@ test("getConfirmedColdThresholdMs enforces minimum samples, isolates model famil
         assert.equal(overnightWarmRaised.warmBoundMs, 75 * min);
         assert.equal(overnightWarmRaised.coldAnchorMs, 75 * min);
         assert.equal(overnightWarmRaised.thresholdMs, Math.round(75 * min * 1.15)); // 86.25m
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("ttl-calibration preserves long-gap warm envelope under active short-gap traffic and rejects mid-window cold noise below warmMaxMs", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-neon-xhigh";
+        const min = 60_000;
+        let ts = 1_700_000_000_000;
+
+        // 2 proven long-gap warm hits (16.6m, 27.3m) + 4 early mid-window cold misses (1m..7.48m)
+        recordTtlObservation({ upstream: origin, model, gapMs: Math.round(16.6 * min), outcome: "warm", ts: ts += 1000 });
+        recordTtlObservation({ upstream: origin, model, gapMs: Math.round(27.3 * min), outcome: "warm", ts: ts += 1000 });
+        for (const g of [1 * min, Math.round(1.25 * min), Math.round(3.53 * min), Math.round(7.48 * min)]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "cold", ts: ts += 1000 });
+        }
+
+        // Flood 60 active short-gap warm turns (0.5m..2m)
+        for (let i = 0; i < 60; i++) {
+            recordTtlObservation({ upstream: origin, model, gapMs: 30_000 + (i % 90) * 1_000, outcome: "warm", ts: ts += 1000 });
+        }
+
+        const st = getTtlStatus(origin, model);
+        assert.equal(st.warmSamples, 32, "warm quota remains bounded at 32");
+        assert.ok(
+            st.lowerBoundSec !== null && st.lowerBoundSec >= Math.round(16.6 * 60),
+            `long-gap warm lower bound must survive short-gap flood, got ${st.lowerBoundSec}s`,
+        );
+        assert.equal(
+            getConfirmedColdThresholdMs(origin, model),
+            null,
+            "mid-window cold misses below proven warmMaxMs (27.3m) must never collapse calibrated threshold to ~9m",
+        );
+
+        // Once >=50% of cold misses genuinely exceed warmMaxMs (5 of 9), calibration unlocks safely
+        for (const g of [35 * min, 38 * min, 40 * min, 42 * min, 45 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "cold", ts: ts += 1000 });
+        }
+        const cal = getConfirmedColdThresholdMs(origin, model);
+        assert.ok(cal, "clean cold misses past warmMaxMs should calibrate safely");
+        assert.equal(cal.warmBoundMs, Math.round(27.3 * min));
+        assert.ok(cal.thresholdMs >= Math.round(38 * min * 1.15), `expected threshold >= 43.7m, got ${cal.thresholdMs}ms`);
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("ttl-calibration drops samples older than 7 days relative to newest bucket observation", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-neon-xhigh";
+        const min = 60_000;
+        const day = 24 * 60 * min;
+        const t0 = 1_700_000_000_000;
+
+        recordTtlObservation({ upstream: origin, model, gapMs: 5 * min, outcome: "cold", ts: t0 });
+        recordTtlObservation({ upstream: origin, model, gapMs: 6 * min, outcome: "cold", ts: t0 + 1000 });
+
+        let ts = t0 + 8 * day;
+        for (const g of [1 * min, 2 * min, 3 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "warm", ts: ts += 1000 });
+        }
+
+        const st = getTtlStatus(origin, model);
+        assert.equal(st.coldSamples, 0, "cold samples >7d older than newest observation must decay out");
+        assert.equal(getConfirmedColdThresholdMs(origin, model), null);
     } finally {
         _resetTtlCalibrationForTest();
     }

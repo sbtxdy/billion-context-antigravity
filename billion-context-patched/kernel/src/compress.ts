@@ -3186,6 +3186,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       pendingT1: t1EffRaw,
       pendingT2: t2PenRaw,
       pendingT3: t3PenRaw,
+      ...(tierThresholds[1] !== nudgeGrowthTokens
+        ? { tier1Threshold: tierThresholds[1] }
+        : {}),
       ...(scale !== 1
         ? { pendingTokenScale: scale, pendingT1Calibrated: t1Eff }
         : {}),

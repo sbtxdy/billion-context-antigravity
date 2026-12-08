@@ -824,6 +824,7 @@ export interface NudgeBreakdown {
    *   - pendingTokenScale: host calibration multiplier applied to pending
    *     tier mass threshold checks (omitted when 1).
    *   - pendingT1Calibrated: calibrated T1 pending tokens when scale != 1.
+   *   - tier1Threshold: configured T1 mass threshold when different from nudgeGrowthTokens (omitted when equal).
    *   - projectedInboundDelta: calibrated post-CCR inbound delta projected
    *     above the prior usage anchor (omitted when 0).
    */

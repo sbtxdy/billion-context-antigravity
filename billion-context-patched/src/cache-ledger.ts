@@ -22,7 +22,7 @@ import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPON
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
-import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
+import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
@@ -497,6 +497,8 @@ export interface SeamSlot {
     order?: number;
     requestId?: string;
     round?: number;
+    /** Epoch ms when this outbound body was forwarded (true send start, for idle-gap TTL math). */
+    sentAt?: number;
     /** Capped head (≤ SEAM_BODY_CAP bytes) — seam forensics + JSON parse side. */
     head: Buffer;
     /** Exact outbound body size in bytes — precise cap/full detection. */
@@ -1010,6 +1012,7 @@ export function noteForwardedBody(
         order: ++captureOrder,
         requestId: "requestId" in transient ? transient.requestId : undefined,
         round: nextRound,
+        sentAt: samePayload && prior?.sentAt !== undefined ? prior.sentAt : Date.now(),
         head: buf.byteLength > SEAM_BODY_CAP ? Buffer.from(buf.subarray(0, SEAM_BODY_CAP)) : buf,
         bytes: buf.byteLength,
         msgs: resolvedMsgs,
@@ -1102,14 +1105,18 @@ export function noteCalibrationPair(session: Session, pair: { estimate: number; 
     if (capture?.session === session) { capture.calibration = pair; return; }
 }
 
-function settleImageLearning(session: Session, billedTotal: number): void {
+function settleImageLearning(session: Session, billedTotal: number, upstream?: string, model?: string): void {
     const capture = captures.getStore();
     const facts = capture?.session === session ? capture.imageFacts : imageFactsLastSent.get(session);
     if (!facts) return;
     if (capture?.session === session) delete capture.imageFacts;
     else imageFactsLastSent.delete(session);
     if (facts.nImages <= 0 || billedTotal <= 0) return;
-    const observed = billedTotal - facts.textSide;
+    const k = currentCalibrationFactor(session.stats, model);
+    const effectiveTextSide = Math.round(
+        applyEstimateCalibration(facts.textSide, k, session.stats.calibratedEstimateOrigin, upstream),
+    );
+    const observed = billedTotal - effectiveTextSide;
     if (observed <= 0) return; // text estimate overshot the bill — no signal
     const per = observed / facts.nImages;
     if (!(per >= 1 && per <= LEARNED_PER_IMAGE_MAX)) return; // out-of-band sample
@@ -1340,7 +1347,9 @@ function detectSeam(session: Session, led: CacheLedger): void {
     // after a long idle is normal TTL expiry; the same miss seconds after the
     // previous request is the abnormal provider-side failure.
     const prevSampleAt = led.lines.length >= 2 ? led.lines[led.lines.length - 2].at : line.at;
-    const ttlExpired = line.at - prevSampleAt > getEffectiveTtlThresholdMs(line.up, line.model);
+    const gapRefAt = cur?.sentAt !== undefined && Number.isFinite(cur.sentAt) ? Math.min(cur.sentAt, line.at) : line.at;
+    const idleGapMs = Math.max(0, gapRefAt - prevSampleAt);
+    const ttlExpired = idleGapMs > getEffectiveTtlThresholdMs(line.up, line.model);
     const bookProvider = (): void => {
         line.prov = ttlExpired ? "ttl" : "side";
         if (ttlExpired) {
@@ -1588,18 +1597,29 @@ function detectSeam(session: Session, led: CacheLedger): void {
     }
 }
 
-function observeTtlOutcome(led: CacheLedger): void {
+export function noteUpstreamErrorForTtl(session: Session): void {
+    (session.transient ??= {}).upstreamErrorSinceLastSettle = true;
+}
+
+function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = false): void {
     if (led.lines.length < 2) return;
     const line = led.lines[led.lines.length - 1]!;
     const prev = led.lines[led.lines.length - 2]!;
     if (line.unk === 1 || line.nb === 1) return;
-    if (line.sw === 1 || line.pw === 1 || line.uw === 1 || line.rs === 1 || line.sdtr === 1 || line.cause !== undefined || line.foldSeq !== null) return;
+    if (
+        line.sw === 1 || line.pw === 1 || line.uw === 1 || line.kw === 1 ||
+        line.sf === 1 || line.pf === 1 || line.ef === 1 ||
+        line.rs === 1 || line.sdtr === 1 || line.abortedNear === 1 ||
+        line.cause !== undefined || line.foldSeq !== null
+    ) return;
     if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep") return;
-    const gapMs = line.at - prev.at;
+    const gapRefAt = sentAt !== undefined && Number.isFinite(sentAt) ? Math.min(sentAt, line.at) : line.at;
+    const gapMs = Math.max(0, gapRefAt - prev.at);
     if (!Number.isFinite(gapMs) || gapMs < 30_000) return;
     if ((line.hitPct ?? 0) >= 75) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
     } else if (
+        !suppressCold &&
         gapMs >= 60_000 &&
         (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
     ) {
@@ -2806,12 +2826,22 @@ export function settleUsageReport(
     // #1843 L1: the usage total is ground truth for what the route's vision
     // encoder actually billed — fold any captured image facts into the learned
     // per-route cost (no-op when the request carried no images or no capture).
-    settleImageLearning(session, s.total);
+    const imageLearningModel =
+        typeof s.model === "string" && s.model !== ""
+            ? s.model
+            : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== ""
+                ? session.metadata.lastModel
+                : undefined;
+    settleImageLearning(session, s.total, s.upstream, imageLearningModel);
     // #1592-family seam forensics: pair this settle with the body that was
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.
     detectSeam(session, led);
-    observeTtlOutcome(led);
+    const hadUpstreamError = session.transient?.upstreamErrorSinceLastSettle === true;
+    if (hadUpstreamError && s.total > 0 && session.transient) {
+        delete session.transient.upstreamErrorSinceLastSettle;
+    }
+    observeTtlOutcome(led, curSlot?.sentAt, hadUpstreamError);
     const pending = pendingCapture(session);
     const settled = session.transient ??= {};
     const seamBody = pending.sentBody;
@@ -2905,6 +2935,8 @@ interface BodyStability {
     append: number;
     /** Mid-history byte change — the shape a real rewrite has. */
     mid: number;
+    /** Subset of mid divergences already explained by recorded fold/switch/prune/client events. */
+    midExplained?: number;
     /** #2982: divergence at/past the shorter body's message-array closing bracket — trailing top-level params or ephemeral tail notes; shared history bytes untouched, though a provider may partition its prompt cache on a trailing field (#3803). */
     tail: number;
     /** Diverged but offset unknown (bodies above BODY_FULL_CAP, digest-only mode). */
@@ -3057,6 +3089,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
     let head = 0;
     let append = 0;
     let mid = 0;
+    let midExplained = 0;
     let tail = 0;
     let unknownOffset = 0;
     for (const l of knownLines) {
@@ -3065,7 +3098,19 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         if (l.be === 1) { equal += 1; continue; }
         if (l.bs === "head") head += 1;
         else if (l.bs === "append") append += 1;
-        else if (l.bs === "mid") mid += 1;
+        else if (l.bs === "mid") {
+            mid += 1;
+            if (
+                l.foldSeq !== null ||
+                l.sw === 1 || l.pw === 1 || l.uw === 1 || l.kw === 1 ||
+                l.sf === 1 || l.pf === 1 || l.ef === 1 || l.rs === 1 ||
+                l.cause !== undefined ||
+                l.prov === "batch-prune" || l.prov === "emergency-truncate" ||
+                l.prov === "orphan-sweep" || l.prov === "rewind" || l.prov === "client"
+            ) {
+                midExplained += 1;
+            }
+        }
         else if (l.bs === "tail") tail += 1;
         else unknownOffset += 1;
     }
@@ -3100,6 +3145,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         head,
         append,
         mid,
+        midExplained,
         tail,
         unknownOffset,
         sizeBuckets,
@@ -3314,7 +3360,17 @@ function formatStability(st: BodyStability): string {
     out.push(`  ${st.paired} pair(s): ${st.equal} byte-identical · ${st.diverged} diverged`);
     out.push(`  divergence class: head <1KiB ${st.head} · tail-append ${st.append} · mid-history ${st.mid} · tail(params/notes) ${st.tail} · offset-unknown(capped) ${st.unknownOffset}`);
     if (st.head > 0) out.push(`  ⚠ ${st.head} head-region divergence(s) — model/tools/sampling/system changed between calls (host-side parameter change, NOT a bili history rewrite)`);
-    if (st.mid > 0) out.push(`  ⚠ ${st.mid} mid-history divergence(s) — real prefix rewrites; inspect the seam events above`);
+    if (st.mid > 0) {
+        const explained = Math.min(st.mid, st.midExplained ?? 0);
+        const unexplained = st.mid - explained;
+        if (unexplained === 0) {
+            out.push(`  ${st.mid} mid-history divergence(s) — all expected from recorded fold/switch/prune events (0 unexplained seams)`);
+        } else if (explained > 0) {
+            out.push(`  ⚠ ${st.mid} mid-history divergence(s) (${explained} expected from fold/switch/prune, ${unexplained} unexplained — inspect the seam events above)`);
+        } else {
+            out.push(`  ⚠ ${st.mid} mid-history divergence(s) — real prefix rewrites; inspect the seam events above`);
+        }
+    }
     if (st.tail > 0) out.push(`  ${st.tail} tail-region divergence(s) — trailing top-level params or ephemeral tail notes at/past the message-array end; shared history bytes untouched, but a provider may re-partition its prompt cache on a trailing field such as reasoning effort — see EFFORT SWITCHES / invalidation above (#3803)`);
     const sb = st.sizeBuckets.filter((b) => b.n >= 3);
     if (sb.length >= 2) out.push("  hit% by input size (median): " + sb.map((b) => `${Math.round(b.lo / 1000)}K=${b.hitMedian}%`).join("  "));

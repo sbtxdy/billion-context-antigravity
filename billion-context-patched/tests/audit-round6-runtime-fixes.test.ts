@@ -744,6 +744,70 @@ test("Fix 5: ttl-calibration preserves cold upper-bound samples under heavy warm
     }
 });
 
+test("observeTtlOutcome uses true send-time idle gap (sentAt - prev.at) so slow streaming turns never record false cold TTL samples", () => {
+    _resetTtlCalibrationForTest();
+    const upstream = "https://daily-cloudcode-pa.googleapis.com";
+    const model = "gemini-4-hydrogen-xhigh";
+    const s = createSession("fix-true-idle-gap-ttl");
+    s.metadata.lastModel = model;
+    const trailingTail = {
+        systemInstruction: { parts: [{ text: makeText("sys-tail-idle", 300) }] },
+        generationConfig: { temperature: 0.2, maxOutputTokens: 8192 },
+    };
+    const body1 = JSON.stringify({
+        ...trailingTail,
+        contents: [{ role: "user", parts: [{ text: makeText("p1-idle", 4000) }] }],
+    });
+    const body2 = JSON.stringify({
+        ...trailingTail,
+        contents: [
+            { role: "user", parts: [{ text: makeText("p1-idle", 4000) }] },
+            { role: "model", parts: [{ text: "ok-1" }] },
+            { role: "user", parts: [{ text: "slow thinking turn" }] },
+        ],
+    });
+    const body3 = JSON.stringify({
+        ...trailingTail,
+        contents: [
+            { role: "user", parts: [{ text: makeText("p1-idle", 4000) }] },
+            { role: "model", parts: [{ text: "ok-1" }] },
+            { role: "user", parts: [{ text: "slow thinking turn" }] },
+            { role: "model", parts: [{ text: "ok-2" }] },
+            { role: "user", parts: [{ text: "after true 7m idle" }] },
+        ],
+    });
+    const realNow = Date.now;
+    let nowMs = 1_700_200_000_000;
+    Date.now = () => nowMs;
+    try {
+        noteForwardedBody(s, body1, 1);
+        settleUsageReport(s, { total: 50_000, reportedCached: 48_000, output: 100, protocol: "google", upstream, model });
+
+        // Sent 140ms after turn 1 settled, then streamed for 11m (>10m default TTL) with >=2050 delta and 0 cached tokens
+        nowMs += 140;
+        noteForwardedBody(s, body2, 3);
+        nowMs += 660_000;
+        settleUsageReport(s, { total: 55_000, reportedCached: 0, output: 200, protocol: "google", upstream, model });
+
+        const led = getCacheLedger(s);
+        assert.equal(led.lines[1]?.prov, "side", "0.14s-idle slow stream miss must classify as side, not ttl");
+        assert.equal(getTtlStatus(upstream, model).coldSamples, 0, "slow stream duration must not register as a cold TTL sample");
+
+        // True 7m idle before sending turn 3 + 15s streaming duration -> records exact 420s gap (not 435s)
+        nowMs += 420_000;
+        noteForwardedBody(s, body3, 5);
+        nowMs += 15_000;
+        settleUsageReport(s, { total: 60_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+
+        const st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 1, "genuine 7m-idle miss must record 1 cold sample");
+        assert.equal(st.upperBoundSec, 420, "recorded cold gap must equal send-time idle gap (420s), excluding 15s stream duration");
+    } finally {
+        Date.now = realNow;
+        _resetTtlCalibrationForTest();
+    }
+});
+
 test("Fix 6: compact marker-integrity anchor satisfies isNudgeEchoText and slim Google nudge; compress-audit logs cleanly without stray ']'", async () => {
     const compactSilent = withMarkerIntegrityNote("Nudge body", true, true);
     const compactNoSilent = withMarkerIntegrityNote("Nudge body", false, true);

@@ -1,8 +1,7 @@
 import type { WireProtocol } from "../util.js";
 import { estimateRawBodyTokens } from "../preflight.js";
-import { imageTokensInParsedBody } from "../image-tokens.js";
+import { googleInlineTextTokens, imageTokensInParsedBody, type ResolvedImageBilling } from "../image-tokens.js";
 import { reserveOutputHeadroom } from "../util.js";
-import { type ResolvedImageBilling } from "../image-tokens.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RETRIEVE_TOOL_NAME } from "acp-kernel";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
@@ -587,6 +586,7 @@ export function sideRequestGuard(
     const maxOut = (field ? readOutputBudget(parsed as Record<string, unknown>, field) : undefined) ?? 0;
     if (reserveHeadroom && limit > 0) limit = reserveOutputHeadroom(limit, maxOut, headroomCap);
     const imageMass = imageReserve ?? imageTokensInParsedBody(protocol, parsed, imageBilling, configuredCap);
-    const estimate = estimateRawBodyTokens(parsed) + imageMass;
+    const inlineTextMass = protocol === "google" ? googleInlineTextTokens(parsed) : 0;
+    const estimate = estimateRawBodyTokens(parsed) + inlineTextMass + imageMass;
     return { blocked: limit > 0 && estimate >= limit * SIDE_REQUEST_GUARD_TOLERANCE, estimate, limit };
 }
