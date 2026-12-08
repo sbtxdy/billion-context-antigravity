@@ -5,6 +5,7 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
+import { applyStickyRemints } from "./instance-reid.js";
 import { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import {
   collectFailedCompressCallIds,
@@ -991,14 +992,15 @@ export function storeCoveredOriginals(
     if (!block.active || !blockIds.includes(block.blockId)) continue;
     for (const id of block.effectiveMessageIds) covered.add(id);
   }
+  const effectiveMessages = applyStickyRemints(messages, state.remintMap);
   let current = store;
   const callArgsById = new Map<string, string>();
-  for (const message of messages) {
+  for (const message of effectiveMessages) {
     if (message.contentType === "tool-call" && message.toolCallId) {
       callArgsById.set(message.toolCallId, stripLeadingTag(message.text ?? ""));
     }
   }
-  for (const message of messages) {
+  for (const message of effectiveMessages) {
     if (!covered.has(message.id)) continue;
     if (message.contentType === "reasoning") continue;
     const text = stripLeadingTag(message.text ?? "");

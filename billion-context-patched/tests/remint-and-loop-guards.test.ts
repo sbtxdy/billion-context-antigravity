@@ -1,0 +1,741 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+    createCore,
+    createInitialState,
+    defaultConfig,
+    resolvePrompts,
+    storeOriginal,
+    type Config,
+    type CoreMessage,
+} from "acp-kernel";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import {
+    buildSessionCacheReport,
+    getCacheLedger,
+    noteForwardedBody,
+    noteInboundMessages,
+    settleUsageReport,
+    withCacheCapture,
+} from "../src/cache-ledger.ts";
+import { applyCompressSettings } from "../src/compress-settings.ts";
+import { loadOptions, type ProxyOptions } from "../src/config.ts";
+import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
+import {
+    MAX_LOOP_ROUNDS,
+    runCompressLoop,
+    type CompressLoopAdapter,
+    type LoopCtx,
+    type ParsedStreamEvent,
+} from "../src/loop/core.ts";
+import { _resetStoreForTest } from "../src/persist.ts";
+import { prepareGoogle } from "../src/server/prepare-google.ts";
+import { _resetSessionsForTest, createSession, detectUnannouncedHistoryRewrite, getSession, reapDestroyedSubstrate } from "../src/session.ts";
+import { COMPRESSION_STATE_FIELDS, mergeState } from "../src/state-hydration.ts";
+import { loadLegacyView, planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+import { ROW_BACKED_KSTATE_FIELDS, splitKstate } from "../src/storage/slim.ts";
+import { UnifiedStore } from "../src/storage/store.ts";
+import { adoptContentStore, contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+
+function emptyStream(): ReadableStream<Uint8Array> {
+    return new ReadableStream({ start(c) { c.close(); } });
+}
+
+function makeFakeLoopAdapter(rounds: ParsedStreamEvent[][]): {
+    adapter: CompressLoopAdapter;
+    builtRequests: Array<{ roundIdx: number; msgs: CoreMessage[] }>;
+} {
+    let parseIdx = 0;
+    const builtRequests: Array<{ roundIdx: number; msgs: CoreMessage[] }> = [];
+    const adapter: CompressLoopAdapter = {
+        buildRequest(coreMessages, _systemPrompt, requestBody) {
+            builtRequests.push({ roundIdx: builtRequests.length + 1, msgs: coreMessages.map((m) => ({ ...m })) });
+            return { ...requestBody, _round: builtRequests.length };
+        },
+        async *parseStream(_upstream, _round) {
+            const events = rounds[parseIdx++] ?? [];
+            for (const ev of events) yield ev;
+        },
+        emitText: (delta) => Buffer.from(`TEXT:${delta}\n`),
+        emitToolCall: (call) => Buffer.from(`TC:${call.name}:${call.callId}\n`),
+        emitMarker: (toolName, result) => Buffer.from(`MARKER:${toolName}:${result}\n`),
+        emitCompletion: () => Buffer.from("DONE\n"),
+        emitError: (msg) => Buffer.from(`ERR:${msg}\n`),
+    };
+    return { adapter, builtRequests };
+}
+
+test("remintMap round-trips via mergeState / UnifiedStore when defined and stays absent when undefined", () => {
+    const clean = mergeState(createInitialState());
+    assert.equal("remintMap" in clean, false, "clean state must omit remintMap key");
+    assert.ok(!ROW_BACKED_KSTATE_FIELDS.includes("remintMap"), "frozen 9-field state_fields list must stay untouched");
+
+    const withRemints = {
+        ...createInitialState(),
+        remintMap: {
+            h_1111111111111111: "h_1111111111111111_1",
+            h_2222222222222222_1: "h_2222222222222222_2",
+        },
+    };
+    const merged = mergeState(withRemints);
+    assert.deepEqual(merged.remintMap, withRemints.remintMap);
+
+    const { column, rows } = splitKstate(COMPRESSION_STATE_FIELDS as readonly string[], merged as unknown as Record<string, unknown>);
+    assert.ok("remintMap" in column, "remintMap belongs in kstate_json column");
+    assert.equal("remintMap" in rows, false);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "remint-rt-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const legacy: LegacySessionLike = {
+            id: "sess-remint-rt",
+            createdAt: 1000,
+            lastSeen: 2000,
+            meta: { protocol: "google" },
+            stats: { requests: 1 },
+            metadata: {},
+            state: merged as never,
+            blockContents: new Map(),
+            lastMessages: [{ id: "m1", role: "user", contentType: "text", text: "hi" }],
+            lastMessagesFolded: true,
+        } as LegacySessionLike;
+        store.ingestSession(planIngest(legacy));
+        const loaded = loadLegacyView(
+            {
+                session: store.getSessionRow("sess-remint-rt")!,
+                messages: store.getMessages("sess-remint-rt"),
+                blocks: store.getBlocks("sess-remint-rt"),
+                deadRefs: store.getDeadRefs("sess-remint-rt"),
+                refs: store.getRefs("sess-remint-rt"),
+            },
+            undefined,
+            store.getStateFields("sess-remint-rt"),
+        );
+        assert.deepEqual(loaded.state.remintMap, withRemints.remintMap);
+    } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("reconcileFoldCoverage repair prunes stale remintMap entries for claimed ids", () => {
+    const originals: CoreMessage[] = Array.from({ length: 10 }, (_, i) => ({
+        id: `a${i}`,
+        role: "user",
+        contentType: "text",
+        text: `stable context words ${i}`,
+    }));
+    const allIds = originals.map((m) => m.id);
+    const s = createSession("fold-repair-remint-prune");
+    s.state.blocks.push({
+        blockId: "b1",
+        runId: "r1",
+        tier: 1,
+        summary: "sum",
+        directMessageIds: allIds,
+        effectiveMessageIds: allIds,
+        directBlockIds: [],
+        compressedTokens: 100,
+        createdAt: 1000,
+        survivedCount: 0,
+        generation: "young",
+        active: true,
+    });
+    s.state.remintMap = { "a4-new": "a4-new_1" };
+
+    reconcileFoldCoverage(s, originals, { mode: "repair", sessionId: s.id, log: () => {} });
+    const churned = originals.map((m, i) => (i === 4 ? { ...m, id: "a4-new", text: "stable context  words 4\r\n" } : m));
+    const outcome = reconcileFoldCoverage(s, churned, { mode: "repair", sessionId: s.id, log: () => {} });
+    assert.equal(outcome.kind, "reanchored");
+    assert.equal(s.state.remintMap, undefined, "claimed id must prune stale remintMap entry and delete empty map");
+});
+
+test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/prune before upstream send", async () => {
+    _resetSessionsForTest();
+    _resetStoreForTest();
+    const limit = 200_000;
+    const compress = {
+        injectTool: true,
+        injectNudge: false,
+        outputHeadroomMaxPct: 0,
+        batchPrune: { enabled: false },
+        ccr: { enabled: false },
+        reconcile: "off" as const,
+    };
+    const kernelConfig = applyCompressSettings(defaultConfig(limit), limit, compress) as Config;
+    const opts = {
+        ...loadOptions({}),
+        upstream: "http://127.0.0.1:19998",
+        compress,
+        modelContextLimit: limit,
+        kernelConfig,
+    } as unknown as ProxyOptions;
+    const reqStub = { headers: {} } as unknown as http.IncomingMessage;
+
+    // Case A: plain trailing user turn covered by an active block
+    {
+        const s = getSession("pg-recover-user");
+        s.stats.requests = 1;
+        s.stats.lastInputTokens = 500;
+        s.stats.lastInputTokensSource = "usage";
+        const body: GoogleRequestBody = {
+            contents: [
+                { role: "user", parts: [{ text: "open" }] },
+                { role: "model", parts: [{ text: "ack" }] },
+                { role: "user", parts: [{ text: "first question" }] },
+                { role: "model", parts: [{ text: "first answer" }] },
+                { role: "user", parts: [{ text: "follow-up swallowed by stale block" }] },
+            ],
+        };
+        const coreMsgs = googleToCore(body).msgs;
+        s.state.lastPassIds = coreMsgs.map((m) => m.id);
+        const covered = [coreMsgs[2]!.id, coreMsgs[4]!.id];
+        s.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            summary: "[Compressed conversation section]\nEarlier summary",
+            directMessageIds: covered,
+            effectiveMessageIds: covered,
+            directBlockIds: [],
+            compressedTokens: 50,
+            createdAt: 1000,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        const logs: string[] = [];
+        const prep = await prepareGoogle(
+            body,
+            opts,
+            createCore(),
+            kernelConfig,
+            resolvePrompts(),
+            { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as never,
+            (lvl, msg) => logs.push(`${lvl}:${msg}`),
+            s,
+            false,
+            limit,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "http://127.0.0.1:19998",
+            reqStub,
+        );
+        const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        assert.equal(outContents[outContents.length - 1]?.role, "user", "trailing user turn must be restored");
+        assert.ok(
+            JSON.stringify(outContents[outContents.length - 1]).includes("follow-up swallowed by stale block"),
+            "restored trailing user turn carries original text",
+        );
+        assert.ok(logs.some((l) => l.includes("recovered trailing user turn dropped by fold/prune")), "must log warning");
+    }
+
+    // Case B: partial swallow of trailing model([thought, text, fc1, fc2]) + user([fr1, fr2])
+    {
+        const s = getSession("pg-recover-partial-tool");
+        s.stats.requests = 1;
+        s.stats.lastInputTokens = 500;
+        s.stats.lastInputTokensSource = "usage";
+        const body: GoogleRequestBody = {
+            contents: [
+                { role: "user", parts: [{ text: "open" }] },
+                { role: "model", parts: [{ text: "ack" }] },
+                { role: "user", parts: [{ text: "earlier topic" }] },
+                { role: "model", parts: [{ text: "earlier answer" }] },
+                { role: "user", parts: [{ text: "inspect files" }] },
+                {
+                    role: "model",
+                    parts: [
+                        { thought: true, thoughtSignature: "sig_keep", text: "planning" },
+                        { text: "reading files" },
+                        { functionCall: { id: "c1", name: "read_file", args: { Path: "a.ts" } } },
+                        { functionCall: { id: "c2", name: "read_file", args: { Path: "b.ts" } } },
+                    ],
+                },
+                {
+                    role: "user",
+                    parts: [
+                        { functionResponse: { id: "c1", name: "read_file", response: { output: "a" } } },
+                        { functionResponse: { id: "c2", name: "read_file", response: { output: "b" } } },
+                    ],
+                },
+            ],
+        };
+        const coreMsgs = googleToCore(body).msgs;
+        s.state.lastPassIds = coreMsgs.map((m) => m.id);
+        // Anchor b1 at "earlier topic" and cover u2("inspect files") + fc2 + both tool-results
+        const covered = [coreMsgs[2]!.id, coreMsgs[4]!.id, ...coreMsgs.slice(-3).map((m) => m.id)];
+        s.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            summary: "[Compressed conversation section]\nEarlier summary",
+            directMessageIds: covered,
+            effectiveMessageIds: covered,
+            directBlockIds: [],
+            compressedTokens: 50,
+            createdAt: 1000,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        const logs: string[] = [];
+        const prep = await prepareGoogle(
+            body,
+            opts,
+            createCore(),
+            kernelConfig,
+            resolvePrompts(),
+            { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as never,
+            (lvl, msg) => logs.push(`${lvl}:${msg}`),
+            s,
+            false,
+            limit,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "http://127.0.0.1:19998",
+            reqStub,
+        );
+        const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        assert.equal(outContents[outContents.length - 1]?.role, "user");
+        assert.equal(outContents[outContents.length - 2]?.role, "model");
+        const lastFrIds = outContents[outContents.length - 1]!.parts.map((p) => p.functionResponse?.id).filter(Boolean);
+        const prevFcIds = outContents[outContents.length - 2]!.parts.map((p) => p.functionCall?.id).filter(Boolean);
+        assert.deepEqual(lastFrIds, ["c1", "c2"]);
+        assert.deepEqual(prevFcIds, ["c1", "c2"], "partial swallow must restore full paired functionCall order + signature");
+        assert.ok(outContents[outContents.length - 2]!.parts.some((p) => p.thoughtSignature === "sig_keep"));
+        assert.ok(logs.some((l) => l.includes("recovered trailing tool-result turn dropped by fold/prune")));
+    }
+
+    // Case C: full swallow of trailing model([fc1, fc2]) + user([fr1, fr2]), leaving earlier model turn at end
+    {
+        const s = getSession("pg-recover-full-tool");
+        s.stats.requests = 1;
+        s.stats.lastInputTokens = 500;
+        s.stats.lastInputTokensSource = "usage";
+        const body: GoogleRequestBody = {
+            contents: [
+                { role: "user", parts: [{ text: "start" }] },
+                { role: "model", parts: [{ text: "ack" }] },
+                { role: "user", parts: [{ text: "earlier topic" }] },
+                { role: "model", parts: [{ text: "earlier model turn" }] },
+                { role: "user", parts: [{ text: "do read" }] },
+                {
+                    role: "model",
+                    parts: [
+                        { functionCall: { id: "c1", name: "read_file", args: { Path: "a.ts" } } },
+                        { functionCall: { id: "c2", name: "read_file", args: { Path: "b.ts" } } },
+                    ],
+                },
+                {
+                    role: "user",
+                    parts: [
+                        { functionResponse: { id: "c1", name: "read_file", response: { output: "a" } } },
+                        { functionResponse: { id: "c2", name: "read_file", response: { output: "b" } } },
+                    ],
+                },
+            ],
+        };
+        const coreMsgs = googleToCore(body).msgs;
+        s.state.lastPassIds = coreMsgs.map((m) => m.id);
+        // Anchor b1 at "earlier topic" and cover user("do read"), model([fc1, fc2]), user([fr1, fr2]) — leaving earlier model turn at tail
+        const covered = [coreMsgs[2]!.id, ...coreMsgs.slice(4).map((m) => m.id)];
+        s.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            summary: "[Compressed conversation section]\nEarlier summary",
+            directMessageIds: covered,
+            effectiveMessageIds: covered,
+            directBlockIds: [],
+            compressedTokens: 50,
+            createdAt: 1000,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        const prep = await prepareGoogle(
+            body,
+            opts,
+            createCore(),
+            kernelConfig,
+            resolvePrompts(),
+            { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as never,
+            () => {},
+            s,
+            false,
+            limit,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "http://127.0.0.1:19998",
+            reqStub,
+        );
+        const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        assert.equal(outContents[outContents.length - 1]?.role, "user");
+        assert.equal(outContents[outContents.length - 2]?.role, "model");
+        for (let i = 1; i < outContents.length; i++) {
+            assert.notEqual(
+                `${outContents[i - 1]!.role}:${outContents[i]!.role}`,
+                "model:model",
+                "must never emit consecutive model turns",
+            );
+        }
+        const prevFcIds = outContents[outContents.length - 2]!.parts.map((p) => p.functionCall?.id).filter(Boolean);
+        assert.deepEqual(prevFcIds, ["c1", "c2"]);
+    }
+});
+
+test("cache-ledger suppresses false mid-history seam when ephemeral loop end merges follow-up into preLoopMsgs - 1 (51->33, 47->29)", async () => {
+    for (const [preLen, loopPairs] of [
+        [33, 9], // 33 + 18 = 51 -> 33 at index 32
+        [29, 9], // 29 + 18 = 47 -> 29 at index 28
+    ] as const) {
+        const s = createSession(`seam-loop-merge-${preLen}`);
+        const r1Msgs = Array.from({ length: preLen }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `prefix-${i}` }],
+        }));
+        const loopTail = Array.from({ length: loopPairs }, (_, k) => [
+            { role: "model", parts: [{ functionCall: { id: `lp_${k}`, name: "acp_retrieve", args: { ref: `m0000${k + 1}` } } }] },
+            { role: "user", parts: [{ functionResponse: { id: `lp_${k}`, name: "acp_retrieve", response: { output: "ok" } } }] },
+        ]).flat();
+        const r10Msgs = [...r1Msgs, ...loopTail];
+        const nextTurnMsgs = [
+            ...r1Msgs.slice(0, preLen - 1),
+            { role: "user", parts: [{ text: `prefix-${preLen - 1}` }, { text: "continue after loop limit" }] },
+        ];
+        const inboundR1 = r1Msgs.map((m, i): CoreMessage => ({
+            id: `in_${i}`,
+            role: m.role === "model" ? "assistant" : "user",
+            contentType: "text",
+            text: `prefix-${i}`,
+        }));
+        const inboundNext = [
+            ...inboundR1,
+            { id: "in_ephem_marker", role: "assistant", contentType: "text", text: "[marker]" },
+            { id: "in_followup", role: "user", contentType: "text", text: "continue after loop limit" },
+        ] as CoreMessage[];
+
+        await withCacheCapture(s, async () => {
+            const p1 = { contents: r1Msgs };
+            noteForwardedBody(s, JSON.stringify(p1), r1Msgs.length, undefined, undefined, p1);
+            noteInboundMessages(s, inboundR1);
+            settleUsageReport(s, { total: 250_000, reportedCached: 240_000, output: 20, protocol: "google", upstream: "http://u" });
+
+            const p10 = { contents: r10Msgs };
+            noteForwardedBody(s, JSON.stringify(p10), r10Msgs.length, undefined, undefined, p10);
+            settleUsageReport(s, { total: 330_000, reportedCached: 315_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        assert.equal(s.transient?.settledBody?.endedWithLoopFrames, true);
+        assert.equal(s.transient?.settledBody?.preLoopMsgs, preLen);
+
+        await withCacheCapture(s, async () => {
+            const pNext = { contents: nextTurnMsgs };
+            noteForwardedBody(s, JSON.stringify(pNext), nextTurnMsgs.length, undefined, undefined, pNext);
+            noteInboundMessages(s, inboundNext);
+            settleUsageReport(s, { total: 250_500, reportedCached: 15_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        const rep = buildSessionCacheReport(s);
+        assert.equal(rep.seam.suspects, 0, `${r10Msgs.length}->${preLen} trailing-user merge at ${preLen - 1} must not trigger seamSuspects`);
+    }
+
+    // Negative control: divergence at preLoopMsgs - 1 when curMsgs !== preLoopMsgs (e.g. 51->35) MUST still trip seamSuspects
+    const sNeg = createSession("seam-loop-merge-neg");
+    const preLen = 33;
+    const r1Msgs = Array.from({ length: preLen }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "model",
+        parts: [{ text: `prefix-${i}` }],
+    }));
+    const r10Msgs = [
+        ...r1Msgs,
+        { role: "model", parts: [{ functionCall: { id: "lp_0", name: "acp_retrieve", args: { ref: "m00001" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "lp_0", name: "acp_retrieve", response: { output: "ok" } } }] },
+    ];
+    const mutated35 = [
+        ...r1Msgs.slice(0, preLen - 1),
+        { role: "user", parts: [{ text: "PROXY-CORRUPTED-AT-32" }] },
+        { role: "model", parts: [{ text: "extra model" }] },
+        { role: "user", parts: [{ text: "extra user" }] },
+    ];
+    const inboundR1 = r1Msgs.map((m, i): CoreMessage => ({
+        id: `in_${i}`,
+        role: m.role === "model" ? "assistant" : "user",
+        contentType: "text",
+        text: `prefix-${i}`,
+    }));
+    const inbound35 = [
+        ...inboundR1,
+        { id: "in_a", role: "assistant", contentType: "text", text: "extra model" },
+        { id: "in_u", role: "user", contentType: "text", text: "extra user" },
+    ] as CoreMessage[];
+
+    await withCacheCapture(sNeg, async () => {
+        const p1 = { contents: r1Msgs };
+        noteForwardedBody(sNeg, JSON.stringify(p1), r1Msgs.length, undefined, undefined, p1);
+        noteInboundMessages(sNeg, inboundR1);
+        settleUsageReport(sNeg, { total: 250_000, reportedCached: 240_000, output: 20, protocol: "google", upstream: "http://u" });
+
+        const p10 = { contents: r10Msgs };
+        noteForwardedBody(sNeg, JSON.stringify(p10), r10Msgs.length, undefined, undefined, p10);
+        settleUsageReport(sNeg, { total: 260_000, reportedCached: 250_000, output: 20, protocol: "google", upstream: "http://u" });
+    });
+    await withCacheCapture(sNeg, async () => {
+        const p35 = { contents: mutated35 };
+        noteForwardedBody(sNeg, JSON.stringify(p35), mutated35.length, undefined, undefined, p35);
+        noteInboundMessages(sNeg, inbound35);
+        settleUsageReport(sNeg, { total: 260_500, reportedCached: 15_000, output: 20, protocol: "google", upstream: "http://u" });
+    });
+    const repNeg = buildSessionCacheReport(sNeg);
+    assert.equal(repNeg.seam.suspects, 1, "curMsgs !== preLoopMsgs diverging at preLoopMsgs - 1 must still flag seamSuspects");
+    assert.equal(getCacheLedger(sNeg).seamEvents?.[0]?.msgIndex, preLen - 1);
+});
+
+test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap (10), and penultimate BUDGET WARNING", async () => {
+    const core = createCore();
+    const limit = 500_000; // keep context well below 90% (~65%) so new guards (not pressure gate) trigger
+    const cfg = defaultConfig(limit);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+
+    try {
+        // Part A: exported-ref short-circuit + per-ref limit (3) on small ref
+        {
+            const s = createSession("loop-export-and-per-ref");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 100 });
+            let cs = contentStoreOf(s);
+            const bigText = Array.from({ length: 80 }, (_, i) => `big-line-${i + 1}: ${"x".repeat(40)}`).join("\n");
+            cs = storeOriginal(cs, {
+                ref: "m00001",
+                rawId: "raw_m00001",
+                text: bigText,
+                tokens: 1_200,
+                toolName: "run_command",
+                kind: "command",
+                head: "big head",
+            });
+            const smallText = Array.from({ length: 12 }, (_, i) => `small-line-${i + 1}: item`).join("\n");
+            cs = storeOriginal(cs, {
+                ref: "m00002",
+                rawId: "raw_m00002",
+                text: smallText,
+                tokens: 50,
+                toolName: "read_file",
+                kind: "file read",
+                head: "small head",
+            });
+            adoptContentStore(s, cs);
+
+            const rounds: ParsedStreamEvent[][] = [
+                // Round 1: m00001 triggers export (>= 100 tok); m00002 slice 1
+                [
+                    { kind: "usage", inputTokens: 320_000, cachedTokens: 300_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "e1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
+                    { kind: "tool_call", callId: "s1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 1, lineEnd: 2 }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                // Round 2: m00001 slice skipped because exported in Round 1; m00002 slice 2
+                [
+                    { kind: "usage", inputTokens: 322_000, cachedTokens: 320_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "e2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001", lineStart: 1, lineEnd: 5 }) },
+                    { kind: "tool_call", callId: "s2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 3, lineEnd: 4 }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                // Round 3: m00002 slice 3 (hits per-ref limit = 3)
+                [
+                    { kind: "usage", inputTokens: 323_000, cachedTokens: 322_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "s3", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 5, lineEnd: 6 }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                // Round 4: m00002 slice 4 -> must be PAUSED by per-ref cap
+                [
+                    { kind: "usage", inputTokens: 324_000, cachedTokens: 323_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "s4", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 7, lineEnd: 8 }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                // Round 5: stop
+                [
+                    { kind: "usage", inputTokens: 325_000, cachedTokens: 324_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const ctx: LoopCtx = {
+                core,
+                config: cfg,
+                messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                session: s,
+                log: (m) => logs.push(m),
+                protocol: "google",
+            };
+            for await (const _chunk of runCompressLoop(
+                emptyStream(),
+                ctx,
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                // drain
+            }
+            const r3Msgs = builtRequests[1]!.msgs;
+            const e2Res = r3Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "e2");
+            assert.ok(e2Res && (e2Res.text ?? "").includes("acp_retrieve skipped: #m00001 was already exported in full"), "exported ref must skip re-retrieval in same turn");
+            const r5Msgs = builtRequests[3]!.msgs;
+            const s4Res = r5Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "s4");
+            assert.ok(s4Res && (s4Res.text ?? "").includes("acp_retrieve PAUSED for #m00002: already retrieved 3× in this turn"), "4th distinct slice must be paused by per-ref cap");
+            assert.ok(logs.some((l) => l.includes("skipped acp_retrieve for #m00001")));
+            assert.ok(logs.some((l) => l.includes("paused acp_retrieve for #m00002")));
+        }
+
+        // Part B: per-turn total cap (10) + penultimate round (MAX_LOOP_ROUNDS - 1) BUDGET WARNING
+        {
+            const s = createSession("loop-total-cap-and-budget-warn");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 500 });
+            let cs = contentStoreOf(s);
+            for (let i = 1; i <= 11; i++) {
+                const ref = `m${String(i).padStart(5, "0")}`;
+                cs = storeOriginal(cs, {
+                    ref,
+                    rawId: `raw_${ref}`,
+                    text: `small-${i}\nline2`,
+                    tokens: 20,
+                    toolName: "read_file",
+                    kind: "file read",
+                    head: `head ${i}`,
+                });
+            }
+            adoptContentStore(s, cs);
+
+            // Round 1 executes 2 hits; Rounds 2..9 execute 1 hit each => 10 hits total by end of Round 9.
+            // Round 9 is MAX_LOOP_ROUNDS - 1, so it gets BUDGET WARNING; Round 10 calls 11th ref => PAUSED by IN_TURN_MAX_RETRIEVE_HITS (10).
+            const rounds: ParsedStreamEvent[][] = [
+                [
+                    { kind: "usage", inputTokens: 320_000, cachedTokens: 300_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "k1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
+                    { kind: "tool_call", callId: "k2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+            ];
+            for (let r = 2; r <= MAX_LOOP_ROUNDS - 1; r++) {
+                const ref = `m${String(r + 1).padStart(5, "0")}`;
+                rounds.push([
+                    { kind: "usage", inputTokens: 320_000 + r * 100, cachedTokens: 319_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: `k${r + 1}`, name: "acp_retrieve", arguments: JSON.stringify({ ref }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ]);
+            }
+            rounds.push([
+                { kind: "usage", inputTokens: 325_000, cachedTokens: 324_000, outputTokens: 20 },
+                { kind: "tool_call", callId: "k11", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00011" }) },
+                { kind: "done", finishReason: "tool_calls" },
+            ]);
+
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const outChunks: string[] = [];
+            const ctx: LoopCtx = {
+                core,
+                config: cfg,
+                messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                session: s,
+                log: (m) => logs.push(m),
+                protocol: "google",
+            };
+            for await (const chunk of runCompressLoop(
+                emptyStream(),
+                ctx,
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                outChunks.push(chunk.toString("utf8"));
+            }
+            const r10Built = builtRequests[MAX_LOOP_ROUNDS - 2]!.msgs;
+            const r9Res = r10Built.find((m) => m.contentType === "tool-result" && m.toolCallId === "k10");
+            assert.ok(
+                r9Res && (r9Res.text ?? "").includes(`acp_retrieve BUDGET WARNING: round ${MAX_LOOP_ROUNDS - 1}/${MAX_LOOP_ROUNDS}`),
+                "penultimate round must append BUDGET WARNING to retrieve tool result",
+            );
+            assert.ok(
+                logs.some((l) => l.includes("paused acp_retrieve (in-turn retrieve hit limit 10)")),
+                "11th retrieve hit must pause under IN_TURN_MAX_RETRIEVE_HITS (10)",
+            );
+            assert.ok(
+                outChunks.join("").includes("acp_retrieve PAUSED: reached 10 in-turn retrieval(s)"),
+                "round 10 marker must show total-hit pause",
+            );
+        }
+    } finally {
+        globalThis.fetch = origFetch;
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("reapDestroyedSubstrate and detectUnannouncedHistoryRewrite preserve remintMap-mapped live refs", () => {
+    const HASH = "h_1234567890abcdef";
+    const s = createSession("reap-preserves-remint");
+    s.state.blocks.push({
+        blockId: "b1",
+        runId: "r1",
+        tier: 1,
+        summary: "dead seed",
+        directMessageIds: ["h_gone_1"],
+        effectiveMessageIds: ["h_gone_1"],
+        directBlockIds: [],
+        compressedTokens: 50,
+        createdAt: 1000,
+        survivedCount: 0,
+        generation: "young",
+        active: true,
+    });
+    s.state.remintMap = {
+        [HASH]: `${HASH}_1`,
+        [`${HASH}_1`]: `${HASH}_2`,
+    };
+    s.state.messageRefs.byRaw = {
+        "h_gone_1": "m00001",
+        [HASH]: "m00002",
+        [`${HASH}_1`]: "m00003",
+        [`${HASH}_2`]: "m00004",
+        "h_other": "m00005",
+    };
+    s.state.messageRefs.byRef = {
+        "m00001": "h_gone_1",
+        "m00002": HASH,
+        "m00003": `${HASH}_1`,
+        "m00004": `${HASH}_2`,
+        "m00005": "h_other",
+    };
+
+    const reaped = reapDestroyedSubstrate(
+        s,
+        new Set(["b1"]),
+        new Set([HASH, `${HASH}_1`, "h_other"]),
+        () => {},
+    );
+    assert.deepEqual(reaped, ["b1"]);
+    assert.equal(s.state.messageRefs.byRaw[`${HASH}_1`], "m00003", "reminted live id must not be pruned");
+    assert.equal(s.state.messageRefs.byRaw[`${HASH}_2`], "m00004", "chained reminted live id must not be pruned");
+    assert.equal(s.state.messageRefs.byRaw["h_gone_1"], undefined, "genuinely missing ref must still prune");
+    assert.deepEqual(s.state.deadRefs, ["m00001"], "only genuinely absent ref becomes dead");
+
+    // Verify detectUnannouncedHistoryRewrite recognizes pre-remint incoming IDs via remintMap.
+    const knownBefore = new Set<string>(Array.from({ length: 18 }, (_, i) => `h_plain_${i}`));
+    knownBefore.add(`${HASH}_1`);
+    knownBefore.add(`${HASH}_2`);
+    const incoming = [...Array.from({ length: 18 }, (_, i) => `h_plain_${i}`), HASH, `${HASH}_1`];
+    const rewrite = detectUnannouncedHistoryRewrite(s, knownBefore, incoming);
+    assert.equal(rewrite.knownIncoming, 20, "remintMap-mapped incoming ids count as known");
+    assert.equal(rewrite.detected, false);
+});

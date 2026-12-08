@@ -131,7 +131,7 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
 import { FORMS as THINKING_MERGE_FORMS } from "../kernel/src/wire/demoted-thinking.js";
@@ -2645,8 +2645,17 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // "already seen live", so remint leaves them and prune strips them as
         // covered. From this pass on the kernel maintains lastPassIds itself.
         const prior = new Set(session.state?.lastPassIds ?? []);
+        const remintMap = session.state?.remintMap;
         for (const targets of plan.claims.values()) {
-            for (const newId of targets) prior.add(newId);
+            for (const newId of targets) {
+                prior.add(newId);
+                if (remintMap !== undefined) {
+                    delete remintMap[baseIdOf(newId)];
+                }
+            }
+        }
+        if (remintMap !== undefined && Object.keys(remintMap).length === 0) {
+            delete session.state.remintMap;
         }
         (session.state as { lastPassIds?: string[] }).lastPassIds = [...prior];
     }

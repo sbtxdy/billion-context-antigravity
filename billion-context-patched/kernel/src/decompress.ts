@@ -1,4 +1,5 @@
 import { resolveBlockSpan } from "./block-map.js";
+import { applyStickyRemints } from "./instance-reid.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { clampPrefix } from "./truncate.js";
 import type {
@@ -180,10 +181,11 @@ export function collectBlockContent(
   options: CollectContentOptions = {},
 ): CollectedContentResult {
   const full = options.full ?? false;
+  const effectiveMessages = applyStickyRemints(messages, state.remintMap);
   const targetIds = new Set(block.effectiveMessageIds);
 
   if (full) {
-    const msgs = messages.filter((m) => targetIds.has(m.id));
+    const msgs = effectiveMessages.filter((m) => targetIds.has(m.id));
     if (msgs.length === 0) return { text: "", count: 0 };
     return { text: msgs.map(formatMessage).join("\n\n"), count: msgs.length };
   }
@@ -210,7 +212,7 @@ export function collectBlockContent(
   }
 
   let directCount = 0;
-  for (const m of messages) {
+  for (const m of effectiveMessages) {
     if (targetIds.has(m.id) && !nestedCovered.has(m.id)) {
       parts.push(formatMessage(m));
       directCount++;

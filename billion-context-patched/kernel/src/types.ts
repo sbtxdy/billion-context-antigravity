@@ -464,6 +464,13 @@ export interface CompressionState {
    * 0.0.95 semantics (renumber nothing), self-heals once written. Written
    * every processTurn. */
   lastPassIds?: string[];
+  /** Persistent remint bindings (rawBaseId -> remintedBaseId) for live
+   *  messages re-minted off a folded copy (#1476). Carrying this map across
+   *  turns keeps a reminted live message on its minted id/ref on Turn T+1+
+   *  even after raw inbound ids land in lastPassIds, instead of letting
+   *  active blocks swallow the live tail on the very next pass. Omitted when
+   *  empty so clean states stay key-free. */
+  remintMap?: Record<string, string>;
   nextBlockId: number;
   nextRunId: number;
 }

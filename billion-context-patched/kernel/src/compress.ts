@@ -1,5 +1,5 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
-import { remintCoveredLiveIds } from "./instance-reid.js";
+import { applyStickyRemints, reconcileCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
@@ -427,6 +427,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
     input: ApplyCompressionInput,
   ): ApplyCompressionResult {
     const state: CompressionState = cloneState(input.state);
+    const effectiveMessages = applyStickyRemints(
+      input.messages,
+      state.remintMap,
+    );
     // #816 family: a model-authored summary can carry an unpaired surrogate
     // half — e.g. the model copies a literal \uXXXX escape out of tool output
     // into the tool-call argument, and JSON.parse of that argument yields a
@@ -455,7 +459,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const protectedMessageIds =
       input.protectedMessageIds ??
       computeProtectedRefs(
-        input.messages,
+        effectiveMessages,
         input.state,
         input.config,
         countTokens,
@@ -483,7 +487,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         const resolved = resolveBoundaries({
           startRef: spec.startRef,
           endRef: spec.endRef,
-          messages: input.messages,
+          messages: effectiveMessages,
           state,
         });
         classifications.set(spec, { status: "ok", resolved });
@@ -522,7 +526,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // retry (the self-amplifying failure loop). Tombstone-with-clear: refs
     // are never removed from byRef (Kernel Contract), and a tombstone lifts
     // once its message reappears in the view.
-    const visibleIdsForDead = new Set(input.messages.map((m) => m.id));
+    const visibleIdsForDead = new Set(effectiveMessages.map((m) => m.id));
     let deadRefs: string[] = (state.deadRefs ?? []).filter((ref) => {
       const rawId = state.messageRefs.byRef[ref];
       return !(rawId !== undefined && visibleIdsForDead.has(rawId));
@@ -531,7 +535,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     for (const spec of input.ranges) {
       const resolution = classifications.get(spec);
       if (resolution === undefined || resolution.status !== "consumed") continue;
-      const dangling = danglingMessageRefs(state, input.messages, spec);
+      const dangling = danglingMessageRefs(state, effectiveMessages, spec);
       if (dangling.length === 0) continue;
       danglingBySpec.set(spec, dangling);
       for (const ref of dangling) {
@@ -631,7 +635,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         }
         countedRanges++;
         for (const id of resolution.resolved.messageIds) {
-          const msg = input.messages.find((m) => m.id === id);
+          const msg = effectiveMessages.find((m) => m.id === id);
           totalRangeChars += msg?.text?.length ?? 0;
         }
       }
@@ -970,7 +974,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       try {
         const outcome = applySingleRange({
           spec: effectiveSpec,
-          messages: input.messages,
+          messages: effectiveMessages,
           state,
           runId: runIdOf(),
           config: input.config,
@@ -1204,6 +1208,14 @@ export function createCore(ports: Ports = {}): CompressionCore {
     let deadRefs = result.state.deadRefs;
     if (deadRefs && deadRefs.length > 0) {
       const inboundSet = new Set(inboundIds);
+      if (result.state.remintMap !== undefined) {
+        for (const m of applyStickyRemints(
+          input.messages,
+          result.state.remintMap,
+        )) {
+          inboundSet.add(m.id);
+        }
+      }
       const kept = deadRefs.filter((ref) => {
         const rawId = result.state.messageRefs.byRef[ref];
         return !(rawId !== undefined && inboundSet.has(rawId));
@@ -1437,7 +1449,27 @@ export function createCore(ports: Ports = {}): CompressionCore {
 const reconcileLiveIdsNode: PipelineNode = {
   name: "reconcile-live-ids",
   run(io) {
-    return { ...io, messages: remintCoveredLiveIds(io.messages, io.state) };
+    const res = reconcileCoveredLiveIds(io.messages, io.state);
+    const effects =
+      res.remintMap !== undefined && io.effects.applyView !== undefined
+        ? {
+            ...io.effects,
+            applyView: applyStickyRemints(io.effects.applyView, res.remintMap),
+          }
+        : io.effects;
+    if (res.remintMap !== undefined) {
+      return {
+        ...io,
+        messages: res.messages,
+        effects,
+        state: { ...io.state, remintMap: res.remintMap },
+      };
+    }
+    if (io.state.remintMap !== undefined) {
+      const { remintMap: _drop, ...rest } = io.state;
+      return { ...io, messages: res.messages, effects, state: rest };
+    }
+    return { ...io, messages: res.messages, effects };
   },
 };
 
@@ -3277,6 +3309,9 @@ function cloneState(state: CompressionState): CompressionState {
     pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
     deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
     lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
+    ...(state.remintMap !== undefined
+      ? { remintMap: { ...state.remintMap } }
+      : {}),
     // #4797: the one-time ledger-alignment gate must survive the fold clone
     // too — same contract as the sync clone (kernel/src/sync.ts); dropping it
     // re-arms the restamp on every applyCompression.

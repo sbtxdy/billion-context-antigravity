@@ -1,4 +1,4 @@
-import { createInitialState, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { baseIdOf, createInitialState, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -2138,22 +2138,40 @@ function mergeDeadRefs(
     return [...merged].sort((a, b) => Number(a.replace(/^m/, "")) - Number(b.replace(/^m/, "")));
 }
 
+function remintedRawId(rawId: string, remintMap: Record<string, string> | undefined): string | undefined {
+    if (!remintMap) return undefined;
+    const base = baseIdOf(rawId);
+    const sticky = remintMap[base];
+    if (!sticky || sticky === base) return undefined;
+    const hash = rawId.indexOf("#");
+    const tail = hash > 0 ? rawId.slice(hash) : "";
+    return `${sticky}${tail}`;
+}
+
 function pruneRefsToLiveIds(
     session: Session,
     liveRawIds: Set<string>,
     byRaw: Record<string, string>,
     byRef: Record<string, string>,
 ): void {
+    const remintMap = session.state.remintMap;
+    const effectiveLiveIds = new Set(liveRawIds);
+    if (remintMap !== undefined && Object.keys(remintMap).length > 0) {
+        for (const rawId of liveRawIds) {
+            const reminted = remintedRawId(rawId, remintMap);
+            if (reminted !== undefined) effectiveLiveIds.add(reminted);
+        }
+    }
     const highestBefore = highestUsedIndex(session.state.messageRefs);
     const prunedByRaw: Record<string, string> = {};
     for (const [rawId, ref] of Object.entries(byRaw)) {
-        if (liveRawIds.has(rawId)) prunedByRaw[rawId] = ref;
+        if (effectiveLiveIds.has(rawId)) prunedByRaw[rawId] = ref;
     }
     if (highestBefore > highestUsedIndex({ byRaw: prunedByRaw, byRef: {} })) prunedByRaw[REF_FLOOR_RAW_ID] = indexToRef(highestBefore);
     const prunedByRef: Record<string, string> = {};
     const droppedRefs: string[] = [];
     for (const [ref, rawId] of Object.entries(byRef)) {
-        if (liveRawIds.has(rawId)) prunedByRef[ref] = rawId;
+        if (effectiveLiveIds.has(rawId)) prunedByRef[ref] = rawId;
         else droppedRefs.push(ref);
     }
     session.state.messageRefs.byRaw = prunedByRaw;
@@ -2256,7 +2274,12 @@ export function detectUnannouncedHistoryRewrite(
     let knownIncoming = 0;
     for (const id of liveRawIds) {
         incomingTotal++;
-        if (knownRefsBefore.has(id)) knownIncoming++;
+        if (knownRefsBefore.has(id)) {
+            knownIncoming++;
+        } else {
+            const alt = remintedRawId(id, session.state.remintMap);
+            if (alt !== undefined && knownRefsBefore.has(alt)) knownIncoming++;
+        }
     }
     const rawDetected =
         knownBefore >= REWRITE_MIN_KNOWN_REFS &&

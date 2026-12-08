@@ -71,5 +71,6 @@ test("mechanism: every field of a fresh state is covered by the derived list (no
     // Nothing stale either. Mirrors the derivation probe in src/state-hydration.ts.
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0;
+    probe.remintMap = {};
     assert.deepEqual([...COMPRESSION_STATE_FIELDS], Object.keys(mergeState(probe)));
 });

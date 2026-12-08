@@ -1419,12 +1419,21 @@ function detectSeam(session: Session, led: CacheLedger): void {
             }
             const loopDivIdx = hasFpPair ? fpDivIdx : (!prevCapped && !curCapped ? f.msgIndex : null);
             const loopPrevMsgs = hasFpPair ? prev.msgFps!.length : (!prevCapped && !curCapped ? f.prevMsgs : null);
+            const loopCurMsgs = hasFpPair ? cur.msgFps!.length : (!prevCapped && !curCapped ? f.curMsgs : null);
             if (
                 !loopSysToolsChanged &&
                 loopDivIdx !== null &&
                 loopPrevMsgs !== null &&
-                loopDivIdx >= prev.preLoopMsgs &&
-                loopDivIdx < loopPrevMsgs
+                (
+                    (loopDivIdx >= prev.preLoopMsgs && loopDivIdx < loopPrevMsgs) ||
+                    (
+                        prev.preLoopMsgs >= 2 &&
+                        loopCurMsgs !== null &&
+                        loopPrevMsgs > prev.preLoopMsgs &&
+                        loopCurMsgs === prev.preLoopMsgs &&
+                        loopDivIdx === prev.preLoopMsgs - 1
+                    )
+                )
             ) {
                 return;
             }

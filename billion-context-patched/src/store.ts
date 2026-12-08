@@ -264,17 +264,22 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         const subject = entry.command || entry.head;
         const limit = inlineTokenLimit ?? DEFAULT_CCR_CONFIG.retrieveInlineTokens ?? 4000;
         let exportHint = "";
+        let exportedPath: string | undefined;
         if (entry.tokens >= limit) {
             const exportPath = join(retrievalExportDir(session.id), `${effectiveRef}.txt`);
             const rawText = store.byHash[entryHash]!;
             if (writeRetrievalExport({ path: exportPath, text: rawText })) {
                 exportHint = ` Exported file: ${exportPath}.`;
+                exportedPath = exportPath;
             }
         }
         loggerLog("warn", `[ccr] blocked repeated identical retrieve ${effectiveRef} (${nextExactCount}× this session)`);
-        return toolFail(
-            `[${toolName} BLOCKED: #${effectiveRef} was already retrieved ${nextExactCount - 1}× with identical parameters this session (${entry.kind}${subject ? ` · ${subject}` : ""}). Retrieved payloads are ephemeral across turns and repeated identical calls waste context/cache. Use facts already gathered, pass narrower lineStart/lineEnd/pattern slices, or read the source/exported file directly.${exportHint}]`,
-        );
+        return {
+            ...toolFail(
+                `[${toolName} BLOCKED: #${effectiveRef} was already retrieved ${nextExactCount - 1}× with identical parameters this session (${entry.kind}${subject ? ` · ${subject}` : ""}). Retrieved payloads are ephemeral across turns and repeated identical calls waste context/cache. Use facts already gathered, pass narrower lineStart/lineEnd/pattern slices, or read the source/exported file directly.${exportHint}]`,
+            ),
+            ...(exportedPath !== undefined ? { exportedPath } : {}),
+        };
     }
     const result = applyRetrieve({
         store,
@@ -333,7 +338,10 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     // returns, so it counts as delivered now — nothing left to queue.
     session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
     loggerLog("info", `[ccr] retrieve ${effectiveRef} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
-    return toolOk(`${redirectNote}${result.toolResultText}`);
+    return {
+        ...toolOk(`${redirectNote}${result.toolResultText}`),
+        ...(result.export ? { exportedPath: result.export.path } : {}),
+    };
 }
 
 /** Host side of the kernel RetrievalExport effect: exports land under

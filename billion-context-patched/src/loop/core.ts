@@ -43,6 +43,8 @@ import { DEGENERATE_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastU
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 
 export const MAX_LOOP_ROUNDS = 10;
+const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
+const IN_TURN_MAX_RETRIEVE_HITS = 10;
 
 /** Keep the shared view's identity without expanding long histories into function arguments. */
 function replaceMessages(target: CoreMessage[], source: readonly CoreMessage[]): void {
@@ -662,6 +664,8 @@ export async function* runCompressLoop(
     let latestRoundInputTokens = 0;
     let turnRetrieveHits = 0;
     let turnRetrievedInlineTokens = 0;
+    const turnRetrieveCountByRef = new Map<string, number>();
+    const turnExportedRetrievePathByRef = new Map<string, string>();
     interface PersistentLoopBaseline {
         lastInputTokens: number;
         lastUsageGradeTokens: number | undefined;
@@ -1555,6 +1559,7 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const isRetrieveCall = ccrEnabled(ctx.session) && call.name === retrieveToolName(ctx.session);
+                    const rawRetrieveRef = isRetrieveCall && typeof parsedArgs.ref === "string" ? parsedArgs.ref.trim() : "";
                     const loopContextLimit = ctx.config.modelContextLimit ?? 0;
                     const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
                     let result: ProxyToolResult;
@@ -1569,6 +1574,27 @@ export async function* runCompressLoop(
                         result = toolFail(
                             `[${call.name} PAUSED: context is at ${Math.round((currentLoopTokens / loopContextLimit) * 100)}% (${currentLoopTokens}/${loopContextLimit} tok) after ${turnRetrieveHits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
                         );
+                    } else if (isRetrieveCall && rawRetrieveRef && turnExportedRetrievePathByRef.has(rawRetrieveRef)) {
+                        const exportedPath = turnExportedRetrievePathByRef.get(rawRetrieveRef)!;
+                        ctx.log(`[acp-loop] round ${round}: skipped ${call.name} for #${rawRetrieveRef} (already exported this turn)`);
+                        result = toolOk(
+                            `[${call.name} skipped: #${rawRetrieveRef} was already exported in full to ${exportedPath} earlier in this turn. Finish this step and read ${exportedPath} with your file tool, or answer using the slices already returned above.]`,
+                        );
+                    } else if (
+                        isRetrieveCall &&
+                        rawRetrieveRef &&
+                        (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) >= IN_TURN_PER_REF_RETRIEVE_LIMIT
+                    ) {
+                        const count = turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0;
+                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} for #${rawRetrieveRef} (per-ref in-turn limit ${IN_TURN_PER_REF_RETRIEVE_LIMIT})`);
+                        result = toolOk(
+                            `[${call.name} PAUSED for #${rawRetrieveRef}: already retrieved ${count}× in this turn. Stop re-paging #${rawRetrieveRef} and use the slices or exported file already returned above.]`,
+                        );
+                    } else if (isRetrieveCall && round >= 2 && turnRetrieveHits >= IN_TURN_MAX_RETRIEVE_HITS) {
+                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve hit limit ${IN_TURN_MAX_RETRIEVE_HITS})`);
+                        result = toolOk(
+                            `[${call.name} PAUSED: reached ${turnRetrieveHits} in-turn retrieval(s) (budget ${IN_TURN_MAX_RETRIEVE_HITS}). Stop paging archived blobs and produce your response or host tool call now using the retrieved content above.]`,
+                        );
                     } else {
                         result = await withSessionLock(ctx.session, async () => {
                             const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
@@ -1577,10 +1603,22 @@ export async function* runCompressLoop(
                             if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
                             return r;
                         });
-                        if (isRetrieveCall && result.outcome === "success") {
+                        if (isRetrieveCall && rawRetrieveRef && result.exportedPath) {
+                            turnExportedRetrievePathByRef.set(rawRetrieveRef, result.exportedPath);
+                        }
+                        if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${call.name} skipped:`)) {
                             turnRetrieveHits += 1;
                             turnRetrievedInlineTokens += Math.ceil(result.text.length / 4);
+                            if (rawRetrieveRef) {
+                                turnRetrieveCountByRef.set(rawRetrieveRef, (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) + 1);
+                            }
                         }
+                    }
+                    if (isRetrieveCall && round === MAX_LOOP_ROUNDS - 1) {
+                        result = {
+                            ...result,
+                            text: `${result.text}\n\n[${call.name} BUDGET WARNING: round ${round}/${MAX_LOOP_ROUNDS} — this is the final proxy-tool round. Do NOT call ${call.name} again on the next step or this turn will stop at the loop limit; produce your response or host tool call now using the content above.]`,
+                        };
                     }
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {

@@ -20,6 +20,9 @@ export interface ProxyToolResult {
     // rides them as an ephemeral carrier message; plugin-lane hosts open the
     // local path named in the receipt text instead (string protocol).
     image?: { base64: string; mediaType: string };
+    // Exported full-blob file path produced by acp_retrieve so the loop can
+    // short-circuit repeat in-turn retrieval of the same ref.
+    exportedPath?: string;
 }
 
 export function toolOk(text: string): ProxyToolResult {

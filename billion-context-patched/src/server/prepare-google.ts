@@ -2,7 +2,7 @@ import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, PriceProfile, Prompts } from "acp-kernel";
 import { ABSORB_PROMPT_MARKER, isStoredPlaceholderText, renderNudgeText, retrieveByRef, viableRanges, type NudgePromptSections } from "acp-kernel";
 import { noteEmergencyTruncateCommit } from "../cache-ledger.js";
-import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
+import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin, provenCompletionReserve, resolveOutputHeadroomCap } from "../util.js";
 import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCountDetailed, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
@@ -105,6 +105,75 @@ function sanitizeGooglePartsForCcrSync(
         return { ...rec, functionResponse: nextFr };
     });
     return { parts: out, changed };
+}
+
+function googleFunctionCallKey(part: GooglePart): string | undefined {
+    const fc = part.functionCall;
+    if (!fc || typeof fc.name !== "string") return undefined;
+    return typeof fc.id === "string" && fc.id.length > 0 ? `id:${fc.id}` : `name:${fc.name}`;
+}
+
+function recoverDroppedGoogleTrailingTurn(
+    parsedContents: readonly GoogleContent[],
+    rebuiltContents: GoogleContent[],
+    sessionId: string,
+    log: (level: string, msg: string) => void,
+): GoogleContent[] {
+    if (parsedContents.length === 0 || rebuiltContents.length === 0) return rebuiltContents;
+    const inboundLast = parsedContents[parsedContents.length - 1]!;
+    const outboundLast = rebuiltContents[rebuiltContents.length - 1]!;
+    if ((inboundLast.role ?? "user") === "model" || outboundLast.role !== "model") {
+        return rebuiltContents;
+    }
+    const inboundParts = Array.isArray(inboundLast.parts) ? inboundLast.parts : [];
+    const hasFnResponse = inboundParts.some(
+        (p) => p !== null && typeof p === "object" && p.functionResponse !== undefined,
+    );
+    if (!hasFnResponse) {
+        log("warn", `[${sessionId}] [prepare-google] recovered trailing user turn dropped by fold/prune before upstream send`);
+        return [...rebuiltContents, inboundLast];
+    }
+
+    let nextContents = rebuiltContents;
+    const inboundPrev = parsedContents.length >= 2 ? parsedContents[parsedContents.length - 2] : undefined;
+    if (inboundPrev && inboundPrev.role === "model" && Array.isArray(inboundPrev.parts)) {
+        const inboundCallKeys = inboundPrev.parts
+            .map((p) => (p && typeof p === "object" ? googleFunctionCallKey(p) : undefined))
+            .filter((k): k is string => k !== undefined);
+        if (inboundCallKeys.length > 0) {
+            const outboundParts = Array.isArray(outboundLast.parts) ? outboundLast.parts : [];
+            const outboundCallKeys = outboundParts
+                .map((p) => (p && typeof p === "object" ? googleFunctionCallKey(p) : undefined))
+                .filter((k): k is string => k !== undefined);
+            const outboundCounts = new Map<string, number>();
+            for (const key of outboundCallKeys) {
+                outboundCounts.set(key, (outboundCounts.get(key) ?? 0) + 1);
+            }
+            const remaining = new Map(outboundCounts);
+            let missingAnyCall = false;
+            for (const key of inboundCallKeys) {
+                const count = remaining.get(key) ?? 0;
+                if (count <= 0) {
+                    missingAnyCall = true;
+                    break;
+                }
+                remaining.set(key, count - 1);
+            }
+            if (missingAnyCall) {
+                const overlaps = inboundCallKeys.some((key) => (outboundCounts.get(key) ?? 0) > 0);
+                if (overlaps) {
+                    nextContents = [...nextContents.slice(0, -1), inboundPrev];
+                } else {
+                    nextContents = [
+                        ...nextContents.slice(0, -1),
+                        { ...outboundLast, parts: [...outboundParts, ...inboundPrev.parts] },
+                    ];
+                }
+            }
+        }
+    }
+    log("warn", `[${sessionId}] [prepare-google] recovered trailing tool-result turn dropped by fold/prune before upstream send`);
+    return [...nextContents, inboundLast];
 }
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -995,7 +1064,12 @@ export async function prepareGoogle(
                 }
             }
         }
-        rebuiltContents = coreToGoogle(wireMessages, { model });
+        rebuiltContents = recoverDroppedGoogleTrailingTurn(
+            Array.isArray(parsed.contents) ? parsed.contents : [],
+            coreToGoogle(wireMessages, { model }),
+            sessionId,
+            log,
+        );
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay

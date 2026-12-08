@@ -125,6 +125,9 @@ export function syncBlocks(
     // on the very next turn (timestamp drift = receipt range churn, and the
     // stored-value contract of the tag's time attribute broken).
     tsStamps: state.tsStamps ? { ...state.tsStamps } : undefined,
+    ...(state.remintMap !== undefined
+      ? { remintMap: { ...state.remintMap } }
+      : {}),
   };
 
   // Refs are additive (assignRefs never removes them from messageRefs), so
