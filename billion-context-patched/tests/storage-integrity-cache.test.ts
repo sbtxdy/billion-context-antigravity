@@ -29,7 +29,10 @@ import {
     integrityCheckRunsForTests,
     setIntegritySyncThresholdForTests,
     backgroundIntegrityInflightForTests,
+    scheduleBackgroundIntegrityCheck,
 } from "../src/storage/integrity-check.js";
+import { storageStatusWire, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.js";
+import { rmrf } from "./tmp-rm.ts";
 import { DatabaseSync } from "node:sqlite";
 
 function tmpDir(): string {
@@ -132,7 +135,7 @@ test("a large store (threshold overridden) checks in the background without bloc
         store.close();
     } finally {
         setIntegritySyncThresholdForTests(null);
-        rmSync(dir, { recursive: true, force: true });
+        rmrf(dir);
     }
 });
 
@@ -286,7 +289,7 @@ test("a live foreign writer suppresses every ok-verdict cache write (boot, close
         }
     } finally {
         setIntegritySyncThresholdForTests(null);
-        rmSync(dir, { recursive: true, force: true });
+        rmrf(dir);
     }
 });
 
@@ -320,7 +323,7 @@ test("a background ok verdict is not cached while a live foreign writer is prese
         assert.equal(readIntegrityCache(dbPath), null, "close() also wrote nothing");
     } finally {
         setIntegritySyncThresholdForTests(null);
-        rmSync(dir, { recursive: true, force: true });
+        rmrf(dir);
     }
 });
 
@@ -350,7 +353,7 @@ test("a cache-hit boot does not re-stamp the verdict cache at close (#7156)", ()
         assert.equal(afterSecondClose.at, afterFirstClose.at, "the cache-hit close did NOT re-stamp the unverified verdict onto new stats");
     } finally {
         setIntegritySyncThresholdForTests(null);
-        rmSync(dir, { recursive: true, force: true });
+        rmrf(dir);
     }
 });
 
@@ -374,7 +377,7 @@ test("close still refreshes the integrity cache when no foreign writer is presen
         assert.ok(afterClose.at > bootCache!.at, "close() refreshed the verdict onto the post-checkpoint stats (fast path preserved)");
     } finally {
         setIntegritySyncThresholdForTests(null);
-        rmSync(dir, { recursive: true, force: true });
+        rmrf(dir);
     }
 });
 
@@ -483,3 +486,57 @@ test("a live foreign writer: open/close checkpoints never shrink the WAL file (#
 function walSizeOf(dbPath: string): number {
     try { return statSync(dbPath + "-wal").size; } catch { return 0; }
 }
+
+test("background quick_check records real elapsed durationMs for ok and corrupt outcomes", { timeout: 30_000 }, async () => {
+    resetIntegrityCheckStateForTests();
+    setIntegritySyncThresholdForTests(null);
+    const dir = tmpDir();
+    let store: UnifiedStore | null = null;
+    try {
+        const dbPath = join(dir, "index.db");
+        const seed = UnifiedStore.open(dbPath);
+        seed.setKv("test", "k", { v: 1 });
+        seed.close();
+        rmSync(integrityCachePath(dbPath), { force: true });
+
+        _resetStorageRuntimeStatusForTest();
+        resetIntegrityCheckStateForTests();
+        setIntegritySyncThresholdForTests(1);
+
+        const beforeOk = Date.now();
+        store = UnifiedStore.open(dbPath);
+        const doneOk = await waitFor(
+            () => !backgroundIntegrityInflightForTests(dbPath) && existsSync(integrityCachePath(dbPath)) && storageStatusWire().integrity !== null,
+            15_000,
+        );
+        assert.ok(doneOk, "background check on healthy db completed within 15s");
+        const okStatus = storageStatusWire().integrity;
+        assert.ok(okStatus !== null, "integrity status recorded for ok outcome");
+        assert.equal(okStatus.ok, true);
+        assert.equal(okStatus.detail, undefined, "background ok outcome is not a cache hit");
+        assert.ok(okStatus.checkedAt >= beforeOk);
+        assert.ok(okStatus.durationMs > 0 && okStatus.durationMs < 30_000, `expected positive durationMs, got ${okStatus.durationMs}`);
+        store.close();
+        store = null;
+
+        const corruptPath = join(dir, "corrupt.db");
+        writeFileSync(corruptPath, Buffer.from("not a sqlite file"));
+        _resetStorageRuntimeStatusForTest();
+        const beforeBad = Date.now();
+        let seenOk: boolean | null = null;
+        scheduleBackgroundIntegrityCheck(corruptPath, (ok) => { seenOk = ok; });
+        const doneBad = await waitFor(() => !backgroundIntegrityInflightForTests(corruptPath) && seenOk !== null, 15_000);
+        assert.ok(doneBad, "background check on corrupt db completed within 15s");
+        assert.equal(seenOk, false);
+        const badStatus = storageStatusWire().integrity;
+        assert.ok(badStatus !== null, "integrity status recorded for corrupt outcome");
+        assert.equal(badStatus.ok, false);
+        assert.ok(badStatus.checkedAt >= beforeBad);
+        assert.ok(badStatus.durationMs > 0 && badStatus.durationMs < 30_000, `expected positive durationMs, got ${badStatus.durationMs}`);
+        assert.ok(typeof badStatus.detail === "string" && badStatus.detail.length > 0, "corrupt outcome keeps failure detail");
+    } finally {
+        try { store?.close(); } catch {}
+        setIntegritySyncThresholdForTests(null);
+        rmrf(dir);
+    }
+});

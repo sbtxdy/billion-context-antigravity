@@ -274,6 +274,7 @@ export function scheduleBackgroundIntegrityCheck(
     onForeignSeen?: (pid: number) => void,
 ): void {
     const size = statPart(dbPath)?.s ?? 0;
+    const started = Date.now();
     loggerLog("info", `[storage] background quick_check started for ${dbPath} (${(size / (1024 * 1024)).toFixed(1)} MiB over the ${Math.round(effectiveSyncThreshold() / (1024 * 1024))} MiB sync threshold) — serving continues; the verdict lands in /__bili/status (#4609)`);
     inflight.add(dbPath);
     noteCheckRun();
@@ -308,10 +309,11 @@ export function scheduleBackgroundIntegrityCheck(
     };
     worker.on("message", (msg: { ok?: boolean; corrupt?: boolean; verdict?: string; error?: string }) => {
         finish(() => {
+            const durationMs = Math.max(0, Date.now() - started);
             if (msg.ok === true) {
                 const verdict = String(msg.verdict ?? "");
                 if (verdict === "ok") {
-                    recordIntegrityOutcome(dbPath, true, 0);
+                    recordIntegrityOutcome(dbPath, true, durationMs);
                     // #7156 review: an ok verdict stamped while a live foreign
                     // writer was active is exactly the incident's poisoning —
                     // the wedged predecessor kept writing after the scan read
@@ -333,7 +335,7 @@ export function scheduleBackgroundIntegrityCheck(
                     // rename, #4175); keep serving now (writes into a provably-
                     // corrupt store surface as ingest errors that are retried on
                     // every subsequent save; envelopes are the recovery source).
-                    recordIntegrityOutcome(dbPath, false, 0, verdict.slice(0, 400));
+                    recordIntegrityOutcome(dbPath, false, durationMs, verdict.slice(0, 400));
                     loggerLog("error", `[storage] background quick_check FAILED for ${dbPath}: ${verdict.slice(0, 400)} — ALARM ONLY, no boot-blocking verdict written (owner policy 2026-10-30: runtime findings never refuse future boots — each boot re-scans fresh); files left UNTOUCHED (back up ${dbPath}{,-wal,-shm} and move them aside only if you want to force a rebuild); JSON envelopes remain the recovery source (#4175/#4609)`);
                     onVerdict?.(false);
                 }
@@ -343,7 +345,7 @@ export function scheduleBackgroundIntegrityCheck(
                 // consequences as a bad verdict row (owner policy 2026-10-30:
                 // loud alarm, no cache write, next boot re-scans fresh).
                 const detail = String(msg.error ?? "").slice(0, 400);
-                recordIntegrityOutcome(dbPath, false, 0, detail);
+                recordIntegrityOutcome(dbPath, false, durationMs, detail);
                 loggerLog("error", `[storage] background quick_check threw a corruption-shaped error for ${dbPath}: ${detail} — ALARM ONLY, no boot-blocking verdict written (owner policy 2026-10-30); files left UNTOUCHED`);
                 onVerdict?.(false);
             } else {

@@ -573,7 +573,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         configureLogger(opts.logFile ?? defaultLogFile());
         logMsg(opts, "error", listenLine);
         if (launchToken !== undefined) writeSpawnPortLog(opts.port, `${logTimestamp()} [error] [v=${VERSION}] ${listenLine}`);
-        await closeLogger();
+        await drainLoggerOnExit();
         process.exit(eaddrinuseExitCode("twin-collision"));
     };
     const earlyTwin = await findVerifiedSameLaneTwin(
@@ -1376,7 +1376,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                         await withExitDeadline("die-path storage flushes", (async () => {
                             await flushAllSessions();
                         })());
-                        closeLogger();
+                        await drainLoggerOnExit();
                         process.exit(1);
                     })();
                     return;
@@ -1521,7 +1521,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await flushTtlCalibration();
                 })());
                 closeSessionStorage();
-                closeLogger();
+                await drainLoggerOnExit();
                 process.exit(eaddrinuseExitCode(busyReason));
             })();
         } catch (e) {
@@ -1539,7 +1539,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     await flushTtlCalibration();
                 })());
                 closeSessionStorage();
-                closeLogger();
+                await drainLoggerOnExit();
                 process.exit(1);
             })();
         }
@@ -1596,7 +1596,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             servedWriter?.dispose();
             clearProxyInstanceFile(instanceId);
             unregisterInstance(instanceId);
-            closeLogger();
+            await drainLoggerOnExit();
             process.exit(0);
         })();
     };
@@ -4475,6 +4475,28 @@ export function readBody(req: http.IncomingMessage): Promise<Buffer> {
         req.on("end", onEnd);
         req.on("error", onError);
         req.on("close", onClose);
+    });
+}
+
+const LOGGER_EXIT_DRAIN_MS = 2000;
+
+/**
+ * Drain buffered log writes before process.exit() with an unref'd deadline.
+ * Do not wrap closeLogger() in withExitDeadline: its timeout warning calls
+ * log(), which would reopen the stream because logPath stays set.
+ */
+function drainLoggerOnExit(): Promise<void> {
+    return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (): void => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(finish, LOGGER_EXIT_DRAIN_MS);
+        timer.unref?.();
+        void closeLogger().finally(finish);
     });
 }
 

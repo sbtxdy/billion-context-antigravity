@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -678,6 +678,70 @@ test("AC-S4: real startServer + POST /__bili/shutdown flushes prefix-affinity in
         } finally {
             db.close();
         }
+    } finally {
+        if (exitCode === null && child.pid) {
+            child.kill("SIGKILL");
+            await once(child, "exit").catch(() => {});
+        }
+        rmrf(dir);
+    }
+});
+
+test("AC-S4b: idle POST /__bili/shutdown drains buffered shutdown log lines to logFile before exit", { timeout: 60_000 }, async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-e2e-shutdown-log-"));
+    const cfgDir = path.join(dir, "cfg");
+    const dataDir = path.join(dir, "data");
+    const cacheDir = path.join(dir, "cache");
+    const sessionsDir = path.join(dir, "sessions");
+    const logFile = path.join(dir, "bili.log");
+    mkdirSync(cfgDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(sessionsDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        BILI_STATE_DIR: dir,
+        BILI_SESSIONS_DIR: sessionsDir,
+        BILI_STORAGE_UNIFIED: "sqlite",
+        BILI_TEST_LOG_FILE: logFile,
+        XDG_CONFIG_HOME: cfgDir,
+        XDG_DATA_HOME: dataDir,
+        XDG_STATE_HOME: dir,
+        XDG_CACHE_HOME: cacheDir,
+    };
+    delete env.BILI_PARENT_PID;
+    const child = spawn(process.execPath, ["--import", "tsx", SHUTDOWN_FIXTURE], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.on("data", (c) => { stdout += String(c); });
+    child.stderr!.on("data", (c) => { stderr += String(c); });
+    let exitCode: number | null = null;
+    child.on("exit", (code) => { exitCode = code; });
+    try {
+        const deadline = Date.now() + 25_000;
+        let port = 0;
+        while (!port && Date.now() < deadline) {
+            const m = /^READY (\d+)$/m.exec(stdout);
+            if (m) port = Number(m[1]);
+            else await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.ok(port > 0, `shutdown fixture did not emit READY (stderr: ${stderr.slice(-500)})`);
+
+        const res = await fetch(`http://127.0.0.1:${port}/__bili/shutdown`, { method: "POST" });
+        assert.equal(res.status, 202, "POST /__bili/shutdown must return 202");
+
+        const exitDeadline = Date.now() + 20_000;
+        while (exitCode === null && Date.now() < exitDeadline) {
+            await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(exitCode, 0, `expected clean exit code 0 (stderr: ${stderr.slice(-500)})`);
+        assert.equal(existsSync(logFile), true, "logFile must exist after idle shutdown");
+        const content = readFileSync(logFile, "utf8");
+        assert.ok(content.includes("POST /__bili/shutdown — graceful shutdown requested"), `missing shutdown admin log line in:\n${content}`);
+        assert.ok(content.includes("rotation-requested (#3544) received — flushing sessions"), `missing shutdown signal log line in:\n${content}`);
     } finally {
         if (exitCode === null && child.pid) {
             child.kill("SIGKILL");

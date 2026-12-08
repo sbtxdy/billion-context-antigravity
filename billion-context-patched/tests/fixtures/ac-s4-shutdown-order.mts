@@ -19,7 +19,7 @@ const opts: ProxyOptions = {
     promptCache: { routing: "auto" },
     sessionHeader: "x-acp-session",
     log: true,
-    logFile: "off",
+    logFile: process.env.BILI_TEST_LOG_FILE || "off",
     debug: false,
     passthrough: false,
     autoUpdate: false,
