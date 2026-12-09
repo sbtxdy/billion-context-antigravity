@@ -841,11 +841,20 @@ export function storeLargeResults(
     )
       return message;
     if (!ref || ref === BLOCKED_REF) return message;
-    // Re-project existing CCR placeholders BEFORE cfg.excludeTools so items
-    // archived by emergency-snip / idle-tool-fold keep their placeholders even
-    // after ledger eviction, while strictly verifying rawId ownership (#R4-2/#R4-5).
+    const isExcluded =
+      Boolean(toolName) &&
+      cfg.excludeTools.some((pattern) => matchToolPattern(toolName!, pattern));
+    // Re-project existing CCR placeholders BEFORE cfg.excludeTools ONLY when
+    // the entry was explicitly archived into a placeholder (reprojectExcluded)
+    // — keeps evicted emergency-snip / idle-tool-fold excludeTools entries
+    // stubbed (#R4-5) while preventing fold-only storeCoveredOriginals backups
+    // from turning decompressed excludeTools reads into CCR stubs (#AC-R5-B3).
     const existing = current.byRef[ref];
-    if (existing && existing.rawId === message.id) {
+    if (
+      existing &&
+      existing.rawId === message.id &&
+      (!isExcluded || existing.reprojectExcluded === true)
+    ) {
       return {
         ...message,
         text: restoreStoredPlaceholderText(
@@ -857,10 +866,7 @@ export function storeLargeResults(
         ),
       };
     }
-    if (
-      toolName &&
-      cfg.excludeTools.some((pattern) => matchToolPattern(toolName, pattern))
-    ) {
+    if (isExcluded) {
       return message;
     }
     const tokens = input.countTokens(text);

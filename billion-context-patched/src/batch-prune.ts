@@ -1717,6 +1717,7 @@ function buildArchivedToolFoldCandidate(params: {
         lines: structured.totalLines || countLinesFast(params.text),
         preview: structured.preview,
         previewTier: structured.tier,
+        reprojectExcluded: true,
     };
     return {
         messageId: params.msg.id,

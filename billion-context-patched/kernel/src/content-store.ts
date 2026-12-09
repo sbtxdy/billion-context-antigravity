@@ -50,6 +50,11 @@ export interface StoredEntry {
   preview?: string;
   /** Tier that produced the structured preview ("json"|"diff"|"code"|"log"|"prose"). */
   previewTier?: "json" | "diff" | "code" | "log" | "prose";
+  /** Marked when an explicit pruning pass (emergency-snip / idle-tool-fold)
+   *  archived this entry into a CCR placeholder so storeLargeResults keeps
+   *  re-projecting it for `excludeTools` after ledger eviction, without turning
+   *  fold-only `storeCoveredOriginals` backups into stubs on decompress. */
+  reprojectExcluded?: true;
 }
 
 export interface MessageContentStore {
@@ -72,6 +77,7 @@ export interface StoreSpec {
   lines?: number;
   preview?: string;
   previewTier?: "json" | "diff" | "code" | "log" | "prose";
+  reprojectExcluded?: true;
 }
 
 export function createContentStore(): MessageContentStore {
@@ -89,7 +95,24 @@ export function storeOriginal(
   store: MessageContentStore,
   spec: StoreSpec,
 ): MessageContentStore {
-  if (!spec.ref || store.byRef[spec.ref]) return store;
+  if (!spec.ref) return store;
+  const existing = store.byRef[spec.ref];
+  if (existing) {
+    if (
+      spec.reprojectExcluded === true &&
+      existing.rawId === spec.rawId &&
+      existing.reprojectExcluded !== true
+    ) {
+      return {
+        ...store,
+        byRef: {
+          ...store.byRef,
+          [spec.ref]: { ...existing, reprojectExcluded: true },
+        },
+      };
+    }
+    return store;
+  }
   const hash = hashContent(spec.text);
   const entry: StoredEntry = {
     hash,
@@ -104,6 +127,7 @@ export function storeOriginal(
   if (spec.lines !== undefined) entry.lines = spec.lines;
   if (spec.preview !== undefined) entry.preview = spec.preview;
   if (spec.previewTier !== undefined) entry.previewTier = spec.previewTier;
+  if (spec.reprojectExcluded === true) entry.reprojectExcluded = true;
   const byHash =
     store.byHash[hash] === undefined
       ? { ...store.byHash, [hash]: spec.text }

@@ -9,9 +9,13 @@ import * as vm from "node:vm";
 import {
     createCore,
     createInitialState,
+    deactivateBlock,
     defaultConfig,
+    defaultCountTokens,
+    isStoredPlaceholderText,
     prune,
     refForRaw,
+    storeCoveredOriginals,
     type CoreMessage,
 } from "acp-kernel";
 import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
@@ -279,6 +283,117 @@ test("R4-5: evicted emergency-snip excludeTools entries stay CCR-projected acros
     assert.ok(
         trAfter.text?.includes(`[acp-stored #${rfRef}`),
         `evicted excludeTools entry backed in contentStore must stay placeholder-projected, got: ${trAfter.text?.slice(0, 120)}`,
+    );
+});
+
+test("R4-5 + AC-R5-B3: fold-backed excludeTools stays verbatim after decompress, then upgrades to reprojectExcluded on emergency-snip", () => {
+    const rawText = "Showing lines 1-400 of 400\nexport const KEEP_ME = 1;\n" + "const lineData = 987654;\n".repeat(900);
+    const messages: CoreMessage[] = [
+        { id: "u1", role: "user", contentType: "text", text: "read large module" },
+        { id: "tc_rf", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "call_rf", text: JSON.stringify({ Path: "D:\\repo\\keep.ts" }) },
+        { id: "tr_rf", role: "tool", contentType: "tool-result", toolName: "read_file", toolCallId: "call_rf", text: rawText },
+        { id: "a_mid", role: "assistant", contentType: "text", text: "noted KEEP_ME" },
+        { id: "u_tail", role: "user", contentType: "text", text: "next step" },
+    ];
+
+    const ccrCfg = {
+        enabled: true,
+        toolName: "acp_retrieve",
+        minToolTokens: 500,
+        excludeTools: ["read_file"],
+        maxHeadChars: 96,
+        retrieveInlineTokens: 500,
+    };
+    const core = createCore();
+    const kcfg = defaultConfig(100_000, {
+        ccr: ccrCfg,
+        preserveRecentMessages: 2,
+        preserveRecentTokens: 0,
+        compress: { minCompressRange: 2, minSummaryLength: 10, maxSummaryLength: 10_000 },
+    });
+
+    const turn1 = core.processTurn({
+        messages,
+        state: createInitialState(),
+        config: kcfg,
+        tokenCount: 5_000,
+        renderTags: "text-only",
+    });
+    const rfRef = refForRaw(turn1.state.messageRefs, "tr_rf")!;
+    const u1Ref = refForRaw(turn1.state.messageRefs, "u1")!;
+
+    // Fold m00001..m00003 and persist fold backup via storeCoveredOriginals (no reprojectExcluded).
+    const folded = core.applyCompression({
+        ranges: [{ startRef: u1Ref, endRef: rfRef, summary: "Read D:\\repo\\keep.ts and verified KEEP_ME constant." }],
+        messages: turn1.messages,
+        state: turn1.state,
+        config: kcfg,
+    });
+    assert.equal(folded.result.blocksCreated, 1, `expected fold to create 1 block, errors=${folded.result.errors.join("; ")}`);
+    const blockId = folded.state.blocks[0]!.blockId;
+    const storeAfterFold = storeCoveredOriginals(
+        turn1.contentStore,
+        messages,
+        folded.state,
+        [blockId],
+        defaultCountTokens,
+    );
+    assert.ok(storeAfterFold.byRef[rfRef], "storeCoveredOriginals populates fold backup");
+    assert.equal(storeAfterFold.byRef[rfRef]!.reprojectExcluded, undefined);
+
+    // Decompress/deactivate block -> read_file must stay verbatim (AC-R5-B3).
+    const deactBase = deactivateBlock(folded.state, [blockId]);
+    const deactState = {
+        ...deactBase,
+        blocks: deactBase.blocks.map((b) => (b.blockId === blockId ? { ...b, expanded: true } : b)),
+    };
+    const turn2 = core.processTurn({
+        messages,
+        state: deactState,
+        contentStore: storeAfterFold,
+        config: kcfg,
+        tokenCount: 5_000,
+        renderTags: "text-only",
+    });
+    const afterDecompress = turn2.messages.find((m) => m.id === "tr_rf")!;
+    assert.equal(afterDecompress.text, rawText);
+    assert.equal(isStoredPlaceholderText(afterDecompress.text ?? ""), false);
+
+    // Subsequent emergency-snip upgrades the existing entry to reprojectExcluded: true (R4-5).
+    const pass1 = applyBatchPrunePass(turn2.messages, {
+        config: {
+            enabled: true,
+            snipEnabled: true,
+            snipTriggerRatio: 0.80,
+            snipTargetRatio: 0.50,
+            snipKeepRecentMessages: 2,
+            snipMinToolTokens: 100,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        contentStore: storeAfterFold,
+        refByRawId: deactState.messageRefs.byRaw,
+        liveRawIds: new Set(messages.map((m) => m.id)),
+        modelContextLimit: 100_000,
+        currentTokens: 90_000,
+        currentTokensReflectsReplay: true,
+        cachedPrefixTokens: 90_000,
+    });
+    assert.equal(pass1.contentStore?.byRef[rfRef]?.reprojectExcluded, true);
+    delete pass1.ledger.committed.tr_rf;
+
+    const turn3 = core.processTurn({
+        messages,
+        state: deactState,
+        contentStore: pass1.contentStore,
+        config: kcfg,
+        tokenCount: 5_000,
+        renderTags: "text-only",
+    });
+    const afterSnipEviction = turn3.messages.find((m) => m.id === "tr_rf")!;
+    assert.ok(
+        afterSnipEviction.text?.includes(`[acp-stored #${rfRef}`),
+        `upgraded entry must remain CCR-projected after ledger eviction, got: ${afterSnipEviction.text?.slice(0, 120)}`,
     );
 });
 
