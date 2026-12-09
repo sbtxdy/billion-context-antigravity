@@ -32,6 +32,7 @@ import { estimateCoreMessages } from "../src/preflight.ts";
 import { startServer } from "../src/server.ts";
 import {
     canArmPressureNudge,
+    canGrantSnipYieldNudge,
     clampOutgoingOutput,
     computePressureGrowthStep,
     countSystemAndToolsTokens,
@@ -1859,4 +1860,158 @@ test("resetSessionCompression clears stale foldAnchors, foldAnchorOrder, and fol
     assert.equal(s.metadata.foldAnchors, undefined);
     assert.equal(s.metadata.foldAnchorOrder, undefined);
     assert.equal(s.metadata.foldPositions, undefined);
+});
+
+test("canGrantSnipYieldNudge and stampPressureNudgeGate enforce one-shot pre-snip yield per reduction epoch and restore cleanly", () => {
+    const s = createSession("snip-yield-gate-unit");
+    const t0 = 2_000_000;
+    assert.equal(canGrantSnipYieldNudge(s), true);
+
+    stampPressureNudgeGate(s, "over-limit", 448_000, t0);
+    assert.equal((s.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, undefined);
+    assert.equal(canGrantSnipYieldNudge(s), true);
+
+    const beforeGrant = snapshotPressureNudgeGate(s);
+    stampPressureNudgeGate(s, "over-limit", 469_000, t0 + 1_000, { snipYieldGranted: true });
+    assert.equal((s.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, true);
+    assert.equal(canGrantSnipYieldNudge(s), false);
+
+    // Subsequent stamp under the same reductionKey preserves snipYieldGranted
+    stampPressureNudgeGate(s, "over-limit", 470_500, t0 + 2_000);
+    assert.equal((s.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, true);
+    assert.equal(canGrantSnipYieldNudge(s), false);
+
+    // Restore rolls back snipYieldGranted cleanly
+    assert.equal(restorePressureNudgeGate(s, beforeGrant), true);
+    assert.equal(canGrantSnipYieldNudge(s), true);
+
+    // Grant again, then advance reductionKey via nextBlockId -> resets eligibility
+    stampPressureNudgeGate(s, "over-limit", 469_000, t0 + 3_000, { snipYieldGranted: true });
+    assert.equal(canGrantSnipYieldNudge(s), false);
+    s.state = { ...s.state, nextBlockId: s.state.nextBlockId + 1 };
+    assert.equal(canGrantSnipYieldNudge(s), true);
+});
+
+test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCompress for one-shot pre-snip compress yield", async () => {
+    const modelLimit = 524_288;
+    const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19999", modelLimit, {
+        maxContextLimit: "78%",
+        emergencyThresholdPercent: "90%",
+        nudgeMinUsage: "62%",
+        nudgeGrowthTokens: 180_000,
+        tierNudgeTokens: { t1: 1_000 },
+        ccr: { enabled: true, minToolTokens: 10_000, excludeTools: [] },
+        batchPrune: {
+            enabled: true,
+            snipEnabled: true,
+            snipTriggerRatio: 0.88,
+            snipTargetRatio: 0.74,
+            snipKeepRecentMessages: 2,
+            snipMinToolTokens: 200,
+            snipYieldToCompress: true,
+            minSavingsTokens: 2_000,
+        },
+    });
+    const core = createCore();
+    const prompts = defaultPrompts;
+    const surface = { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as any;
+    const session = createSession("pre-snip-yield-coord");
+    session.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(session, { enabled: true, minToolTokens: 10_000, excludeTools: [] });
+
+    const baseContents = makeToolLoopContents(16, 10_000);
+    const makeBody = (extra: number) => {
+        const contents = [...baseContents];
+        for (let i = 0; i < extra; i++) {
+            contents.push(
+                { role: "model", parts: [{ functionCall: { id: `ex_${i}`, name: "read_file", args: { path: `src/ex_${i}.ts` } }, thoughtSignature: "sig_ex" }] },
+                { role: "user", parts: [{ functionResponse: { id: `ex_${i}`, name: "read_file", response: { content: `ex-${i} ` + "b".repeat(1_200) } } }] },
+            );
+        }
+        return {
+            contents,
+            systemInstruction: { parts: [{ text: "system base" }] },
+            tools: [{
+                functionDeclarations: [{
+                    name: "read_file",
+                    description: "Read a file",
+                    parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } },
+                }],
+            }],
+        };
+    };
+
+    // Turn 1: 448K (85.4% >= 78%, < 88% snipTrigger) -> injects 1st over-limit nudge and arms pressure-nudge-gate
+    const logs1: string[] = [];
+    settleUsageReport(session, { total: 448_000, reportedCached: 440_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const t1 = await prepareGoogle(
+        makeBody(0),
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => logs1.push(msg),
+        session,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(t1.nudgeOutcome, "injected");
+    assert.equal((session.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, undefined);
+    assert.equal(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0), 0);
+
+    // Turn 2: 469K (89.45% in [0.88, 0.92), +21K < 31.5K band step) -> bypasses cooldown ONCE, delivers nudge, and defers emergency-snip
+    const logs2: string[] = [];
+    settleUsageReport(session, { total: 469_000, reportedCached: 460_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const t2 = await prepareGoogle(
+        makeBody(1),
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => logs2.push(msg),
+        session,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(t2.nudgeOutcome, "injected", "pre-snip band must bypass pressure cooldown once so model sees compress nudge");
+    assert.ok((t2.sanctionedTailTexts?.length ?? 0) > 0);
+    assert.ok(logs2.some((l) => l.includes("[pressure-nudge-gate] bypassing cooldown once for pre-snip compress yield")));
+    assert.equal((session.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, true);
+    assert.equal(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0), 0, "emergency-snip must defer once while compress nudge is delivered");
+
+    // Turn 3: no fold occurred, stays in [0.88, 0.90) at 470.5K (89.74%) -> NO second bypass and emergency-snip fires as safety net
+    const logs3: string[] = [];
+    settleUsageReport(session, { total: 470_500, reportedCached: 465_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const t3 = await prepareGoogle(
+        makeBody(2),
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => logs3.push(msg),
+        session,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(t3.nudgeOutcome, "gated", "without a fold, second turn must stay gated rather than bypassing cooldown repeatedly");
+    assert.ok(logs3.some((l) => l.includes("gate=emergency-snip")), "emergency-snip must fire as safety net once one-shot yield is spent");
+    assert.ok(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
 });

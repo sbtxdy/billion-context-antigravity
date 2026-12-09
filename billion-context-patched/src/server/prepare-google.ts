@@ -32,7 +32,7 @@ import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
-import { canArmEmergencyNudge, canArmPressureNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
+import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -763,13 +763,43 @@ export async function prepareGoogle(
             nudgeLatchFull &&
             !isTrueEmergencyNudge &&
             (turn.nudge!.shouldInject || wouldArmEmergency);
-        const heldByPressureCooldown =
+        const bpCfg = resolvedCfg.batchPrune;
+        const snipTriggerRatio =
+            typeof bpCfg?.snipTriggerRatio === "number" &&
+            Number.isFinite(bpCfg.snipTriggerRatio) &&
+            bpCfg.snipTriggerRatio > 0 &&
+            bpCfg.snipTriggerRatio <= 1
+                ? bpCfg.snipTriggerRatio
+                : 0.85;
+        const snipHardCliffRatio = deferTruncateToPostSnip ? Math.min(0.92, loopConfig.truncate.threshold) : 0.92;
+        const preSnipUsageRatio =
+            config.modelContextLimit > 0
+                ? Math.max(0, effectiveTokenCount - ccrNewSavedTokens) / config.modelContextLimit
+                : 0;
+        const inPreSnipYieldBand =
+            !isTitleGen &&
+            internalRebuild !== true &&
+            bpCfg?.enabled === true &&
+            bpCfg.snipEnabled === true &&
+            bpCfg.snipYieldToCompress === true &&
+            preSnipUsageRatio >= snipTriggerRatio &&
+            preSnipUsageRatio < snipHardCliffRatio;
+        const snipYieldAvailable = inPreSnipYieldBand && canGrantSnipYieldNudge(session);
+        const rawPressureCooldownHold =
             nudgeEligible &&
             !heldByLatchCap &&
             isKernelPressureNudge &&
             !canArmPressureNudge(session, pressureLevel, effectiveTokenCount, activePressureStep);
+        const snipYieldBypassedPressureGate = rawPressureCooldownHold && snipYieldAvailable;
+        const heldByPressureCooldown = rawPressureCooldownHold && !snipYieldBypassedPressureGate;
         if (heldByLatchCap && !nudgeHeldAfterReject) {
             log("info", `[${sessionId}] [nudge-latch-cap] latchedNudges at cap (${MAX_LATCHED_NUDGES}) — holding non-emergency nudge to prevent unlatchable prefix-cache break (usage=${Math.round((turn.nudge?.contextUsage ?? 0) * 100)}%)`);
+        }
+        if (snipYieldBypassedPressureGate && !nudgeHeldAfterReject) {
+            log(
+                "info",
+                `[${sessionId}] [pressure-nudge-gate] bypassing cooldown once for pre-snip compress yield (usage=${Math.round(preSnipUsageRatio * 100)}% >= snipTrigger=${Math.round(snipTriggerRatio * 100)}%)`,
+            );
         }
         if (heldByPressureCooldown && !nudgeHeldAfterReject) {
             log("info", `[${sessionId}] [pressure-nudge-gate] holding repeat ${pressureLevel} nudge until +${activePressureStep} tok growth, fold, escalation, or 10m cap (usage=${Math.round((turn.nudge?.contextUsage ?? 0) * 100)}%)`);
@@ -844,6 +874,7 @@ export async function prepareGoogle(
         const hasPendingFoldPrune =
             session.stats.pendingFoldPrune === true ||
             (session.stats.pendingFoldPrune === undefined && session.stats.pendingFoldUsage === true);
+        let snipYieldedThisTurn = false;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
@@ -962,11 +993,15 @@ export async function prepareGoogle(
                 currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
-                deferSnipForPendingCompress: willInjectNudge && turn.nudge?.shouldInject === true,
+                deferSnipForPendingCompress:
+                    willInjectNudge &&
+                    turn.nudge?.shouldInject === true &&
+                    (!inPreSnipYieldBand || snipYieldAvailable),
                 ...(liveRawIdsForPrune ? { liveRawIds: liveRawIdsForPrune } : {}),
                 ...(crossFoldRereads && crossFoldRereads.size > 0 ? { crossFoldRereads } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
+            if (bpRes.gateReason === "awaiting-compress") snipYieldedThisTurn = true;
             if (hasPendingFoldPrune) {
                 session.stats.pendingFoldPrune = false;
             }
@@ -1310,7 +1345,13 @@ export async function prepareGoogle(
                 nudgeOutcome = "injected";
                 if (isKernelPressureNudge) {
                     pressureNudgeGateRollback = snapshotPressureNudgeGate(session);
-                    stampPressureNudgeGate(session, pressureLevel, effectiveTokenCount);
+                    stampPressureNudgeGate(
+                        session,
+                        pressureLevel,
+                        effectiveTokenCount,
+                        undefined,
+                        snipYieldBypassedPressureGate || snipYieldedThisTurn ? { snipYieldGranted: true } : undefined,
+                    );
                 }
                 if (anchorId) {
                     pendingNudgeLatch = { anchorId, text: finalText };

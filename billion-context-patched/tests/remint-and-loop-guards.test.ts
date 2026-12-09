@@ -17,6 +17,7 @@ import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
 import {
     buildSessionCacheReport,
     getCacheLedger,
+    handleAcpCache,
     noteForwardedBody,
     noteInboundMessages,
     settleUsageReport,
@@ -444,6 +445,67 @@ test("cache-ledger suppresses false mid-history seam when ephemeral loop end mer
         });
         const rep = buildSessionCacheReport(s);
         assert.equal(rep.seam.suspects, 0, `${r10Msgs.length}->${preLen} trailing-user merge at ${preLen - 1} must not trigger seamSuspects`);
+        assert.equal(rep.seam.ephemeralLoop.count, 1, `${r10Msgs.length}->${preLen} high-miss rollback must attribute to ephemeralLoop`);
+        assert.ok(rep.seam.ephemeralLoop.missed > 0);
+        assert.equal(rep.lines[rep.lines.length - 1]?.prov, "ephemeral-loop");
+    }
+
+    // Verify >64B follow-up (bodyClass="mid") attributes ephemeral-loop for BOTH high-miss (seam.ephemeralLoop) and low-miss (midExplained only)
+    for (const lowMiss of [false, true] as const) {
+        const preLen = 33;
+        const sMid = createSession(`seam-loop-mid-${lowMiss ? "low" : "high"}`);
+        const r1Msgs = Array.from({ length: preLen }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `prefix-${i}-` + "p".repeat(36) }],
+        }));
+        const loopTail = Array.from({ length: 4 }, (_, k) => [
+            { role: "model", parts: [{ functionCall: { id: `lp_${k}`, name: "acp_retrieve", args: { ref: `m0000${k + 1}` } } }] },
+            { role: "user", parts: [{ functionResponse: { id: `lp_${k}`, name: "acp_retrieve", response: { output: "ok" } } }] },
+        ]).flat();
+        const rMidLoop = [...r1Msgs, ...loopTail];
+        const nextTurnMsgs = [
+            ...r1Msgs.slice(0, preLen - 1),
+            { role: "user", parts: [{ text: r1Msgs[preLen - 1]!.parts[0]!.text }, { text: "continue after loop limit with long prompt " + "z".repeat(120) }] },
+        ];
+        const inboundR1 = r1Msgs.map((m, i): CoreMessage => ({
+            id: `in_${i}`,
+            role: m.role === "model" ? "assistant" : "user",
+            contentType: "text",
+            text: m.parts[0]!.text,
+        }));
+        const inboundNext = [
+            ...inboundR1,
+            { id: "in_ephem_marker", role: "assistant", contentType: "text", text: "[marker]" },
+            { id: "in_followup", role: "user", contentType: "text", text: "continue after loop limit with long prompt " + "z".repeat(120) },
+        ] as CoreMessage[];
+
+        await withCacheCapture(sMid, async () => {
+            const p1 = { contents: r1Msgs };
+            noteForwardedBody(sMid, JSON.stringify(p1), r1Msgs.length, undefined, undefined, p1);
+            noteInboundMessages(sMid, inboundR1);
+            settleUsageReport(sMid, { total: 250_000, reportedCached: 240_000, output: 20, protocol: "google", upstream: "http://u" });
+
+            const pLoop = { contents: rMidLoop };
+            noteForwardedBody(sMid, JSON.stringify(pLoop), rMidLoop.length, undefined, undefined, pLoop);
+            settleUsageReport(sMid, { total: 280_000, reportedCached: 270_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        await withCacheCapture(sMid, async () => {
+            const pNext = { contents: nextTurnMsgs };
+            noteForwardedBody(sMid, JSON.stringify(pNext), nextTurnMsgs.length, undefined, undefined, pNext);
+            noteInboundMessages(sMid, inboundNext);
+            settleUsageReport(sMid, { total: 250_500, reportedCached: lowMiss ? 230_000 : 15_000, output: 20, protocol: "google", upstream: "http://u" });
+        });
+        const repMid = buildSessionCacheReport(sMid);
+        assert.equal(repMid.seam.suspects, 0);
+        assert.equal(repMid.seam.ephemeralLoop.count, lowMiss ? 0 : 1);
+        assert.equal(repMid.lines[repMid.lines.length - 1]?.prov, "ephemeral-loop");
+        assert.ok(repMid.stability.mid >= 1, `expected bodyClass=mid sample for lowMiss=${lowMiss}`);
+        assert.equal(repMid.stability.midExplained, repMid.stability.mid, `all mid divergences must be explained for lowMiss=${lowMiss}`);
+        const cacheText = handleAcpCache(sMid).text;
+        assert.ok(cacheText.includes("0 unexplained seams"), `expected 0 unexplained seams in report: ${cacheText}`);
+        if (!lowMiss) {
+            assert.ok(cacheText.includes("EPHEMERAL PROXY LOOP ROLLBACK"), `expected EPHEMERAL PROXY LOOP ROLLBACK section: ${cacheText}`);
+        }
     }
 
     // Negative control: divergence at preLoopMsgs - 1 when curMsgs !== preLoopMsgs (e.g. 51->35) MUST still trip seamSuspects
@@ -497,7 +559,7 @@ test("cache-ledger suppresses false mid-history seam when ephemeral loop end mer
     assert.equal(getCacheLedger(sNeg).seamEvents?.[0]?.msgIndex, preLen - 1);
 });
 
-test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap (10), and penultimate BUDGET WARNING", async () => {
+test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap (8 hits / 4 rounds), and penultimate BUDGET WARNING on all proxy tools", async () => {
     const core = createCore();
     const limit = 500_000; // keep context well below 90% (~65%) so new guards (not pressure gate) trigger
     const cfg = defaultConfig(limit);
@@ -596,12 +658,12 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             assert.ok(logs.some((l) => l.includes("paused acp_retrieve for #m00002")));
         }
 
-        // Part B: per-turn total cap (10) + penultimate round (MAX_LOOP_ROUNDS - 1) BUDGET WARNING
+        // Part B1: per-turn total hit cap (8) across batched parallel calls
         {
-            const s = createSession("loop-total-cap-and-budget-warn");
+            const s = createSession("loop-total-hit-cap-8");
             storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 500 });
             let cs = contentStoreOf(s);
-            for (let i = 1; i <= 11; i++) {
+            for (let i = 1; i <= 9; i++) {
                 const ref = `m${String(i).padStart(5, "0")}`;
                 cs = storeOriginal(cs, {
                     ref,
@@ -615,44 +677,51 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             }
             adoptContentStore(s, cs);
 
-            // Round 1 executes 2 hits; Rounds 2..9 execute 1 hit each => 10 hits total by end of Round 9.
-            // Round 9 is MAX_LOOP_ROUNDS - 1, so it gets BUDGET WARNING; Round 10 calls 11th ref => PAUSED by IN_TURN_MAX_RETRIEVE_HITS (10).
             const rounds: ParsedStreamEvent[][] = [
                 [
                     { kind: "usage", inputTokens: 320_000, cachedTokens: 300_000, outputTokens: 20 },
-                    { kind: "tool_call", callId: "k1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
-                    { kind: "tool_call", callId: "k2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002" }) },
+                    ...[1, 2, 3, 4].map((i) => ({
+                        kind: "tool_call" as const,
+                        callId: `h${i}`,
+                        name: "acp_retrieve",
+                        arguments: JSON.stringify({ ref: `m0000${i}` }),
+                    })),
                     { kind: "done", finishReason: "tool_calls" },
                 ],
-            ];
-            for (let r = 2; r <= MAX_LOOP_ROUNDS - 1; r++) {
-                const ref = `m${String(r + 1).padStart(5, "0")}`;
-                rounds.push([
-                    { kind: "usage", inputTokens: 320_000 + r * 100, cachedTokens: 319_000, outputTokens: 20 },
-                    { kind: "tool_call", callId: `k${r + 1}`, name: "acp_retrieve", arguments: JSON.stringify({ ref }) },
+                [
+                    { kind: "usage", inputTokens: 321_000, cachedTokens: 320_000, outputTokens: 20 },
+                    ...[5, 6, 7, 8].map((i) => ({
+                        kind: "tool_call" as const,
+                        callId: `h${i}`,
+                        name: "acp_retrieve",
+                        arguments: JSON.stringify({ ref: `m0000${i}` }),
+                    })),
                     { kind: "done", finishReason: "tool_calls" },
-                ]);
-            }
-            rounds.push([
-                { kind: "usage", inputTokens: 325_000, cachedTokens: 324_000, outputTokens: 20 },
-                { kind: "tool_call", callId: "k11", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00011" }) },
-                { kind: "done", finishReason: "tool_calls" },
-            ]);
-
-            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+                ],
+                [
+                    { kind: "usage", inputTokens: 322_000, cachedTokens: 321_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "h9", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00009" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 323_000, cachedTokens: 322_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter } = makeFakeLoopAdapter(rounds);
             const logs: string[] = [];
             const outChunks: string[] = [];
-            const ctx: LoopCtx = {
-                core,
-                config: cfg,
-                messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
-                session: s,
-                log: (m) => logs.push(m),
-                protocol: "google",
-            };
             for await (const chunk of runCompressLoop(
                 emptyStream(),
-                ctx,
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: (m) => logs.push(m),
+                    protocol: "google",
+                },
                 { contents: [] },
                 { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
                 adapter,
@@ -660,19 +729,168 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             )) {
                 outChunks.push(chunk.toString("utf8"));
             }
+            assert.ok(
+                logs.some((l) => l.includes("paused acp_retrieve (in-turn retrieve hit limit 8)")),
+                "9th retrieve hit must pause under IN_TURN_MAX_RETRIEVE_HITS (8)",
+            );
+            assert.ok(
+                outChunks.join("").includes("acp_retrieve PAUSED: reached 8 in-turn retrieval(s) (budget 8)"),
+                "round 3 marker must show 8-hit pause",
+            );
+        }
+
+        // Part B2: per-turn retrieve round cap (4) with parallel batch execution in Round 4
+        {
+            const s = createSession("loop-round-cap-4");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 500 });
+            let cs = contentStoreOf(s);
+            for (let i = 1; i <= 6; i++) {
+                const ref = `m${String(i).padStart(5, "0")}`;
+                cs = storeOriginal(cs, {
+                    ref,
+                    rawId: `raw_${ref}`,
+                    text: `small-${i}\nline2`,
+                    tokens: 20,
+                    toolName: "read_file",
+                    kind: "file read",
+                    head: `head ${i}`,
+                });
+            }
+            adoptContentStore(s, cs);
+
+            const rounds: ParsedStreamEvent[][] = [
+                [
+                    { kind: "usage", inputTokens: 320_000, cachedTokens: 300_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "r1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 321_000, cachedTokens: 320_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "r2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 322_000, cachedTokens: 321_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "r3", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00003" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    // Round 4 executes 2 parallel calls cleanly before round cap trips on Round 5
+                    { kind: "usage", inputTokens: 323_000, cachedTokens: 322_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "r4a", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00004" }) },
+                    { kind: "tool_call", callId: "r4b", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00005" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 324_000, cachedTokens: 323_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "r5", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00006" }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 325_000, cachedTokens: 324_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const outChunks: string[] = [];
+            for await (const chunk of runCompressLoop(
+                emptyStream(),
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: (m) => logs.push(m),
+                    protocol: "google",
+                },
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                outChunks.push(chunk.toString("utf8"));
+            }
+            const r5InputMsgs = builtRequests[3]!.msgs;
+            const r4aRes = r5InputMsgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "r4a");
+            const r4bRes = r5InputMsgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "r4b");
+            assert.ok(r4aRes && !(r4aRes.text ?? "").includes("PAUSED"), "parallel call 1 in Round 4 must execute");
+            assert.ok(r4bRes && !(r4bRes.text ?? "").includes("PAUSED"), "parallel call 2 in Round 4 must share 1 retrieve round");
+            assert.ok(
+                logs.some((l) => l.includes("paused acp_retrieve (in-turn retrieve round limit 4)")),
+                "5th retrieve round (with only 5 hits < 8) must pause under IN_TURN_MAX_RETRIEVE_ROUNDS (4)",
+            );
+            assert.ok(
+                outChunks.join("").includes("acp_retrieve PAUSED: reached 4 in-turn retrieval round(s)"),
+                "round 5 marker must show 4-round pause",
+            );
+        }
+
+        // Part B3: penultimate round (MAX_LOOP_ROUNDS - 1) BUDGET WARNING fires on BOTH acp_retrieve AND non-retrieve proxy tools
+        {
+            const s = createSession("loop-penultimate-budget-warning-all-tools");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 500 });
+            let cs = contentStoreOf(s);
+            cs = storeOriginal(cs, {
+                ref: "m00001",
+                rawId: "raw_m00001",
+                text: "small-1\nline2",
+                tokens: 20,
+                toolName: "read_file",
+                kind: "file read",
+                head: "head 1",
+            });
+            adoptContentStore(s, cs);
+
+            const rounds: ParsedStreamEvent[][] = [];
+            for (let r = 1; r <= MAX_LOOP_ROUNDS - 2; r++) {
+                rounds.push([
+                    { kind: "usage", inputTokens: 320_000 + r * 100, cachedTokens: 319_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: `st_${r}`, name: "acp_status", arguments: "{}" },
+                    { kind: "done", finishReason: "tool_calls" },
+                ]);
+            }
+            rounds.push([
+                { kind: "usage", inputTokens: 325_000, cachedTokens: 324_000, outputTokens: 20 },
+                { kind: "tool_call", callId: "r9_ret", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
+                { kind: "tool_call", callId: "r9_stat", name: "acp_status", arguments: "{}" },
+                { kind: "done", finishReason: "tool_calls" },
+            ]);
+            rounds.push([
+                { kind: "usage", inputTokens: 326_000, cachedTokens: 325_000, outputTokens: 20 },
+                { kind: "text", delta: "Final answer." },
+                { kind: "done", finishReason: "stop" },
+            ]);
+
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            for await (const _chunk of runCompressLoop(
+                emptyStream(),
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: () => {},
+                    protocol: "google",
+                },
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                // drain
+            }
             const r10Built = builtRequests[MAX_LOOP_ROUNDS - 2]!.msgs;
-            const r9Res = r10Built.find((m) => m.contentType === "tool-result" && m.toolCallId === "k10");
+            const r9Ret = r10Built.find((m) => m.contentType === "tool-result" && m.toolCallId === "r9_ret");
+            const r9Stat = r10Built.find((m) => m.contentType === "tool-result" && m.toolCallId === "r9_stat");
             assert.ok(
-                r9Res && (r9Res.text ?? "").includes(`acp_retrieve BUDGET WARNING: round ${MAX_LOOP_ROUNDS - 1}/${MAX_LOOP_ROUNDS}`),
-                "penultimate round must append BUDGET WARNING to retrieve tool result",
+                r9Ret && (r9Ret.text ?? "").includes(`acp_retrieve BUDGET WARNING: round ${MAX_LOOP_ROUNDS - 1}/${MAX_LOOP_ROUNDS}`),
+                "penultimate round must append BUDGET WARNING to acp_retrieve",
             );
             assert.ok(
-                logs.some((l) => l.includes("paused acp_retrieve (in-turn retrieve hit limit 10)")),
-                "11th retrieve hit must pause under IN_TURN_MAX_RETRIEVE_HITS (10)",
-            );
-            assert.ok(
-                outChunks.join("").includes("acp_retrieve PAUSED: reached 10 in-turn retrieval(s)"),
-                "round 10 marker must show total-hit pause",
+                r9Stat && (r9Stat.text ?? "").includes(`acp_status BUDGET WARNING: round ${MAX_LOOP_ROUNDS - 1}/${MAX_LOOP_ROUNDS}`),
+                "penultimate round must also append BUDGET WARNING to non-retrieve proxy tools",
             );
         }
     } finally {

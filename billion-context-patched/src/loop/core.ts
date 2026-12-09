@@ -44,7 +44,8 @@ import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text
 
 export const MAX_LOOP_ROUNDS = 10;
 const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
-const IN_TURN_MAX_RETRIEVE_HITS = 10;
+const IN_TURN_MAX_RETRIEVE_HITS = 8;
+const IN_TURN_MAX_RETRIEVE_ROUNDS = 4;
 
 /** Keep the shared view's identity without expanding long histories into function arguments. */
 function replaceMessages(target: CoreMessage[], source: readonly CoreMessage[]): void {
@@ -663,6 +664,7 @@ export async function* runCompressLoop(
     let round1ReportedInputTokens = 0;
     let latestRoundInputTokens = 0;
     let turnRetrieveHits = 0;
+    let turnRetrieveRounds = 0;
     let turnRetrievedInlineTokens = 0;
     const turnRetrieveCountByRef = new Map<string, number>();
     const turnExportedRetrievePathByRef = new Map<string, string>();
@@ -1527,6 +1529,7 @@ export async function* runCompressLoop(
             }
 
             let realCalls = 0;
+            let roundExecutedRetrieve = false;
             const realToolCalls: ToolCallEmit[] = [];
             const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
             // #5220: the marker lines ACTUALLY streamed to the client this round
@@ -1595,6 +1598,11 @@ export async function* runCompressLoop(
                         result = toolOk(
                             `[${call.name} PAUSED: reached ${turnRetrieveHits} in-turn retrieval(s) (budget ${IN_TURN_MAX_RETRIEVE_HITS}). Stop paging archived blobs and produce your response or host tool call now using the retrieved content above.]`,
                         );
+                    } else if (isRetrieveCall && round >= 2 && turnRetrieveRounds >= IN_TURN_MAX_RETRIEVE_ROUNDS) {
+                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve round limit ${IN_TURN_MAX_RETRIEVE_ROUNDS})`);
+                        result = toolOk(
+                            `[${call.name} PAUSED: reached ${turnRetrieveRounds} in-turn retrieval round(s) (budget ${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds / ${IN_TURN_MAX_RETRIEVE_HITS} hits). Stop serial paging and produce your response or host tool call now using the retrieved content above; batch multiple ${call.name} calls in one turn when needed.]`,
+                        );
                     } else {
                         result = await withSessionLock(ctx.session, async () => {
                             const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
@@ -1608,16 +1616,17 @@ export async function* runCompressLoop(
                         }
                         if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${call.name} skipped:`)) {
                             turnRetrieveHits += 1;
+                            roundExecutedRetrieve = true;
                             turnRetrievedInlineTokens += Math.ceil(result.text.length / 4);
                             if (rawRetrieveRef) {
                                 turnRetrieveCountByRef.set(rawRetrieveRef, (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) + 1);
                             }
                         }
                     }
-                    if (isRetrieveCall && round === MAX_LOOP_ROUNDS - 1) {
+                    if (round === MAX_LOOP_ROUNDS - 1) {
                         result = {
                             ...result,
-                            text: `${result.text}\n\n[${call.name} BUDGET WARNING: round ${round}/${MAX_LOOP_ROUNDS} — this is the final proxy-tool round. Do NOT call ${call.name} again on the next step or this turn will stop at the loop limit; produce your response or host tool call now using the content above.]`,
+                            text: `${result.text}\n\n[${call.name} BUDGET WARNING: round ${round}/${MAX_LOOP_ROUNDS} — this is the final proxy-tool round. Do NOT call any proxy tool again on the next step or this turn will stop at the loop limit; produce your response or host tool call now using the content above.]`,
                         };
                     }
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
@@ -1636,6 +1645,7 @@ export async function* runCompressLoop(
                     realCalls += 1;
                 }
             }
+            if (roundExecutedRetrieve) turnRetrieveRounds += 1;
 
             if (ctx.debug) {
                 const callSummary = allCalls.map(c => {

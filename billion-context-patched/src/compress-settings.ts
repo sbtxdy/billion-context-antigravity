@@ -265,7 +265,7 @@ const COMPACT_TOOL_PROMPTS: ToolPrompts = {
         },
     },
     acp_retrieve: {
-        description: "Retrieve full text (or line/regex slice) of a stored [acp-stored #mNNNNN] placeholder; very large unsliced outputs export to a file.",
+        description: "Retrieve full text (or line/regex slice) of a stored [acp-stored #mNNNNN] placeholder; very large unsliced outputs export to a file. Batch multiple refs in one turn (or alongside real tool calls) instead of serial single-ref rounds.",
         paramDescriptions: {
             ref: "mNNNNN ref from an [acp-stored] placeholder.",
             lineStart: "1-based start line.",

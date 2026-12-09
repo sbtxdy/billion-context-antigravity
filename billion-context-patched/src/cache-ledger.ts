@@ -166,7 +166,7 @@ interface LedgerLine {
      *  of host churn). Sparse: omitted unless booked. The seam arm sets `seam`
      *  above instead. Lets the web trajectory chart paint the same bucket
      *  membership the economics card aggregates. */
-    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate";
+    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate" | "ephemeral-loop";
     /** #1535: 1 iff `model` differs from the previous sample's KNOWN model
      *  (unknown sides never flag); marks the re-billed stable prefix on the
      *  first request after a model switch. Sparse: omitted unless set. */
@@ -366,6 +366,10 @@ interface CacheLedger {
          *  without a compress fold claiming the break. Sparse: omitted when 0. */
         emergencyTruncateSeams?: number;
         emergencyTruncateMissed?: number;
+        /** Mid-history breaks attributed to upstream prefix eviction after Round 2+
+         *  ephemeral proxy tool frames were dropped on the next client turn. Sparse. */
+        ephemeralLoopSeams?: number;
+        ephemeralLoopMissed?: number;
         /** #2929: the provider-side arm split by idle gap — samples settled more
          *  than PROVIDER_TTL_GAP_MS after the previous sample are normal TTL
          *  expiry, not an abnormal provider failure. */
@@ -1317,6 +1321,64 @@ function messagesArrayCloseOffset(body: Buffer): number | null {
     return null;
 }
 
+function isEphemeralLoopReplacement(
+    prev: SeamSlot,
+    cur: SeamSlot,
+    parsedLcp?: ReturnType<typeof seamLcp>,
+): boolean {
+    if (prev.endedWithLoopFrames !== true || prev.preLoopMsgs === undefined || prev.preLoopMsgs <= 0) {
+        return false;
+    }
+    const prevCapped = prev.bytes > SEAM_BODY_CAP;
+    const curCapped = cur.bytes > SEAM_BODY_CAP;
+    const hasFpPair =
+        prev.msgFps !== undefined &&
+        cur.msgFps !== undefined &&
+        prev.msgFps.length > 0 &&
+        cur.msgFps.length > 0;
+    let fpDivIdx = -1;
+    let sysToolsChanged = false;
+    if (hasFpPair) {
+        const pFps = prev.msgFps!;
+        const cFps = cur.msgFps!;
+        sysToolsChanged =
+            prev.sysToolsFp !== undefined &&
+            cur.sysToolsFp !== undefined &&
+            prev.sysToolsFp !== cur.sysToolsFp;
+        let k = 0;
+        const lim = Math.min(pFps.length, cFps.length);
+        while (k < lim && pFps[k] === cFps[k]) k++;
+        fpDivIdx = k;
+    } else if (!prevCapped && !curCapped) {
+        try {
+            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>);
+            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>);
+            if (pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp) {
+                sysToolsChanged = true;
+            }
+        } catch { /* ignore unparseable */ }
+    }
+    if (sysToolsChanged) return false;
+    const f = hasFpPair ? undefined : (parsedLcp ?? (!prevCapped && !curCapped ? seamLcp(prev.head, cur.head) : undefined));
+    const loopDivIdx = hasFpPair ? fpDivIdx : (f ? f.msgIndex : null);
+    const loopPrevMsgs = hasFpPair ? prev.msgFps!.length : (f ? f.prevMsgs : null);
+    const loopCurMsgs = hasFpPair ? cur.msgFps!.length : (f ? f.curMsgs : null);
+    return (
+        loopDivIdx !== null &&
+        loopPrevMsgs !== null &&
+        (
+            (loopDivIdx >= prev.preLoopMsgs && loopDivIdx < loopPrevMsgs) ||
+            (
+                prev.preLoopMsgs >= 2 &&
+                loopCurMsgs !== null &&
+                loopPrevMsgs > prev.preLoopMsgs &&
+                loopCurMsgs === prev.preLoopMsgs &&
+                loopDivIdx === prev.preLoopMsgs - 1
+            )
+        )
+    );
+}
+
 function detectSeam(session: Session, led: CacheLedger): void {
     const line = led.lines[led.lines.length - 1];
     if (!line || line.unk === 1 || line.missed <= 0) return;
@@ -1406,37 +1468,14 @@ function detectSeam(session: Session, led: CacheLedger): void {
         // the next client turn keeps [0..preLoopMsgs-1] + system/tools byte-identical
         // while only replacing those trailing loop frames (including equal message
         // counts like 9->9), do not flag a false mid-history prefix break.
-        if (prev.endedWithLoopFrames === true && prev.preLoopMsgs !== undefined && prev.preLoopMsgs > 0) {
-            let loopSysToolsChanged = sysToolsChanged;
-            if (!hasFpPair && !prevCapped && !curCapped) {
-                try {
-                    const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>);
-                    const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>);
-                    if (pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp) {
-                        loopSysToolsChanged = true;
-                    }
-                } catch { /* ignore unparseable */ }
+        if (isEphemeralLoopReplacement(prev, cur, f)) {
+            line.prov = "ephemeral-loop";
+            agg.ephemeralLoopSeams = (agg.ephemeralLoopSeams ?? 0) + 1;
+            agg.ephemeralLoopMissed = (agg.ephemeralLoopMissed ?? 0) + line.tr;
+            if (agg.ephemeralLoopSeams === 1) {
+                loggerLog("info", `[${session.id}] [cache-seam] mid-history break attributed to ephemeral proxy loop rollback: hit ${line.hitPct}% (re-billed=${Math.round(line.tr)} tok) — upstream evicted prefix after round-2+ proxy tool frames were dropped, not a rebuild seam`);
             }
-            const loopDivIdx = hasFpPair ? fpDivIdx : (!prevCapped && !curCapped ? f.msgIndex : null);
-            const loopPrevMsgs = hasFpPair ? prev.msgFps!.length : (!prevCapped && !curCapped ? f.prevMsgs : null);
-            const loopCurMsgs = hasFpPair ? cur.msgFps!.length : (!prevCapped && !curCapped ? f.curMsgs : null);
-            if (
-                !loopSysToolsChanged &&
-                loopDivIdx !== null &&
-                loopPrevMsgs !== null &&
-                (
-                    (loopDivIdx >= prev.preLoopMsgs && loopDivIdx < loopPrevMsgs) ||
-                    (
-                        prev.preLoopMsgs >= 2 &&
-                        loopCurMsgs !== null &&
-                        loopPrevMsgs > prev.preLoopMsgs &&
-                        loopCurMsgs === prev.preLoopMsgs &&
-                        loopDivIdx === prev.preLoopMsgs - 1
-                    )
-                )
-            ) {
-                return;
-            }
+            return;
         }
         // When both sides carry per-message fingerprints past SEAM_BODY_CAP, decide
         // rewind / pure-append / mid-history-break directly from those exact hashes
@@ -1621,7 +1660,7 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         line.rs === 1 || line.sdtr === 1 || line.abortedNear === 1 ||
         line.cause !== undefined || line.foldSeq !== null
     ) return;
-    if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep") return;
+    if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep" || line.prov === "ephemeral-loop") return;
     const gapRefAt = sentAt !== undefined && Number.isFinite(sentAt) ? Math.min(sentAt, line.at) : line.at;
     const gapMs = Math.max(0, gapRefAt - prev.at);
     if (!Number.isFinite(gapMs) || gapMs < 30_000) return;
@@ -2784,13 +2823,15 @@ export function settleUsageReport(
     // interpretation. Digest equality decides; the LCP offset localizes where
     // a divergence started when both full bodies were retained.
     const curSlot = pendingCapture(session).sentBody;
+    let curLine: LedgerLine | undefined;
+    let prevSlot: SeamSlot | undefined;
     if (curSlot !== undefined) {
-        const curLine = led.lines[led.lines.length - 1];
+        curLine = led.lines[led.lines.length - 1];
         if (curLine !== undefined) {
             curLine.bd = curSlot.digest;
             const settled = session.transient?.settledBody;
             const backwards = curSlot.order !== undefined && settled?.order !== undefined && curSlot.order <= settled.order;
-            const prevSlot = backwards ? undefined : settled;
+            prevSlot = backwards ? undefined : settled;
             if (backwards) curLine.evidence = "out-of-order";
             if (prevSlot !== undefined) {
                 if (curSlot.digest === prevSlot.digest) {
@@ -2846,6 +2887,26 @@ export function settleUsageReport(
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.
     detectSeam(session, led);
+    if (
+        curLine !== undefined &&
+        curLine.bs === "mid" &&
+        curLine.prov === undefined &&
+        curLine.foldSeq === null &&
+        curLine.sw !== 1 &&
+        curLine.pw !== 1 &&
+        curLine.uw !== 1 &&
+        curLine.kw !== 1 &&
+        curLine.sf !== 1 &&
+        curLine.pf !== 1 &&
+        curLine.ef !== 1 &&
+        curLine.rs !== 1 &&
+        curLine.cause === undefined &&
+        prevSlot !== undefined &&
+        curSlot !== undefined &&
+        isEphemeralLoopReplacement(prevSlot, curSlot)
+    ) {
+        curLine.prov = "ephemeral-loop";
+    }
     const hadUpstreamError = session.transient?.upstreamErrorSinceLastSettle === true;
     if (hadUpstreamError && s.total > 0 && session.transient) {
         delete session.transient.upstreamErrorSinceLastSettle;
@@ -2976,7 +3037,7 @@ interface BiliCacheReport extends CacheReport {
     recovery?: RecoveryReport;
     stability: BodyStability;
     /** #2131: line set widened with the per-call body-stability fields. */
-    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate" }>;
+    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "batch-prune" | "emergency-truncate" | "ephemeral-loop" }>;
     modelSwitches: ModelSwitchStats;
     /** #3803: host generation-parameter switches (reasoning effort / thinking config) — a provider cache-namespace flip that re-bills the whole stable prefix once, distinct from any byte change. */
     effSwitches: ModelSwitchStats;
@@ -3000,7 +3061,7 @@ interface BiliCacheReport extends CacheReport {
      *  is booked as new content, never as a prefix re-pay. */
     initialBills: { samples: number; inputTokens: number };
     invalidation: InvalidationTokenBreakdown;
-    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number }; emergencyTruncate: { count: number; missed: number } };
+    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number }; emergencyTruncate: { count: number; missed: number }; ephemeralLoop: { count: number; missed: number } };
 }
 
 export function buildSessionCacheReport(session: Session): BiliCacheReport {
@@ -3115,7 +3176,8 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
                 l.sf === 1 || l.pf === 1 || l.ef === 1 || l.rs === 1 ||
                 l.cause !== undefined ||
                 l.prov === "batch-prune" || l.prov === "emergency-truncate" ||
-                l.prov === "orphan-sweep" || l.prov === "rewind" || l.prov === "client"
+                l.prov === "orphan-sweep" || l.prov === "rewind" || l.prov === "client" ||
+                l.prov === "ephemeral-loop"
             ) {
                 midExplained += 1;
             }
@@ -3307,7 +3369,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         invalidation,
         stability,
         recovery,
-        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 }, emergencyTruncate: { count: a.emergencyTruncateSeams ?? 0, missed: a.emergencyTruncateMissed ?? 0 } },
+        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 }, emergencyTruncate: { count: a.emergencyTruncateSeams ?? 0, missed: a.emergencyTruncateMissed ?? 0 }, ephemeralLoop: { count: a.ephemeralLoopSeams ?? 0, missed: a.ephemeralLoopMissed ?? 0 } },
     };
 }
 
@@ -3514,6 +3576,10 @@ function formatSeam(r: BiliCacheReport): string {
     if (r.seam.orphanSweep.count > 0) {
         out.push("🧹 ORPHAN CLEANUP SEAM (proactive failed-compress rotation — #3769)");
         out.push(`  ${r.seam.orphanSweep.count} sample(s) · ${fmtTok(r.seam.orphanSweep.missed)} tok re-billed when failed-compress records were rotated out of history without a fold claiming the break — bili's own cleanup, not an upstream or host rewrite`);
+    }
+    if (r.seam.ephemeralLoop.count > 0) {
+        out.push("↻ EPHEMERAL PROXY LOOP ROLLBACK (round-2+ proxy frames dropped on next turn)");
+        out.push(`  ${r.seam.ephemeralLoop.count} sample(s) · ${fmtTok(r.seam.ephemeralLoop.missed)} tok re-billed after non-fold proxy tool loop rounds — upstream evicted the pre-loop prefix on branch rollback, not a rebuild seam`);
     }
     if (r.seam.abortCorrelated > 0) {
         out.push("⏻ ABORT-CORRELATED");

@@ -633,17 +633,36 @@ export function snapshotPressureNudgeGate(session: Session): { existed: boolean;
     return { existed, value };
 }
 
+export function canGrantSnipYieldNudge(session: Session): boolean {
+    const raw = session.metadata[PRESSURE_NUDGE_GATE_KEY];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return true;
+    const g = raw as Record<string, unknown>;
+    const prevKey = typeof g["reductionKey"] === "string" ? g["reductionKey"] : undefined;
+    if (prevKey !== reductionKeyOf(session)) return true;
+    return g["snipYieldGranted"] !== true;
+}
+
 export function stampPressureNudgeGate(
     session: Session,
     level: PressureNudgeLevel,
     tokenCount: number,
     now: number = Date.now(),
+    opts?: { snipYieldGranted?: boolean },
 ): void {
+    const curKey = reductionKeyOf(session);
+    const raw = session.metadata[PRESSURE_NUDGE_GATE_KEY];
+    const prevObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+    const preserveGranted =
+        prevObj !== undefined &&
+        prevObj["reductionKey"] === curKey &&
+        prevObj["snipYieldGranted"] === true;
+    const snipYieldGranted = opts?.snipYieldGranted === true || preserveGranted;
     session.metadata[PRESSURE_NUDGE_GATE_KEY] = {
         at: now,
         tokens: tokenCount,
-        reductionKey: reductionKeyOf(session),
+        reductionKey: curKey,
         level,
+        ...(snipYieldGranted ? { snipYieldGranted: true } : {}),
     };
 }
 
