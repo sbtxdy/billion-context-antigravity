@@ -25,6 +25,9 @@ export function formatBytes(n: number): string {
 // and does not advise restarting the session or enabling compression — neither
 // follows from elapsed time alone, and a restart is a lossy action.
 const SLOW_SESSION_MS_WARN = 1000;
+const SMALL_SESSION_MSG_CAP = 50;
+const SMALL_SESSION_BYTES_CAP = 512 * 1024;
+const READ_BODY_BREAKDOWN_MS = 50;
 // #5907 follow-up: the warn fires ONCE per session per process — a 3k-msg
 // session exceeds the wall budget on EVERY turn, so re-logging each turn
 // floods the log while adding nothing; the first occurrence carries the full
@@ -37,16 +40,33 @@ export function _resetSlowSessionWarnedForTest(): void {
     SLOW_SESSION_WARNED.clear();
 }
 
-export function logRequestCost(log: (level: string, msg: string) => void, sessionId: string, msgs: number | null, inboundBytes: number, t0: number, outbound?: string | Buffer): void {
-    const ms = Math.max(0, Math.round(performance.now() - t0));
+export function logRequestCost(
+    log: (level: string, msg: string) => void,
+    sessionId: string,
+    msgs: number | null,
+    inboundBytes: number,
+    t0: number,
+    outbound?: string | Buffer,
+    bodyDoneAt?: number,
+): void {
+    const now = performance.now();
+    const ms = Math.max(0, Math.round(now - t0));
+    let readBodyMs = 0;
+    let procMs = ms;
+    if (typeof bodyDoneAt === "number" && Number.isFinite(bodyDoneAt)) {
+        const clamped = Math.min(now, Math.max(t0, bodyDoneAt));
+        readBodyMs = Math.max(0, Math.round(clamped - t0));
+        procMs = Math.max(0, Math.round(now - clamped));
+    }
+    const splitField = readBodyMs >= READ_BODY_BREAKDOWN_MS ? ` (readBody=${readBodyMs}ms, proc=${procMs}ms)` : "";
     const outboundField = outbound !== undefined ? `, outbound=${formatBytes(Buffer.byteLength(outbound))}` : "";
     const view = currentFetchTransport() ? ", view=ws-expanded" : "";
-    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${view}`);
+    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${splitField}${view}`);
     // #5408: this line is THE observation point — a hot-at-attach session that
     // never produces one is silent compression loss (the incident signature).
     noteRequest(sessionId);
-    if (ms > SLOW_SESSION_MS_WARN && !SLOW_SESSION_WARNED.has(sessionId)) {
-        SLOW_SESSION_WARNED.set(sessionId, ms);
+    if (procMs > SLOW_SESSION_MS_WARN && !SLOW_SESSION_WARNED.has(sessionId)) {
+        SLOW_SESSION_WARNED.set(sessionId, procMs);
         while (SLOW_SESSION_WARNED.size > MAX_SLOW_SESSION_WARNED) {
             const oldest = SLOW_SESSION_WARNED.keys().next().value;
             if (oldest === undefined) break;
@@ -55,6 +75,8 @@ export function logRequestCost(log: (level: string, msg: string) => void, sessio
         // bytes/4 is the repo-wide optimistic token floor (same caliber as the
         // oversize gates) — labeled est because JSON overhead skews it high.
         const estTok = Math.round(inboundBytes / 4);
-        log("warn", `[${sessionId}] slow-session: ${msgs ?? "?"} msgs / inbound=${formatBytes(inboundBytes)} (~${estTok} est tok) took local=${ms}ms — past the ${SLOW_SESSION_MS_WARN}ms wall-clock budget (#5744); measured facts only, cause not attributed — not evidence of event-loop starvation (#4528); the session has grown large — consider \`bili sessions rm ${sessionId}\` (#5907)`);
+        const isLargePayload = inboundBytes >= SMALL_SESSION_BYTES_CAP || msgs === null || msgs >= SMALL_SESSION_MSG_CAP;
+        const cleanupTail = isLargePayload ? `; the session has grown large — consider \`bili sessions rm ${sessionId}\` (#5907)` : "";
+        log("warn", `[${sessionId}] slow-session: ${msgs ?? "?"} msgs / inbound=${formatBytes(inboundBytes)} (~${estTok} est tok) took local=${ms}ms${splitField} — past the ${SLOW_SESSION_MS_WARN}ms wall-clock budget (#5744); measured facts only, cause not attributed — not evidence of event-loop starvation (#4528)${cleanupTail}`);
     }
 }

@@ -73,8 +73,8 @@
   "sessions": {
     "gc": {
       "enabled": true,
-      "maxAgeDays": 7,
-      "maxAgeDaysWithBlocks": 14
+      "maxAgeDays": 4,
+      "maxAgeDaysWithBlocks": 7
     }
   },
   "providers": {

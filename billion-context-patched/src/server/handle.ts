@@ -207,12 +207,14 @@ async function handleRequest(
     // reception + parse + processTurn + rebuild/serialize, i.e. everything bili
     // does before handing off. inboundBytes stays the raw wire size (pre-decode).
     const reqT0 = performance.now();
+    let bodyDoneT0: number | undefined;
     let inboundBytes = 0;
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
     try {
         bodyBuffer = await readBody(req);
+        bodyDoneT0 = performance.now();
         inboundBytes = bodyBuffer.length;
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
@@ -1090,7 +1092,7 @@ async function handleRequest(
                         },
                     }));
                 }
-                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
+                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0);
                 return;
             }
             const sideReason = sideLane.reason;
@@ -1107,7 +1109,7 @@ async function handleRequest(
                 compressInjected: false,
                 sidePassthrough: true,
             };
-            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
+            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0);
             acquireInFlight(session);
             try {
                 await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
@@ -1736,7 +1738,7 @@ async function handleRequest(
                                 }));
                             }
                         }
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0);
                         return null;
                     }
                     if (outcome !== initialPrepared && initialPrepared.sysPromptRollback && !outcome.sysPromptRollback) {
@@ -1862,7 +1864,7 @@ async function handleRequest(
                 };
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, bodyDoneT0);
                     }, releaseRequestInput);
                 } finally {
                     releaseRequestInput();

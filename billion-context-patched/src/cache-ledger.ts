@@ -385,6 +385,11 @@ interface CacheLedger {
          *  abort/retry churn correlates with prefix misses (the retried
          *  request carries a rewritten tail). Correlation, not causation. */
         abortCorrelated: number;
+        /** Gemini 4 2048-token implicit-cache tail block boundary re-bills
+         *  (deltaInput < 2050 and ttlRepay <= 2050 without a higher-priority
+         *  switch cause). Sparse: omitted when 0 to keep goldens byte-identical. */
+        tailGranularityHits?: number;
+        tailGranularityMissed?: number;
     };
     /** #1592-family: bounded forensic log of suspected mid-history cache-seam
      *  breaks (consecutive outbound bodies diverged with no structural
@@ -1947,6 +1952,9 @@ export function isGemini4Model(model: string | undefined): boolean {
     return /^gemini-4(?:[-_]|$)/i.test(base);
 }
 
+const GEMINI4_TAIL_GRANULARITY_MAX_TOKENS = 2050;
+const INVALIDATION_WARN_MIN_REMAINING_TOKENS = 1000;
+
 /** Record one provider usage report into the session ledger. `input` must be
  *  NORMALIZED (cached included — promptInputTotal semantics). `cached === null`
  *  means the provider reported NO cache-hit tokens (unmeasurable): such samples
@@ -2341,7 +2349,17 @@ export function recordCacheSample(
     else if (cause === "wire") agg.wireSwitchMissed += dec.ttlRepay;
     else if (cause === "upstream") agg.upstreamSwitchMissed += dec.ttlRepay;
     else if (cause === "restart") agg.restartDropMissed += dec.ttlRepay;
-    if (cause !== null) agg.attributedMissed += dec.ttlRepay;
+    const tailGranularityRebill =
+        smallDeltaTailReprocess &&
+        cause === null &&
+        dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
+    if (cause !== null) {
+        agg.attributedMissed += dec.ttlRepay;
+    } else if (tailGranularityRebill) {
+        agg.tailGranularityHits = (agg.tailGranularityHits ?? 0) + 1;
+        agg.tailGranularityMissed = (agg.tailGranularityMissed ?? 0) + dec.ttlRepay;
+        agg.attributedMissed += dec.ttlRepay;
+    }
     // Advance the trackers (measured samples only): a warm line retires every open cold-window, an expired
     // window drops out, and a fresh change opens/replaces it.
     if (isWarm) {
@@ -2983,6 +3001,8 @@ interface InvalidationTokenBreakdown {
     wire: number;
     upstream: number;
     restart: number;
+    /** Gemini 4 2048-token implicit-cache tail block boundary re-bills. */
+    tailGranularity: number;
     /** Residual stable-prefix miss NOT charged to any named cause — the true
      *  upstream TTL/eviction/wire-rewrite remainder (kernel cannot name it). */
     remaining: number;
@@ -3056,6 +3076,7 @@ interface BiliCacheReport extends CacheReport {
     wireSwitches: ModelSwitchStats;
     upstreamSwitches: ModelSwitchStats;
     restartDrops: ModelSwitchStats;
+    tailGranularity: { count: number; missedTokens: number };
     unmeasured: { samples: number; inputTokens: number };
     /** #1891: first-bill samples with no prior baseline — their uncached input
      *  is booked as new content, never as a prefix re-pay. */
@@ -3150,6 +3171,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         wire: a.wireSwitchMissed,
         upstream: a.upstreamSwitchMissed,
         restart: a.restartDropMissed,
+        tailGranularity: a.tailGranularityMissed ?? 0,
         remaining: Math.max(0, a.tr - a.attributedMissed),
     };
     // #2131: per-call body-stability proof + hit-rate context checks (size
@@ -3364,6 +3386,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         wireSwitches: { count: a.wireSwitches, missedTokens: a.wireSwitchMissed, events: switchEvents((l) => l.pw === 1 && l.proto !== undefined, (l) => l?.proto, "wire") },
         upstreamSwitches: { count: a.upstreamSwitches, missedTokens: a.upstreamSwitchMissed, events: switchEvents((l) => l.uw === 1 && l.up !== undefined, (l) => l?.up, "upstream") },
         restartDrops: { count: a.restartDrops, missedTokens: a.restartDropMissed, events: restartEvents },
+        tailGranularity: { count: a.tailGranularityHits ?? 0, missedTokens: a.tailGranularityMissed ?? 0 },
         unmeasured: { samples: a.unknownSamples, inputTokens: a.unknownInput },
         initialBills: { samples: a.nbSamples, inputTokens: a.nbInput },
         invalidation,
@@ -3590,7 +3613,7 @@ function formatSeam(r: BiliCacheReport): string {
 
 function formatInvalidation(r: BiliCacheReport): string {
     const b = r.invalidation;
-    const named = b.model + b.effort + b.key + b.prompt + b.projection + b.wire + b.upstream + b.restart;
+    const named = b.model + b.effort + b.key + b.prompt + b.projection + b.wire + b.upstream + b.restart + b.tailGranularity;
     const total = named + b.remaining;
     const out: string[] = ["CACHE INVALIDATION"];
     out.push(`  stable-prefix re-bill by cause (mutually exclusive, sums to total): ${fmtTok(named)} tok charged · ${fmtTok(b.remaining)} tok unattributed (upstream TTL/eviction/wire rewrite)`);
@@ -3602,11 +3625,14 @@ function formatInvalidation(r: BiliCacheReport): string {
     out.push(`    wire switch:     ${fmtTok(b.wire)} (${r.wireSwitches.count})`);
     out.push(`    upstream switch: ${fmtTok(b.upstream)} (${r.upstreamSwitches.count})`);
     out.push(`    restart/refork:  ${fmtTok(b.restart)} (${r.restartDrops.count})`);
+    if (b.tailGranularity > 0 || r.tailGranularity.count > 0) {
+        out.push(`    tail granularity: ${fmtTok(b.tailGranularity)} (${r.tailGranularity.count}) — Gemini 4 2048-token implicit-cache tail block boundary (expected provider chunking, not an eviction)`);
+    }
     // #1847: a dominant unattributed residual with NO observed cause is the misleading case — the README
     // triage order would steer users to "③ bili bug". Name it explicitly as expected provider-side behavior.
-    if (b.remaining > 0 && total > 0 && b.remaining / total >= 0.5) {
+    if (b.remaining >= INVALIDATION_WARN_MIN_REMAINING_TOKENS && total > 0 && b.remaining / total >= 0.5) {
         const pct = Math.round((b.remaining / total) * 100);
-        const noCauseEver = r.modelSwitches.count === 0 && r.effSwitches.count === 0 && r.keySwitches.count === 0 && r.promptSwitches.count === 0 && r.projSwitches.count === 0 && r.wireSwitches.count === 0 && r.upstreamSwitches.count === 0 && r.restartDrops.count === 0;
+        const noCauseEver = r.modelSwitches.count === 0 && r.effSwitches.count === 0 && r.keySwitches.count === 0 && r.promptSwitches.count === 0 && r.projSwitches.count === 0 && r.wireSwitches.count === 0 && r.upstreamSwitches.count === 0 && r.restartDrops.count === 0 && r.tailGranularity.count === 0;
         out.push(noCauseEver
             ? `  ⚠ ${pct}% of your stable-prefix re-bill has no observable cause (no model/wire/upstream switch or restart seen) — expected provider-side behavior (cache TTL expiry / eviction / relay rotation), NOT a bili bug; if reproducible see #1195 coverage-mismatch`
             : `  ⚠ ${pct}% of your stable-prefix re-bill is unnameable provider-side behavior (cache TTL expiry / eviction / relay rotation) beyond the causes listed above`);

@@ -102,13 +102,13 @@ async function freePort(): Promise<number> {
     return p;
 }
 
-test("AC-1: bili-antigravity.json enables 7d session GC and stop script drain exceeds 10s", () => {
+test("AC-1: bili-antigravity.json enables 4d/7d session GC and stop script drain exceeds 10s", () => {
     const cfg = JSON.parse(readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
         sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number; maxAgeDaysWithBlocks?: number } };
     };
     assert.equal(cfg.sessions?.gc?.enabled, true, "safe session GC enabled by default");
-    assert.equal(cfg.sessions?.gc?.maxAgeDays, 7, "safe session GC retains 7 days");
-    assert.equal(cfg.sessions?.gc?.maxAgeDaysWithBlocks, 14, "cold compressed sessions expire after 14 days by default");
+    assert.equal(cfg.sessions?.gc?.maxAgeDays, 4, "safe session GC retains 4 days");
+    assert.equal(cfg.sessions?.gc?.maxAgeDaysWithBlocks, 7, "cold compressed sessions expire after 7 days by default");
 
     const stopPs1 = readFileSync(path.join(repoRoot, "stop-bili-proxy.ps1"), "utf8");
     const timeoutParamMatch = /\$GracefulTimeoutMs\s*=\s*(\d+)/.exec(stopPs1);

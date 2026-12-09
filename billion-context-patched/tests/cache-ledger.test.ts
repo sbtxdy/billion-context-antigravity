@@ -1235,3 +1235,19 @@ test("originEvidenceJson strips server-minted h_* ids while preserving host-decl
     assert.equal(hostLine.prov, "client", "host-declared id divergence still attributes client");
     assert.equal(hostLine.seam, undefined);
 });
+
+test("tiny trailing alignment dust (<1000 tok) does not trigger the unattributed provider-side warning", () => {
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-medium";
+    let total = 100_000;
+    recordCacheSample(session, { at: T0 + 1000, input: total, cached: 95_000 });
+    for (let i = 1; i <= 10; i++) {
+        const prev = total;
+        total += 3_000;
+        recordCacheSample(session, { at: T0 + 1000 * (i + 1), input: total, cached: prev - 2 });
+    }
+    const r = buildSessionCacheReport(session);
+    assert.equal(r.invalidation.remaining, 20);
+    const text = handleAcpCache(session).text;
+    assert.doesNotMatch(text, /no observable cause|unnameable provider-side behavior/i);
+});

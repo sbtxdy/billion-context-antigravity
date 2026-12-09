@@ -123,4 +123,40 @@ describe("#4528 logRequestCost slow-session guard", () => {
         logRequestCost(log, "sess-other", 2000, 8_000_000, performance.now() - 5000);
         assert.equal(lines.filter(([l]) => l === "warn").length, 2, "another session keeps its own first warning");
     });
+
+    it("does not trigger slow-session warn when delay was spent in readBody and proxy proc is fast", () => {
+        _resetSlowSessionWarnedForTest();
+        const { lines, log } = capture();
+        const now = performance.now();
+        // Total local=1661ms (readBody=1533ms, proc=128ms) on a 4-msg / 173KiB request
+        logRequestCost(log, "sess-readbody-slow", 4, 173_670, now - 1661, undefined, now - 128);
+        assert.equal(warns(lines).length, 0, "fast proxy processing must not trigger slow-session warn");
+        const info = lines.find(([l]) => l === "info")?.[1] ?? "";
+        assert.match(info, /\(readBody=\d+ms, proc=\d+ms\)/);
+    });
+
+    it("omits 'the session has grown large' / rm advice when slow proc happens on a small payload", () => {
+        _resetSlowSessionWarnedForTest();
+        const { lines, log } = capture();
+        const now = performance.now();
+        // Total local=1700ms (readBody=100ms, proc=1600ms) on a small 4-msg / 170KiB request
+        logRequestCost(log, "sess-small-slow-proc", 4, 170 * 1024, now - 1700, undefined, now - 1600);
+        const w = warns(lines);
+        assert.equal(w.length, 1);
+        assert.match(w[0][1], /slow-session: 4 msgs/);
+        assert.match(w[0][1], /\(readBody=\d+ms, proc=\d+ms\)/);
+        assert.match(w[0][1], /not evidence of event-loop starvation/);
+        assert.doesNotMatch(w[0][1], /the session has grown large/);
+        assert.doesNotMatch(w[0][1], /bili sessions rm/);
+    });
+
+    it("retains #5907 rm advice when slow proc happens on a large payload", () => {
+        _resetSlowSessionWarnedForTest();
+        const { lines, log } = capture();
+        const now = performance.now();
+        logRequestCost(log, "sess-large-slow-proc", 80, 600 * 1024, now - 1500, undefined, now - 1300);
+        const w = warns(lines);
+        assert.equal(w.length, 1);
+        assert.match(w[0][1], /the session has grown large — consider `bili sessions rm sess-large-slow-proc`/);
+    });
 });

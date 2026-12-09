@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { buildCacheReport, defaultConfig } from "acp-kernel";
 import { setBillingOverrides, resolveBillingPrice } from "../src/billing.ts";
-import { buildSessionCacheReport, getCacheLedger, noteForwardedBody, settleUsageReport } from "../src/cache-ledger.ts";
+import { buildSessionCacheReport, getCacheLedger, handleAcpCache, noteForwardedBody, settleUsageReport } from "../src/cache-ledger.ts";
 import { warnCacheCollapse } from "../src/cache-warn.ts";
 import { setLogCapture } from "../src/logger.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -244,6 +244,40 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
         setBillingOverrides(undefined);
         _resetForTest();
     }
+});
+
+test("AC-2b: Gemini 4 2048-token tail-block boundary re-bills attribute to tailGranularity and suppress false unattributed warning", () => {
+    const s = makeLedgerSession("s-g4-tail-gran", "gemini-4-neon-medium");
+    const b1 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ctx ".repeat(40) }] }] });
+    const b2 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ctx ".repeat(40) }] }, { role: "user", parts: [{ text: "small turn" }] }] });
+    const b3 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ctx ".repeat(40) }] }, { role: "user", parts: [{ text: "small turn" }] }, { role: "user", parts: [{ text: "next small turn" }] }] });
+
+    noteForwardedBody(s, b1);
+    settleUsageReport(s, { total: 173_845, reportedCached: 171_733, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+
+    // Small delta (+678 tok) with 2049-tok tail-block boundary miss -> attributed to tailGranularity
+    noteForwardedBody(s, b2);
+    settleUsageReport(s, { total: 174_523, reportedCached: 171_796, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+
+    const rep = buildSessionCacheReport(s);
+    assert.equal(rep.invalidation.tailGranularity, 2049);
+    assert.deepEqual(rep.tailGranularity, { count: 1, missedTokens: 2049 });
+    assert.equal(rep.invalidation.remaining, 0);
+    assert.equal(rep.totals.balanced, true);
+
+    const rendered = handleAcpCache(s).text;
+    assert.match(rendered, /tail granularity:\s+2049 \(1\)/);
+    assert.doesNotMatch(rendered, /no observable cause/i);
+
+    // Large multi-block miss (ttlRepay=19_000 > 2050) on a small delta must NOT book into tailGranularity
+    noteForwardedBody(s, b3);
+    settleUsageReport(s, { total: 175_200, reportedCached: 154_845, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+
+    const rep2 = buildSessionCacheReport(s);
+    assert.equal(rep2.invalidation.tailGranularity, 2049);
+    assert.equal(rep2.tailGranularity.count, 1);
+    assert.equal(rep2.invalidation.remaining, 19_678);
+    assert.equal(rep2.totals.balanced, true);
 });
 
 test("AC-1: safety monitor tracks 5h calls, heavy escalations, 429 correlation, persists via kv_store, and surfaces on /__bili/dashboard-health", async () => {
