@@ -5,7 +5,7 @@
 2. **零全局污染**：仅通过进程级 `CLOUD_CODE_URL` 启动 Antigravity，禁改 Windows 注册表、系统/用户环境变量或原版安装目录。
 3. **零明文泄露**：不得削弱 `src/secret-redact.ts` 与 `src/web/diagnostics.ts` 脱敏边界，密钥、Bearer JWT、私网地址与本机用户名路径禁入日志、摘要或诊断导出。
 4. **优雅停机与数据安全**：停机/重启须优先调用 `/__bili/shutdown` 优雅排空（默认 25s）并等 SQLite 锁释放，禁无保护强杀或破坏性清空会话库；启动打开 `index.db` 遵守只读原则。
-5. **单线架构收口**：固定 Google `v1internal`（Gemini 4 / Vertex Claude）与 Node >= 22.13 原生 `node:sqlite`，禁恢复已下线协议、多数据库驱动、Prompt Pack 或自动更新。
+5. **单线架构收口**：固定 Google `v1internal`（Gemini 4 / Vertex Claude）与 Node >= 22.13 原生 `node:sqlite`，禁恢复已下线协议、多数据库驱动、Prompt Pack 远端安装器或自动更新。
 
 ## 本仓操作坑点
 1. **测试互斥锁**：`npm test` 内置单机互斥锁，禁并发跑两份全量测试；定向单测须在 `billion-context-patched/` 运行：`node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test <路径>`。

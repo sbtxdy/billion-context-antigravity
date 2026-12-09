@@ -72,25 +72,31 @@ test("checkTextEncodings detects UTF-8 BOM and CRLF while skipping fixtures", ()
 test("checkDocPathRefs detects broken paths/links while ignoring Non-Goals and wildcards", () => {
     const tmp = makeTempRepo();
     try {
-        mkdirSync(path.join(tmp, "specs"), { recursive: true });
         mkdirSync(path.join(tmp, "billion-context-patched/src"), { recursive: true });
+        mkdirSync(path.join(tmp, "billion-context-patched/tests/fixtures/demo"), { recursive: true });
         writeFileSync(path.join(tmp, "billion-context-patched/src/real.ts"), "export const x = 1;\n", "utf8");
+        writeFileSync(
+            path.join(tmp, "billion-context-patched/tests/fixtures/demo/manifest.json"),
+            "{\"ok\":true}\n",
+            "utf8",
+        );
         writeFileSync(
             path.join(tmp, "AGENTS.md"),
             [
                 "# Rules",
-                "- Valid code: `src/real.ts` and `src/stream*.ts` and `specs/<module>.md`.",
-                "- Missing link: [missing](specs/missing-doc.md)",
+                "- Valid code: `src/real.ts` and `src/stream*.ts` and `tests/pbt-*.test.ts`.",
+                "- Missing link: [missing](tests/fixtures/missing-doc.md)",
                 "- Missing code: `src/does-not-exist.ts`",
             ].join("\n") + "\n",
             "utf8",
         );
         writeFileSync(
-            path.join(tmp, "specs/demo.md"),
+            path.join(tmp, "billion-context-patched/tests/fixtures/demo/README.md"),
             [
-                "# Demo",
+                "# Demo Fixture",
                 "## 核心职责与不可违反不变量",
-                "- Uses `src/real.ts`.",
+                "- Uses `src/real.ts` and [`manifest.json`](./manifest.json).",
+                "- Missing fixture link: [broken](../missing-fixture.md)",
                 "## 明确不做什么（Non-Goals）",
                 "- Does not keep `src/retired-old.ts` or `kernel/src/filter/*`.",
                 "## 核心验证入口",
@@ -100,13 +106,16 @@ test("checkDocPathRefs detects broken paths/links while ignoring Non-Goals and w
         );
 
         const res = checkDocPathRefs(tmp);
-        assert.equal(res.violations.length, 3);
+        assert.equal(res.checkedDocs, 2);
+        assert.equal(res.violations.length, 4);
         const refs = res.violations.map((v) => v.ref);
-        assert.ok(refs.includes("specs/missing-doc.md"));
+        assert.ok(refs.includes("tests/fixtures/missing-doc.md"));
         assert.ok(refs.includes("src/does-not-exist.ts"));
+        assert.ok(refs.includes("../missing-fixture.md"));
         assert.ok(refs.includes("tests/missing-test.test.ts"));
         assert.ok(!refs.includes("src/retired-old.ts"));
         assert.ok(!refs.includes("src/stream*.ts"));
+        assert.ok(!refs.includes("tests/pbt-*.test.ts"));
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
@@ -124,6 +133,7 @@ test("checkRootLayoutAndLicenses detects unexpected root entries and stripped at
 
         const res = checkRootLayoutAndLicenses(tmp);
         assert.ok(res.violations.some((v) => v.check === "root-layout" && v.file === "stray-notes.md"));
+        assert.ok(res.violations.some((v) => v.check === "root-layout" && v.file === "specs"));
         assert.ok(res.violations.some((v) => v.check === "license" && v.file === "billion-context-patched/LICENSE"));
     } finally {
         rmSync(tmp, { recursive: true, force: true });

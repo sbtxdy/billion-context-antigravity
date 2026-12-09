@@ -23,7 +23,7 @@
 - **无签名 Sibling FunctionCall 处理（#7913 / PR #7915）**：修复 Gemini 3+/4+ 会话中同级函数调用的 `thoughtSignature` 兼容问题。
 
 ### 3. 自研长会话与 Prompt Cache 增强
-- **CCR 报错豁免、结构化预览、切片拉取与 CJK 检索（`kernel/src/ccr-preview.ts`、`kernel/src/ccr.ts`、`kernel/src/search/algorithms/bm25-cjk.ts`）**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取并支持 BM25-CJK 中英文词法与 CCR 内容库检索，避免整文件回注撑爆上下文。
+- **CCR 报错豁免、结构化预览、切片拉取与 CJK 检索（`kernel/src/ccr-preview.ts`、`kernel/src/ccr.ts`、`kernel/src/search/algorithms/bm25-cjk.ts`、`src/decompress-shared.ts`）**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取（避免整文件回注撑爆上下文），`search_context` 则内置 BM25-CJK 中英文词法回退并可同时检索折叠块与 CCR 内容库。
 - **Ingest Clean 与敏感凭证脱敏（`src/ingest-clean.ts`、`src/secret-redact.ts`）**：实时入站确定性清洗（折叠 ANSI、重复行与冗余空行），并在开启 `redactSecrets` 时对 live-zone 工具输出（含短 `.env` 与 `read_file` 结果）执行线性时间、幂等脱敏，配合前缀缓存安全冻结（replay freeze）避免破坏上游 Prompt Cache。
 - **Batch Prune 空闲冷缓存、去重与无损 Emergency Snip（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`，含覆盖写读去重与安全护栏）、重复只读命令去重（`dedupCommands`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并支持冷缓存空窗（`idleColdMinutes` / `idleColdUseCalibratedTtl`）免费归档与高水位无损 Emergency Snip（Antigravity 默认设置 `idleColdMinutes: 0` 并启用基于跨会话实测 TTL 校准的 `idleColdUseCalibratedTtl: true`、`idleColdTtlMultiplier: 1.15`，Gemini 4 512k 默认 `88% → 74%` 抢在 `90%` 紧急阈值前、Claude 840k 默认 `84% → 70%` 抢在 `88%` 紧急阈值前将旧大工具输出归档进 CCR 内容库，支持 Google Round 2+ 重放）。
 - **折叠后防重读护栏与运行观测（`src/cross-fold-reread.ts`、`src/safety-monitor.ts`）**：折叠完成后提供防重读引导与缓存安全重读检测器（`reread-guard`），降低模型反复重读已压缩文件击穿前缀缓存的概率；内置 5 小时 `agent_monitoring` 安全监测与经验 TTL 校准，直观反馈缓存热度。
@@ -36,7 +36,7 @@
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
   - 提供更稳健的 `v1internal` SSE keepalive、增量 UTF-8 分帧解码、退化轮次重试与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀及 `priceProfile` 缓存定价）。
   - 本地 SQLite 存储基于 Node 原生 `node:sqlite`，支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（默认清理超过 7 天的未压缩临时会话与超过 14 天不活跃的含压缩块冷置会话，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
-  - 完成 Plan B 单线架构收口（移除非 Antigravity 死代码与多数据库驱动），并内置 `check:repo-hygiene` 静态仓库卫生门禁。
+  - 完成 Antigravity 单线架构收口（移除非 Antigravity 死代码与多数据库驱动），并内置 `check:repo-hygiene` 静态仓库卫生门禁。
 
 ---
 
@@ -115,7 +115,7 @@ npm run build
 
 ### 4. 更新到最新版本
 
-本套件默认关闭自动更新（`autoUpdate: false`），升级到新版本请按以下 3 步操作：
+本套件已移除自动更新功能（`bili-antigravity.json` 中的 `autoUpdate: false` 与 CLI `--no-auto-update` 仅保留配置兼容），升级到新版本请按以下 3 步操作：
 
 ```powershell
 # 1. 在仓库根目录拉取最新代码（如从 Releases 压缩包下载，解压覆盖后进入对应目录）
@@ -152,8 +152,11 @@ cd ..
 # TypeScript 类型检查
 npm run typecheck
 
-# 运行 kernel 单元测试
+# 运行 kernel 单元测试（含 7 组内核 PBT）
 npm --prefix kernel test
+
+# 运行完整主包测试套件（内置单机互斥锁，避免并发运行）
+npm test
 
 # 静态门禁检查（未引用导出、测试导入图、仓库文档/编码/许可卫生）
 npm run check:unused-exports
@@ -162,6 +165,9 @@ npm run check:repo-hygiene
 
 # 运行 Metrics v2 离线确定性评测（带断言门禁）
 npm run bench -- --assert
+
+# 运行代理侧零依赖属性测试（PBT）
+node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test tests/pbt-*.test.ts
 
 # 运行增强模块与 Antigravity / v1internal 核心补丁单测
 node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test `
@@ -180,6 +186,12 @@ node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test
   tests/google-degenerate-retry.test.ts `
   tests/audit-round4-regressions.test.ts `
   tests/audit-round5-regressions.test.ts `
+  tests/audit-round6-regressions.test.ts `
+  tests/audit-round6-runtime-fixes.test.ts `
+  tests/audit-dark-bugs-regressions.test.ts `
+  tests/audit-dark-bugs-round2.test.ts `
+  tests/audit-dark-bugs-round3.test.ts `
+  tests/audit-dark-bugs-round4.test.ts `
   tests/sysprompt-nudge-defer-and-abort-rollback.test.ts `
   tests/agy-dart-enhancements.test.ts `
   tests/repo-hygiene.test.ts `

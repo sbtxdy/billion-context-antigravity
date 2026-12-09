@@ -840,9 +840,8 @@ export function screenRecommendedUnits(
 
 export type WarnSink = (message: string) => void;
 
-/** The pre-#7791 console leg, named so guarded files can reference it without
- *  an in-file `console` access (verif/subset-guard.ts treats console as an
- *  environment read; the sink itself is an injected, uninterpreted port). */
+/** Injectable pre-#7791 `WarnSink` port backed by `console.warn` so callers
+ *  receive an explicit, swappable sink rather than hardcoding global I/O. */
 export const consoleWarnSink: WarnSink = (message: string) => console.warn(message);
 
 /** #8016: a FRESH console sink per call. `createCore` without a `warn` port

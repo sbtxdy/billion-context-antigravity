@@ -22,7 +22,7 @@ const SKIP_DIRS = new Set([
 
 const FIXTURE_PREFIX_RE = /(?:^|\/)(?:tests\/fixtures|tests\/golden|kernel\/tests\/fixtures)\//;
 const ENCODING_EXT_RE = /\.(?:ts|mts|mjs|js|md|json)$/i;
-const SUBPATH_REF_RE = /(?:^|[\s`"'(])((?:\.\/)?(?:billion-context-patched\/)?(?:src|kernel\/src|kernel\/tests|tests|scripts|benchmarks|specs)\/[A-Za-z0-9._\-/]+)(?=[\s`"').,;:\]]|$)/g;
+const SUBPATH_REF_RE = /(?:^|[\s`"'(])((?:\.\/)?(?:billion-context-patched\/)?(?:src|kernel\/src|kernel\/tests|tests|scripts|benchmarks)\/[A-Za-z0-9._\-/]+)(?=[\s`"').,;:\]]|$)/g;
 const BACKTICK_SPAN_RE = /`([^`\n]+)`/g;
 const MD_LINK_RE = /\[[^\]]*\]\(([^)\s#]+)(?:#[^)]*)?\)/g;
 
@@ -43,7 +43,6 @@ const ROOT_ALLOWLIST = new Set([
     ...ROOT_NAMED_FILES,
     ".gitignore",
     ".gitattributes",
-    "specs",
     "billion-context-patched",
 ]);
 
@@ -131,16 +130,25 @@ function listRepoFiles(repoRoot) {
     return out;
 }
 
-function hasWildcardOrPlaceholder(ref) {
-    return ref.includes("*") || ref.includes("{") || ref.includes("}") || ref.includes("<") || ref.includes(">") || ref.includes("..");
+function hasWildcardOrPlaceholder(ref, allowParentNav = false) {
+    if (ref.includes("*") || ref.includes("{") || ref.includes("}") || ref.includes("<") || ref.includes(">")) {
+        return true;
+    }
+    if (!ref.includes("..")) return false;
+    if (!allowParentNav) return true;
+    // Allow real parent-directory segments (`../`), while still skipping
+    // ellipsis/range placeholders such as `m001..m002` or `foo...bar`.
+    return ref.split("/").some((seg) => seg !== ".." && seg.includes(".."));
 }
 
 function resolveDocRef(repoRoot, docRel, ref, isRelativeLink) {
     const clean = ref.replace(/^\.\//, "");
     if (isRelativeLink) {
-        const fromDoc = path.resolve(repoRoot, path.dirname(docRel), clean);
-        if (existsSync(fromDoc)) return true;
-        return false;
+        const rootAbs = path.resolve(repoRoot);
+        const fromDoc = path.resolve(rootAbs, path.dirname(docRel), clean);
+        const relToRoot = path.relative(rootAbs, fromDoc);
+        if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) return false;
+        return existsSync(fromDoc);
     }
     const candidates = [
         path.join(repoRoot, clean),
@@ -180,18 +188,10 @@ export function checkTextEncodings(repoRoot) {
 }
 
 export function checkDocPathRefs(repoRoot) {
-    const docFiles = [];
-    for (const fixed of ["AGENTS.md", "README.md"]) {
-        if (existsSync(path.join(repoRoot, fixed))) docFiles.push(fixed);
-    }
-    const specsDir = path.join(repoRoot, "specs");
-    if (existsSync(specsDir)) {
-        const specEntries = readdirSync(specsDir, { withFileTypes: true })
-            .filter((e) => e.isFile() && e.name.endsWith(".md"))
-            .map((e) => `specs/${e.name}`)
-            .sort();
-        docFiles.push(...specEntries);
-    }
+    const docFiles = listRepoFiles(repoRoot)
+        .filter((rel) => /\.md$/i.test(rel))
+        .filter((rel) => !/(?:^|\/)(?:node_modules|dist|\.git|bili\.log\.archive|tmp|\.tmp)\//.test(rel))
+        .sort();
 
     const violations = [];
     let checkedRefs = 0;
@@ -215,7 +215,7 @@ export function checkDocPathRefs(repoRoot) {
             while ((m = MD_LINK_RE.exec(line)) !== null) {
                 const target = m[1].trim();
                 if (!target || /^(?:https?:|mailto:|file:|#)/i.test(target)) continue;
-                if (hasWildcardOrPlaceholder(target)) continue;
+                if (hasWildcardOrPlaceholder(target, true)) continue;
                 if (seenOnLine.has(`link:${target}`)) continue;
                 seenOnLine.add(`link:${target}`);
                 checkedRefs++;

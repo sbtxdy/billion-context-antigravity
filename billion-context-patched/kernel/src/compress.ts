@@ -2553,9 +2553,8 @@ function validateCompressionRange(input: SingleRangeInput): void {
 // context re-read each time) until the circuit breaker fired.
 type SummaryLengthKind = "empty" | "tooShort" | "tooLong";
 
-// The guarded-file subset (verif/subset-guard.ts) excludes class declarations
-// and non-NEWABLE `new` targets, so this is a plain-Error factory plus a type
-// guard instead of a class — same shape and messages, no class.
+// Plain-Error factory plus a type guard instead of a class declaration —
+// preserves the exact error shape and messages without class syntax.
 type SummaryLengthError = Error & { kind: SummaryLengthKind };
 
 function summaryLengthError(kind: SummaryLengthKind, message: string): SummaryLengthError {

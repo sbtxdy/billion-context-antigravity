@@ -784,13 +784,9 @@ export type CompressSettings = {
      *  rounds), and folds to ONE response with true summed usage. Merged sub-field-wise
      *  across the three levels like `absorb`/`reasoning`; off unless enabled at some
      *  level. See src/reasoning-guard.ts. */
-    /** [#1093] Output-side compression levers — verbosity steering (a conciseness
-     *  directive appended to the system-prompt tail) and effort routing (clamp an
-     *  already-sent effort field down on mechanical continuation turns). Resolved
-     *  through this same three-level cascade; sub-fields are validated by the
-     *  kernel's resolveOutputSteeringConfig at resolution time (an out-of-range value
-     *  falls back to its default with a warning rather than rejecting the whole block).
-     *  Off unless enabled at some level. See src/output-steering.ts. */
+    /** Legacy `outputSteering` slot retired in the Antigravity single-line
+     *  streamline; retained only for silent backward compatibility with older
+     *  config files (unused at runtime). */
     outputSteering?: Record<string, unknown>;
     /** [#1279] Price profile for the session cache-economics report
      *  (`acp_cache` / `/acp-cache` / `GET /__bili/cache-report`). Normalized
@@ -1281,27 +1277,16 @@ export type ProxyOptions = {
      *  flag), "file" (config `passthrough: true`), or null (default off).
      *  Drives the #405 boot warning and the web panel's source display. */
     passthroughSource?: "env" | "file" | null;
+    /** Legacy updater/advisory/announcements fields retained only for config
+     *  parsing compatibility; the auto-update, advisory, release-notes, and
+     *  remote-announcements subsystems were removed and are never run. */
     autoUpdate: boolean;
-    /** Opt-in self-restart when a newer version is already installed on disk
-     *  (#811): re-exec at zero in-flight requests. Default OFF. */
     autoRestartOnUpdate?: boolean;
-    /** Dist-tag channel the auto-updater follows (default "latest"). */
     updateTag?: string;
-    /** Critical-defect advisory watcher (#1481): runs INDEPENDENTLY of
-     *  autoUpdate and force-installs the owner-recommended version when the
-     *  local version falls inside an affected range. Default ON. */
     advisoryCheck?: boolean;
-    /** Tiered release-notes visibility (#1870): fetch + cache only — never
-     *  installs, never restarts. Default ON. */
     releaseNotesCheck?: boolean;
-    /** Override for the advisory document URL (env BILI_ADVISORY_URL wins). */
     advisoryUrl?: string;
-    /** Override for the release-notes document URL (env
-     *  BILI_RELEASE_NOTES_URL wins) (#1870). */
     releaseNotesUrl?: string;
-    /** Override for the remote announcements feed URL (#5548 P3; env
-     *  BILI_ANNOUNCEMENTS_URL wins). Firewall installs point this at a relay;
-     *  absent = official raw.githubusercontent feed. */
     remoteAnnouncementsUrl?: string;
     logFile?: string;
     /** MITM transparent-proxy mode. When enabled, an HTTP CONNECT handler is
@@ -1819,16 +1804,11 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         dumpSse: env.ACP_DUMP_SSE || fileConfig.dumpSse || undefined,
         passthrough: passthrough.enabled,
         passthroughSource: passthrough.source,
+        // Legacy compatibility fields only (updater/advisory/announcements subsystems removed).
         autoUpdate: (env.ACP_AUTO_UPDATE ?? (fileConfig.autoUpdate === false ? "0" : "1")) !== "0",
-        // Default OFF: unlike autoUpdate, self-restart touches process
-        // liveness, so it requires an explicit opt-in (#811).
         autoRestartOnUpdate: (env.ACP_AUTO_RESTART_ON_UPDATE ?? (fileConfig.autoRestartOnUpdate === true ? "1" : "0")) !== "0",
         updateTag: (env.ACP_UPDATE_TAG ?? fileConfig.updateTag ?? "latest").trim() || "latest",
-        // Default ON: unlike autoRestartOnUpdate, this never touches process
-        // liveness — it only installs files and warns (#1481).
         advisoryCheck: (env.BILI_ADVISORY_CHECK ?? (fileConfig.advisoryCheck === false ? "0" : "1")) !== "0",
-        // Default ON: same reasoning as advisoryCheck — pure visibility (fetch
-        // + cache; never installs, never restarts) (#1870).
         releaseNotesCheck: (env.BILI_RELEASE_NOTES_CHECK ?? (fileConfig.releaseNotesCheck === false ? "0" : "1")) !== "0",
         advisoryUrl: env.BILI_ADVISORY_URL || fileConfig.advisoryUrl || undefined,
         releaseNotesUrl: env.BILI_RELEASE_NOTES_URL || fileConfig.releaseNotesUrl || undefined,
@@ -1880,24 +1860,14 @@ type FileConfig = {
     debug?: boolean;
     dumpSse?: string;
     passthrough?: boolean;
+    /** Legacy updater/advisory/announcements fields retained only for config schema compatibility. */
     autoUpdate?: boolean;
-    /** Opt-in self-restart when a newer version is installed on disk (#811). */
     autoRestartOnUpdate?: boolean;
-    /** Dist-tag channel the auto-updater follows (default "latest"). */
     updateTag?: string;
-    /** Set `false` to disable the critical-defect advisory watcher (#1481);
-     *  env BILI_ADVISORY_CHECK wins when set. */
     advisoryCheck?: boolean;
-    /** Set `false` to disable the tiered release-notes visibility watcher
-     *  (#1870); env BILI_RELEASE_NOTES_CHECK wins when set. */
     releaseNotesCheck?: boolean;
-    /** Override for the advisory document URL (env BILI_ADVISORY_URL wins). */
     advisoryUrl?: string;
-    /** Override for the release-notes document URL (env
-     *  BILI_RELEASE_NOTES_URL wins) (#1870). */
     releaseNotesUrl?: string;
-    /** Override for the remote announcements feed URL (#5548 P3; env
-     *  BILI_ANNOUNCEMENTS_URL wins). */
     remoteAnnouncementsUrl?: string;
     upstreamProxy?: string;
     upstreamProxyMode?: string;
@@ -2006,33 +1976,9 @@ type FileConfig = {
      *  (the default) means the lane's sticky zone port (ZONE_PORT_BASE base).
      *  Env BILI_CLAUDE_NATIVE_PORT wins over the file. */
     claude?: { nativePort?: number };
-    /** Built-in pi-lane sub-agents (#2230 config-home): the `pi.subagents`
-     *  section owns the acp_delegate surface for the pi lane (embedded wiring
-     *  src/agent/pi-subagents.ts; the standalone package
-     *  billion-context-pi-subagents reads the same section through its own
-     *  loader — the file format is the contract, not shared code). Fields map
-     *  1:1 onto the package's DelegateConfig; `prompt` replaces acp.json's
-     *  `delegatePrompt` and `debug` is scoped to the sub-agent subsystem (no
-     *  collision with the top-level proxy `debug`). Boolean shorthand:
-     *  `"pi": {"subagents": false}` disables the whole surface. The four
-     *  acp.json keys (delegate/delegatePrompt/displayUsage/debug) are a
-     *  deprecated fallback, read only while this section is absent.
-     *  `inline` (#3278, DEFAULT-ON since #5428 — supersedes the #4687 opt-in
-     *  rule): run the pi lane's compression IN-PROCESS — no proxy server
-     *  spawned. Unset env+file runs INLINE; an announced attach target
-     *  (launcher-set BILLION_CONTEXT_PROXY/ATTACH) still beats the default,
-     *  so `bili pi` keeps its launcher proxy. Opt OUT with `false` (or
-     *  BILI_PI_INLINE=0/false/no/off) — restores attach/spawn. Resolved
-     *  env > file > default; an explicit inline choice beats an announced
-     *  attach target.
-     *
-     *  `commands`: which of the bili pi-plugin slash commands to register —
-     *  "acp", "acp-cache", "acp-rule", "acp-fleet". Default ["acp",
-     *  "acp-cache"] keeps the status and cache-reconciliation entry points
-     *  while leaving the rarer acp-rule / acp-fleet off the completion list;
-     *  `[]` or `false` registers none; unknown names log a console warning
-     *  and are ignored. Takes effect on the next session (registration runs
-     *  once per session start). */
+    /** Legacy `pi` configuration block retained only for config schema
+     *  compatibility in Antigravity single-line mode (unused on Google
+     *  `v1internal` routes). */
     pi?: Record<string, unknown>;
     /** Built-in opencode-lane inline switch (#3278 port, OPT-IN — default
      *  stays the spawned proxy, per owner decision on #4687): run the
