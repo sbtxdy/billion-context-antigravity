@@ -48,7 +48,7 @@ import { estimateWireOverhead, outputBudgetField, readOutputBudget, restorePress
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
-import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatchedTailAt, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatchedTailAt, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, readLatchedTails, replayLatchedNudgesToMessages } from "../nudge-latch.js";
 import { commitCrossFoldRereadAdvisory, findCrossFoldRereadMatches, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
@@ -108,6 +108,13 @@ function settleGoogleTurnLatches(
                     if (entry.text.startsWith(REREAD_GUARD_PREFIX)) {
                         commitCrossFoldRereadAdvisory(prepared.session.metadata);
                     }
+                } else if (!hasLatchedTailAt(prepared.session.metadata, entry.anchorId, entry.text)) {
+                    const curTails = readLatchedTails(prepared.session.metadata);
+                    const curChars = curTails.reduce((sum, e) => sum + e.text.length, 0);
+                    loggerLog(
+                        "warn",
+                        `[${prepared.session.id}] [nudge-latch] tail latch cap reached (${curTails.length}/${MAX_LATCHED_TAILS} entries, ${curChars}/${MAX_LATCHED_TAIL_CHARS} chars; skipped=${entry.text.length} chars on anchor=${entry.anchorId}) — unlatched tail may diverge on next turn`,
+                    );
                 }
                 if (hasLatchedTailAt(prepared.session.metadata, entry.anchorId, entry.text)) {
                     latchedTexts.add(entry.text);

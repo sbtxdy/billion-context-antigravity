@@ -51,7 +51,7 @@ export const MAX_LATCHED_NUDGES = 8;
  *  notes) per session and their combined char budget. When either cap is
  *  reached, new tails are not latched — existing entries are NEVER evicted
  *  mid-history so older prefixes stay byte-identical. */
-export const MAX_LATCHED_TAILS = 24;
+export const MAX_LATCHED_TAILS = 48;
 export const MAX_LATCHED_TAIL_CHARS = 512_000;
 
 const LATCHED_NUDGES_KEY = "latchedNudges";

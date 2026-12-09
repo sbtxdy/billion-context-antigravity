@@ -1998,7 +1998,14 @@ test("E2E: co-occurring deferred retrieval + nudge (Gemini & Claude), non-coveri
 
         mode = "ok-ignore";
         assert.equal((await postV1Sse(proxyPort, upstreamPort, convMulti, "gemini-4-hydrogen-tiered-xhigh", turn2Contents)).status, 200);
-        assert.equal(readLatchedTails(sessMulti.metadata).length, 3, "2 deferred items + 1 drop note must latch after retry");
+        const latchedMulti1 = readLatchedTails(sessMulti.metadata);
+        assert.equal(latchedMulti1.length, 2, "2 same-turn text deferred items must merge into 1 latch + 1 drop note after retry");
+        assert.ok(
+            latchedMulti1[0]!.text.includes("MULTI_TAIL_1") &&
+            latchedMulti1[0]!.text.includes("MULTI_TAIL_2") &&
+            latchedMulti1[0]!.text.indexOf("MULTI_TAIL_1") < latchedMulti1[0]!.text.indexOf("MULTI_TAIL_2"),
+            `expected merged deferred tail preserving order, got: ${latchedMulti1[0]?.text}`,
+        );
 
         // Co-occurring multi tails + drop note + armed T1 nudge on Turn 3 -> exact order + byte-identical Turn 4.
         sessMulti.state.nudge.baselineTokens = 200_000;
@@ -2011,14 +2018,19 @@ test("E2E: co-occurring deferred retrieval + nudge (Gemini & Claude), non-coveri
         sessMulti.metadata.ccrDropNotes = [{ id: "multi-note-2", refs: ["m00010"], reason: "upstream HTTP 400", createdAt: Date.now() }];
         const idxMulti3 = receivedBodies.length;
         assert.equal((await postV1Sse(proxyPort, upstreamPort, convMulti, "gemini-4-hydrogen-tiered-xhigh", turn3Contents)).status, 200);
-        assert.equal(readLatchedTails(sessMulti.metadata).length, 6);
+        assert.equal(readLatchedTails(sessMulti.metadata).length, 4);
         assert.equal(readLatchedNudges(sessMulti.metadata).length, 1);
         const multiTailParts = receivedBodies[idxMulti3]!.contents[receivedBodies[idxMulti3]!.contents.length - 1]!.parts.map((p) => p.text ?? "");
-        const iM1 = multiTailParts.findIndex((t) => t.includes("MULTI_TAIL_3"));
-        const iM2 = multiTailParts.findIndex((t) => t.includes("MULTI_TAIL_4"));
+        const iM = multiTailParts.findIndex((t) => t.includes("MULTI_TAIL_3") && t.includes("MULTI_TAIL_4"));
         const iNote = multiTailParts.findIndex((t) => t.includes("m00010"));
         const iNudge = multiTailParts.findIndex((t) => t.includes("efficiency nudge"));
-        assert.ok(iM1 >= 0 && iM1 < iM2 && iM2 < iNote && iNote < iNudge, `unexpected multi-tail order: ${JSON.stringify(multiTailParts)}`);
+        assert.ok(
+            iM >= 0 &&
+            multiTailParts[iM]!.indexOf("MULTI_TAIL_3") < multiTailParts[iM]!.indexOf("MULTI_TAIL_4") &&
+            iM < iNote &&
+            iNote < iNudge,
+            `unexpected multi-tail order: ${JSON.stringify(multiTailParts)}`,
+        );
 
         const turn4Contents: GoogleContent[] = [
             ...turn3Contents,
@@ -2465,6 +2477,254 @@ test("E2E: Google sidePassthrough during MAX_TOKENS Leg 1 -> Leg 2 does not clob
             "Turn 3 after sidePassthrough + Leg 2 continuation must stay byte-identical to Leg 1 prefix",
         );
     } finally {
+        if (proxy) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+        await closeSessionStorage();
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdgState;
+        if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prevXdgData;
+        if (prevSessDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessDir;
+        rmrf(tmpDir);
+    }
+});
+
+test("deferred retrieval merge: 6 text items consume 1 latch slot with byte-identical replay, mixed text+image keeps order, and cap overflow warns", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "bili-tail-merge-cap-"));
+    const prevXdgState = process.env.XDG_STATE_HOME;
+    const prevXdgData = process.env.XDG_DATA_HOME;
+    const prevSessDir = process.env.BILI_SESSIONS_DIR;
+    process.env.XDG_STATE_HOME = tmpDir;
+    process.env.XDG_DATA_HOME = tmpDir;
+    process.env.BILI_SESSIONS_DIR = path.join(tmpDir, "sessions");
+    _resetUpstreamCircuitsForTest();
+
+    const receivedBodies: Array<{ contents: GoogleContent[] }> = [];
+    const upstream = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { request?: { contents?: GoogleContent[] } };
+        receivedBodies.push({ contents: parsed.request?.contents ?? [] });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(googleSseFrame({
+            candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 25_000, cachedContentTokenCount: 20_000, candidatesTokenCount: 10 },
+        }));
+        res.end();
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const upUrl = `http://127.0.0.1:${upstreamPort}`;
+    const baseOpts = loadOptions({});
+    const opts = {
+        ...baseOpts,
+        host: "127.0.0.1",
+        port: 0,
+        upstream: upUrl,
+        routes: { [upUrl]: { models: { "gemini-4-hydrogen-tiered-xhigh": { context: 1_048_576, output: 65536 } } } },
+        compress: { ...baseOpts.compress, injectTool: true, injectNudge: false, ccr: { enabled: true } },
+        modelContextLimit: 1_048_576,
+        log: false,
+        logFile: "off" as const,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    };
+
+    const warnLogs: string[] = [];
+    let proxy: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+        _resetSessionsForTest();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        proxy = await startServer(opts);
+        if (!proxy.listening) await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+
+        // 1. Six same-turn pure-text deferred retrievals merge into 1 latchedTails slot & replay byte-identically.
+        const convMerge = "88888888-1111-4222-8333-000000000015";
+        const baseContents = makeToolLoopContents(4, 200);
+        const turn2Contents: GoogleContent[] = [
+            ...baseContents,
+            { role: "model", parts: [{ functionCall: { id: "c_read_p", name: "read_file", args: { path: "src/mod_4.ts" } }, thoughtSignature: "sig_s" }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_read_p", name: "read_file", response: { content: "ok" } } }] },
+        ];
+        const turn3Contents: GoogleContent[] = [
+            ...turn2Contents,
+            { role: "model", parts: [{ text: "reply-2" }] },
+            { role: "user", parts: [{ text: "step 3" }] },
+        ];
+
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMerge, "gemini-4-hydrogen-tiered-xhigh", baseContents)).status, 200);
+        const sessMerge = getSession(convMerge)!;
+        for (let i = 0; i < 6; i++) {
+            sessMerge.pendingRetrievals.push({
+                ref: `acp_deferred_batch_${i}`,
+                tokens: 15,
+                chars: 50,
+                queuedAt: Date.now() + i,
+                ccr: false,
+                deferredProxy: true,
+                injection: {
+                    id: `acp_deferred_batch_${i}`,
+                    role: "user",
+                    contentType: "text",
+                    text: `[bili · acp_retrieve result]\nBATCH_ITEM_${i}`,
+                    toolName: "acp_retrieve",
+                },
+            });
+        }
+        const idxMerge2 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMerge, "gemini-4-hydrogen-tiered-xhigh", turn2Contents)).status, 200);
+        const latchedMerge = readLatchedTails(sessMerge.metadata);
+        assert.equal(latchedMerge.length, 1, "6 same-turn pure-text deferred retrievals must merge into 1 latch slot");
+        let lastPos = -1;
+        for (let i = 0; i < 6; i++) {
+            const pos = latchedMerge[0]!.text.indexOf(`BATCH_ITEM_${i}`);
+            assert.ok(pos > lastPos, `BATCH_ITEM_${i} out of order in merged latch`);
+            lastPos = pos;
+        }
+        const idxMerge3 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMerge, "gemini-4-hydrogen-tiered-xhigh", turn3Contents)).status, 200);
+        assert.equal(
+            JSON.stringify(receivedBodies[idxMerge3]!.contents.slice(0, receivedBodies[idxMerge2]!.contents.length)),
+            JSON.stringify(receivedBodies[idxMerge2]!.contents),
+            "Turn 3 prefix after merged 6-item tail must stay byte-identical to Turn 2",
+        );
+
+        // 2. Direct prepareGoogle check: 6 text items -> 1 pendingTailLatches & 1 attachedTailMessages; mixed text+image+text preserves order and exempts image.
+        const core = createCore({});
+        const kCfg = defaultConfig(1_048_576);
+        const prepSess = createSession("prep-merge-mixed");
+        prepSess.metadata.effectiveContextLimit = 1_048_576;
+        const plainReqBody = {
+            contents: [{ role: "user", parts: [{ text: "plain user turn" }] }],
+            systemInstruction: { parts: [{ text: "sys" }] },
+        };
+        for (let i = 0; i < 6; i++) {
+            prepSess.pendingRetrievals.push({
+                ref: `r_${i}`,
+                tokens: 10,
+                chars: 30,
+                queuedAt: Date.now() + i,
+                ccr: false,
+                deferredProxy: true,
+                injection: { id: `r_${i}`, role: "user", contentType: "text", text: `TEXT_${i}`, toolName: "acp_retrieve" },
+            });
+        }
+        const prepMerged = await prepareGoogle(
+            plainReqBody,
+            opts,
+            core,
+            kCfg,
+            defaultPrompts,
+            {},
+            () => {},
+            prepSess,
+            false,
+            1_048_576,
+            "gemini-4-hydrogen-tiered-xhigh",
+            true,
+            false,
+            upUrl,
+            fakeReq(),
+        );
+        assert.equal(prepMerged.pendingTailLatches?.length, 1);
+        assert.equal(prepMerged.attachedTailMessages?.length, 1);
+        assert.equal(prepMerged.pendingTailLatches?.[0]?.text, ["TEXT_0", "TEXT_1", "TEXT_2", "TEXT_3", "TEXT_4", "TEXT_5"].join("\n\n"));
+
+        const mixedSess = createSession("prep-merge-with-img");
+        mixedSess.metadata.effectiveContextLimit = 1_048_576;
+        const mixedNow = Date.now();
+        mixedSess.pendingRetrievals.push(
+            { ref: "m_t1", tokens: 10, chars: 20, queuedAt: mixedNow + 1, ccr: false, deferredProxy: true, injection: { id: "m_t1", role: "user", contentType: "text", text: "BEFORE_IMG_1", toolName: "acp_retrieve" } },
+            { ref: "m_t2", tokens: 10, chars: 20, queuedAt: mixedNow + 2, ccr: false, deferredProxy: true, injection: { id: "m_t2", role: "user", contentType: "text", text: "BEFORE_IMG_2", toolName: "acp_retrieve" } },
+            {
+                ref: "m_img",
+                tokens: 50,
+                chars: 40,
+                queuedAt: mixedNow + 3,
+                ccr: false,
+                deferredProxy: true,
+                injection: {
+                    id: "m_img",
+                    role: "user",
+                    contentType: "text",
+                    text: "IMG_CAPTION",
+                    toolName: "acp_read_original_image",
+                    imageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+                    imageMediaType: "image/png",
+                } as BiliMessage,
+            },
+            { ref: "m_t3", tokens: 10, chars: 20, queuedAt: mixedNow + 4, ccr: false, deferredProxy: true, injection: { id: "m_t3", role: "user", contentType: "text", text: "AFTER_IMG_3", toolName: "acp_retrieve" } },
+        );
+        const prepMixed = await prepareGoogle(
+            plainReqBody,
+            opts,
+            core,
+            kCfg,
+            defaultPrompts,
+            {},
+            () => {},
+            mixedSess,
+            false,
+            1_048_576,
+            "gemini-4-hydrogen-tiered-xhigh",
+            true,
+            false,
+            upUrl,
+            fakeReq(),
+        );
+        assert.equal(prepMixed.pendingTailLatches?.length, 2, "only the two pure-text groups should enter pendingTailLatches");
+        assert.equal(prepMixed.pendingTailLatches?.[0]?.text, "BEFORE_IMG_1\n\nBEFORE_IMG_2");
+        assert.equal(prepMixed.pendingTailLatches?.[1]?.text, "AFTER_IMG_3");
+        const mixedOutParts = ((JSON.parse(prepMixed.body as string) as { contents: GoogleContent[] }).contents[0]?.parts ?? []);
+        assert.ok(mixedOutParts[0]?.text?.includes("plain user turn"));
+        assert.deepEqual(
+            mixedOutParts.slice(1).map((p) => (p.inlineData ? "INLINE_IMG" : (p.text ?? ""))),
+            ["BEFORE_IMG_1\n\nBEFORE_IMG_2", "IMG_CAPTION", "INLINE_IMG", "AFTER_IMG_3"],
+        );
+
+        // 3. Cap overflow on relay commit emits [nudge-latch] tail latch cap reached warn log instead of dropping silently.
+        const convCap = "99999999-1111-4222-8333-000000000016";
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convCap, "gemini-4-hydrogen-tiered-xhigh", baseContents)).status, 200);
+        const sessCap = getSession(convCap)!;
+        const liveCapAnchor = Object.keys(sessCap.state.messageRefs.byRaw)[0]!;
+        for (let i = 0; i < MAX_LATCHED_TAILS; i++) {
+            assert.equal(commitLatchedTail(sessCap.metadata, { anchorId: liveCapAnchor, text: `cap_${i}` }, 1000 + i), true);
+        }
+        sessCap.pendingRetrievals.push({
+            ref: "acp_deferred_cap_overflow",
+            tokens: 15,
+            chars: 40,
+            queuedAt: Date.now(),
+            ccr: false,
+            deferredProxy: true,
+            injection: {
+                id: "acp_deferred_cap_overflow",
+                role: "user",
+                contentType: "text",
+                text: "[bili · acp_retrieve result]\nCAP_OVERFLOW_TAIL",
+                toolName: "acp_retrieve",
+            },
+        });
+        setLogCapture((lvl, msg) => {
+            if (lvl === "warn") warnLogs.push(msg);
+        });
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convCap, "gemini-4-hydrogen-tiered-xhigh", turn2Contents)).status, 200);
+        setLogCapture(null);
+        assert.equal(readLatchedTails(sessCap.metadata).length, MAX_LATCHED_TAILS);
+        assert.ok(
+            warnLogs.some((m) => m.includes("[nudge-latch] tail latch cap reached") && m.includes(`${MAX_LATCHED_TAILS}/${MAX_LATCHED_TAILS}`)),
+            `expected cap overflow warn log, got: ${JSON.stringify(warnLogs)}`,
+        );
+    } finally {
+        setLogCapture(null);
         if (proxy) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
         await closeSessionStorage();
         _resetSessionsForTest();

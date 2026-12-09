@@ -256,6 +256,10 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     }
     assert.ok(geminiModelCount > 0, "expected >=1 gemini-4-* model in bili-antigravity.json");
     assert.ok(claudeModelCount > 0, "expected >=1 claude-* model in bili-antigravity.json");
+    for (const reqModel of ["gemini-pro-orchestrator-neon", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"]) {
+        assert.equal(agyProvider.models?.[reqModel]?.context, 524_288, `${reqModel} must declare 512k context`);
+        assert.equal(agyProvider.models?.[reqModel]?.output, 262_144, `${reqModel} must declare 256k output`);
+    }
 });
 
 test("PowerShell scripts parse cleanly with zero syntax errors across available Windows PowerShell engines", async (t) => {

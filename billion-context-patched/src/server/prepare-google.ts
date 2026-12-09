@@ -1129,6 +1129,34 @@ export async function prepareGoogle(
                 resolvedCfg.ingestClean?.redactSecrets === true;
             if (pending.length > 0) {
                 attachedRetrievals = pending;
+                let bufferedTexts: string[] = [];
+                let bufferedSingleToolName: string | undefined;
+                let bufferedCount = 0;
+                let mergedMsgIdx = 0;
+                const flushBufferedTexts = (): void => {
+                    if (bufferedTexts.length === 0) return;
+                    const mergedText = bufferedTexts.join("\n\n");
+                    const singleToolName = bufferedCount === 1 ? bufferedSingleToolName : undefined;
+                    bufferedTexts = [];
+                    bufferedSingleToolName = undefined;
+                    bufferedCount = 0;
+                    const alreadyLatchedText =
+                        tailAnchorId !== undefined &&
+                        hasLatchedTailAt(session.metadata, tailAnchorId, mergedText);
+                    if (!alreadyLatchedText) {
+                        appendSanctionedTail(mergedText);
+                        if (tailAnchorId) {
+                            pendingTailLatches.push({ anchorId: tailAnchorId, text: mergedText });
+                        }
+                        attachedTailMessages.push({
+                            id: `acp_tail_ret_${mergedMsgIdx++}`,
+                            role: "user",
+                            contentType: "text",
+                            text: mergedText,
+                            ...(singleToolName ? { toolName: singleToolName } : {}),
+                        });
+                    }
+                };
                 for (let idx = 0; idx < pending.length; idx++) {
                     const item = pending[idx]!;
                     const inj = item.injection as BiliMessage;
@@ -1145,6 +1173,15 @@ export async function prepareGoogle(
                                     ((p as Record<string, unknown>).inlineData !== undefined ||
                                         (p as Record<string, unknown>).inline_data !== undefined),
                             ));
+                    if (!hasInlineMedia && text.length > 0) {
+                        if (bufferedCount === 0 && typeof inj.toolName === "string" && inj.toolName.length > 0) {
+                            bufferedSingleToolName = inj.toolName;
+                        }
+                        bufferedTexts.push(text);
+                        bufferedCount++;
+                        continue;
+                    }
+                    flushBufferedTexts();
                     const alreadyLatchedText =
                         !hasInlineMedia &&
                         text.length > 0 &&
@@ -1176,7 +1213,7 @@ export async function prepareGoogle(
                     }
                     if ((text.length > 0 && !alreadyLatchedText) || imgData !== undefined) {
                         attachedTailMessages.push({
-                            id: `acp_tail_ret_${idx}`,
+                            id: `acp_tail_ret_${mergedMsgIdx++}`,
                             role: "user",
                             contentType: "text",
                             text,
@@ -1192,6 +1229,7 @@ export async function prepareGoogle(
                         });
                     }
                 }
+                flushBufferedTexts();
                 log("info", `[${sessionId}] [ccr] attached ${pending.length} deferred retrieval(s) to trailing user turn`);
             }
             const dropNotes = snapshotRetrievalNotes(session);

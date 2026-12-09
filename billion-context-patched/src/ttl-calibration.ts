@@ -23,6 +23,8 @@ const MAX_SAMPLES_PER_KEY = 64;
 const MAX_SAMPLES_PER_OUTCOME = 32;
 const WARM_HIGH_BAND_MIN_MS = [3 * 60_000, 8 * 60_000, 15 * 60_000, 30 * 60_000] as const;
 const MAX_WARM_PER_HIGH_BAND = 4;
+const COLD_HIGH_BAND_MIN_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000] as const;
+const MAX_COLD_PER_HIGH_BAND = 4;
 const MAX_SAMPLE_AGE_RELATIVE_MS = 7 * 24 * 60 * 60_000;
 const MAX_KEYS = 32;
 const DEFAULT_COLD_SAFETY_MULTIPLIER = 1.15;
@@ -85,18 +87,44 @@ function clampMs(v: number, lo: number, hi: number): number {
     return Math.min(hi, Math.max(lo, v));
 }
 
-function warmHighBand(gapMs: number): number {
-    for (let b = WARM_HIGH_BAND_MIN_MS.length - 1; b >= 0; b--) {
-        if (gapMs >= WARM_HIGH_BAND_MIN_MS[b]!) return b;
+function highBandIndex(gapMs: number, bands: readonly number[]): number {
+    for (let b = bands.length - 1; b >= 0; b--) {
+        if (gapMs >= bands[b]!) return b;
     }
     return -1;
 }
 
+function stratifySamples(
+    sorted: readonly TtlSample[],
+    maxCount: number,
+    bands: readonly number[],
+    maxPerBand: number,
+): TtlSample[] {
+    if (sorted.length <= maxCount) return sorted.slice();
+    const bandIndices: number[][] = bands.map(() => []);
+    for (let i = 0; i < sorted.length; i++) {
+        const band = highBandIndex(sorted[i]!.gapMs, bands);
+        if (band >= 0) bandIndices[band]!.push(i);
+    }
+    const chosen = new Set<number>();
+    for (const indices of bandIndices) {
+        const keep = indices.slice(-maxPerBand);
+        for (const idx of keep) chosen.add(idx);
+    }
+    for (let i = sorted.length - 1; i >= 0 && chosen.size < maxCount; i--) {
+        chosen.add(i);
+    }
+    return Array.from(chosen)
+        .sort((a, b) => a - b)
+        .map((idx) => sorted[idx]!);
+}
+
 /** Keep separate quotas for warm and cold outcomes so high-frequency warm hits
- *  never evict rare cold-miss upper-bound samples, and stratify warm retention
- *  across high-gap bands so active short-gap turns never evict long-gap warm
- *  survival evidence. Also drops samples older than 7d relative to the bucket's
- *  newest observation so stale telemetry decays automatically. */
+ *  never evict rare cold-miss upper-bound samples, and stratify both warm and
+ *  cold retention across high-gap bands so bursts of short-gap noise never
+ *  evict long-gap survival/expiry evidence. Also drops samples older than 7d
+ *  relative to the bucket's newest observation so stale telemetry decays
+ *  automatically. */
 function capBalancedSamples(samples: readonly TtlSample[]): TtlSample[] {
     let latestTs = 0;
     for (const s of samples) {
@@ -112,28 +140,8 @@ function capBalancedSamples(samples: readonly TtlSample[]): TtlSample[] {
     }
     warm.sort((a, b) => a.ts - b.ts);
     cold.sort((a, b) => a.ts - b.ts);
-    let keptWarm: TtlSample[];
-    if (warm.length <= MAX_SAMPLES_PER_OUTCOME) {
-        keptWarm = warm;
-    } else {
-        const bandIndices: number[][] = WARM_HIGH_BAND_MIN_MS.map(() => []);
-        for (let i = 0; i < warm.length; i++) {
-            const band = warmHighBand(warm[i]!.gapMs);
-            if (band >= 0) bandIndices[band]!.push(i);
-        }
-        const chosen = new Set<number>();
-        for (const indices of bandIndices) {
-            const keep = indices.slice(-MAX_WARM_PER_HIGH_BAND);
-            for (const idx of keep) chosen.add(idx);
-        }
-        for (let i = warm.length - 1; i >= 0 && chosen.size < MAX_SAMPLES_PER_OUTCOME; i--) {
-            chosen.add(i);
-        }
-        keptWarm = Array.from(chosen)
-            .sort((a, b) => a - b)
-            .map((idx) => warm[idx]!);
-    }
-    const keptCold = cold.length > MAX_SAMPLES_PER_OUTCOME ? cold.slice(-MAX_SAMPLES_PER_OUTCOME) : cold;
+    const keptWarm = stratifySamples(warm, MAX_SAMPLES_PER_OUTCOME, WARM_HIGH_BAND_MIN_MS, MAX_WARM_PER_HIGH_BAND);
+    const keptCold = stratifySamples(cold, MAX_SAMPLES_PER_OUTCOME, COLD_HIGH_BAND_MIN_MS, MAX_COLD_PER_HIGH_BAND);
     const merged = [...keptWarm, ...keptCold];
     merged.sort((a, b) => a.ts - b.ts);
     return merged.length > MAX_SAMPLES_PER_KEY ? merged.slice(-MAX_SAMPLES_PER_KEY) : merged;

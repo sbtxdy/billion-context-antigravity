@@ -42,6 +42,7 @@ let loading: Promise<RegistryShape | null> | null = null;
  *  data, and `_setForTest` custom tables. */
 const ANTIGRAVITY_BUILTIN_COST_FALLBACKS: CostsShape = {
     "google/gemini-4-neon": { input: 0.5, output: 3.0, cache_read: 0.025 },
+    "google/gemini-pro-orchestrator-neon": { input: 0.5, output: 3.0, cache_read: 0.025 },
     "google/gemini-4-carbon": { input: 2.0, output: 12.0, cache_read: 0.1 },
     "google/gemini-4-argon": { input: 0.15, output: 0.6, cache_read: 0.0075 },
     "google/gemini-4-hydrogen": { input: 2.0, output: 12.0, cache_read: 0.1 },

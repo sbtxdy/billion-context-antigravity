@@ -2801,3 +2801,43 @@ test("prepareGoogle wires calibrated TTL idle-cold-cache end-to-end while guardi
         _resetStoreForTest();
     }
 });
+
+test("ttl-calibration stratifies high-gap cold bands so short-gap cold noise bursts cannot flush out long-gap TTL evidence", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-hydrogen-xhigh";
+        const min = 60_000;
+        let ts = 1_700_000_000_000;
+
+        // 4 proven warm gaps up to 4m.
+        for (const g of [1 * min, 2 * min, 3 * min, 4 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "warm", ts: (ts += 1_000) });
+        }
+        // 8 proven high-gap cold misses across >=15m and >=30m strata.
+        for (const g of [16 * min, 18 * min, 20 * min, 22 * min, 31 * min, 33 * min, 35 * min, 38 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "cold", ts: (ts += 1_000) });
+        }
+        // Flood 35 short-gap cold noise misses (1.5m < 4m) past the 32-sample cold quota.
+        for (let i = 0; i < 35; i++) {
+            recordTtlObservation({ upstream: origin, model, gapMs: 90_000, outcome: "cold", ts: (ts += 1_000) });
+        }
+
+        const midStatus = getTtlStatus(origin, model);
+        assert.equal(midStatus.coldSamples, 32, "cold sample quota must remain capped at 32");
+        assert.equal(getConfirmedColdThresholdMs(origin, model), null, "while short-gap noise dominates (>50%), noisy guard stays null");
+
+        // Adding 8 newer high-gap cold samples (6m..9.5m) unlocks calibration ONLY because the 8 older >=15m/>=30m cold samples survived stratification (8 + 8 = 16/32 >= 50%).
+        for (let i = 0; i < 8; i++) {
+            recordTtlObservation({ upstream: origin, model, gapMs: (6 + i * 0.5) * min, outcome: "cold", ts: (ts += 1_000) });
+        }
+        const postStatus = getTtlStatus(origin, model);
+        assert.equal(postStatus.coldSamples, 32);
+        const cal = getConfirmedColdThresholdMs(origin, model);
+        assert.ok(cal, "preserved >=15m/>=30m cold strata + 8 newer >5m cold samples must clear 50% guard and calibrate");
+        assert.equal(cal.warmBoundMs, 4 * min);
+        assert.ok(cal.coldAnchorMs >= 16 * min, `expected upper median >= 16m from preserved strata, got ${cal.coldAnchorMs}ms`);
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
