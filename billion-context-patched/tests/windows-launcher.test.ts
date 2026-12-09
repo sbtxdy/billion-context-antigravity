@@ -2207,6 +2207,274 @@ if ($launchEc -ne 0) { exit $launchEc }
                 assert.equal(state.acp, "0", "Detached proxy must receive ACP_AUTO_UPDATE=0");
                 assert.equal(state.bili, "0", "Detached proxy must receive BILI_AUTO_UPDATE=0");
             } finally {
+                if (proxyPid === null && existsSync(pidFile)) {
+                    const parsed = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+                    if (Number.isInteger(parsed) && parsed > 0) proxyPid = parsed;
+                }
+                if (proxyPid !== null) {
+                    try { process.kill(proxyPid, "SIGKILL"); } catch { /* already dead */ }
+                    const deadline = Date.now() + 2_000;
+                    while (Date.now() < deadline) {
+                        try {
+                            process.kill(proxyPid, 0);
+                            await new Promise((r) => setTimeout(r, 30));
+                        } catch {
+                            break;
+                        }
+                    }
+                }
+                rmSync(outerTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+            }
+        });
+
+        await t.test("nested Job Object (inner LimitFlags=0 inside outer 0x2000 KILL_ON_JOB_CLOSE) still triggers detached launch and proxy survives closing both jobs", async () => {
+            const outerTmp = mkdtempSync(path.join(os.tmpdir(), "bili-nested-job-"));
+            const cjkSpaceDir = path.join(outerTmp, "嵌套 Job 目录");
+            mkdirSync(cjkSpaceDir, { recursive: true });
+            const freeSrv = await startMockLoopbackServer((_req, res) => {
+                res.writeHead(404);
+                res.end();
+            });
+            const port = freeSrv.port;
+            await freeSrv.close();
+            const stateDir = path.join(cjkSpaceDir, "state");
+            mkdirSync(stateDir, { recursive: true });
+            const pidFile = path.join(cjkSpaceDir, "bili-proxy.pid");
+            const innerFlagsFile = path.join(cjkSpaceDir, "inner-flags.txt");
+            const detachProbeFile = path.join(cjkSpaceDir, "nested-detach.txt");
+            const mockDistDir = path.join(cjkSpaceDir, "billion-context-patched", "dist");
+            mkdirSync(mockDistDir, { recursive: true });
+            const mockEntry = path.join(mockDistDir, "index.js");
+            const proxyReadyFile = path.join(cjkSpaceDir, "proxy-ready.txt");
+            writeFileSync(
+                mockEntry,
+                `const http = require("node:http");
+const fs = require("node:fs");
+const srv = http.createServer((req, res) => {
+  if (req.url === "/__bili/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, pid: process.pid }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(${port}, "127.0.0.1", () => {
+  fs.writeFileSync(${JSON.stringify(proxyReadyFile)}, String(process.pid), "utf8");
+});
+setInterval(() => {}, 60000);
+`,
+                "utf8",
+            );
+            writeFileSync(
+                path.join(cjkSpaceDir, "bili-antigravity.json"),
+                JSON.stringify({ port, upstream: "https://example.invalid" }),
+                "utf8",
+            );
+            copyFileSync(LAUNCH_PS1, path.join(cjkSpaceDir, "launch-antigravity.ps1"));
+            const launchedScript = path.join(cjkSpaceDir, "launch-antigravity.ps1");
+
+            let proxyPid: number | null = null;
+            try {
+                const exePathRes = await runPsInlineAsync(exe, "Write-Output (Get-Process -Id $PID).Path", {
+                    cwd: cjkSpaceDir,
+                });
+                assert.equal(exePathRes.status, 0, exePathRes.stderr || exePathRes.stdout);
+                const psExePath = exePathRes.stdout.trim().split(/\r?\n/).pop()!;
+                assert.ok(psExePath && existsSync(psExePath));
+
+                const sandboxRunnerPath = path.join(cjkSpaceDir, "nested-runner.ps1");
+                const runnerBody = `
+$ErrorActionPreference = 'Stop'
+$env:XDG_STATE_HOME = ${psQuote(stateDir)}
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$LocalAddress, [int]$LocalPort, [string]$State, [int]$OwningProcess) return @() }
+$t=$null;$e=$null;$a=[System.Management.Automation.Language.Parser]::ParseFile(${psQuote(launchedScript)},[ref]$t,[ref]$e)
+foreach($f in $a.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ShouldLaunchDetached'},$true)){Invoke-Expression $f.Extent.Text}
+$detached = Test-ShouldLaunchDetached
+[System.IO.File]::WriteAllText(${psQuote(innerFlagsFile)}, [string]([BiliJobProbe]::QueryJobFlags()))
+[System.IO.File]::WriteAllText(${psQuote(detachProbeFile)}, [string]$detached)
+& ${psQuote(launchedScript)} -ProxyOnly -Port ${port}
+exit $LASTEXITCODE
+`;
+                writeFileSync(sandboxRunnerPath, `\uFEFF${runnerBody}`, "utf8");
+                const innerCmdLine = `"${psExePath}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${sandboxRunnerPath}"`;
+
+                const nestedHarness = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class BiliNestedJobHarness {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine,
+        IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFOW lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOW {
+        public uint cb;
+        public string lpReserved, lpDesktop, lpTitle;
+        public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess, hThread;
+        public uint dwProcessId, dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong a, b, c, d, e, f; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    public static void SetFlags(IntPtr hJob, uint flags) {
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = flags;
+        int sz = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr p = Marshal.AllocHGlobal(sz);
+        try {
+            Marshal.StructureToPtr(info, p, false);
+            if (!SetInformationJobObject(hJob, 9, p, (uint)sz)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    public static uint RunInOuterJob(string childApp, string childCmdLine, string cwd) {
+        IntPtr hOuter = CreateJobObjectW(IntPtr.Zero, null);
+        if (hOuter == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+        try {
+            SetFlags(hOuter, 0x2000); // outer KILL_ON_JOB_CLOSE
+            var si = new STARTUPINFOW();
+            si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+            uint flags = 0x00000004 | 0x08000000;
+            if (!CreateProcessW(childApp, childCmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, cwd, ref si, out pi))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!AssignProcessToJobObject(hOuter, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (ResumeThread(pi.hThread) == 0xFFFFFFFF) throw new Win32Exception(Marshal.GetLastWin32Error());
+            uint waitRc = WaitForSingleObject(pi.hProcess, 30000);
+            if (waitRc != 0) throw new Exception("WaitForSingleObject returned " + waitRc);
+            uint ec = 999;
+            if (!GetExitCodeProcess(pi.hProcess, out ec)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return ec;
+        } finally {
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            CloseHandle(hOuter);
+        }
+    }
+
+    public static uint RunInInnerZeroJob(string childApp, string childCmdLine, string cwd) {
+        IntPtr hInner = CreateJobObjectW(IntPtr.Zero, null);
+        if (hInner == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+        try {
+            SetFlags(hInner, 0x0); // inner masks outer 0x2000 when queried from child!
+            var si = new STARTUPINFOW();
+            si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+            uint flags = 0x00000004 | 0x08000000;
+            if (!CreateProcessW(childApp, childCmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, cwd, ref si, out pi))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!AssignProcessToJobObject(hInner, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (ResumeThread(pi.hThread) == 0xFFFFFFFF) throw new Win32Exception(Marshal.GetLastWin32Error());
+            uint waitRc = WaitForSingleObject(pi.hProcess, 25000);
+            if (waitRc != 0) throw new Exception("WaitForSingleObject inner returned " + waitRc);
+            uint ec = 999;
+            if (!GetExitCodeProcess(pi.hProcess, out ec)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return ec;
+        } finally {
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            CloseHandle(hInner);
+        }
+    }
+}
+'@
+`;
+                const typeCs = nestedHarness.split("@'")[1]!.split("'@")[0]!;
+                writeFileSync(path.join(cjkSpaceDir, "nested-type.cs"), typeCs, "utf8");
+                const stage1ScriptPath = path.join(cjkSpaceDir, "stage1.ps1");
+                writeFileSync(
+                    stage1ScriptPath,
+                    `Add-Type -Path ${psQuote(path.join(cjkSpaceDir, "nested-type.cs"))}\n$ec = [BiliNestedJobHarness]::RunInInnerZeroJob(${psQuote(psExePath)}, ${psQuote(innerCmdLine)}, ${psQuote(cjkSpaceDir)})\nexit $ec\n`,
+                    "utf8",
+                );
+                const stage1CmdLine = `"${psExePath}" -NoProfile -ExecutionPolicy Bypass -File "${stage1ScriptPath}"`;
+                const outerScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -Path ${psQuote(path.join(cjkSpaceDir, "nested-type.cs"))}
+$ec = [BiliNestedJobHarness]::RunInOuterJob(${psQuote(psExePath)}, ${psQuote(stage1CmdLine)}, ${psQuote(cjkSpaceDir)})
+Write-Output "NESTED_EC=$ec"
+if ($ec -ne 0) { exit $ec }
+`;
+                const res = await runPsInlineAsync(exe, outerScript, { cwd: cjkSpaceDir, timeoutMs: 35_000 });
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+                assert.match(res.stdout, /NESTED_EC=0/);
+                assert.equal(readFileSync(innerFlagsFile, "utf8").trim(), "0", "inner job must report LimitFlags=0 masking outer 0x2000");
+                assert.equal(readFileSync(detachProbeFile, "utf8").trim(), "True", "Test-ShouldLaunchDetached must return True under masked nested job");
+
+                proxyPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+                assert.ok(Number.isInteger(proxyPid) && proxyPid > 0);
+                const healthResp = await fetch(`http://127.0.0.1:${port}/__bili/health`);
+                assert.equal(healthResp.status, 200, "Detached proxy launched from nested job must survive closing both jobs");
+            } finally {
+                if (proxyPid === null) {
+                    for (const f of [pidFile, proxyReadyFile]) {
+                        if (existsSync(f)) {
+                            const parsed = Number.parseInt(readFileSync(f, "utf8").trim(), 10);
+                            if (Number.isInteger(parsed) && parsed > 0) {
+                                proxyPid = parsed;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (proxyPid !== null) {
                     try { process.kill(proxyPid, "SIGKILL"); } catch { /* already dead */ }
                     const deadline = Date.now() + 2_000;

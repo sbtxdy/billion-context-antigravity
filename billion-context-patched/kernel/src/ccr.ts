@@ -31,6 +31,37 @@ import {
 } from "./ccr-preview.js";
 import { join } from "node:path";
 
+function isGooglePureTextFrPart(sub: unknown): sub is { text: string } {
+  if (!sub || typeof sub !== "object" || Array.isArray(sub)) return false;
+  const rec = sub as Record<string, unknown>;
+  if (typeof rec.text !== "string") return false;
+  return (
+    rec.inlineData == null &&
+    rec.inline_data == null &&
+    rec.fileData == null &&
+    rec.file_data == null
+  );
+}
+
+function extractGoogleFrTextParts(message: CoreMessage): string[] {
+  const rawParts = (message as { rawGoogleParts?: unknown }).rawGoogleParts;
+  if (!Array.isArray(rawParts)) return [];
+  const out: string[] = [];
+  for (const part of rawParts) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) continue;
+    const fr = (part as { functionResponse?: unknown }).functionResponse;
+    if (!fr || typeof fr !== "object" || Array.isArray(fr)) continue;
+    const frParts = (fr as { parts?: unknown }).parts;
+    if (!Array.isArray(frParts)) continue;
+    for (const sub of frParts) {
+      if (isGooglePureTextFrPart(sub) && sub.text.length > 0) {
+        out.push(sub.text);
+      }
+    }
+  }
+  return out;
+}
+
 function hasStructuredGoogleResponseError(message: CoreMessage): boolean {
   const rawParts = (message as { rawGoogleParts?: unknown }).rawGoogleParts;
   if (!Array.isArray(rawParts)) return false;
@@ -273,7 +304,8 @@ const PREVIEW_LINE_PREFIX = "   │ ";
  *  structured preview when `preview` is supplied). No timestamps, no
  *  randomness — identical inputs always produce identical bytes. */
 export function buildStoredPlaceholder(input: StoredPlaceholderInput): string {
-  const title = input.command ?? input.head;
+  const rawTitle = input.command ?? input.head;
+  const title = rawTitle ? rawTitle.replace(/[\r\n]+/g, " ").trim() : "";
   const titlePart = title ? ` \`${title}\`` : "";
   const header =
     `📦 ${STORED_PLACEHOLDER_MARKER} #${input.ref} · ${input.kind} · ` +
@@ -811,7 +843,8 @@ export function storeLargeResults(
   const updated = input.messages.map((message) => {
     if (message.contentType !== "tool-result") return message;
     const text = message.text ?? "";
-    if (text.length === 0) return message;
+    const frTexts = extractGoogleFrTextParts(message);
+    if (text.length === 0 && frTexts.length === 0) return message;
     const ref = refForRaw(input.state.messageRefs, message.id);
     // (#1456) strict gate: only a WHOLE-BODY canonical placeholder carrying
     // this message's own ref skips storage. Ordinary content that merely
@@ -846,13 +879,15 @@ export function storeLargeResults(
       cfg.excludeTools.some((pattern) => matchToolPattern(toolName!, pattern));
     // Re-project existing CCR placeholders BEFORE cfg.excludeTools ONLY when
     // the entry was explicitly archived into a placeholder (reprojectExcluded)
-    // — keeps evicted emergency-snip / idle-tool-fold excludeTools entries
-    // stubbed (#R4-5) while preventing fold-only storeCoveredOriginals backups
-    // from turning decompressed excludeTools reads into CCR stubs (#AC-R5-B3).
+    // and NEVER when it is merely a fold-only storeCoveredOriginals backup
+    // (`foldBackupOnly`) — keeps evicted emergency-snip / idle-tool-fold
+    // entries stubbed (#R4-5) while preventing fold-only backups from turning
+    // short results, exempt errors, or decompressed excludeTools reads into stubs.
     const existing = current.byRef[ref];
     if (
       existing &&
       existing.rawId === message.id &&
+      existing.foldBackupOnly !== true &&
       (!isExcluded || existing.reprojectExcluded === true)
     ) {
       return {
@@ -869,17 +904,26 @@ export function storeLargeResults(
     if (isExcluded) {
       return message;
     }
-    const tokens = input.countTokens(text);
+    const archiveText =
+      frTexts.length > 0
+        ? text.length > 0
+          ? `${text}\n\n${frTexts.join("\n\n")}`
+          : frTexts.join("\n\n")
+        : text;
+    const tokens = input.countTokens(archiveText);
     if (tokens < cfg.minToolTokens) return message;
     const kind = classifyKind(toolName);
     if (
       cfg.exemptErrors === true &&
       (hasStructuredGoogleResponseError(message) ||
-        detectErrorToolResult(text, toolName, kind).isError)
+        detectErrorToolResult(archiveText, toolName, kind).isError)
     ) {
       return message;
     }
-    if (existing) {
+    if (
+      existing &&
+      !(existing.foldBackupOnly === true && existing.rawId === message.id)
+    ) {
       if (input.state.messageRefs.byRaw[existing.rawId] === ref) {
         return message;
       }
@@ -887,25 +931,25 @@ export function storeLargeResults(
       delete nextByRef[ref];
       current = { ...current, byRef: nextByRef };
     }
-    const head = normalizeHead(text, cfg.maxHeadChars);
+    const head = normalizeHead(archiveText, cfg.maxHeadChars);
     const command = extractCommand(
       callById.get(message.toolCallId)?.text,
       cfg.maxHeadChars,
     );
     const useStructured = cfg.previewMode === "structured";
     const structured = useStructured
-      ? buildStructuredPreview(text, {
+      ? buildStructuredPreview(archiveText, {
           toolName,
           kind,
           maxChars: cfg.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS,
           maxLines: cfg.maxPreviewLines ?? DEFAULT_MAX_PREVIEW_LINES,
         })
       : undefined;
-    const lines = structured ? structured.totalLines : countLinesFast(text);
+    const lines = structured ? structured.totalLines : countLinesFast(archiveText);
     current = storeOriginal(current, {
       ref,
       rawId: message.id,
-      text,
+      text: archiveText,
       kind,
       toolName,
       tokens,
@@ -1010,7 +1054,17 @@ export function storeCoveredOriginals(
     if (!covered.has(message.id)) continue;
     if (message.contentType === "reasoning") continue;
     const text = stripLeadingTag(message.text ?? "");
-    if (text.length === 0) continue;
+    const frTexts =
+      message.contentType === "tool-result"
+        ? extractGoogleFrTextParts(message)
+        : [];
+    const archiveText =
+      frTexts.length > 0
+        ? text.length > 0
+          ? `${text}\n\n${frTexts.join("\n\n")}`
+          : frTexts.join("\n\n")
+        : text;
+    if (archiveText.length === 0) continue;
     const ref = refForRaw(state.messageRefs, message.id);
     if (!ref || ref === BLOCKED_REF) continue;
     // Placeholder text is never an original: a placeholder whose ref is
@@ -1027,15 +1081,16 @@ export function storeCoveredOriginals(
     current = storeOriginal(current, {
       ref,
       rawId: message.id,
-      text,
+      text: archiveText,
       kind: classifyKind(message.toolName),
       toolName: message.toolName,
-      tokens: countTokens(text),
-      head: normalizeHead(text, maxHeadChars),
+      tokens: countTokens(archiveText),
+      head: normalizeHead(archiveText, maxHeadChars),
       command:
         message.contentType === "tool-result" && message.toolCallId
           ? extractCommand(callArgsById.get(message.toolCallId), maxHeadChars)
           : undefined,
+      foldBackupOnly: true,
     });
   }
   return current;

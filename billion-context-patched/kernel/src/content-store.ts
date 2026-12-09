@@ -55,6 +55,11 @@ export interface StoredEntry {
    *  re-projecting it for `excludeTools` after ledger eviction, without turning
    *  fold-only `storeCoveredOriginals` backups into stubs on decompress. */
   reprojectExcluded?: true;
+  /** Marked when inserted purely as a fold backup by `storeCoveredOriginals`.
+   *  Prevents `storeLargeResults` from blindly re-projecting un-stubbed short
+   *  outputs or `exemptErrors` tool results as CCR placeholders after block
+   *  decompression/expansion. */
+  foldBackupOnly?: true;
 }
 
 export interface MessageContentStore {
@@ -78,6 +83,7 @@ export interface StoreSpec {
   preview?: string;
   previewTier?: "json" | "diff" | "code" | "log" | "prose";
   reprojectExcluded?: true;
+  foldBackupOnly?: true;
 }
 
 export function createContentStore(): MessageContentStore {
@@ -99,15 +105,28 @@ export function storeOriginal(
   const existing = store.byRef[spec.ref];
   if (existing) {
     if (
-      spec.reprojectExcluded === true &&
       existing.rawId === spec.rawId &&
-      existing.reprojectExcluded !== true
+      ((spec.reprojectExcluded === true && existing.reprojectExcluded !== true) ||
+        (spec.foldBackupOnly !== true && existing.foldBackupOnly === true))
     ) {
+      const upgraded: StoredEntry = { ...existing };
+      if (spec.foldBackupOnly !== true) {
+        delete upgraded.foldBackupOnly;
+        if (spec.tokens > 0) upgraded.tokens = spec.tokens;
+        if (spec.head) upgraded.head = spec.head;
+        if (spec.command !== undefined) upgraded.command = spec.command;
+        if (spec.lines !== undefined) upgraded.lines = spec.lines;
+        if (spec.preview !== undefined) upgraded.preview = spec.preview;
+        if (spec.previewTier !== undefined) upgraded.previewTier = spec.previewTier;
+      }
+      if (spec.reprojectExcluded === true) {
+        upgraded.reprojectExcluded = true;
+      }
       return {
         ...store,
         byRef: {
           ...store.byRef,
-          [spec.ref]: { ...existing, reprojectExcluded: true },
+          [spec.ref]: upgraded,
         },
       };
     }
@@ -128,6 +147,7 @@ export function storeOriginal(
   if (spec.preview !== undefined) entry.preview = spec.preview;
   if (spec.previewTier !== undefined) entry.previewTier = spec.previewTier;
   if (spec.reprojectExcluded === true) entry.reprojectExcluded = true;
+  if (spec.foldBackupOnly === true) entry.foldBackupOnly = true;
   const byHash =
     store.byHash[hash] === undefined
       ? { ...store.byHash, [hash]: spec.text }

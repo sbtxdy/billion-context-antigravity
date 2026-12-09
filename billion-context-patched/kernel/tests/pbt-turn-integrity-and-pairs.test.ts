@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { BoundaryNotFoundError } from "../src/boundaries.js";
 import { createCore } from "../src/compress.js";
 import { defaultConfig } from "../src/config.js";
 import { prune } from "../src/prune.js";
@@ -34,6 +35,7 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
   const core = createCore({ countTokens: defaultCountTokens });
   const cfg = pairConfig();
   let createdBlocksTotal = 0;
+  let expectedBoundaryErrors = 0;
 
   for (let trial = 0; trial < 50; trial++) {
     const messages: CoreMessage[] = [];
@@ -141,8 +143,15 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
         });
         state = res.state;
         createdBlocksTotal += res.result.blocksCreated;
-      } catch {
-        // BoundaryNotFoundError or invalid partial boundary is acceptable; check state invariants below
+      } catch (err) {
+        if (
+          err instanceof BoundaryNotFoundError ||
+          (err instanceof Error && /not found|below minimum|active block|cannot compress|protected|no compressible|invalid/i.test(err.message))
+        ) {
+          expectedBoundaryErrors++;
+          continue;
+        }
+        throw err;
       }
     }
 
@@ -204,6 +213,7 @@ test("PBT: parallel tool-call bursts, repeated callIds, reasoning/googleThoughtS
     }
   }
   assert.ok(createdBlocksTotal >= 15, `expected >=15 real folds across 50 trials, got ${createdBlocksTotal}`);
+  assert.ok(expectedBoundaryErrors < 40, `unexpectedly high boundary error count: ${expectedBoundaryErrors}`);
 });
 
 test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anchor retention preserve turn integrity", () => {
@@ -220,11 +230,13 @@ test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anc
     preserveRecentTokens: 0,
   };
   let t2Merges = 0;
+  let pinProtectedHits = 0;
 
   for (let trial = 0; trial < 30; trial++) {
     const messages: CoreMessage[] = [];
     const spanEndpoints: Array<{ start: string; end: string }> = [];
     const turnGroups: Array<{ ids: string[]; hasSignature: boolean }> = [];
+    const pinResultIds: string[] = [];
     const turns = 6 + Math.floor(rng() * 3);
 
     for (let t = 0; t < turns; t++) {
@@ -235,6 +247,11 @@ test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anc
       const tcId = `ttc_${trial}_${t}`;
       const trId = `ttr_${trial}_${t}`;
       const hasSig = rng() < 0.7;
+      const toolName = t === turns - 1 && rng() < 0.4 ? "pin_tool" : "grep";
+      if (toolName === "pin_tool") {
+        pinProtectedHits++;
+        pinResultIds.push(trId);
+      }
       messages.push({
         id: rId,
         role: "assistant",
@@ -246,7 +263,7 @@ test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anc
         id: tcId,
         role: "assistant",
         contentType: "tool-call",
-        toolName: t === turns - 1 && rng() < 0.4 ? "pin_tool" : "grep",
+        toolName,
         toolCallId: cid,
         text: `{"q":"${t}"}`,
         ...(hasSig ? { googleThoughtSignature: `sig_call_${trial}_${t}` } : {}),
@@ -255,7 +272,7 @@ test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anc
         id: trId,
         role: "tool",
         contentType: "tool-result",
-        toolName: t === turns - 1 ? "grep" : "grep",
+        toolName,
         toolCallId: cid,
         text: `res ${t} ` + "x".repeat(40),
       });
@@ -321,6 +338,10 @@ test("PBT: tiers.enabled=true bN..bM merge ladder and googleThoughtSignature anc
         );
       }
     }
+    for (const pinId of pinResultIds) {
+      assert.ok(visibleIds.has(pinId), `trial=${trial}: protected pin_tool result ${pinId} must stay visible`);
+    }
   }
   assert.ok(t2Merges >= 20, `expected >=20 tiered T2 merges, got ${t2Merges}`);
+  assert.ok(pinProtectedHits >= 5, `expected >=5 pin_tool protection checks, got ${pinProtectedHits}`);
 });

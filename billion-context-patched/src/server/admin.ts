@@ -6,7 +6,7 @@ import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitc
 import type { ProxyOptions } from "../config.js";
 import { captureRestartConfigValues, loadConfigFile, loadOptions } from "../config.js";
 import { resolveBillingPrice } from "../billing.js";
-import { gcConfigFromEnv, gcSessionFiles } from "../session-gc.js";
+import { gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
 import { clearConflictEvents, conflictEventsOf, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
@@ -35,6 +35,10 @@ import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 import { getSafetyMonitorSummary } from "../safety-monitor.js";
 
 let safeGcInProgress = false;
+registerGcMutationListener(() => {
+    invalidateSessionWebCache();
+    invalidateStorageDiskSummaryCache();
+});
 
 interface AdminCtx {
     opts: ProxyOptions;
@@ -707,7 +711,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             if (parsed.mode === "safe") {
-                if (safeGcInProgress) {
+                if (safeGcInProgress || isSessionGcInProgress()) {
                     res.writeHead(409, { "content-type": "application/json" });
                     res.end(JSON.stringify({ ok: false, inProgress: true, error: "storage gc is already in progress — please wait for the active run to finish" }));
                     return;

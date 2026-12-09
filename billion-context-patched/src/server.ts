@@ -1601,10 +1601,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         })();
     };
     let drainStarted = false;
+    let preFlushPromise: Promise<void> | undefined;
     const finishDrain = (): void => {
         if (drainStarted) return;
         drainStarted = true;
         void (async () => {
+            if (preFlushPromise) await preFlushPromise;
             await withExitDeadline("storage compact abort", getStore().requestCompactAbortAndWait());
             await withExitDeadline("session flushes", flushAllSessions({ closeStorage: false }));
             finishShutdown();
@@ -1614,6 +1616,16 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (shuttingDown) return;
         shuttingDown = true;
         log("info", `${sig} received — flushing sessions…`);
+        // Immediately flush dirty sessions and auxiliary SQLite tables on
+        // shutdown entry so even an external stop-timeout kill keeps state warm.
+        preFlushPromise = withExitDeadline("shutdown pre-flush", (async () => {
+            await flushAllSessions({ closeStorage: false });
+            await flushPrefixAffinity();
+            await flushSafetyMonitor();
+            await flushTtlCalibration();
+        })()).catch((err) => {
+            log("warn", `shutdown pre-flush failed: ${String(err)}`);
+        });
         // Signal any in-flight online storage compaction to abort at its next
         // batch boundary immediately so it releases its HTTP connection and
         // never starts a full VACUUM or touches a closing SQLite handle.
@@ -1650,6 +1662,24 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         let drainPasses = 0;
         const armDrainBackstop = (): void => {
             setTimeout(() => {
+                if (drainPasses >= 1 && connRecords.size > 0) {
+                    const reapedSockets = new Set<net.Socket>();
+                    for (const [socket, rec] of [...connRecords]) {
+                        if (rec.inFlight === 0 && rec.requests === 0 && rec.paired === null) {
+                            rec.restartForced = true;
+                            reapedSockets.add(socket);
+                            socket.destroy();
+                        }
+                    }
+                    if (reapedSockets.size > 0) {
+                        const remaining = [...connRecords.keys()].filter((s) => !reapedSockets.has(s)).length;
+                        log("info", `reaped ${reapedSockets.size} silent requestless socket(s) during shutdown drain (remainingConns=${remaining})`);
+                        if (remaining === 0) {
+                            finishDrain();
+                            return;
+                        }
+                    }
+                }
                 if (connRecords.size > 0 && drainPasses < SHUTDOWN_DRAIN_MAX_PASSES) {
                     drainPasses += 1;
                     log("warn", `shutdown grace window elapsed but liveConns=${connRecords.size} — extending drain ${drainPasses}/${SHUTDOWN_DRAIN_MAX_PASSES} (#3890)`);

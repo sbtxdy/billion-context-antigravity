@@ -276,7 +276,70 @@ async function removeExportDirIfExists(dirPath: string): Promise<boolean> {
     }
 }
 
+const activeGcByDir = new Map<string, Promise<GcResult>>();
+const gcMutationListeners = new Set<() => void>();
+
+export function isSessionGcInProgress(dir?: string): boolean {
+    return activeGcByDir.has(path.resolve(dir ?? sessionsDir()));
+}
+
+export function registerGcMutationListener(listener: () => void): () => void {
+    gcMutationListeners.add(listener);
+    return () => {
+        gcMutationListeners.delete(listener);
+    };
+}
+
 export async function gcSessionFiles(opts?: {
+    dir?: string;
+    store?: SessionStore;
+    now?: number;
+    imgRoot?: string;
+    textRoot?: string;
+    legacyRetrieveRoot?: string;
+    forceEnabled?: boolean;
+    maxAgeDays?: number;
+    maxAgeDaysWithBlocks?: number | null;
+}): Promise<GcResult> {
+    const dirKey = path.resolve(opts?.dir ?? sessionsDir());
+    const existing = activeGcByDir.get(dirKey);
+    if (existing) return existing;
+    const isLiveDefaultDir = opts?.dir === undefined || dirKey === path.resolve(sessionsDir());
+    const run = (async (): Promise<GcResult> => {
+        const res = await runGcSessionFiles(opts);
+        if (
+            isLiveDefaultDir &&
+            (
+                res.removed > 0 ||
+                res.unifiedRemoved > 0 ||
+                res.zeroRefDeleted > 0 ||
+                res.companionsRemoved > 0 ||
+                res.imgDirsRemoved > 0 ||
+                res.textDirsRemoved > 0 ||
+                res.legacyRetrieveFilesRemoved > 0
+            )
+        ) {
+            for (const listener of gcMutationListeners) {
+                try {
+                    listener();
+                } catch {
+                    // Best-effort cache invalidation hook.
+                }
+            }
+        }
+        return res;
+    })();
+    activeGcByDir.set(dirKey, run);
+    try {
+        return await run;
+    } finally {
+        if (activeGcByDir.get(dirKey) === run) {
+            activeGcByDir.delete(dirKey);
+        }
+    }
+}
+
+async function runGcSessionFiles(opts?: {
     dir?: string;
     store?: SessionStore;
     now?: number;

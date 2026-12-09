@@ -964,7 +964,7 @@ export function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
         if (m.role === "assistant") {
             calls.push(...extractCallsFromMessage(m, i));
         } else if (m.role === "tool" || m.contentType === "tool-result") {
-            const text = readMessageText(m);
+            const text = combineToolArchiveText(readMessageText(m), extractGoogleFrTextParts(m));
             const toolName = effectiveToolResultName(m);
             results.push({
                 messageIndex: i,
@@ -1734,6 +1734,49 @@ function buildArchivedToolFoldCandidate(params: {
     };
 }
 
+function isGooglePureTextFrPart(sub: unknown): boolean {
+    if (!isPlainRecord(sub)) return false;
+    return (
+        typeof sub.text === "string" &&
+        sub.inlineData == null &&
+        sub.inline_data == null &&
+        sub.fileData == null &&
+        sub.file_data == null
+    );
+}
+
+function extractGoogleFrTextParts(msg: BiliMessage): string[] {
+    if (!Array.isArray(msg.rawGoogleParts)) return [];
+    const out: string[] = [];
+    for (const raw of msg.rawGoogleParts) {
+        if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) continue;
+        const parts = raw.functionResponse.parts;
+        if (!Array.isArray(parts)) continue;
+        for (const sub of parts) {
+            if (isGooglePureTextFrPart(sub) && typeof sub.text === "string" && sub.text.length > 0) {
+                out.push(sub.text);
+            }
+        }
+    }
+    return out;
+}
+
+function stripPureTextFrParts(parts: unknown): { parts: unknown[] | undefined; changed: boolean } {
+    if (!Array.isArray(parts) || parts.length === 0) {
+        return { parts: Array.isArray(parts) ? parts : undefined, changed: false };
+    }
+    const kept = parts.filter((sub) => !isGooglePureTextFrPart(sub));
+    if (kept.length === parts.length) {
+        return { parts, changed: false };
+    }
+    return { parts: kept.length > 0 ? kept : undefined, changed: true };
+}
+
+function combineToolArchiveText(text: string, frTexts: readonly string[]): string {
+    if (frTexts.length === 0) return text;
+    return text.length > 0 ? `${text}\n\n${frTexts.join("\n\n")}` : frTexts.join("\n\n");
+}
+
 function isArchivableToolResultText(text: string): boolean {
     if (text.length === 0) return false;
     if (text.startsWith("[acp-pruned:")) return false;
@@ -1957,7 +2000,7 @@ function scanBatchPruneCandidates(
                 if (messageCarriesInlineImage(msg)) continue;
                 const target = opts.crossFoldRereads.get(msg.id);
                 if (!target) continue;
-                const text = readMessageText(msg);
+                const text = combineToolArchiveText(readMessageText(msg), extractGoogleFrTextParts(msg));
                 if (
                     text.length < DEDUP_READ_MIN_CHARS ||
                     text.startsWith("[acp-pruned:") ||
@@ -2234,9 +2277,11 @@ function scanBatchPruneCandidates(
             const toolName = effectiveToolResultName(msg);
             if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
             const text = readMessageText(msg);
-            if (!isArchivableToolResultText(text)) continue;
-            if (isToolResultError(msg, text, toolName)) continue;
-            const tokens = countTokens(text);
+            const frTexts = extractGoogleFrTextParts(msg);
+            if (text.length > 0 ? !isArchivableToolResultText(text) : frTexts.length === 0) continue;
+            const archiveText = combineToolArchiveText(text, frTexts);
+            if (isToolResultError(msg, archiveText, toolName)) continue;
+            const tokens = countTokens(archiveText);
             if (tokens < cfg.idleMinToolTokens) continue;
             const ref = opts.refByRawId[msg.id];
             if (!isValidArchiveRef(ref)) continue;
@@ -2248,7 +2293,7 @@ function scanBatchPruneCandidates(
                 msg,
                 messageIndex: i,
                 turnAge: turnAges[i]!,
-                text,
+                text: archiveText,
                 toolName,
                 callArgsText,
                 ref,
@@ -2296,12 +2341,18 @@ function applyDedupReadEntry<T extends BiliMessage>(m: T, stubText: string): T {
         extra.rawGoogleParts = m.rawGoogleParts.map((raw) => {
             if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) return raw;
             const fr = raw.functionResponse;
+            const stripped = stripPureTextFrParts(fr.parts);
+            const nextFr: PlainRecord = {
+                ...(fr as PlainRecord),
+                response: { output: stubText },
+            };
+            if (stripped.changed) {
+                if (stripped.parts !== undefined) nextFr.parts = stripped.parts;
+                else delete nextFr.parts;
+            }
             return {
                 ...(raw as GooglePart),
-                functionResponse: {
-                    ...(fr as NonNullable<GooglePart["functionResponse"]>),
-                    response: { output: stubText },
-                },
+                functionResponse: nextFr as NonNullable<GooglePart["functionResponse"]>,
             };
         });
     }
@@ -2936,11 +2987,13 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     const toolName = effectiveToolResultName(m);
                     if (isHardExcludedFromCcrArchive(toolName, toolNameForRetrieve)) continue;
                     const text = readMessageText(m);
-                    if (!isArchivableToolResultText(text)) continue;
-                    if (countTokens(text) < cfg.snipMinToolTokens) continue;
+                    const frTexts = extractGoogleFrTextParts(m);
+                    if (text.length > 0 ? !isArchivableToolResultText(text) : frTexts.length === 0) continue;
+                    const archiveText = combineToolArchiveText(text, frTexts);
+                    if (countTokens(archiveText) < cfg.snipMinToolTokens) continue;
                     if (!isValidArchiveRef(opts.refByRawId[m.id])) continue;
                     const softExcluded = isSoftExcludedFromCcrArchive(toolName, opts.excludeTools);
-                    const isErr = isToolResultError(m, text, toolName);
+                    const isErr = isToolResultError(m, archiveText, toolName);
                     if (!softExcluded && !isErr) passA.push(i);
                     else if (!softExcluded) passB.push(i);
                     else if (!isErr) passC.push(i);
@@ -2950,7 +3003,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 for (const idx of [...passA, ...passB, ...passC, ...passD]) {
                     if (plannedTokens <= targetTokens) break;
                     const msg = out[idx]!;
-                    const text = readMessageText(msg);
+                    const archiveText = combineToolArchiveText(
+                        readMessageText(msg),
+                        extractGoogleFrTextParts(msg),
+                    );
                     const ref = opts.refByRawId[msg.id]!;
                     const callId = effectiveToolResultCallId(msg);
                     const toolName = effectiveToolResultName(msg);
@@ -2961,7 +3017,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                               msg,
                               messageIndex: idx,
                               turnAge: turnAges[idx]!,
-                              text,
+                              text: archiveText,
                               exportRef,
                               countTokens,
                           })
@@ -2969,7 +3025,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                               msg,
                               messageIndex: idx,
                               turnAge: turnAges[idx]!,
-                              text,
+                              text: archiveText,
                               toolName,
                               callArgsText,
                               ref,

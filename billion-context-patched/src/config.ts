@@ -61,6 +61,8 @@ export function captureRestartConfigValues(
     const rawSessions = raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)
         ? (raw.sessions as Record<string, unknown>)
         : undefined;
+    out["sessions.max"] = rawObjVal(rawSessions, "max");
+    out["sessions.residentMaxBytes"] = rawObjVal(rawSessions, "residentMaxBytes");
     out["sessions.gc.intervalMs"] = rawObjVal(rawSessions?.gc, "intervalMs");
     out["compress.cacheLedgerLinesMax"] = rawObjVal(rawCompress, "cacheLedgerLinesMax");
     out["compress.foldMaxOrder"] = rawObjVal(rawCompress, "foldMaxOrder");
@@ -1665,15 +1667,13 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     // override it (env wins for environment-specific overrides).
     const fileConfig = loadConfigFile();
 
-    // #4899: parse + publish the billing price overrides here so every reload
-    // path (startup, web Apply onChanged, /__bili/config reload) funnels
-    // through ONE setter — deep settle sites read the module table, no
-    // options plumbing. Invalid shape drops the whole block loudly (#155).
+    // #4899: parse billing settings here, but defer publishing via
+    // setBillingOverrides until ALL loadOptions validations succeed (#P0-4b),
+    // so a rejected config hot-reload cannot leave dirty pricing in memory.
     const billingSettings = parseBillingSettings(fileConfig.billing);
     if (fileConfig.billing !== undefined && billingSettings === undefined) {
         loggerLog("warn", '[acp-config] ignoring invalid "billing" block (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } } with $/Mtok numbers)');
     }
-    setBillingOverrides(billingSettings?.prices);
 
     // #3651: BILI_ALLOW_DSH_COMPACTION no longer exists — surface a stale value
     // once instead of silently ignoring it (§7.3 honest output).
@@ -1770,6 +1770,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
             throw new Error(`[acp-config] invalid upstream proxy for ${url}: ${String(error)}`);
         }
     }
+    setBillingOverrides(billingSettings?.prices);
     return {
         port,
         host,

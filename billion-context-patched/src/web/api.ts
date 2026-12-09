@@ -184,6 +184,9 @@ export async function handleConfigPut(
         if (next.providers !== undefined) {
             if (next.providers === null || typeof next.providers !== "object" || Array.isArray(next.providers)) return sendError(res, 400, "providers must be an object");
             for (const [url, value] of Object.entries(next.providers as Record<string, unknown>)) {
+                try { rejectLegacyRoute(url, value); } catch (error) {
+                    return sendError(res, 400, String(error));
+                }
                 let route: ReturnType<typeof parseRouteEntry>;
                 try { route = parseRouteEntry(value); } catch (error) {
                     return sendError(res, 400, `invalid provider entry for ${url || "(empty)"}: ${String(error)}`);
@@ -210,7 +213,21 @@ export async function handleConfigPut(
         if (next.compress !== undefined && next.compress !== null && parseCompressSettings(next.compress) === undefined) return sendError(res, 400, "invalid compress settings");
         // #4899: same loud validation for the billing block in whole-file saves.
         if (next.billing !== undefined && next.billing !== null && parseBillingSettings(next.billing) === undefined) return sendError(res, 400, 'invalid billing settings (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } }, prices in $/Mtok)');
-        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null) {
+            if (typeof next.cacheKeepalive !== "object" || Array.isArray(next.cacheKeepalive)) {
+                return sendError(res, 400, "invalid cacheKeepalive settings");
+            }
+            try {
+                if (
+                    parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined &&
+                    Object.keys(next.cacheKeepalive as Record<string, unknown>).length > 0
+                ) {
+                    return sendError(res, 400, "invalid cacheKeepalive settings");
+                }
+            } catch (error) {
+                return sendError(res, 400, `invalid cacheKeepalive settings: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
         if (next.passthrough !== undefined && next.passthrough !== null && typeof next.passthrough !== "boolean") return sendError(res, 400, "passthrough must be a boolean or null");
         if (next.passthrough === true && passthroughState(process.env).source === "env") return sendError(res, 409, "passthrough is forced by the ACP_PASSTHROUGH environment variable (or --passthrough flag); unset it and restart to change here");
         if (next.port !== undefined && next.port !== null && (typeof next.port !== "number" || !Number.isSafeInteger(next.port) || next.port < 1 || next.port > 65535)) {

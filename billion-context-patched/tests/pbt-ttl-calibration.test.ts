@@ -130,6 +130,28 @@ test("PBT: ttl-calibration bounds sample counts, protects high-gap warm strata, 
             else process.env.BILI_STORAGE_UNIFIED = prevUnified;
             rmrf(dir);
         }
+
+        // Stratified outlier resistance & monotonic bounds against adversarial extreme gaps
+        for (let trial = 0; trial < 30; trial++) {
+            _resetTtlCalibrationForTest();
+            const m = `gemini-4-outlier-${trial}`;
+            let ts = baseTs;
+            for (const g of [120_000, 180_000, 240_000, 300_000]) {
+                recordTtlObservation({ upstream: origin, model: m, gapMs: g, outcome: "warm", ts: (ts += 1_000) });
+            }
+            for (let k = 0; k < 24; k++) {
+                const gap = 15_000 + Math.floor(rng() * 25_000);
+                recordTtlObservation({ upstream: origin, model: m, gapMs: gap, outcome: "warm", ts: (ts += 1_000) });
+            }
+            const beforeOutlier = getEffectiveTtlThresholdMs(origin, m);
+            // Single extreme warm outlier must remain bounded and finite
+            recordTtlObservation({ upstream: origin, model: m, gapMs: 7_200_000, outcome: "warm", ts: (ts += 1_000) });
+            const eff = getEffectiveTtlThresholdMs(origin, m);
+            assert.ok(Number.isFinite(eff) && eff >= 300_000 && eff <= 3_600_000);
+            assert.ok(eff >= beforeOutlier);
+            const coldBound = getConfirmedColdThresholdMs(origin, m, 1.15);
+            assert.equal(coldBound, null, "without cold observations confirmed cold threshold stays null");
+        }
     } finally {
         _resetTtlCalibrationForTest();
     }

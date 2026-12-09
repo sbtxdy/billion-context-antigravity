@@ -4861,13 +4861,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                         return n;
                     };
                     const input = read("input");
-                    if (input == null) return;
-                    const entry = { input };
                     const output = read("output");
-                    if (output != null) entry.output = output;
                     const cacheRead = read("cacheRead");
-                    if (cacheRead != null) entry.cacheRead = cacheRead;
                     const cacheWrite = read("cacheWrite");
+                    if (input == null && output == null && cacheRead == null && cacheWrite == null) return;
+                    if (input == null || input <= 0) throw new Error(model + ": input (> 0)");
+                    const entry = { input };
+                    if (output != null) entry.output = output;
+                    if (cacheRead != null) entry.cacheRead = cacheRead;
                     if (cacheWrite != null) entry.cacheWrite = cacheWrite;
                     prices[model] = entry;
                 });
@@ -4875,7 +4876,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 toast(t("cfg.pricing_invalid", { msg: e.message }), "err");
                 return;
             }
-            if (await putCfg(spr, { billing: { prices } })) loadPricing();
+            await putCfg(spr, { billing: { prices } });
         });
         if (sf) sf.addEventListener("click", async () => {
             const el = $("cfg-file-edit");

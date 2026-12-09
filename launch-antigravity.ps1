@@ -430,7 +430,7 @@ public static class BiliJobProbe {
     }
     public static int QueryJobFlags() {
         bool inJob = false;
-        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) || !inJob) return 0;
+        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) || !inJob) return -2;
         int sz = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
         IntPtr ptr = Marshal.AllocHGlobal(sz);
         try {
@@ -446,9 +446,9 @@ public static class BiliJobProbe {
 '@ -ErrorAction Stop
         }
         $flags = [BiliJobProbe]::QueryJobFlags()
-        if ($flags -eq 0) { return $false }
+        if ($flags -eq -2) { return $false }
         if ($flags -eq -1) { return $true }
-        return ((($flags -band 0x2000) -ne 0) -and (($flags -band 0x1000) -eq 0))
+        return (($flags -band 0x1000) -eq 0)
     } catch {
         return $false
     }

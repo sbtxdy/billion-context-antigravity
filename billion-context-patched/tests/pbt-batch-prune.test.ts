@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createContentStore } from "acp-kernel";
 import {
     applyBatchPrunePass,
     createBatchPruneLedger,
@@ -214,5 +215,101 @@ test("PBT: applyBatchPrunePass preserves message count, ids, roles, toolCallIds,
             contentStore: pass.contentStore,
         });
         assert.deepEqual(replayed.messages, pass.messages, `seed=${SEED} case=${c}: replay diverged from applyBatchPrunePass`);
+    }
+});
+
+test("PBT: batch-prune bounds ledger to <=500 entries via FIFO eviction while preserving reprojectExcluded and Google fr.parts[].text archival", () => {
+    const rng = mulberry32(0x33f90999);
+    const msgs: BiliMessage[] = [{ id: "u0", role: "user", contentType: "text", text: "start" }];
+    const refByRawId: Record<string, string> = { u0: "m00001" };
+    let seq = 2;
+    const totalPairs = 525;
+    for (let p = 0; p < totalPairs; p++) {
+        const tcId = `tc_ev_${p}`;
+        const trId = `tr_ev_${p}`;
+        const cid = `cid_ev_${p}`;
+        const partExtra = p % 5 === 0 ? `PART_TEXT_${p} ` + "p".repeat(180) : "";
+        const mainText = `tool output ${p} ` + "x".repeat(700 + Math.floor(rng() * 400));
+        msgs.push(
+            {
+                id: tcId,
+                role: "assistant",
+                contentType: "tool-call",
+                toolName: "read_file",
+                toolCallId: cid,
+                text: JSON.stringify({ Path: `src/ev_${p}.ts`, StartLine: 1, EndLine: 40 }),
+            },
+            {
+                id: trId,
+                role: "tool",
+                contentType: "tool-result",
+                toolName: "read_file",
+                toolCallId: cid,
+                text: mainText,
+                ...(partExtra
+                    ? {
+                        rawGoogleParts: [{
+                            functionResponse: {
+                                id: cid,
+                                name: "read_file",
+                                response: { output: mainText },
+                                parts: [{ text: partExtra }],
+                            },
+                        }],
+                    }
+                    : {}),
+            },
+        );
+        refByRawId[tcId] = `m${String(seq++).padStart(5, "0")}`;
+        refByRawId[trId] = `m${String(seq++).padStart(5, "0")}`;
+    }
+    msgs.push({ id: "u_tail", role: "user", contentType: "text", text: "finish" });
+    refByRawId.u_tail = `m${String(seq++).padStart(5, "0")}`;
+
+    const cfg: Partial<BatchPruneConfig> = {
+        enabled: true,
+        dedupReads: false,
+        dedupCommands: false,
+        purgeErrorInputs: false,
+        shedOldMedia: false,
+        snipEnabled: true,
+        snipTriggerRatio: 0.4,
+        snipTargetRatio: 0.1,
+        snipMinToolTokens: 100,
+        snipKeepRecentMessages: 2,
+        minSavingsTokens: 1,
+    };
+    const pass = applyBatchPrunePass(msgs, {
+        config: cfg,
+        ledger: createBatchPruneLedger(),
+        contentStore: createContentStore(),
+        refByRawId,
+        modelContextLimit: 50_000,
+        currentTokens: 200_000,
+        currentTokensReflectsReplay: true,
+        nowMs: Date.now(),
+    });
+    const committedKeys = Object.keys(pass.ledger.committed);
+    assert.ok(committedKeys.length <= 500, `ledger exceeded 500 entries: ${committedKeys.length}`);
+    assert.equal(committedKeys.length, 500, "525 archivable entries must saturate and evict down to 500");
+
+    // Evicted earliest entry must retain reprojectExcluded=true in contentStore; newest archived entry must carry fr.parts text
+    assert.ok(pass.contentStore, "pass.contentStore must be defined");
+    const evictedRef = refByRawId["tr_ev_0"]!;
+    assert.equal(pass.contentStore.byRef[evictedRef]?.reprojectExcluded, true);
+    const lastPartIdx = 520;
+    const lastPartRef = refByRawId[`tr_ev_${lastPartIdx}`]!;
+    const partHash = pass.contentStore.byRef[lastPartRef]?.hash;
+    assert.ok(partHash && pass.contentStore.byHash[partHash]?.includes(`PART_TEXT_${lastPartIdx}`));
+
+    // Replay parity on surviving entries
+    const replayed = replayBatchPruneCommitted(msgs, pass.ledger, {
+        refByRawId,
+        contentStore: pass.contentStore,
+    });
+    for (const rawId of Object.keys(pass.ledger.committed)) {
+        const origIdx = msgs.findIndex((m) => m.id === rawId);
+        assert.ok(origIdx >= 0, `committed rawId ${rawId} must exist in msgs`);
+        assert.equal(replayed.messages[origIdx]!.text, pass.messages[origIdx]!.text);
     }
 });

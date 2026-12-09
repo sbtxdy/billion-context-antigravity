@@ -2331,19 +2331,40 @@ export function detectPreTurnHistoryRewrite(
     const { knownBefore, incomingTotal, knownIncoming } = base;
     const consumed = consumedBlockIds(session.state.blocks);
     const existingArchive = readPreCompactionArchive(session);
-    const hasPreCompactionBlocks = session.state.blocks.some(
+    const activePreCompactionBlocks = session.state.blocks.filter(
         (b) => !b.expanded && !consumed.has(b.blockId) && existingArchive[b.blockId] === undefined,
     );
-    const shortCutDetected =
-        knownBefore >= REWRITE_MIN_KNOWN_REFS &&
+    const hasPreCompactionBlocks = activePreCompactionBlocks.length > 0;
+    let hasUnmatchedActiveCoverage = false;
+    if (
         hasPreCompactionBlocks &&
+        knownBefore >= REWRITE_MIN_KNOWN_REFS &&
         incomingTotal >= REWRITE_SHORT_TAIL_MIN_INCOMING &&
         incomingTotal < REWRITE_MIN_INCOMING_TOTAL &&
         knownIncoming > 0 &&
         knownIncoming / knownBefore < REWRITE_MAX_KNOWN_RATIO &&
-        reconcile !== undefined &&
-        reconcile !== null &&
-        reconcile.unmatched > 0;
+        !(reconcile?.kind === "reanchored" && reconcile.unmatched === 0) &&
+        reconcile?.kind !== "resend"
+    ) {
+        if (reconcile !== undefined && reconcile !== null && reconcile.unmatched > 0) {
+            hasUnmatchedActiveCoverage = true;
+        } else {
+            const liveSet = new Set<string>();
+            for (const id of liveRawIds) {
+                liveSet.add(id);
+                const alt = remintedRawId(id, session.state.remintMap);
+                if (alt !== undefined) liveSet.add(alt);
+            }
+            for (const block of activePreCompactionBlocks) {
+                if (!block.active) continue;
+                if (block.effectiveMessageIds.some((id) => !liveSet.has(id))) {
+                    hasUnmatchedActiveCoverage = true;
+                    break;
+                }
+            }
+        }
+    }
+    const shortCutDetected = hasUnmatchedActiveCoverage;
     if (shortCutDetected) {
         return {
             detected: true,

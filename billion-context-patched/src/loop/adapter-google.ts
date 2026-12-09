@@ -588,6 +588,8 @@ export function createGoogleAdapter(
             let usageEmitted = false;
             let sawDone = false;
             let sawRealToolCall = false;
+            let latestContinuationTop: Record<string, string> | undefined;
+            let latestContinuationCand: Record<string, string> | undefined;
             const maybeWarnDegenerate = (reason: string | undefined) => {
                 if (degenerateWarned || sawOpaqueOutput) return;
                 // #1881: the gate reads the TEXT channel only — thought
@@ -789,6 +791,18 @@ export function createGoogleAdapter(
                 const feedback = parsed.promptFeedback as { blockReason?: unknown } | undefined;
                 const blockReason = typeof feedback?.blockReason === "string" ? feedback.blockReason : undefined;
                 const usageMetadata = parsed.usageMetadata as Record<string, unknown> | undefined;
+                for (const key of ["continuationToken", "continuation_token"] as const) {
+                    const topVal = parsed[key];
+                    if (typeof topVal === "string" && topVal.length > 0) {
+                        latestContinuationTop ??= {};
+                        latestContinuationTop[key] = topVal;
+                    }
+                    const candVal = candidate?.[key];
+                    if (typeof candVal === "string" && candVal.length > 0) {
+                        latestContinuationCand ??= {};
+                        latestContinuationCand[key] = candVal;
+                    }
+                }
                 if (usageMetadata) {
                     const parsedUsage = readUsageMetadata(usageMetadata);
                     lastUsage = {
@@ -1055,11 +1069,21 @@ export function createGoogleAdapter(
                         yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     } else {
+                        const contExtra: Record<string, unknown> = {};
+                        if (latestContinuationTop) {
+                            for (const [k, v] of Object.entries(latestContinuationTop)) {
+                                contExtra[k] = v;
+                            }
+                        }
+                        if (latestContinuationCand) {
+                            contExtra.__candidateContinuation = { ...latestContinuationCand };
+                        }
                         yield {
                             kind: "done",
                             finishReason,
                             ...(truncated ? { truncated: true } : {}),
                             ...(thinking ? { thinking: true } : {}),
+                            ...(Object.keys(contExtra).length > 0 ? { terminalExtra: contExtra } : {}),
                         } as ParsedStreamEvent;
                     }
                 }
@@ -1166,7 +1190,21 @@ export function createGoogleAdapter(
                       },
                   }
                 : {};
-            return buildChunk([], { candidate: { finishReason: googleFinishReason(opts?.finishReason) }, top: usage });
+            const candExtra =
+                opts?.terminalExtra?.__candidateContinuation &&
+                typeof opts.terminalExtra.__candidateContinuation === "object"
+                    ? (opts.terminalExtra.__candidateContinuation as Record<string, unknown>)
+                    : {};
+            const topExtra: Record<string, unknown> = {};
+            if (opts?.terminalExtra) {
+                for (const [k, v] of Object.entries(opts.terminalExtra)) {
+                    if (k !== "__candidateContinuation") topExtra[k] = v;
+                }
+            }
+            return buildChunk([], {
+                candidate: { finishReason: googleFinishReason(opts?.finishReason), ...candExtra },
+                top: { ...usage, ...topExtra },
+            });
         },
 
         emitError(message) {

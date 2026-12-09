@@ -19,6 +19,13 @@ import { applyBatchPrunePass, createBatchPruneLedger } from "../src/batch-prune.
 import { withCacheCapture, settleUsageReport } from "../src/cache-ledger.ts";
 import { applyCompressSettings, mergeCompress, resolveCompressSurfaceDetailed } from "../src/compress-settings.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
+import {
+    _setInvariantJudgeForTest,
+    activeCcrStoredRefs,
+    activeSanctionedRewriteIds,
+    maybeRunInvariantJudge,
+    type JudgeVerdict,
+} from "../src/invariant-judge.ts";
 import { createGoogleAdapter, runCompressLoop } from "../src/loop/index.ts";
 import {
     canLatchNudge,
@@ -1941,9 +1948,29 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
         };
     };
 
+    const verdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
+    try {
     // Turn 1: 448K (85.4% >= 78%, < 88% snipTrigger) -> injects 1st over-limit nudge and arms pressure-nudge-gate
     const logs1: string[] = [];
     settleUsageReport(session, { total: 448_000, reportedCached: 440_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const runJudge = (prep: Awaited<ReturnType<typeof prepareGoogle>>) => {
+        maybeRunInvariantJudge({
+            parsed: prep.parsedBody as Record<string, unknown>,
+            originalMessages: prep.judgeBaseline ?? prep.originalMessages,
+            body: prep.body,
+            protocol: "google",
+            sessionId: session.id,
+            coveredIds: new Set(session.state.blocks.filter((b) => b.active).flatMap((b) => b.effectiveMessageIds)),
+            storedCcrRefs: activeCcrStoredRefs(session.contentStore),
+            sanctionedRewrittenIds: new Set([
+                ...(activeSanctionedRewriteIds(session.metadata) ?? []),
+                ...(prep.sanctionedRewrittenIds ?? []),
+            ]),
+            ...(prep.sanctionedTailTexts?.length ? { sanctionedTailTexts: new Set(prep.sanctionedTailTexts) } : {}),
+            ...(prep.sanctionedLatchedTexts?.length ? { sanctionedLatchedTexts: prep.sanctionedLatchedTexts } : {}),
+        });
+    };
     const t1 = await prepareGoogle(
         makeBody(0),
         opts,
@@ -1961,6 +1988,7 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
         "http://127.0.0.1:19999",
         fakeReq(),
     );
+    runJudge(t1);
     assert.equal(t1.nudgeOutcome, "injected");
     assert.equal((session.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, undefined);
     assert.equal(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0), 0);
@@ -1985,6 +2013,7 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
         "http://127.0.0.1:19999",
         fakeReq(),
     );
+    runJudge(t2);
     assert.equal(t2.nudgeOutcome, "injected", "pre-snip band must bypass pressure cooldown once so model sees compress nudge");
     assert.ok((t2.sanctionedTailTexts?.length ?? 0) > 0);
     assert.ok(logs2.some((l) => l.includes("[pressure-nudge-gate] bypassing cooldown once for pre-snip compress yield")));
@@ -2011,7 +2040,15 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
         "http://127.0.0.1:19999",
         fakeReq(),
     );
+    runJudge(t3);
     assert.equal(t3.nudgeOutcome, "gated", "without a fold, second turn must stay gated rather than bypassing cooldown repeatedly");
     assert.ok(logs3.some((l) => l.includes("gate=emergency-snip")), "emergency-snip must fire as safety net once one-shot yield is spent");
     assert.ok(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
+    assert.ok(verdicts.length >= 3, `expected >=3 invariant-judge verdicts across 3 turns, got ${verdicts.length}`);
+    for (const v of verdicts) {
+        assert.equal(v.ok, true, `unexpected invariant-judge violation across pre-snip/snip turns: ${JSON.stringify(v.violations)}`);
+    }
+    } finally {
+        _setInvariantJudgeForTest(false);
+    }
 });

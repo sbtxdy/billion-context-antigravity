@@ -174,16 +174,28 @@ test("emitStreamError: responses errorShape=\"completion\" emits a full item lif
     assert.ok(data.response.output[0].content[0].text.includes("kaboom"));
 });
 
-test("emitStreamError: never throws even if write throws (client gone)", () => {
+test("emitStreamError: never throws even if write throws (client gone) and still attempts end + log", () => {
+    let writeAttempts = 0;
+    let endAttempts = 0;
+    let attemptedPayload = "";
+    let logged = "";
     const res = {
-        write() {
+        write(chunk: string | Buffer) {
+            writeAttempts++;
+            attemptedPayload += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
             throw new Error("write EPIPE");
         },
         end() {
+            endAttempts++;
             throw new Error("end EPIPE");
         },
     } as unknown as http.ServerResponse;
-    assert.doesNotThrow(() => emitStreamError(res, "openai", "x"));
+    assert.doesNotThrow(() => emitStreamError(res, "openai", "x", (m) => (logged = m)));
+    assert.equal(writeAttempts, 1, "emitStreamError must attempt writing the error frame once");
+    assert.equal(endAttempts, 1, "emitStreamError must attempt closing response in finally");
+    assert.match(attemptedPayload, /"code":"stream_error"/);
+    assert.match(attemptedPayload, /\[DONE\]/);
+    assert.match(logged, /stream aborted mid-response: x/);
 });
 
 test("emitStreamError: calls the optional log callback", () => {

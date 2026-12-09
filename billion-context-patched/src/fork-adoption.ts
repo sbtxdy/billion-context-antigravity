@@ -4,6 +4,7 @@ import { stripRawStage } from "./marker/engine.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./store.js";
+import { normalizeIngestCleanLedger } from "./ingest-clean.js";
 import type { WireProtocol } from "./util.js";
 
 /**
@@ -223,9 +224,70 @@ export function planForkAdoption(
     };
 }
 
+function inheritIngestCleanLedger(
+    session: Session,
+    parent: Session,
+    adoptedIds: ReadonlySet<string>,
+    plan: ForkAdoptionPlan,
+): void {
+    if (parent.metadata?.ingestClean === undefined || adoptedIds.size === 0) return;
+    const src = normalizeIngestCleanLedger(parent.metadata.ingestClean);
+    const dst = normalizeIngestCleanLedger(session.metadata?.ingestClean);
+    const dstSeen = new Set(dst.seenIds);
+    const dstRedacted = new Set(dst.redactedIds ?? []);
+    const srcRedacted = new Set(src.redactedIds ?? []);
+    const srcSeen = new Set(src.seenIds);
+    const parentStore = contentStoreOf(parent);
+    let changed = false;
+
+    for (const id of adoptedIds) {
+        const hasCleaned = Object.prototype.hasOwnProperty.call(src.cleanedById, id);
+        if (hasCleaned && !Object.prototype.hasOwnProperty.call(dst.cleanedById, id)) {
+            dst.cleanedById[id] = src.cleanedById[id]!;
+            changed = true;
+        }
+        const isRedacted = srcRedacted.has(id);
+        if (isRedacted && !dstRedacted.has(id)) {
+            dstRedacted.add(id);
+            dst.redactedIds ??= [];
+            dst.redactedIds.push(id);
+            changed = true;
+        }
+        // #R5-HIGH: prepare-google prunes newly cleaned CCR-archived ids from
+        // cleanedById and redactedIds, leaving them ONLY in seenIds while
+        // parent.contentStore holds the redacted copy. If an anonymous fork
+        // does not adopt that ref/store slice (e.g. unfolded live tail),
+        // copying bare seenIds would mark the incoming raw secret as
+        // already-sent and skip redaction on the child.
+        const parentRef = parent.state.messageRefs.byRaw[id];
+        const storedInParentWithoutChildAdoption =
+            !hasCleaned &&
+            !isRedacted &&
+            parentRef !== undefined &&
+            parentRef !== BLOCKED_REF &&
+            parentStore?.byRef[parentRef]?.rawId === id &&
+            plan.refs.byRef[parentRef] === undefined;
+        if (srcSeen.has(id) && !dstSeen.has(id) && !storedInParentWithoutChildAdoption) {
+            dstSeen.add(id);
+            dst.seenIds.push(id);
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        session.metadata ??= { biliVersion: parent.metadata.biliVersion, storageMode: parent.metadata.storageMode };
+        session.metadata.ingestClean = dst;
+    }
+}
+
 /** Seed a fresh fork session from the plan. Copy-on-fork: every value is a
  *  clone; the parent session is never touched. */
-export function applyForkAdoption(session: Session, plan: ForkAdoptionPlan, parent: Session): void {
+export function applyForkAdoption(
+    session: Session,
+    plan: ForkAdoptionPlan,
+    parent: Session,
+    incomingIds?: ReadonlySet<string>,
+): void {
     for (const b of plan.blocks) {
         session.state.blocks.push(b);
         const content = parent.blockContents.get(b.blockId);
@@ -298,6 +360,14 @@ export function applyForkAdoption(session: Session, plan: ForkAdoptionPlan, pare
     if (parent.state.timestampsHighWaterRefSeq !== undefined) {
         session.state.timestampsHighWaterRefSeq = parent.state.timestampsHighWaterRefSeq;
     }
+    const adoptedIds = new Set<string>(Object.keys(plan.refs.byRaw));
+    for (const b of plan.blocks) {
+        for (const mid of b.effectiveMessageIds) adoptedIds.add(mid);
+    }
+    if (incomingIds) {
+        for (const mid of incomingIds) adoptedIds.add(mid);
+    }
+    inheritIngestCleanLedger(session, parent, adoptedIds, plan);
     markDirty(session);
 }
 
@@ -393,7 +463,8 @@ export async function maybeAdoptForkBlocks(args: {
         log("info", `[fork-adoption] fork parent ${parentId} not found (evicted and not persisted); starting fresh (#629)`);
         return;
     }
-    const plan = planForkAdoption(parent, new Set(incomingMsgs.map((m) => m.id)));
+    const incomingIdSet = new Set(incomingMsgs.map((m) => m.id));
+    const plan = planForkAdoption(parent, incomingIdSet);
     // Link once the parent is confirmed loadable (a dangling link to a
     // vanished id would only churn the read-time walk for nothing).
     const linked = session.metadata.derivedFromSessionId === undefined;
@@ -412,7 +483,7 @@ export async function maybeAdoptForkBlocks(args: {
         log("warn", `[fork-adoption] fork of ${parentId}: parent has ${plan.adoptedActive} adoptable block(s) covering ~${plan.adoptedTokens} tokens; forkAdoption disabled, starting fresh (set forkAdoption: true or BILI_FORK_ADOPTION=1). Lineage linked — a bili restart lets the startup sweep inherit those blocks, and acp_status shows the gap (#3925)`);
         return;
     }
-    applyForkAdoption(session, plan, parent);
+    applyForkAdoption(session, plan, parent, incomingIdSet);
     // #3351 discipline: close the derived-blocks gate ONLY on real block
     // adoption — the boot-sweep retry door stays open otherwise.
     session.metadata.derivedBlocksAdopted = true;
@@ -489,7 +560,7 @@ export function maybeAdoptResume(args: {
         log("info", `[resume-inheritance] ${session.id}: ${args.via ? `${args.via} ` : ""}resume of ${parent.id} had nothing to inherit (no overlapping refs${blocksEnabled ? " or fully-present blocks" : ""}); starting fresh (#1486)`);
         return { adoptedActive: 0, seededRefs: 0 };
     }
-    applyForkAdoption(session, plan, parent);
+    applyForkAdoption(session, plan, parent, ids);
     // #5608-B: arm honest-NULL ONLY where the uncovered ids' times are unknown.
     // Full coverage: carried parent stamps cover every incoming id and any
     // uncovered suffix is (for the strong path) provably new work — plain
@@ -624,7 +695,7 @@ export async function reconcileDerivedLineage(
                 log("info", `[lineage-reconcile] ${s.id}: parent ${parentId} has nothing fully present yet (${plan.straddled} block(s) straddle the fork); will retry next boot`);
                 continue;
             }
-            applyForkAdoption(s, plan, parent);
+            applyForkAdoption(s, plan, parent, incomingIds);
             const wanted = new Set(Object.keys(plan.refs.byRef));
             const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
             if (storeSlice) {

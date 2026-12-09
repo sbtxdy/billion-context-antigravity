@@ -675,6 +675,31 @@ function projectAbsorbIntoResponse(
   return { ...rec, acp_absorb: absorbSuffix };
 }
 
+function isGooglePureTextFrPart(part: unknown): boolean {
+  if (!part || typeof part !== "object" || Array.isArray(part)) return false;
+  const rec = part as Record<string, unknown>;
+  return (
+    typeof rec.text === "string" &&
+    rec.inlineData == null &&
+    rec.inline_data == null &&
+    rec.fileData == null &&
+    rec.file_data == null
+  );
+}
+
+function stripPureTextFrParts(
+  parts: GooglePart[] | undefined,
+): { parts: GooglePart[] | undefined; changed: boolean } {
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return { parts, changed: false };
+  }
+  const kept = parts.filter((sub) => !isGooglePureTextFrPart(sub));
+  if (kept.length === parts.length) {
+    return { parts, changed: false };
+  }
+  return { parts: kept.length > 0 ? kept : undefined, changed: true };
+}
+
 function projectOutputTextIntoResponses(
   raw: GooglePart[],
   output: string,
@@ -683,22 +708,29 @@ function projectOutputTextIntoResponses(
   const projected = raw.map((p) => {
     const fr = p.functionResponse!;
     const resp = fr.response;
-    if (
-      resp &&
+    const respMatches =
+      Boolean(resp) &&
       typeof resp === "object" &&
       !Array.isArray(resp) &&
       Object.keys(resp as Record<string, unknown>).length === 1 &&
-      (resp as Record<string, unknown>).output === output
-    ) {
+      (resp as Record<string, unknown>).output === output;
+    const strippedParts = stripPureTextFrParts(fr.parts);
+    if (respMatches && !strippedParts.changed) {
       return p;
     }
     changed = true;
+    const nextFr: NonNullable<GooglePart["functionResponse"]> = {
+      ...fr,
+      response: respMatches ? (fr.response ?? { output }) : { output },
+    };
+    if (strippedParts.parts !== undefined) {
+      nextFr.parts = strippedParts.parts;
+    } else {
+      delete nextFr.parts;
+    }
     return {
       ...p,
-      functionResponse: {
-        ...fr,
-        response: { output },
-      },
+      functionResponse: nextFr,
     };
   });
   return changed ? projected : raw;

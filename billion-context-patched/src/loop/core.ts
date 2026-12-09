@@ -302,6 +302,10 @@ export interface LoopCtx {
      *  onto the warm Round-1 prefix and materializing the fold once on the next
      *  client turn (avoids Google implicit-cache double cold writes). */
     deferInLoopFoldRefresh?: boolean;
+    /** #6963: true when replaying a cached v1internal continuation leg whose
+     *  egress bytes stay locked to leg 1 (preventing any unmaterialized fold
+     *  pending flags from being claimed or cleared during the continuation). */
+    continuationReplay?: boolean;
     /** #564/#2627: producer-recorded ordering-separator slots for the CURRENT
      *  round's body, read fresh for each continuity check. Round 2+ bodies are
      *  built from the fold this loop just materialized, so their separators are
@@ -659,6 +663,7 @@ export async function* runCompressLoop(
     let inLoopFoldMaterialized = false;
     let reachedLaterRound = false;
     let deferredFoldForNextTurn = false;
+    const deferContinuationFold = (): boolean => ctx.continuationReplay === true && !inLoopFoldMaterialized;
     let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
     const turnDeliveredRetrieveKeys = new Set<string>();
     let round1ReportedInputTokens = 0;
@@ -1029,7 +1034,7 @@ export async function* runCompressLoop(
                     usage.outputTokens !== undefined ||
                     usage.cachedTokens !== undefined
                 ) {
-                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, round > 1 && deferredFoldForNextTurn));
+                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, (round > 1 && deferredFoldForNextTurn) || deferContinuationFold()));
                 }
             };
 
@@ -1504,7 +1509,7 @@ export async function* runCompressLoop(
                 usage.outputTokens !== undefined ||
                 usage.cachedTokens !== undefined
             ) {
-                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, round > 1 && deferredFoldForNextTurn));
+                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, (round > 1 && deferredFoldForNextTurn) || deferContinuationFold()));
             } else if (!signal?.aborted) {
                 diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
                 releaseNudgeHold(ctx.session);
@@ -2378,6 +2383,7 @@ export async function* runCompressLoop(
     } finally {
         if (
             !deferredFoldForNextTurn &&
+            !deferContinuationFold() &&
             (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch &&
             (inLoopFoldMaterialized || reachedLaterRound || hadPendingFoldUsageAtStart || hadPendingFoldPruneAtStart)
         ) {

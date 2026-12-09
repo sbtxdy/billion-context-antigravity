@@ -15,8 +15,17 @@ import type { ResolvedRange } from "./boundaries.js";
 import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
-import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
+import {
+  ABSORBED_SUMMARY_PREFIX,
+  appendAbsorbPrompts,
+  hideAbsorbedMessages,
+} from "./absorb.js";
+import {
+  applyRetrieve,
+  ccrStoreNode,
+  isStoredPlaceholderText,
+  RETRIEVED_ID_PREFIX,
+} from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
 import type { EmergencyTruncateLatchEntry } from "./types.js";
@@ -1963,6 +1972,15 @@ const nudgeNode: PipelineNode = {
   },
 };
 
+function isProtectedFromTruncateLatchReplay(text: string | undefined): boolean {
+  if (typeof text !== "string" || text.length === 0) return false;
+  return (
+    isStoredPlaceholderText(text) ||
+    text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
+    text.startsWith("[acp-pruned:")
+  );
+}
+
 function evaluateEmergencyTruncateOutcome(params: {
   state: CompressionState;
   liveMessages: CoreMessage[];
@@ -1984,6 +2002,7 @@ function evaluateEmergencyTruncateOutcome(params: {
     const storedLatch = state.emergencyTruncateLatch ?? [];
     const liveRefs = new Set<string>();
     for (const m of liveMessages) {
+      if (isProtectedFromTruncateLatchReplay(m.text)) continue;
       const ref = state.messageRefs.byRaw[m.id];
       if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
     }
@@ -2082,6 +2101,7 @@ const emergencyTruncateNode: PipelineNode = {
     const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
     const liveRefs = new Set<string>();
     for (const m of io.messages) {
+      if (isProtectedFromTruncateLatchReplay(m.text)) continue;
       const ref = io.state.messageRefs.byRaw[m.id];
       if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
     }
@@ -2091,6 +2111,7 @@ const emergencyTruncateNode: PipelineNode = {
     if (latch.length > 0) {
       const byRef = new Map(latch.map((e) => [e.ref, e.text]));
       messages = io.messages.map((m) => {
+        if (isProtectedFromTruncateLatchReplay(m.text)) return m;
         const ref = io.state.messageRefs.byRaw[m.id];
         const clipped =
           ref !== undefined && ref !== BLOCKED_REF ? byRef.get(ref) : undefined;

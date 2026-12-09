@@ -1,5 +1,5 @@
 import { BLOCKED_REF } from "./refs.js";
-import { RETRIEVED_ID_PREFIX } from "./ccr.js";
+import { isStoredPlaceholderText, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { resolveAbsorbConfig } from "./absorb.js";
 import { resolveCcrConfig } from "./ccr.js";
 import type { CoreMessage, ViewLatchEntry } from "./types.js";
@@ -105,18 +105,36 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
     const prevEntry = prev?.[ref];
     if (prevEntry) {
       // REPLAY the latched bytes — a transform's fresh output for an
-      // already-latched ref is deferred to the next fold boundary.
+      // already-latched ref is deferred to the next fold boundary, EXCEPT
+      // when an upstream node explicitly removed the message (hidden pair must
+      // never resurrect) or batch-prune promoted an excluded tool to a
+      // reprojectExcluded CCR placeholder.
       if (prevEntry.hidden) {
         latches[ref] = prevEntry;
         continue;
       }
+      if (!transformed) {
+        latches[ref] = { text: null, hidden: true };
+        continue;
+      }
       if (prevEntry.text === null) {
-        if (transformed) out.push(m);
+        const activeStore = (io.effects.ccr as { store?: { byRef?: Record<string, { reprojectExcluded?: true }> } } | undefined)?.store ?? ctx?.contentStore;
+        if (
+          activeStore?.byRef?.[ref]?.reprojectExcluded === true &&
+          typeof transformed.text === "string" &&
+          isStoredPlaceholderText(transformed.text)
+        ) {
+          latches[ref] = { text: transformed.text };
+          latchedTransform = true;
+          out.push(transformed);
+          continue;
+        }
+        out.push(m);
         latches[ref] = prevEntry;
         continue;
       }
       latchedTransform = true;
-      if (transformed && transformed.text === prevEntry.text) out.push(transformed);
+      if (transformed.text === prevEntry.text) out.push(transformed);
       else out.push({ ...m, text: prevEntry.text });
       latches[ref] = prevEntry;
     } else {

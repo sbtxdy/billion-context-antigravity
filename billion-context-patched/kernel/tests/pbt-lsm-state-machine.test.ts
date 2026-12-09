@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { BoundaryNotFoundError } from "../src/boundaries.js";
 import { createCore } from "../src/compress.js";
 import { defaultConfig } from "../src/config.js";
 import { collectBlockContent, markBlockRestoredInline } from "../src/decompress.js";
@@ -65,6 +66,7 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
   let t1CreatedTotal = 0;
   let t2CreatedCount = 0;
   let retiredCheckedCount = 0;
+  let expectedBoundaryErrors = 0;
 
   for (let trial = 0; trial < 50; trial++) {
     const cfg = lsmConfig();
@@ -152,8 +154,15 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
             },
           ],
         });
-      } catch {
-        continue;
+      } catch (err) {
+        if (
+          err instanceof BoundaryNotFoundError ||
+          (err instanceof Error && /not found|below minimum|active block|cannot compress|protected|no compressible|invalid/i.test(err.message))
+        ) {
+          expectedBoundaryErrors++;
+          continue;
+        }
+        throw err;
       }
 
       state = applied.state;
@@ -330,6 +339,7 @@ test("PBT: multi-round LSM compression, clipping, cloneState latch retention, re
   assert.ok(t1CreatedTotal >= 20, `expected >=20 T1 blocks across 50 trials, got ${t1CreatedTotal}`);
   assert.ok(t2CreatedCount >= 10, `expected >=10 T2 merge checks across 50 trials, got ${t2CreatedCount}`);
   assert.ok(retiredCheckedCount >= 10, `expected >=10 retired compress stub checks across 50 trials, got ${retiredCheckedCount}`);
+  assert.ok(expectedBoundaryErrors < 50, `unexpectedly high boundary error count: ${expectedBoundaryErrors}`);
 });
 
 test("PBT: T1/T2/T3 non-empty-view refold, prune-view bN..bM merge, and multi-range disjoint batch apply preserve invariants", () => {

@@ -430,6 +430,7 @@ test("AC-2: parallel real tool + acp_retrieve defers retrieved content to next t
             false,
             "Turn 3 new trailing user turn must not re-deliver deferred retrieval",
         );
+        assert.ok(judgeVerdicts.length >= 3, `expected >=3 invariant-judge verdicts across 3 turns, got ${judgeVerdicts.length}`);
         for (const v of judgeVerdicts) {
             assert.equal(v.ok, true, `unexpected invariant-judge violation after Turn 3: ${JSON.stringify(v.violations)}`);
         }

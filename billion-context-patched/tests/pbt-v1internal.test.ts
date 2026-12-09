@@ -122,6 +122,8 @@ test("PBT: truncateV1ContentsForBudget preserves anchor/role alternation/no orph
     const rng = makePrng(0x711b0002);
     let geminiChecked = 0;
     let claudeChecked = 0;
+    let geminiFitsHits = 0;
+    let claudeFitsHits = 0;
     let truncatedHits = 0;
     let geminiSignedFcHits = 0;
 
@@ -156,6 +158,8 @@ test("PBT: truncateV1ContentsForBudget preserves anchor/role alternation/no orph
         const res = truncateV1ContentsForBudget(contents, budget, { model });
         if (res.truncated) truncatedHits++;
         if (res.fits) {
+            if (isClaude) claudeFitsHits++;
+            else geminiFitsHits++;
             // Invariant 1: Anchor stays at index 0
             assert.deepEqual(res.contents[0], contents[0], `trial=${trial}: anchor must remain at index 0`);
             // Invariant 2: No consecutive same-role turns at the join or anywhere inside
@@ -194,6 +198,8 @@ test("PBT: truncateV1ContentsForBudget preserves anchor/role alternation/no orph
 
     assert.equal(geminiChecked, 40);
     assert.equal(claudeChecked, 40);
+    assert.ok(geminiFitsHits >= 20, `expected >=20 fitting Gemini trials, got ${geminiFitsHits}`);
+    assert.ok(claudeFitsHits >= 20, `expected >=20 fitting Claude trials, got ${claudeFitsHits}`);
     assert.ok(truncatedHits >= 40, `expected >=40 real truncations, got ${truncatedHits}`);
     assert.ok(geminiSignedFcHits >= 10, `expected >=10 signed Gemini truncated functionCall checks, got ${geminiSignedFcHits}`);
 });

@@ -2404,6 +2404,7 @@ async function forwardCaptured(
                 debug: opts.debug,
                 refreshFolded,
                 ...(resolvedLoopCompress.deferInLoopFoldRefresh === true ? { deferInLoopFoldRefresh: true } : {}),
+                ...(prepared.continuationReplay === true ? { continuationReplay: true } : {}),
                 sanctionedRewriteIds,
                 onTurnCleanComplete,
                 onTurnTruncatedComplete: () => {

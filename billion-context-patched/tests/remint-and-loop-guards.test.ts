@@ -33,6 +33,13 @@ import {
     type LoopCtx,
     type ParsedStreamEvent,
 } from "../src/loop/core.ts";
+import {
+    _setInvariantJudgeForTest,
+    activeCcrStoredRefs,
+    activeSanctionedRewriteIds,
+    maybeRunInvariantJudge,
+    type JudgeVerdict,
+} from "../src/invariant-judge.ts";
 import { _resetStoreForTest } from "../src/persist.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { _resetSessionsForTest, createSession, detectUnannouncedHistoryRewrite, getSession, reapDestroyedSubstrate } from "../src/session.ts";
@@ -176,6 +183,9 @@ test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/p
         kernelConfig,
     } as unknown as ProxyOptions;
     const reqStub = { headers: {} } as unknown as http.IncomingMessage;
+    const judgeVerdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, (v) => judgeVerdicts.push(v));
+    try {
 
     // Case A: plain trailing user turn covered by an active block
     {
@@ -228,6 +238,16 @@ test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/p
             reqStub,
         );
         const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        maybeRunInvariantJudge({
+            parsed: prep.parsedBody as Record<string, unknown>,
+            originalMessages: prep.judgeBaseline ?? prep.originalMessages,
+            body: prep.body,
+            protocol: "google",
+            sessionId: s.id,
+            coveredIds: new Set(s.state.blocks.filter((b) => b.active).flatMap((b) => b.effectiveMessageIds)),
+            storedCcrRefs: activeCcrStoredRefs(s.contentStore),
+            sanctionedRewrittenIds: new Set([...(activeSanctionedRewriteIds(s.metadata) ?? []), ...(prep.sanctionedRewrittenIds ?? [])]),
+        });
         assert.equal(outContents[outContents.length - 1]?.role, "user", "trailing user turn must be restored");
         assert.ok(
             JSON.stringify(outContents[outContents.length - 1]).includes("follow-up swallowed by stale block"),
@@ -304,6 +324,16 @@ test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/p
             reqStub,
         );
         const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        maybeRunInvariantJudge({
+            parsed: prep.parsedBody as Record<string, unknown>,
+            originalMessages: prep.judgeBaseline ?? prep.originalMessages,
+            body: prep.body,
+            protocol: "google",
+            sessionId: s.id,
+            coveredIds: new Set(s.state.blocks.filter((b) => b.active).flatMap((b) => b.effectiveMessageIds)),
+            storedCcrRefs: activeCcrStoredRefs(s.contentStore),
+            sanctionedRewrittenIds: new Set([...(activeSanctionedRewriteIds(s.metadata) ?? []), ...(prep.sanctionedRewrittenIds ?? [])]),
+        });
         assert.equal(outContents[outContents.length - 1]?.role, "user");
         assert.equal(outContents[outContents.length - 2]?.role, "model");
         const lastFrIds = outContents[outContents.length - 1]!.parts.map((p) => p.functionResponse?.id).filter(Boolean);
@@ -379,6 +409,16 @@ test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/p
             reqStub,
         );
         const outContents = (prep.parsedBody as GoogleRequestBody).contents ?? [];
+        maybeRunInvariantJudge({
+            parsed: prep.parsedBody as Record<string, unknown>,
+            originalMessages: prep.judgeBaseline ?? prep.originalMessages,
+            body: prep.body,
+            protocol: "google",
+            sessionId: s.id,
+            coveredIds: new Set(s.state.blocks.filter((b) => b.active).flatMap((b) => b.effectiveMessageIds)),
+            storedCcrRefs: activeCcrStoredRefs(s.contentStore),
+            sanctionedRewrittenIds: new Set([...(activeSanctionedRewriteIds(s.metadata) ?? []), ...(prep.sanctionedRewrittenIds ?? [])]),
+        });
         assert.equal(outContents[outContents.length - 1]?.role, "user");
         assert.equal(outContents[outContents.length - 2]?.role, "model");
         for (let i = 1; i < outContents.length; i++) {
@@ -390,6 +430,13 @@ test("prepareGoogle recovers trailing user or tool-result turn dropped by fold/p
         }
         const prevFcIds = outContents[outContents.length - 2]!.parts.map((p) => p.functionCall?.id).filter(Boolean);
         assert.deepEqual(prevFcIds, ["c1", "c2"]);
+    }
+    assert.ok(judgeVerdicts.length >= 3, `expected >=3 invariant-judge verdicts across recovery cases A/B/C, got ${judgeVerdicts.length}`);
+    for (const v of judgeVerdicts) {
+        assert.equal(v.ok, true, `unexpected invariant-judge violation in trailing-turn recovery: ${JSON.stringify(v.violations)}`);
+    }
+    } finally {
+        _setInvariantJudgeForTest(false);
     }
 });
 

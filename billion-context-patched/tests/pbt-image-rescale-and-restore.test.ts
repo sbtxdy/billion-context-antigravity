@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { CompressionState } from "acp-kernel";
 import type { WireProtocol } from "../src/util.ts";
 import {
     bodyMightCarryImages,
@@ -145,45 +144,84 @@ test("PBT: parseImageRef <-> describeRestorable roundtrip, non-colliding restore
 test("PBT: applyImageRescalePass skips acp_read_original_image structural loop-guard & formats rescale note cleanly", async () => {
     const prevEnabled = process.env.BILI_IMAGE_RESCALE_ENABLED;
     process.env.BILI_IMAGE_RESCALE_ENABLED = "1";
+    const rng = makePrng(0x1a9e0003);
+    const mediaTypes = ["image/png", "image/jpeg", "image/webp"] as const;
     try {
-        const s = createSession("img-pbt", { protocol: "anthropic", upstreamOrigin: "http://127.0.0.1:8787" });
-        const fakeState = {
-            messageRefs: { byRaw: { u1: "m00001" }, byRef: { m00001: "u1" } },
-            blocks: [],
-        } as unknown as CompressionState;
-        const guardMsg = {
-            id: "orig_img_1",
-            role: "tool" as const,
-            contentType: "tool-result" as const,
-            toolName: "acp_read_original_image",
-            text: "restored image",
-            imageBase64: "A".repeat(400),
-            imageMediaType: "image/png",
-        };
-        const out = await applyImageRescalePass([guardMsg], {
-            session: s,
-            sessionId: s.id,
-            log: () => {},
-            maxDim: 512,
-            toolArmed: true,
-        });
-        assert.equal(out.length, 1);
-        assert.equal(out[0], guardMsg, "acp_read_original_image result must keep object identity untouched");
+        let verifiedTrials = 0;
+        let toolArmedTrueHits = 0;
+        let toolArmedFalseHits = 0;
+        for (let trial = 0; trial < 40; trial++) {
+            const proto: WireProtocol = trial % 2 === 0 ? "anthropic" : "google";
+            const s = createSession(`img-pbt-${trial}`, { protocol: proto, upstreamOrigin: "http://127.0.0.1:8787" });
+            const mediaType = mediaTypes[trial % mediaTypes.length]!;
+            const guardMsg = {
+                id: `orig_img_${trial}`,
+                role: "tool" as const,
+                contentType: "tool-result" as const,
+                toolName: "acp_read_original_image",
+                text: `restored image #${trial}`,
+                imageBase64: "A".repeat(200 + Math.floor(rng() * 600)),
+                imageMediaType: mediaType,
+            };
+            const textMsg = {
+                id: `user_txt_${trial}`,
+                role: "user" as const,
+                contentType: "text" as const,
+                text: `inspect restored image ${trial}`,
+            };
+            const maxDim = 256 + Math.floor(rng() * 1024);
+            const toolArmed = rng() < 0.65;
+            const out1 = await applyImageRescalePass([textMsg, guardMsg], {
+                session: s,
+                sessionId: s.id,
+                log: () => {},
+                maxDim,
+                toolArmed,
+            });
+            const out2 = await applyImageRescalePass([textMsg, guardMsg], {
+                session: s,
+                sessionId: s.id,
+                log: () => {},
+                maxDim,
+                toolArmed,
+            });
+            assert.equal(out1.length, 2);
+            assert.equal(out1[0], textMsg, `trial=${trial}: plain text message untouched`);
+            assert.equal(out1[1], guardMsg, `trial=${trial}: acp_read_original_image must keep object identity untouched`);
+            assert.deepEqual(out2, out1, `trial=${trial}: applyImageRescalePass must be idempotent`);
 
-        const note = buildRescaleNote({
-            ref: "m00001[-1]",
-            toolArmed: true,
-            width: 1024,
-            height: 768,
-            kb: 120,
-            origWidth: 2048,
-            origHeight: 1536,
-            origKb: 480,
-            ratio: 4,
-        });
-        assert.ok(note.includes("m00001[-1]"));
-        assert.ok(note.includes("2048×1536"));
-        assert.ok(note.includes("1024×768"));
+            const origW = 1024 + Math.floor(rng() * 3000);
+            const origH = 768 + Math.floor(rng() * 2000);
+            const w = Math.max(64, Math.floor(origW / 2));
+            const h = Math.max(64, Math.floor(origH / 2));
+            const idxSuffix = trial % 3 === 0 ? "" : `[-${(trial % 3)}]`;
+            const ref = `m${String(1 + trial).padStart(5, "0")}${idxSuffix}`;
+            const note = buildRescaleNote({
+                ref,
+                toolArmed,
+                width: w,
+                height: h,
+                kb: 100 + trial,
+                origWidth: origW,
+                origHeight: origH,
+                origKb: 400 + trial * 2,
+                ratio: 4,
+            });
+            if (toolArmed) {
+                toolArmedTrueHits++;
+                assert.ok(note.includes(ref), `trial=${trial}: armed note must cite ${ref}`);
+                assert.ok(note.includes("acp_read_original_image"));
+            } else {
+                toolArmedFalseHits++;
+                assert.equal(note.includes("acp_read_original_image"), false, `trial=${trial}: unarmed note must not cite tool`);
+            }
+            assert.ok(note.includes(`${origW}×${origH}`), `trial=${trial}: note must include original dims`);
+            assert.ok(note.includes(`${w}×${h}`), `trial=${trial}: note must include scaled dims`);
+            verifiedTrials++;
+        }
+        assert.equal(verifiedTrials, 40);
+        assert.ok(toolArmedTrueHits >= 15, `expected >=15 armed trials, got ${toolArmedTrueHits}`);
+        assert.ok(toolArmedFalseHits >= 5, `expected >=5 unarmed trials, got ${toolArmedFalseHits}`);
     } finally {
         if (prevEnabled === undefined) delete process.env.BILI_IMAGE_RESCALE_ENABLED;
         else process.env.BILI_IMAGE_RESCALE_ENABLED = prevEnabled;

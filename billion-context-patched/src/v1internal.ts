@@ -442,9 +442,19 @@ export function unwrapV1ResponseJson(json: string): string {
     try {
         const obj = JSON.parse(json) as unknown;
         if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-            const resp = (obj as Record<string, unknown>).response;
+            const o = obj as Record<string, unknown>;
+            const resp = o.response;
             if (resp && typeof resp === "object" && !Array.isArray(resp)) {
-                return JSON.stringify(resp);
+                const inner = resp as Record<string, unknown>;
+                let forwarded: Record<string, unknown> | undefined;
+                for (const key of CONTINUATION_TOKEN_KEYS) {
+                    const v = o[key];
+                    if (v !== undefined && inner[key] === undefined) {
+                        forwarded ??= { ...inner };
+                        forwarded[key] = v;
+                    }
+                }
+                return JSON.stringify(forwarded ?? inner);
             }
         }
     } catch { /* not JSON */ }
@@ -475,7 +485,11 @@ export function wrapV1ResponseJson(json: string): string {
             // the client (no top-level `error`, no `candidates`) and the whole turn dies
             // silently as a blank message. Pass it through in its native top-level shape.
             if ("error" in o && !("candidates" in o) && !("usageMetadata" in o)) return json;
-            return JSON.stringify({ response: obj, traceId: "", metadata: {} });
+            const envelope: Record<string, unknown> = { response: obj, traceId: "", metadata: {} };
+            for (const key of CONTINUATION_TOKEN_KEYS) {
+                if (o[key] !== undefined) envelope[key] = o[key];
+            }
+            return JSON.stringify(envelope);
         }
     } catch { /* not JSON */ }
     return json;

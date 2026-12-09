@@ -677,6 +677,9 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
     tokensReclaimed,
     createdAt: Date.now(),
   };
+  const filteredTruncateLatch = input.state.emergencyTruncateLatch?.filter(
+    (entry) => entry.ref !== input.ref,
+  );
   const state: CompressionState = {
     ...input.state,
     absorbed: [...(input.state.absorbed ?? []), record],
@@ -684,6 +687,14 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
       ...input.state.stats,
       absorbedTokens: (input.state.stats.absorbedTokens ?? 0) + tokensReclaimed,
     },
+    ...(input.state.emergencyTruncateLatch !== undefined
+      ? {
+          emergencyTruncateLatch:
+            filteredTruncateLatch && filteredTruncateLatch.length > 0
+              ? filteredTruncateLatch
+              : undefined,
+        }
+      : {}),
     // #3939 ⑤: the absorb call is a deliberate history-rewriting action (a
     // fold-class boundary, same family as applyCompression) — release the
     // view latch here so the hide lands THIS turn, not at some later fold.
