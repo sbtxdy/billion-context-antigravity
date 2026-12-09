@@ -390,6 +390,231 @@ function Stop-ProxyClean {
     }
 }
 
+function Test-ShouldLaunchDetached {
+    if ($env:BILI_FORCE_DETACHED_LAUNCH -eq '1') { return $true }
+    if ($env:BILI_FORCE_DETACHED_LAUNCH -eq '0') { return $false }
+    try {
+        if (-not ('BiliJobProbe' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class BiliJobProbe {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool IsProcessInJob(IntPtr ProcessHandle, IntPtr JobHandle, out bool Result);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength, out uint lpReturnLength);
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+    public static int QueryJobFlags() {
+        bool inJob = false;
+        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) || !inJob) return 0;
+        int sz = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr ptr = Marshal.AllocHGlobal(sz);
+        try {
+            uint ret = 0;
+            if (!QueryInformationJobObject(IntPtr.Zero, 9, ptr, (uint)sz, out ret)) return -1;
+            var info = (JOBOBJECT_EXTENDED_LIMIT_INFORMATION)Marshal.PtrToStructure(ptr, typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            return unchecked((int)info.BasicLimitInformation.LimitFlags);
+        } finally {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+}
+'@ -ErrorAction Stop
+        }
+        $flags = [BiliJobProbe]::QueryJobFlags()
+        if ($flags -eq 0) { return $false }
+        if ($flags -eq -1) { return $true }
+        return ((($flags -band 0x2000) -ne 0) -and (($flags -band 0x1000) -eq 0))
+    } catch {
+        return $false
+    }
+}
+
+function Start-DetachedNodeProxy {
+    param(
+        [string]$NodeExe,
+        [string[]]$NodeArgs,
+        [string]$WorkingDirectory,
+        [string]$StderrFile,
+        [string]$TempDir,
+        [int]$ProxyPort
+    )
+
+    $tok = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $specFile   = Join-Path $TempDir "bili-launch-spec-$ProxyPort-$PID-$tok.json"
+    $resultFile = Join-Path $TempDir "bili-launch-res-$ProxyPort-$PID-$tok.json"
+    $exitFile   = Join-Path $TempDir "bili-launch-exit-$ProxyPort-$PID-$tok.json"
+    $ackFile    = Join-Path $TempDir "bili-launch-ack-$ProxyPort-$PID-$tok.flag"
+    $utf8NoBom  = [System.Text.UTF8Encoding]::new($false)
+
+    try {
+        $envList = [System.Collections.Generic.List[string]]::new()
+        foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+            $k = [string]$entry.Key
+            if (-not $k -or $k -ieq 'ACP_AUTO_UPDATE' -or $k -ieq 'BILI_AUTO_UPDATE') {
+                continue
+            }
+            $envList.Add("$k=$($entry.Value)")
+        }
+        $envList.Add('ACP_AUTO_UPDATE=0')
+        $envList.Add('BILI_AUTO_UPDATE=0')
+
+        $specObj = [ordered]@{
+            nodeExe    = $NodeExe
+            args       = @($NodeArgs)
+            cwd        = $WorkingDirectory
+            stderrFile = $StderrFile
+            resultFile = $resultFile
+            exitFile   = $exitFile
+            ackFile    = $ackFile
+        }
+        $specJson = $specObj | ConvertTo-Json -Depth 4 -Compress
+        [System.IO.File]::WriteAllText($specFile, $specJson, $utf8NoBom)
+        $specB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($specFile))
+
+        $brokerJs = "const fs=require('fs'),cp=require('child_process');const sp=Buffer.from(process.argv[1],'base64').toString('utf8');const s=JSON.parse(fs.readFileSync(sp,'utf8'));try{fs.unlinkSync(sp)}catch{};const wr=(p,o)=>{const t=p+'.tmp';fs.writeFileSync(t,JSON.stringify(o));fs.renameSync(t,p)};let fd;try{fd=fs.openSync(s.stderrFile,'w');const c=cp.spawn(s.nodeExe,s.args,{cwd:s.cwd,env:process.env,detached:true,windowsHide:true,stdio:['ignore','ignore',fd]});try{fs.closeSync(fd)}catch{};let done=false;c.once('error',e=>{done=true;wr(s.resultFile,{error:String(e)})});c.once('exit',ec=>{done=true;try{wr(s.exitFile,{pid:c.pid,exitCode:ec})}catch{}});if(c.pid){wr(s.resultFile,{pid:c.pid});const dl=Date.now()+2500;const iv=setInterval(()=>{if(done||fs.existsSync(s.ackFile)||Date.now()>=dl){clearInterval(iv);try{c.unref()}catch{};process.exit(0)}},20)}}catch(e){try{if(fd!==undefined)fs.closeSync(fd)}catch{};wr(s.resultFile,{error:String(e)});process.exit(1)}"
+
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
+            ShowWindow           = [uint16]0
+            EnvironmentVariables = [string[]]$envList.ToArray()
+        } -ErrorAction Stop
+
+        $cimRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine               = "`"$NodeExe`" -e `"$brokerJs`" $specB64"
+            CurrentDirectory          = $TempDir
+            ProcessStartupInformation = $startup
+        } -ErrorAction Stop
+
+        if ($null -eq $cimRes -or [int]$cimRes.ReturnValue -ne 0) {
+            return $null
+        }
+        $brokerPid = [int]$cimRes.ProcessId
+
+        $resObj = $null
+        $resWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($resWatch.ElapsedMilliseconds -lt 5000) {
+            if (Test-Path $resultFile) {
+                try {
+                    $rawRes = [System.IO.File]::ReadAllText($resultFile, $utf8NoBom)
+                    if ($rawRes) {
+                        $resObj = $rawRes | ConvertFrom-Json
+                        break
+                    }
+                } catch {}
+            }
+            [System.Threading.Thread]::Sleep(25)
+        }
+        $resWatch.Stop()
+
+        if ($null -eq $resObj -or ($resObj.PSObject.Properties['error'] -and $resObj.error)) {
+            return $null
+        }
+        $childPid = 0
+        if (-not $resObj.PSObject.Properties['pid'] -or -not [int]::TryParse([string]$resObj.pid, [ref]$childPid) -or $childPid -le 0) {
+            return $null
+        }
+
+        $proc = $null
+        $earlyExitCode = $null
+        $handlePinned = $false
+        try {
+            $candidateProc = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+            if ($candidateProc) {
+                $null = $candidateProc.Handle
+                if (-not $candidateProc.HasExited) {
+                    $proc = $candidateProc
+                    $handlePinned = $true
+                } else {
+                    try {
+                        if ($null -ne $candidateProc.ExitCode) {
+                            $earlyExitCode = $candidateProc.ExitCode
+                        }
+                    } catch {}
+                }
+            }
+        } catch {
+            $proc = $null
+        }
+
+        if ($handlePinned) {
+            try { [System.IO.File]::WriteAllText($ackFile, "1", $utf8NoBom) } catch {}
+            if ($brokerPid -gt 0) {
+                $brokerWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($brokerWatch.ElapsedMilliseconds -lt 300) {
+                    if (-not (Get-Process -Id $brokerPid -ErrorAction SilentlyContinue)) { break }
+                    [System.Threading.Thread]::Sleep(20)
+                }
+                $brokerWatch.Stop()
+            }
+            return [PSCustomObject]@{
+                Proc        = $proc
+                Pid         = $childPid
+                ExitedEarly = $false
+                ExitCode    = $null
+            }
+        }
+
+        if ($null -eq $earlyExitCode) {
+            $exitWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($exitWatch.ElapsedMilliseconds -lt 1000) {
+                if (Test-Path $exitFile) {
+                    try {
+                        $rawExit = [System.IO.File]::ReadAllText($exitFile, $utf8NoBom)
+                        if ($rawExit) {
+                            $exitObj = $rawExit | ConvertFrom-Json
+                            if ($exitObj -and $exitObj.PSObject.Properties['exitCode']) {
+                                $earlyExitCode = $exitObj.exitCode
+                            }
+                            break
+                        }
+                    } catch {}
+                }
+                [System.Threading.Thread]::Sleep(25)
+            }
+            $exitWatch.Stop()
+        }
+        try { [System.IO.File]::WriteAllText($ackFile, "1", $utf8NoBom) } catch {}
+        return [PSCustomObject]@{
+            Proc        = $null
+            Pid         = $childPid
+            ExitedEarly = $true
+            ExitCode    = $earlyExitCode
+        }
+    } catch {
+        return $null
+    } finally {
+        foreach ($tmp in @($specFile, $resultFile, $exitFile, $ackFile, "$resultFile.tmp", "$exitFile.tmp")) {
+            if ($tmp -and (Test-Path $tmp)) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
 function Start-BiliProxy {
     Write-Host "[1/2] 正在后台启动打补丁版 billion-context 代理 (${UrlHost}:$Port)..." -ForegroundColor Cyan
     $tempDir = [System.IO.Path]::GetTempPath()
@@ -400,18 +625,44 @@ function Start-BiliProxy {
         Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
     }
 
+    $nodeCmd = Get-Command 'node' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $nodeExe = if ($nodeCmd -and $nodeCmd.Source) { $nodeCmd.Source } else { 'node' }
+    $nodeArgs = @($EntryJs, 'start', '--port', "$Port", '--config', $ConfigFile, '--no-auto-update')
+
     $prevAcpAutoUpdate = $env:ACP_AUTO_UPDATE
     $prevBiliAutoUpdate = $env:BILI_AUTO_UPDATE
     $proc = $null
+    $earlyDetachedExit = $null
     try {
         $env:ACP_AUTO_UPDATE = '0'
         $env:BILI_AUTO_UPDATE = '0'
-        $proc = Start-Process -FilePath 'node' `
-            -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
-            -WorkingDirectory $RepoDir `
-            -WindowStyle Hidden `
-            -RedirectStandardError $startupErrFile `
-            -PassThru
+        if (Test-ShouldLaunchDetached) {
+            $detached = Start-DetachedNodeProxy `
+                -NodeExe $nodeExe `
+                -NodeArgs $nodeArgs `
+                -WorkingDirectory $RepoDir `
+                -StderrFile $startupErrFile `
+                -TempDir $tempDir `
+                -ProxyPort $Port
+            if ($null -ne $detached) {
+                if ($detached.ExitedEarly) {
+                    $earlyDetachedExit = $detached
+                } elseif ($null -ne $detached.Proc) {
+                    $proc = $detached.Proc
+                }
+            }
+            if ($null -eq $proc -and $null -eq $earlyDetachedExit) {
+                Write-Host "[WARN] 脱管启动代理失败，回退至普通 Start-Process 启动。" -ForegroundColor Yellow
+            }
+        }
+        if ($null -eq $proc -and $null -eq $earlyDetachedExit) {
+            $proc = Start-Process -FilePath 'node' `
+                -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
+                -WorkingDirectory $RepoDir `
+                -WindowStyle Hidden `
+                -RedirectStandardError $startupErrFile `
+                -PassThru
+        }
     } finally {
         if ($null -eq $prevAcpAutoUpdate) {
             Remove-Item Env:ACP_AUTO_UPDATE -ErrorAction SilentlyContinue
@@ -423,6 +674,19 @@ function Start-BiliProxy {
         } else {
             $env:BILI_AUTO_UPDATE = $prevBiliAutoUpdate
         }
+    }
+
+    if ($null -ne $earlyDetachedExit) {
+        $errSnippet = Read-StartupErrorTail -Path $startupErrFile
+        Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path $PidFile) {
+            Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+        }
+        $msg = "代理进程提前退出 (ExitCode=$($earlyDetachedExit.ExitCode))，请检查日志: $LauncherDir\bili.log"
+        if ($errSnippet) {
+            $msg += "`n早期错误输出:`n$errSnippet"
+        }
+        Fail-Exit $msg
     }
 
     if (-not $proc) {
@@ -439,12 +703,14 @@ function Start-BiliProxy {
         try { $proc.Refresh() } catch {}
         if ($proc.HasExited) {
             try { $null = $proc.WaitForExit(500) } catch {}
+            $exitCode = $null
+            try { $exitCode = $proc.ExitCode } catch {}
             $errSnippet = Read-StartupErrorTail -Path $startupErrFile
             Remove-Item $startupErrFile -Force -ErrorAction SilentlyContinue
             if (Test-Path $PidFile) {
                 Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
             }
-            $msg = "代理进程提前退出 (ExitCode=$($proc.ExitCode))，请检查日志: $LauncherDir\bili.log"
+            $msg = "代理进程提前退出 (ExitCode=$exitCode)，请检查日志: $LauncherDir\bili.log"
             if ($errSnippet) {
                 $msg += "`n早期错误输出:`n$errSnippet"
             }

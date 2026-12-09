@@ -105,14 +105,18 @@ function runPsFileAsync(
 async function runPsInlineAsync(
     exe: string,
     scriptContent: string,
-    opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+    opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<PsRunResult> {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-ps-run-"));
     const scriptPath = path.join(tmpDir, "runner.ps1");
     // UTF-8 BOM lets Windows PowerShell 5.1 parse non-ASCII literals reliably.
     writeFileSync(scriptPath, `\uFEFF${scriptContent}`, "utf8");
     try {
-        return await runPsFileAsync(exe, scriptPath, [], { cwd: opts.cwd ?? tmpDir, env: opts.env });
+        return await runPsFileAsync(exe, scriptPath, [], {
+            cwd: opts.cwd ?? tmpDir,
+            env: opts.env,
+            timeoutMs: opts.timeoutMs,
+        });
     } finally {
         rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1906,6 +1910,316 @@ $eps | ConvertTo-Json -Compress
             } finally {
                 await oldSrv.close();
                 rmSync(outerTmp, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
+test("AC-JOB-DETACH: launch-antigravity.ps1 breaks out of a KILL_ON_JOB_CLOSE Job Object so proxy survives parent exit", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(exe, async () => {
+            const outerTmp = mkdtempSync(path.join(os.tmpdir(), "bili-ac-job-detach-"));
+            const cjkSpaceDir = path.join(outerTmp, "测试 脱管 目录");
+            mkdirSync(cjkSpaceDir, { recursive: true });
+            const sandboxLaunch = path.join(cjkSpaceDir, "launch-antigravity.ps1");
+            const sandboxStop = path.join(cjkSpaceDir, "stop-bili-proxy.ps1");
+            const fakeEntryJs = path.join(cjkSpaceDir, "billion-context-patched", "dist", "index.js");
+            const cfgPath = path.join(cjkSpaceDir, "bili-antigravity.json");
+            const pidFile = path.join(cjkSpaceDir, "bili-proxy.pid");
+            const stateJsonFile = path.join(cjkSpaceDir, "mock-proxy-state.json");
+
+            mkdirSync(path.dirname(fakeEntryJs), { recursive: true });
+            copyFileSync(LAUNCH_PS1, sandboxLaunch);
+            writeFileSync(
+                sandboxStop,
+                "Write-Error 'TRIPWIRE: unexpected Stop-ProxyClean in isolated AC-JOB-DETACH sandbox'; exit 99\n",
+                "utf8",
+            );
+
+            const freeSrv = await startMockLoopbackServer((_req, res) => {
+                res.writeHead(404);
+                res.end();
+            });
+            const port = freeSrv.port;
+            await freeSrv.close();
+
+            const detachProbeFile = path.join(cjkSpaceDir, "detach-probe.txt");
+            const sandboxRunnerPath = path.join(cjkSpaceDir, "run-sandbox-launch.ps1");
+            let proxyPid: number | null = null;
+            try {
+                writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port }, null, 2) + "\n", "utf8");
+                writeFileSync(
+                    fakeEntryJs,
+                    [
+                        'const http = require("node:http");',
+                        'const fs = require("node:fs");',
+                        `const stateFile = ${JSON.stringify(stateJsonFile)};`,
+                        "const srv = http.createServer((req, res) => {",
+                        '  if (req.url === "/__bili/health") {',
+                        '    res.writeHead(200, { "content-type": "application/json" });',
+                        "    res.end(JSON.stringify({ ok: true, pid: process.pid }));",
+                        "    return;",
+                        "  }",
+                        "  res.writeHead(404);",
+                        "  res.end();",
+                        "});",
+                        `srv.listen(${port}, "127.0.0.1", () => {`,
+                        "  fs.writeFileSync(stateFile, JSON.stringify({",
+                        "    pid: process.pid,",
+                        "    acp: process.env.ACP_AUTO_UPDATE ?? null,",
+                        "    bili: process.env.BILI_AUTO_UPDATE ?? null,",
+                        "  }));",
+                        "});",
+                        "const keepAlive = setTimeout(() => { try { srv.close(); } catch {} process.exit(0); }, 30000);",
+                        'process.on("SIGTERM", () => { clearTimeout(keepAlive); try { srv.close(); } catch {} process.exit(0); });',
+                    ].join("\n") + "\n",
+                    "utf8",
+                );
+
+                // 1. Verify Test-ShouldLaunchDetached env overrides
+                const probeScript = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(sandboxLaunch)}, [ref]$tokens, [ref]$errs)
+foreach ($fn in $ast.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Test-ShouldLaunchDetached'
+}, $true)) { Invoke-Expression $fn.Extent.Text }
+
+$env:BILI_FORCE_DETACHED_LAUNCH = '1'
+$force1 = Test-ShouldLaunchDetached
+$env:BILI_FORCE_DETACHED_LAUNCH = '0'
+$force0 = Test-ShouldLaunchDetached
+Remove-Item Env:BILI_FORCE_DETACHED_LAUNCH -ErrorAction SilentlyContinue
+Write-Output "FORCE1=$force1 FORCE0=$force0"
+`;
+                const probeRes = await runPsInlineAsync(exe, probeScript, { cwd: cjkSpaceDir });
+                assert.equal(probeRes.status, 0, probeRes.stderr || probeRes.stdout);
+                assert.match(probeRes.stdout, /FORCE1=True FORCE0=False/);
+
+                // 2. Run isolated launch-antigravity.ps1 wrapper inside an explicit 0x2000
+                //    (KILL_ON_JOB_CLOSE, NO BREAKAWAY_OK) Job Object, wait for exit, then CloseHandle(hJob).
+                const exePathRes = await runPsInlineAsync(exe, "Write-Output (Get-Process -Id $PID).Path", {
+                    cwd: cjkSpaceDir,
+                });
+                assert.equal(exePathRes.status, 0, exePathRes.stderr || exePathRes.stdout);
+                const psExePath = exePathRes.stdout.trim().split(/\r?\n/).pop()!;
+                assert.ok(psExePath && existsSync(psExePath), `Expected PowerShell executable path: ${psExePath}`);
+
+                const runnerBody = `
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$LocalAddress, [int]$LocalPort, [string]$State, [int]$OwningProcess) return @() }
+$t=$null;$e=$null;$a=[System.Management.Automation.Language.Parser]::ParseFile(${psQuote(sandboxLaunch)},[ref]$t,[ref]$e)
+foreach($f in $a.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ShouldLaunchDetached'},$true)){Invoke-Expression $f.Extent.Text}
+[System.IO.File]::WriteAllText(${psQuote(detachProbeFile)}, [string](Test-ShouldLaunchDetached))
+& ${psQuote(sandboxLaunch)} -ProxyOnly
+exit $LASTEXITCODE
+`;
+                writeFileSync(sandboxRunnerPath, `\uFEFF${runnerBody}`, "utf8");
+                const jobCmdLine = `"${psExePath}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${sandboxRunnerPath}"`;
+
+                const jobHarness = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class BiliTestJobHarness {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName,
+        string lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOW lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOW {
+        public uint cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public uint dwX, dwY, dwXSize, dwYSize;
+        public uint dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong a, b, c, d, e, f; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    public static uint RunInKillOnCloseJob(string appPath, string cmdLine, string cwd) {
+        IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
+        if (hJob == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr infoPtr = IntPtr.Zero;
+        PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+        try {
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE ONLY
+            int sz = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            infoPtr = Marshal.AllocHGlobal(sz);
+            Marshal.StructureToPtr(info, infoPtr, false);
+            if (!SetInformationJobObject(hJob, 9, infoPtr, (uint)sz)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            var si = new STARTUPINFOW();
+            si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+            uint flags = 0x00000004 | 0x08000000; // CREATE_SUSPENDED | CREATE_NO_WINDOW
+            if (!CreateProcessW(appPath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, cwd, ref si, out pi)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            uint waitRc = WaitForSingleObject(pi.hProcess, 25000);
+            if (waitRc != 0) throw new Exception("WaitForSingleObject returned " + waitRc);
+            uint ec = 999;
+            if (!GetExitCodeProcess(pi.hProcess, out ec)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return ec;
+        } finally {
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (infoPtr != IntPtr.Zero) Marshal.FreeHGlobal(infoPtr);
+            // Triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on every process still in hJob
+            CloseHandle(hJob);
+        }
+    }
+}
+'@
+
+$launchEc = [BiliTestJobHarness]::RunInKillOnCloseJob(${psQuote(psExePath)}, ${psQuote(jobCmdLine)}, ${psQuote(cjkSpaceDir)})
+Write-Output "LAUNCH_EC=$launchEc"
+if ($launchEc -ne 0) { exit $launchEc }
+`;
+                const res = await runPsInlineAsync(exe, jobHarness, {
+                    cwd: cjkSpaceDir,
+                    timeoutMs: 30_000,
+                });
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+                assert.match(res.stdout, /LAUNCH_EC=0/);
+                assert.equal(
+                    readFileSync(detachProbeFile, "utf8").trim(),
+                    "True",
+                    "Test-ShouldLaunchDetached must detect 0x2000 KILL_ON_JOB_CLOSE job",
+                );
+
+                // Give Windows a short beat after CloseHandle(hJob) to verify survival
+                await new Promise((r) => setTimeout(r, 250));
+
+                assert.ok(existsSync(pidFile), "bili-proxy.pid must exist after launch");
+                proxyPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+                assert.ok(Number.isInteger(proxyPid) && proxyPid > 0, `Invalid PID in bili-proxy.pid: ${proxyPid}`);
+
+                let survived = false;
+                try {
+                    process.kill(proxyPid, 0);
+                    survived = true;
+                } catch {
+                    survived = false;
+                }
+                assert.equal(survived, true, `Detached proxy PID=${proxyPid} must survive CloseHandle(hJob)`);
+
+                const healthResp = await fetch(`http://127.0.0.1:${port}/__bili/health`);
+                assert.equal(healthResp.status, 200, "Survived proxy must answer /__bili/health with 200");
+                const healthJson = (await healthResp.json()) as { ok: boolean; pid: number };
+                assert.equal(healthJson.ok, true);
+                assert.equal(healthJson.pid, proxyPid);
+
+                assert.ok(existsSync(stateJsonFile), "Mock proxy state JSON must exist");
+                const state = JSON.parse(readFileSync(stateJsonFile, "utf8")) as {
+                    pid: number;
+                    acp: string | null;
+                    bili: string | null;
+                };
+                assert.equal(state.pid, proxyPid);
+                assert.equal(state.acp, "0", "Detached proxy must receive ACP_AUTO_UPDATE=0");
+                assert.equal(state.bili, "0", "Detached proxy must receive BILI_AUTO_UPDATE=0");
+            } finally {
+                if (proxyPid !== null) {
+                    try { process.kill(proxyPid, "SIGKILL"); } catch { /* already dead */ }
+                    const deadline = Date.now() + 2_000;
+                    while (Date.now() < deadline) {
+                        try {
+                            process.kill(proxyPid, 0);
+                            await new Promise((r) => setTimeout(r, 30));
+                        } catch {
+                            break;
+                        }
+                    }
+                }
+                rmSync(outerTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
             }
         });
     }
