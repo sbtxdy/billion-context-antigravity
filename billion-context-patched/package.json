@@ -20,6 +20,8 @@
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "check:unused-exports": "node scripts/check-unused-exports.mjs",
     "check:test-import-graph": "node scripts/check-test-import-graph.mjs",
+    "check:cycles": "node scripts/check-cycles.mjs",
+    "check:file-size": "node scripts/check-file-size.mjs",
     "check:repo-hygiene": "node scripts/check-repo-hygiene.mjs",
     "check:fast": "node scripts/check-fast.mjs",
     "verify:e2e": "node scripts/verify-e2e.mjs",

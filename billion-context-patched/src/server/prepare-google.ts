@@ -1574,7 +1574,7 @@ export async function prepareGoogle(
             + imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin);
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
-    // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
+    // #3397 durability-before-render: rows durable NOW, before the model call.
     // #5874 P2-final: only arm durabilitySkip when this tick is actually going to markDirty;
     // otherwise the arm would sit across the async upstream request and skip a later abort-restore save.
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;

@@ -191,11 +191,6 @@ async function handleRequest(
      *  there so config resolves identically across all request forms. */
     let providerDestUrl: string;
     let protocol: WireProtocol | null;
-    /** #1295: wire family of a declared custom endpoint (currently only
-     *  "commandcode"); plus the zed cloud envelope wire (POST /completions,
-     *  body-classified). Undefined for built-in families; drives the envelope
-     *  unwrap/rewrap + JSONL codec selection further down the pipeline. */
-    let wireFamily: "commandcode" | "zed" | null = null;
     /** Gemini's model, resolved from the request path (its body never carries
      *  one). Undefined for every other protocol. */
     let googleModel: string | undefined;

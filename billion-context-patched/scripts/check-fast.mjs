@@ -62,17 +62,19 @@ if (pbtFiles.length === 0) {
     process.exit(1);
 }
 
-runNpmStep("1/7 typecheck", ["run", "typecheck"]);
-runNpmStep("2/7 check:repo-hygiene", ["run", "check:repo-hygiene"]);
-runNpmStep("3/7 check:unused-exports", ["run", "check:unused-exports"]);
-runNpmStep("4/7 check:test-import-graph", ["run", "check:test-import-graph"]);
-runNpmStep("5/7 kernel test", ["--prefix", "kernel", "test"]);
+runNpmStep("1/9 typecheck", ["run", "typecheck"]);
+runNpmStep("2/9 check:repo-hygiene", ["run", "check:repo-hygiene"]);
+runNpmStep("3/9 check:unused-exports", ["run", "check:unused-exports"]);
+runNpmStep("4/9 check:test-import-graph", ["run", "check:test-import-graph"]);
+runNpmStep("5/9 check:cycles", ["run", "check:cycles"]);
+runNpmStep("6/9 check:file-size", ["run", "check:file-size"]);
+runNpmStep("7/9 kernel test", ["--prefix", "kernel", "test"]);
 runStep(
-    `6/7 proxy pbt (${pbtFiles.length} suites)`,
+    `8/9 proxy pbt (${pbtFiles.length} suites)`,
     process.execPath,
     ["--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-test-env.mjs", "--import", "tsx", "--test", ...pbtFiles],
 );
-runNpmStep("7/7 bench --assert", ["run", "bench", "--", "--assert"]);
+runNpmStep("9/9 bench --assert", ["run", "bench", "--", "--assert"]);
 
 const totalSecs = ((performance.now() - totalStart) / 1000).toFixed(2);
-console.log(`PASS check:fast (7 steps, ${pbtFiles.length} pbt suites, ${totalSecs}s)`);
+console.log(`PASS check:fast (9 steps, ${pbtFiles.length} pbt suites, ${totalSecs}s)`);
