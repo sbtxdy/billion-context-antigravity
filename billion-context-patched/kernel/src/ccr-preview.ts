@@ -69,10 +69,27 @@ const NONZERO_EXIT_RE =
   /(?:^|\n)\s*(?:(?:command|process)\s+exited\s+with\s+(?:non-zero\s+status|code)|exit(?:ed with)?\s+(?:code|status)|return\s*code)\s*[:=]?\s*[1-9]\d*\b/i;
 
 const BODY_ERROR_LINE_RE =
-  /(?:^|\n)(?:\s*(?:FAIL\s+|✖\s+|not ok \d+\b|error\[E\d+\]:|test result: FAILED\.|thread '[^']+' panicked at |Traceback \(most recent call last\):|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|UnhandledPromiseRejection|AssertionError\b|npm ERR!)|[^\n]*(?:\berror TS\d+:|:\s*error\[E\d+\]:|\b[1-9]\d*\s+failed\b))/;
+  /(?:^|\n)(?:\s*(?:FAIL\s+|✖\s+|not ok \d+\b|error\[E\d+\]:|test result: FAILED\.|thread '[^']+' panicked at |Traceback \(most recent call last\):|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|UnhandledPromiseRejection|AssertionError\b|npm ERR!)|[^\n]*(?:\berror TS\d+:|:\s*error\[E\d+\]:|\b[1-9]\d*\s+failed\b|ℹ\s+fail\s+[1-9]\d*\b))/;
 
 const HIGH_SIGNAL_LOG_LINE_RE =
   /(?:\b(?:ERROR|WARN(?:ING)?|FAIL(?:ED)?|FATAL|PANIC|PASS(?:ED)?|SUMMARY|TOTAL|TESTS?|PASSED|SKIPPED|EXIT(?:ED)?\s+(?:CODE|STATUS))\b|error(?:\[E\d+\]|\s+TS\d+):|^\s*(?:not ok \d+|ok \d+|✓|✔|✗|✖|--- (?:FAIL|PASS):))/i;
+
+const BENIGN_ZERO_LOG_RE =
+  /\b(?:0|zero|no)\s+(?:failed|failures?|errors?)\b|\b(?:fail(?:ed)?|errors?)\s*[:=]\s*0\b|ℹ\s+fail\s+0\b|\berror[-_ ]?free\b/i;
+
+const DIAGNOSTIC_ERROR_LOG_LINE_RE =
+  /(?:^\s*(?:FAIL\s+|✖\s+|✗\s+|not ok \d+\b|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|Traceback \(most recent call last\):|AssertionError\b|TypeError:|ReferenceError:|SyntaxError:|RangeError:|npm ERR!|error\[E\d+\]:)|(?:\b(?:ERROR|FATAL|PANIC)\b|error\s+TS\d+:|(?:exited\s+with\s+(?:non-zero\s+status|code)|exit\s+(?:code|status)\s*[:=]?\s*)[1-9]\d*\b|\b[1-9]\d*\s+(?:failed|errors?)\b|ℹ\s+fail\s+[1-9]\d*\b))/i;
+
+const BENIGN_ZERO_GLOBAL_RE = new RegExp(BENIGN_ZERO_LOG_RE.source, "gi");
+
+function isTier1DiagnosticLine(line: string): boolean {
+  if (!DIAGNOSTIC_ERROR_LOG_LINE_RE.test(line)) return false;
+  if (BENIGN_ZERO_LOG_RE.test(line)) {
+    const stripped = line.replace(BENIGN_ZERO_GLOBAL_RE, " ");
+    if (!DIAGNOSTIC_ERROR_LOG_LINE_RE.test(stripped)) return false;
+  }
+  return true;
+}
 
 const CODE_SYMBOL_LINE_RE =
   /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+\w+|class\s+\w+|interface\s+\w+|type\s+\w+\s*=|enum\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\(|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+\w+|(?:async\s+)?def\s+\w+|func\s+(?:\([^)]+\)\s*)?\w+|module\.exports\b)/;
@@ -818,6 +835,9 @@ function splitBoundedLines(text: string): {
   };
 }
 
+const DIFF_NOISE_FILE_RE =
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap)$/i;
+
 function tryBuildDiffPreview(
   lines: string[],
   maxLines: number,
@@ -828,25 +848,55 @@ function tryBuildDiffPreview(
   let hasPlusHeader = false;
   let hasHunk = false;
   const files: string[] = [];
+  const noiseFiles: string[] = [];
+  const seenFiles = new Set<string>();
+  const seenNoise = new Set<string>();
   const hunks: string[] = [];
+  const noiseHunks: string[] = [];
+  let currentIsNoise = false;
+  let lastMinusPath = "";
   let added = 0;
   let removed = 0;
+
+  const recordFile = (rawPath: string) => {
+    const clean = rawPath.replace(/^[ab]\//, "").trim();
+    if (!clean || clean === "/dev/null") return;
+    currentIsNoise = DIFF_NOISE_FILE_RE.test(clean);
+    if (currentIsNoise) {
+      if (!seenNoise.has(clean)) {
+        seenNoise.add(clean);
+        if (noiseFiles.length < 10) noiseFiles.push(clean);
+      }
+    } else if (!seenFiles.has(clean)) {
+      seenFiles.add(clean);
+      if (files.length < 10) files.push(clean);
+    }
+  };
 
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
       hasDiffGit = true;
       const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (m && m[2] && files.length < 10) files.push(m[2]);
+      if (m && m[2]) recordFile(m[2]);
     } else if (line.startsWith("--- ")) {
       hasMinusHeader = true;
+      lastMinusPath = line.slice(4).replace(/^a\//, "").trim();
     } else if (line.startsWith("+++ ")) {
       hasPlusHeader = true;
-      if (!hasDiffGit && files.length < 10) {
-        files.push(line.slice(4).replace(/^b\//, "").trim());
+      const rawPlus = line.slice(4).trim();
+      const plusClean = rawPlus.replace(/^b\//, "");
+      if (!hasDiffGit) {
+        recordFile(plusClean === "/dev/null" ? lastMinusPath : rawPlus);
+      } else if (plusClean && plusClean !== "/dev/null") {
+        currentIsNoise = DIFF_NOISE_FILE_RE.test(plusClean);
       }
     } else if (line.startsWith("@@ ")) {
       hasHunk = true;
-      if (hunks.length < 4) hunks.push(line);
+      if (currentIsNoise) {
+        if (noiseHunks.length < 4) noiseHunks.push(line);
+      } else if (hunks.length < 4) {
+        hunks.push(line);
+      }
     } else if (line.startsWith("+") && !line.startsWith("+++")) {
       added++;
     } else if (line.startsWith("-") && !line.startsWith("---")) {
@@ -858,15 +908,30 @@ function tryBuildDiffPreview(
     return undefined;
   }
 
+  const totalFiles = seenFiles.size + seenNoise.size;
   const out: string[] = [
-    `Diff: ${files.length > 0 ? `${files.length} file(s)` : "patch"}, +${added}/-${removed} lines`,
+    `Diff: ${totalFiles > 0 ? `${totalFiles} file(s)` : "patch"}, +${added}/-${removed} lines`,
   ];
-  for (const f of files.slice(0, Math.max(1, maxLines - 3))) {
-    out.push(`file: ${f}`);
-  }
-  for (const h of hunks) {
-    if (out.length >= maxLines) break;
-    out.push(h);
+  if (files.length > 0) {
+    const fileSlots = Math.max(1, maxLines - (seenNoise.size > 0 ? 4 : 3));
+    for (const f of files.slice(0, fileSlots)) {
+      out.push(`file: ${f}`);
+    }
+    if (seenNoise.size > 0 && out.length < maxLines) {
+      out.push(`skipped noise: ${seenNoise.size} file(s) (lockfile/min/map/snap)`);
+    }
+    for (const h of hunks) {
+      if (out.length >= maxLines) break;
+      out.push(h);
+    }
+  } else {
+    for (const f of noiseFiles.slice(0, Math.max(1, maxLines - 3))) {
+      out.push(`file: ${f}`);
+    }
+    for (const h of noiseHunks) {
+      if (out.length >= maxLines) break;
+      out.push(h);
+    }
   }
   return finalizePreview(out, maxLines, maxChars);
 }
@@ -943,6 +1008,71 @@ function looksLikeLog(lines: string[], kind?: string): boolean {
   return hits >= 2;
 }
 
+interface NumberedLogLine {
+  lineNo: number;
+  text: string;
+}
+
+const LOG_MID_WINDOW_CHARS = 32_768;
+const LOG_MID_MAX_LINES = 1_000;
+const LOG_TAIL_WINDOW_CHARS = 16_384;
+const LOG_DETAIL_LINE_RE =
+  /^(?:\s{2,}|\t|\s*at\s+|\s*(?:expected|actual|caused by)\b)/i;
+
+function extractMiddleLogWindow(text: string): NumberedLogLine[] {
+  if (text.length <= MAX_PREVIEW_SCAN_CHARS + LOG_MID_WINDOW_CHARS) return [];
+  const rawMidStart = Math.floor((text.length - LOG_MID_WINDOW_CHARS) / 2);
+  const nl = text.indexOf("\n", rawMidStart);
+  const midStart =
+    nl !== -1 && nl + 1 < text.length ? nl + 1 : rawMidStart;
+  const midBaseLine =
+    midStart === 0 ? 1 : countLinesFast(text.slice(0, midStart));
+  const rawEnd = Math.min(text.length, midStart + LOG_MID_WINDOW_CHARS);
+  let midEnd = rawEnd;
+  if (rawEnd < text.length) {
+    const lastNl = text.lastIndexOf("\n", rawEnd);
+    if (lastNl > midStart) midEnd = lastNl;
+  }
+  const split = text.slice(midStart, midEnd).split(/\r?\n/);
+  const limit = Math.min(split.length, LOG_MID_MAX_LINES);
+  const out: NumberedLogLine[] = new Array(limit);
+  for (let i = 0; i < limit; i++) {
+    out[i] = { lineNo: midBaseLine + i, text: split[i]! };
+  }
+  return out;
+}
+
+function extractTailLogWindow(
+  text: string,
+  headEntries: NumberedLogLine[],
+  totalLines: number,
+): NumberedLogLine[] {
+  if (text.length <= MAX_PREVIEW_SCAN_CHARS && totalLines <= headEntries.length) {
+    return headEntries;
+  }
+  const rawTailStart = Math.max(0, text.length - LOG_TAIL_WINDOW_CHARS);
+  const tailNl = text.indexOf("\n", rawTailStart);
+  let tailStart: number;
+  if (tailNl !== -1 && tailNl + 1 < text.length) {
+    tailStart = tailNl + 1;
+  } else {
+    const prevNl =
+      rawTailStart > 0 ? text.lastIndexOf("\n", rawTailStart - 1) : -1;
+    tailStart =
+      prevNl !== -1 && text.length - (prevNl + 1) <= LOG_TAIL_WINDOW_CHARS * 2
+        ? prevNl + 1
+        : rawTailStart;
+  }
+  const tailBaseLine =
+    tailStart === 0 ? 1 : countLinesFast(text.slice(0, tailStart));
+  const split = text.slice(tailStart).split(/\r?\n/);
+  const out: NumberedLogLine[] = [];
+  for (let i = 0; i < split.length; i++) {
+    out.push({ lineNo: tailBaseLine + i, text: split[i]! });
+  }
+  return out;
+}
+
 function buildLogPreview(
   text: string,
   headLines: string[],
@@ -950,50 +1080,108 @@ function buildLogPreview(
   maxLines: number,
   maxChars: number,
 ): { preview: string; truncated: boolean } {
-  const tailText =
-    text.length > MAX_PREVIEW_SCAN_CHARS
-      ? text.slice(text.length - 16_384)
-      : "";
-  const tailLines = tailText
-    ? tailText.split(/\r?\n/).filter((l) => l.trim().length > 0)
-    : headLines.filter((l) => l.trim().length > 0);
+  const headEntries: NumberedLogLine[] = headLines.map((line, i) => ({
+    lineNo: i + 1,
+    text: line,
+  }));
+  const midEntries = extractMiddleLogWindow(text);
+  const tailEntries = extractTailLogWindow(text, headEntries, totalLines);
+  const windows: NumberedLogLine[][] =
+    tailEntries === headEntries
+      ? [headEntries]
+      : midEntries.length > 0
+        ? [headEntries, midEntries, tailEntries]
+        : [headEntries, tailEntries];
 
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const pushUnique = (line: string) => {
-    const norm = line.trim();
-    if (!norm || seen.has(norm)) return;
-    seen.add(norm);
-    out.push(line);
+  const pickedByLine = new Map<number, string>();
+  const seenTrimmed = new Set<string>();
+  const pickedList: NumberedLogLine[] = [];
+  const tryPick = (entry: NumberedLogLine): boolean => {
+    const norm = entry.text.trim();
+    if (!norm || pickedByLine.has(entry.lineNo) || seenTrimmed.has(norm)) {
+      return false;
+    }
+    pickedByLine.set(entry.lineNo, entry.text);
+    seenTrimmed.add(norm);
+    pickedList.push(entry);
+    return true;
   };
 
-  // Keep up to 2 leading lines
-  for (const l of headLines) {
-    if (out.length >= 2) break;
-    if (l.trim().length > 0) pushUnique(l);
+  // Keep up to 2 leading non-empty lines
+  let leadCount = 0;
+  for (const e of headEntries) {
+    if (leadCount >= 2) break;
+    if (tryPick(e)) leadCount++;
   }
 
-  // Keep high-signal lines from head and tail
+  // Tier 1: real failures / errors / non-zero exit codes across head -> mid -> tail
   const signalCap = Math.max(2, Math.floor(maxLines / 2));
   let signals = 0;
-  for (const l of headLines) {
-    if (signals >= signalCap) break;
-    if (HIGH_SIGNAL_LOG_LINE_RE.test(l)) {
-      const before = out.length;
-      pushUnique(l);
-      if (out.length > before) signals++;
+  for (const win of windows) {
+    for (let i = 0; i < win.length && signals < signalCap; i++) {
+      const e = win[i]!;
+      if (!isTier1DiagnosticLine(e.text)) continue;
+      if (tryPick(e)) {
+        signals++;
+        if (signals < signalCap && i + 1 < win.length) {
+          const next = win[i + 1]!;
+          if (LOG_DETAIL_LINE_RE.test(next.text) && tryPick(next)) {
+            signals++;
+          }
+        }
+      }
     }
   }
 
-  // Keep final 3 non-empty tail lines (often test summary / final status)
-  const tailBudget = Math.max(2, maxLines - out.length - 1);
-  const tailSlice = tailLines.slice(-tailBudget);
-  const freshTail = tailSlice.filter((l) => !seen.has(l.trim()));
-  if (freshTail.length > 0 && totalLines > out.length + freshTail.length) {
-    out.push(`... (${totalLines} lines total) ...`);
+  // Tier 2: remaining high-signal summary/warning lines
+  if (signals < signalCap) {
+    for (const win of windows) {
+      for (const e of win) {
+        if (signals >= signalCap) break;
+        if (HIGH_SIGNAL_LOG_LINE_RE.test(e.text) && tryPick(e)) {
+          signals++;
+        }
+      }
+    }
   }
-  for (const l of freshTail) {
-    pushUnique(l);
+
+  // Keep non-empty tail lines within remaining budget (reserving 1 slot for gap marker)
+  const tailBudget = Math.max(2, maxLines - pickedList.length - 1);
+  const nonEmptyTail = tailEntries.filter((e) => e.text.trim().length > 0);
+  for (const e of nonEmptyTail.slice(-tailBudget)) {
+    tryPick(e);
+  }
+
+  pickedList.sort((a, b) => a.lineNo - b.lineNo);
+
+  let gapIdx = -1;
+  let bestGap = 1;
+  for (let i = 0; i < pickedList.length - 1; i++) {
+    const gap = pickedList[i + 1]!.lineNo - pickedList[i]!.lineNo;
+    if (gap > bestGap) {
+      bestGap = gap;
+      gapIdx = i;
+    }
+  }
+
+  const out: string[] = [];
+  const needGapMarker =
+    totalLines > pickedList.length && pickedList.length < maxLines && gapIdx !== -1;
+  for (let i = 0; i < pickedList.length; i++) {
+    const e = pickedList[i]!;
+    out.push(`L${e.lineNo}: ${e.text}`);
+    if (needGapMarker && i === gapIdx) {
+      out.push(`... (${totalLines} lines total) ...`);
+    }
+  }
+  if (
+    totalLines > pickedList.length &&
+    !needGapMarker &&
+    pickedList.length < maxLines &&
+    pickedList.length > 0 &&
+    pickedList[pickedList.length - 1]!.lineNo < totalLines
+  ) {
+    out.push(`... (${totalLines} lines total) ...`);
   }
 
   return finalizePreview(out, maxLines, maxChars);

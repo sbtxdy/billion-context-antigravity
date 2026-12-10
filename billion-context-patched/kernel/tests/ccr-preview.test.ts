@@ -852,3 +852,89 @@ test("structured json preview ignores benign zero-error phrases and stays byte-d
   assert.equal(a.tier, "json");
   assert.ok(!a.preview.includes("anomalies"), a.preview);
 });
+
+test("detectErrorToolResult catches node:test TAP failures and ignores 0 failures", () => {
+  assert.equal(detectErrorToolResult("ℹ tests 10\nℹ pass 8\nℹ fail 2\n", "bash").isError, true);
+  assert.equal(detectErrorToolResult("ℹ tests 10\nℹ pass 10\nℹ fail 0\n", "bash").isError, false);
+});
+
+test("buildLogPreview prioritizes real failures, samples middle >160KB logs with exact L# lines, and stays deterministic", () => {
+  // Priority over PASS / WARN / 0 failed
+  const mixedLog = [
+    "Starting test runner...",
+    "PASS tests/alpha.test.ts",
+    "WARN cache warmup slow",
+    "Tests: 10 passed, 0 failed",
+    ...Array.from({ length: 80 }, (_, i) => `step ${i} ok`),
+    "FAIL tests/critical.test.ts",
+    "  expected 200 to equal 500",
+    "Exit code: 1",
+  ].join("\n");
+  const mixedPrev = buildStructuredPreview(mixedLog, { kind: "shell output", maxLines: 8, maxChars: 600 });
+  assert.equal(mixedPrev.tier, "log");
+  assert.ok(mixedPrev.preview.includes("L85: FAIL tests/critical.test.ts"), mixedPrev.preview);
+  assert.ok(mixedPrev.preview.includes("L87: Exit code: 1"), mixedPrev.preview);
+
+  // >160KB middle diagnostic cluster with physical L# matching sliceStoredText
+  const headPad = Array.from({ length: 1600 }, (_, i) => `head log record ${i + 1}: ${"a".repeat(48)}`);
+  const midTargetText = "FATAL: middle-window panic at kernel/src/ccr.ts:99";
+  const midBlock = [
+    ...Array.from({ length: 200 }, (_, i) => `mid ok record ${i + 1}: ${"m".repeat(48)}`),
+    midTargetText,
+    "  at runStep (src/loop.ts:42)",
+    ...Array.from({ length: 200 }, (_, i) => `mid after record ${i + 1}: ${"m".repeat(48)}`),
+  ];
+  const tailPad = Array.from({ length: 1600 }, (_, i) => `tail log record ${i + 1}: ${"z".repeat(48)}`);
+  const allLines = [...headPad, ...midBlock, ...tailPad];
+  const hugeLog = allLines.join("\n");
+  assert.ok(hugeLog.length > 163_840, `expected >160KB log, got ${hugeLog.length}`);
+
+  const a = buildStructuredPreview(hugeLog, { kind: "shell output", maxLines: 10, maxChars: 700 });
+  const b = buildStructuredPreview(hugeLog, { kind: "shell output", maxLines: 10, maxChars: 700 });
+  assert.deepEqual(a, b);
+  const expectedLineNo = headPad.length + 201;
+  assert.ok(
+    a.preview.includes(`L${expectedLineNo}: ${midTargetText}`),
+    `expected middle line L${expectedLineNo} in preview:\n${a.preview}`,
+  );
+  const sliced = sliceStoredText(hugeLog, { lineStart: expectedLineNo, lineEnd: expectedLineNo });
+  assert.equal(sliced.text, `L${expectedLineNo}: ${midTargetText}`);
+});
+
+test("tryBuildDiffPreview deprioritizes lockfiles and build artifacts while falling back cleanly", () => {
+  const noisyDiff = [
+    "diff --git a/package-lock.json b/package-lock.json",
+    "--- a/package-lock.json",
+    "+++ b/package-lock.json",
+    "@@ -1,2 +1,2 @@",
+    "-  \"version\": \"1.0.0\"",
+    "+  \"version\": \"1.0.1\"",
+    "diff --git a/dist/app.min.js b/dist/app.min.js",
+    "--- a/dist/app.min.js",
+    "+++ b/dist/app.min.js",
+    "@@ -1 +1 @@",
+    "+console.log(1)",
+    "diff --git a/src/core.ts b/src/core.ts",
+    "--- a/src/core.ts",
+    "+++ b/src/core.ts",
+    "@@ -10,2 +10,3 @@ export function run() {",
+    "+  return true;",
+  ].join("\n");
+  const prev = buildStructuredPreview(noisyDiff, { maxLines: 12, maxChars: 600 });
+  assert.equal(prev.tier, "diff");
+  assert.ok(prev.preview.includes("file: src/core.ts"), prev.preview);
+  assert.ok(!prev.preview.includes("file: package-lock.json"), prev.preview);
+  assert.ok(prev.preview.includes("skipped noise: 2 file(s)"), prev.preview);
+
+  const lockOnlyDiff = [
+    "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+    "--- a/pnpm-lock.yaml",
+    "+++ b/pnpm-lock.yaml",
+    "@@ -1 +1 @@",
+    "-old: 1",
+    "+new: 2",
+  ].join("\n");
+  const lockPrev = buildStructuredPreview(lockOnlyDiff, { maxLines: 12, maxChars: 600 });
+  assert.equal(lockPrev.tier, "diff");
+  assert.ok(lockPrev.preview.includes("file: pnpm-lock.yaml"), lockPrev.preview);
+});

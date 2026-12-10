@@ -42,6 +42,7 @@ interface DateGroundResult {
 type AuditFindingCode =
     | "missing_paths"
     | "missing_error_signal"
+    | "false_resolution_risk"
     | "hallucinated_refs"
     | "degenerate_summary";
 
@@ -93,6 +94,27 @@ const FILE_PATH_RE = new RegExp(
 
 const ERROR_MENTION_RE =
     /\b(?:error|err|fail(?:ed|ure|ing|s)?|exception|panic|crash(?:ed)?|timeout|timed\s+out|broken|bug|fix(?:ed|ing|es)?|reject(?:ed)?|refus(?:ed)?|exit(?:\s+code)?|stack\s*trace|stderr|abort(?:ed)?|enoent|econn\w*|ebusy|eperm|eacces|typeerror|syntaxerror|referenceerror|rangeerror|assert(?:ion)?|regression|rollback|root\s+cause)\b|报错|错误|失败|异常|超时|崩溃|修复|修好|根因|故障|拦截|拒绝|排查|回滚|回归/i;
+
+const NON_VERIFYING_TOOL_RE =
+    /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file|grep|grep_search|find_by_name|list_dir|edit_file|write_file|replace_file_content|multi_replace_file_content|search_context|acp_status|acp_retrieve|acp_cache|agyrs_batch_search|agyrs_read_slices|agyrs_quick_outline|agyrs_apply_edits)$/i;
+
+const VERIFIED_PASS_CLAIM_RE =
+    /\b(?:all\s+(?:tests?|checks?)\s+pass(?:ed|ing)?|tests?\s+(?:now\s+)?pass(?:ed|ing)?|build\s+(?:now\s+)?(?:passed|succeeded)|verified\s+(?:fixed|passing|green)|passing\s+now)\b|全部通过|测试(?:已)?通过|验证(?:已)?通过|构建(?:已)?通过|校验(?:已)?通过/i;
+
+const RESOLUTION_CLAIM_RE =
+    /\b(?:fixed|resolved|solved|repaired|bug\s+fixed|issue\s+(?:is\s+)?(?:fixed|resolved))\b|已修复|已修好|已解决|修复完成|问题已闭环/i;
+
+const UNRESOLVED_QUALIFIER_RE =
+    /\b(?:unresolved|still\s+fail(?:s|ed|ing)?|still\s+broken|not\s+(?:yet\s+)?(?:fixed|resolved|verified|tested|passing)|remaining\s+(?:error|failure|issue|bug)s?|unverified|pending\s+(?:fix|verification|retest|test)|blocked|open\s+(?:bug|issue|error|failure))\b|未修复|未解决|仍(?:然)?(?:报错|失败|挂|存在)|待(?:修复|验证|重跑|排查)|尚未(?:验证|通过|修复)|未验证|阻塞/i;
+
+const FAILURE_OCCURRENCE_RE =
+    /\b(?:fail(?:ed|ure|ing|s)?|exception|panic|crash(?:ed)?|timeout|timed\s+out|broken|exit(?:\s+code)?\s*[1-9]|stack\s*trace|stderr|abort(?:ed)?|enoent|econn\w*|ebusy|eperm|eacces|typeerror|syntaxerror|referenceerror|rangeerror|assert(?:ion)?|regression|rollback)\b|报错|失败|异常|超时|崩溃|故障|回滚|回归/i;
+
+function isNonVerifyingTool(toolName?: string): boolean {
+    if (!toolName) return false;
+    const bare = (toolName.split(/[./:]/).pop() ?? toolName).replace(/^mcp_agyrs_/, "");
+    return NON_VERIFYING_TOOL_RE.test(bare);
+}
 
 const REF_TOKEN_RE = /\bm\d{5}\b/g;
 
@@ -183,36 +205,249 @@ function shiftMonth(base: Ymd, monthDelta: number): string {
     return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
 }
 
+const MS_PER_DAY = 86_400_000;
+const LEADING_DATE_HEADER_LABEL_RE =
+    /^(?:Date|Time|Timestamp|Occurred|Updated|Created|Log(?:\s+Date)?|日期|日志日期)\s*[:：]\s*(.+)$/i;
+const LEADING_ISO_DATE_PREFIX_RE =
+    /^\[?(\d{4}-\d{2}-\d{2})(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\]?(?:\s|$|[—–\-|])/;
+const ISO_DATE_SCAN_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+
+function parseValidIsoDayUtcMs(year: number, month: number, day: number): number | null {
+    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const ms = Date.UTC(year, month - 1, day);
+    const d = new Date(ms);
+    if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+        return null;
+    }
+    return ms;
+}
+
+function extractLeadingHeaderDateUtcMs(summary: string): number | null {
+    const head = summary.slice(0, 320);
+    const rawLines = head.split(/\r?\n/);
+    const nonEmpty: string[] = [];
+    for (const raw of rawLines) {
+        const trimmed = raw.trim();
+        if (trimmed.length > 0) {
+            nonEmpty.push(trimmed);
+            if (nonEmpty.length >= 3) break;
+        }
+    }
+    for (let idx = 0; idx < nonEmpty.length; idx++) {
+        const line = nonEmpty[idx]!;
+        const isMatchedHeader =
+            LEADING_DATE_HEADER_LABEL_RE.test(line) ||
+            (idx === 0 && LEADING_ISO_DATE_PREFIX_RE.test(line));
+        if (!isMatchedHeader) continue;
+
+        let latestMs: number | null = null;
+        ISO_DATE_SCAN_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = ISO_DATE_SCAN_RE.exec(line)) !== null) {
+            const ms = parseValidIsoDayUtcMs(Number(m[1]), Number(m[2]), Number(m[3]));
+            if (ms !== null && (latestMs === null || ms > latestMs)) {
+                latestMs = ms;
+            }
+        }
+        if (latestMs !== null) return latestMs;
+    }
+    return null;
+}
+
+function shiftWeekday(base: Ymd, weekDelta: number, targetDow: number): string {
+    const baseDate = new Date(Date.UTC(base.year, base.month - 1, base.day));
+    const dow = (baseDate.getUTCDay() + 6) % 7;
+    const ms = Date.UTC(base.year, base.month - 1, base.day - dow + weekDelta * 7 + targetDow);
+    return formatIsoDay(ms);
+}
+
 interface TextSegment {
     text: string;
     isCode: boolean;
 }
 
-/** Split text into prose and protected spans (fenced/inline code and bare URLs)
- *  so code literals and links are never altered by relative date grounding. */
-function splitCodeSegments(input: string): TextSegment[] {
-    const segments: TextSegment[] = [];
-    const protectedRe =
-        /```[\s\S]*?```|`[^`\n]+`|\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]，。；：！？（）【】《》、\u201c\u201d\u2018\u2019「」『』]+/gi;
+const BARE_URL_RE =
+    /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]，。；：！？（）【】《》、\u201c\u201d\u2018\u2019「」『』]+/gi;
+
+function pushProseWithUrls(prose: string, out: TextSegment[]): void {
+    if (prose.length === 0) return;
+    BARE_URL_RE.lastIndex = 0;
     let cursor = 0;
     let match: RegExpExecArray | null;
-    while ((match = protectedRe.exec(input)) !== null) {
+    while ((match = BARE_URL_RE.exec(prose)) !== null) {
         if (match.index > cursor) {
-            segments.push({ text: input.slice(cursor, match.index), isCode: false });
+            out.push({ text: prose.slice(cursor, match.index), isCode: false });
         }
-        segments.push({ text: match[0], isCode: true });
+        out.push({ text: match[0], isCode: true });
         cursor = match.index + match[0].length;
     }
-    if (cursor < input.length) {
-        segments.push({ text: input.slice(cursor), isCode: false });
+    if (cursor < prose.length) {
+        out.push({ text: prose.slice(cursor), isCode: false });
+    }
+}
+
+function findMidLineFenceClose(input: string, searchFrom: number, minLen: number): number {
+    let pos = searchFrom;
+    while (pos < input.length) {
+        const nlIdx = input.indexOf("\n", pos);
+        const afterLine = nlIdx === -1 ? input.length : nlIdx + 1;
+        let lineEnd = nlIdx === -1 ? input.length : nlIdx;
+        if (lineEnd > pos && input[lineEnd - 1] === "\r") lineEnd--;
+        const line = input.slice(pos, lineEnd);
+
+        // Prefer a proper closing fence line (` ``` `)
+        const closeLineM = /^[ ]{0,3}(`{3,})[ \t]*$/.exec(line);
+        if (closeLineM && closeLineM[1]!.length >= minLen) {
+            return afterLine;
+        }
+        // Fallback: inline/trailing exact-length closing fence on a later line (e.g. `code...``` `)
+        let i = 0;
+        while (i < line.length) {
+            if (line[i] !== "`") {
+                i++;
+                continue;
+            }
+            let end = i + 1;
+            while (end < line.length && line[end] === "`") end++;
+            if (end - i === minLen) {
+                return pos + end;
+            }
+            i = end;
+        }
+        pos = afterLine;
+    }
+    return -1;
+}
+
+/** Linear-time state-machine splitter into prose vs protected spans
+ *  (fenced ``` / ~~~ blocks including mid-line fences and unclosed EOF
+ *  line-start fences, multi-backtick inline code spans, and bare URLs). */
+function splitCodeSegments(input: string): TextSegment[] {
+    const segments: TextSegment[] = [];
+    let pos = 0;
+    let proseStart = 0;
+    let failedMidFenceMinLen = Number.POSITIVE_INFINITY;
+
+    while (pos < input.length) {
+        const nlIdx = input.indexOf("\n", pos);
+        const afterLine = nlIdx === -1 ? input.length : nlIdx + 1;
+        let lineEnd = nlIdx === -1 ? input.length : nlIdx;
+        if (lineEnd > pos && input[lineEnd - 1] === "\r") lineEnd--;
+        const lineContent = input.slice(pos, lineEnd);
+
+        // 1. Line-start fenced block (``` or ~~~); unclosed line-start fences stay code to EOF.
+        const openM = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(lineContent);
+        if (openM) {
+            const marker = openM[1]!;
+            const markerChar = marker[0] as "`" | "~";
+            const info = openM[2] ?? "";
+            if (markerChar === "~" || !info.includes("`")) {
+                if (pos > proseStart) {
+                    pushProseWithUrls(input.slice(proseStart, pos), segments);
+                }
+                const fenceStart = pos;
+                const fenceLen = marker.length;
+                let scan = afterLine;
+                let closedAt = -1;
+                while (scan < input.length) {
+                    const sNl = input.indexOf("\n", scan);
+                    const sAfter = sNl === -1 ? input.length : sNl + 1;
+                    let sEnd = sNl === -1 ? input.length : sNl;
+                    if (sEnd > scan && input[sEnd - 1] === "\r") sEnd--;
+                    const closeM = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(input.slice(scan, sEnd));
+                    if (closeM && closeM[1]![0] === markerChar && closeM[1]!.length >= fenceLen) {
+                        closedAt = sAfter;
+                        break;
+                    }
+                    scan = sAfter;
+                }
+                const blockEnd = closedAt !== -1 ? closedAt : input.length;
+                segments.push({ text: input.slice(fenceStart, blockEnd), isCode: true });
+                pos = blockEnd;
+                proseStart = blockEnd;
+                continue;
+            }
+        }
+
+        // 2. Scan this line for inline backtick spans and mid-line fenced blocks.
+        const failedInlineLengths = new Set<number>();
+        let i = pos;
+        let jumpedPastLine = false;
+        while (i < lineEnd) {
+            if (input[i] !== "`") {
+                i++;
+                continue;
+            }
+            let runEnd = i + 1;
+            while (runEnd < lineEnd && input[runEnd] === "`") runEnd++;
+            const n = runEnd - i;
+
+            let inlineCloseEnd = -1;
+            if (!failedInlineLengths.has(n)) {
+                let j = runEnd;
+                while (j < lineEnd) {
+                    if (input[j] !== "`") {
+                        j++;
+                        continue;
+                    }
+                    let k = j + 1;
+                    while (k < lineEnd && input[k] === "`") k++;
+                    if (k - j === n) {
+                        inlineCloseEnd = k;
+                        break;
+                    }
+                    j = k;
+                }
+                if (inlineCloseEnd === -1) failedInlineLengths.add(n);
+            }
+
+            if (inlineCloseEnd !== -1) {
+                if (i > proseStart) {
+                    pushProseWithUrls(input.slice(proseStart, i), segments);
+                }
+                segments.push({ text: input.slice(i, inlineCloseEnd), isCode: true });
+                i = inlineCloseEnd;
+                proseStart = inlineCloseEnd;
+                continue;
+            }
+
+            // Mid-line ``` fence (e.g. "`昨天` 和 ```ts\n...\n```")
+            if (n >= 3 && n < failedMidFenceMinLen && afterLine < input.length) {
+                const restOfLine = input.slice(runEnd, lineEnd);
+                if (!restOfLine.includes("`")) {
+                    const midCloseEnd = findMidLineFenceClose(input, afterLine, n);
+                    if (midCloseEnd !== -1) {
+                        if (i > proseStart) {
+                            pushProseWithUrls(input.slice(proseStart, i), segments);
+                        }
+                        segments.push({ text: input.slice(i, midCloseEnd), isCode: true });
+                        pos = midCloseEnd;
+                        proseStart = midCloseEnd;
+                        jumpedPastLine = true;
+                        break;
+                    }
+                    failedMidFenceMinLen = Math.min(failedMidFenceMinLen, n);
+                }
+            }
+
+            i = runEnd;
+        }
+
+        if (!jumpedPastLine) {
+            pos = afterLine;
+        }
+    }
+
+    if (proseStart < input.length) {
+        pushProseWithUrls(input.slice(proseStart), segments);
     }
     return segments;
 }
 
-// Single-pass ordered matcher: longer phrases precede shorter ones so "大前天" wins over "前天".
-// Guard digits and ordinal `第` before `N天前` so `107天前` / `第2天前` never falsely match.
+// Single-pass ordered matcher: longer phrases precede shorter ones so "大前天"/"大后天"
+// win over "前天"/"后天", and weekday expressions precede bare "上周"/"本周"/"下周".
 const RELATIVE_DATE_RE =
-    /(大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上周|本周|下周|上个月|上月|下个月|下月|(?<![\d.第])(\d{1,2})\s*天前|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b)/gi;
+    /(大前天|大后天|前天|昨天|昨日|昨晚|昨夜|今天|今日|明天|明日|后天|(上|本|这|下)(?:周|星期)([一二三四五六日天])|上周|本周|下周|上个月|上月|下个月|下月|(?<![\d.第])(\d{1,2})\s*天前|(?<![\d.第])(\d{1,2})\s*天后|\b(?:yesterday|today|tomorrow)(?:'s)?\b|\b(last|this|next)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\b(?:last|this|next)\s+(?:week|month)\b|\b(\d{1,2})\s+days?\s+ago\b|\bin\s+(\d{1,2})\s+days?\b)/gi;
 
 /** Compound-word boundary guards preventing Chinese technical/common phrases
  *  (e.g. 版本周期, 当前天数, 线上周期, 以上月份, 本周报, 上周末, 下周会) from being split mid-word. */
@@ -229,16 +464,63 @@ const ZH_DATE_COMPOUND_GUARDS: Readonly<Record<string, { before?: RegExp; after?
 };
 
 const ZH_DAYS_AGO_AFTER_GUARD = /[后内夕]/;
+const ZH_DAYS_LATER_AFTER_GUARD = /[续期半]/;
+const ZH_WEEK_DAY_AMBIGUOUS_AFTER_GUARD = /[志常程期报记气]/;
+
+const ZH_WEEKDAY_MAP: Readonly<Record<string, number>> = {
+    一: 0,
+    二: 1,
+    三: 2,
+    四: 3,
+    五: 4,
+    六: 5,
+    日: 6,
+    天: 6,
+};
+
+const EN_WEEKDAY_MAP: Readonly<Record<string, number>> = {
+    monday: 0,
+    tuesday: 1,
+    wednesday: 2,
+    thursday: 3,
+    friday: 4,
+    saturday: 5,
+    sunday: 6,
+};
 
 function isFalsePositiveZhDateMatch(
     phrase: string,
     beforeChar: string,
     afterChar: string,
-    zhDays?: string,
+    zhWeekPrefix?: string,
+    zhWeekdayChar?: string,
+    zhDaysAgo?: string,
+    zhDaysLater?: string,
 ): boolean {
-    if (zhDays !== undefined) {
+    if (zhWeekPrefix !== undefined && zhWeekdayChar !== undefined) {
+        if (zhWeekPrefix !== "这") {
+            const weekGuard = ZH_DATE_COMPOUND_GUARDS[`${zhWeekPrefix}周`];
+            if (weekGuard?.before && beforeChar && weekGuard.before.test(beforeChar)) {
+                return true;
+            }
+        }
+        if (
+            (zhWeekdayChar === "日" || zhWeekdayChar === "天") &&
+            afterChar &&
+            ZH_WEEK_DAY_AMBIGUOUS_AFTER_GUARD.test(afterChar)
+        ) {
+            return true;
+        }
+        return false;
+    }
+    if (zhDaysAgo !== undefined) {
         if (beforeChar === "第") return true;
         if (afterChar && ZH_DAYS_AGO_AFTER_GUARD.test(afterChar)) return true;
+        return false;
+    }
+    if (zhDaysLater !== undefined) {
+        if (beforeChar === "第") return true;
+        if (afterChar && ZH_DAYS_LATER_AFTER_GUARD.test(afterChar)) return true;
         return false;
     }
     const guard = ZH_DATE_COMPOUND_GUARDS[phrase];
@@ -248,22 +530,60 @@ function isFalsePositiveZhDateMatch(
     return false;
 }
 
-function resolveRelativePhrase(raw: string, zhDaysAgo: string | undefined, enDaysAgo: string | undefined, base: Ymd): string | null {
-    if (zhDaysAgo !== undefined) {
-        const n = Number(zhDaysAgo);
+function resolveRelativePhrase(
+    raw: string,
+    parts: {
+        zhWeekPrefix?: string;
+        zhWeekdayChar?: string;
+        zhDaysAgo?: string;
+        zhDaysLater?: string;
+        enWeekRel?: string;
+        enWeekday?: string;
+        enDaysAgo?: string;
+        enDaysLater?: string;
+    },
+    base: Ymd,
+): string | null {
+    if (parts.zhWeekPrefix !== undefined && parts.zhWeekdayChar !== undefined) {
+        const dow = ZH_WEEKDAY_MAP[parts.zhWeekdayChar];
+        if (dow === undefined) return null;
+        const weekDelta = parts.zhWeekPrefix === "上" ? -1 : parts.zhWeekPrefix === "下" ? 1 : 0;
+        return shiftWeekday(base, weekDelta, dow);
+    }
+    if (parts.enWeekRel !== undefined && parts.enWeekday !== undefined) {
+        const dow = EN_WEEKDAY_MAP[parts.enWeekday.toLowerCase()];
+        if (dow === undefined) return null;
+        const rel = parts.enWeekRel.toLowerCase();
+        const weekDelta = rel === "last" ? -1 : rel === "next" ? 1 : 0;
+        return shiftWeekday(base, weekDelta, dow);
+    }
+    if (parts.zhDaysAgo !== undefined) {
+        const n = Number(parts.zhDaysAgo);
         return Number.isFinite(n) && n >= 1 && n <= 90 ? shiftDay(base, -n) : null;
     }
-    if (enDaysAgo !== undefined) {
-        const n = Number(enDaysAgo);
+    if (parts.zhDaysLater !== undefined) {
+        const n = Number(parts.zhDaysLater);
+        return Number.isFinite(n) && n >= 1 && n <= 90 ? shiftDay(base, n) : null;
+    }
+    if (parts.enDaysAgo !== undefined) {
+        const n = Number(parts.enDaysAgo);
         return Number.isFinite(n) && n >= 1 && n <= 90 ? shiftDay(base, -n) : null;
+    }
+    if (parts.enDaysLater !== undefined) {
+        const n = Number(parts.enDaysLater);
+        return Number.isFinite(n) && n >= 1 && n <= 90 ? shiftDay(base, n) : null;
     }
     switch (raw) {
         case "大前天":
             return shiftDay(base, -3);
+        case "大后天":
+            return shiftDay(base, 3);
         case "前天":
             return shiftDay(base, -2);
         case "昨天":
         case "昨日":
+        case "昨晚":
+        case "昨夜":
             return shiftDay(base, -1);
         case "今天":
         case "今日":
@@ -329,6 +649,11 @@ export function groundRelativeDates(
     if (!base) {
         return { text: summary, changed: false, groundedCount: 0, entries: [] };
     }
+    const baseUtcMs = Date.UTC(base.year, base.month - 1, base.day);
+    const headerUtcMs = extractLeadingHeaderDateUtcMs(summary);
+    if (headerUtcMs !== null && Math.abs(headerUtcMs - baseUtcMs) >= 2 * MS_PER_DAY) {
+        return { text: summary, changed: false, groundedCount: 0, entries: [] };
+    }
 
     const segments = splitCodeSegments(summary);
     const entries: DateGroundEntry[] = [];
@@ -339,13 +664,51 @@ export function groundRelativeDates(
         RELATIVE_DATE_RE.lastIndex = 0;
         return seg.text.replace(
             RELATIVE_DATE_RE,
-            (match, _g1, zhDays: string | undefined, enDays: string | undefined, offset: number, full: string) => {
+            (
+                match,
+                _g1,
+                zhWeekPrefix: string | undefined,
+                zhWeekdayChar: string | undefined,
+                zhDaysAgo: string | undefined,
+                zhDaysLater: string | undefined,
+                enWeekRel: string | undefined,
+                enWeekday: string | undefined,
+                enDaysAgo: string | undefined,
+                enDaysLater: string | undefined,
+                offset: number,
+                full: string,
+            ) => {
                 const beforeChar = offset > 0 ? full.slice(offset - 1, offset) : "";
                 const afterChar = full.slice(offset + match.length, offset + match.length + 1);
-                if (isFalsePositiveZhDateMatch(match, beforeChar, afterChar, zhDays)) return match;
+                if (
+                    isFalsePositiveZhDateMatch(
+                        match,
+                        beforeChar,
+                        afterChar,
+                        zhWeekPrefix,
+                        zhWeekdayChar,
+                        zhDaysAgo,
+                        zhDaysLater,
+                    )
+                ) {
+                    return match;
+                }
                 const after = full.slice(offset + match.length, offset + match.length + 28);
                 if (ALREADY_DATED_AHEAD_RE.test(after)) return match;
-                const resolved = resolveRelativePhrase(match, zhDays, enDays, base);
+                const resolved = resolveRelativePhrase(
+                    match,
+                    {
+                        zhWeekPrefix,
+                        zhWeekdayChar,
+                        zhDaysAgo,
+                        zhDaysLater,
+                        enWeekRel,
+                        enWeekday,
+                        enDaysAgo,
+                        enDaysLater,
+                    },
+                    base,
+                );
                 if (!resolved) return match;
                 changed = true;
                 entries.push({ phrase: match, resolved });
@@ -426,6 +789,9 @@ function normalizeExtractedPath(raw: string): string | null {
         fullLower.startsWith("/tmp/") ||
         fullLower.startsWith("tmp/") ||
         fullLower.includes(".gemini/") ||
+        fullLower.includes(".agents/") ||
+        fullLower.includes(".codex/") ||
+        fullLower.includes(".claude/") ||
         fullLower.includes(".system_generated/") ||
         fullLower.includes("agent-transcripts/") ||
         fullLower.includes("browser_sandbox/") ||
@@ -852,15 +1218,21 @@ export function auditCompressedBlock(
         });
     }
 
-    // 4. Error / failure signal retention check
+    // 4. Error / failure signal retention & false-resolution risk check
     let hadSourceError = false;
-    for (const m of coveredMessages) {
+    let lastErrorToolIdx = -1;
+    let hadSubsequentVerifyingSuccess = false;
+    for (let i = 0; i < coveredMessages.length; i++) {
+        const m = coveredMessages[i]!;
         if (m.role !== "tool") continue;
         const text = typeof m.text === "string" ? m.text : "";
         if (text.length === 0) continue;
         if (detectErrorToolResult(text, m.toolName).isError) {
             hadSourceError = true;
-            break;
+            lastErrorToolIdx = i;
+            hadSubsequentVerifyingSuccess = false;
+        } else if (lastErrorToolIdx !== -1 && !isNonVerifyingTool(m.toolName)) {
+            hadSubsequentVerifyingSuccess = true;
         }
     }
     const errorMentioned = ERROR_MENTION_RE.test(summary);
@@ -869,6 +1241,20 @@ export function auditCompressedBlock(
             code: "missing_error_signal",
             severity: "warn",
             message: "covered range contained tool error/failure output not reflected in summary",
+        });
+    }
+    const hasUnresolvedTrailingError = lastErrorToolIdx !== -1 && !hadSubsequentVerifyingSuccess;
+    if (
+        sourceTokens >= cfg.minSourceTokens &&
+        hasUnresolvedTrailingError &&
+        !UNRESOLVED_QUALIFIER_RE.test(summary) &&
+        (VERIFIED_PASS_CLAIM_RE.test(summary) ||
+            (RESOLUTION_CLAIM_RE.test(summary) && !FAILURE_OCCURRENCE_RE.test(summary)))
+    ) {
+        findings.push({
+            code: "false_resolution_risk",
+            severity: "warn",
+            message: "trailing tool output still failed with no later passing check, but summary claims resolved/passing",
         });
     }
 

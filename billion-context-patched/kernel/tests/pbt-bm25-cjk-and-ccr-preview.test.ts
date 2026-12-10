@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { bm25CjkAlgorithm } from "../src/search/algorithms/bm25-cjk.js";
 import { detectErrorToolResult, sliceStoredText } from "../src/ccr-preview.js";
+import { defaultCountTokens } from "../src/tokenize.js";
 import type { SearchDoc } from "../src/search/types.js";
 
 function mulberry32(seed: number): () => number {
@@ -133,5 +134,36 @@ test("PBT: detectErrorToolResult is invariant to JSON error key order and catche
     // File read tool containing "TypeError:" mid-body (not leading) stays safe
     const readRes = detectErrorToolResult(`// file contents\nfunction demo() {\n  throw new TypeError("x");\n}\n`, "read_file");
     assert.equal(readRes.isError, false, `seed=${SEED} iter=${i}: read_file false positive`);
+  }
+});
+
+test("PBT: defaultCountTokens charCodeAt loop matches legacy CJK regex formula bit-for-bit", () => {
+  const SEED = 0x51a9c3d7;
+  const rng = mulberry32(SEED);
+  const pool = [
+    "", "abc", "1234", "  \n\t", "{}", '":,',
+    "中", "文", "测", "试", "あ", "カ", "한", "글",
+    "🚀", "📦", "CacheLedger", "src/batch-prune.ts",
+  ];
+  const legacyCountTokens = (text: string): number => {
+    if (!text) return 0;
+    const cjk = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+    const cjkCount = cjk?.length ?? 0;
+    return cjkCount + Math.ceil((text.length - cjkCount) / 4);
+  };
+
+  assert.equal(defaultCountTokens(""), 0);
+  for (let c = 0; c < 120; c++) {
+    const parts: string[] = [];
+    const len = Math.floor(rng() * 80);
+    for (let j = 0; j < len; j++) {
+      parts.push(pool[Math.floor(rng() * pool.length)]!);
+    }
+    const sample = parts.join("");
+    assert.equal(
+      defaultCountTokens(sample),
+      legacyCountTokens(sample),
+      `seed=${SEED} case=${c}: mismatch for length ${sample.length}`,
+    );
   }
 });

@@ -42,7 +42,8 @@ export const LANGUAGE_PRESERVATION_RULE =
  * so the default prompt surface stays byte-identical. */
 export const ANCHORED_SUMMARY_RULE = `ANCHORED SUMMARY STRUCTURE:
 - Use only the non-empty anchor slots (omit empty slots; never write placeholders): \`Session Intent\`, \`Files & Symbols Touched\`, \`Decisions & Rationale\`, \`Verification & Errors\`, \`Open Objectives / Next Steps\`.
-- On incremental compaction or cross-block distillation, update only the slots that changed and preserve unchanged anchor facts verbatim — do not rewrite the full summary from scratch, which causes information decay.`;
+- On incremental compaction or cross-block distillation, update only the slots that changed and preserve unchanged anchor facts verbatim — do not rewrite the full summary from scratch, which causes information decay.
+- In \`Verification & Errors\`, distinguish \`resolved\` vs \`unresolved\` (never mark an error fixed without a later passing check); mark overridden parameters or plans \`[SUPERSEDED]\`.`;
 
 /** Opt-in SelfCompact trigger rubric: guides when to compress, when to defer,
  * and which ranges to target first. NOT part of the canonical constants — hosts

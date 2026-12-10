@@ -9,7 +9,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import { executeSearchContextTarget } from "../src/decompress-shared.ts";
-import { buildVisibilityMarker } from "../src/loop/core.ts";
+import { buildVisibilityMarker, executeProxyTool, type LoopCtx } from "../src/loop/core.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession, type Session } from "../src/session.ts";
 import { adoptContentStore, storeEffectiveCcr } from "../src/store.ts";
@@ -278,4 +278,95 @@ test("search_context CCR corpus tries exact substring first and ignores Windows-
     const hitPath = executeSearchContextTarget({ query: "d:\\billion-context\\missing.ts" }, core, session.id, session.state, ctx);
     assert.ok(hitPath.text.includes("#m00032"));
     assert.ok(!hitPath.text.includes("#m00031"));
+});
+
+test("search_context recalls camelCase/stems with highlights, anchors latest update, and deduplicates per turn", () => {
+    const session = getSession("search-p1-enhancements", { protocol: "google", upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com" });
+    const messages: CoreMessage[] = Array.from({ length: 14 }, (_, i) => ({
+        id: `p1m-${i}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: `Turn ${i} context `.repeat(12),
+    }));
+    const turn = core.processTurn({ messages, state: createInitialState(), config, tokenCount: 2000 });
+    session.state = turn.state;
+
+    // Create 6 blocks matching "ledger" where older blocks (b1..b5) have higher TF,
+    // and the newest block (b6) contains a camelCase CacheLedger / failing note that would be pushed to rank 6.
+    session.state.blocks = [
+        {
+            blockId: "b1", runId: "r1", tier: 1, active: true, topic: "Old 1",
+            summary: "ledger ledger ledger old entry 1",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 100, survivedCount: 0, generation: "young",
+        },
+        {
+            blockId: "b2", runId: "r1", tier: 1, active: true, topic: "Old 2",
+            summary: "ledger ledger ledger old entry 2",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 200, survivedCount: 0, generation: "young",
+        },
+        {
+            blockId: "b3", runId: "r1", tier: 1, active: true, topic: "Old 3",
+            summary: "ledger ledger ledger old entry 3",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 300, survivedCount: 0, generation: "young",
+        },
+        {
+            blockId: "b4", runId: "r1", tier: 1, active: true, topic: "Old 4",
+            summary: "ledger ledger ledger old entry 4",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 400, survivedCount: 0, generation: "young",
+        },
+        {
+            blockId: "b5", runId: "r1", tier: 1, active: true, topic: "Old 5",
+            summary: "ledger ledger old entry 5",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 500, survivedCount: 0, generation: "young",
+        },
+        {
+            blockId: "b6", runId: "r1", tier: 1, active: true, topic: "Newest Cache Update",
+            summary: "Refactored cache ledger eviction after tests failed in retry path.",
+            directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+            compressedTokens: 100, createdAt: 900, survivedCount: 0, generation: "young",
+        },
+    ];
+
+    const ctx: LoopCtx = { core, config, messages: [], session, log: () => {} };
+
+    // 1. CamelCase query recalls "cache ledger" and highlights subword 【cache】
+    const camelRes = executeSearchContextTarget({ query: "CacheLedger" }, core, session.id, session.state, ctx);
+    assert.match(camelRes.text, /^Found 1 block\(s\) for "CacheLedger":/);
+    assert.ok(camelRes.text.includes("b6"));
+    assert.ok(camelRes.text.includes("【cache】"), camelRes.text);
+
+    // 2. Stemmed query "failing" recalls "failed"
+    const stemRes = executeSearchContextTarget({ query: "failing" }, core, session.id, session.state, ctx);
+    assert.match(stemRes.text, /^Found 1 block\(s\) for "failing":/);
+    assert.ok(stemRes.text.includes("b6"));
+
+    // 3. applyLatestUpdateAnchor promotes strictly newer b6 into top-5 when older b1..b5 outscore it
+    const anchoredRes = executeSearchContextTarget({ query: "ledger", limit: 5 }, core, session.id, session.state, ctx);
+    assert.match(anchoredRes.text, /^Found 5 block\(s\) for "ledger":/);
+    assert.ok(anchoredRes.text.includes("b1"), "top rank 0 stays preserved");
+    assert.ok(anchoredRes.text.includes("b6"), "latest update block b6 promoted into top-5");
+
+    // 4. executeProxyTool same-turn dedup + foldEpoch invalidation + safe visibility marker
+    const seen = new Set<string>();
+    const first = executeProxyTool("search_context", { query: "FAILED" }, ctx, "c1", undefined, seen);
+    assert.equal(first.outcome, "success");
+    const dup = executeProxyTool("search_context", { query: "  failed  " }, ctx, "c2", undefined, seen);
+    assert.equal(dup.outcome, "success");
+    assert.ok(dup.text.startsWith("[search_context skipped:"));
+    const dupMarker = buildVisibilityMarker("search_context", dup.text);
+    assert.ok(dupMarker.includes("🔍") && !dupMarker.includes("❌"), `skip marker must not show ❌: ${dupMarker}`);
+
+    // Different limit is NOT skipped
+    const diffLimit = executeProxyTool("search_context", { query: "FAILED", limit: 3 }, ctx, "c3", undefined, seen);
+    assert.ok(!diffLimit.text.startsWith("[search_context skipped:"));
+
+    // Incrementing foldEpoch invalidates same-turn dedup cache
+    session.transient = { foldEpoch: 1 };
+    const postFold = executeProxyTool("search_context", { query: "FAILED" }, ctx, "c4", undefined, seen);
+    assert.ok(!postFold.text.startsWith("[search_context skipped:"));
 });

@@ -522,6 +522,21 @@ export async function executeProxyToolAsync(
     return executeProxyTool(toolName, args, ctx, callId, rawArguments, turnDeliveredRetrieveKeys);
 }
 
+function searchContextCallKey(args: Record<string, unknown>, foldEpoch: number): string {
+    const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+    if (!rawQuery) return "";
+    const normQuery = rawQuery.toLowerCase().replace(/\s+/g, " ");
+    const rawLimit =
+        typeof args.limit === "number"
+            ? args.limit
+            : typeof args.limit === "string" && /^\d+$/.test(args.limit.trim())
+                ? Number(args.limit.trim())
+                : NaN;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 5;
+    const convId = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    return `search_context|${foldEpoch}|${convId}|${limit}|${normQuery}`;
+}
+
 export function executeProxyTool(
     toolName: string,
     args: Record<string, unknown>,
@@ -541,7 +556,18 @@ export function executeProxyTool(
         return resolveDecompress(args, ctx);
     }
     if (toolName === "search_context") {
-        return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
+        const foldEpoch = ctx.session.transient?.foldEpoch ?? 0;
+        const callKey = searchContextCallKey(args, foldEpoch);
+        if (callKey && turnDeliveredRetrieveKeys?.has(callKey)) {
+            return toolOk(
+                "[search_context skipped: identical search parameters were already returned earlier in this same turn — use the preceding search result above instead of repeating it.]",
+            );
+        }
+        const res = executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
+        if (res.outcome !== "failure" && callKey) {
+            turnDeliveredRetrieveKeys?.add(callKey);
+        }
+        return res;
     }
     if (toolName === "acp_status") {
         return handleAcpStatus(args, ctx);

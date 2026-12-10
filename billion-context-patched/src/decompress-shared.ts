@@ -784,12 +784,61 @@ function poolTermFrequency(pool: CompressionBlock[], terms: string[]): Map<strin
 }
 
 const HIGHLIGHT_CJK_RUN_RE = /[\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{2ffff}]+/gu;
-const HIGHLIGHT_LATIN_COMPOUND_RE = /[a-z0-9]+(?:[._-][a-z0-9]+)+/g;
+const HIGHLIGHT_LATIN_TOKEN_RE = /[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g;
+
+function splitHighlightCamelAndDigits(raw: string): string[] {
+    const out: string[] = [];
+    for (const seg of raw.split(/[._-]+/)) {
+        if (!seg) continue;
+        const expanded = seg
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+            .replace(/([A-Za-z])(\d)/g, "$1 $2")
+            .replace(/(\d)([A-Za-z])/g, "$1 $2");
+        for (const piece of expanded.split(/\s+/)) {
+            const lower = piece.toLowerCase();
+            if (lower.length >= 2) out.push(lower);
+        }
+    }
+    return out;
+}
+
+function lightHighlightStem(word: string): string {
+    if (!/^[a-z]{5,}$/.test(word)) return word;
+    const undouble = (s: string) => s.replace(/(bb|dd|gg|mm|nn|pp|rr|tt)$/, (m) => m[0]!);
+    if (word.length >= 6 && word.endsWith("ing")) {
+        const c = undouble(word.slice(0, -3));
+        if (c.length >= 4) return c;
+    }
+    if (word.endsWith("ied") || word.endsWith("ies")) {
+        const c = word.slice(0, -3) + "y";
+        if (c.length >= 4) return c;
+    }
+    if (word.endsWith("ed")) {
+        const c = undouble(word.slice(0, -2));
+        if (c.length >= 4) return c;
+    }
+    if (/(?:shes|ches|xes|zes|sses)$/.test(word)) {
+        const c = word.slice(0, -2);
+        if (c.length >= 4) return c;
+    }
+    if (word.endsWith("s") && !/(?:ss|us|is)$/.test(word)) {
+        const c = word.slice(0, -1);
+        if (c.length >= 4) return c;
+    }
+    return word;
+}
 
 function highlightTermsForQuery(query: string, baseTerms: readonly string[], usedBm25: boolean): string[] {
     if (!usedBm25) return [...baseTerms];
     const seen = new Set(baseTerms);
     const out = [...baseTerms];
+    const pushUnique = (term: string) => {
+        if (term && !seen.has(term)) {
+            seen.add(term);
+            out.push(term);
+        }
+    };
     const lower = query.toLowerCase();
     HIGHLIGHT_CJK_RUN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -797,24 +846,78 @@ function highlightTermsForQuery(query: string, baseTerms: readonly string[], use
         const chars = Array.from(m[0]);
         if (chars.length >= 3) {
             for (let i = 0; i < chars.length - 1; i++) {
-                const bg = chars[i]! + chars[i + 1]!;
-                if (!seen.has(bg)) {
-                    seen.add(bg);
-                    out.push(bg);
-                }
+                pushUnique(chars[i]! + chars[i + 1]!);
             }
         }
     }
-    HIGHLIGHT_LATIN_COMPOUND_RE.lastIndex = 0;
-    while ((m = HIGHLIGHT_LATIN_COMPOUND_RE.exec(lower)) !== null) {
-        for (const part of m[0].split(/[._-]+/)) {
-            if (part.length >= 2 && !seen.has(part)) {
-                seen.add(part);
-                out.push(part);
+    HIGHLIGHT_LATIN_TOKEN_RE.lastIndex = 0;
+    while ((m = HIGHLIGHT_LATIN_TOKEN_RE.exec(query)) !== null) {
+        const fullLower = m[0].toLowerCase();
+        const fullStem = lightHighlightStem(fullLower);
+        if (fullStem !== fullLower) pushUnique(fullStem);
+        const parts = splitHighlightCamelAndDigits(m[0]);
+        if (parts.length >= 2) {
+            for (const part of parts) {
+                pushUnique(part);
+                const stem = lightHighlightStem(part);
+                if (stem !== part) pushUnique(stem);
             }
         }
     }
     return out;
+}
+
+function applyLatestUpdateAnchor(
+    ranked: CompressionBlock[],
+    limit: number,
+    scoreByBlockId: ReadonlyMap<string, number>,
+    terms: readonly string[],
+): CompressionBlock[] {
+    if (ranked.length <= limit || limit < 2) return ranked.slice(0, limit);
+    const top = ranked.slice(0, limit);
+    const rest = ranked.slice(limit);
+    let maxTopCreatedAt = 0;
+    for (const b of top) {
+        if (b.createdAt > maxTopCreatedAt) maxTopCreatedAt = b.createdAt;
+    }
+    if (maxTopCreatedAt <= 0) return top;
+
+    const cutoffScore = scoreByBlockId.get(top[top.length - 1]!.blockId) ?? 0;
+    const minScore = cutoffScore * 0.5;
+    let bestNew: CompressionBlock | null = null;
+    let bestNewScore = 0;
+    for (const b of rest) {
+        if (b.createdAt <= maxTopCreatedAt) continue;
+        const s = scoreByBlockId.get(b.blockId) ?? 0;
+        if (s <= 0 || s < minScore) continue;
+        if (
+            !bestNew ||
+            s > bestNewScore ||
+            (s === bestNewScore && b.createdAt > bestNew.createdAt)
+        ) {
+            bestNew = b;
+            bestNewScore = s;
+        }
+    }
+    if (!bestNew) return top;
+
+    const exactPhrase = terms.length >= 2 ? terms.join(" ") : "";
+    const hasExactPhrase = (b: CompressionBlock): boolean =>
+        exactPhrase.length > 0 &&
+        `${b.topic ?? ""}\n${b.summary}`.toLowerCase().includes(exactPhrase);
+    const bestHasExact = hasExactPhrase(bestNew);
+
+    let victimIdx = -1;
+    for (let i = top.length - 1; i >= 1; i--) {
+        if (exactPhrase && !bestHasExact && hasExactPhrase(top[i]!)) {
+            continue;
+        }
+        victimIdx = i;
+        break;
+    }
+    if (victimIdx === -1) return top;
+    top[victimIdx] = bestNew;
+    return top;
 }
 
 // Search uses the whole-string lowercase form (including contextual final
@@ -989,15 +1092,15 @@ export function executeSearchContext(
     const blockById = new Map(state.blocks.map((b) => [b.blockId, b]));
     const allBlockDocs = blockDocs(state);
     let blockUsedBm25 = false;
-    let pool = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "substring", minScore: 1e-9 })
+    let blockResults = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "substring", minScore: 1e-9 });
+    if (blockResults.length === 0 && state.blocks.length > 0) {
+        blockResults = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "bm25-cjk", minScore: 1e-9 });
+        blockUsedBm25 = blockResults.length > 0;
+    }
+    const scoreByBlockId = new Map(blockResults.map((r) => [r.ref, r.score]));
+    const pool = blockResults
         .map((r) => blockById.get(r.ref))
         .filter((b): b is CompressionBlock => b !== undefined);
-    if (pool.length === 0 && state.blocks.length > 0) {
-        pool = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "bm25-cjk", minScore: 1e-9 })
-            .map((r) => blockById.get(r.ref))
-            .filter((b): b is CompressionBlock => b !== undefined);
-        blockUsedBm25 = pool.length > 0;
-    }
     const blockHighlightTerms = highlightTermsForQuery(query, terms, blockUsedBm25);
     const freq = poolTermFrequency(pool, blockHighlightTerms);
     let ranked = pool;
@@ -1012,7 +1115,9 @@ export function executeSearchContext(
             plan.log(`[acp-search-plan] "${query}": ${withScores.filter((s) => s.score > 0).length}/${pool.length} candidates plan-relevant → ${scored.slice(0, limit).map((s) => `${s.block.blockId}:${s.score}`).join(", ")}`);
         }
     }
-    const blocks = ranked.slice(0, limit);
+    const blocks = ranked.length > limit && limit >= 2 && !scored
+        ? applyLatestUpdateAnchor(ranked, limit, scoreByBlockId, terms)
+        : ranked.slice(0, limit);
     // #4154: second corpus — the verbatim pre-fold text of every block the
     // host still holds. Capped at `limit` extra lines; blocks already ranked
     // via their summary are not repeated. Exceptions degrade to nothing:

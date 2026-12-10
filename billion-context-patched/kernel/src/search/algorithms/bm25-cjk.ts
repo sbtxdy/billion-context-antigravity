@@ -4,17 +4,94 @@ const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 
 const CJK_RUN_RE = /[\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{2ffff}]+/gu;
-const LATIN_TOKEN_RE = /[a-z0-9]+(?:[._-][a-z0-9]+)*/g;
+const LATIN_TOKEN_RE = /[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g;
+
+const STOPWORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of",
+  "with", "by", "from", "as", "is", "are", "was", "were", "be", "been",
+  "being", "have", "has", "had", "do", "does", "did", "will", "would",
+  "should", "could", "can", "may", "might", "not", "no", "this", "that",
+  "these", "those", "it", "its", "we", "you", "they", "he", "she", "i", "my",
+  "our", "your", "their", "if", "then", "else", "when", "where", "how",
+  "what", "which", "who", "why", "about", "into", "over", "after", "before",
+  "between", "under", "above", "just", "also", "so", "than", "too", "very",
+  "的", "了", "和", "是", "在", "有", "就", "不", "也", "都", "而", "及",
+  "与", "或", "把", "被", "让", "给", "从", "到", "对", "为", "以", "之",
+  "吗", "呢", "吧", "啊", "这", "那", "这个", "那个", "什么", "怎么",
+  "如何", "为什么", "可以", "需要", "已经", "还是", "但是", "因为", "所以",
+  "如果",
+]);
 
 type QueryGroup =
   | { kind: "exact"; term: string }
-  | { kind: "latin-compound"; full: string; parts: string[]; minHits: number }
+  | { kind: "latin-stem"; full: string; stem: string }
+  | {
+      kind: "latin-compound";
+      full: string;
+      parts: string[];
+      stems: Array<string | undefined>;
+      minHits: number;
+    }
   | { kind: "cjk-run"; full: string; bigrams: string[]; minHits: number }
   | { kind: "composite"; full: string; items: QueryGroup[]; minHits: number };
 
 interface WeightedTerm {
   term: string;
   weight: number;
+}
+
+function splitCamelAndDigits(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const seg of raw.split(/[._-]+/)) {
+    if (!seg) continue;
+    const expanded = seg
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .replace(/([A-Za-z])(\d)/g, "$1 $2")
+      .replace(/(\d)([A-Za-z])/g, "$1 $2");
+    for (const piece of expanded.split(/\s+/)) {
+      const lower = piece.toLowerCase();
+      if (lower.length >= 2 && !seen.has(lower)) {
+        seen.add(lower);
+        out.push(lower);
+      }
+    }
+  }
+  return out;
+}
+
+function undoubleTrailingConsonant(s: string): string {
+  return s.replace(/(bb|dd|gg|mm|nn|pp|rr|tt)$/, (m) => m[0]!);
+}
+
+function lightEnglishStem(word: string): string {
+  if (!/^[a-z]{5,}$/.test(word)) return word;
+  if (word.length >= 6 && word.endsWith("ing")) {
+    const cand = undoubleTrailingConsonant(word.slice(0, -3));
+    if (cand.length >= 4) return cand;
+  }
+  if (word.endsWith("ied")) {
+    const cand = word.slice(0, -3) + "y";
+    if (cand.length >= 4) return cand;
+  }
+  if (word.endsWith("ies")) {
+    const cand = word.slice(0, -3) + "y";
+    if (cand.length >= 4) return cand;
+  }
+  if (word.endsWith("ed")) {
+    const cand = undoubleTrailingConsonant(word.slice(0, -2));
+    if (cand.length >= 4) return cand;
+  }
+  if (/(?:shes|ches|xes|zes|sses)$/.test(word)) {
+    const cand = word.slice(0, -2);
+    if (cand.length >= 4) return cand;
+  }
+  if (word.endsWith("s") && !/(?:ss|us|is)$/.test(word)) {
+    const cand = word.slice(0, -1);
+    if (cand.length >= 4) return cand;
+  }
+  return word;
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -93,19 +170,37 @@ function buildCjkPiece(
 }
 
 function buildLatinPiece(
-  full: string,
+  rawLatin: string,
   addTerm: (term: string, weight: number) => void,
 ): QueryGroup {
-  const parts = Array.from(
-    new Set(full.split(/[._-]+/).filter((p) => p.length >= 2)),
-  );
+  const full = rawLatin.toLowerCase();
+  const splitParts = splitCamelAndDigits(rawLatin);
+  const nonStopParts = splitParts.filter((p) => !STOPWORDS.has(p));
+  const parts = nonStopParts.length > 0 ? nonStopParts : splitParts;
+
   if (parts.length >= 2) {
     const minHits = Math.ceil(parts.length * 0.6);
     addTerm(full, 1.5);
-    for (const p of parts) addTerm(p, 0.7);
-    return { kind: "latin-compound", full, parts, minHits };
+    const stems: Array<string | undefined> = [];
+    for (const p of parts) {
+      addTerm(p, 0.7);
+      const stem = lightEnglishStem(p);
+      if (stem !== p) {
+        addTerm(stem, 0.5);
+        stems.push(stem);
+      } else {
+        stems.push(undefined);
+      }
+    }
+    return { kind: "latin-compound", full, parts, stems, minHits };
   }
+
   addTerm(full, 1.0);
+  const stem = lightEnglishStem(full);
+  if (stem !== full) {
+    addTerm(stem, 0.6);
+    return { kind: "latin-stem", full, stem };
+  }
   return { kind: "exact", term: full };
 }
 
@@ -113,11 +208,12 @@ function parseQuery(query: string): {
   groups: QueryGroup[];
   terms: WeightedTerm[];
 } {
-  const rawTokens = query
-    .toLowerCase()
+  const allTokens = query
     .trim()
     .split(/\s+/)
     .filter((t) => t.length > 0);
+  const filteredTokens = allTokens.filter((t) => !STOPWORDS.has(t.toLowerCase()));
+  const rawTokens = filteredTokens.length > 0 ? filteredTokens : allTokens;
 
   const groups: QueryGroup[] = [];
   const weightByTerm = new Map<string, number>();
@@ -129,6 +225,7 @@ function parseQuery(query: string): {
   };
 
   for (const raw of rawTokens) {
+    const rawLower = raw.toLowerCase();
     const pieces: Array<{
       kind: "cjk" | "latin";
       text: string;
@@ -161,8 +258,8 @@ function parseQuery(query: string): {
     pieces.sort((a, b) => a.start - b.start);
 
     if (pieces.length === 0) {
-      groups.push({ kind: "exact", term: raw });
-      addTerm(raw, 1.0);
+      groups.push({ kind: "exact", term: rawLower });
+      addTerm(rawLower, 1.0);
       continue;
     }
 
@@ -176,8 +273,8 @@ function parseQuery(query: string): {
     }
     if (cursor < raw.length) remainder += raw.slice(cursor);
     if (/[\p{L}\p{N}]/u.test(remainder)) {
-      groups.push({ kind: "exact", term: raw });
-      addTerm(raw, 1.0);
+      groups.push({ kind: "exact", term: rawLower });
+      addTerm(rawLower, 1.0);
       continue;
     }
 
@@ -198,15 +295,15 @@ function parseQuery(query: string): {
       (p) => !(p.kind === "latin" && p.text.length < 2),
     );
     if (kept.length === 0) {
-      groups.push({ kind: "exact", term: raw });
-      addTerm(raw, 1.0);
+      groups.push({ kind: "exact", term: rawLower });
+      addTerm(rawLower, 1.0);
       continue;
     }
     if (kept.length === 1) {
       const single = kept[0]!;
       if (single.kind === "cjk" && Array.from(single.text).length < 2) {
-        groups.push({ kind: "exact", term: raw });
-        addTerm(raw, 1.0);
+        groups.push({ kind: "exact", term: rawLower });
+        addTerm(rawLower, 1.0);
       } else {
         groups.push(
           single.kind === "cjk"
@@ -222,10 +319,10 @@ function parseQuery(query: string): {
         ? buildCjkPiece(p.text, addTerm)
         : buildLatinPiece(p.text, addTerm),
     );
-    addTerm(raw, 1.5);
+    addTerm(rawLower, 1.5);
     groups.push({
       kind: "composite",
-      full: raw,
+      full: rawLower,
       items,
       minHits: Math.ceil(items.length * 0.6),
     });
@@ -242,6 +339,9 @@ function docMatchesGroup(docLower: string, group: QueryGroup): boolean {
   if (group.kind === "exact") {
     return docLower.includes(group.term);
   }
+  if (group.kind === "latin-stem") {
+    return docLower.includes(group.full) || docLower.includes(group.stem);
+  }
   if (docLower.includes(group.full)) {
     return true;
   }
@@ -255,8 +355,12 @@ function docMatchesGroup(docLower: string, group: QueryGroup): boolean {
   }
   if (group.kind === "latin-compound") {
     let hits = 0;
-    for (const part of group.parts) {
-      if (docLower.includes(part)) hits++;
+    for (let i = 0; i < group.parts.length; i++) {
+      const part = group.parts[i]!;
+      const stem = group.stems[i];
+      if (docLower.includes(part) || (stem !== undefined && docLower.includes(stem))) {
+        hits++;
+      }
       if (hits >= group.minHits) return true;
     }
     return false;

@@ -1986,3 +1986,132 @@ test("prepareGoogle: 1-msg deactivation turn followed by 11-msg unannounced rewr
     );
     assert.equal(session.state.blocks.length, 0, "re-appearance of previously covered hash must not resurrect archived block");
 });
+
+test("compress-audit false_resolution_risk flags premature passing/fixed claims, honors verifying tools, and excludes agent dirs", () => {
+    const knownRefs = new Set(["m00001", "m00002", "m00003"]);
+    const errMsg: CoreMessage = {
+        id: "t-err",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "bash",
+        text: "FAIL tests/auth.test.ts\nAssertionError: expected 200 to equal 401\nCommand exited with code 1\n" + "pad ".repeat(150),
+    };
+    const editMsg: CoreMessage = {
+        id: "t-edit",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "edit_file",
+        text: "Edited src/auth.ts and src/session.ts cleanly.",
+    };
+    const passMsg: CoreMessage = {
+        id: "t-pass",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "bash",
+        text: "PASS tests/auth.test.ts\n0 failed, 12 passed\nExit code: 0",
+    };
+
+    // 1. Trailing failure followed only by non-verifying edit_file + passing claim -> warn:false_resolution_risk
+    const falsePass = auditCompressedBlock(
+        "b-fr1",
+        "已修复 src/auth.ts 和 src/session.ts 的问题，测试全部通过 (m00001).",
+        [errMsg, editMsg],
+        { config: { enabled: true, mode: "strict", minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(falsePass.passed, true, "false_resolution_risk must be warn-only even in strict mode");
+    assert.ok(falsePass.findings.some((f) => f.code === "false_resolution_risk" && f.severity === "warn"));
+
+    // 2. Trailing failure + bare fixed claim without mentioning failure or unresolved -> warn:false_resolution_risk
+    const bareFixed = auditCompressedBlock(
+        "b-fr2",
+        "Fixed src/auth.ts and src/session.ts cleanly.",
+        [errMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.ok(bareFixed.findings.some((f) => f.code === "false_resolution_risk"));
+
+    // 3. Explicit unresolved qualifier stays clean
+    const honestUnresolved = auditCompressedBlock(
+        "b-fr3",
+        "Edited src/auth.ts and src/session.ts after FAIL (exit code 1); fix remains unresolved / 待重跑验证。",
+        [errMsg, editMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(honestUnresolved.findings.some((f) => f.code === "false_resolution_risk"), false);
+
+    // 4. Subsequent passing bash run clears trailing error
+    const verifiedPass = auditCompressedBlock(
+        "b-fr4",
+        "Fixed src/auth.ts and src/session.ts; all tests pass now.",
+        [errMsg, editMsg, passMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(verifiedPass.findings.some((f) => f.code === "false_resolution_risk"), false);
+
+    // 5. Agent skill/config paths (.agents/, .codex/, .claude/) are excluded from missing_paths
+    const agentPathMsgs: CoreMessage[] = [
+        {
+            id: "ag-1",
+            role: "user",
+            contentType: "text",
+            text: [
+                "Read C:\\Users\\demo\\.agents\\skills\\helper\\scripts\\check.py",
+                "Read C:\\Users\\demo\\.codex\\skills\\qa\\guide.md",
+                "Read C:\\Users\\demo\\.claude\\rules\\style.md",
+                "Updated src/server/proxy.ts and src/cache/ledger.ts.",
+            ].join("\n"),
+        },
+    ];
+    const agentAudit = auditCompressedBlock(
+        "b-ag",
+        "Updated src/server/proxy.ts and src/cache/ledger.ts.",
+        agentPathMsgs,
+        { config: { enabled: true, minSourceTokens: 100 }, sourceTokens: 2000 },
+    );
+    assert.equal(agentAudit.findings.length, 0, `agent paths should not trigger missing_paths: ${JSON.stringify(agentAudit.findings)}`);
+});
+
+test("groundRelativeDates skips historical header dates, uses linear fence/backtick mask, and handles extended vocabulary safely", () => {
+    // 1. Historical leading header (>= 2 days off referenceDate) skips grounding
+    const oldLog = "Date: 2023-03-22\nYesterday the cluster restarted and today alerts fired.";
+    const oldBracket = "[2025-11-01] Log snapshot\n昨天服务异常，今天继续排查。";
+    assert.equal(groundRelativeDates(oldLog, "2026-12-10").changed, false);
+    assert.equal(groundRelativeDates(oldBracket, "2026-12-10").changed, false);
+
+    // Multi-day header ending on referenceDate still grounds
+    const currentRange = "Occurred: 2026-11-01 – 2026-12-10\n昨天完成了验证。";
+    const currentRes = groundRelativeDates(currentRange, "2026-12-10");
+    assert.equal(currentRes.changed, true);
+    assert.ok(currentRes.text.includes("昨天 (2026-12-09)"));
+
+    // 2. Linear fence & multi-backtick protection (including ~~~ and unclosed ``` fences)
+    const fenced = [
+        "昨晚复现了一次，大后天上线，3天后复查，in 3 days follow up。",
+        "上周三和 next Monday 需要对齐。",
+        "Keep ``yesterday`` and `` `today` `` untouched.",
+        "~~~md",
+        "yesterday in tilde fence",
+        "~~~",
+        "```ts",
+        "const x = 'tomorrow in unclosed fence';",
+    ].join("\n");
+    const grounded = groundRelativeDates(fenced, "2026-12-10"); // Thursday
+    assert.equal(grounded.changed, true);
+    assert.ok(grounded.text.includes("昨晚 (2026-12-09)"));
+    assert.ok(grounded.text.includes("大后天 (2026-12-13)"));
+    assert.ok(grounded.text.includes("3天后 (2026-12-13)"));
+    assert.ok(grounded.text.includes("in 3 days (2026-12-13)"));
+    assert.ok(grounded.text.includes("上周三 (2026-12-02)"));
+    assert.ok(grounded.text.includes("next Monday (2026-12-14)"));
+    assert.ok(grounded.text.includes("``yesterday``"));
+    assert.ok(grounded.text.includes("`` `today` ``"));
+    assert.ok(grounded.text.includes("yesterday in tilde fence"));
+    assert.ok(grounded.text.includes("tomorrow in unclosed fence"));
+    assert.equal(groundRelativeDates(grounded.text, "2026-12-10").changed, false, "must be idempotent");
+
+    // 3. Compound false-positive guards remain intact
+    for (const phrase of ["赶上周五发布", "查看上周日志", "本周日常巡检", "下周日程表", "上周天气不错", "3天后续观察", "第3天后", "within 3 days"]) {
+        const res = groundRelativeDates(phrase, "2026-12-10");
+        assert.equal(res.changed, false, `guard phrase "${phrase}" must not be modified, got: ${res.text}`);
+    }
+});

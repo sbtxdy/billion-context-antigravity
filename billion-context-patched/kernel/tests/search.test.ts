@@ -491,3 +491,65 @@ test("bm25-cjk: punctuation and Windows paths do not match unrelated docs via si
   assert.equal(pathHits.length, 1);
   assert.equal(pathHits[0].ref, "b-path");
 });
+
+test("bm25-cjk: splits camelCase/PascalCase/digit identifiers, stems conservatively, and filters stopwords", () => {
+  const docs = blockDocs(
+    stateWithBlocks(
+      makeBlock({
+        blockId: "b-cache",
+        summary: "Updated cache ledger and http 2 client retry; previous build failed.",
+      }),
+      makeBlock({
+        blockId: "b-compress",
+        summary: "Added compress pipeline metrics and rollbacks.",
+      }),
+      makeBlock({
+        blockId: "b-state",
+        summary: "Initial status code and user story snapshot only.",
+      }),
+      makeBlock({
+        blockId: "b-stop",
+        summary: "the quick check in this file的测试记录",
+      }),
+    ),
+  );
+
+  // CamelCase / PascalCase / digit splitting before lowercasing
+  const camelHits = searchBlocks(docs, "CacheLedger", { algorithm: "bm25-cjk" });
+  assert.equal(camelHits.length, 1);
+  assert.equal(camelHits[0]!.ref, "b-cache");
+
+  const digitCamelHits = searchBlocks(docs, "http2Client", { algorithm: "bm25-cjk" });
+  assert.equal(digitCamelHits.length, 1);
+  assert.equal(digitCamelHits[0]!.ref, "b-cache");
+
+  // Conservative English stemming (failing <-> failed, retry <-> retries, compressed <-> compress)
+  const stemFail = searchBlocks(docs, "failing", { algorithm: "bm25-cjk" });
+  assert.equal(stemFail.length, 1);
+  assert.equal(stemFail[0]!.ref, "b-cache");
+
+  const stemRetry = searchBlocks(docs, "retries", { algorithm: "bm25-cjk" });
+  assert.equal(stemRetry.length, 1);
+  assert.equal(stemRetry[0]!.ref, "b-cache");
+
+  const stemRetried = searchBlocks(docs, "retried", { algorithm: "bm25-cjk" });
+  assert.equal(stemRetried.length, 1);
+  assert.equal(stemRetried[0]!.ref, "b-cache");
+
+  const stemCompress = searchBlocks(docs, "compressed", { algorithm: "bm25-cjk" });
+  assert.equal(stemCompress.length, 1);
+  assert.equal(stemCompress[0]!.ref, "b-compress");
+
+  // Must NOT strip bare trailing 'e' (state !-> stat vs status, store !-> stor vs story)
+  assert.equal(searchBlocks(docs, "state", { algorithm: "bm25-cjk" }).length, 0);
+  assert.equal(searchBlocks(docs, "store", { algorithm: "bm25-cjk" }).length, 0);
+
+  // Stopword gate fix: query with stopwords + rare word must NOT pass unrelated stopword-only docs
+  const stopMixed = searchBlocks(docs, "the ledger in 的", { algorithm: "bm25-cjk" });
+  assert.equal(stopMixed.length, 1);
+  assert.equal(stopMixed[0]!.ref, "b-cache");
+
+  // All-stopword query degrades gracefully instead of returning nothing when stopword exists
+  const allStop = searchBlocks(docs, "the in", { algorithm: "bm25-cjk" });
+  assert.ok(allStop.some((h) => h.ref === "b-stop"));
+});
