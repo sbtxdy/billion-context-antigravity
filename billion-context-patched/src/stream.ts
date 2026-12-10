@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type AbsorbViewMode, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
-import { excludeDeadRefRanges, liveCompressionRanges } from "./acp-status.js";
+import { excludeDeadRefRanges, liveCompressionRanges } from "./live-ranges.js";
 import { getCacheLedger, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { bumpFoldEpoch, type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf } from "./session.js";
 import { withoutOutboundSynthetics } from "./turn-separator.js";

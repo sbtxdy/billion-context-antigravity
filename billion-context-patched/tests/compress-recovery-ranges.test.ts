@@ -7,7 +7,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { getSession } from "../src/session.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
-import { liveCompressionRanges } from "../src/acp-status.ts";
+import { liveCompressionRanges } from "../src/live-ranges.ts";
 
 function spanContains(start: string, end: string, n: number): boolean {
     const a = Number(start.replace(/\D/g, ""));

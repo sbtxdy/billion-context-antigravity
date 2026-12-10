@@ -47,12 +47,6 @@ export const BASELINE_RUNTIME_CYCLES = [
         "src/server/prepare-google.ts",
         "src/server/relay.ts",
     ],
-    [
-        "src/acp-status.ts",
-        "src/preflight.ts",
-        "src/server/budget.ts",
-        "src/stream.ts",
-    ],
 ];
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);

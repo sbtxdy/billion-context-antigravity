@@ -14,7 +14,7 @@ import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig 
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { parseCompressSettings } from "../src/config.ts";
 import { mergeCompress } from "../src/compress-settings.js";
-import { liveCompressionRanges } from "../src/acp-status.js";
+import { liveCompressionRanges } from "../src/live-ranges.js";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { NUDGE_CREDIT_ROUNDS, storeUnpromptedGate } from "../src/unprompted-gate.ts";
 

@@ -32,7 +32,7 @@ import { mergeCompress, applyCompressSettings } from "../src/compress-settings.t
 import { loadOptions, parseCompressSettings } from "../src/config.ts";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.ts";
 import { _setInvariantJudgeForTest, judgeInboundOutbound, maybeJudgeContinuity, type JudgeVerdict } from "../src/invariant-judge.ts";
-import { liveCompressionRanges } from "../src/acp-status.ts";
+import { liveCompressionRanges } from "../src/live-ranges.ts";
 import { uncoveredAudit } from "../src/uncovered.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { startServer } from "../src/server.ts";

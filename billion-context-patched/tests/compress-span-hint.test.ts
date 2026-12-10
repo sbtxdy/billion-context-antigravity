@@ -8,7 +8,7 @@ import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap,
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, compressibleSpanHint, type RewriteCtx } from "../src/stream.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
-import { liveCompressionRanges } from "../src/acp-status.ts";
+import { liveCompressionRanges } from "../src/live-ranges.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };

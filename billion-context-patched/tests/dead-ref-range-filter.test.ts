@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { excludeDeadRefRanges } from "../src/acp-status.ts";
+import { excludeDeadRefRanges } from "../src/live-ranges.ts";
 
 test("#3192: excludeDeadRefRanges drops only spans that bracket a dead ref", () => {
     const ranges = [
