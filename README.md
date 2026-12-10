@@ -152,60 +152,25 @@ cd ..
 在 `billion-context-patched/` 目录下可执行类型检查与测试：
 
 ```powershell
-# TypeScript 类型检查
-npm run typecheck
+# 一键快速总门禁（typecheck + 3 项静态门禁 + kernel 单测 + 代理侧 PBT + Metrics v2 离线断言）
+npm run check:fast
 
-# 运行 kernel 单元测试（含 9 组内核 PBT）
-npm --prefix kernel test
+# 沙箱化实机代理端到端冒烟（独立临时目录与随机端口，不碰实机 8787 与真实库）
+npm run build
+npm run verify:e2e
 
-# 运行完整主包测试套件（内置单机互斥锁，避免并发运行）
+# 运行完整主包测试套件（内置单机互斥锁，约 20 分钟，避免并发运行）
 npm test
 
-# 静态门禁检查（未引用导出、测试导入图、仓库文档/编码/许可卫生）
+# 按模块单独运行与定向单测
+npm run typecheck
+npm --prefix kernel test
 npm run check:unused-exports
 npm run check:test-import-graph
 npm run check:repo-hygiene
-
-# 运行 Metrics v2 离线确定性评测（带断言门禁）
 npm run bench -- --assert
-
-# 运行代理侧零依赖属性测试（PBT）
 node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test tests/pbt-*.test.ts
-
-# 运行增强模块与 Antigravity / v1internal 核心补丁单测
-node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test `
-  tests/absorb.test.ts `
-  tests/routine-nudge-guard.test.ts `
-  tests/cache-friendly-nudge-and-hygiene.test.ts `
-  tests/fix-estimate-shutdown-audit.test.ts `
-  tests/runtime-polish-and-compact.test.ts `
-  tests/antigravity-polish.test.ts `
-  tests/lossless-cache-integrity.test.ts `
-  tests/batch-prune-antigravity-dedup.test.ts `
-  tests/batch-prune-idle-snip.test.ts `
-  tests/compress-audit-and-redact.test.ts `
-  tests/cross-fold-reread.test.ts `
-  tests/fold-reconcile-fast-resend.test.ts `
-  tests/google-degenerate-retry.test.ts `
-  tests/audit-round4-regressions.test.ts `
-  tests/audit-round5-regressions.test.ts `
-  tests/audit-round6-regressions.test.ts `
-  tests/audit-round6-runtime-fixes.test.ts `
-  tests/audit-dark-bugs-regressions.test.ts `
-  tests/audit-dark-bugs-round2.test.ts `
-  tests/audit-dark-bugs-round3.test.ts `
-  tests/audit-dark-bugs-round4.test.ts `
-  tests/sysprompt-nudge-defer-and-abort-rollback.test.ts `
-  tests/agy-dart-enhancements.test.ts `
-  tests/repo-hygiene.test.ts `
-  tests/issue6457-v1internal-checkpoint.test.ts `
-  tests/issue6842-google-signed-ordinary-text.test.ts `
-  tests/issue6963-v1internal-continuation.test.ts `
-  tests/issue6964-401-strip-retry.test.ts `
-  tests/issue3129-v1internal.test.ts `
-  tests/registry.test.ts `
-  tests/routing.test.ts `
-  tests/wire-contract.test.ts
+node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test tests/<测试文件>.test.ts
 ```
 
 ---
