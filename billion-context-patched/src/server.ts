@@ -2017,6 +2017,9 @@ export type Prepared = {
       * arm this round, or the arm was gated off before delivery was attempted
       * (suppression / breaker / gate off). */
      nudgeOutcome?: "injected" | "vetoed" | "skipped" | "gated";
+     /** True when this turn delivered the one-shot pre-snip compress yield nudge
+      *  (`gate=awaiting-compress` or cooldown bypass for pre-snip yield). */
+     snipYieldGranted?: boolean;
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;
      /** Handle for this turn's booked cache-ledger recovery nudge event so

@@ -2492,3 +2492,134 @@ if ($ec -ne 0) { exit $ec }
         });
     }
 });
+
+test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -RestartProxy waits for inFlight==0 unless -ForceRestart", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    let reloadMode: "ok" | "restartReq" | "bad" = "ok";
+    let reloadCalls = 0;
+    let statusCalls = 0;
+    let statusQueue: number[] = [];
+    let staticInFlight = 0;
+
+    const srv = await startMockLoopbackServer((req, res) => {
+        if (req.url === "/__bili/health") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, configRestartRequired: false }));
+            return;
+        }
+        if (req.url === "/__bili/status") {
+            statusCalls++;
+            const val = statusQueue.length > 0 ? statusQueue.shift()! : staticInFlight;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ inFlight: val }));
+            return;
+        }
+        if (req.url === "/__bili/config/reload" && req.method === "POST") {
+            reloadCalls++;
+            if (reloadMode === "bad") {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "invalid json" }));
+                return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                ok: true,
+                count: 1,
+                configRestartRequired: reloadMode === "restartReq",
+                lastConfigReloadedAt: Date.now(),
+            }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    try {
+        for (const exe of shells) {
+            await t.test(exe, async () => {
+                const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-launch-reload-gate-"));
+                const fakeEntryJs = path.join(tmpDir, "billion-context-patched", "dist", "index.js");
+                const fakeConfig = path.join(tmpDir, "bili-antigravity.json");
+                const sandboxLaunch = path.join(tmpDir, "launch-antigravity.ps1");
+                const sandboxStop = path.join(tmpDir, "stop-bili-proxy.ps1");
+                const tripwireFile = path.join(tmpDir, "stop-tripwire.txt");
+
+                try {
+                    mkdirSync(path.dirname(fakeEntryJs), { recursive: true });
+                    writeFileSync(fakeEntryJs, "// stub\n", "utf8");
+                    writeFileSync(fakeConfig, "{}\n", "utf8");
+                    copyFileSync(LAUNCH_PS1, sandboxLaunch);
+                    writeFileSync(
+                        sandboxStop,
+                        `[System.IO.File]::WriteAllText(${psQuote(tripwireFile)}, 'STOP_CALLED', [System.Text.UTF8Encoding]::new($false))\nexit 99\n`,
+                        "utf8",
+                    );
+
+                    // 1. -ProxyOnly -ReloadConfig (ok, configRestartRequired: false)
+                    reloadMode = "ok";
+                    reloadCalls = 0;
+                    const r1 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-ReloadConfig", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.equal(r1.status, 0, r1.stderr || r1.stdout);
+                    assert.equal(reloadCalls, 1);
+                    assert.equal(existsSync(tripwireFile), false, "zero-downtime reload must not invoke stop-bili-proxy.ps1");
+                    assert.match(r1.stdout, /零中断热重载完成/);
+
+                    // 2. -ProxyOnly -ReloadConfig (configRestartRequired: true)
+                    reloadMode = "restartReq";
+                    reloadCalls = 0;
+                    const r2 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-ReloadConfig", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.equal(r2.status, 0, r2.stderr || r2.stdout);
+                    assert.equal(reloadCalls, 1);
+                    assert.equal(existsSync(tripwireFile), false);
+                    assert.match(r2.stdout, /configRestartRequired=true/);
+
+                    // 3. -ProxyOnly -ReloadConfig (400 error)
+                    reloadMode = "bad";
+                    reloadCalls = 0;
+                    const r3 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-ReloadConfig", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.notEqual(r3.status, 0);
+                    assert.equal(reloadCalls, 1);
+                    assert.equal(existsSync(tripwireFile), false);
+                    assert.match(r3.stdout + r3.stderr, /invalid json/);
+
+                    // 4. -ProxyOnly -RestartProxy -IdleWaitTimeoutSec 1 while inFlight=2 -> abort before stopping proxy
+                    statusCalls = 0;
+                    statusQueue = [];
+                    staticInFlight = 2;
+                    const r4 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-IdleWaitTimeoutSec", "1", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.notEqual(r4.status, 0);
+                    assert.equal(existsSync(tripwireFile), false, "timeout while inFlight>0 must cancel before invoking stop-bili-proxy.ps1");
+                    assert.match(r4.stdout + r4.stderr, /仍有 2 个在途请求/);
+
+                    // 5. -ProxyOnly -RestartProxy -IdleWaitTimeoutSec 5 while inFlight transitions 1 -> 1 -> 0
+                    statusCalls = 0;
+                    statusQueue = [1, 1, 0];
+                    staticInFlight = 0;
+                    const r5 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-IdleWaitTimeoutSec", "5", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.notEqual(r5.status, 0, "tripwire exits before Start-BiliProxy so Stop-ProxyClean fails safely once mock stays healthy");
+                    assert.ok(statusCalls >= 3, `expected >=3 status polls during 1->1->0 transition, got ${statusCalls}`);
+                    assert.equal(existsSync(tripwireFile), true, "once inFlight reaches 0, restart must proceed to stop-bili-proxy.ps1");
+                    rmSync(tripwireFile, { force: true });
+
+                    // 6. -ProxyOnly -RestartProxy -ForceRestart -IdleWaitTimeoutSec 5 while inFlight=2 -> skips idle wait
+                    statusCalls = 0;
+                    statusQueue = [];
+                    staticInFlight = 2;
+                    const r6 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-ForceRestart", "-IdleWaitTimeoutSec", "5", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.notEqual(r6.status, 0);
+                    assert.equal(statusCalls, 0, "-ForceRestart must skip /__bili/status idle wait");
+                    assert.equal(existsSync(tripwireFile), true, "-ForceRestart must proceed straight to stop-bili-proxy.ps1");
+                } finally {
+                    rmSync(tmpDir, { recursive: true, force: true });
+                }
+            });
+        }
+    } finally {
+        await srv.close();
+    }
+});

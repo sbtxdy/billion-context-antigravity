@@ -2259,7 +2259,8 @@ export function recordCacheSample(
         deltaInput > 0 &&
         deltaInput < 2050 &&
         dec.missed > 0 &&
-        dec.ttlRepay > 0;
+        dec.ttlRepay > 0 &&
+        dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
     const RESTART_OR_KEY_WARM_DUST_MAX = 64;
     const restartExpiredByIdle =
         restarted &&
@@ -2268,7 +2269,7 @@ export function recordCacheSample(
     const warmNonDropResidual =
         isWarm &&
         (dec.ttlRepay <= RESTART_OR_KEY_WARM_DUST_MAX ||
-            (smallDeltaTailReprocess && dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS));
+            smallDeltaTailReprocess);
     const restartCausedDrop = restarted && !restartExpiredByIdle && !warmNonDropResidual;
     const keyCausedDrop = keySwitched && !warmNonDropResidual;
     // A fresh change on THIS line outranks any prior-line continuation; among fresh changes use the fixed
@@ -2380,8 +2381,7 @@ export function recordCacheSample(
     else if (cause === "restart") agg.restartDropMissed += dec.ttlRepay;
     const tailGranularityRebill =
         smallDeltaTailReprocess &&
-        cause === null &&
-        dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
+        cause === null;
     if (cause !== null) {
         agg.attributedMissed += dec.ttlRepay;
     } else if (tailGranularityRebill) {
@@ -3032,6 +3032,18 @@ interface InvalidationTokenBreakdown {
     restart: number;
     /** Gemini 4 2048-token implicit-cache tail block boundary re-bills. */
     tailGranularity: number;
+    /** Sanctioned local batch-prune commits (emergency-snip / idle-cold-cache / cadoc-profitable). */
+    batchPrune: number;
+    /** Non-fold ephemeral proxy loop rollback eviction. */
+    ephemeralLoop: number;
+    /** Last-resort lossy emergency truncation. */
+    emergencyTruncate: number;
+    /** Failed-compress record rotation cleanup (#3769). */
+    orphanSweep: number;
+    /** Client-trimmed or reverted history. */
+    rewind: number;
+    /** Host-side mid-history rewrite (#3023). */
+    client: number;
     /** Residual stable-prefix miss NOT charged to any named cause — the true
      *  upstream TTL/eviction/wire-rewrite remainder (kernel cannot name it). */
     remaining: number;
@@ -3191,6 +3203,16 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         if (l.rs !== 1 || l.unk === 1) continue;
         restartEvents.push({ seq: l.seq, at: l.at, from: null, to: "(restart)", input: l.input, cached: l.cached, hitPct: l.hitPct ?? 0, attributed: l.cause === "restart" || l.cause === undefined ? l.tr : 0 });
     }
+    const batchPruneMissed = a.batchPruneMissed ?? 0;
+    const ephemeralLoopMissed = a.ephemeralLoopMissed ?? 0;
+    const emergencyTruncateMissed = a.emergencyTruncateMissed ?? 0;
+    const localSeamAttributed =
+        batchPruneMissed +
+        ephemeralLoopMissed +
+        emergencyTruncateMissed +
+        a.orphanSweepMissed +
+        a.rewindMissed +
+        a.clientInsertMissed;
     const invalidation: InvalidationTokenBreakdown = {
         model: a.switchMissed,
         effort: a.effSwitchMissed,
@@ -3201,7 +3223,13 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         upstream: a.upstreamSwitchMissed,
         restart: a.restartDropMissed,
         tailGranularity: a.tailGranularityMissed ?? 0,
-        remaining: Math.max(0, a.tr - a.attributedMissed),
+        batchPrune: batchPruneMissed,
+        ephemeralLoop: ephemeralLoopMissed,
+        emergencyTruncate: emergencyTruncateMissed,
+        orphanSweep: a.orphanSweepMissed,
+        rewind: a.rewindMissed,
+        client: a.clientInsertMissed,
+        remaining: Math.max(0, a.tr - a.attributedMissed - localSeamAttributed),
     };
     // #2131: per-call body-stability proof + hit-rate context checks (size
     // stratification, gap split) — computed from the stored line flags.
@@ -3228,7 +3256,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
                 l.cause !== undefined ||
                 l.prov === "batch-prune" || l.prov === "emergency-truncate" ||
                 l.prov === "orphan-sweep" || l.prov === "rewind" || l.prov === "client" ||
-                l.prov === "ephemeral-loop"
+                l.prov === "ephemeral-loop" || l.prov === "ttl"
             ) {
                 midExplained += 1;
             }
@@ -3642,7 +3670,11 @@ function formatSeam(r: BiliCacheReport): string {
 
 function formatInvalidation(r: BiliCacheReport): string {
     const b = r.invalidation;
-    const named = b.model + b.effort + b.key + b.prompt + b.projection + b.wire + b.upstream + b.restart + b.tailGranularity;
+    const named =
+        b.model + b.effort + b.key + b.prompt + b.projection +
+        b.wire + b.upstream + b.restart + b.tailGranularity +
+        b.batchPrune + b.ephemeralLoop + b.emergencyTruncate +
+        b.orphanSweep + b.rewind + b.client;
     const total = named + b.remaining;
     const out: string[] = ["CACHE INVALIDATION"];
     out.push(`  stable-prefix re-bill by cause (mutually exclusive, sums to total): ${fmtTok(named)} tok charged · ${fmtTok(b.remaining)} tok unattributed (upstream TTL/eviction/wire rewrite)`);
@@ -3657,11 +3689,29 @@ function formatInvalidation(r: BiliCacheReport): string {
     if (b.tailGranularity > 0 || r.tailGranularity.count > 0) {
         out.push(`    tail granularity: ${fmtTok(b.tailGranularity)} (${r.tailGranularity.count}) — Gemini 4 2048-token implicit-cache tail block boundary (expected provider chunking, not an eviction)`);
     }
+    if (b.batchPrune > 0 || r.seam.batchPrune.count > 0) {
+        out.push(`    batch prune:     ${fmtTok(b.batchPrune)} (${r.seam.batchPrune.count}) — sanctioned local pruning (emergency-snip / idle-cold-cache / cadoc-profitable)`);
+    }
+    if (b.ephemeralLoop > 0 || r.seam.ephemeralLoop.count > 0) {
+        out.push(`    ephemeral loop:  ${fmtTok(b.ephemeralLoop)} (${r.seam.ephemeralLoop.count}) — non-fold proxy tool loop rollback`);
+    }
+    if (b.emergencyTruncate > 0 || r.seam.emergencyTruncate.count > 0) {
+        out.push(`    emergency trunc: ${fmtTok(b.emergencyTruncate)} (${r.seam.emergencyTruncate.count}) — last-resort lossy truncation`);
+    }
+    if (b.orphanSweep > 0 || r.seam.orphanSweep.count > 0) {
+        out.push(`    orphan sweep:    ${fmtTok(b.orphanSweep)} (${r.seam.orphanSweep.count}) — failed-compress record cleanup`);
+    }
+    if (b.rewind > 0 || r.seam.rewinds.count > 0) {
+        out.push(`    client rewind:   ${fmtTok(b.rewind)} (${r.seam.rewinds.count}) — client trimmed/reverted history`);
+    }
+    if (b.client > 0 || r.seam.client.count > 0) {
+        out.push(`    client rewrite:  ${fmtTok(b.client)} (${r.seam.client.count}) — host mid-history rewrite (#3023)`);
+    }
     // #1847: a dominant unattributed residual with NO observed cause is the misleading case — the README
     // triage order would steer users to "③ bili bug". Name it explicitly as expected provider-side behavior.
     if (b.remaining >= INVALIDATION_WARN_MIN_REMAINING_TOKENS && total > 0 && b.remaining / total >= 0.5) {
         const pct = Math.round((b.remaining / total) * 100);
-        const noCauseEver = r.modelSwitches.count === 0 && r.effSwitches.count === 0 && r.keySwitches.count === 0 && r.promptSwitches.count === 0 && r.projSwitches.count === 0 && r.wireSwitches.count === 0 && r.upstreamSwitches.count === 0 && r.restartDrops.count === 0 && r.tailGranularity.count === 0;
+        const noCauseEver = r.modelSwitches.count === 0 && r.effSwitches.count === 0 && r.keySwitches.count === 0 && r.promptSwitches.count === 0 && r.projSwitches.count === 0 && r.wireSwitches.count === 0 && r.upstreamSwitches.count === 0 && r.restartDrops.count === 0 && r.tailGranularity.count === 0 && r.seam.batchPrune.count === 0 && r.seam.ephemeralLoop.count === 0 && r.seam.emergencyTruncate.count === 0 && r.seam.orphanSweep.count === 0 && r.seam.rewinds.count === 0 && r.seam.client.count === 0;
         out.push(noCauseEver
             ? `  ⚠ ${pct}% of your stable-prefix re-bill has no observable cause (no model/wire/upstream switch or restart seen) — expected provider-side behavior (cache TTL expiry / eviction / relay rotation), NOT a bili bug; if reproducible see #1195 coverage-mismatch`
             : `  ⚠ ${pct}% of your stable-prefix re-bill is unnameable provider-side behavior (cache TTL expiry / eviction / relay rotation) beyond the causes listed above`);

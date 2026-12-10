@@ -394,7 +394,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
     assert.equal(merged.modelContextLimit, 512_000);
-    assert.deepEqual(merged.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
+    assert.deepEqual(merged.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
     assert.equal(merged.batchPrune?.idleColdMinutes, 0);
     assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
@@ -403,7 +403,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
 
     const kernelCfg = applyCompressSettings(defaultConfig(512_000), 512_000, merged);
-    assert.deepEqual(kernelCfg.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
+    assert.deepEqual(kernelCfg.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
     assert.equal(kernelCfg.ccr?.minToolTokens, 24_000);
     assert.equal(kernelCfg.ccr?.exemptErrors, true);
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
@@ -2842,4 +2842,257 @@ test("ttl-calibration stratifies high-gap cold bands so short-gap cold noise bur
     } finally {
         _resetTtlCalibrationForTest();
     }
+});
+
+test("batch-prune respects protectedLatestTools and protectedTools across idle-tool-fold and emergency-snip", async () => {
+    const min = 60_000;
+    const rawGoogleFrResult = (id: string, callId: string, toolName: string, text: string): BiliMessage => ({
+        id,
+        role: "tool",
+        contentType: "tool-result",
+        text,
+        rawGoogleParts: [{ functionResponse: { id: callId, name: toolName, response: { output: text } } }] as GooglePart[],
+    });
+
+    // 1. idle-tool-fold & emergency-snip protect latest exit_plan_mode, enter_plan_mode, and update_steps
+    //    (even when paired tool-calls are absent or toolName lives only in rawGoogleParts) while archiving older ones.
+    const msgs: BiliMessage[] = [
+        { id: "u0", role: "user", contentType: "text", text: "Start plan workflow" },
+        rawGoogleFrResult("old_exit", "c_exit_1", "exit_plan_mode", `Plan mode is off.\n${makeText("old-plan-1", 4000)}`),
+        rawGoogleFrResult("old_enter", "c_enter_1", "enter_plan_mode", `Plan mode is on.\n${makeText("old-enter-1", 4000)}`),
+        makeGoogleToolResult("old_steps", "c_steps_1", "update_steps", makeText("old-steps-1", 4000)),
+        rawGoogleFrResult("new_exit", "c_exit_2", "exit_plan_mode", `Plan mode is off.\n${makeText("active-plan-2", 4000)}`),
+        rawGoogleFrResult("new_enter", "c_enter_2", "enter_plan_mode", `Plan mode is on.\n${makeText("active-enter-2", 4000)}`),
+        makeGoogleToolResult("new_steps", "c_steps_2", "update_steps", makeText("active-steps-2", 4000)),
+        makeGoogleToolResult("pinned_all", "c_pin_1", "pinned_tool", makeText("pinned-1", 4000)),
+        makeGoogleToolResult("pinned_all_2", "c_pin_2", "pinned_tool", makeText("pinned-2", 4000)),
+        // Trailing recent messages to keep the protected ones outside idleKeepRecentTools / snipKeepRecentMessages
+        ...Array.from({ length: 8 }, (_, k) =>
+            makeGoogleToolResult(`recent_${k}`, `c_rec_${k}`, "bash", `ok ${k}`),
+        ),
+    ];
+    const refByRawId: Record<string, string> = {};
+    msgs.forEach((m, idx) => {
+        refByRawId[m.id] = `m${String(idx + 1).padStart(5, "0")}`;
+    });
+
+    const idleRes = applyBatchPrunePass(msgs, {
+        config: {
+            enabled: true,
+            idleColdMinutes: 10,
+            idleMinToolTokens: 500,
+            idleKeepRecentTools: 4,
+            minSavingsTokens: 100,
+        },
+        ledger: { ...createBatchPruneLedger(), lastPassAtMs: 1_000_000 },
+        nowMs: 1_000_000 + 20 * min,
+        contentStore: createContentStore(),
+        refByRawId,
+        protectedTools: ["pinned_tool"],
+        protectedLatestTools: ["update_steps", "exit_plan_mode", "enter_plan_mode"],
+        countTokens,
+    });
+    assert.ok(idleRes.ledger.committed["old_exit"], "older exit_plan_mode result may archive");
+    assert.ok(idleRes.ledger.committed["old_enter"], "older enter_plan_mode result may archive");
+    assert.ok(idleRes.ledger.committed["old_steps"], "older update_steps result may archive");
+    assert.equal(idleRes.ledger.committed["new_exit"], undefined, "latest exit_plan_mode must be protected from idle-tool-fold");
+    assert.equal(idleRes.ledger.committed["new_enter"], undefined, "latest enter_plan_mode must be protected from idle-tool-fold");
+    assert.equal(idleRes.ledger.committed["new_steps"], undefined, "latest update_steps must be protected from idle-tool-fold");
+    assert.equal(idleRes.ledger.committed["pinned_all"], undefined, "protectedTools older result must stay protected");
+    assert.equal(idleRes.ledger.committed["pinned_all_2"], undefined, "protectedTools newer result must stay protected");
+
+    const snipRes = applyBatchPrunePass(msgs, {
+        config: {
+            enabled: true,
+            snipEnabled: true,
+            snipTriggerRatio: 0.88,
+            snipTargetRatio: 0.4,
+            snipKeepRecentMessages: 4,
+            snipMinToolTokens: 250,
+            minSavingsTokens: 100,
+        },
+        ledger: createBatchPruneLedger(),
+        modelContextLimit: 10_000,
+        currentTokens: 9_500,
+        currentTokensReflectsReplay: true,
+        contentStore: createContentStore(),
+        refByRawId,
+        protectedTools: ["pinned_tool"],
+        protectedLatestTools: ["update_steps", "exit_plan_mode", "enter_plan_mode"],
+        countTokens,
+    });
+    assert.ok(snipRes.ledger.committed["old_exit"], "emergency-snip may archive superseded exit_plan_mode");
+    assert.ok(snipRes.ledger.committed["old_enter"], "emergency-snip may archive superseded enter_plan_mode");
+    assert.ok(snipRes.ledger.committed["old_steps"], "emergency-snip may archive superseded update_steps");
+    assert.equal(snipRes.ledger.committed["new_exit"], undefined, "latest exit_plan_mode must be protected from emergency-snip");
+    assert.equal(snipRes.ledger.committed["new_enter"], undefined, "latest enter_plan_mode must be protected from emergency-snip");
+    assert.equal(snipRes.ledger.committed["new_steps"], undefined, "latest update_steps must be protected from emergency-snip");
+    assert.equal(snipRes.ledger.committed["pinned_all"], undefined, "protectedTools must survive emergency-snip");
+    assert.equal(snipRes.ledger.committed["pinned_all_2"], undefined, "protectedTools must survive emergency-snip");
+
+    // 2. End-to-end prepareGoogle forwards config.protectedLatestTools into batch-prune
+    _resetSessionsForTest();
+    _resetStoreForTest();
+    try {
+        const core = createCore({});
+        const ccrCfg = { enabled: true, minToolTokens: 50_000, exemptErrors: true };
+        const cfg = applyCompressSettings(defaultConfig(512_000), 512_000, {
+            protectedLatestTools: ["exit_plan_mode"],
+            ccr: ccrCfg,
+            batchPrune: {
+                enabled: true,
+                preserveRecentMessages: 2,
+                idleColdMinutes: 5,
+                idleMinToolTokens: 200,
+                idleKeepRecentTools: 2,
+                snipEnabled: false,
+                minSavingsTokens: 100,
+            },
+        });
+        const prompts = resolvePrompts();
+        const opts = loadOptions({});
+        const session = createSession("e2e-protected-latest-bp");
+        storeEffectiveCcr(session, ccrCfg);
+        const past = Date.now() - 20 * min;
+        session.metadata.batchPrune = { ...createBatchPruneLedger(), lastPassAtMs: past };
+        const fakeReq = { headers: {} } as Parameters<typeof prepareGoogle>[14];
+
+        const oldPlanText = `Plan mode is off.\n${makeText("plan-v1", 4_000)}`;
+        const newPlanText = `Plan mode is off.\n${makeText("plan-v2", 4_000)}`;
+        const e2eMsgs: BiliMessage[] = [
+            { id: "eu0", role: "user", contentType: "text", text: "Plan and execute" },
+            { id: "etc1", role: "assistant", contentType: "tool-call", toolName: "exit_plan_mode", toolCallId: "call_e1", text: '{"plan":"v1"}' },
+            makeGoogleToolResult("etr1", "call_e1", "exit_plan_mode", oldPlanText),
+            { id: "etc2", role: "assistant", contentType: "tool-call", toolName: "exit_plan_mode", toolCallId: "call_e2", text: '{"plan":"v2"}' },
+            makeGoogleToolResult("etr2", "call_e2", "exit_plan_mode", newPlanText),
+            { id: "eu1", role: "user", contentType: "text", text: "Proceed with step 1" },
+            { id: "etc3", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_b1", text: "echo 1" },
+            makeGoogleToolResult("etr3", "call_b1", "bash", "1"),
+            { id: "etc4", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "call_b2", text: "echo 2" },
+            makeGoogleToolResult("etr4", "call_b2", "bash", "2"),
+        ];
+        const prep = await prepareGoogle(
+            { contents: coreToGoogle(e2eMsgs) },
+            opts,
+            core,
+            cfg,
+            prompts,
+            {},
+            () => {},
+            session,
+            false,
+            512_000,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "https://daily-cloudcode-pa.googleapis.com",
+            fakeReq,
+        );
+        const committed = ((prep.session.metadata.batchPrune as { committed?: Record<string, unknown> } | undefined)?.committed) ?? {};
+        assert.equal(Object.keys(committed).length, 1, `expected only older exit_plan_mode archived, got ${JSON.stringify(Object.keys(committed))}`);
+        const escapeJson = (s: string) => JSON.stringify(s).slice(1, -1);
+        assert.ok(prep.body.includes("[acp-stored"), "archived older exit_plan_mode must emit CCR placeholder in outbound body");
+        assert.ok(prep.body.includes(escapeJson(newPlanText)), "latest exit_plan_mode full payload must remain intact in outbound body");
+        assert.ok(!prep.body.includes(escapeJson(oldPlanText)), "older superseded exit_plan_mode full payload must be archived in outbound body");
+        const refs = Object.keys(contentStoreOf(prep.session)?.byRef ?? {});
+        assert.equal(refs.length, 1);
+        const restored = applyRetrieve({ store: contentStoreOf(prep.session)!, ref: refs[0]! });
+        assert.equal(restored.ok && restored.text, oldPlanText);
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("yieldCliffRatio decouples one-shot compress yield from hardCliffRatio and snipSoftExcludedCount tracks excludeTools snips", () => {
+    const contentStore = createContentStore();
+    const baseCfg = {
+        enabled: true,
+        snipEnabled: true,
+        snipTriggerRatio: 0.88,
+        snipTargetRatio: 0.74,
+        snipKeepRecentMessages: 2,
+        snipMinToolTokens: 200,
+        snipYieldToCompress: true,
+        minSavingsTokens: 1_000,
+    };
+
+    // 1. Non-excluded tool (bash) at 90.5% with hardCliffRatio=0.90, yieldCliffRatio=0.92:
+    //    - deferSnipForPendingCompress=true yields ("awaiting-compress")
+    //    - deferSnipForPendingCompress=false lets hardCliffRatio=0.90 fire even during cooldown
+    //    - snipSoftExcludedCount stays 0 when only non-excluded tools are snipped
+    const bashMsgs: BiliMessage[] = [
+        { id: "u0", role: "user", contentType: "text", text: "run" },
+        { id: "tc0", role: "assistant", contentType: "tool-call", toolName: "run_command", toolCallId: "cb0", text: "{}" },
+        makeGoogleToolResult("tr0", "cb0", "run_command", makeText("bashlog", 20_000)),
+        { id: "a0", role: "assistant", contentType: "text", text: "ok" },
+        { id: "u1", role: "user", contentType: "text", text: "next" },
+    ];
+    const yielded = applyBatchPrunePass(bashMsgs, {
+        config: baseCfg,
+        ledger: { ...createBatchPruneLedger(), turnCounter: 5, lastSnipTurn: 5 },
+        contentStore,
+        refByRawId: { tr0: "m00003" },
+        excludeTools: ["read_file"],
+        modelContextLimit: 100_000,
+        currentTokens: 90_500,
+        currentTokensReflectsReplay: true,
+        cachedPrefixTokens: 90_500,
+        hardCliffRatio: 0.90,
+        yieldCliffRatio: 0.92,
+        deferSnipForPendingCompress: true,
+        countTokens,
+    });
+    assert.equal(yielded.snipCommittedCount, 0, "yieldCliffRatio=0.92 allows compress yield at 90.5% despite hardCliffRatio=0.90");
+    assert.equal(yielded.gateReason, "awaiting-compress");
+    assert.equal(yielded.snipSoftExcludedCount, 0);
+
+    const noYieldHardCliff = applyBatchPrunePass(bashMsgs, {
+        config: baseCfg,
+        ledger: { ...createBatchPruneLedger(), turnCounter: 5, lastSnipTurn: 5 },
+        contentStore,
+        refByRawId: { tr0: "m00003" },
+        excludeTools: ["read_file"],
+        modelContextLimit: 100_000,
+        currentTokens: 90_500,
+        currentTokensReflectsReplay: true,
+        cachedPrefixTokens: 90_500,
+        hardCliffRatio: 0.90,
+        yieldCliffRatio: 0.92,
+        deferSnipForPendingCompress: false,
+        countTokens,
+    });
+    assert.equal(noYieldHardCliff.snipCommittedCount, 1, "without pending compress yield, hardCliffRatio=0.90 bypasses cooldown");
+    assert.equal(noYieldHardCliff.gateReason, "emergency-snip");
+    assert.equal(noYieldHardCliff.snipSoftExcludedCount, 0, "non-excluded tool must keep snipSoftExcludedCount=0");
+
+    // 2. Above yieldCliffRatio (92.5% >= 0.92), snip fires even when deferSnipForPendingCompress=true;
+    //    and when excludeTools (read_file) is snipped, snipSoftExcludedCount counts those items.
+    const readMsgs: BiliMessage[] = [
+        { id: "ru0", role: "user", contentType: "text", text: "read" },
+        { id: "rtc0", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "cr0", text: "{}" },
+        makeGoogleToolResult("rtr0", "cr0", "read_file", makeText("read1", 20_000)),
+        { id: "rtc1", role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: "cr1", text: "{}" },
+        makeGoogleToolResult("rtr1", "cr1", "read_file", makeText("read2", 20_000)),
+        { id: "ra0", role: "assistant", contentType: "text", text: "ok" },
+        { id: "ru1", role: "user", contentType: "text", text: "next" },
+    ];
+    const aboveYield = applyBatchPrunePass(readMsgs, {
+        config: baseCfg,
+        ledger: createBatchPruneLedger(),
+        contentStore,
+        refByRawId: { rtr0: "m00003", rtr1: "m00005" },
+        excludeTools: ["read_file"],
+        modelContextLimit: 100_000,
+        currentTokens: 92_500,
+        currentTokensReflectsReplay: true,
+        cachedPrefixTokens: 92_500,
+        hardCliffRatio: 0.90,
+        yieldCliffRatio: 0.92,
+        deferSnipForPendingCompress: true,
+        countTokens,
+    });
+    assert.equal(aboveYield.gateReason, "emergency-snip");
+    assert.equal(aboveYield.snipCommittedCount, 2);
+    assert.equal(aboveYield.snipSoftExcludedCount, 2, "must report exact count of snipped excludeTools items");
 });

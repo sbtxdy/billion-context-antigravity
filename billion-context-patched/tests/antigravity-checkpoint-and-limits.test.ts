@@ -88,7 +88,7 @@ test("P0 config: bili-antigravity.json calibrates Gemini 4 to 512000, keeps Clau
     const ag = raw.providers[AG_ORIGIN];
     assert.ok(ag, "Antigravity provider block must exist");
     assert.equal(ag.compress?.modelContextLimit, 512_000);
-    assert.deepEqual(ag.compress?.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
+    assert.deepEqual(ag.compress?.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
 
     const models = ag.models ?? {};
     const geminiKeys = Object.keys(models).filter((m) => m.startsWith("gemini-"));
@@ -552,7 +552,7 @@ test("P2 protectedLatestTools: bili-antigravity.json protects latest update_step
         512_000,
         globalCompress,
     );
-    assert.deepEqual(resolved.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
+    assert.deepEqual(resolved.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
 
     const cfg = { ...resolved, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const msgs: CoreMessage[] = [

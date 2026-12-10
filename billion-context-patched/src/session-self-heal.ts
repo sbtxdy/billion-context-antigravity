@@ -134,6 +134,10 @@ type SelfHealRoundInputs = {
     biliToolUses: number;
     /** wire tool injection is available for the degrade remedy */
     degradeAvailable: boolean;
+    /** true when this round delivered a one-shot pre-snip compress yield offer —
+     *  hold idleStreak advancement for this turn so self-heal does not arm
+     *  suppress-nudge before the model sees the yield nudge */
+    deferIdleSuppress?: boolean;
 };
 
 type LogFn = (level: "info" | "warn", message: string) => void;
@@ -192,7 +196,9 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         st.idleStreak = 0;
     } else if (inputs.nudgeActive) {
         const zombieSignal = pluginBound && !inputs.pluginHeaderPresent && !inputs.biliToolsDeclared;
-        st.idleStreak += 1;
+        if (!inputs.deferIdleSuppress) {
+            st.idleStreak += 1;
+        }
         st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 

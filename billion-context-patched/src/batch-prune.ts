@@ -5,11 +5,13 @@ import {
     buildStoredPlaceholder,
     buildStructuredPreview,
     classifyKind,
+    collectLatestProtected,
     countLinesFast,
     defaultCountTokens,
     detectErrorToolResult,
     extractCommand,
     ABSORBED_SUMMARY_PREFIX,
+    isMessageLatestProtected,
     isStoredPlaceholderText,
     matchToolPattern,
     normalizeHead,
@@ -17,6 +19,7 @@ import {
     restoreStoredPlaceholderText,
     RETRIEVE_TOOL_NAME,
     storeOriginal,
+    type CoreMessage,
     type MessageContentStore,
     type PriceProfile,
     type StoreSpec,
@@ -199,6 +202,10 @@ interface ScanBatchPruneOptions {
     allowCcrArchive?: boolean;
     /** Tool-name patterns excluded from lossless CCR archiving (mirrors ccr.excludeTools). */
     excludeTools?: readonly string[];
+    /** Tool-name patterns always protected from lossless CCR archiving (mirrors compress.protectedTools). */
+    protectedTools?: readonly string[];
+    /** Tool-name patterns whose newest instance is protected from lossless CCR archiving (mirrors compress.protectedLatestTools). */
+    protectedLatestTools?: readonly string[];
     /** Per-session CCR preview sizing overrides. */
     ccrPreview?: CcrPreviewHints;
     /** Per-session content store (required for lossless idle/snip tool-result archiving). */
@@ -237,6 +244,10 @@ interface ApplyBatchPruneOptions {
     allowCcrArchive?: boolean;
     /** Tool-name patterns excluded from lossless CCR archiving (mirrors ccr.excludeTools). */
     excludeTools?: readonly string[];
+    /** Tool-name patterns always protected from lossless CCR archiving (mirrors compress.protectedTools). */
+    protectedTools?: readonly string[];
+    /** Tool-name patterns whose newest instance is protected from lossless CCR archiving (mirrors compress.protectedLatestTools). */
+    protectedLatestTools?: readonly string[];
     /** Per-session CCR preview sizing overrides. */
     ccrPreview?: CcrPreviewHints;
     /** Effective model context window limit (required for emergency snip trigger). */
@@ -251,6 +262,11 @@ interface ApplyBatchPruneOptions {
      *  prefix-floor gates (defaults to 0.92; hosts set min(0.92, truncate.threshold)
      *  so lossless CCR archiving rescues high-water turns before lossy truncation). */
     hardCliffRatio?: number;
+    /** Optional usage ceiling below which one-shot `snipYieldToCompress` still defers
+     *  emergency-snip when `deferSnipForPendingCompress` is true (defaults to `hardCliffRatio`,
+     *  and is clamped to `>= hardCliffRatio`). Keeps `hardCliffRatio` free to bypass cooldown
+     *  and min-savings floors at `truncate.threshold` without crushing the compress yield band. */
+    yieldCliffRatio?: number;
     /** True when the host is delivering a compress nudge on this turn; honored
      *  when `config.snipYieldToCompress` is enabled and usage is below hardCliff. */
     deferSnipForPendingCompress?: boolean;
@@ -283,6 +299,8 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     idleColdThresholdMs?: number;
     snipCommittedCount: number;
     snipSavingsTokens: number;
+    /** Number of committed emergency-snip items that came from soft-excluded `excludeTools` (passC/passD). */
+    snipSoftExcludedCount: number;
     /** Newly committed entries from this pass (excludes replayed prior commits). */
     newlyCommitted: Array<{ messageId: string; savedTokens: number }>;
 }
@@ -1823,6 +1841,62 @@ function isExcludedFromCcrArchive(
     );
 }
 
+function collectProtectedCcrResultIndices(
+    messages: readonly BiliMessage[],
+    protectedTools?: readonly string[],
+    protectedLatestTools?: readonly string[],
+): Set<number> {
+    const protectedIndices = new Set<number>();
+    const hasProtected = Array.isArray(protectedTools) && protectedTools.length > 0;
+    const hasLatest = Array.isArray(protectedLatestTools) && protectedLatestTools.length > 0;
+    if (!hasProtected && !hasLatest) return protectedIndices;
+
+    if (hasProtected) {
+        for (let i = 0; i < messages.length; i++) {
+            const m = messages[i]!;
+            if (m.role !== "tool" && m.contentType !== "tool-result") continue;
+            const toolName = effectiveToolResultName(m);
+            if (toolName && protectedTools.some((pattern) => matchToolPattern(toolName, pattern))) {
+                protectedIndices.add(i);
+            }
+        }
+    }
+
+    if (hasLatest) {
+        const latest = collectLatestProtected(messages as CoreMessage[], {
+            protectedLatestTools: [...protectedLatestTools],
+        });
+        for (let i = 0; i < messages.length; i++) {
+            const m = messages[i]!;
+            if (m.role !== "tool" && m.contentType !== "tool-result") continue;
+            if (isMessageLatestProtected(m, latest)) {
+                protectedIndices.add(i);
+                continue;
+            }
+            const callId = effectiveToolResultCallId(m);
+            if (callId && latest.callIds.has(callId)) {
+                protectedIndices.add(i);
+            }
+        }
+        // Defensive fallback for plain patterns when the paired tool-call is missing
+        // (already folded into an earlier block or synthesized without a matching callId).
+        for (const pattern of protectedLatestTools) {
+            if (pattern.includes("/")) continue;
+            for (let i = messages.length - 1; i >= 0; i--) {
+                const m = messages[i]!;
+                if (m.role !== "tool" && m.contentType !== "tool-result") continue;
+                const toolName = effectiveToolResultName(m);
+                if (toolName && matchToolPattern(toolName, pattern)) {
+                    protectedIndices.add(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    return protectedIndices;
+}
+
 function buildCallArgsByCallId(calls: readonly ExtractedCall[]): Map<string, string> {
     const map = new Map<string, string>();
     for (const call of calls) {
@@ -2266,11 +2340,16 @@ function scanBatchPruneCandidates(
         const protectedToolResultIdx = new Set<number>(
             cfg.idleKeepRecentTools > 0 ? toolResultIndices.slice(-cfg.idleKeepRecentTools) : [],
         );
+        const protectedCcrResultIdx = collectProtectedCcrResultIndices(
+            messages,
+            opts.protectedTools,
+            opts.protectedLatestTools,
+        );
         const callArgsById = buildCallArgsByCallId(calls);
         const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
 
         for (const i of toolResultIndices) {
-            if (protectedToolResultIdx.has(i)) continue;
+            if (protectedToolResultIdx.has(i) || protectedCcrResultIdx.has(i)) continue;
             const msg = messages[i]!;
             if (!isEligibleTarget(i, msg)) continue;
             if (messageCarriesInlineImage(msg)) continue;
@@ -2795,6 +2874,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             idleColdTriggered: false,
             snipCommittedCount: 0,
             snipSavingsTokens: 0,
+            snipSoftExcludedCount: 0,
             newlyCommitted: [],
         };
     }
@@ -2863,6 +2943,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         includeIdleToolFold: isIdleColdCache,
         allowCcrArchive,
         excludeTools: opts.excludeTools,
+        protectedTools: opts.protectedTools,
+        protectedLatestTools: opts.protectedLatestTools,
         ccrPreview: opts.ccrPreview,
         contentStore: opts.contentStore,
         retrieveToolName: toolNameForRetrieve,
@@ -2902,6 +2984,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let remainingPendingSavings = pendingSavingsTokens;
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
+    let snipSoftExcludedCount = 0;
     let lastSnipTurn = baseLedger.lastSnipTurn;
     const newlyCommitted: Array<{ messageId: string; savedTokens: number }> = [];
 
@@ -2956,6 +3039,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         if (effectiveTokens >= triggerTokens) {
             const plannedSnip: BatchPruneCandidate[] = [];
             const plannedIds = new Set<string>(committedIds);
+            const plannedSoftExcludedIds = new Set<string>();
             let plannedTokens = effectiveTokens;
 
             // 4a. Deferred normal candidates (dedup/error-input/media)
@@ -2971,6 +3055,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             // 4b. Plan oldest archivable tool results until reaching targetTokens.
             if (plannedTokens > targetTokens && allowCcrArchive && nextStore && opts.refByRawId) {
                 const snipProtectedStart = Math.max(0, out.length - cfg.snipKeepRecentMessages);
+                const snipProtectedCcrIdx = collectProtectedCcrResultIndices(
+                    out,
+                    opts.protectedTools,
+                    opts.protectedLatestTools,
+                );
                 const turnAges = computeMessageTurnAges(out);
                 const { calls } = pairToolCallsAndResults(out);
                 const callArgsById = buildCallArgsByCallId(calls);
@@ -2980,6 +3069,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 const passC: number[] = [];
                 const passD: number[] = [];
                 for (let i = 0; i < snipProtectedStart; i++) {
+                    if (snipProtectedCcrIdx.has(i)) continue;
                     const m = out[i]!;
                     if (!m.id || isSyntheticAcpMessage(m) || plannedIds.has(m.id)) continue;
                     if (m.role !== "tool" && m.contentType !== "tool-result") continue;
@@ -3000,6 +3090,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     else passD.push(i);
                 }
 
+                const softExcludedIndexSet = new Set<number>([...passC, ...passD]);
                 for (const idx of [...passA, ...passB, ...passC, ...passD]) {
                     if (plannedTokens <= targetTokens) break;
                     const msg = out[idx]!;
@@ -3037,6 +3128,9 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     if (!candidate) continue;
                     plannedSnip.push(candidate);
                     plannedIds.add(candidate.messageId);
+                    if (softExcludedIndexSet.has(idx)) {
+                        plannedSoftExcludedIds.add(candidate.messageId);
+                    }
                     plannedTokens = Math.max(0, plannedTokens - candidate.savedTokens);
                 }
             }
@@ -3053,6 +3147,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                         ? opts.hardCliffRatio
                         : 0.92;
                 const hardCliff = effectiveTokens >= modelContextLimit * hardCliffRatio;
+                const yieldCliffRatio =
+                    typeof opts.yieldCliffRatio === "number" &&
+                    Number.isFinite(opts.yieldCliffRatio) &&
+                    opts.yieldCliffRatio > 0 &&
+                    opts.yieldCliffRatio <= 1
+                        ? Math.max(hardCliffRatio, opts.yieldCliffRatio)
+                        : hardCliffRatio;
+                const yieldCliff = effectiveTokens >= modelContextLimit * yieldCliffRatio;
                 const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache;
                 const turnsSinceLastSnip =
                     typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0
@@ -3070,19 +3172,25 @@ export function applyBatchPrunePass<T extends BiliMessage>(
 
                 let allowSnip = true;
                 let snipBlockReason: BatchCommitGateReason | null = null;
-                if (!hardCliff && !freeRewrite) {
-                    if (cfg.snipYieldToCompress === true && opts.deferSnipForPendingCompress === true) {
+                if (!freeRewrite) {
+                    if (
+                        !yieldCliff &&
+                        cfg.snipYieldToCompress === true &&
+                        opts.deferSnipForPendingCompress === true
+                    ) {
                         allowSnip = false;
                         snipBlockReason = "awaiting-compress";
-                    } else if (turnsSinceLastSnip < cfg.minCooldownTurns && plannedSnipSavings < cooldownBreakSavings) {
-                        allowSnip = false;
-                        snipBlockReason = "cooldown";
-                    } else if (prefixMinFloor > 0 && plannedSnipSavings < prefixMinFloor) {
-                        allowSnip = false;
-                        snipBlockReason = "below-min-savings";
-                    } else if (!reachesTarget && plannedSnipSavings < snipMinFloor) {
-                        allowSnip = false;
-                        snipBlockReason = "below-min-savings";
+                    } else if (!hardCliff) {
+                        if (turnsSinceLastSnip < cfg.minCooldownTurns && plannedSnipSavings < cooldownBreakSavings) {
+                            allowSnip = false;
+                            snipBlockReason = "cooldown";
+                        } else if (prefixMinFloor > 0 && plannedSnipSavings < prefixMinFloor) {
+                            allowSnip = false;
+                            snipBlockReason = "below-min-savings";
+                        } else if (!reachesTarget && plannedSnipSavings < snipMinFloor) {
+                            allowSnip = false;
+                            snipBlockReason = "below-min-savings";
+                        }
                     }
                 }
 
@@ -3091,6 +3199,9 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                         commitCandidate(c);
                         snipCommittedCount += 1;
                         snipSavingsTokens += c.savedTokens;
+                        if (plannedSoftExcludedIds.has(c.messageId)) {
+                            snipSoftExcludedCount += 1;
+                        }
                     }
                     if (!gate.allow && candidates.length > 0) {
                         pendingCount = 0;
@@ -3153,6 +3264,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             : {}),
         snipCommittedCount,
         snipSavingsTokens,
+        snipSoftExcludedCount,
         newlyCommitted,
     };
 }

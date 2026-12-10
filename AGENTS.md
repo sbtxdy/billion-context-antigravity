@@ -10,5 +10,5 @@
 ## 本仓操作坑点
 1. **测试互斥锁**：`npm test` 内置单机互斥锁，禁并发跑两份全量测试；定向单测须在 `billion-context-patched/` 运行：`node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test <路径>`。
 2. **内核前置构建**：修改 `kernel/src/` 后，直跑主包定向 `node --test` 前须先执行 `npm --prefix kernel run build`（`npm run typecheck` 与 `npm run build` 会自动先编内核）。
-3. **生效需热重启**：重建 `dist/index.js` 或修改 `bili-antigravity.json` 后，在根目录执行 `.\launch-antigravity.ps1 -ProxyOnly -RestartProxy`。
+3. **配置热重载与代码重启分流**：仅修改 `bili-antigravity.json` 时优先零中断热重载（`.\launch-antigravity.ps1 -ProxyOnly -ReloadConfig` 或 `POST http://127.0.0.1:8787/__bili/config/reload`）；仅在返回 `configRestartRequired: true` 或重建 `dist/index.js` 后才执行 `.\launch-antigravity.ps1 -ProxyOnly -RestartProxy`（默认先等 `/__bili/status` `inFlight == 0` 再切，超时自动取消以保护在途会话，加 `-ForceRestart` 可跳过等待）。
 4. **校验以门禁为准**：具体阈值以 `bili-antigravity.json` 为真源，行为契约写入单测（不抄写实现细节进文档）；交付前按需跑 `typecheck`、`check:repo-hygiene`、`check:unused-exports`、`check:test-import-graph`、`bench -- --assert`。

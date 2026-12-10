@@ -1615,6 +1615,7 @@ async function handleRequest(
                         nudgeActive: prepared.nudgeOutcome === "injected",
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
+                        deferIdleSuppress: prepared.snipYieldGranted === true,
                     }, log);
                 }
                 // #5683/#5943: stamp this round's compression-prompt facts for

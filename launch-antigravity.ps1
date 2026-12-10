@@ -2,6 +2,9 @@
     [switch]$Restart,
     [switch]$ProxyOnly,
     [switch]$RestartProxy,
+    [switch]$ReloadConfig,
+    [switch]$ForceRestart,
+    [int]$IdleWaitTimeoutSec = 60,
     [switch]$Gui,
     [int]$Port = 8787
 )
@@ -95,9 +98,11 @@ if (-not $ExplicitPort) {
     $Port = $ConfigEndpoint.Port
 }
 
-$HealthUrl    = "http://${UrlHost}:$Port/__bili/health"
-$DashboardUrl = "http://${UrlHost}:$Port/__bili/"
-$CloudCodeUrl = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
+$HealthUrl       = "http://${UrlHost}:$Port/__bili/health"
+$StatusUrl       = "http://${UrlHost}:$Port/__bili/status"
+$ConfigReloadUrl = "http://${UrlHost}:$Port/__bili/config/reload"
+$DashboardUrl    = "http://${UrlHost}:$Port/__bili/"
+$CloudCodeUrl    = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
 $AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
 
 function Test-ProxyHealthy {
@@ -137,6 +142,159 @@ function Get-ProxyHealth {
         return [PSCustomObject]@{ ok = $true }
     } catch {
         return $null
+    }
+}
+
+function Get-ProxyStatus {
+    try {
+        $iwrParams = @{
+            Uri             = $StatusUrl
+            UseBasicParsing = $true
+            TimeoutSec      = 2
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+        }
+        $resp = Invoke-WebRequest @iwrParams
+        if ($resp.StatusCode -ne 200) { return $null }
+        if ($resp.Content) {
+            try { return ($resp.Content | ConvertFrom-Json) } catch {}
+        }
+    } catch {}
+    return $null
+}
+
+function Wait-ProxyIdle {
+    param(
+        [int]$TimeoutSec = 60,
+        [int]$PollIntervalMs = 500
+    )
+    if ($TimeoutSec -le 0) {
+        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = 0 }
+    }
+    $readInFlight = {
+        param($StatusObj)
+        if ($null -eq $StatusObj) { return $null }
+        $rawVal = if ($StatusObj -is [System.Collections.IDictionary]) {
+            $StatusObj['inFlight']
+        } elseif ($StatusObj.PSObject.Properties['inFlight']) {
+            $StatusObj.inFlight
+        } else {
+            $null
+        }
+        if ($null -eq $rawVal) { return $null }
+        $parsed = 0
+        if ([int]::TryParse([string]$rawVal, [ref]$parsed)) {
+            return $parsed
+        }
+        return $null
+    }
+
+    $firstStatus = Get-ProxyStatus
+    $inFlight = & $readInFlight $firstStatus
+    if ($null -eq $inFlight) {
+        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = 0 }
+    }
+    if ($inFlight -le 0) {
+        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = 0 }
+    }
+
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $timeoutMs = $TimeoutSec * 1000
+    $lastInFlight = $inFlight
+    $lastLogMs = 0
+    Write-Host "[INFO] 检测到 $inFlight 个活跃请求正在传输，等待空闲后再重启代理（最多等待 ${TimeoutSec}s；加 -ForceRestart 可跳过等待）..." -ForegroundColor Cyan
+
+    while ($true) {
+        $elapsedMs = [int]$watch.ElapsedMilliseconds
+        $remainingMs = $timeoutMs - $elapsedMs
+        if ($remainingMs -le 0) {
+            break
+        }
+        $sleepMs = if ($remainingMs -lt $PollIntervalMs) { $remainingMs } else { $PollIntervalMs }
+        Start-Sleep -Milliseconds $sleepMs
+
+        $curStatus = Get-ProxyStatus
+        $curInFlight = & $readInFlight $curStatus
+        if ($null -eq $curInFlight) {
+            $watch.Stop()
+            return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = [int]$watch.ElapsedMilliseconds }
+        }
+        $lastInFlight = $curInFlight
+        if ($curInFlight -le 0) {
+            $watch.Stop()
+            $secText = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+            Write-Host "[OK] 活跃请求已全部空闲（等待 ${secText}s），开始切换代理..." -ForegroundColor Green
+            return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = [int]$watch.ElapsedMilliseconds }
+        }
+        $nowMs = [int]$watch.ElapsedMilliseconds
+        if ($nowMs - $lastLogMs -ge 5000) {
+            $lastLogMs = $nowMs
+            Write-Host "[INFO] 仍有 $curInFlight 个活跃请求传输中，继续等待（已等待 $([Math]::Round($watch.Elapsed.TotalSeconds, 1))s / ${TimeoutSec}s）..." -ForegroundColor DarkGray
+        }
+    }
+    $watch.Stop()
+    return [PSCustomObject]@{ Idle = $false; InFlight = $lastInFlight; Unknown = $false; WaitedMs = [int]$watch.ElapsedMilliseconds }
+}
+
+function Invoke-ProxyConfigReload {
+    try {
+        $iwrParams = @{
+            Uri             = $ConfigReloadUrl
+            Method          = 'Post'
+            ContentType     = 'application/json'
+            Body            = '{}'
+            UseBasicParsing = $true
+            TimeoutSec      = 5
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+        }
+        $resp = Invoke-WebRequest @iwrParams
+        $obj = $null
+        if ($resp.Content) {
+            try { $obj = $resp.Content | ConvertFrom-Json } catch {}
+        }
+        $ok = ($null -ne $obj -and $obj.PSObject.Properties['ok'] -and $obj.ok -eq $true)
+        $restartReq = ($null -ne $obj -and $obj.PSObject.Properties['configRestartRequired'] -and $obj.configRestartRequired -eq $true)
+        $count = if ($null -ne $obj -and $obj.PSObject.Properties['count']) { $obj.count } else { $null }
+        $errMsg = if ($null -ne $obj -and $obj.PSObject.Properties['error'] -and $obj.error) { [string]$obj.error } elseif (-not $ok) { "HTTP $($resp.StatusCode)" } else { $null }
+        return [PSCustomObject]@{
+            Ok                    = $ok
+            ConfigRestartRequired = $restartReq
+            Count                 = $count
+            Error                 = $errMsg
+        }
+    } catch {
+        $rawDetail = $null
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $rawDetail = [string]$_.ErrorDetails.Message
+        } elseif ($_.Exception -and $_.Exception.PSObject.Properties['Response'] -and $null -ne $_.Exception.Response) {
+            try {
+                $stream = $_.Exception.Response.GetResponseStream()
+                if ($null -ne $stream) {
+                    $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8)
+                    try { $rawDetail = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+            } catch {}
+        }
+        $errText = if ($rawDetail) { $rawDetail } elseif ($_.Exception) { $_.Exception.Message } else { [string]$_ }
+        if ($rawDetail) {
+            try {
+                $errObj = $rawDetail | ConvertFrom-Json
+                if ($errObj -and $errObj.PSObject.Properties['error'] -and $errObj.error) {
+                    $errText = [string]$errObj.error
+                }
+            } catch {}
+        }
+        return [PSCustomObject]@{
+            Ok                    = $false
+            ConfigRestartRequired = $false
+            Count                 = $null
+            Error                 = $errText
+        }
     }
 }
 
@@ -788,8 +946,13 @@ if (-not $ProxyOnly -and $agyRunning) {
         if ($null -ne $healthInfo) {
             $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess) -Health $healthInfo)
             if ($staleReasons.Count -gt 0) {
+                $onlyConfigStale = ($staleReasons.Count -eq 1 -and $staleReasons[0] -eq 'bili-antigravity.json')
                 Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但 Antigravity 仍在运行且未重启，当前代理保持运行。" -ForegroundColor Yellow
-                Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+                if ($onlyConfigStale) {
+                    Write-Host "       仅修改配置可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig 零中断热重载；如需重启代理请加 -RestartProxy。" -ForegroundColor Yellow
+                } else {
+                    Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+                }
             }
             if (-not $Gui) {
                 Write-Host "[CANCEL] 已取消。请手动完全退出 Antigravity 后，再双击本脚本启动。" -ForegroundColor Cyan
@@ -818,9 +981,33 @@ if (-not $ProxyOnly -and $agyRunning) {
     $agyRunning = ((@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count + @(Get-AntigravityLanguageServerProcesses).Count) -gt 0)
 }
 
-# 2. Start, reuse, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
+# 2. Start, reuse, hot-reload, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
 $healthInfo = Get-ProxyHealth
 if ($null -ne $healthInfo) {
+    if ($ReloadConfig) {
+        $reloadRes = Invoke-ProxyConfigReload
+        if (-not $reloadRes.Ok) {
+            Fail-Exit "配置热重载失败: $($reloadRes.Error)"
+        }
+        if ($reloadRes.ConfigRestartRequired) {
+            if ($RestartProxy) {
+                Write-Host "[INFO] 配置已重载，检测到需重启生效的字段变更，将继续执行代理重启..." -ForegroundColor Cyan
+            } else {
+                Write-Host "[WARN] 配置已重载，但检测到需重启代理才能生效的字段变更 (configRestartRequired=true)；请执行 .\launch-antigravity.ps1 -ProxyOnly -RestartProxy。" -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "[OK] 配置已零中断热重载完成（无需重启代理）。" -ForegroundColor Green
+            $refreshedHealth = Get-ProxyHealth
+            if ($null -ne $refreshedHealth) {
+                $healthInfo = $refreshedHealth
+            }
+        }
+        if ($ProxyOnly -and -not $RestartProxy) {
+            Write-Host "[DONE] 配置热重载完成。" -ForegroundColor Green
+            exit 0
+        }
+    }
+
     $proxyStale = $false
     $staleReasons = @()
     if (-not $RestartProxy) {
@@ -830,6 +1017,14 @@ if ($null -ne $healthInfo) {
 
     $shouldRestartProxy = $RestartProxy.IsPresent -or ($proxyStale -and ((-not $agyRunning) -or $userApprovedAgyRestart))
     if ($shouldRestartProxy) {
+        if (-not $ForceRestart) {
+            $idleRes = Wait-ProxyIdle -TimeoutSec $IdleWaitTimeoutSec
+            if (-not $idleRes.Idle) {
+                Fail-Exit "等待活跃请求空闲超时 (${IdleWaitTimeoutSec}s，仍有 $($idleRes.InFlight) 个在途请求)，已取消重启以保护当前会话；请稍后重试或加 -ForceRestart 强制重启。"
+            }
+        } else {
+            Write-Host "[WARN] 已指定 -ForceRestart，跳过活跃请求空闲等待，直接进入代理重启..." -ForegroundColor Yellow
+        }
         if ($RestartProxy) {
             Write-Host "[INFO] 已指定 -RestartProxy，正在重启本地 billion-context 代理..." -ForegroundColor Cyan
         } else {
@@ -840,11 +1035,19 @@ if ($null -ne $healthInfo) {
     } else {
         Write-Host "[OK] 本地 billion-context 代理已在 ${UrlHost}:$Port 运行。" -ForegroundColor Green
         if ($proxyStale) {
+            $onlyConfigStale = ($staleReasons.Count -eq 1 -and $staleReasons[0] -eq 'bili-antigravity.json')
             Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但当前仍有 Antigravity 在运行，未强杀正在服役的代理。" -ForegroundColor Yellow
-            Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+            if ($onlyConfigStale) {
+                Write-Host "       仅修改配置可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig 零中断热重载；如需重启代理请加 -RestartProxy。" -ForegroundColor Yellow
+            } else {
+                Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
+            }
         }
     }
 } else {
+    if ($ReloadConfig) {
+        Write-Host "[INFO] 未检测到运行中的本地代理，将直接按最新配置启动代理..." -ForegroundColor Cyan
+    }
     if (Test-HasResidualProxy) {
         Write-Host "[WARN] 检测到残留或异常的 billion-context 代理进程，先执行清理以防 split-brain..." -ForegroundColor Yellow
         Stop-ProxyClean

@@ -965,3 +965,34 @@ test("detectErrorToolResult exempts control/UI tool prose quoting failures while
     "leading error on control tool still counts as error",
   );
 });
+
+test("detectErrorToolResult avoids false positives on MCP search/slice/outline tools while preserving real errors and exec checks", () => {
+  const quotedHits = [
+    "## Query 1 [text] error TS2345 (in src/)",
+    "src/a.ts(10,5): error TS2345: bad arg",
+    "tests/b.test.ts: 3 failed, 12 passed",
+    "AssertionError: expected true",
+    "Process exited with code 1",
+  ].join("\n");
+
+  for (const tool of [
+    "mcp_agyrs_agyrs_batch_search",
+    "mcp_agyrs_agyrs_read_slices",
+    "mcp_agyrs_agyrs_quick_outline",
+    "mcp_basic-memory_bm_read",
+    "mcp_basic-memory_bm_search",
+    "mcp_basic-memory_bm_context",
+    "mcp_basic_memory_bm_list",
+    "grep_search",
+    "find_by_name",
+  ]) {
+    assert.equal(detectErrorToolResult(quotedHits, tool).isError, false, `${tool} body hits must not flag error`);
+    assert.equal(detectErrorToolResult("Error: Path does not exist", tool).isError, true, `${tool} leading error must flag error`);
+    assert.equal(detectErrorToolResult('{"ok":false,"error":"bad path"}', tool).isError, true, `${tool} JSON error must flag error`);
+  }
+
+  for (const execTool of ["mcp_agyrs_agyrs_exec", "mcp_agyrs_agyrs_log_read"]) {
+    assert.equal(detectErrorToolResult("src/a.ts(10,5): error TS2345: bad arg\n", execTool).isError, true, `${execTool} TS error must flag error`);
+    assert.equal(detectErrorToolResult("Running suite...\n3 failed, 12 passed\n", execTool).isError, true, `${execTool} test failures must flag error`);
+  }
+});

@@ -90,7 +90,7 @@
         "tierNudgeTokens": { "t1": 240000 },
         "priceProfile": { "w": 1, "r": 0.05, "q": 5 },
         "deferInLoopFoldRefresh": true,
-        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents"],
+        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"],
         "batchPrune": {
           "idleColdMinutes": 0,
           "idleColdUseCalibratedTtl": true,
@@ -115,7 +115,7 @@
         "gemini-4-helix-xhigh": { "context": 512000, "output": 262144 },
         "gemini-4-helix-high": { "context": 512000, "output": 262144 },
         "gemini-4-helix": { "context": 512000, "output": 262144 },
-        "gemini-4-hydrogen-xhigh": { "context": 512000, "output": 262144 },
+        "gemini-4-hydrogen-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "78%" } },
         "gemini-4-hydrogen-high": { "context": 512000, "output": 262144 },
         "gemini-4-hydrogen": { "context": 512000, "output": 262144 },
         "gemini-4-hydrogen-medium": { "context": 512000, "output": 262144 },

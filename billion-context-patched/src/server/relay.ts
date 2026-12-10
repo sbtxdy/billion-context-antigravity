@@ -2353,6 +2353,8 @@ async function forwardCaptured(
                                     retrieveToolName: retrieveToolName(prepared.session),
                                     allowCcrArchive: ccrEnabled(prepared.session),
                                     excludeTools: resolvedLoopCfg.ccr?.excludeTools,
+                                    protectedTools: resolvedLoopCfg.protectedTools,
+                                    protectedLatestTools: resolvedLoopCfg.protectedLatestTools,
                                     ccrPreview: resolvedLoopCfg.ccr
                                         ? {
                                               maxHeadChars: resolvedLoopCfg.ccr.maxHeadChars,

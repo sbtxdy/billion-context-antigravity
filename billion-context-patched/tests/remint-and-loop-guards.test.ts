@@ -28,11 +28,13 @@ import { loadOptions, type ProxyOptions } from "../src/config.ts";
 import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
 import {
     MAX_LOOP_ROUNDS,
+    buildVisibilityMarker,
     runCompressLoop,
     type CompressLoopAdapter,
     type LoopCtx,
     type ParsedStreamEvent,
 } from "../src/loop/core.ts";
+import { MARKER_LINE, stripMarkerLines } from "../src/loop/tag-echo-filter.ts";
 import {
     _setInvariantJudgeForTest,
     activeCcrStoredRefs,
@@ -1003,4 +1005,240 @@ test("reapDestroyedSubstrate and detectUnannouncedHistoryRewrite preserve remint
     const rewrite = detectUnannouncedHistoryRewrite(s, knownBefore, incoming);
     assert.equal(rewrite.knownIncoming, 20, "remintMap-mapped incoming ids count as known");
     assert.equal(rewrite.detected, false);
+});
+
+test("Round-1 parallel acp_retrieve / search_context bursts enforce caps + pressure guard and consolidate visibility markers", async () => {
+    const core = createCore();
+    const limit = 512_000;
+    const cfg = defaultConfig(limit);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+
+    try {
+        // 1. Round-1 acp_retrieve hit cap (12 parallel calls at 60% usage -> 8 execute, 4 pause, 1 consolidated retrieve marker + 1 PAUSED marker)
+        {
+            const s = createSession("round1-retrieve-hit-cap-12");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 500 });
+            let cs = contentStoreOf(s);
+            for (let i = 1; i <= 12; i++) {
+                const ref = `m${String(i).padStart(5, "0")}`;
+                cs = storeOriginal(cs, {
+                    ref,
+                    rawId: `raw_${ref}`,
+                    text: `small-${i}\nline2`,
+                    tokens: 20,
+                    toolName: "read_file",
+                    kind: "file read",
+                    head: `head ${i}`,
+                });
+            }
+            adoptContentStore(s, cs);
+
+            const rounds: ParsedStreamEvent[][] = [
+                [
+                    { kind: "usage", inputTokens: 300_000, cachedTokens: 290_000, outputTokens: 30 },
+                    ...Array.from({ length: 12 }, (_, idx) => ({
+                        kind: "tool_call" as const,
+                        callId: `r1_h${idx + 1}`,
+                        name: "acp_retrieve",
+                        arguments: JSON.stringify({ ref: `m${String(idx + 1).padStart(5, "0")}` }),
+                    })),
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 301_000, cachedTokens: 300_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const outChunks: string[] = [];
+            for await (const chunk of runCompressLoop(
+                emptyStream(),
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: (m) => logs.push(m),
+                    protocol: "google",
+                },
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                outChunks.push(chunk.toString("utf8"));
+            }
+            const out = outChunks.join("");
+            const r2Msgs = builtRequests[0]!.msgs;
+            for (let i = 1; i <= 8; i++) {
+                const res = r2Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === `r1_h${i}`);
+                assert.ok(res && (res.text ?? "").includes(`[acp-retrieved #m${String(i).padStart(5, "0")}`), `call ${i} must execute`);
+            }
+            for (let i = 9; i <= 12; i++) {
+                const res = r2Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === `r1_h${i}`);
+                assert.ok(res && (res.text ?? "").includes("acp_retrieve PAUSED: reached 8 in-turn retrieval(s)"), `call ${i} must pause in Round 1`);
+            }
+            assert.equal(logs.filter((l) => l.includes("paused acp_retrieve (in-turn retrieve hit limit 8)")).length, 4);
+            const markerLines = out.split("\n").filter((l) => l.startsWith("MARKER:"));
+            assert.equal(markerLines.length, 2, `expected 1 consolidated retrieve marker + 1 deduplicated PAUSED marker, got: ${JSON.stringify(markerLines)}`);
+            assert.match(markerLines[0]!, /^MARKER:acp_retrieve:\[acp-retrieved 8 slice\(s\): #m00001, #m00002, #m00003, #m00004 \(\+4 more\)\]$/);
+            assert.match(markerLines[1]!, /^MARKER:acp_retrieve:\[acp_retrieve PAUSED: reached 8 in-turn retrieval\(s\) \(budget 8\)/);
+            const builtConsolidated = buildVisibilityMarker("acp_retrieve", markerLines[0]!.slice("MARKER:acp_retrieve:".length));
+            assert.match(builtConsolidated.trimStart(), MARKER_LINE, "consolidated retrieve marker must match MARKER_LINE");
+            assert.equal(stripMarkerLines(builtConsolidated).trim(), "", "consolidated retrieve marker must strip cleanly on replay");
+        }
+
+        // 2. Round-1 high-context-pressure burst repro (8e7139dd: 452K/512K = 88.3%, 12 parallel ~2.6K-tok retrieves -> blocks at 90% BEFORE hitting 8-call cap)
+        {
+            const s = createSession("round1-high-pressure-burst");
+            storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 5_000 });
+            let cs = contentStoreOf(s);
+            const sliceText = Array.from({ length: 80 }, (_, ln) => `line-${ln} ` + "x".repeat(120)).join("\n"); // ~10.4K chars (~2.6K tok)
+            for (let i = 1; i <= 12; i++) {
+                const ref = `m${String(i).padStart(5, "0")}`;
+                cs = storeOriginal(cs, {
+                    ref,
+                    rawId: `raw_${ref}`,
+                    text: sliceText,
+                    tokens: 2_600,
+                    toolName: "read_file",
+                    kind: "file read",
+                    head: `head ${i}`,
+                });
+            }
+            adoptContentStore(s, cs);
+
+            const rounds: ParsedStreamEvent[][] = [
+                [
+                    { kind: "usage", inputTokens: 452_000, cachedTokens: 420_000, outputTokens: 40 },
+                    ...Array.from({ length: 12 }, (_, idx) => ({
+                        kind: "tool_call" as const,
+                        callId: `hp_${idx + 1}`,
+                        name: "acp_retrieve",
+                        arguments: JSON.stringify({ ref: `m${String(idx + 1).padStart(5, "0")}` }),
+                    })),
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 465_000, cachedTokens: 452_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const outChunks: string[] = [];
+            for await (const chunk of runCompressLoop(
+                emptyStream(),
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: (m) => logs.push(m),
+                    protocol: "google",
+                },
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                outChunks.push(chunk.toString("utf8"));
+            }
+            const r2Msgs = builtRequests[0]!.msgs;
+            const executed = r2Msgs.filter((m) => m.contentType === "tool-result" && (m.text ?? "").includes("[acp-retrieved #"));
+            const paused = r2Msgs.filter((m) => m.contentType === "tool-result" && (m.text ?? "").includes("acp_retrieve PAUSED: context is at"));
+            assert.ok(executed.length >= 2 && executed.length < 12, `expected partial execution before 90% cutoff, got executed=${executed.length}`);
+            assert.equal(executed.length + paused.length, 12);
+            assert.ok(logs.some((l) => l.includes("blocked acp_retrieve under high context pressure")));
+            const markerLines = outChunks.join("").split("\n").filter((l) => l.startsWith("MARKER:"));
+            assert.equal(markerLines.length, 2, `expected 1 consolidated retrieve marker + 1 PAUSED marker, got: ${JSON.stringify(markerLines)}`);
+        }
+
+        // 3. Round-1 search_context burst (11 distinct queries -> 8 execute, 3 pause, 1 consolidated search marker + 1 PAUSED marker)
+        {
+            const s = createSession("round1-search-burst-11");
+            s.state = {
+                ...createInitialState(),
+                blocks: [
+                    {
+                        blockId: "b1",
+                        runId: "r1",
+                        tier: 1,
+                        summary: "src/alpha.ts src/beta.ts src/gamma.ts auth cache ledger",
+                        directMessageIds: ["d1"],
+                        effectiveMessageIds: ["d1"],
+                        directBlockIds: [],
+                        compressedTokens: 100,
+                        createdAt: 1000,
+                        survivedCount: 0,
+                        generation: "young",
+                        active: true,
+                    },
+                ],
+            };
+            const rounds: ParsedStreamEvent[][] = [
+                [
+                    { kind: "usage", inputTokens: 200_000, cachedTokens: 190_000, outputTokens: 30 },
+                    ...Array.from({ length: 11 }, (_, idx) => ({
+                        kind: "tool_call" as const,
+                        callId: `sc_${idx + 1}`,
+                        name: "search_context",
+                        arguments: JSON.stringify({ query: `unique_q_${idx + 1}` }),
+                    })),
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                [
+                    { kind: "usage", inputTokens: 202_000, cachedTokens: 200_000, outputTokens: 20 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const logs: string[] = [];
+            const outChunks: string[] = [];
+            for await (const chunk of runCompressLoop(
+                emptyStream(),
+                {
+                    core,
+                    config: cfg,
+                    messages: [{ id: "u1", role: "user", contentType: "text", text: "hi" }],
+                    session: s,
+                    log: (m) => logs.push(m),
+                    protocol: "google",
+                },
+                { contents: [] },
+                { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+                adapter,
+                "sys",
+            )) {
+                outChunks.push(chunk.toString("utf8"));
+            }
+            const out = outChunks.join("");
+            const r2Msgs = builtRequests[0]!.msgs;
+            for (let i = 1; i <= 8; i++) {
+                const res = r2Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === `sc_${i}`);
+                assert.ok(res && !(res.text ?? "").includes("PAUSED"), `search ${i} must execute`);
+            }
+            for (let i = 9; i <= 11; i++) {
+                const res = r2Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === `sc_${i}`);
+                assert.ok(res && (res.text ?? "").includes("search_context PAUSED: reached 8 in-turn search(es)"), `search ${i} must pause`);
+            }
+            assert.equal(logs.filter((l) => l.includes("paused search_context (in-turn search hit limit 8)")).length, 3);
+            const markerLines = out.split("\n").filter((l) => l.startsWith("MARKER:"));
+            assert.equal(markerLines.length, 2, `expected 1 consolidated search marker + 1 PAUSED marker, got: ${JSON.stringify(markerLines)}`);
+            assert.equal(markerLines[0], "MARKER:search_context:[Searched 8 queries in folded context]");
+            assert.match(markerLines[1]!, /^MARKER:search_context:\[search_context PAUSED: reached 8 in-turn search\(es\) \(budget 8\)/);
+            const builtSearch = buildVisibilityMarker("search_context", markerLines[0]!.slice("MARKER:search_context:".length));
+            assert.match(builtSearch.trimStart(), MARKER_LINE, "consolidated search marker must match MARKER_LINE");
+            assert.equal(stripMarkerLines(builtSearch).trim(), "", "consolidated search marker must strip cleanly on replay");
+        }
+    } finally {
+        globalThis.fetch = origFetch;
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
 });

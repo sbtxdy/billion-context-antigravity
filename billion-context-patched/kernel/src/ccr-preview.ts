@@ -60,7 +60,10 @@ export const HARD_SLICE_MAX_LINES = 500;
 const MAX_PATTERN_LENGTH = 256;
 
 const FILE_READ_TOOL_RE =
-  /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file)$/i;
+  /^(?:read|read_file|read_slices|quick_outline|view_file|view_file_outline|view_code_item|cat|head|tail|open_file)$/i;
+
+const READ_ONLY_SEARCH_TOOL_RE =
+  /^(?:batch_search|grep|grep_search|find_by_name|find_files|list_dir|glob|ripgrep|rg|search_files|ast_grep|ls|bm_read|bm_search|bm_find|bm_list|bm_context|mcp_qmd_(?:query|get|multi_get)|qmd_(?:query|get|multi_get))$/i;
 
 const NON_ERROR_BODY_TOOL_RE =
   /^(?:enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user)$/i;
@@ -197,17 +200,29 @@ export function countLinesFast(text: string): number {
   return lines;
 }
 
+function normalizeBareToolName(toolName: string): string {
+  const tail = toolName.split(/[./:]/).pop() ?? toolName;
+  const dunder = tail.lastIndexOf("__");
+  const afterDunder = dunder >= 0 ? tail.slice(dunder + 2) : tail;
+  return afterDunder
+    .replace(/^mcp_(?:agyrs_agyrs_|agyrs_|basic[-_]memory_)/i, "")
+    .replace(/^agyrs_/i, "");
+}
+
 function isFileReadTool(toolName?: string, kind?: string): boolean {
   if (kind === "file read") return true;
   if (!toolName) return false;
-  const bare = toolName.split(/[./:]/).pop() ?? toolName;
-  return FILE_READ_TOOL_RE.test(bare);
+  return FILE_READ_TOOL_RE.test(normalizeBareToolName(toolName));
+}
+
+function isReadOnlySearchTool(toolName?: string): boolean {
+  if (!toolName) return false;
+  return READ_ONLY_SEARCH_TOOL_RE.test(normalizeBareToolName(toolName));
 }
 
 function isControlOrUiTool(toolName?: string): boolean {
   if (!toolName) return false;
-  const bare = toolName.split(/[./:]/).pop() ?? toolName;
-  return NON_ERROR_BODY_TOOL_RE.test(bare);
+  return NON_ERROR_BODY_TOOL_RE.test(normalizeBareToolName(toolName));
 }
 
 function detectJsonErrorObject(trimmed: string): string | undefined {
@@ -294,7 +309,7 @@ export function detectErrorToolResult(
   // "Traceback", or test assertions; orchestration/UI tools carry system-message
   // summaries quoting test failures. Only exempt them after structured JSON
   // errors and leading errors have already been checked above.
-  if (isFileReadTool(toolName, kind) || isControlOrUiTool(toolName)) {
+  if (isFileReadTool(toolName, kind) || isReadOnlySearchTool(toolName) || isControlOrUiTool(toolName)) {
     return { isError: false };
   }
 

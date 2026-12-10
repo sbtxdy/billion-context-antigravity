@@ -48,7 +48,7 @@
 ├── bili-antigravity.json          # Antigravity 专用代理预设配置
 ├── launch-antigravity.cmd         # 终端入口：启动代理并以代理模式打开 Antigravity
 ├── launch-antigravity-silent.vbs  # 静默弹窗入口（适合放桌面快捷方式）
-├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -Gui / -Port）
+├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -ReloadConfig / -ForceRestart / -IdleWaitTimeoutSec / -Gui / -Port）
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
 ├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
@@ -101,7 +101,10 @@ npm run build
   # 强制关闭已有 Antigravity 并重启进入代理模式
   .\launch-antigravity.ps1 -Restart
 
-  # 强制重启本地代理（例如修改配置或重新构建后）
+  # 仅修改 bili-antigravity.json 后零中断热重载配置（无需重启进程）
+  .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig
+
+  # 重建 dist/index.js 或配置需重启生效后重启本地代理（默认等待活跃请求空闲，加 -ForceRestart 可强制中断）
   .\launch-antigravity.ps1 -ProxyOnly -RestartProxy
 
   # 自定义监听端口（默认 8787）
@@ -125,7 +128,7 @@ git pull
 cd billion-context-patched
 npm run build
 
-# 3. 返回仓库根目录安全热重启本地代理（或重启 Antigravity）
+# 3. 返回仓库根目录安全重启本地代理（等待活跃请求空闲后切换；仅改配置可用 -ReloadConfig 零中断重载）
 cd ..
 .\launch-antigravity.ps1 -ProxyOnly -RestartProxy
 ```

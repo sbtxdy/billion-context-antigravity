@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCacheReport, type CacheSample, type CoreMessage, type FoldEvent, type CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, noteInboundMessages, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
+import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, noteInboundMessages, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
 import { METADATA_CANONICAL_SYS_FP } from "../src/fold-reconcile.ts";
 import type { Session } from "../src/session.ts";
 
@@ -1340,6 +1340,41 @@ test("warm key/restart dust and Gemini-4 sdtr stay out of key/restart drop bucke
     assert.equal(idleLed.lines[1]!.rs, 1);
 });
 
+test("Gemini-4 small-delta large cache collapse (tr > 2050) does not stamp sdtr and still runs detectSeam", () => {
+    const sess = makeSession();
+    const model = "gemini-4-hydrogen-xhigh";
+    const upstream = "https://sdtr-bound.local";
+    sess.metadata.lastModel = model;
+
+    const baseContents = [
+        { role: "user", parts: [{ text: "prefix " + "a".repeat(200) }] },
+        { role: "model", parts: [{ text: "response " + "b".repeat(200) }] },
+    ];
+    const b1 = { contents: baseContents };
+    const b2 = {
+        contents: [
+            ...baseContents,
+            { role: "user", parts: [{ text: "small tail nudge" }] },
+        ],
+    };
+
+    noteForwardedBody(sess, JSON.stringify(b1), 2, undefined, undefined, b1);
+    settleUsageReport(sess, { total: 300_000, reportedCached: 295_000, output: 10, protocol: "google", upstream, model });
+
+    noteForwardedBody(sess, JSON.stringify(b2), 2, undefined, undefined, b2);
+    settleUsageReport(sess, { total: 301_500, reportedCached: 30_500, output: 10, protocol: "google", upstream, model });
+
+    const led = getCacheLedger(sess);
+    const line2 = led.lines[1]!;
+    assert.equal(line2.sdtr, undefined, "tr > GEMINI4_TAIL_GRANULARITY_MAX_TOKENS must not stamp sdtr=1");
+    assert.equal(led.agg.tailGranularityHits ?? 0, 0, "large cache collapse must not count as tailGranularityHits");
+    assert.equal(line2.prov, "side", "detectSeam must still classify short-gap stable-prefix collapse as provider-side");
+
+    const rep = buildSessionCacheReport(sess);
+    assert.equal(rep.seam.providerSide.count, 1);
+    assert.equal(rep.seam.providerSide.missed, 269_500);
+});
+
 test("batch-prune seam attributes to ttl when idle past TTL with cached=0, and stays batch-prune when warm or partially cached", () => {
     const mkBody = (tag: string) => ({
         contents: [
@@ -1408,4 +1443,132 @@ test("batch-prune seam attributes to ttl when idle past TTL with cached=0, and s
     assert.equal(ledPartial.lines[1]!.prov, "batch-prune");
     assert.equal(repPartial.seam.batchPrune.count, 1);
     assert.equal(repPartial.seam.providerTtl.count, 0);
+});
+
+test("midExplained includes ttl-attributed batch-prune seams and CACHE INVALIDATION credits batchPrune/ephemeralLoop seams", async () => {
+    const mkBody = (msgs: Array<{ role: string; text: string }>) => ({
+        systemInstruction: { parts: [{ text: "sys" }] },
+        contents: msgs.map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
+    });
+    const mkSess = (id: string) =>
+        ({
+            id,
+            metadata: {},
+            stats: {},
+            state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, tokenSnapshot: {} },
+        }) as unknown as Session;
+
+    // 1. idle-cold-cache batch-prune with ttlExpired && cached=0 books prov="ttl" and counts as midExplained (0 unexplained)
+    const sCold = mkSess("mid-ttl-explained");
+    const tNow = Date.now();
+    const b1 = mkBody([
+        { role: "user", text: "prefix " + "a".repeat(1200) },
+        { role: "model", text: "mid v1 " + "b".repeat(200) },
+    ]);
+    const b2 = mkBody([
+        { role: "user", text: "prefix " + "a".repeat(1200) },
+        { role: "model", text: "mid v2 " + "b".repeat(200) },
+    ]);
+    noteForwardedBody(sCold, JSON.stringify(b1), 2, undefined, undefined, b1);
+    settleUsageReport(sCold, { total: 100_000, reportedCached: 95_000, output: 10, protocol: "google", upstream: "https://mid-ttl.local" });
+    const ledCold = getCacheLedger(sCold);
+    ledCold.lines[0]!.at = tNow - 1_200_000;
+    sCold.metadata.batchPrune = {
+        commits: 1,
+        committed: { m1: { kind: "idle-cold-cache", savedTokens: 15_000, committedAtTurn: 2, committedAt: tNow - 10 } },
+    };
+    noteForwardedBody(sCold, JSON.stringify(b2), 2, undefined, undefined, b2);
+    settleUsageReport(sCold, { total: 100_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://mid-ttl.local" });
+    const repCold = buildSessionCacheReport(sCold);
+    assert.equal(ledCold.lines[1]!.prov, "ttl");
+    assert.equal(repCold.stability.mid, 1);
+    assert.equal(repCold.stability.midExplained, 1, "ttl-attributed idle-cold-cache batch-prune must not leave 1 unexplained mid divergence");
+    assert.equal(repCold.seam.suspects, 0);
+
+    // 2. batchPrune + ephemeralLoop re-bills close in CACHE INVALIDATION and suppress false "no observable cause" warning
+    const sSeam = mkSess("invalidation-local-seams");
+    const baseMsgs = [
+        { role: "user", text: "history prefix " + "h".repeat(200) },
+        { role: "model", text: "middle content " + "m".repeat(200) },
+        { role: "user", text: "tail question" },
+    ];
+    const bWarm = mkBody(baseMsgs);
+    noteForwardedBody(sSeam, JSON.stringify(bWarm), 3, undefined, undefined, bWarm);
+    settleUsageReport(sSeam, { total: 350_000, reportedCached: 340_000, output: 10, protocol: "google", upstream: "https://seam-inv.local" });
+
+    // 2a. emergency-snip commit breaks mid-history prefix -> batchPrune bucket
+    const bSnip = mkBody([
+        baseMsgs[0]!,
+        { role: "model", text: "[acp-stored #m00002]" },
+        baseMsgs[2]!,
+    ]);
+    sSeam.metadata.batchPrune = {
+        commits: 1,
+        committed: { m2: { kind: "emergency-snip", savedTokens: 20_000, committedAtTurn: 3, committedAt: getCacheLedger(sSeam).lines[0]!.at + 5 } },
+    };
+    noteForwardedBody(sSeam, JSON.stringify(bSnip), 3, undefined, undefined, bSnip);
+    settleUsageReport(sSeam, { total: 340_000, reportedCached: 20_000, output: 10, protocol: "google", upstream: "https://seam-inv.local" });
+
+    // 2b. ephemeral proxy loop round 1 -> round 2 -> rollback on next client turn -> ephemeralLoop bucket
+    const bPreLoop = mkBody([
+        baseMsgs[0]!,
+        { role: "model", text: "[acp-stored #m00002]" },
+        baseMsgs[2]!,
+    ]);
+    const bLoop = mkBody([
+        baseMsgs[0]!,
+        { role: "model", text: "[acp-stored #m00002]" },
+        baseMsgs[2]!,
+        { role: "model", text: "calling acp_retrieve" },
+        { role: "user", text: "[acp-retrieved #m00002]" },
+    ]);
+    await withCacheCapture(sSeam, async () => {
+        noteForwardedBody(sSeam, JSON.stringify(bPreLoop), 3, undefined, undefined, bPreLoop);
+        settleUsageReport(sSeam, { total: 342_000, reportedCached: 340_000, output: 10, protocol: "google", upstream: "https://seam-inv.local" });
+        noteForwardedBody(sSeam, JSON.stringify(bLoop), 5, undefined, undefined, bLoop);
+        settleUsageReport(sSeam, { total: 345_000, reportedCached: 342_000, output: 10, protocol: "google", upstream: "https://seam-inv.local" });
+    });
+
+    const bAfterLoop = mkBody([
+        baseMsgs[0]!,
+        { role: "model", text: "[acp-stored #m00002]" },
+        baseMsgs[2]!,
+        { role: "model", text: "final answer" },
+        { role: "user", text: "next user turn" },
+    ]);
+    await withCacheCapture(sSeam, async () => {
+        noteForwardedBody(sSeam, JSON.stringify(bAfterLoop), 5, undefined, undefined, bAfterLoop);
+        settleUsageReport(sSeam, { total: 350_000, reportedCached: 20_000, output: 10, protocol: "google", upstream: "https://seam-inv.local" });
+    });
+
+    const repSeam = buildSessionCacheReport(sSeam);
+    assert.equal(repSeam.seam.batchPrune.count, 1);
+    assert.equal(repSeam.seam.ephemeralLoop.count, 1);
+    assert.equal(repSeam.invalidation.batchPrune, repSeam.seam.batchPrune.missed);
+    assert.equal(repSeam.invalidation.ephemeralLoop, repSeam.seam.ephemeralLoop.missed);
+    assert.ok(repSeam.invalidation.batchPrune > 300_000);
+    assert.ok(repSeam.invalidation.ephemeralLoop > 300_000);
+    const named =
+        repSeam.invalidation.model +
+        repSeam.invalidation.effort +
+        repSeam.invalidation.key +
+        repSeam.invalidation.prompt +
+        repSeam.invalidation.projection +
+        repSeam.invalidation.wire +
+        repSeam.invalidation.upstream +
+        repSeam.invalidation.restart +
+        repSeam.invalidation.tailGranularity +
+        repSeam.invalidation.batchPrune +
+        repSeam.invalidation.ephemeralLoop +
+        repSeam.invalidation.emergencyTruncate +
+        repSeam.invalidation.orphanSweep +
+        repSeam.invalidation.rewind +
+        repSeam.invalidation.client;
+    assert.equal(named + repSeam.invalidation.remaining, repSeam.totals.ttlRepay, "named + remaining must close exactly to ttlRepay");
+    assert.equal(repSeam.invalidation.remaining, 0);
+
+    const rendered = handleAcpCache(sSeam).text;
+    assert.match(rendered, /batch prune:/);
+    assert.match(rendered, /ephemeral loop:/);
+    assert.doesNotMatch(rendered, /no observable cause/i);
 });

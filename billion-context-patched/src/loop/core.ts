@@ -46,6 +46,8 @@ export const MAX_LOOP_ROUNDS = 10;
 const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
 const IN_TURN_MAX_RETRIEVE_HITS = 8;
 const IN_TURN_MAX_RETRIEVE_ROUNDS = 4;
+const IN_TURN_MAX_SEARCH_HITS = 8;
+const IN_TURN_MARKER_CONSOLIDATE_MIN = 3;
 
 /** Keep the shared view's identity without expanding long histories into function arguments. */
 function replaceMessages(target: CoreMessage[], source: readonly CoreMessage[]): void {
@@ -705,6 +707,7 @@ export async function* runCompressLoop(
     let turnRetrieveHits = 0;
     let turnRetrieveRounds = 0;
     let turnRetrievedInlineTokens = 0;
+    let turnSearchHits = 0;
     const turnRetrieveCountByRef = new Map<string, number>();
     const turnExportedRetrievePathByRef = new Map<string, string>();
     interface PersistentLoopBaseline {
@@ -1569,8 +1572,18 @@ export async function* runCompressLoop(
 
             let realCalls = 0;
             let roundExecutedRetrieve = false;
+            let roundRetrievedInlineTokens = 0;
             const realToolCalls: ToolCallEmit[] = [];
             const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
+            type RoundMarkerEntry =
+                | { kind: "immediate"; name: string; text: string }
+                | { kind: "retrieve-group" }
+                | { kind: "search-group" };
+            const roundMarkerQueue: RoundMarkerEntry[] = [];
+            const roundRetrieveMarkers: { name: string; ref: string; text: string }[] = [];
+            const roundSearchMarkers: { text: string }[] = [];
+            let hasRetrieveGroupSlot = false;
+            let hasSearchGroupSlot = false;
             // #5220: the marker lines ACTUALLY streamed to the client this round
             // (deduped, same order as the stream). On a failed-only round this IS
             // the recovery receipt the retry body must carry — reconstructing it
@@ -1601,20 +1614,21 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const isRetrieveCall = ccrEnabled(ctx.session) && call.name === retrieveToolName(ctx.session);
+                    const isSearchCall = call.name === "search_context";
                     const rawRetrieveRef = isRetrieveCall && typeof parsedArgs.ref === "string" ? parsedArgs.ref.trim() : "";
                     const loopContextLimit = ctx.config.modelContextLimit ?? 0;
                     const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
+                    const projectedLoopTokens = currentLoopTokens + roundRetrievedInlineTokens;
                     let result: ProxyToolResult;
                     if (
                         isRetrieveCall &&
-                        round >= 2 &&
                         turnRetrieveHits >= 2 &&
                         loopContextLimit > 0 &&
-                        currentLoopTokens >= loopContextLimit * 0.90
+                        projectedLoopTokens >= loopContextLimit * 0.90
                     ) {
-                        ctx.log(`[acp-loop] round ${round}: blocked ${call.name} under high context pressure (${currentLoopTokens}/${loopContextLimit} tok, ${turnRetrieveHits} retrieve(s) / ~${turnRetrievedInlineTokens} tok already inline this turn)`);
+                        ctx.log(`[acp-loop] round ${round}: blocked ${call.name} under high context pressure (${projectedLoopTokens}/${loopContextLimit} tok, ${turnRetrieveHits} retrieve(s) / ~${turnRetrievedInlineTokens} tok already inline this turn)`);
                         result = toolFail(
-                            `[${call.name} PAUSED: context is at ${Math.round((currentLoopTokens / loopContextLimit) * 100)}% (${currentLoopTokens}/${loopContextLimit} tok) after ${turnRetrieveHits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
+                            `[${call.name} PAUSED: context is at ${Math.round((projectedLoopTokens / loopContextLimit) * 100)}% (${projectedLoopTokens}/${loopContextLimit} tok) after ${turnRetrieveHits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
                         );
                     } else if (isRetrieveCall && rawRetrieveRef && turnExportedRetrievePathByRef.has(rawRetrieveRef)) {
                         const exportedPath = turnExportedRetrievePathByRef.get(rawRetrieveRef)!;
@@ -1632,7 +1646,7 @@ export async function* runCompressLoop(
                         result = toolOk(
                             `[${call.name} PAUSED for #${rawRetrieveRef}: already retrieved ${count}× in this turn. Stop re-paging #${rawRetrieveRef} and use the slices or exported file already returned above.]`,
                         );
-                    } else if (isRetrieveCall && round >= 2 && turnRetrieveHits >= IN_TURN_MAX_RETRIEVE_HITS) {
+                    } else if (isRetrieveCall && turnRetrieveHits >= IN_TURN_MAX_RETRIEVE_HITS) {
                         ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve hit limit ${IN_TURN_MAX_RETRIEVE_HITS})`);
                         result = toolOk(
                             `[${call.name} PAUSED: reached ${turnRetrieveHits} in-turn retrieval(s) (budget ${IN_TURN_MAX_RETRIEVE_HITS}). Stop paging archived blobs and produce your response or host tool call now using the retrieved content above.]`,
@@ -1641,6 +1655,11 @@ export async function* runCompressLoop(
                         ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve round limit ${IN_TURN_MAX_RETRIEVE_ROUNDS})`);
                         result = toolOk(
                             `[${call.name} PAUSED: reached ${turnRetrieveRounds} in-turn retrieval round(s) (budget ${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds / ${IN_TURN_MAX_RETRIEVE_HITS} hits). Stop serial paging and produce your response or host tool call now using the retrieved content above; batch multiple ${call.name} calls in one turn when needed.]`,
+                        );
+                    } else if (isSearchCall && turnSearchHits >= IN_TURN_MAX_SEARCH_HITS) {
+                        ctx.log(`[acp-loop] round ${round}: paused search_context (in-turn search hit limit ${IN_TURN_MAX_SEARCH_HITS})`);
+                        result = toolOk(
+                            `[search_context PAUSED: reached ${turnSearchHits} in-turn search(es) (budget ${IN_TURN_MAX_SEARCH_HITS}). Stop issuing additional search_context queries this turn and produce your response or host tool call now using the matches already returned above.]`,
                         );
                     } else {
                         result = await withSessionLock(ctx.session, async () => {
@@ -1656,10 +1675,15 @@ export async function* runCompressLoop(
                         if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${call.name} skipped:`)) {
                             turnRetrieveHits += 1;
                             roundExecutedRetrieve = true;
-                            turnRetrievedInlineTokens += Math.ceil(result.text.length / 4);
+                            const calFactor = Math.min(2.0, Math.max(1.0, currentCalibrationFactor(ctx.session.stats) ?? 1.0));
+                            const estInlineTok = Math.ceil(((result.text.length + call.arguments.length) / 4) * calFactor);
+                            roundRetrievedInlineTokens += estInlineTok;
+                            turnRetrievedInlineTokens += estInlineTok;
                             if (rawRetrieveRef) {
                                 turnRetrieveCountByRef.set(rawRetrieveRef, (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) + 1);
                             }
+                        } else if (isSearchCall && result.outcome === "success" && !result.text.startsWith("[search_context skipped:")) {
+                            turnSearchHits += 1;
                         }
                     }
                     if (round === MAX_LOOP_ROUNDS - 1) {
@@ -1670,18 +1694,90 @@ export async function* runCompressLoop(
                     }
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
-                        const markerKey = `${call.name}\u0000${result.text}`;
-                        if (seenMarkers.has(markerKey)) {
-                            ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
+                        const isBatchableRetrieve =
+                            isRetrieveCall &&
+                            result.outcome === "success" &&
+                            result.text.trimStart().startsWith("[acp-retrieved ");
+                        const isBatchableSearch =
+                            isSearchCall &&
+                            result.outcome === "success" &&
+                            !result.text.startsWith("[search_context skipped:") &&
+                            !result.text.startsWith("[search_context PAUSED:");
+                        if (isBatchableRetrieve) {
+                            roundRetrieveMarkers.push({ name: call.name, ref: rawRetrieveRef, text: result.text });
+                            if (!hasRetrieveGroupSlot) {
+                                hasRetrieveGroupSlot = true;
+                                roundMarkerQueue.push({ kind: "retrieve-group" });
+                            }
+                        } else if (isBatchableSearch) {
+                            roundSearchMarkers.push({ text: result.text });
+                            if (!hasSearchGroupSlot) {
+                                hasSearchGroupSlot = true;
+                                roundMarkerQueue.push({ kind: "search-group" });
+                            }
                         } else {
-                            seenMarkers.add(markerKey);
-                            yield adapter.emitMarker(call.name, result.text);
-                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
+                            roundMarkerQueue.push({ kind: "immediate", name: call.name, text: result.text });
                         }
                     }
                 } else {
                     realToolCalls.push(call);
                     realCalls += 1;
+                }
+            }
+            if (ctx.visibilityMarkers !== false) {
+                const emitUniqueMarker = (name: string, text: string): Buffer | undefined => {
+                    const markerKey = `${name}\u0000${text}`;
+                    if (seenMarkers.has(markerKey)) {
+                        ctx.log(`[acp-loop] suppressed duplicate ${name} status marker (identical failure repeated this request)`);
+                        return undefined;
+                    }
+                    seenMarkers.add(markerKey);
+                    streamedMarkers.push(buildVisibilityMarker(name, text));
+                    return adapter.emitMarker(name, text);
+                };
+                for (const entry of roundMarkerQueue) {
+                    if (entry.kind === "retrieve-group") {
+                        if (roundRetrieveMarkers.length < IN_TURN_MARKER_CONSOLIDATE_MIN) {
+                            for (const item of roundRetrieveMarkers) {
+                                const buf = emitUniqueMarker(item.name, item.text);
+                                if (buf) yield buf;
+                            }
+                        } else {
+                            const uniqueRefs: string[] = [];
+                            const seenRefs = new Set<string>();
+                            for (const item of roundRetrieveMarkers) {
+                                if (item.ref && !seenRefs.has(item.ref)) {
+                                    seenRefs.add(item.ref);
+                                    uniqueRefs.push(`#${item.ref}`);
+                                }
+                            }
+                            const refList =
+                                uniqueRefs.length === 0
+                                    ? ""
+                                    : uniqueRefs.length <= 4
+                                        ? uniqueRefs.join(", ")
+                                        : `${uniqueRefs.slice(0, 4).join(", ")} (+${uniqueRefs.length - 4} more)`;
+                            const summaryText = refList
+                                ? `[acp-retrieved ${roundRetrieveMarkers.length} slice(s): ${refList}]`
+                                : `[acp-retrieved ${roundRetrieveMarkers.length} slice(s)]`;
+                            const buf = emitUniqueMarker(roundRetrieveMarkers[0]!.name, summaryText);
+                            if (buf) yield buf;
+                        }
+                    } else if (entry.kind === "search-group") {
+                        if (roundSearchMarkers.length < IN_TURN_MARKER_CONSOLIDATE_MIN) {
+                            for (const item of roundSearchMarkers) {
+                                const buf = emitUniqueMarker("search_context", item.text);
+                                if (buf) yield buf;
+                            }
+                        } else {
+                            const summaryText = `[Searched ${roundSearchMarkers.length} queries in folded context]`;
+                            const buf = emitUniqueMarker("search_context", summaryText);
+                            if (buf) yield buf;
+                        }
+                    } else {
+                        const buf = emitUniqueMarker(entry.name, entry.text);
+                        if (buf) yield buf;
+                    }
                 }
             }
             if (roundExecutedRetrieve) turnRetrieveRounds += 1;

@@ -247,6 +247,7 @@ export async function prepareGoogle(
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
+    let snipYieldGrantedThisTurn = false;
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltContents: GoogleContent[] = Array.isArray(parsed.contents) ? parsed.contents : [];
     let toolsOut: GoogleTool[] | undefined = parsed.tools;
@@ -798,6 +799,10 @@ export async function prepareGoogle(
                 ? bpCfg.snipTriggerRatio
                 : 0.85;
         const snipHardCliffRatio = deferTruncateToPostSnip ? Math.min(0.92, loopConfig.truncate.threshold) : 0.92;
+        const snipYieldCliffRatio =
+            bpCfg?.snipYieldToCompress === true
+                ? Math.min(0.92, Math.max(snipHardCliffRatio, snipTriggerRatio + 0.04))
+                : snipHardCliffRatio;
         const preSnipUsageRatio =
             config.modelContextLimit > 0
                 ? Math.max(0, effectiveTokenCount - ccrNewSavedTokens) / config.modelContextLimit
@@ -809,7 +814,7 @@ export async function prepareGoogle(
             bpCfg.snipEnabled === true &&
             bpCfg.snipYieldToCompress === true &&
             preSnipUsageRatio >= snipTriggerRatio &&
-            preSnipUsageRatio < snipHardCliffRatio;
+            preSnipUsageRatio < snipYieldCliffRatio;
         const snipYieldAvailable = inPreSnipYieldBand && canGrantSnipYieldNudge(session);
         const rawPressureCooldownHold =
             nudgeEligible &&
@@ -901,6 +906,7 @@ export async function prepareGoogle(
             session.stats.pendingFoldPrune === true ||
             (session.stats.pendingFoldPrune === undefined && session.stats.pendingFoldUsage === true);
         let snipYieldedThisTurn = false;
+        let nudgeSuppressedBySameTurnSnip = false;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
@@ -1008,6 +1014,8 @@ export async function prepareGoogle(
                 retrieveToolName: retrieveToolName(session),
                 allowCcrArchive: ccrEnabled(session),
                 excludeTools: resolvedCfg.ccr?.excludeTools,
+                protectedTools: config.protectedTools,
+                protectedLatestTools: config.protectedLatestTools,
                 ccrPreview: resolvedCfg.ccr
                     ? {
                         maxHeadChars: resolvedCfg.ccr.maxHeadChars,
@@ -1019,6 +1027,7 @@ export async function prepareGoogle(
                 currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
+                ...(bpCfg?.snipYieldToCompress === true ? { yieldCliffRatio: snipYieldCliffRatio } : {}),
                 deferSnipForPendingCompress:
                     willInjectNudge &&
                     turn.nudge?.shouldInject === true &&
@@ -1028,6 +1037,28 @@ export async function prepareGoogle(
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (bpRes.gateReason === "awaiting-compress") snipYieldedThisTurn = true;
+            if (
+                willInjectNudge &&
+                bpRes.snipCommittedCount > 0 &&
+                bpRes.committedSavingsTokens > 0 &&
+                config.modelContextLimit > 0
+            ) {
+                const postSnipUsageRatio =
+                    Math.max(0, effectiveTokenCount - ccrNewSavedTokens - bpRes.committedSavingsTokens) /
+                    config.modelContextLimit;
+                if (bpRes.snipSoftExcludedCount > 0) {
+                    log(
+                        "info",
+                        `[${sessionId}] [batch-prune] emergency-snip archived ${bpRes.snipSoftExcludedCount} excludeTools item(s) — keeping compress nudge so the model folds cleanly instead of re-fetching`,
+                    );
+                } else if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct) {
+                    nudgeSuppressedBySameTurnSnip = true;
+                    log(
+                        "info",
+                        `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%) — skipping stale pre-snip nudge`,
+                    );
+                }
+            }
             if (hasPendingFoldPrune) {
                 session.stats.pendingFoldPrune = false;
             }
@@ -1064,7 +1095,7 @@ export async function prepareGoogle(
             } else if (session.transient) {
                 delete session.transient.lastBatchPruneDeferredSig;
             }
-            if (deferTruncateToPostSnip) {
+            if (deferTruncateToPostSnip && !snipYieldedThisTurn) {
                 const postSnipTokens = Math.max(
                     0,
                     snipCurrentTokens
@@ -1409,7 +1440,7 @@ export async function prepareGoogle(
                 }
             }
         }
-        if (willInjectNudge && turn.nudge) {
+        if (willInjectNudge && !nudgeSuppressedBySameTurnSnip && turn.nudge) {
             const deliverNudgeText = (finalText: string): void => {
                 const anchorId = !isTitleGen ? findGoogleNudgeAnchorId(egressMessages) : undefined;
                 if (anchorId && hasLatchedNudgeAt(session.metadata, anchorId, finalText)) {
@@ -1419,7 +1450,7 @@ export async function prepareGoogle(
                 }
                 appendSanctionedTail(finalText);
                 nudgeOutcome = "injected";
-                if (isKernelPressureNudge) {
+                if (isKernelPressureNudge || snipYieldedThisTurn) {
                     pressureNudgeGateRollback = snapshotPressureNudgeGate(session);
                     stampPressureNudgeGate(
                         session,
@@ -1479,7 +1510,10 @@ export async function prepareGoogle(
             if (breakerRescueRollback && nudgeOutcome !== "injected" && rollbackBreakerRescued(session)) {
                 breakerRescueRollback = false;
             }
-        } else if ((emergencyPressureHeld || heldByLatchCap || heldByPressureCooldown) && !deferredForSysPromptChange && !nudgeHeldAfterReject) {
+            if (nudgeOutcome === "injected" && (snipYieldBypassedPressureGate || snipYieldedThisTurn)) {
+                snipYieldGrantedThisTurn = true;
+            }
+        } else if ((emergencyPressureHeld || heldByLatchCap || heldByPressureCooldown || nudgeSuppressedBySameTurnSnip) && !deferredForSysPromptChange && !nudgeHeldAfterReject) {
             nudgeOutcome = "gated";
         }
         // If the kernel stamped lastNudgeShownTokens during processTurn but the
@@ -1546,7 +1580,7 @@ export async function prepareGoogle(
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
     getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
     if (willMarkDirty) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, ...(snipYieldGrantedThisTurn ? { snipYieldGranted: true } : {}), nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

@@ -48,7 +48,7 @@ import {
     stampPressureNudgeGate,
 } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import { nudgeSuppressed, SELF_HEAL_SUPPRESS_CAP_MS } from "../src/session-self-heal.ts";
+import { evaluateSelfHealRound, nudgeSuppressed, SELF_HEAL_SUPPRESS_CAP_MS } from "../src/session-self-heal.ts";
 import {
     _resetSessionsForTest,
     closeSessionStorage,
@@ -1990,6 +1990,7 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
     );
     runJudge(t1);
     assert.equal(t1.nudgeOutcome, "injected");
+    assert.equal(t1.snipYieldGranted, undefined);
     assert.equal((session.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, undefined);
     assert.equal(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0), 0);
 
@@ -2015,6 +2016,7 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
     );
     runJudge(t2);
     assert.equal(t2.nudgeOutcome, "injected", "pre-snip band must bypass pressure cooldown once so model sees compress nudge");
+    assert.equal(t2.snipYieldGranted, true, "one-shot pre-snip yield must flag snipYieldGranted for self-heal deferral");
     assert.ok((t2.sanctionedTailTexts?.length ?? 0) > 0);
     assert.ok(logs2.some((l) => l.includes("[pressure-nudge-gate] bypassing cooldown once for pre-snip compress yield")));
     assert.equal((session.metadata.pressureNudgeGate as Record<string, unknown>).snipYieldGranted, true);
@@ -2042,6 +2044,7 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
     );
     runJudge(t3);
     assert.equal(t3.nudgeOutcome, "gated", "without a fold, second turn must stay gated rather than bypassing cooldown repeatedly");
+    assert.equal(t3.snipYieldGranted, undefined);
     assert.ok(logs3.some((l) => l.includes("gate=emergency-snip")), "emergency-snip must fire as safety net once one-shot yield is spent");
     assert.ok(((session.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
     assert.ok(verdicts.length >= 3, `expected >=3 invariant-judge verdicts across 3 turns, got ${verdicts.length}`);
@@ -2051,4 +2054,266 @@ test("prepareGoogle coordinates pressure-nudge-gate cooldown with snipYieldToCom
     } finally {
         _setInvariantJudgeForTest(false);
     }
+});
+
+test("prepareGoogle coordinates snipYieldGranted with self-heal and skips stale pre-snip nudge when same-turn emergency-snip drops usage below maxContextLimitPct", async () => {
+    const modelLimit = 524_288;
+    const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19999", modelLimit, {
+        maxContextLimit: "78%",
+        emergencyThresholdPercent: "90%",
+        nudgeMinUsage: "62%",
+        nudgeGrowthTokens: 180_000,
+        tierNudgeTokens: { t1: 1_000 },
+        ccr: { enabled: true, minToolTokens: 100_000, excludeTools: [] },
+        batchPrune: {
+            enabled: true,
+            snipEnabled: true,
+            snipTriggerRatio: 0.88,
+            snipTargetRatio: 0.74,
+            snipKeepRecentMessages: 2,
+            snipMinToolTokens: 200,
+            snipYieldToCompress: true,
+            minSavingsTokens: 2_000,
+        },
+    });
+    const core = createCore();
+    const prompts = defaultPrompts;
+    const surface = { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as any;
+
+    // Part A: pre-snip yield turn at idleStreak=4 sets snipYieldGranted=true so self-heal stays unarmed
+    const sYield = createSession("snip-yield-self-heal-defer");
+    sYield.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(sYield, { enabled: true, minToolTokens: 100_000, excludeTools: [] });
+    const yieldBody = {
+        contents: makeToolLoopContents(16, 10_000),
+        systemInstruction: { parts: [{ text: "system base" }] },
+    };
+    settleUsageReport(sYield, { total: 465_000, reportedCached: 455_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    for (let i = 0; i < 4; i++) {
+        evaluateSelfHealRound(sYield, {
+            pluginHeaderPresent: false,
+            biliToolsDeclared: false,
+            nudgeActive: true,
+            biliToolUses: 0,
+            degradeAvailable: true,
+        }, () => {});
+    }
+    const prepYield = await prepareGoogle(
+        yieldBody,
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        () => {},
+        sYield,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(prepYield.nudgeOutcome, "injected");
+    assert.equal(prepYield.snipYieldGranted, true);
+    evaluateSelfHealRound(sYield, {
+        pluginHeaderPresent: false,
+        biliToolsDeclared: false,
+        nudgeActive: prepYield.nudgeOutcome === "injected",
+        biliToolUses: 0,
+        degradeAvailable: true,
+        deferIdleSuppress: prepYield.snipYieldGranted === true,
+    }, () => {});
+    assert.equal(nudgeSuppressed(sYield), false, "feeding snipYieldGranted=true must prevent self-heal suppress-nudge at streak=4");
+    evaluateSelfHealRound(sYield, {
+        pluginHeaderPresent: false,
+        biliToolsDeclared: false,
+        nudgeActive: true,
+        biliToolUses: 0,
+        degradeAvailable: true,
+    }, () => {});
+    assert.equal(nudgeSuppressed(sYield), true, "next non-yield ignored nudge completes streak=5 and suppresses");
+
+    // Part B1: hardCliff same-turn emergency-snip drops usage from 92.5% to <78% -> stale pre-snip nudge skipped ("gated")
+    const sRelieved = createSession("hardcliff-snip-relieves-nudge");
+    sRelieved.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(sRelieved, { enabled: true, minToolTokens: 100_000, excludeTools: [] });
+    settleUsageReport(sRelieved, { total: 485_000, reportedCached: 470_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const logsRelieved: string[] = [];
+    const prepRelieved = await prepareGoogle(
+        {
+            contents: makeToolLoopContents(16, 40_000),
+            systemInstruction: { parts: [{ text: "system base" }] },
+        },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => logsRelieved.push(msg),
+        sRelieved,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(prepRelieved.nudgeOutcome, "gated", "stale pre-snip nudge must be gated when same-turn emergency-snip lowers usage below maxContextLimitPct");
+    assert.equal(prepRelieved.sanctionedTailTexts?.length ?? 0, 0, "no nudge text may be appended after same-turn snip relief");
+    assert.equal(sRelieved.state.nudge.lastNudgeShownTokens, 0, "lastNudgeShownTokens must roll back when pre-snip nudge is skipped");
+    assert.ok(logsRelieved.some((l) => l.includes("skipping stale pre-snip nudge")));
+
+    // Part B2: hardCliff same-turn emergency-snip with small savings leaves post-snip usage >= 78% -> nudge STILL delivered
+    const sStillHigh = createSession("hardcliff-snip-still-high");
+    sStillHigh.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(sStillHigh, { enabled: true, minToolTokens: 100_000, excludeTools: [] });
+    settleUsageReport(sStillHigh, { total: 485_000, reportedCached: 470_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const prepStillHigh = await prepareGoogle(
+        {
+            contents: [
+                ...makeToolLoopContents(3, 16_000),
+                { role: "user", parts: [{ text: "heavy user prompt " + "x".repeat(20_000) }] },
+            ],
+            systemInstruction: { parts: [{ text: "system base" }] },
+        },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        () => {},
+        sStillHigh,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(prepStillHigh.nudgeOutcome, "injected", "emergency nudge must still inject when post-snip usage remains >= maxContextLimitPct");
+    assert.ok((prepStillHigh.sanctionedTailTexts?.length ?? 0) > 0);
+});
+
+test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and preserves compress nudge when hardCliff snips excludeTools", async () => {
+    const modelLimit = 512_000;
+    const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19999", modelLimit, {
+        maxContextLimit: "78%",
+        emergencyThresholdPercent: "90%",
+        nudgeMinUsage: "62%",
+        nudgeGrowthTokens: 180_000,
+        tierNudgeTokens: { t1: 1_000 },
+        ccr: { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] },
+        batchPrune: {
+            enabled: true,
+            snipEnabled: true,
+            snipTriggerRatio: 0.88,
+            snipTargetRatio: 0.74,
+            snipKeepRecentMessages: 2,
+            snipMinToolTokens: 200,
+            snipYieldToCompress: true,
+            minSavingsTokens: 2_000,
+        },
+    });
+    const core = createCore();
+    const prompts = defaultPrompts;
+    const surface = { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as any;
+
+    // 1. Repro 8e7139dd: jump straight to 90.1% (461_167 / 512_000) above truncate.threshold=0.90 but below yieldCliff=0.92.
+    //    Turn 1 yields once (no emergency-snip, no lossy emergency-truncate, injects compress nudge);
+    //    Turn 2 without fold at 90.5% fires emergency-snip as safety net.
+    const sJump = createSession("jump-90pct-yield-once");
+    sJump.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(sJump, { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] });
+    const jumpLogs1: string[] = [];
+    settleUsageReport(sJump, { total: 461_167, reportedCached: 398_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const p1 = await prepareGoogle(
+        {
+            contents: makeToolLoopContents(16, 12_000),
+            systemInstruction: { parts: [{ text: "system base" }] },
+        },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => jumpLogs1.push(msg),
+        sJump,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(p1.nudgeOutcome, "injected", "90.1% jump must deliver one-shot pre-snip compress nudge");
+    assert.equal(p1.snipYieldGranted, true);
+    assert.equal(((sJump.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0), 0, "must defer emergency-snip below 92% yieldCliff on Turn 1");
+    assert.equal(sJump.state.emergencyTruncateLatch, undefined, "must not lossy-truncate on one-shot yield turn");
+
+    const jumpLogs2: string[] = [];
+    settleUsageReport(sJump, { total: 463_500, reportedCached: 455_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const p2 = await prepareGoogle(
+        {
+            contents: [
+                ...makeToolLoopContents(16, 12_000),
+                { role: "model", parts: [{ functionCall: { id: "ex_j", name: "read_file", args: { path: "src/ex_j.ts" } }, thoughtSignature: "sig_ex_j" }] },
+                { role: "user", parts: [{ functionResponse: { id: "ex_j", name: "read_file", response: { content: "more " + "b".repeat(1_200) } } }] },
+            ],
+            systemInstruction: { parts: [{ text: "system base" }] },
+        },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => jumpLogs2.push(msg),
+        sJump,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(p2.nudgeOutcome, "gated");
+    assert.ok(jumpLogs2.some((l) => l.includes("gate=emergency-snip")), "Turn 2 without fold must fire emergency-snip");
+    assert.ok(((sJump.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
+
+    // 2. HardCliff (>= 92%) snip archiving excludeTools (read_file) drops usage < 78%:
+    //    must keep the compress nudge so the model folds cleanly instead of re-fetching via acp_retrieve.
+    const sExcl = createSession("hardcliff-snip-exclude-tools-keeps-nudge");
+    sExcl.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
+    storeEffectiveCcr(sExcl, { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] });
+    settleUsageReport(sExcl, { total: 475_000, reportedCached: 460_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
+    const exclLogs: string[] = [];
+    const pExcl = await prepareGoogle(
+        {
+            contents: makeToolLoopContents(16, 40_000),
+            systemInstruction: { parts: [{ text: "system base" }] },
+        },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => exclLogs.push(msg),
+        sExcl,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.equal(pExcl.nudgeOutcome, "injected", "compress nudge must NOT be suppressed when emergency-snip archived excludeTools");
+    assert.ok((pExcl.sanctionedTailTexts?.length ?? 0) > 0);
+    assert.ok(exclLogs.some((l) => l.includes("keeping compress nudge so the model folds cleanly")));
+    assert.equal(exclLogs.some((l) => l.includes("skipping stale pre-snip nudge")), false);
 });

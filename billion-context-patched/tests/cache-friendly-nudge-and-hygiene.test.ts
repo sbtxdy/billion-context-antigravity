@@ -1201,6 +1201,55 @@ test("AC-R2-5: self-heal resets idleStreak across healthy fold->idle(<35%) cycle
     assert.equal(nudgeSuppressed(stuck), false, "evidence of compression must lift suppress-nudge even on an idle round");
 });
 
+test("self-heal deferIdleSuppress prevents pre-snip yield offer round from tripping suppress-nudge at idleStreak=4", () => {
+    const s = createSession("self-heal-defer-idle-suppress");
+    const logs: string[] = [];
+    for (let i = 0; i < 4; i++) {
+        evaluateSelfHealRound(
+            s,
+            {
+                pluginHeaderPresent: false,
+                biliToolsDeclared: false,
+                nudgeActive: true,
+                biliToolUses: 0,
+                degradeAvailable: true,
+            },
+            (_lvl, msg) => logs.push(msg),
+        );
+    }
+    assert.equal(nudgeSuppressed(s), false, "4 idle rounds must stay one step short of SELF_HEAL_WINDOW");
+
+    // 5th nudged round is a pre-snip yield offer -> deferIdleSuppress holds idleStreak at 4
+    evaluateSelfHealRound(
+        s,
+        {
+            pluginHeaderPresent: false,
+            biliToolsDeclared: false,
+            nudgeActive: true,
+            biliToolUses: 0,
+            degradeAvailable: true,
+            deferIdleSuppress: true,
+        },
+        (_lvl, msg) => logs.push(msg),
+    );
+    assert.equal(nudgeSuppressed(s), false, "pre-snip yield round must not trip suppress-nudge");
+
+    // Next non-deferred ignored nudge completes the 5th real idle round and arms suppress-nudge
+    evaluateSelfHealRound(
+        s,
+        {
+            pluginHeaderPresent: false,
+            biliToolsDeclared: false,
+            nudgeActive: true,
+            biliToolUses: 0,
+            degradeAvailable: true,
+        },
+        (_lvl, msg) => logs.push(msg),
+    );
+    assert.equal(nudgeSuppressed(s), true, "subsequent non-deferred ignored nudge must arm suppress-nudge");
+    assert.ok(logs.some((m) => m.includes("nudge suppressed")));
+});
+
 test("latchedTails enforces count/char caps without eviction, preserves tail-before-nudge order, and prunes sparsely", () => {
     const meta: Record<string, unknown> = {};
     for (let i = 0; i < MAX_LATCHED_TAILS + 3; i++) {
