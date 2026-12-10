@@ -2115,3 +2115,52 @@ test("groundRelativeDates skips historical header dates, uses linear fence/backt
         assert.equal(res.changed, false, `guard phrase "${phrase}" must not be modified, got: ${res.text}`);
     }
 });
+
+test("compress-audit recognizes plural errors/flaked after stripping headers & 0 errors, and ignores control tools for resolution", () => {
+    const knownRefs = new Set(["m00001", "m00002", "m00003"]);
+    const errMsg: CoreMessage = {
+        id: "e-flake",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "bash",
+        text: "FAIL tests/text_wait_tests.rs\n1 failed in timer check\nCommand exited with exit code 1\n" + "pad ".repeat(140),
+    };
+    const planMsg: CoreMessage = {
+        id: "p-ui",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "enter_plan_mode",
+        text: "Plan mode is on. Review run output.",
+    };
+    const stepsMsg: CoreMessage = {
+        id: "p-steps",
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "update_steps",
+        text: "OK",
+    };
+
+    const withFlake = auditCompressedBlock(
+        "b-flk",
+        "Verification & Errors:\n- 0 errors\n- tests/text_wait_tests.rs flaked twice on wall-clock timers",
+        [errMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(withFlake.findings.some((f) => f.code === "missing_error_signal"), false, "flaked must satisfy error mention");
+
+    const zeroOnlyHeader = auditCompressedBlock(
+        "b-zero",
+        "Verification & Errors:\n- 0 errors\nReviewed tests/text_wait_tests.rs output.",
+        [errMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(zeroOnlyHeader.findings.some((f) => f.code === "missing_error_signal"), true, "header + 0 errors alone must still warn on real failure");
+
+    const controlAfterFail = auditCompressedBlock(
+        "b-ctl",
+        "Updated tests/text_wait_tests.rs; all tests pass now.",
+        [errMsg, planMsg, stepsMsg],
+        { config: { enabled: true, minSourceTokens: 200 }, knownRefs, sourceTokens: 600 },
+    );
+    assert.equal(controlAfterFail.findings.some((f) => f.code === "false_resolution_risk"), true, "enter_plan_mode/update_steps must not clear trailing failure");
+});

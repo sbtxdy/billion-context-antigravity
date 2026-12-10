@@ -4946,7 +4946,7 @@ export class UnifiedStore {
     seqByRaw(sessionId: string): Map<string, number> {
         const rows = this.db
             .prepare(
-                "SELECT msg_id, MIN(seq) AS seq, COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL GROUP BY msg_id",
+                "SELECT msg_id, MIN(seq) AS seq, COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL GROUP BY msg_id ORDER BY seq ASC, msg_id ASC",
             )
             .all(sessionId) as Record<string, unknown>[];
         const out = new Map<string, number>();

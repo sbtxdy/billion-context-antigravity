@@ -1470,8 +1470,10 @@ async function handleRequest(
                             ...(v1Replay.dropReasoning ? { dropReasoning: v1Replay.dropReasoning } : {}),
                             ...(v1Replay.attachedTailMessages ? { attachedTailMessages: v1Replay.attachedTailMessages as Prepared["attachedTailMessages"] } : {}),
                             ...(v1Replay.sanctionedLatchedTexts && v1Replay.sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts: v1Replay.sanctionedLatchedTexts } : {}),
+                            ...(v1Replay.sanctionedLatchedMediaFingerprints && v1Replay.sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints: v1Replay.sanctionedLatchedMediaFingerprints } : {}),
                             ...(v1Replay.pendingNudgeLatch ? { pendingNudgeLatch: v1Replay.pendingNudgeLatch } : {}),
                             ...(v1Replay.pendingTailLatches && v1Replay.pendingTailLatches.length > 0 ? { pendingTailLatches: v1Replay.pendingTailLatches } : {}),
+                            ...(v1Replay.pendingMediaTailLatches && v1Replay.pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches: v1Replay.pendingMediaTailLatches } : {}),
                         };
                         return { body: outbound, prepared: replayPrepared };
                     }

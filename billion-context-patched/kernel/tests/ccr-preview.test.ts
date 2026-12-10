@@ -938,3 +938,30 @@ test("tryBuildDiffPreview deprioritizes lockfiles and build artifacts while fall
   assert.equal(lockPrev.tier, "diff");
   assert.ok(lockPrev.preview.includes("file: pnpm-lock.yaml"), lockPrev.preview);
 });
+
+test("detectErrorToolResult exempts control/UI tool prose quoting failures while still catching real errors", () => {
+  const planBody = [
+    "Plan mode is on.",
+    "",
+    "<SYSTEM_MESSAGE>",
+    "Review the execution so far:",
+    "1. **Run 1** (`1090 passed, 1 failed` — timer jitter)",
+    "2. Fixed TypeError in worker loop",
+    "</SYSTEM_MESSAGE>",
+  ].join("\n");
+
+  for (const tool of ["enter_plan_mode", "exit_plan_mode", "update_steps", "update_focus", "ask_question", "notify_user"]) {
+    assert.equal(detectErrorToolResult(planBody, tool).isError, false, `${tool} prose must not be flagged as error`);
+  }
+  assert.equal(detectErrorToolResult(planBody, "bash").isError, true, "bash failure summary still counts as error");
+  assert.equal(
+    detectErrorToolResult(JSON.stringify({ error: "cannot enter plan mode" }), "enter_plan_mode").isError,
+    true,
+    "structured JSON error on control tool still counts as error",
+  );
+  assert.equal(
+    detectErrorToolResult("Error: plan mode rejected", "enter_plan_mode").isError,
+    true,
+    "leading error on control tool still counts as error",
+  );
+});

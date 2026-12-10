@@ -1285,3 +1285,127 @@ test("warm model switch does not open a model cold window for a subsequent unrel
     const l5 = getCacheLedger(session).lines.find((l) => l.seq === 5)!;
     assert.equal(l5.cause, "model", "cold model switch continues to claim subsequent cold rounds");
 });
+
+test("warm key/restart dust and Gemini-4 sdtr stay out of key/restart drop buckets, and long-idle restarts book ttl", () => {
+    // 1. Warm OAuth key rotation with tiny residual (tr=2) and Gemini-4 sdtr (tr<=2050)
+    const keySess = makeSession();
+    keySess.metadata.lastModel = "gemini-4-neon-xhigh";
+    recordCacheSample(keySess, { at: T0 + 1_000, input: 100_000, cached: 98_000, keyFp: "k1", upstream: "https://key-test.local" });
+    // Warm key flip with 2-tok dust
+    recordCacheSample(keySess, { at: T0 + 5_000, input: 100_500, cached: 99_998, keyFp: "k2", upstream: "https://key-test.local" });
+    // Warm key flip with Gemini-4 sdtr (deltaInput=1000 < 2050, tr=1500 <= 2050)
+    recordCacheSample(keySess, { at: T0 + 10_000, input: 101_500, cached: 99_000, keyFp: "k3", upstream: "https://key-test.local" });
+    let rep = buildSessionCacheReport(keySess);
+    assert.equal(rep.keySwitches.count, 0, "warm key dust / sdtr must not count as key drop");
+    assert.equal(rep.keySwitches.missedTokens, 0);
+    const ledgerKey = getCacheLedger(keySess);
+    assert.equal(ledgerKey.lines[1]!.kw, 1, "raw forensic kw flag still preserved on line 2");
+    assert.equal(ledgerKey.lines[2]!.kw, 1, "raw forensic kw flag still preserved on line 3");
+    assert.equal(ledgerKey.agg.tailGranularityHits, 2, "Gemini-4 sdtr still claims tailGranularityHits on both warm small-delta turns");
+
+    // Cold key switch still attributes to key
+    recordCacheSample(keySess, { at: T0 + 15_000, input: 102_000, cached: 0, keyFp: "k4", upstream: "https://key-test.local" });
+    rep = buildSessionCacheReport(keySess);
+    assert.equal(rep.keySwitches.count, 1, "cold key flip still counts as key drop");
+    assert.ok(rep.invalidation.key > 0);
+
+    // 2. Warm restart with Gemini-4 sdtr does NOT increment restartDrops
+    const warmRs = makeSession();
+    warmRs.metadata.lastModel = "gemini-4-neon-xhigh";
+    recordCacheSample(warmRs, { at: T0 + 1_000, input: 100_000, cached: 98_000, upstream: "https://rs-warm.local" });
+    (warmRs.metadata["cacheLedger"] as Record<string, unknown>).lastBoot = "previous-boot";
+    recordCacheSample(warmRs, { at: T0 + 5_000, input: 101_000, cached: 98_500, upstream: "https://rs-warm.local" });
+    const repWarmRs = buildSessionCacheReport(warmRs);
+    assert.equal(repWarmRs.restartDrops.count, 0, "warm restart sdtr must not increment restartDrops");
+    assert.equal(getCacheLedger(warmRs).lines[1]!.rs, 1, "raw forensic rs flag preserved");
+    assert.equal(getCacheLedger(warmRs).agg.tailGranularityHits, 1);
+
+    // 3. Long-idle restart (> 600s default TTL, cached=0) books seam.providerTtl instead of restartDrops
+    const idleRs = makeSession();
+    idleRs.metadata.lastModel = "gemini-4-neon-xhigh";
+    const now = Date.now();
+    const bodyA = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello" }] }] });
+    noteForwardedBody(idleRs, bodyA, 1);
+    settleUsageReport(idleRs, { total: 100_000, reportedCached: 98_000, output: 10, protocol: "google", upstream: "https://rs-idle.local" });
+    const idleLed = getCacheLedger(idleRs);
+    idleLed.lines[0]!.at = now - 1_200_000;
+    idleLed.lastBoot = "previous-boot";
+    noteForwardedBody(idleRs, bodyA, 1);
+    settleUsageReport(idleRs, { total: 100_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://rs-idle.local" });
+    const repIdleRs = buildSessionCacheReport(idleRs);
+    assert.equal(repIdleRs.restartDrops.count, 0, "long-idle restart past TTL must not blame restartDrops");
+    assert.equal(repIdleRs.seam.suspects, 0, "long-idle restart must not trigger seamSuspects");
+    assert.equal(repIdleRs.seam.providerTtl.count, 1, "long-idle restart books providerTtl");
+    assert.equal(idleLed.lines[1]!.prov, "ttl");
+    assert.equal(idleLed.lines[1]!.rs, 1);
+});
+
+test("batch-prune seam attributes to ttl when idle past TTL with cached=0, and stays batch-prune when warm or partially cached", () => {
+    const mkBody = (tag: string) => ({
+        contents: [
+            { role: "user", parts: [{ text: "prefix " + "a".repeat(200) }] },
+            { role: "model", parts: [{ text: `mid ${tag} ` + "b".repeat(200) }] },
+        ],
+    });
+    const mkSess = (id: string) =>
+        ({
+            id,
+            metadata: {},
+            stats: {},
+            state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, tokenSnapshot: {} },
+        }) as unknown as Session;
+
+    // 1. Long-idle (>600s) + cached=0 + batchPrune commit -> prov="ttl", providerTtl.count=1, batchPrune.count=0
+    const sCold = mkSess("bp-ttl-ride");
+    const tNow = Date.now();
+    const b1 = mkBody("v1");
+    const b2 = mkBody("v2");
+    noteForwardedBody(sCold, JSON.stringify(b1), 2, undefined, undefined, b1);
+    settleUsageReport(sCold, { total: 100_000, reportedCached: 95_000, output: 10, protocol: "google", upstream: "https://bp-ttl.local" });
+    const ledCold = getCacheLedger(sCold);
+    ledCold.lines[0]!.at = tNow - 1_200_000;
+    sCold.metadata.batchPrune = {
+        commits: 1,
+        committed: { m1: { kind: "idle-cold-cache", savedTokens: 15_000, committedAtTurn: 2, committedAt: tNow - 10 } },
+    };
+    noteForwardedBody(sCold, JSON.stringify(b2), 2, undefined, undefined, b2);
+    settleUsageReport(sCold, { total: 100_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://bp-ttl.local" });
+    const repCold = buildSessionCacheReport(sCold);
+    assert.equal(ledCold.lines[1]!.prov, "ttl");
+    assert.equal(repCold.seam.providerTtl.count, 1);
+    assert.equal(repCold.seam.batchPrune.count, 0);
+    assert.equal(repCold.seam.suspects, 0);
+
+    // 2. Short gap (<TTL) + cached=0 + batchPrune commit -> stays batch-prune
+    const sWarmGap = mkSess("bp-short-gap");
+    noteForwardedBody(sWarmGap, JSON.stringify(b1), 2, undefined, undefined, b1);
+    settleUsageReport(sWarmGap, { total: 100_000, reportedCached: 95_000, output: 10, protocol: "google", upstream: "https://bp-warm.local" });
+    const ledWarmGap = getCacheLedger(sWarmGap);
+    sWarmGap.metadata.batchPrune = {
+        commits: 1,
+        committed: { m1: { kind: "emergency-snip", savedTokens: 15_000, committedAtTurn: 2, committedAt: ledWarmGap.lines[0]!.at + 5 } },
+    };
+    noteForwardedBody(sWarmGap, JSON.stringify(b2), 2, undefined, undefined, b2);
+    settleUsageReport(sWarmGap, { total: 100_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://bp-warm.local" });
+    const repWarmGap = buildSessionCacheReport(sWarmGap);
+    assert.equal(ledWarmGap.lines[1]!.prov, "batch-prune");
+    assert.equal(repWarmGap.seam.batchPrune.count, 1);
+    assert.equal(repWarmGap.seam.providerTtl.count, 0);
+
+    // 3. Long gap (>TTL) + partial cached (>0) + batchPrune commit -> stays batch-prune
+    const sPartial = mkSess("bp-partial-hit");
+    noteForwardedBody(sPartial, JSON.stringify(b1), 2, undefined, undefined, b1);
+    settleUsageReport(sPartial, { total: 100_000, reportedCached: 95_000, output: 10, protocol: "google", upstream: "https://bp-part.local" });
+    const ledPartial = getCacheLedger(sPartial);
+    ledPartial.lines[0]!.at = tNow - 1_200_000;
+    sPartial.metadata.batchPrune = {
+        commits: 1,
+        committed: { m1: { kind: "emergency-snip", savedTokens: 15_000, committedAtTurn: 2, committedAt: tNow - 10 } },
+    };
+    noteForwardedBody(sPartial, JSON.stringify(b2), 2, undefined, undefined, b2);
+    settleUsageReport(sPartial, { total: 100_000, reportedCached: 20_000, output: 10, protocol: "google", upstream: "https://bp-part.local" });
+    const repPartial = buildSessionCacheReport(sPartial);
+    assert.equal(ledPartial.lines[1]!.prov, "batch-prune");
+    assert.equal(repPartial.seam.batchPrune.count, 1);
+    assert.equal(repPartial.seam.providerTtl.count, 0);
+});

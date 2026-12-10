@@ -1398,14 +1398,32 @@ function detectSeam(session: Session, led: CacheLedger): void {
         line.abortedNear = 1;
         led.agg.abortCorrelated += 1;
     }
+    const cur = pendingCapture(session).sentBody;
+    const prev = session.transient?.settledBody;
+    const prevSampleAt = led.lines.length >= 2 ? led.lines[led.lines.length - 2].at : line.at;
+    const gapRefAt = cur?.sentAt !== undefined && Number.isFinite(cur.sentAt) ? Math.min(cur.sentAt, line.at) : line.at;
+    const idleGapMs = Math.max(0, gapRefAt - prevSampleAt);
+    const ttlExpired = idleGapMs > getEffectiveTtlThresholdMs(line.up, line.model);
+    if (
+        line.rs === 1 &&
+        line.cause === undefined &&
+        line.foldSeq === null &&
+        line.sdtr !== 1 &&
+        line.tr > 8192 &&
+        line.tr > 0.3 * line.input &&
+        ttlExpired
+    ) {
+        line.prov = "ttl";
+        led.agg.providerTtlMisses += 1;
+        led.agg.providerTtlMissed += line.tr;
+        return;
+    }
     // Structural attributions already explain the miss — not a seam candidate. `cause` additionally covers
     // post-switch cold-tail continuations (they carry no sw/pw/uw flag); legacy lines lack it and keep old behavior.
     if (line.sw === 1 || line.pw === 1 || line.uw === 1 || line.rs === 1 || line.sdtr === 1 || line.cause !== undefined || line.foldSeq !== null) return;
     // Substantive unexplained residual only: a big ttlRepay slice of a big bill.
     if (!(line.tr > 8192 && line.tr > 0.3 * line.input)) return;
     const agg = led.agg;
-    const cur = pendingCapture(session).sentBody;
-    const prev = session.transient?.settledBody;
     if (cur?.order !== undefined && prev?.order !== undefined && cur.order <= prev.order) {
         line.evidence = "out-of-order";
         return;
@@ -1413,10 +1431,6 @@ function detectSeam(session: Session, led: CacheLedger): void {
     // #2929: split the provider-side arms by idle gap — a byte-stable miss
     // after a long idle is normal TTL expiry; the same miss seconds after the
     // previous request is the abnormal provider-side failure.
-    const prevSampleAt = led.lines.length >= 2 ? led.lines[led.lines.length - 2].at : line.at;
-    const gapRefAt = cur?.sentAt !== undefined && Number.isFinite(cur.sentAt) ? Math.min(cur.sentAt, line.at) : line.at;
-    const idleGapMs = Math.max(0, gapRefAt - prevSampleAt);
-    const ttlExpired = idleGapMs > getEffectiveTtlThresholdMs(line.up, line.model);
     const bookProvider = (): void => {
         line.prov = ttlExpired ? "ttl" : "side";
         if (ttlExpired) {
@@ -1600,6 +1614,10 @@ function detectSeam(session: Session, led: CacheLedger): void {
     // cadoc-profitable) without a fold claiming the break: attribute to
     // batch-prune instead of reporting an unexplained seam suspect.
     if ((led.batchPruneThisSample ?? 0) > 0) {
+        if (ttlExpired && line.cached === 0) {
+            bookProvider();
+            return;
+        }
         line.prov = "batch-prune";
         agg.batchPruneSeams = (agg.batchPruneSeams ?? 0) + 1;
         agg.batchPruneMissed = (agg.batchPruneMissed ?? 0) + line.tr;
@@ -2230,6 +2248,29 @@ export function recordCacheSample(
     const seq = led.sampleSeq;
     const contWithin = (inv: { seq: number } | undefined): boolean =>
         inv !== undefined && !isWarm && seq - inv.seq <= SWITCH_COLD_ROUNDS;
+    const deltaInput = prevLine ? s.input - prevLine.input : 0;
+    const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
+    const smallDeltaTailReprocess =
+        known &&
+        !noBaseline &&
+        prevLine !== undefined &&
+        isGemini4Model(model) &&
+        gapSincePrevMs < 300_000 &&
+        deltaInput > 0 &&
+        deltaInput < 2050 &&
+        dec.missed > 0 &&
+        dec.ttlRepay > 0;
+    const RESTART_OR_KEY_WARM_DUST_MAX = 64;
+    const restartExpiredByIdle =
+        restarted &&
+        prevLine !== undefined &&
+        gapSincePrevMs > getEffectiveTtlThresholdMs(up, model);
+    const warmNonDropResidual =
+        isWarm &&
+        (dec.ttlRepay <= RESTART_OR_KEY_WARM_DUST_MAX ||
+            (smallDeltaTailReprocess && dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS));
+    const restartCausedDrop = restarted && !restartExpiredByIdle && !warmNonDropResidual;
+    const keyCausedDrop = keySwitched && !warmNonDropResidual;
     // A fresh change on THIS line outranks any prior-line continuation; among fresh changes use the fixed
     // priority; with none, fall to the highest-priority dimension whose cold window is still open.
     // #2131: `key` sits between model and wire — a rotated account on the same
@@ -2242,10 +2283,10 @@ export function recordCacheSample(
     // canonical incoming view stayed stable is bili's own mode/projection
     // switch (self-heal degrade-to-proxy), same full-cold shape, different actor.
     const freshCause: "restart" | "model" | "effort" | "key" | "prompt" | "projection" | "wire" | "upstream" | null =
-        restarted ? "restart"
+        restartCausedDrop ? "restart"
             : modelSwitched ? "model"
             : effortSwitched ? "effort"
-            : keySwitched ? "key"
+            : keyCausedDrop ? "key"
             : (promptSwitched && !projFlip) ? "prompt"
             : projFlip ? "projection"
             : wireSwitched ? "wire"
@@ -2261,18 +2302,6 @@ export function recordCacheSample(
             : contWithin(led.invWire) ? "wire"
             : contWithin(led.invUp) ? "upstream"
             : null;
-    const deltaInput = prevLine ? s.input - prevLine.input : 0;
-    const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
-    const smallDeltaTailReprocess =
-        known &&
-        !noBaseline &&
-        prevLine !== undefined &&
-        isGemini4Model(model) &&
-        gapSincePrevMs < 300_000 &&
-        deltaInput > 0 &&
-        deltaInput < 2050 &&
-        dec.missed > 0 &&
-        dec.ttlRepay > 0;
     led.lines.push({
         seq: led.sampleSeq,
         at: s.at,

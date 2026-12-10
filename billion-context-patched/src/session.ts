@@ -409,6 +409,8 @@ export type Session = {
         firstTurnInitDone?: boolean;
         /** Guards cold-load derived lineage reconciliation (avoid repeat store scans per resident lifecycle). */
         derivedReconcileChecked?: boolean;
+        /** Transient in-memory deferred media tails (original images) latched on Google wire. */
+        latchedMediaTails?: import("./nudge-latch.js").LatchedMediaTailEntry[];
         /** #6963: the exact inner request bytes the last v1internal egress
          *  carried — what upstream minted any continuationToken for. A
          *  continuation leg replays them byte-identical (splicing back only
@@ -433,8 +435,10 @@ export type Session = {
             dropReasoning?: (msgs: CoreMessage[]) => CoreMessage[];
             attachedTailMessages?: CoreMessage[];
             sanctionedLatchedTexts?: string[];
-            pendingNudgeLatch?: { anchorId: string; text: string };
-            pendingTailLatches?: { anchorId: string; text: string }[];
+            sanctionedLatchedMediaFingerprints?: string[];
+            pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number };
+            pendingTailLatches?: { anchorId: string; text: string; batchOrder?: number }[];
+            pendingMediaTailLatches?: import("./nudge-latch.js").PendingMediaTailLatch[];
         };
     };
     id: string;
@@ -1902,6 +1906,7 @@ export function resetSessionCompression(session: Session): void {
         delete session.transient.unsettledArchiveSavingsByRawId;
         delete session.transient.v1ContinuationReplay;
         delete session.transient.lastBatchPruneDeferredSig;
+        delete session.transient.latchedMediaTails;
     }
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;

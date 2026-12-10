@@ -48,7 +48,7 @@ import { estimateWireOverhead, outputBudgetField, readOutputBudget, restorePress
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
-import { commitLatchedNudge, commitLatchedTail, compressFoldSignature, hasLatchedTailAt, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, readLatchedTails, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { commitLatchedNudge, commitLatchedTail, commitLatchedMediaTail, compressFoldSignature, hasLatchedMediaTailAt, hasLatchedTailAt, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, readLatchedMediaTails, readLatchedTails, replayLatchedNudgesToMessages } from "../nudge-latch.js";
 import { commitCrossFoldRereadAdvisory, findCrossFoldRereadMatches, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
@@ -99,11 +99,13 @@ function settleGoogleTurnLatches(
     const coveredIds = opts.foldHappened ? activeBlockCoveredIds(prepared.session.state) : undefined;
     let mutated = false;
     if (opts.commitTails) {
+        const latchNow = Date.now();
         const latchedTexts = new Set<string>();
+        const latchedMediaKeys = new Set<string>();
         if (prepared.pendingTailLatches) {
             for (const entry of prepared.pendingTailLatches) {
                 if (coveredIds?.has(entry.anchorId)) continue;
-                if (commitLatchedTail(prepared.session.metadata, entry)) {
+                if (commitLatchedTail(prepared.session.metadata, entry, latchNow)) {
                     mutated = true;
                     if (entry.text.startsWith(REREAD_GUARD_PREFIX)) {
                         commitCrossFoldRereadAdvisory(prepared.session.metadata);
@@ -121,14 +123,38 @@ function settleGoogleTurnLatches(
                 }
             }
         }
+        if (prepared.pendingMediaTailLatches) {
+            const transient = prepared.session.transient ??= {};
+            for (const entry of prepared.pendingMediaTailLatches) {
+                if (coveredIds?.has(entry.anchorId)) continue;
+                if (commitLatchedMediaTail(transient, entry, latchNow)) {
+                    if (entry.text.startsWith(REREAD_GUARD_PREFIX)) {
+                        commitCrossFoldRereadAdvisory(prepared.session.metadata);
+                    }
+                } else if (!hasLatchedMediaTailAt(transient, entry.anchorId, entry.text, entry.imageBase64)) {
+                    const curMedia = readLatchedMediaTails(transient);
+                    const curBytes = curMedia.reduce((sum, e) => sum + e.imageBase64.length, 0);
+                    loggerLog(
+                        "warn",
+                        `[${prepared.session.id}] [nudge-latch] media tail latch cap reached (${curMedia.length}/${MAX_LATCHED_MEDIA_TAILS} entries, ${curBytes}/${MAX_LATCHED_MEDIA_TAIL_BYTES} bytes; skipped=${entry.imageBase64.length} bytes on anchor=${entry.anchorId}) — unlatched image tail may diverge on next turn`,
+                    );
+                }
+                if (hasLatchedMediaTailAt(transient, entry.anchorId, entry.text, entry.imageBase64)) {
+                    latchedMediaKeys.add(`${entry.text}\0${entry.imageBase64}`);
+                }
+            }
+        }
         if (replay) {
             delete replay.pendingTailLatches;
-            if (replay.attachedTailMessages && latchedTexts.size > 0) {
+            delete replay.pendingMediaTailLatches;
+            if (replay.attachedTailMessages && (latchedTexts.size > 0 || latchedMediaKeys.size > 0)) {
                 const remainingTails = replay.attachedTailMessages.filter((tm) => {
                     const msg = tm as BiliMessage;
-                    const hasInlineMedia =
-                        (typeof msg.imageBase64 === "string" && msg.imageBase64.length > 0) ||
-                        (Array.isArray(msg.rawGoogleParts) && msg.rawGoogleParts.length > 0);
+                    const hasImgB64 = typeof msg.imageBase64 === "string" && msg.imageBase64.length > 0;
+                    if (hasImgB64) {
+                        return !latchedMediaKeys.has(`${msg.text ?? ""}\0${msg.imageBase64}`);
+                    }
+                    const hasInlineMedia = Array.isArray(msg.rawGoogleParts) && msg.rawGoogleParts.length > 0;
                     if (hasInlineMedia) return true;
                     return !(typeof msg.text === "string" && latchedTexts.has(msg.text));
                 });
@@ -141,6 +167,7 @@ function settleGoogleTurnLatches(
         delete replay.pendingNudgeLatch;
     }
     if (opts.foldHappened) {
+        pruneCoveredLatchedMediaTails(prepared.session.transient, coveredIds);
         if (
             pruneCoveredLatchedNudges(prepared.session.metadata, coveredIds) +
                 pruneCoveredLatchedTails(prepared.session.metadata, coveredIds) >
@@ -156,6 +183,66 @@ function settleGoogleTurnLatches(
         }
     }
     return mutated;
+}
+
+/** Extract model-visible text from a streamed SSE chunk so tag-echo warning
+ *  diagnostics ignore signed `thought: true` reasoning parts intentionally
+ *  forwarded verbatim on the Google / v1internal wire (#1960). */
+export function extractVisibleStreamTextForEchoCheck(rawChunk: string, protocol: string): string {
+    if (protocol !== "google") return rawChunk;
+    const partsOut: string[] = [];
+    for (const rawLine of rawChunk.split("\n")) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (!trimmed.startsWith("data:")) {
+            if (
+                !trimmed.startsWith("event:") &&
+                !trimmed.startsWith("id:") &&
+                !trimmed.startsWith("retry:") &&
+                !trimmed.startsWith(":")
+            ) {
+                partsOut.push(rawLine);
+            }
+            continue;
+        }
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+            const parsed = JSON.parse(payload) as Record<string, unknown>;
+            const inner =
+                parsed &&
+                typeof parsed === "object" &&
+                !Array.isArray(parsed) &&
+                parsed.response &&
+                typeof parsed.response === "object" &&
+                !Array.isArray(parsed.response)
+                    ? (parsed.response as Record<string, unknown>)
+                    : parsed;
+            const candidates = inner && Array.isArray(inner.candidates) ? inner.candidates : null;
+            if (!candidates) {
+                partsOut.push(payload);
+                continue;
+            }
+            for (const cand of candidates) {
+                if (!cand || typeof cand !== "object") continue;
+                const content = (cand as Record<string, unknown>).content;
+                if (!content || typeof content !== "object") continue;
+                const parts = (content as Record<string, unknown>).parts;
+                if (!Array.isArray(parts)) continue;
+                for (const p of parts) {
+                    if (!p || typeof p !== "object") continue;
+                    const part = p as Record<string, unknown>;
+                    if (part.thought === true) continue;
+                    if (typeof part.text === "string" && part.text.length > 0) {
+                        partsOut.push(part.text);
+                    }
+                }
+            }
+        } catch {
+            partsOut.push(payload);
+        }
+    }
+    return partsOut.join("");
 }
 
 /** #460: strip echoed <acp> render tags from ordinary unsigned Google response text
@@ -826,6 +913,12 @@ async function forwardCaptured(
                     : hasMsgs && !s.continuationReplay
                         ? undefined
                         : prev?.sanctionedLatchedTexts,
+            sanctionedLatchedMediaFingerprints:
+                s.sanctionedLatchedMediaFingerprints !== undefined
+                    ? s.sanctionedLatchedMediaFingerprints
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.sanctionedLatchedMediaFingerprints,
             pendingNudgeLatch:
                 s.pendingNudgeLatch !== undefined
                     ? s.pendingNudgeLatch
@@ -838,6 +931,12 @@ async function forwardCaptured(
                     : hasMsgs && !s.continuationReplay
                         ? undefined
                         : prev?.pendingTailLatches,
+            pendingMediaTailLatches:
+                s.pendingMediaTailLatches !== undefined
+                    ? s.pendingMediaTailLatches
+                    : hasMsgs && !s.continuationReplay
+                        ? undefined
+                        : prev?.pendingMediaTailLatches,
         };
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
@@ -1315,6 +1414,10 @@ async function forwardCaptured(
                 prepared.sanctionedLatchedTexts && prepared.sanctionedLatchedTexts.length > 0
                     ? prepared.sanctionedLatchedTexts.map((t) => t.trim()).filter(Boolean)
                     : undefined;
+            const sanctionedLatchedMediaFingerprints =
+                prepared.sanctionedLatchedMediaFingerprints && prepared.sanctionedLatchedMediaFingerprints.length > 0
+                    ? prepared.sanctionedLatchedMediaFingerprints
+                    : undefined;
             const storedCcrRefs = activeCcrStoredRefs(prepared.session.contentStore);
             const ownedSeparatorCores = maybeRunInvariantJudge({
                 parsed: sentParsed,
@@ -1329,6 +1432,7 @@ async function forwardCaptured(
                 ...(sanctionedAbsorbedResultIds && sanctionedAbsorbedResultIds.size > 0 ? { sanctionedAbsorbedResultIds } : {}),
                 ...(sanctionedTailTexts ? { sanctionedTailTexts } : {}),
                 ...(sanctionedLatchedTexts && sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}),
+                ...(sanctionedLatchedMediaFingerprints ? { sanctionedLatchedMediaFingerprints } : {}),
             });
             const sentSlot = lastForwardedBody(prepared.session);
             if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
@@ -2307,6 +2411,18 @@ async function forwardCaptured(
                                     }
                                 }
                             }
+                            if (prepared.pendingMediaTailLatches) {
+                                const survivingMediaTails = prepared.pendingMediaTailLatches.filter((e) => liveIds.has(e.anchorId));
+                                prepared.pendingMediaTailLatches = survivingMediaTails.length > 0 ? survivingMediaTails : undefined;
+                                if (prepared.session.transient?.v1ContinuationReplay) {
+                                    if (survivingMediaTails.length > 0) {
+                                        prepared.session.transient.v1ContinuationReplay.pendingMediaTailLatches = survivingMediaTails;
+                                    } else {
+                                        delete prepared.session.transient.v1ContinuationReplay.pendingMediaTailLatches;
+                                    }
+                                }
+                            }
+                            pruneLatchedMediaTails(prepared.session.transient, liveIds);
                             if (
                                 pruneLatchedNudges(prepared.session.metadata, liveIds) +
                                     pruneLatchedTails(prepared.session.metadata, liveIds) >
@@ -2315,7 +2431,7 @@ async function forwardCaptured(
                                 markDirty(prepared.session);
                             }
                         }
-                        const loopLatched = readAllLatchedEntries(prepared.session.metadata);
+                        const loopLatched = readAllLatchedEntries(prepared.session.metadata, prepared.session.transient);
                         if (loopLatched.length > 0) {
                             out = replayLatchedNudgesToMessages(out, loopLatched).messages as BiliMessage[];
                         }
@@ -2344,7 +2460,7 @@ async function forwardCaptured(
             let baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
             let pendingInitNudgeTail: BiliMessage[] = [];
             if (prepared.protocol === "google") {
-                const initLatched = readAllLatchedEntries(prepared.session.metadata);
+                const initLatched = readAllLatchedEntries(prepared.session.metadata, prepared.session.transient);
                 if (initLatched.length > 0) {
                     baseLoopMessages = replayLatchedNudgesToMessages(baseLoopMessages, initLatched).messages as BiliMessage[];
                 }
@@ -2440,14 +2556,16 @@ async function forwardCaptured(
                 systemPrompt,
                 clientAbort.signal,
             );
+            let acpTagWarned = false;
             let protocolFragmentWarned = false;
             for await (const chunk of loop) {
                 if (res.destroyed || res.writableEnded) break;
                 {
-                    const s = chunk.toString("utf8");
-                    if (s.includes("\x3cacp ") || s.includes("\x3c/acp")) {
+                    const visible = extractVisibleStreamTextForEchoCheck(chunk.toString("utf8"), prepared.protocol);
+                    if (!acpTagWarned && (visible.includes("\x3cacp ") || visible.includes("\x3c/acp"))) {
+                        acpTagWarned = true;
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
-                    } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
+                    } else if (!protocolFragmentWarned && containsToolCallXmlFragment(visible)) {
                         protocolFragmentWarned = true;
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains tool-call XML fragment (left untouched)`);
                     }

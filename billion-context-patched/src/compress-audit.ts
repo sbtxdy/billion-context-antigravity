@@ -93,10 +93,21 @@ const FILE_PATH_RE = new RegExp(
 );
 
 const ERROR_MENTION_RE =
-    /\b(?:error|err|fail(?:ed|ure|ing|s)?|exception|panic|crash(?:ed)?|timeout|timed\s+out|broken|bug|fix(?:ed|ing|es)?|reject(?:ed)?|refus(?:ed)?|exit(?:\s+code)?|stack\s*trace|stderr|abort(?:ed)?|enoent|econn\w*|ebusy|eperm|eacces|typeerror|syntaxerror|referenceerror|rangeerror|assert(?:ion)?|regression|rollback|root\s+cause)\b|报错|错误|失败|异常|超时|崩溃|修复|修好|根因|故障|拦截|拒绝|排查|回滚|回归/i;
+    /\b(?:errors?|err|fail(?:ed|ure|ing|s)?|flak(?:e[ds]?|y|ing)|exception|panic|crash(?:ed)?|timeout|timed\s+out|broken|bug|fix(?:ed|ing|es)?|reject(?:ed)?|refus(?:ed)?|exit(?:\s+code)?|stack\s*trace|stderr|abort(?:ed)?|enoent|econn\w*|ebusy|eperm|eacces|typeerror|syntaxerror|referenceerror|rangeerror|assert(?:ion)?|regression|rollback|root\s+cause)\b|报错|错误|失败|异常|超时|崩溃|修复|修好|根因|故障|拦截|拒绝|排查|回滚|回归|抖动|偶发|未通过/i;
+
+const AUDIT_VERIFICATION_HEADER_RE = /^\s*(?:#{1,4}\s*)?Verification\s*&\s*Errors\s*:?\s*$/gim;
+const SUMMARY_BENIGN_ZERO_ERROR_RE =
+    /\b(?:0|zero|no)\s+(?:errors?|failures?|warnings?)\b|无报错|零错误|0\s*个?(?:错误|报错|失败)/gi;
+
+function hasSummaryErrorMention(summary: string): boolean {
+    const cleaned = summary
+        .replace(AUDIT_VERIFICATION_HEADER_RE, " ")
+        .replace(SUMMARY_BENIGN_ZERO_ERROR_RE, " ");
+    return ERROR_MENTION_RE.test(cleaned);
+}
 
 const NON_VERIFYING_TOOL_RE =
-    /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file|grep|grep_search|find_by_name|list_dir|edit_file|write_file|replace_file_content|multi_replace_file_content|search_context|acp_status|acp_retrieve|acp_cache|agyrs_batch_search|agyrs_read_slices|agyrs_quick_outline|agyrs_apply_edits)$/i;
+    /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file|grep|grep_search|find_by_name|list_dir|edit_file|write_file|replace_file_content|multi_replace_file_content|search_context|acp_status|acp_retrieve|acp_cache|agyrs_batch_search|agyrs_read_slices|agyrs_quick_outline|agyrs_apply_edits|enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user|explorer_ask_card|explorer_show_files_inline)$/i;
 
 const VERIFIED_PASS_CLAIM_RE =
     /\b(?:all\s+(?:tests?|checks?)\s+pass(?:ed|ing)?|tests?\s+(?:now\s+)?pass(?:ed|ing)?|build\s+(?:now\s+)?(?:passed|succeeded)|verified\s+(?:fixed|passing|green)|passing\s+now)\b|全部通过|测试(?:已)?通过|验证(?:已)?通过|构建(?:已)?通过|校验(?:已)?通过/i;
@@ -1235,7 +1246,7 @@ export function auditCompressedBlock(
             hadSubsequentVerifyingSuccess = true;
         }
     }
-    const errorMentioned = ERROR_MENTION_RE.test(summary);
+    const errorMentioned = hasSummaryErrorMention(summary);
     if (sourceTokens >= cfg.minSourceTokens && hadSourceError && !errorMentioned) {
         findings.push({
             code: "missing_error_signal",

@@ -327,3 +327,34 @@ test("degenerate-fold warn skips healthy ~85% folds (postCtx >= 8000) and fires 
     const tinyTail85Logs = applyFold(8_500, 1_500);
     assert.equal(tinyTail85Logs.some((l) => l.includes("[warn: degenerate-fold]")), true, "85% fold with <8K remaining tail must warn");
 });
+
+test("degenerate-fold warn raises coverage threshold to 97% for multi-block folds with postCtx >= 8000", () => {
+    const runMulti = (perBlockChars: number, tailChars: number): string[] => {
+        const ctx = withRefs(makeCtx([
+            textMsg("raw_1", "user", "x".repeat(perBlockChars * 2)),
+            textMsg("raw_2", "assistant", "x".repeat(perBlockChars * 2)),
+            textMsg("raw_3", "user", "x".repeat(perBlockChars * 2)),
+            textMsg("raw_4", "assistant", "x".repeat(perBlockChars * 2)),
+            textMsg("raw_5", "user", "x".repeat(tailChars * 2)),
+            textMsg("raw_6", "assistant", "x".repeat(tailChars * 2)),
+        ]));
+        ctx.config.preserveRecentMessages = 2;
+        ctx.config.preserveRecentTokens = 0;
+        const out = runApply(ctx, {
+            content: [
+                { startId: "m00001", endId: "m00002", summary: "OBS-MULTI-BLOCK-SUMMARY-1-LONG-ENOUGH-FOR-KERNEL-CHECK" },
+                { startId: "m00003", endId: "m00004", summary: "OBS-MULTI-BLOCK-SUMMARY-2-LONG-ENOUGH-FOR-KERNEL-CHECK" },
+            ],
+        });
+        assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out}`);
+        return ctx.logs;
+    };
+
+    // 2 blocks: 4 * (95_000*2/4) = 190K folded, 2 * (10_000*2/4) = 10K tail => ~95% coverage with postCtx >= 8K -> must NOT warn (<97%)
+    const healthyMulti95 = runMulti(95_000, 10_000);
+    assert.equal(healthyMulti95.some((l) => l.includes("[warn: degenerate-fold]")), false, "healthy 2-block 95% fold with 10K tail must not warn");
+
+    // 2 blocks: 4 * (194_000*2/4) = 388K folded, 2 * (12_000*2/4) = 12K tail => ~97% coverage with postCtx >= 8K -> must warn (>=97%)
+    const extremeMulti97 = runMulti(194_000, 12_000);
+    assert.equal(extremeMulti97.some((l) => l.includes("[warn: degenerate-fold]")), true, "2-block 97% fold must still warn");
+});

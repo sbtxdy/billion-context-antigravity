@@ -17,20 +17,27 @@ import { loadOptions } from "../src/config.ts";
 import { _setInvariantJudgeForTest, judgeInboundOutbound, type JudgeVerdict } from "../src/invariant-judge.ts";
 import { setLogCapture } from "../src/logger.ts";
 import {
+    MAX_LATCHED_MEDIA_TAIL_BYTES,
+    MAX_LATCHED_MEDIA_TAILS,
     MAX_LATCHED_NUDGES,
     MAX_LATCHED_TAILS,
     MAX_LATCHED_TAIL_CHARS,
+    commitLatchedMediaTail,
     commitLatchedNudge,
     commitLatchedTail,
     compressFoldSignature,
     findGoogleNudgeAnchorId,
+    hasLatchedMediaTailAt,
     hasLatchedNudgeAt,
     hasLatchedTailAt,
+    pruneCoveredLatchedMediaTails,
     pruneCoveredLatchedNudges,
     pruneCoveredLatchedTails,
+    pruneLatchedMediaTails,
     pruneLatchedNudges,
     pruneLatchedTails,
     readAllLatchedEntries,
+    readLatchedMediaTails,
     readLatchedNudges,
     readLatchedTails,
     replayLatchedNudgesToMessages,
@@ -2724,6 +2731,220 @@ test("deferred retrieval merge: 6 text items consume 1 latch slot with byte-iden
             `expected cap overflow warn log, got: ${JSON.stringify(warnLogs)}`,
         );
     } finally {
+        setLogCapture(null);
+        if (proxy) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+        await closeSessionStorage();
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdgState;
+        if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prevXdgData;
+        if (prevSessDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessDir;
+        rmrf(tmpDir);
+    }
+});
+
+test("deferred acp_read_original_image latches transiently in-memory, replays mixed order byte-identically, and passes invariant-judge", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "bili-media-tail-latch-"));
+    const prevXdgState = process.env.XDG_STATE_HOME;
+    const prevXdgData = process.env.XDG_DATA_HOME;
+    const prevSessDir = process.env.BILI_SESSIONS_DIR;
+    process.env.XDG_STATE_HOME = tmpDir;
+    process.env.XDG_DATA_HOME = tmpDir;
+    process.env.BILI_SESSIONS_DIR = path.join(tmpDir, "sessions");
+    _resetUpstreamCircuitsForTest();
+
+    const IMG_ORIG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const IMG_CLIENT_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv83bAAAADUlEQVR42mNk+M9QzwAEjAGJAQ3b/gAAAABJRU5ErkJggg==";
+
+    const receivedBodies: Array<{ contents: GoogleContent[] }> = [];
+    const upstream = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { request?: { contents?: GoogleContent[] } };
+        receivedBodies.push({ contents: parsed.request?.contents ?? [] });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(googleSseFrame({
+            candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 25_000, cachedContentTokenCount: 20_000, candidatesTokenCount: 10 },
+        }));
+        res.end();
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const upUrl = `http://127.0.0.1:${upstreamPort}`;
+    const baseOpts = loadOptions({});
+    const opts = {
+        ...baseOpts,
+        host: "127.0.0.1",
+        port: 0,
+        upstream: upUrl,
+        routes: { [upUrl]: { models: { "gemini-4-hydrogen-tiered-xhigh": { context: 1_048_576, output: 65536 } } } },
+        compress: { ...baseOpts.compress, injectTool: true, injectNudge: false, ccr: { enabled: true } },
+        modelContextLimit: 1_048_576,
+        log: false,
+        logFile: "off" as const,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    };
+
+    const verdicts: JudgeVerdict[] = [];
+    let proxy: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+        _resetSessionsForTest();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
+        proxy = await startServer(opts);
+        if (!proxy.listening) await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+
+        // 1. Pure deferred acp_read_original_image latches into session.transient.latchedMediaTails,
+        //    replays Turn 2 prefix byte-identical on Turn 3 (even alongside a new client image!),
+        //    and passes invariant-judge with zero violations.
+        const convPure = "77777777-1111-4222-8333-000000000021";
+        const baseContents: GoogleContent[] = [
+            { role: "user", parts: [{ text: "check screenshot" }] },
+            { role: "model", parts: [{ functionCall: { id: "c_img_1", name: "acp_read_original_image", args: { ref: "m00001" } }, thoughtSignature: "sig_1" }] },
+            { role: "user", parts: [{ functionResponse: { id: "c_img_1", name: "acp_read_original_image", response: { ok: true } } }] },
+        ];
+        const turn2Contents: GoogleContent[] = [
+            ...baseContents,
+            { role: "model", parts: [{ text: "I requested original image" }] },
+            { role: "user", parts: [{ text: "look at this too" }, { inlineData: { mimeType: "image/png", data: IMG_CLIENT_B64 } }] },
+        ];
+        const turn3Contents: GoogleContent[] = [
+            ...turn2Contents,
+            { role: "model", parts: [{ text: "reply-2" }] },
+            { role: "user", parts: [{ text: "next turn" }] },
+        ];
+
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convPure, "gemini-4-hydrogen-tiered-xhigh", baseContents)).status, 200);
+        const sessPure = getSession(convPure)!;
+        sessPure.pendingRetrievals.push({
+            ref: "acp_deferred_orig_1",
+            tokens: 40,
+            chars: 80,
+            queuedAt: Date.now(),
+            ccr: false,
+            deferredProxy: true,
+            injection: {
+                id: "acp_deferred_orig_1",
+                role: "user",
+                contentType: "text",
+                text: "[bili · acp_read_original_image result]\n[bili] 原图已读取,完整分辨率的原始图片如下。",
+                toolName: "acp_read_original_image",
+                imageBase64: IMG_ORIG_B64,
+                imageMediaType: "image/png",
+            } as BiliMessage,
+        });
+
+        const idxPure2 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convPure, "gemini-4-hydrogen-tiered-xhigh", turn2Contents)).status, 200);
+        assert.equal(readLatchedTails(sessPure.metadata).length, 0, "media tail must NOT be persisted in session.metadata.latchedTails");
+        assert.equal(readLatchedMediaTails(sessPure.transient).length, 1, "media tail must commit into transient.latchedMediaTails");
+        const pureAnchor = readLatchedMediaTails(sessPure.transient)[0]!.anchorId;
+        assert.equal(hasLatchedMediaTailAt(sessPure.transient, pureAnchor, "[bili · acp_read_original_image result]\n[bili] 原图已读取,完整分辨率的原始图片如下。", IMG_ORIG_B64), true);
+
+        const idxPure3 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convPure, "gemini-4-hydrogen-tiered-xhigh", turn3Contents)).status, 200);
+        assert.equal(
+            JSON.stringify(receivedBodies[idxPure3]!.contents.slice(0, receivedBodies[idxPure2]!.contents.length)),
+            JSON.stringify(receivedBodies[idxPure2]!.contents),
+            "Turn 3 prefix after deferred original image must stay byte-identical to Turn 2",
+        );
+
+        // 2. Mixed text + image + text deferred retrievals preserve exact Turn 2 part order on Turn 3.
+        const convMixed = "77777777-1111-4222-8333-000000000022";
+        const mixedTurn1: GoogleContent[] = [{ role: "user", parts: [{ text: "plain start" }] }];
+        const mixedTurn2: GoogleContent[] = [
+            ...mixedTurn1,
+            { role: "model", parts: [{ text: "ack 1" }] },
+            { role: "user", parts: [{ text: "plain user turn" }] },
+        ];
+        const mixedTurn3: GoogleContent[] = [
+            ...mixedTurn2,
+            { role: "model", parts: [{ text: "ack 2" }] },
+            { role: "user", parts: [{ text: "follow up" }] },
+        ];
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMixed, "gemini-4-hydrogen-tiered-xhigh", mixedTurn1)).status, 200);
+        const sessMixed = getSession(convMixed)!;
+        const tNow = Date.now();
+        sessMixed.pendingRetrievals.push(
+            { ref: "mx_1", tokens: 10, chars: 20, queuedAt: tNow + 1, ccr: false, deferredProxy: true, injection: { id: "mx_1", role: "user", contentType: "text", text: "BEFORE_IMG_1", toolName: "acp_retrieve" } },
+            { ref: "mx_2", tokens: 10, chars: 20, queuedAt: tNow + 2, ccr: false, deferredProxy: true, injection: { id: "mx_2", role: "user", contentType: "text", text: "BEFORE_IMG_2", toolName: "acp_retrieve" } },
+            {
+                ref: "mx_img",
+                tokens: 50,
+                chars: 40,
+                queuedAt: tNow + 3,
+                ccr: false,
+                deferredProxy: true,
+                injection: {
+                    id: "mx_img",
+                    role: "user",
+                    contentType: "text",
+                    text: "IMG_CAPTION",
+                    toolName: "acp_read_original_image",
+                    imageBase64: IMG_ORIG_B64,
+                    imageMediaType: "image/png",
+                } as BiliMessage,
+            },
+            { ref: "mx_3", tokens: 10, chars: 20, queuedAt: tNow + 4, ccr: false, deferredProxy: true, injection: { id: "mx_3", role: "user", contentType: "text", text: "AFTER_IMG_3", toolName: "acp_retrieve" } },
+        );
+        const idxMixed2 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMixed, "gemini-4-hydrogen-tiered-xhigh", mixedTurn2)).status, 200);
+        assert.equal(readLatchedTails(sessMixed.metadata).length, 2, "only pure-text groups persist in metadata.latchedTails");
+        assert.equal(readLatchedMediaTails(sessMixed.transient).length, 1, "inline image commits to transient.latchedMediaTails");
+
+        const idxMixed3 = receivedBodies.length;
+        assert.equal((await postV1Sse(proxyPort, upstreamPort, convMixed, "gemini-4-hydrogen-tiered-xhigh", mixedTurn3)).status, 200);
+        assert.equal(
+            JSON.stringify(receivedBodies[idxMixed3]!.contents.slice(0, receivedBodies[idxMixed2]!.contents.length)),
+            JSON.stringify(receivedBodies[idxMixed2]!.contents),
+            "Turn 3 prefix after mixed text+image+text tail must stay byte-identical to Turn 2",
+        );
+
+        assert.ok(verdicts.length >= 6, `expected invariant-judge verdicts across turns, got ${verdicts.length}`);
+        for (const v of verdicts) {
+            assert.equal(v.ok, true, `expected clean invariant-judge verdict, got violations: ${JSON.stringify(v.violations)}`);
+        }
+
+        // 3. Cap & prune semantics on transient latchedMediaTails
+        const capStore: { latchedMediaTails?: ReturnType<typeof readLatchedMediaTails> } = {};
+        for (let i = 0; i < MAX_LATCHED_MEDIA_TAILS + 2; i++) {
+            const added = commitLatchedMediaTail(
+                capStore,
+                { anchorId: `a_${i}`, text: `cap_${i}`, imageBase64: `b64_${i}_${"x".repeat(8)}`, imageMediaType: "image/png" },
+                1000 + i,
+            );
+            assert.equal(added, i < MAX_LATCHED_MEDIA_TAILS);
+        }
+        assert.equal(readLatchedMediaTails(capStore).length, MAX_LATCHED_MEDIA_TAILS);
+        // Byte cap check
+        const byteCapStore: { latchedMediaTails?: ReturnType<typeof readLatchedMediaTails> } = {};
+        assert.equal(
+            commitLatchedMediaTail(
+                byteCapStore,
+                { anchorId: "a_big", text: "big", imageBase64: "A".repeat(MAX_LATCHED_MEDIA_TAIL_BYTES + 1), imageMediaType: "image/png" },
+                2000,
+            ),
+            false,
+            "oversized single image exceeding MAX_LATCHED_MEDIA_TAIL_BYTES must not latch",
+        );
+        // Fold cover & liveIds prune remove sparse key
+        assert.equal(pruneCoveredLatchedMediaTails(capStore, new Set(["a_0", "a_1"])), 2);
+        assert.equal(readLatchedMediaTails(capStore).length, MAX_LATCHED_MEDIA_TAILS - 2);
+        assert.equal(pruneLatchedMediaTails(capStore, new Set()), MAX_LATCHED_MEDIA_TAILS - 2);
+        assert.equal("latchedMediaTails" in capStore, false, "empty latchedMediaTails must delete key");
+    } finally {
+        _setInvariantJudgeForTest(false);
         setLogCapture(null);
         if (proxy) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
         await closeSessionStorage();

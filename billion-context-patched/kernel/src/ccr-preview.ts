@@ -62,6 +62,9 @@ const MAX_PATTERN_LENGTH = 256;
 const FILE_READ_TOOL_RE =
   /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file)$/i;
 
+const NON_ERROR_BODY_TOOL_RE =
+  /^(?:enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user)$/i;
+
 const LEADING_ERROR_RE =
   /^(?:Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError|FAIL|FAILED|FATAL|PANIC|Exception|Traceback \(most recent call last\)|error\[E\d+\]|npm ERR!|ERR!|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ECONNREFUSED|ETIMEDOUT|Command failed|exit status [1-9]\d*|Exit code:?\s*[1-9]\d*)(?:\b|:|\s)/i;
 
@@ -201,6 +204,12 @@ function isFileReadTool(toolName?: string, kind?: string): boolean {
   return FILE_READ_TOOL_RE.test(bare);
 }
 
+function isControlOrUiTool(toolName?: string): boolean {
+  if (!toolName) return false;
+  const bare = toolName.split(/[./:]/).pop() ?? toolName;
+  return NON_ERROR_BODY_TOOL_RE.test(bare);
+}
+
 function detectJsonErrorObject(trimmed: string): string | undefined {
   if (!trimmed.startsWith("{")) return undefined;
   if (trimmed.length > MAX_PREVIEW_SCAN_CHARS) {
@@ -282,9 +291,10 @@ export function detectErrorToolResult(
   }
 
   // Pure file-read tools often read source code containing "TypeError",
-  // "Traceback", or test assertions; only exempt them on leading errors or
-  // structured error payloads above.
-  if (isFileReadTool(toolName, kind)) {
+  // "Traceback", or test assertions; orchestration/UI tools carry system-message
+  // summaries quoting test failures. Only exempt them after structured JSON
+  // errors and leading errors have already been checked above.
+  if (isFileReadTool(toolName, kind) || isControlOrUiTool(toolName)) {
     return { isError: false };
   }
 

@@ -912,6 +912,7 @@ function applyErrorNote(r: { errors: string[] }): string {
 // restarting from scratch. Hardcoded by design (config-surface discipline);
 // hosts that want to penalize this shape grep the warn marker below.
 const DEGENERATE_FOLD_COVERAGE = 0.92;
+const DEGENERATE_FOLD_MULTI_BLOCK_COVERAGE = 0.97;
 const DEGENERATE_FOLD_NEAR_EMPTY_COVERAGE = 0.8;
 const DEGENERATE_FOLD_NEAR_EMPTY_POST_CTX = 8000;
 
@@ -2037,7 +2038,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // prefix and leaves only the anchor summaries. Hosts need a
         // machine-greppable marker to audit/penalize it (the obs line alone is
         // indistinguishable from a normal fold's).
-        if (shrinkRatio >= DEGENERATE_FOLD_COVERAGE || (shrinkRatio >= DEGENERATE_FOLD_NEAR_EMPTY_COVERAGE && postCtx < DEGENERATE_FOLD_NEAR_EMPTY_POST_CTX)) {
+        const coverageWarnThreshold =
+            r.blocksCreated >= 2 && postCtx >= DEGENERATE_FOLD_NEAR_EMPTY_POST_CTX
+                ? DEGENERATE_FOLD_MULTI_BLOCK_COVERAGE
+                : DEGENERATE_FOLD_COVERAGE;
+        if (
+            shrinkRatio >= coverageWarnThreshold ||
+            (shrinkRatio >= DEGENERATE_FOLD_NEAR_EMPTY_COVERAGE && postCtx < DEGENERATE_FOLD_NEAR_EMPTY_POST_CTX)
+        ) {
             ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (~${liveTokensCompressed}/${viewTokens} tok) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
         }
         // #800: feed the cache ledger — the next request's usage report will

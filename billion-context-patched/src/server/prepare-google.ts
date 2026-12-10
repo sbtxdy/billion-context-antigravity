@@ -36,7 +36,7 @@ import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clam
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingNudgeLatch } from "../nudge-latch.js";
+import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingMediaTailLatch, type PendingNudgeLatch } from "../nudge-latch.js";
 import { analyzeCrossFoldRereads, findCrossFoldRereadMatches, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
@@ -233,10 +233,12 @@ export async function prepareGoogle(
     let attachedRetrievalNoteIds: string[] | undefined;
     const sanctionedTailTexts: string[] = [];
     const sanctionedLatchedTexts: string[] = [];
+    const sanctionedLatchedMediaFingerprints: string[] = [];
     const sanctionedRewrittenIds: string[] = [];
     const attachedTailMessages: BiliMessage[] = [];
     let pendingNudgeLatch: PendingNudgeLatch | undefined;
     const pendingTailLatches: PendingNudgeLatch[] = [];
+    const pendingMediaTailLatches: PendingMediaTailLatch[] = [];
     let googleOutboundSystem: string | undefined;
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
@@ -915,7 +917,7 @@ export async function prepareGoogle(
                 // (or pre-fold inbound bound); size emergency-snip against the current
                 // post-fold egress payload (k-hat calibrated when provenance matches)
                 // so low-water sessions never trigger false emergency-snip / hardCliff.
-                const latched = !isTitleGen ? readAllLatchedEntries(session.metadata) : [];
+                const latched = !isTitleGen ? readAllLatchedEntries(session.metadata, session.transient) : [];
                 let sizingMessages = egressMessages;
                 if (latched.length > 0) {
                     const liveIds = new Set(egressMessages.map((m) => m.id));
@@ -1106,20 +1108,23 @@ export async function prepareGoogle(
         // drops the anchor), keeping ignored-nudge prefixes byte-identical.
         wireMessages = egressMessages;
         if (!isTitleGen) {
-            const latched = readAllLatchedEntries(session.metadata);
+            const latched = readAllLatchedEntries(session.metadata, session.transient);
             if (latched.length > 0) {
                 const replay = replayLatchedNudgesToMessages(egressMessages, latched);
                 wireMessages = replay.messages as BiliMessage[];
                 if (replay.replayedTexts.length > 0) {
                     sanctionedLatchedTexts.push(...replay.replayedTexts);
                 }
+                if (replay.replayedMediaFingerprints.length > 0) {
+                    sanctionedLatchedMediaFingerprints.push(...replay.replayedMediaFingerprints);
+                }
                 if (replay.droppedCount > 0) {
                     const liveIds = new Set(egressMessages.map((m) => m.id));
-                    if (
+                    const prunedText =
                         pruneLatchedNudges(session.metadata, liveIds) +
-                            pruneLatchedTails(session.metadata, liveIds) >
-                        0
-                    ) {
+                        pruneLatchedTails(session.metadata, liveIds);
+                    const prunedMedia = pruneLatchedMediaTails(session.transient, liveIds);
+                    if (prunedText > 0) {
                         markDirty(session);
                     }
                 }
@@ -1188,8 +1193,24 @@ export async function prepareGoogle(
             const shouldRedactTail =
                 resolvedCfg.compressAudit?.redactSecrets === true ||
                 resolvedCfg.ingestClean?.redactSecrets === true;
+            let hasAnyInlineMedia = false;
+            let tailBatchOrder = 0;
             if (pending.length > 0) {
                 attachedRetrievals = pending;
+                hasAnyInlineMedia = pending.some((item) => {
+                    const inj = item.injection as BiliMessage;
+                    const img = typeof inj.imageBase64 === "string" && inj.imageBase64.length > 0;
+                    const rawImg =
+                        Array.isArray(inj.rawGoogleParts) &&
+                        inj.rawGoogleParts.some(
+                            (p) =>
+                                p !== null &&
+                                typeof p === "object" &&
+                                ((p as Record<string, unknown>).inlineData !== undefined ||
+                                    (p as Record<string, unknown>).inline_data !== undefined),
+                        );
+                    return img || rawImg;
+                });
                 let bufferedTexts: string[] = [];
                 let bufferedSingleToolName: string | undefined;
                 let bufferedCount = 0;
@@ -1207,7 +1228,11 @@ export async function prepareGoogle(
                     if (!alreadyLatchedText) {
                         appendSanctionedTail(mergedText);
                         if (tailAnchorId) {
-                            pendingTailLatches.push({ anchorId: tailAnchorId, text: mergedText });
+                            pendingTailLatches.push({
+                                anchorId: tailAnchorId,
+                                text: mergedText,
+                                ...(hasAnyInlineMedia ? { batchOrder: tailBatchOrder++ } : {}),
+                            });
                         }
                         attachedTailMessages.push({
                             id: `acp_tail_ret_${mergedMsgIdx++}`,
@@ -1243,18 +1268,26 @@ export async function prepareGoogle(
                         continue;
                     }
                     flushBufferedTexts();
+                    const alreadyLatchedMedia =
+                        imgData !== undefined &&
+                        tailAnchorId !== undefined &&
+                        hasLatchedMediaTailAt(session.transient, tailAnchorId, text, imgData);
                     const alreadyLatchedText =
                         !hasInlineMedia &&
                         text.length > 0 &&
                         tailAnchorId !== undefined &&
                         hasLatchedTailAt(session.metadata, tailAnchorId, text);
-                    if (text.length > 0 && !alreadyLatchedText) {
+                    if (text.length > 0 && !alreadyLatchedText && !alreadyLatchedMedia) {
                         appendSanctionedTail(text);
                         if (!hasInlineMedia && tailAnchorId) {
-                            pendingTailLatches.push({ anchorId: tailAnchorId, text });
+                            pendingTailLatches.push({
+                                anchorId: tailAnchorId,
+                                text,
+                                ...(hasAnyInlineMedia ? { batchOrder: tailBatchOrder++ } : {}),
+                            });
                         }
                     }
-                    if (imgData !== undefined) {
+                    if (imgData !== undefined && !alreadyLatchedMedia) {
                         const imgPart = {
                             inlineData: {
                                 mimeType: inj.imageMediaType ?? "image/png",
@@ -1271,8 +1304,17 @@ export async function prepareGoogle(
                         } else {
                             rebuiltContents = [...rebuiltContents, { role: "user", parts: [imgPart] }];
                         }
+                        if (tailAnchorId) {
+                            pendingMediaTailLatches.push({
+                                anchorId: tailAnchorId,
+                                text,
+                                imageBase64: imgData,
+                                imageMediaType: inj.imageMediaType ?? "image/png",
+                                ...(hasAnyInlineMedia ? { batchOrder: tailBatchOrder++ } : {}),
+                            });
+                        }
                     }
-                    if ((text.length > 0 && !alreadyLatchedText) || imgData !== undefined) {
+                    if ((text.length > 0 && !alreadyLatchedText && !alreadyLatchedMedia) || (imgData !== undefined && !alreadyLatchedMedia)) {
                         attachedTailMessages.push({
                             id: `acp_tail_ret_${mergedMsgIdx++}`,
                             role: "user",
@@ -1281,7 +1323,7 @@ export async function prepareGoogle(
                             ...(typeof inj.toolName === "string" && inj.toolName.length > 0
                                 ? { toolName: inj.toolName }
                                 : {}),
-                            ...(imgData !== undefined
+                            ...(imgData !== undefined && !alreadyLatchedMedia
                                 ? {
                                       imageBase64: imgData,
                                       imageMediaType: inj.imageMediaType ?? "image/png",
@@ -1305,7 +1347,11 @@ export async function prepareGoogle(
                 if (!alreadyLatchedNote) {
                     appendSanctionedTail(renderedNotes);
                     if (tailAnchorId) {
-                        pendingTailLatches.push({ anchorId: tailAnchorId, text: renderedNotes });
+                        pendingTailLatches.push({
+                            anchorId: tailAnchorId,
+                            text: renderedNotes,
+                            ...(hasAnyInlineMedia ? { batchOrder: tailBatchOrder++ } : {}),
+                        });
                     }
                     attachedTailMessages.push({
                         id: "acp_tail_drop_notes",
@@ -1340,7 +1386,11 @@ export async function prepareGoogle(
                         );
                         if (!alreadyLatchedAdvisory && canLatchTail(session.metadata, tailAnchorId, reread.advisoryText)) {
                             appendSanctionedTail(reread.advisoryText);
-                            pendingTailLatches.push({ anchorId: tailAnchorId, text: reread.advisoryText });
+                            pendingTailLatches.push({
+                                anchorId: tailAnchorId,
+                                text: reread.advisoryText,
+                                ...(hasAnyInlineMedia ? { batchOrder: tailBatchOrder++ } : {}),
+                            });
                             attachedTailMessages.push({
                                 id: "acp_tail_reread_guard",
                                 role: "user",
@@ -1496,7 +1546,7 @@ export async function prepareGoogle(
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
     getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
     if (willMarkDirty) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

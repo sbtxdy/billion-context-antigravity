@@ -213,3 +213,179 @@ test("#5196: the parked layout survives the next cold load untouched", () => {
   assert.equal(state.messageRefs.byRaw.z, "m00003");
 });
 
+test("multi-block shifted tail with unsorted seqByRawId stays monotonic and keeps active block spans disjoint", () => {
+  // Real field shape (e.g. 14ebb3bd):
+  // - b1: seq 0..2 at m00001..m00003 (aligned)
+  // - seq 3 is BLOCKED (shifts later counter refs back by 1)
+  // - b2: seq 4..6 originally held m00004..m00006 -> targets m00005..m00007 (vacating chain -> leftovers)
+  // - seq 7 is deleted/retired (never stored), realigning seq 8 back to m00009 (kept!)
+  // - b3: seq 8..10 originally held m00009..m00011 -> seq 8 is kept at m00009 while seq 9..10 shift!
+  // Without anti-inversion + ascending seq sort, b2's leftovers park at m00012..m00014 in random
+  // hash order while b3 stays anchored on m00009, producing overlapping b2=m00004..m00014 vs b3=m00009..m00013!
+  const state = stateWith(
+    {
+      a0: "m00001",
+      a1: "m00002",
+      a2: "m00003",
+      p3: "BLOCKED",
+      b2_0: "m00004",
+      b2_1: "m00005",
+      b2_2: "m00006",
+      b3_0: "m00009",
+      b3_1: "m00008",
+      b3_2: "m00010",
+    },
+    { nextIndex: 11 },
+  );
+  state.blocks = [
+    {
+      blockId: "b1",
+      runId: "r1",
+      tier: 1,
+      active: true,
+      createdAt: 1,
+      effectiveMessageIds: ["a0", "a1", "a2"],
+      startRef: "m00001",
+      endRef: "m00003",
+      compressedTokens: 100,
+      summary: "b1",
+      summaryHash: "h1",
+      coveredHash: "c1",
+      supersedesBlockId: null,
+      messages: [],
+    },
+    {
+      blockId: "b2",
+      runId: "r2",
+      tier: 1,
+      active: true,
+      createdAt: 2,
+      effectiveMessageIds: ["b2_0", "b2_1", "b2_2"],
+      startRef: "m00004",
+      endRef: "m00006",
+      compressedTokens: 100,
+      summary: "b2",
+      summaryHash: "h2",
+      coveredHash: "c2",
+      supersedesBlockId: null,
+      messages: [],
+    },
+    {
+      blockId: "b3",
+      runId: "r3",
+      tier: 1,
+      active: true,
+      createdAt: 3,
+      effectiveMessageIds: ["b3_0", "b3_1", "b3_2"],
+      startRef: "m00009",
+      endRef: "m00010",
+      compressedTokens: 100,
+      summary: "b3",
+      summaryHash: "h3",
+      coveredHash: "c3",
+      supersedesBlockId: null,
+      messages: [],
+    },
+  ];
+  // Intentionally scrambled insertion order (simulating unordered msg_id hash grouping)
+  const scrambledSeq = new Map<string, number>([
+    ["b3_2", 10],
+    ["b2_2", 6],
+    ["a2", 2],
+    ["b2_0", 4],
+    ["b3_0", 8],
+    ["p3", 3],
+    ["b2_1", 5],
+    ["a0", 0],
+    ["b3_1", 9],
+    ["a1", 1],
+  ]);
+
+  const out = restampRefsToLedger(state, scrambledSeq);
+  assert.equal(state.refLedgerAligned, true);
+
+  // Every vacated backed mover ref stays retired (#5196)
+  for (const [oldRef] of out.superseded) {
+    assert.equal(state.messageRefs.byRef[oldRef], undefined, `vacated ${oldRef} must not be reused`);
+  }
+
+  // Chronological refs strictly monotonic across b2_0..b2_2, b3_0..b3_2
+  const orderedIds = ["b2_0", "b2_1", "b2_2", "b3_0", "b3_1", "b3_2"];
+  const orderedIndices = orderedIds.map((id) => refToIndex(state.messageRefs.byRaw[id]!)!);
+  for (let i = 1; i < orderedIndices.length; i++) {
+    assert.ok(
+      orderedIndices[i]! > orderedIndices[i - 1]!,
+      `expected strictly increasing refs for ${orderedIds.join(",")}: got ${orderedIndices.join(",")}`,
+    );
+  }
+
+  // Block spans strictly disjoint and non-overlapping
+  const [b1, b2, b3] = state.blocks;
+  assert.ok(refToIndex(b1!.endRef!)! < refToIndex(b2!.startRef!)!, `b1=${b1!.startRef}..${b1!.endRef} overlaps b2=${b2!.startRef}..${b2!.endRef}`);
+  assert.ok(refToIndex(b2!.endRef!)! < refToIndex(b3!.startRef!)!, `b2=${b2!.startRef}..${b2!.endRef} overlaps b3=${b3!.startRef}..${b3!.endRef}`);
+});
+
+test("anti-inversion promotion of restamped active-block mover preserves displaced unbacked occupant alias", () => {
+  // b1_0 (seq 1, m00003 -> wants m00002 vacating -> leftover)
+  // b1_1 (seq 2, m00002 -> leftover)
+  // b2_0 (seq 4, m00004 -> stamps onto m00005, displacing unbacked `unb` holding m00005,
+  //       then anti-inversion promotes b2_0 to leftover because m00005 < nextIndex!)
+  // `out.superseded.get("m00005")` must still point to `unb` (not overwritten by `b2_0`),
+  // while `b2_0`'s true pre-pass ref `m00004` stays in `out.superseded` -> `b2_0`.
+  const state = stateWith(
+    {
+      b1_0: "m00003",
+      b1_1: "m00002",
+      b2_0: "m00004",
+      unb: "m00005",
+    },
+    { nextIndex: 6 },
+  );
+  state.blocks = [
+    {
+      blockId: "b1",
+      runId: "r1",
+      tier: 1,
+      active: true,
+      createdAt: 1,
+      effectiveMessageIds: ["b1_0", "b1_1"],
+      startRef: "m00002",
+      endRef: "m00003",
+      compressedTokens: 50,
+      summary: "b1",
+      summaryHash: "h1",
+      coveredHash: "c1",
+      supersedesBlockId: null,
+      messages: [],
+    },
+    {
+      blockId: "b2",
+      runId: "r2",
+      tier: 1,
+      active: true,
+      createdAt: 2,
+      effectiveMessageIds: ["b2_0"],
+      startRef: "m00004",
+      endRef: "m00004",
+      compressedTokens: 50,
+      summary: "b2",
+      summaryHash: "h2",
+      coveredHash: "c2",
+      supersedesBlockId: null,
+      messages: [],
+    },
+  ];
+  const seqByRaw = new Map<string, number>([
+    ["b1_0", 1],
+    ["b1_1", 2],
+    ["b2_0", 4],
+  ]);
+
+  const out = restampRefsToLedger(state, seqByRaw);
+  assert.equal(out.superseded.get("m00005"), "unb", "displaced unbacked occupant alias must stay intact");
+  assert.equal(out.superseded.get("m00004"), "b2_0", "promoted restamped mover keeps its true pre-pass alias");
+  assert.equal(state.messageRefs.byRef.m00005, undefined, "intermediate target m00005 stays unowned/retired");
+  assert.equal(state.messageRefs.byRef[state.messageRefs.byRaw.unb!], "unb");
+  assert.ok(refToIndex(state.blocks[0]!.endRef!)! < refToIndex(state.blocks[1]!.startRef!)!);
+});
+

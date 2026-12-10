@@ -252,6 +252,8 @@ export function restampRefsToLedger(
   const displaced: string[] = [];
   const retiredThisPass = new Set<string>();
   const leftovers: string[] = [];
+  const keptRawIds: string[] = [];
+  const restampedRawIds: string[] = [];
   // Pre-collect every slot that belongs to a backed mover vacating in this
   // pass. Without this, upward/chain shifts iterated in seq order stamp onto
   // an adjacent mover's from-slot before that mover leaves, leaving byRef[slot]
@@ -283,6 +285,7 @@ export function restampRefsToLedger(
     const target = indexToRef(targetIndex);
     if (current === target) {
       out.kept++;
+      keptRawIds.push(rawId);
       if (targetIndex + 1 > nextIndex) nextIndex = targetIndex + 1;
       continue;
     }
@@ -301,6 +304,7 @@ export function restampRefsToLedger(
     byRaw[rawId] = target;
     byRef[target] = rawId;
     out.restamped++;
+    restampedRawIds.push(rawId);
     retiredThisPass.add(current);
     if (targetIndex + 1 > nextIndex) nextIndex = targetIndex + 1;
   }
@@ -315,6 +319,12 @@ export function restampRefsToLedger(
   // memory only) — for them `held` is authoritative, and clearing
   // byRef[held] is safe: their own slot cannot be any other row's ledger
   // seat (seq+1), so nobody stamped onto it.
+  // Deterministic ascending ref order for displaced unbacked occupants.
+  displaced.sort(
+    (a, b) =>
+      (refToIndex(byRaw[a] ?? "") ?? Number.MAX_SAFE_INTEGER) -
+      (refToIndex(byRaw[b] ?? "") ?? Number.MAX_SAFE_INTEGER),
+  );
   const parked = new Set<string>();
   for (const rawId of displaced) {
     const held = byRaw[rawId];
@@ -328,13 +338,64 @@ export function restampRefsToLedger(
     out.rehomed++;
     parked.add(rawId);
   }
+  // Anti-inversion guard for active blocks: if earlier messages park at
+  // `>= nextIndex` while a later active-block message (`seq > minParkedSeq`)
+  // stayed in-place (`kept` or `restamped`) below `nextIndex`, parking that
+  // later message in chronological `seq` order keeps block [startRef..endRef]
+  // spans strictly monotonic and non-overlapping. Guarded on active blocks so
+  // blockless sessions keep exact legacy counters.
+  const promotedRestamped = new Set<string>();
+  if (leftovers.length > 0 && state.blocks.length > 0) {
+    const activeBlockMsgIds = new Set<string>();
+    for (const block of state.blocks) {
+      if (!block.active) continue;
+      for (const id of block.effectiveMessageIds) activeBlockMsgIds.add(id);
+    }
+    if (activeBlockMsgIds.size > 0) {
+      let minParkedSeq = Number.POSITIVE_INFINITY;
+      for (const id of leftovers) {
+        const s = seqByRawId.get(id);
+        if (s !== undefined && s < minParkedSeq) minParkedSeq = s;
+      }
+      if (Number.isFinite(minParkedSeq)) {
+        for (const rawId of keptRawIds) {
+          if (!activeBlockMsgIds.has(rawId)) continue;
+          const s = seqByRawId.get(rawId);
+          const idx = refToIndex(byRaw[rawId] ?? "");
+          if (s !== undefined && s > minParkedSeq && idx !== null && idx < nextIndex) {
+            out.kept--;
+            leftovers.push(rawId);
+          }
+        }
+        for (const rawId of restampedRawIds) {
+          if (!activeBlockMsgIds.has(rawId)) continue;
+          const s = seqByRawId.get(rawId);
+          const idx = refToIndex(byRaw[rawId] ?? "");
+          if (s !== undefined && s > minParkedSeq && idx !== null && idx < nextIndex) {
+            out.restamped--;
+            promotedRestamped.add(rawId);
+            leftovers.push(rawId);
+          }
+        }
+      }
+    }
+  }
+  // Park leftovers in strictly ascending chronological ledger seq order.
+  leftovers.sort(
+    (a, b) =>
+      (seqByRawId.get(a) ?? Number.MAX_SAFE_INTEGER) -
+      (seqByRawId.get(b) ?? Number.MAX_SAFE_INTEGER),
+  );
   for (const rawId of leftovers) {
     if (parked.has(rawId)) continue;
     const held = byRaw[rawId];
     if (held === undefined) continue;
     if (byRef[held] === rawId) delete byRef[held];
     const free = allocateFreeRef(scratch, nextIndex);
-    out.superseded.set(held, rawId);
+    // A promoted restamped mover already recorded its true pre-pass ref in
+    // `out.superseded`, and `held` (its intermediate target) may hold a
+    // displaced unbacked occupant's superseded alias that must stay intact.
+    if (!promotedRestamped.has(rawId)) out.superseded.set(held, rawId);
     byRaw[rawId] = free.text;
     byRef[free.text] = rawId;
     nextIndex = free.index + 1;

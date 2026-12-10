@@ -1968,14 +1968,21 @@ export type Prepared = {
      *  session.metadata.latchedNudges to keep ignored-nudge prefixes byte-stable
      *  across turns until a later compression fold covers their anchor. */
     sanctionedLatchedTexts?: string[];
+    /** Producer-proven SHA-256 fingerprints of latched deferred media tails
+     *  replayed from session.transient.latchedMediaTails (count-budgeted). */
+    sanctionedLatchedMediaFingerprints?: string[];
     /** Newly injected Google nudge for THIS turn, committed to
      *  session.metadata.latchedNudges only when upstream completes cleanly
      *  without a fold covering the turn. */
-    pendingNudgeLatch?: { anchorId: string; text: string };
+    pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number };
     /** Plain-text deferred retrieval / drop-note tails injected on THIS Google
      *  turn, committed to session.metadata.latchedTails on clean completion
      *  when their anchorId survives (preserves prefix KV cache & model recall). */
-    pendingTailLatches?: { anchorId: string; text: string }[];
+    pendingTailLatches?: { anchorId: string; text: string; batchOrder?: number }[];
+    /** Deferred inline-media tails (e.g. acp_read_original_image) injected on
+     *  THIS Google turn, committed to session.transient.latchedMediaTails on
+     *  clean completion when their anchorId survives. */
+    pendingMediaTailLatches?: import("./nudge-latch.js").PendingMediaTailLatch[];
     /** Ephemeral user-side tail messages (deferred retrievals + corrective
      *  drop notes) attached to Round 1 on the Google wire; preserved into
      *  in-loop Round 2+ re-requests and refreshFolded so an in-turn compress/

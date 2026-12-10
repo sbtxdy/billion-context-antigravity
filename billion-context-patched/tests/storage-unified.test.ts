@@ -965,3 +965,35 @@ test("#6325: unchanged large session columns are not rewritten on delta ingest",
         try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handles */ }
     }
 });
+
+test("seqByRaw returns entries ordered by ascending ledger seq regardless of msg_id lexical order", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-seqbyraw-order-"));
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const stub: LegacySessionLike = {
+            id: "seq-order-sess",
+            createdAt: 1700000000000,
+            lastSeen: 1700000001000,
+            meta: {},
+            stats: { requests: 0 },
+            metadata: {},
+            state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, nextBlockId: 1, nextRunId: 1 },
+            blockContents: new Map(),
+            lastMessages: [
+                { id: "h_zzz", role: "user", contentType: "text", text: "first" },
+                { id: "h_mmm", role: "assistant", contentType: "text", text: "second" },
+                { id: "h_aaa", role: "user", contentType: "text", text: "third" },
+            ] as CoreMessage[],
+        } as unknown as LegacySessionLike;
+        assert.ok(store.ingestSession(planIngest(stub)));
+        const seqMap = store.seqByRaw("seq-order-sess");
+        assert.deepEqual([...seqMap.entries()], [
+            ["h_zzz", 0],
+            ["h_mmm", 1],
+            ["h_aaa", 2],
+        ]);
+    } finally {
+        store.close();
+        try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handles */ }
+    }
+});
