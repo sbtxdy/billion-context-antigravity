@@ -37,7 +37,7 @@ import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
 import { isLoopbackAddress } from "./util.js";
 import { tunnelAllowlistFromEnv } from "./tunnel-guard.js";
 import { captureRestartConfigSnapshot, handleAdminRoute } from "./server/admin.js";
-import { handle } from "./server/handle.js";
+import { handle, type RequestEnv } from "./server/handle.js";
 import { bodyDumpEnabled } from "./server/observability.js";
 import { armRequestWatchdog } from "./server/request-liveness.js";
 import {
@@ -375,6 +375,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
 
     const engine = await createEngineContext(opts);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
+    const requestEnv: RequestEnv = { opts, core, config, log, instanceId, adminCtx };
 
     let shuttingDown = false;
     const scheduleShutdownSocketClose = (socket: net.Socket, rec: ConnRecord, graceMs = 250): void => {
@@ -435,7 +436,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             res.once("close", () => markReqDone(false));
         }
         try {
-            await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
+            await handle(req, res, requestEnv);
         } catch (err) {
             const msg = String(err);
             const e = err as { name?: string; message?: string };

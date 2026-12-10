@@ -1371,7 +1371,7 @@ test("Review P1 (e2e): non-rewriter pipeGoogleWithTagStrip (!useRewriter) rolls 
                 nudgeStampsBefore: { shown: 0, perMsg: 0 },
             } as unknown as Prepared;
             try {
-                await forward(req, res, opts, rawBody, prepared, core, kernelConfig, () => {}, route, "test-inst");
+                await forward({ req, res, opts, body: rawBody, prepared, core, config: kernelConfig, log: () => {}, route, instanceId: "test-inst" });
             } catch {
                 if (!res.writableEnded) res.end();
             }

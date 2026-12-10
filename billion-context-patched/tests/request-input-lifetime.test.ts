@@ -72,20 +72,17 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
         const server = http.createServer((req, res) => {
             req.resume();
             req.url = url;
-            void forward(req, res, opts, body, prepared, core, config, () => {}, undefined, "input-lifetime",
-                undefined,
-                async () => {
+            void forward({
+                req, res, opts, body, prepared, core, config, log: () => {}, route: undefined, instanceId: "input-lifetime",
+                overflowRefold: async () => {
                     trace.push("refold");
                     assert.equal(releaseCount, 0, "the refold callback still owns original input");
                     if (scenario === "declined") return null;
                     if (scenario === "throwing") throw new Error("cannot refold");
                     return { body: `${body} `, prepared: { ...prepared, body: `${body} ` } };
                 },
-                undefined,
-                undefined,
-                undefined,
-                () => { releaseCount++; trace.push("release"); released.resolve(); },
-            ).then(() => { forwardCompleted = true; completed.resolve(); }, error => { res.destroy(); completed.reject(error); });
+                releaseRequestInput: () => { releaseCount++; trace.push("release"); released.resolve(); },
+            }).then(() => { forwardCompleted = true; completed.resolve(); }, error => { res.destroy(); completed.reject(error); });
         });
         server.listen(0, "127.0.0.1");
         await once(server, "listening");

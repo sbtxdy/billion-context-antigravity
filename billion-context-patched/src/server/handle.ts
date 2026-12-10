@@ -49,7 +49,7 @@ import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, lo
 import { yieldToEventLoop } from "../yield-loop.js";
 import { handleAdminRoute } from "./admin.js";
 import { storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
-import { forward } from "./relay.js";
+import { forward, type ForwardRequest } from "./relay.js";
 import { BodyTooLargeError, headerValue, readBody } from "./request-io.js";
 import { forwardUpstreamUrl, googleModelFromPath, googlePathKind, isCountTokensRequest, resolveUpstream, selfAddressedLocalPath, warnModelNameMissIfNew, warnRouteMissIfNew } from "./routing.js";
 import { headroomEffectiveLogged, headroomFallbackLogged, imageBillingFor, imageReserveFor, imageTokenCapFor, resolveKnownOutputCeiling } from "./image-budget.js";
@@ -113,25 +113,26 @@ function persistLineageLinkNow(session: Session): void {
     });
 }
 
+export interface RequestEnv {
+    opts: ProxyOptions;
+    core: CompressionCore;
+    config: Config;
+    log: (level: string, msg: string) => void;
+    instanceId: string;
+    adminCtx: Parameters<typeof handleAdminRoute>[2];
+}
+
 export async function handle(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    opts: ProxyOptions,
-    core: CompressionCore,
-    config: Config,
-    log: (level: string, msg: string) => void,
-    instanceId: string,
-    instanceStartedAt: number,
-    proxyWatchers: Set<number>,
-    initialWatcherPid: number | null,
-    adminCtx: Parameters<typeof handleAdminRoute>[2],
+    env: RequestEnv,
 ): Promise<void> {
     const admission = new DecodedRequestAdmission();
     const decodingAbort = new AbortController();
     const close = () => { if (!res.writableEnded) decodingAbort.abort(); };
     res.on("close", close);
     try {
-        await handleRequest(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
+        await handleRequest(req, res, env, admission, decodingAbort.signal);
     } finally {
         res.removeListener("close", close);
         admission.release();
@@ -154,18 +155,11 @@ function memProbe(debug: boolean, log: (level: string, msg: string) => void, ses
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    opts: ProxyOptions,
-    core: CompressionCore,
-    config: Config,
-    log: (level: string, msg: string) => void,
-    instanceId: string,
-    instanceStartedAt: number,
-    proxyWatchers: Set<number>,
-    initialWatcherPid: number | null,
-    adminCtx: Parameters<typeof handleAdminRoute>[2],
+    env: RequestEnv,
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
 ): Promise<void> {
+    const { opts, core, config, log, instanceId, adminCtx } = env;
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
@@ -360,7 +354,7 @@ async function handleRequest(
     }
     if (passthroughMark) {
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel);
+        await forward({ req, res, opts, body: bodyBuffer, prepared: null, core, config, log, route, instanceId, throttleModelHint: googleModel });
         return;
     }
     const hopMarker = headerValue(req, BILI_HOP_HEADER);
@@ -384,7 +378,7 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward({ req, res, opts, body: bodyBuffer, prepared: null, core, config, log, route, instanceId, throttleModelHint: googleModel ?? vertexModel });
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
@@ -468,7 +462,7 @@ async function handleRequest(
             const sideStatusCb = safetyStatusCb ?? checkpointStatusCb;
             if (!guard.blocked) {
                 log("info", `v1internal background utility call (requestType=${requestTypeLabel}${requestTypeLabel === "agent_monitoring" ? ` model=${v1Model ?? "unknown"} bytes=${bodyBuffer.byteLength} ~${guard.estimate}tok` : ""}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-                await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel, undefined, undefined, sideStatusCb);
+                await forward({ req, res, opts, body: bodyBuffer, prepared: null, core, config, log, route, instanceId, throttleModelHint: v1Model ?? googleModel ?? vertexModel, onUpstreamStatus: sideStatusCb });
                 return;
             }
             // Over window: shrink inner.contents to fit (first user instruction
@@ -487,7 +481,7 @@ async function handleRequest(
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
                 log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
-                await forward(req, res, opts, newBuffer, null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel, undefined, undefined, sideStatusCb);
+                await forward({ req, res, opts, body: newBuffer, prepared: null, core, config, log, route, instanceId, throttleModelHint: v1Model ?? googleModel ?? vertexModel, onUpstreamStatus: sideStatusCb });
                 return;
             }
             // Still over after shrinking (pathological single giant message):
@@ -1133,7 +1127,7 @@ async function handleRequest(
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0, { dnsMs: tunnelDnsMs });
             acquireInFlight(session);
             try {
-                await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+                await forward({ req, res, opts, body: sideBody, prepared: sidePrepared, core, config: reqConfig, log, route, instanceId, affinity });
             } finally {
                 releaseInFlight(session);
             }
@@ -1890,12 +1884,17 @@ async function handleRequest(
                     runPreparedPipeline = undefined;
                 };
                 try {
-                    await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, bodyDoneT0, {
-                            dnsMs: tunnelDnsMs,
-                            ...(pendingForward.prepared?.imageRescaleMs !== undefined ? { imgRescaleMs: pendingForward.prepared.imageRescaleMs } : {}),
-                        });
-                    }, releaseRequestInput);
+                    await forward({
+                        req, res, opts, body: pendingForward.body, prepared: pendingForward.prepared, core, config: reqConfig, log, route, instanceId,
+                        affinity, overflowRefold, v1Meta, throttleModelHint: throttleModel,
+                        onWireBody: (outbound) => {
+                            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, bodyDoneT0, {
+                                dnsMs: tunnelDnsMs,
+                                ...(pendingForward.prepared?.imageRescaleMs !== undefined ? { imgRescaleMs: pendingForward.prepared.imageRescaleMs } : {}),
+                            });
+                        },
+                        releaseRequestInput,
+                    });
                 } finally {
                     releaseRequestInput();
                 }
@@ -1914,6 +1913,6 @@ async function handleRequest(
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             logUnrecognizedPath(log, req.url ?? "");
         }
-        await forward(req, res, opts, bodyBuffer, null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forward({ req, res, opts, body: bodyBuffer, prepared: null, core, config: reqConfig, log, route, instanceId, throttleModelHint: throttleModel });
     }
 }

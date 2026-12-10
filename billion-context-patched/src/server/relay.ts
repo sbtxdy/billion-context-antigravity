@@ -819,29 +819,33 @@ export function armFirstByteWatchdog(o: {
     return timer;
 }
 
-export function forward(...args: Parameters<typeof forwardCaptured>): Promise<void> {
-    return withCacheCapture(args[4]?.session, () => forwardCaptured(...args));
+export interface ForwardRequest {
+    req: http.IncomingMessage;
+    res: http.ServerResponse;
+    opts: ProxyOptions;
+    body: Buffer | string;
+    prepared: Prepared | null;
+    core: CompressionCore;
+    config: Config;
+    log: (level: string, msg: string) => void;
+    route?: ReturnType<typeof resolveUpstream>;
+    instanceId: string;
+    affinity?: string;
+    overflowRefold?: (realWindow: number | undefined) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>;
+    v1Meta?: Record<string, unknown>;
+    throttleModelHint?: string;
+    onWireBody?: (body?: Buffer | string) => void;
+    releaseRequestInput?: () => void;
+    onUpstreamStatus?: (status: number) => void;
 }
 
-async function forwardCaptured(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    opts: ProxyOptions,
-    body: Buffer | string,
-    prepared: Prepared | null,
-    core: CompressionCore,
-    config: Config,
-    log: (level: string, msg: string) => void,
-    route: ReturnType<typeof resolveUpstream>,
-    instanceId: string,
-    affinity?: string,
-    overflowRefold?: (realWindow: number | undefined) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>,
-    v1Meta?: Record<string, unknown>,
-    throttleModelHint?: string,
-    onWireBody?: (body?: Buffer | string) => void,
-    releaseRequestInput?: () => void,
-    onUpstreamStatus?: (status: number) => void,
-): Promise<void> {
+export function forward(ctx: ForwardRequest): Promise<void> {
+    return withCacheCapture(ctx.prepared?.session, () => forwardCaptured(ctx));
+}
+
+async function forwardCaptured(ctx: ForwardRequest): Promise<void> {
+    const { req, res, opts, body, core, config, log, route, instanceId, affinity, v1Meta, throttleModelHint, onWireBody, onUpstreamStatus } = ctx;
+    let { prepared, overflowRefold, releaseRequestInput } = ctx;
     const forwardStartedAt = Date.now();
     const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
     let wireBody: Buffer | string = body;
