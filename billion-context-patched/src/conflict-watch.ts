@@ -135,6 +135,8 @@ export function conflictRemediation(client: string | undefined): string {
         case "pi":
         case "omp":
             return "the bili extension cancels the client's native auto-compaction while it carries the conversation — seeing this suggests missing carriage evidence or an old version; report client + bili version";
+        case "antigravity":
+            return "Antigravity has no switch to disable native checkpoint compaction (triggers on model-reported promptTokenCount at 512K Gemini 4 / 840K Claude) — keep bili's modelContextLimit & thresholds below that ceiling in bili-antigravity.json and prefer bili's compress over manual /compact";
         default:
             return "disable the client's own auto-compaction (or route this session around bili), then start a fresh session — the ledger is per-session, so old entries clear with the old session";
     }

@@ -224,7 +224,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
 
     const agyProvider = raw.providers?.["https://daily-cloudcode-pa.googleapis.com"];
     assert.ok(agyProvider, "Antigravity provider block must exist");
-    assert.equal(agyProvider.compress?.modelContextLimit, 524_288);
+    assert.equal(agyProvider.compress?.modelContextLimit, 512_000);
     assert.equal(agyProvider.compress?.outputHeadroomMaxPct, 0);
     assert.ok(Number(agyProvider.compress?.nudgeIgnoredBackoff) >= 1);
     const maxPct = Number.parseFloat(String(agyProvider.compress?.maxContextLimit ?? ""));
@@ -244,7 +244,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     for (const [mName, mCfg] of Object.entries(agyProvider.models ?? {}) as [string, any][]) {
         if (mName.startsWith("gemini-4-")) {
             geminiModelCount++;
-            assert.equal(mCfg.context, 524_288, `${mName} must enforce 512k context`);
+            assert.equal(mCfg.context, 512_000, `${mName} must enforce 512k context`);
         } else if (mName.startsWith("claude-")) {
             claudeModelCount++;
             assert.equal(mCfg.context, 840_000, `${mName} must enforce 840k context`);
@@ -261,7 +261,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, and s
     assert.ok(geminiModelCount > 0, "expected >=1 gemini-4-* model in bili-antigravity.json");
     assert.ok(claudeModelCount > 0, "expected >=1 claude-* model in bili-antigravity.json");
     for (const reqModel of ["gemini-pro-orchestrator-neon", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"]) {
-        assert.equal(agyProvider.models?.[reqModel]?.context, 524_288, `${reqModel} must declare 512k context`);
+        assert.equal(agyProvider.models?.[reqModel]?.context, 512_000, `${reqModel} must declare 512k context`);
         assert.equal(agyProvider.models?.[reqModel]?.output, 262_144, `${reqModel} must declare 256k output`);
     }
 });

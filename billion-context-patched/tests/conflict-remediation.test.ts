@@ -67,12 +67,15 @@ test("conflictRemediation: one line per known client, generic fallback for the r
     assert.ok(!cx.includes("never transits"), "#3008: the inline auto-compact DOES transit as an ordinary turn — the old copy was false");
     assert.equal(conflictRemediation("pi"), conflictRemediation("omp"), "pi and omp share the carriage-evidence hint");
     assert.ok(conflictRemediation("pi").includes("report client + bili version"));
+    const ag = conflictRemediation("antigravity");
+    assert.ok(ag.includes("512K") && ag.includes("840K"), ag);
+    assert.ok(ag.includes("bili-antigravity.json"), ag);
     const gen = conflictRemediation(undefined);
     assert.ok(gen.includes("fresh session"), gen);
     for (const c of ["dsh", "kimi", "hermes", "zcode", "gemini-cli"]) {
         assert.equal(conflictRemediation(c), gen, `${c} falls back to the generic hint`);
     }
-    for (const c of ["opencode", "claude", "codex", "pi", "omp", undefined]) {
+    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity", undefined]) {
         assert.ok(!conflictRemediation(c).includes("\n"), "hints render inline — one line only");
     }
 });
@@ -120,6 +123,7 @@ test("i18n: every conflict.hint.* key exists in BOTH locales; server map and web
         "conflict.hint.codex",
         "conflict.hint.pi",
         "conflict.hint.omp",
+        "conflict.hint.antigravity",
         "conflict.hint.generic",
         "conflict.hint_more",
         "conflict.docs",
@@ -128,7 +132,7 @@ test("i18n: every conflict.hint.* key exists in BOTH locales; server map and web
         const zh = MESSAGES["zh-CN"][k];
         assert.ok(typeof zh === "string" && zh.length > 0, `zh-CN missing ${k}`);
     }
-    for (const c of ["opencode", "claude", "codex", "pi", "omp"]) {
+    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity"]) {
         assert.ok(MESSAGES["zh-CN"][`conflict.hint.${c}`], `drift: ${c} missing from i18n`);
     }
 });
@@ -167,6 +171,10 @@ test("web hint block: one line per client, unknown → generic, capped at 3, doc
     assert.ok(many.includes("去掉该覆盖即可"), many);
     assert.ok(!many.includes("缺少接管证据"), "4th client capped out of the banner");
     assert.ok(many.includes("另有 1 个客户端"), "overflow note names the hidden count");
+
+    const agHint = f(["antigravity"]);
+    assert.ok(agHint.includes("antigravity："), agHint);
+    assert.ok(agHint.includes("512K"), agHint);
 
     const empty = f(undefined);
     assert.ok(empty.includes("台账按会话隔离"), "no clients resolved → generic only");

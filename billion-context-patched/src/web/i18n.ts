@@ -161,6 +161,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "conflict.hint.codex": "codex：bili 默认拦截原生压缩（BILI_CODEX_COMPACT=intercept）——若你设了 pass，去掉该覆盖即可；否则请报告你的 bili 版本",
         "conflict.hint.pi": "pi：bili 扩展在接管会话时会自动取消客户端原生自动压缩——仍出现说明缺少接管证据或版本过旧，请报告客户端与 bili 版本",
         "conflict.hint.omp": "omp：bili 扩展在接管会话时会自动取消客户端原生自动压缩——仍出现说明缺少接管证据或版本过旧，请报告客户端与 bili 版本",
+        "conflict.hint.antigravity": "antigravity：反重力不提供关闭原生 checkpoint 压缩的开关（按模型上报 token 在 Gemini 4 512K / Claude 840K 触发）——请保持 bili-antigravity.json 的窗口与阈值低于该上限，走代理时优先使用代理 compress 而非手动 /compact",
         "conflict.hint.generic": "关闭客户端自身的自动压缩（或让本会话绕过 bili），然后开新会话——台账按会话隔离，旧记录随旧会话消失",
         "conflict.hint_more": "另有 {n} 个客户端，详见下方 Sessions 页",
         "conflict.docs": "完整矩阵：docs/configuration.md「Detecting other compression plugins (#1206)」",

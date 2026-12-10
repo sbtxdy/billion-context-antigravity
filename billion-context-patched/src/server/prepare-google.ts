@@ -15,7 +15,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, rollbackBreakerRescued, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, evaluateV1CheckpointWitnessPreTurn, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, absorbToolsFor, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -316,6 +316,29 @@ export async function prepareGoogle(
         // re-serialization stay covered (src/fold-reconcile.ts).
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        if (!isTitleGen && !preTurnRewriteHandled) {
+            const cpCheck = evaluateV1CheckpointWitnessPreTurn(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
+            if (cpCheck.action === "rebase") {
+                if (!session.metadata.clientHint) {
+                    session.metadata.clientHint = "antigravity";
+                }
+                applyPreTurnRewriteRebase(session, new Set(msgs.map((m) => m.id)), log);
+                session.metadata.nativeCompactionBoundary = {
+                    at: cpCheck.witness.at,
+                    pendingRebase: false,
+                    rebasedAt: Date.now(),
+                };
+                markDirty(session);
+                recordConflict(
+                    session,
+                    "native-compaction",
+                    `Antigravity v1internal checkpoint landed (${cpCheck.knownIncoming}/${cpCheck.incomingTotal} incoming message(s) carry pre-turn refs of ${cpCheck.knownBefore} known) — rebased ACP state cleanly pre-turn`,
+                );
+                log("info", `[${sessionId}] Antigravity v1internal checkpoint landed (${cpCheck.knownIncoming}/${cpCheck.incomingTotal} incoming refs of ${cpCheck.knownBefore} known) — rebased ACP state pre-turn`);
+                refreshPostRebaseState();
+                preTurnRewriteHandled = true;
+            }
+        }
         // #6469/#4758: detect unannounced client history rewrites (including
         // short-tail full-window recuts) BEFORE processTurn so stale active
         // blocks cannot shred compacted parallel functionCall turns into 400s

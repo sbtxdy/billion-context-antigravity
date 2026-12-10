@@ -393,7 +393,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.ok(providerParsed, "Antigravity provider compress settings must validate");
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
-    assert.equal(merged.modelContextLimit, 524_288);
+    assert.equal(merged.modelContextLimit, 512_000);
+    assert.deepEqual(merged.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
     assert.equal(merged.batchPrune?.idleColdMinutes, 0);
     assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
@@ -401,7 +402,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
 
-    const kernelCfg = applyCompressSettings(defaultConfig(524_288), 524_288, merged);
+    const kernelCfg = applyCompressSettings(defaultConfig(512_000), 512_000, merged);
+    assert.deepEqual(kernelCfg.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents"]);
     assert.equal(kernelCfg.ccr?.minToolTokens, 24_000);
     assert.equal(kernelCfg.ccr?.exemptErrors, true);
     assert.equal(kernelCfg.ccr?.previewMode, "structured");

@@ -2057,7 +2057,7 @@ export async function* runCompressLoop(
                     foldWindowLimit > 0 &&
                     preFoldTokens > 0 &&
                     preFoldTokens + 32_000 < foldWindowLimit &&
-                    preFoldTokens < foldWindowLimit * 0.92;
+                    preFoldTokens < foldWindowLimit * 0.85;
                 const deferFoldRefresh =
                     willReRequest &&
                     roundCommittedFold &&

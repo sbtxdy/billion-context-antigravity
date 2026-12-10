@@ -310,8 +310,8 @@ test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravi
     assert.equal(neonTiered.declaredName, "gemini-4-neon");
     assert.equal(neonTiered.viaNormalization, true);
     assert.equal(resolveConfiguredOutputLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 262_144);
-    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 524_288);
-    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-hydrogen-sonar"), 524_288);
+    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 512_000);
+    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-hydrogen-sonar"), 512_000);
 
     // Exact match always wins over variant stripping
     const exactOpusHigh = resolveModelEntry(routes, baseUrl, "claude-opus-5-5-high");

@@ -1896,6 +1896,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.foldPositions;
     delete session.metadata.foldCoverageByBlock;
     delete session.metadata.crossFoldRereads;
+    delete session.metadata.v1CheckpointWitness;
     if (session.transient) {
         delete session.transient.sysPromptNudgeDeferred;
         delete session.transient.unsettledArchiveSavingsByRawId;
@@ -2449,6 +2450,134 @@ export function applyPreTurnRewriteRebase(
         `[${session.id}] pre-turn rewrite rebase (#6469): archived ${archivedBlocks.length} active block(s)${archivedBlocks.length > 0 ? ` (${archivedBlocks.join(", ")})` : ""}; reset compression state, ref floor ${highestBefore > 0 ? indexToRef(highestBefore) : "none"}, tombstoned ${dropped.length} dead ref(s) (${liveRawIds.size} live raw id(s))`,
     );
     return { archivedBlocks, droppedRefs: dropped.length };
+}
+
+interface V1CheckpointWitness {
+    at: number;
+    model?: string;
+    knownRefsAtCheckpoint: number;
+    activeBlocksAtCheckpoint: number;
+    nonShrinkTurns: number;
+}
+
+export const V1_CHECKPOINT_WITNESS_TTL_MS = 30 * 60 * 1000;
+const V1_CHECKPOINT_WITNESS_KEY = "v1CheckpointWitness";
+
+export function readV1CheckpointWitness(session: Session): V1CheckpointWitness | undefined {
+    const raw = session.metadata?.[V1_CHECKPOINT_WITNESS_KEY];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const r = raw as Record<string, unknown>;
+    if (
+        typeof r.at !== "number" || !Number.isFinite(r.at) ||
+        typeof r.knownRefsAtCheckpoint !== "number" || !Number.isFinite(r.knownRefsAtCheckpoint) ||
+        typeof r.activeBlocksAtCheckpoint !== "number" || !Number.isFinite(r.activeBlocksAtCheckpoint) ||
+        typeof r.nonShrinkTurns !== "number" || !Number.isFinite(r.nonShrinkTurns)
+    ) {
+        return undefined;
+    }
+    return {
+        at: r.at,
+        ...(typeof r.model === "string" && r.model.length > 0 ? { model: r.model } : {}),
+        knownRefsAtCheckpoint: Math.max(0, Math.floor(r.knownRefsAtCheckpoint)),
+        activeBlocksAtCheckpoint: Math.max(0, Math.floor(r.activeBlocksAtCheckpoint)),
+        nonShrinkTurns: Math.max(0, Math.floor(r.nonShrinkTurns)),
+    };
+}
+
+export function clearV1CheckpointWitness(session: Session): void {
+    if (session.metadata?.[V1_CHECKPOINT_WITNESS_KEY] !== undefined) {
+        delete session.metadata[V1_CHECKPOINT_WITNESS_KEY];
+        markDirty(session);
+    }
+}
+
+/** Record an upstream-accepted Antigravity `requestType=checkpoint` witness on
+ *  an existing processed session without ever conjuring a phantom session. */
+export function recordV1CheckpointWitness(
+    sessionId: string,
+    opts?: { model?: string; now?: number; meta?: { protocol?: Session["meta"]["protocol"]; upstreamOrigin?: string } },
+): boolean {
+    let session = peekSession(sessionId);
+    if (!session && hasProcessedState(sessionId, opts?.meta)) {
+        session = getSession(sessionId, opts?.meta);
+    }
+    if (!session) return false;
+    let knownRefsAtCheckpoint = 0;
+    for (const rawId of Object.keys(session.state.messageRefs.byRaw)) {
+        if (rawId !== REF_FLOOR_RAW_ID) knownRefsAtCheckpoint++;
+    }
+    const activeBlocksAtCheckpoint = session.state.blocks.filter((b) => b.active).length;
+    if (knownRefsAtCheckpoint === 0 && activeBlocksAtCheckpoint === 0) return false;
+    session.metadata[V1_CHECKPOINT_WITNESS_KEY] = {
+        at: opts?.now ?? Date.now(),
+        ...(opts?.model ? { model: opts.model } : {}),
+        knownRefsAtCheckpoint,
+        activeBlocksAtCheckpoint,
+        nonShrinkTurns: 0,
+    } satisfies V1CheckpointWitness;
+    markDirty(session);
+    return true;
+}
+
+/** Evaluate whether a previously witnessed Antigravity `requestType=checkpoint`
+ *  actually landed on this `agent` turn (including 1-2 message replacements or
+ *  zero-overlap rewrites missed by `detectPreTurnHistoryRewrite`). */
+export function evaluateV1CheckpointWitnessPreTurn(
+    session: Session,
+    knownRefsBefore: ReadonlySet<string>,
+    liveRawIds: Iterable<string>,
+    reconcile?: Pick<FoldReconcileResult, "kind" | "unmatched"> | null,
+    now: number = Date.now(),
+):
+    | { action: "none" }
+    | { action: "expired" }
+    | { action: "no-landing" }
+    | { action: "rebase"; witness: V1CheckpointWitness; knownBefore: number; incomingTotal: number; knownIncoming: number } {
+    const witness = readV1CheckpointWitness(session);
+    if (!witness) return { action: "none" };
+    if (now - witness.at > V1_CHECKPOINT_WITNESS_TTL_MS) {
+        delete session.metadata[V1_CHECKPOINT_WITNESS_KEY];
+        markDirty(session);
+        return { action: "expired" };
+    }
+    const knownBefore = knownRefsBefore.size - (knownRefsBefore.has(REF_FLOOR_RAW_ID) ? 1 : 0);
+    let incomingTotal = 0;
+    let knownIncoming = 0;
+    for (const id of liveRawIds) {
+        incomingTotal++;
+        if (knownRefsBefore.has(id)) {
+            knownIncoming++;
+        } else {
+            const alt = remintedRawId(id, session.state.remintMap);
+            if (alt !== undefined && knownRefsBefore.has(alt)) knownIncoming++;
+        }
+    }
+    const recordNonShrink = (): void => {
+        const nextTurns = witness.nonShrinkTurns + 1;
+        if (nextTurns >= 2) {
+            delete session.metadata[V1_CHECKPOINT_WITNESS_KEY];
+        } else {
+            session.metadata[V1_CHECKPOINT_WITNESS_KEY] = { ...witness, nonShrinkTurns: nextTurns };
+        }
+        markDirty(session);
+    };
+    if (
+        (reconcile?.kind === "resend" || (reconcile?.kind === "reanchored" && reconcile.unmatched === 0)) &&
+        knownBefore > 0 &&
+        knownIncoming >= knownBefore * 0.75
+    ) {
+        recordNonShrink();
+        return { action: "no-landing" };
+    }
+    const landed =
+        knownBefore > 0 &&
+        ((knownIncoming < knownBefore * 0.5 && incomingTotal < knownBefore) ||
+            (reconcile != null && reconcile.unmatched > 0 && knownIncoming < knownBefore * 0.75));
+    if (landed) {
+        return { action: "rebase", witness, knownBefore, incomingTotal, knownIncoming };
+    }
+    recordNonShrink();
+    return { action: "no-landing" };
 }
 
 /** #1195: message ids are content hashes — if a client resends history whose

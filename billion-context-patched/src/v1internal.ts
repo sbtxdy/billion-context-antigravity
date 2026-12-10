@@ -91,11 +91,29 @@ function systemInstructionText(inner: Record<string, unknown>): string {
     return "";
 }
 
+const UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+
 // Stable per-conversation UUID from the `<user_information>` block; null when
 // absent (pure-CLI sessions) so the caller falls back to content-prefix affinity.
 export function extractConversationId(inner: Record<string, unknown>): string | null {
     const m = CONVERSATION_ID_RE.exec(systemInstructionText(inner));
     return m ? m[1] : null;
+}
+
+/** Extract conversation UUID for `requestType=checkpoint` side requests: prefers
+ *  the `<user_information>` Conversation ID, falling back to a UUID inside
+ *  `meta.requestId` (e.g. `checkpoint/<UUID>`). */
+export function extractV1CheckpointConvId(
+    meta: Record<string, unknown>,
+    inner: Record<string, unknown>,
+): string | undefined {
+    const fromInner = extractConversationId(inner);
+    if (fromInner) return fromInner;
+    if (typeof meta.requestId === "string") {
+        const m = UUID_RE.exec(meta.requestId);
+        if (m) return m[0];
+    }
+    return undefined;
 }
 
 // Background utility call → verbatim passthrough, never enters the ACP state

@@ -98,7 +98,7 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     assert.ok(providerParsed, "Antigravity provider compress settings must parse cleanly");
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
-    assert.equal(merged.modelContextLimit, 524_288);
+    assert.equal(merged.modelContextLimit, 512_000);
     assert.equal(merged.maxContextLimit, "78%");
     assert.equal(merged.emergencyThresholdPercent, "90%");
     assert.equal(merged.nudgeMinUsage, "62%");
@@ -108,10 +108,10 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
 
-    const limit = 524_288;
+    const limit = 512_000;
     const kernelCfg = applyCompressSettings(defaultConfig(limit), limit, merged);
     assert.deepEqual(validateConfig(kernelCfg), []);
-    assert.equal(kernelCfg.modelContextLimit, 524_288);
+    assert.equal(kernelCfg.modelContextLimit, 512_000);
     assert.equal(kernelCfg.nudge.minRoutineUsagePct, 0.62);
     assert.equal(kernelCfg.nudge.ignoredGrowthBackoffMultiplier, 2);
     assert.equal(kernelCfg.nudge.growthFloor, 180_000);
