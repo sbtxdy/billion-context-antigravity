@@ -18,7 +18,7 @@ import {
  * Surface-level text (summary section headers, status-report chrome, tool
  * descriptions) is intentionally NOT part of this interface — it is owned by
  * the adapter or a later "prompt-set format" layer and is safe to customize
- * freely. See DESIGN.md for the load-bearing vs surface classification.
+ * freely. See upstream acp-kernel DESIGN.md for the load-bearing vs surface classification.
  */
 export interface Prompts {
   /** Core compression philosophy. Embedded in the system prompt + every nudge. */

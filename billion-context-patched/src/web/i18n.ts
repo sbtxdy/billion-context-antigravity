@@ -153,7 +153,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "conflict.dismiss": "不再提示",
         "conflict.dismissed": "已不再提示；出现新的冲突事件时会再次提醒",
         // #2219: per-client remediation — one actionable line per client; text
-        // mirrors the doc anchors (README opencode / docs/configuration.md claude +
+        // mirrors the upstream doc anchors (README opencode / docs/configuration.md claude +
         // BILI_CODEX_COMPACT / pi·omp 接管证据 #851/#1382), full matrix in the docs.
         "conflict.hint_label": "处置方法（按客户端）：",
         "conflict.hint.opencode": "opencode：在 opencode 配置里设 \"compaction\": { \"auto\": false }，或用 bili opencode / bili plugin install opencode（会自动设置）",
@@ -164,7 +164,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "conflict.hint.antigravity": "antigravity：反重力不提供关闭原生 checkpoint 压缩的开关（按模型上报 token 在 Gemini 4 512K / Claude 840K 触发）——请保持 bili-antigravity.json 的窗口与阈值低于该上限，走代理时优先使用代理 compress 而非手动 /compact",
         "conflict.hint.generic": "关闭客户端自身的自动压缩（或让本会话绕过 bili），然后开新会话——台账按会话隔离，旧记录随旧会话消失",
         "conflict.hint_more": "另有 {n} 个客户端，详见下方 Sessions 页",
-        "conflict.docs": "完整矩阵：docs/configuration.md「Detecting other compression plugins (#1206)」",
+        "conflict.docs": "完整矩阵：上游 billion-context 文档 docs/configuration.md「Detecting other compression plugins (#1206)」https://github.com/ranxianglei/billion-context/blob/master/docs/configuration.md#detecting-other-compression-plugins-1206",
         "wedge.on": "疑似本机 DNS 解析楔死",
         "wedge.desc": "：本进程此前能正常解析的域名现在每次尝试都解析失败——重启前模型请求持续 502。涉及域名：",
         "wedge.hint": "请重启本 bili 代理进程，或让出站走上游代理解析（-F/--forward-proxy）；实时状态见 /__bili/status 的 resolverWedge 字段。",
@@ -258,7 +258,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "det.last_input": "最近单次输入",
         "det.upper_bound": "保守上界 {v}（字符数上界，只用于安全保护，不代表实际用量）",
         "det.ctx_age": "快照 {v}前",
-        "det.ctx_age_tip": "该上下文数值的意量/估计时间；恢复或闲置后不再刷新，旧快照不代表当前发送视图",
+        "det.ctx_age_tip": "该上下文数值的测量/估计时间；恢复或闲置后不再刷新，旧快照不代表当前发送视图",
         "det.calib_chip": "k̂={k} · {n}样本 · 极差{spread}× · {origin}",
         "det.calib_tip": "校准系数 k̂：本路由+模型下最近 {n} 个一致样本（极差 {spread}×）的均值，只向下修正估算；路由或模型变化后重新学习。来源 {origin}{model}。",
         "det.ccr": "CCR 内容检索",

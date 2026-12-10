@@ -1831,14 +1831,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     };
 }
 
-
-/** `pi.subagents` section of the config file (#2230 config-home): the home
- *  for the built-in pi-lane acp_delegate surface. Fields map 1:1 onto the
- *  standalone package's DelegateConfig (billion-context-pi-subagents); the
- *  two renames vs the deprecated acp.json keys: `prompt` replaces
- *  `delegatePrompt`, and `debug` is scoped to the sub-agent subsystem (the
- *  top-level `debug` key stays the proxy's own). See docs/configuration.md. */
-
 /** Shape of the optional JSON config file. All fields optional — the file is a
  *  pure override layer; anything unset falls through to defaults. */
 type FileConfig = {
@@ -2335,7 +2327,7 @@ type FileConfig = {
      *  (relative paths resolve against this config file's directory) whose default
      *  export is `{ id?, priority?, match?, timeoutMs?, transform(ctx) }`. File-only
      *  (no env tier); hot-reloaded via POST /__bili/config/reload. See
-     *  docs/configuration.md "Egress transforms". */
+     *  upstream billion-context docs/configuration.md `egressTransforms`. */
     egressTransforms?: unknown;
 };
 

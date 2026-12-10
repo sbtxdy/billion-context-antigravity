@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 /**
  * Content-addressed message store (CCR foundation).
  *
- * Pure data + pure functions — zero I/O (DESIGN.md: "the core holds no state
+ * Pure data + pure functions — zero I/O (upstream acp-kernel DESIGN.md: "the core holds no state
  * and performs no I/O"). The host persists this structure with its own
  * mechanism (StateStore envelope, same path as block-level original caches);
  * it deliberately does NOT live inside CompressionState so multi-megabyte

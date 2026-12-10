@@ -540,7 +540,7 @@ function rebuildMessages(
     // prune even when covered by an active block. This check deliberately
     // PRECEDES the covered check below — swapping them would let a compress
     // range strip the last guaranteed user message off the wire. Strict
-    // providers reject conversations with no user message. See DESIGN.md §8.1.
+    // providers reject conversations with no user message. See upstream acp-kernel DESIGN.md §8.1.
     // #3642: the pin spans the opening wire message's whole core run.
     if (index === firstUserIndex && firstUserIndex >= 0) {
       for (let k = index; k < firstUserPinEnd; k++) {

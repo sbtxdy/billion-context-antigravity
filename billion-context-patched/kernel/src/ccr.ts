@@ -509,7 +509,7 @@ export function buildRetrievalPointer(
 
 /** Host effect for the export branch of applyRetrieve: write `text` to
  *  `path` before replying to the model with the pointer tool result. The
- *  kernel performs no I/O (DESIGN.md); the path is deterministic per ref so
+ *  kernel performs no I/O (upstream acp-kernel DESIGN.md); the path is deterministic per ref so
  *  re-retrieval writes identical bytes (idempotent). */
 export interface RetrievalExport {
   /** Absolute path under the host-provided export directory. */

@@ -1,7 +1,7 @@
 import { inflateRawSync } from "node:zlib";
 
 /**
- * Unified storage schema v1 (#2671, 6-OVERALL-DESIGN.md §schema).
+ * Unified storage schema v1 (#2671, upstream 6-OVERALL-DESIGN.md §schema).
  *
  * Principles encoded here:
  *  - messages/content/blocks are append-only facts (UPDATE is a bug; the
@@ -88,7 +88,7 @@ import { inflateRawSync } from "node:zlib";
 //      - v12: snapshot foundation v2 (#5874 P0, pure-incremental redesign
 //        after the owner ruling) — ONE additive table (l1_world, the
 //        stage-0 identity ledger; the original four-table plane was retired
-//        before merge — superseded by docs/pr-6785-unified-storage-and-flows.md).
+//        before merge — superseded by upstream docs/pr-6785-unified-storage-and-flows.md).
 //        No backfill. Additive-only: an older build opening a v12 file
 //        ignores the extra tables. (The fold-journal / egress-snapshot /
 //        scope-rev tables that once lived here were retired before merge —
