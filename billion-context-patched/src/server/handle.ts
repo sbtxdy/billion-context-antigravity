@@ -208,6 +208,7 @@ async function handleRequest(
     // does before handing off. inboundBytes stays the raw wire size (pre-decode).
     const reqT0 = performance.now();
     let bodyDoneT0: number | undefined;
+    let tunnelDnsMs = 0;
     let inboundBytes = 0;
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
@@ -225,6 +226,7 @@ async function handleRequest(
         // counterpart — self-proxy, link-local/metadata always denied;
         // loopback/private denied for remote clients unless allowlisted.
         if (route?.tunnel) {
+            const tunnelT0 = performance.now();
             const verdict = await checkTunnelDestination(route.upstream, {
                 selfPort: req.socket.localPort ?? undefined,
                 clientLoopback: isLoopbackAddress(req.socket.remoteAddress),
@@ -232,6 +234,7 @@ async function handleRequest(
                 // #2124: delegate hostname classification when egress leaves via an upstream proxy (same per-destination decision buildForwardTarget uses below).
                 egressProxied: resolveProxyDecision(opts.routes, opts.proxy, route.rewrittenUrl ?? route.upstream, opts.proxyFallback).proxy !== undefined,
             });
+            tunnelDnsMs = Math.max(0, Math.round(performance.now() - tunnelT0));
             if (!verdict.ok) {
                 log("warn", `[tunnel] denied ${maskUrlsInText(route.upstream)}: ${verdict.message}`);
                 // #1686: a resolution failure is transport-class (the resolver was
@@ -1110,7 +1113,7 @@ async function handleRequest(
                         },
                     }));
                 }
-                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0);
+                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0, { dnsMs: tunnelDnsMs });
                 return;
             }
             const sideReason = sideLane.reason;
@@ -1127,7 +1130,7 @@ async function handleRequest(
                 compressInjected: false,
                 sidePassthrough: true,
             };
-            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0);
+            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0, { dnsMs: tunnelDnsMs });
             acquireInFlight(session);
             try {
                 await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
@@ -1756,7 +1759,10 @@ async function handleRequest(
                                 }));
                             }
                         }
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0, {
+                            dnsMs: tunnelDnsMs,
+                            ...(initialPrepared.imageRescaleMs !== undefined ? { imgRescaleMs: initialPrepared.imageRescaleMs } : {}),
+                        });
                         return null;
                     }
                     if (outcome !== initialPrepared && initialPrepared.sysPromptRollback && !outcome.sysPromptRollback) {
@@ -1882,7 +1888,10 @@ async function handleRequest(
                 };
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, bodyDoneT0);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, bodyDoneT0, {
+                            dnsMs: tunnelDnsMs,
+                            ...(pendingForward.prepared?.imageRescaleMs !== undefined ? { imgRescaleMs: pendingForward.prepared.imageRescaleMs } : {}),
+                        });
                     }, releaseRequestInput);
                 } finally {
                     releaseRequestInput();

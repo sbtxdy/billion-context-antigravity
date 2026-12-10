@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { classifyIp, checkTunnelDestination, tunnelAllowlistFromEnv, parseIpLiteral, normalizeIpLiteral, type ResolveHost } from "../src/tunnel-guard.ts";
+import { classifyIp, checkTunnelDestination, tunnelAllowlistFromEnv, parseIpLiteral, normalizeIpLiteral, _resetTunnelDnsCacheForTest, type ResolveHost } from "../src/tunnel-guard.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 /** #409: the /bili/<absolute-url> tunnel must not reach the proxy's own
@@ -509,5 +509,92 @@ test("integration: unresolvable /bili/ destination answers 502 transport-class, 
         proxy.closeAllConnections?.();
         await close(proxy);
         try { rmrf(root); } catch { /* best-effort */ }
+    }
+});
+
+test("checkTunnelDestination: short-TTL public DNS cache reuses loopback public answers and refreshes after expiry", async () => {
+    _resetTunnelDnsCacheForTest();
+    try {
+        let calls = 0;
+        const resolveHost: ResolveHost = async () => {
+            calls++;
+            return ["93.184.216.34"];
+        };
+        const first = await checkTunnelDestination("https://cached-public.example/v1", {
+            selfPort: 8787,
+            clientLoopback: true,
+            allowlist: [],
+            localIps,
+            resolveHost,
+            dnsCacheTtlMs: 30,
+        });
+        const second = await checkTunnelDestination("https://cached-public.example/v1", {
+            selfPort: 8787,
+            clientLoopback: true,
+            allowlist: [],
+            localIps,
+            resolveHost,
+            dnsCacheTtlMs: 30,
+        });
+        assert.equal(first.ok, true);
+        assert.equal(second.ok, true);
+        assert.equal(calls, 1, "second loopback lookup within TTL must hit the cache");
+
+        await new Promise((r) => setTimeout(r, 45));
+        const third = await checkTunnelDestination("https://cached-public.example/v1", {
+            selfPort: 8787,
+            clientLoopback: true,
+            allowlist: [],
+            localIps,
+            resolveHost,
+            dnsCacheTtlMs: 30,
+        });
+        assert.equal(third.ok, true);
+        assert.equal(calls, 2, "expired entry must trigger a fresh lookup");
+    } finally {
+        _resetTunnelDnsCacheForTest();
+    }
+});
+
+test("checkTunnelDestination: DNS cache never stores private, loopback, linkLocal, remote-client, empty, or failed lookups", async () => {
+    _resetTunnelDnsCacheForTest();
+    try {
+        let privCalls = 0;
+        const privHost: ResolveHost = async () => { privCalls++; return ["192.168.1.10"]; };
+        await checkTunnelDestination("http://priv.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: privHost, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("http://priv.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: privHost, dnsCacheTtlMs: 1000 });
+        assert.equal(privCalls, 2, "private answers must never be cached");
+
+        let loopCalls = 0;
+        const loopHost: ResolveHost = async () => { loopCalls++; return ["127.0.0.1"]; };
+        await checkTunnelDestination("http://loop.example:8787/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: loopHost, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("http://loop.example:8787/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: loopHost, dnsCacheTtlMs: 1000 });
+        assert.equal(loopCalls, 2, "loopback/self answers must never be cached");
+
+        let llCalls = 0;
+        const llHost: ResolveHost = async () => { llCalls++; return ["169.254.169.254"]; };
+        await checkTunnelDestination("http://meta.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: llHost, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("http://meta.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: llHost, dnsCacheTtlMs: 1000 });
+        assert.equal(llCalls, 2, "link-local answers must never be cached");
+
+        let emptyCalls = 0;
+        const emptyHost: ResolveHost = async () => { emptyCalls++; return []; };
+        await checkTunnelDestination("https://empty.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: emptyHost, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("https://empty.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: emptyHost, dnsCacheTtlMs: 1000 });
+        assert.equal(emptyCalls, 2, "empty answers must never be cached");
+
+        let failCalls = 0;
+        const failHost: ResolveHost = async () => { failCalls++; throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }); };
+        await checkTunnelDestination("https://dead.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: failHost, resolveBackoffMs: 1, workerFallback: false, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("https://dead.example/v1", { selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveHost: failHost, resolveBackoffMs: 1, workerFallback: false, dnsCacheTtlMs: 1000 });
+        assert.equal(failCalls, 6, "failed lookups must never be cached (3 attempts per call)");
+
+        let remoteCalls = 0;
+        const remoteHost: ResolveHost = async () => { remoteCalls++; return ["93.184.216.34"]; };
+        await checkTunnelDestination("https://remote-pub.example/v1", { selfPort: 8787, clientLoopback: false, allowlist: [], localIps, resolveHost: remoteHost, dnsCacheTtlMs: 1000 });
+        await checkTunnelDestination("https://remote-pub.example/v1", { selfPort: 8787, clientLoopback: false, allowlist: [], localIps, resolveHost: remoteHost, dnsCacheTtlMs: 1000 });
+        assert.equal(remoteCalls, 2, "remote client lookups must bypass the loopback cache");
+    } finally {
+        _resetTunnelDnsCacheForTest();
     }
 });

@@ -280,6 +280,7 @@ export async function prepareGoogle(
     let sysPromptRollback: SysPromptRollback | undefined;
     let pressureNudgeGateRollback: Prepared["pressureNudgeGateRollback"];
     let breakerRescueRollback = false;
+    let imageRescaleMs = 0;
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -1091,7 +1092,9 @@ export async function prepareGoogle(
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
+        const rescaleT0 = performance.now();
         egressMessages = await applyImageRescalePass(egressMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        imageRescaleMs = Math.max(0, Math.round(performance.now() - rescaleT0));
         processedMessages = egressMessages;
         // #7398 all-lanes (ruling 7439-4): the pre-injection core is captured
         // here; the egress authority seam (egress-lane-io) runs after the
@@ -1493,7 +1496,7 @@ export async function prepareGoogle(
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
     getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
     if (willMarkDirty) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

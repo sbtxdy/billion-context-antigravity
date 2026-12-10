@@ -159,4 +159,28 @@ describe("#4528 logRequestCost slow-session guard", () => {
         assert.equal(w.length, 1);
         assert.match(w[0][1], /the session has grown large — consider `bili sessions rm sess-large-slow-proc`/);
     });
+
+    it("excludes tunnel DNS and image-rescale latency from slow-session proc budget and reports them in breakdown", () => {
+        _resetSlowSessionWarnedForTest();
+        const { lines, log } = capture();
+        const now = performance.now();
+        // Total local=1800ms (readBody=50ms, dns=950ms, imgRescale=700ms, proc=100ms)
+        logRequestCost(log, "sess-dns-img-fast", 14, 400 * 1024, now - 1800, undefined, now - 1750, {
+            dnsMs: 950,
+            imgRescaleMs: 700,
+        });
+        assert.equal(warns(lines).length, 0, "DNS + image-rescale delay must not trip slow-session warn");
+        const info = lines.find(([l]) => l === "info")?.[1] ?? "";
+        assert.match(info, /\(readBody=\d+ms, dns=950ms, imgRescale=700ms, proc=\d+ms\)/);
+
+        // When proc still exceeds 1000ms after subtracting dnsMs + imgRescaleMs, slow-session warns normally.
+        logRequestCost(log, "sess-still-slow-proc", 14, 400 * 1024, now - 2500, undefined, now - 2450, {
+            dnsMs: 500,
+            imgRescaleMs: 400,
+        });
+        const w = warns(lines);
+        assert.equal(w.length, 1);
+        assert.match(w[0][1], /slow-session: 14 msgs/);
+        assert.match(w[0][1], /dns=500ms, imgRescale=400ms, proc=\d+ms/);
+    });
 });

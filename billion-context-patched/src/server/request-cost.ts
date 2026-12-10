@@ -48,6 +48,7 @@ export function logRequestCost(
     t0: number,
     outbound?: string | Buffer,
     bodyDoneAt?: number,
+    extra?: { dnsMs?: number; imgRescaleMs?: number },
 ): void {
     const now = performance.now();
     const ms = Math.max(0, Math.round(now - t0));
@@ -58,7 +59,14 @@ export function logRequestCost(
         readBodyMs = Math.max(0, Math.round(clamped - t0));
         procMs = Math.max(0, Math.round(now - clamped));
     }
-    const splitField = readBodyMs >= READ_BODY_BREAKDOWN_MS ? ` (readBody=${readBodyMs}ms, proc=${procMs}ms)` : "";
+    const dnsMs = Math.max(0, Math.round(extra?.dnsMs ?? 0));
+    const imgRescaleMs = Math.max(0, Math.round(extra?.imgRescaleMs ?? 0));
+    procMs = Math.max(0, procMs - Math.min(procMs, dnsMs + imgRescaleMs));
+    const breakdownParts: string[] = [];
+    if (readBodyMs >= READ_BODY_BREAKDOWN_MS) breakdownParts.push(`readBody=${readBodyMs}ms`);
+    if (dnsMs >= READ_BODY_BREAKDOWN_MS) breakdownParts.push(`dns=${dnsMs}ms`);
+    if (imgRescaleMs >= READ_BODY_BREAKDOWN_MS) breakdownParts.push(`imgRescale=${imgRescaleMs}ms`);
+    const splitField = breakdownParts.length > 0 ? ` (${breakdownParts.join(", ")}, proc=${procMs}ms)` : "";
     const outboundField = outbound !== undefined ? `, outbound=${formatBytes(Buffer.byteLength(outbound))}` : "";
     const view = currentFetchTransport() ? ", view=ws-expanded" : "";
     log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${splitField}${view}`);
