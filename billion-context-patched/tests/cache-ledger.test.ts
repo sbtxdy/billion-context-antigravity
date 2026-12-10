@@ -1251,3 +1251,37 @@ test("tiny trailing alignment dust (<1000 tok) does not trigger the unattributed
     const text = handleAcpCache(session).text;
     assert.doesNotMatch(text, /no observable cause|unnameable provider-side behavior/i);
 });
+
+test("warm model switch does not open a model cold window for a subsequent unrelated miss", () => {
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-xhigh";
+    noteForwardedBody(session, "body-1", 4);
+    settleUsageReport(session, { total: 400_000, reportedCached: 395_000, protocol: "google", upstream: "https://u" }, undefined);
+
+    // Switch back to an already-warm model: the switch turn itself hits 97.9% (>= WARM_HIT_PCT).
+    session.metadata.lastModel = "gemini-4-hydrogen-xhigh";
+    noteForwardedBody(session, "body-2", 6);
+    settleUsageReport(session, { total: 396_000, reportedCached: 387_640, protocol: "google", upstream: "https://u" }, undefined);
+
+    // Next turn stays on the same model and hits an unrelated provider miss: must NOT be blamed on model switch.
+    noteForwardedBody(session, "body-3", 8);
+    settleUsageReport(session, { total: 416_000, reportedCached: 34_600, protocol: "google", upstream: "https://u" }, undefined);
+
+    const led = getCacheLedger(session);
+    const l2 = led.lines.find((l) => l.seq === 2)!;
+    const l3 = led.lines.find((l) => l.seq === 3)!;
+    assert.equal(l2.sw, 1);
+    assert.equal(l3.cause, undefined, "warm model switch must not bleed cause='model' onto subsequent cold miss");
+    const r = buildSessionCacheReport(session);
+    assert.equal(r.modelSwitches.count, 1);
+    assert.equal(r.modelSwitches.missedTokens, l2.tr);
+
+    // Cold model switch (hit < WARM_HIT_PCT) still opens invModel and claims the cold tail.
+    session.metadata.lastModel = "gemini-4-neon-xhigh";
+    noteForwardedBody(session, "body-4", 10);
+    settleUsageReport(session, { total: 420_000, reportedCached: 0, protocol: "google", upstream: "https://u" }, undefined);
+    noteForwardedBody(session, "body-5", 12);
+    settleUsageReport(session, { total: 422_000, reportedCached: 50_000, protocol: "google", upstream: "https://u" }, undefined);
+    const l5 = getCacheLedger(session).lines.find((l) => l.seq === 5)!;
+    assert.equal(l5.cause, "model", "cold model switch continues to claim subsequent cold rounds");
+});

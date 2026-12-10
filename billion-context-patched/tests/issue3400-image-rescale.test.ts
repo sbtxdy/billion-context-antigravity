@@ -20,6 +20,7 @@ const { createSession, peekSession } = await import("../src/session.js");
 const { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage,
     buildRescaleNote, clearRescaleEncodeCache,
 } = await import("../src/image-rescale.js");
+const { executeProxyToolAsync } = await import("../src/loop/core.js");
 const { buildIncomingImageIndex, messageImageBytes, writeRestoredImage } = await import("../src/image-restore.js");
 const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/store.js");
 const { assignRefs, defaultConfig } = await import("acp-kernel");
@@ -866,4 +867,35 @@ test("AC-R3-K1: functionResponse.parts with omitted mimeType stays consistent be
     assert.equal(read0.image?.base64, BIG1.b64, "omitted-MIME screenshot round-trips exact original bytes");
     assert.equal(read0.image?.mediaType, "image/png");
     assert.equal(read1.image?.base64, BIG2.b64, "second screenshot round-trips exact original bytes");
+});
+
+test("executeProxyToolAsync forwards acp_read_original_image log without double [info]/[sessionId] prefix", async () => {
+    const session = createSession("s-log-prefix");
+    const imgPath = path.join(root, "original-log-prefix.png");
+    const buf = Buffer.from(BIG.b64, "base64");
+    writeFileSync(imgPath, buf);
+    session.incomingImageIndex = new Map([["m12345", [{ mediaType: "image/png", bytes: buf.length, width: 2400, height: 1800, path: imgPath }]]]);
+
+    const relayedLogs: string[] = [];
+    const res = await executeProxyToolAsync(
+        "acp_read_original_image",
+        { ref: "m12345" },
+        {
+            core: {} as never,
+            config: defaultConfig(400_000),
+            messages: [],
+            session,
+            // Mirrors relay.ts ctx.log: prepends [session.id] on top of logger's [info]/[warn]
+            log: (msgLine: string) => {
+                const lvl = msgLine.startsWith("[warn:") ? "warn" : "info";
+                relayedLogs.push(`[${lvl}] [${session.id}] ${msgLine}`);
+            },
+        },
+    );
+    assert.equal(res.outcome, "success");
+    assert.equal(relayedLogs.length, 1);
+    const line = relayedLogs[0]!;
+    assert.match(line, /^\[info\] \[s-log-prefix\] \[image-rescale\] acp_read_original_image /);
+    assert.equal(line.split("[info]").length - 1, 1, `must not duplicate [info]: ${line}`);
+    assert.equal(line.split(`[${session.id}]`).length - 1, 1, `must not duplicate [sessionId]: ${line}`);
 });

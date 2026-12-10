@@ -510,6 +510,14 @@ export interface CompressLoopAdapter {
     consumeThinkingTokens?(): number | undefined;
 }
 
+function forwardImageRescaleLog(ctx: LoopCtx): (level: string, msg: string) => void {
+    const sessPrefix = `[${ctx.session.id}] `;
+    return (level, msg) => {
+        const body = msg.startsWith(sessPrefix) ? msg.slice(sessPrefix.length) : msg;
+        ctx.log(level === "warn" || level === "error" ? `[warn: ${level}] ${body}` : body);
+    };
+}
+
 export async function executeProxyToolAsync(
     toolName: string, args: Record<string, unknown>, ctx: LoopCtx,
     callId?: string, rawArguments?: string, signal?: AbortSignal,
@@ -518,7 +526,7 @@ export async function executeProxyToolAsync(
     // #3400: async because it reads the spilled original from disk. The result
     // carries the image bytes; the loop attaches them as an ephemeral carrier
     // message (see proxyResults below).
-    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
+    if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, forwardImageRescaleLog(ctx));
     return executeProxyTool(toolName, args, ctx, callId, rawArguments, turnDeliveredRetrieveKeys);
 }
 
@@ -972,7 +980,7 @@ export async function* runCompressLoop(
     // pass through byte-identical (deterministic encoder), so repeated calls
     // never perturb the upstream prefix cache.
     const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
-        applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+        applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: forwardImageRescaleLog(ctx), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
     const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {
         const tail = threadCurrentTail();
         if (tail === undefined) return undefined;

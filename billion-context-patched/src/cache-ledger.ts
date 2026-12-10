@@ -2361,7 +2361,7 @@ export function recordCacheSample(
         agg.attributedMissed += dec.ttlRepay;
     }
     // Advance the trackers (measured samples only): a warm line retires every open cold-window, an expired
-    // window drops out, and a fresh change opens/replaces it.
+    // window drops out, and a fresh change opens/replaces it only when the turn itself was cold.
     if (isWarm) {
         led.invModel = undefined;
         led.invEff = undefined;
@@ -2378,18 +2378,18 @@ export function recordCacheSample(
         if (led.invKey && seq - led.invKey.seq > SWITCH_COLD_ROUNDS) led.invKey = undefined;
         if (led.invSp && seq - led.invSp.seq > SWITCH_COLD_ROUNDS) led.invSp = undefined;
         if (led.invProj && seq - led.invProj.seq > SWITCH_COLD_ROUNDS) led.invProj = undefined;
+        if (modelSwitched) led.invModel = { seq, at: s.at, from: led.lastKnownModel ?? null, to: model! };
+        if (effortSwitched) led.invEff = { seq, at: s.at, from: led.lastKnownEff ?? null, to: eff! };
+        if (wireSwitched) led.invWire = { seq, at: s.at, from: led.lastKnownProto ?? null, to: proto! };
+        if (upstreamSwitched) led.invUp = { seq, at: s.at, from: led.lastKnownUp ?? null, to: up! };
+        if (keySwitched) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
+        // #2867: a pure projection flip also sets promptSwitched (the
+        // forwarded bytes did change) — opening invSp as well would let
+        // the cold tail re-charge "prompt" for the proxy's own mode
+        // switch. Only the host-side reading owns invSp.
+        if (promptSwitched && !projFlip) led.invSp = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
+        if (projFlip) led.invProj = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
     }
-    if (modelSwitched) led.invModel = { seq, at: s.at, from: led.lastKnownModel ?? null, to: model! };
-    if (effortSwitched) led.invEff = { seq, at: s.at, from: led.lastKnownEff ?? null, to: eff! };
-    if (wireSwitched) led.invWire = { seq, at: s.at, from: led.lastKnownProto ?? null, to: proto! };
-    if (upstreamSwitched) led.invUp = { seq, at: s.at, from: led.lastKnownUp ?? null, to: up! };
-    if (keySwitched) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
-            // #2867: a pure projection flip also sets promptSwitched (the
-            // forwarded bytes did change) — opening invSp as well would let
-            // the cold tail re-charge "prompt" for the proxy's own mode
-            // switch. Only the host-side reading owns invSp.
-            if (promptSwitched && !projFlip) led.invSp = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
-    if (projFlip) led.invProj = { seq, at: s.at, from: led.lastKnownSp ?? null, to: sys! };
     if (model !== undefined) led.lastKnownModel = model;
     if (eff !== undefined) led.lastKnownEff = eff;
     if (proto !== undefined) led.lastKnownProto = proto;
