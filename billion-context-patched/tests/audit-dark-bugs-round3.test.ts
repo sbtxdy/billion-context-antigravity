@@ -25,8 +25,10 @@ import {
 } from "../src/persist.ts";
 import { prefixAffinity } from "../src/prefix-affinity.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { preflightCompressIfNeeded, registerRequestAbort, startServer } from "../src/server.ts";
-import { resolveUpstream } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { preflightCompressIfNeeded } from "../src/server/preflight-gate.ts";
+import { registerRequestAbort } from "../src/server/request-liveness.ts";
+import { resolveUpstream } from "../src/server/routing.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
 import {
     _resetSessionsForTest,

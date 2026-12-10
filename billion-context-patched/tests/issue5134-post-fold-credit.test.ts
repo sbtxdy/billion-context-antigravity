@@ -8,7 +8,7 @@ import type { Config, CoreMessage } from "acp-kernel";
 import { noteOutboundContextEstimates, settleUsageReport } from "../src/cache-ledger.ts";
 import { executeProxyTool } from "../src/loop/core.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { zeroStats, type Session } from "../src/session.ts";
 
 // #5135: a successful T1 fold nets its savings into lastInputTokens and parks

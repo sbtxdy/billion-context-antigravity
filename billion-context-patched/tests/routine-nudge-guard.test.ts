@@ -8,7 +8,8 @@ import { applyCompressSettings, mergeCompress, resolveRequestConfig } from "../s
 import { loadOptions, parseCompressSettings, parseRouteEntry, type CompressSettings, type ProviderRoutes } from "../src/config.ts";
 import { emergencyNudgeArmed, emergencyNudgeForConfig } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
-import { diagNudge, type ProxyOptions } from "../src/server.ts";
+import { type ProxyOptions } from "../src/server.ts";
+import { diagNudge } from "../src/server/token-estimate.ts";
 import { _resetSessionsForTest, createSession, getSession, type Session } from "../src/session.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";

@@ -7,13 +7,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "acp-kernel";
+import { startServer } from "../src/server.ts";
 import {
-    startServer,
     requestWatchdogBudgetMs,
     _setRequestWatchdogDelayForTest,
     _requestWatchdogRearmCountForTest,
     _resetRequestWatchdogSeamsForTest,
-} from "../src/server.ts";
+} from "../src/server/request-liveness.ts";
 import { loadRoutes, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";

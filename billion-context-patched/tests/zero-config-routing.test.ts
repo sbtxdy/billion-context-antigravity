@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveUpstream } from "../src/server.js";
+import { resolveUpstream } from "../src/server/routing.js";
 import type { ProxyOptions } from "../src/config.js";
 
 const BASE_OPTS: ProxyOptions = {

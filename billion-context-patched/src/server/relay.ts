@@ -51,7 +51,11 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { commitLatchedNudge, commitLatchedTail, commitLatchedMediaTail, compressFoldSignature, hasLatchedMediaTailAt, hasLatchedTailAt, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, readLatchedMediaTails, readLatchedTails, replayLatchedNudgesToMessages } from "../nudge-latch.js";
 import { commitCrossFoldRereadAdvisory, findCrossFoldRereadMatches, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageReserveFor, imageTokenCapFor, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { buildForwardTarget, googlePathKind, resolveUpstream } from "./routing.js";
+import { imageBillingFor, imageReserveFor, imageTokenCapFor } from "./image-budget.js";
+import { DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, effectiveTokenCount, measuredBreakdownClause, measuredOutbound, outboundContextEstimates, outboundPayloadBreakdown, stripKernelSummaries, usageGradeInputBaseline } from "./token-estimate.js";
+import { beginStreamKeepalive, registerRequestAbort } from "./request-liveness.js";
+import { type Prepared } from "./prepared.js";
 
 function throwOrDeliverPostHoldFailure(
     res: http.ServerResponse,

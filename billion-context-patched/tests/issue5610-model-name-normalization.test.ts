@@ -9,7 +9,7 @@ import {
     type ProviderRoutes,
     type ResolvedModelEntry,
 } from "../src/config.ts";
-import { warnModelNameMissIfNew, _resetModelNameMissWarnedForTest } from "../src/server.ts";
+import { warnModelNameMissIfNew, _resetModelNameMissWarnedForTest } from "../src/server/routing.ts";
 
 // #5612: clients like Qoder Desktop rewrite model ids (/,.→-), so EXACT-name
 // lookups miss the operator's declared entry → silent default fallback. Pinned in

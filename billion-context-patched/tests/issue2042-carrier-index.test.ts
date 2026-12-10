@@ -9,7 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createInitialState, type CompressionBlock, type CompressionState } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
-import { stripKernelSummaries } from "../src/server.ts";
+import { stripKernelSummaries } from "../src/server/token-estimate.ts";
 
 function msg(partial: Partial<BiliMessage> & { id: string }): BiliMessage {
     return { role: "user", contentType: "text", text: "x", ...partial } as BiliMessage;

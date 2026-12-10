@@ -1,4 +1,6 @@
 import type { CoreMessage, CompressionState } from "acp-kernel";
+import { deactivateBlock } from "acp-kernel";
+import { recordConflict } from "./conflict-watch.js";
 import type { Session } from "./session.js";
 
 /**
@@ -68,3 +70,14 @@ export function reapOrphanBlocks(
 }
 
 export type { Session };
+
+// #1206: orphan reaping was silent — blocks deactivated because their source
+// messages vanished from client history are the strongest runtime signal that
+// something outside bili (client auto-compaction or another compression plugin)
+// rewrote the conversation. Log it and record it in the session ledger.
+export function reapOrphansLogged(session: Session, msgs: CoreMessage[], log: (level: string, msg: string) => void, sessionId: string): void {
+    const { reaped } = reapOrphanBlocks(session, msgs, deactivateBlock);
+    if (reaped.length === 0) return;
+    log("warn", `[${sessionId}] orphan-gc deactivated ${reaped.length} block(s) whose source messages left the client history (${reaped.join(", ")}) — the client or another compression plugin deleted summarized content; those summaries can no longer be decompressed (#1206)`);
+    recordConflict(session, "orphan-reap", `${reaped.length} block(s) deactivated: ${reaped.join(", ")}`);
+}

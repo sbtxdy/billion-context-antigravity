@@ -24,7 +24,8 @@ import { auditCompressedBlock } from "../src/compress-audit.ts";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
 import { createGoogleAdapter, runCompressLoop } from "../src/loop/index.ts";
-import { diagTagSummary, effectiveTokenCount, startServer } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { diagTagSummary, effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import {
     findContestedWriters,

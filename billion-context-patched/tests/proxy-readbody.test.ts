@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { IncomingMessage } from "node:http";
 import { Socket } from "node:net";
-import { BodyTooLargeError, readBody } from "../src/server.ts";
+import { BodyTooLargeError, readBody } from "../src/server/request-io.ts";
 import { MAX_REQUEST_BYTES } from "../src/fetch-util.ts";
 
 // #3128: assert the LEGACY byte-budget behavior at the old 100 MiB cap. Pin the knob to

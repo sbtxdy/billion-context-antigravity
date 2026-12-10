@@ -9,7 +9,8 @@ process.env.NODE_ENV = "test";
 
 import { createCore, defaultConfig, type CoreMessage } from "acp-kernel";
 import { type ProxyOptions } from "../src/config.js";
-import { preflightCompressIfNeeded, type Prepared } from "../src/server.js";
+import { preflightCompressIfNeeded } from "../src/server/preflight-gate.js";
+import type { Prepared } from "../src/server/prepared.js";
 import { getSession } from "../src/session.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.js";

@@ -15,7 +15,7 @@ import { logGenerations } from "../log-retention.js";
 import { configFile, defaultLogFile } from "../paths.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
-import { BodyTooLargeError, headerValue, readBody } from "../server.js";
+import { BodyTooLargeError, headerValue, readBody } from "./request-io.js";
 import { dropSessionForGc, listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";

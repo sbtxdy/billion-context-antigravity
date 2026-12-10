@@ -49,7 +49,12 @@ import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, lo
 import { yieldToEventLoop } from "../yield-loop.js";
 import { handleAdminRoute } from "./admin.js";
 import { storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
-import { BodyTooLargeError, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, selfAddressedLocalPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { forward } from "./relay.js";
+import { BodyTooLargeError, headerValue, readBody } from "./request-io.js";
+import { forwardUpstreamUrl, googleModelFromPath, googlePathKind, isCountTokensRequest, resolveUpstream, selfAddressedLocalPath, warnModelNameMissIfNew, warnRouteMissIfNew } from "./routing.js";
+import { headroomEffectiveLogged, headroomFallbackLogged, imageBillingFor, imageReserveFor, imageTokenCapFor, resolveKnownOutputCeiling } from "./image-budget.js";
+import { isPreflightFailFast, preflightCompressIfNeeded } from "./preflight-gate.js";
+import { type Prepared } from "./prepared.js";
 import { logRequestCost } from "./request-cost.js";
 
 // #7168/#7439: DSH rides top-level `dsh_*` client extensions on every request —

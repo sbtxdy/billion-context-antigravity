@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { createInitialState } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { usageAnchorCycleStale } from "../src/session.ts";
 
 // #5135+#4383 field fix (billion-context, 2026-11-08 session 01a1b6b3): a

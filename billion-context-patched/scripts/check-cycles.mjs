@@ -40,13 +40,6 @@ export const BASELINE_RUNTIME_CYCLES = [
         "src/storage/slim.ts",
         "src/storage/store.ts",
     ],
-    [
-        "src/server.ts",
-        "src/server/admin.ts",
-        "src/server/handle.ts",
-        "src/server/prepare-google.ts",
-        "src/server/relay.ts",
-    ],
 ];
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);

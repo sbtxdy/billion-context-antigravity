@@ -23,7 +23,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { RESTART_REQUIRED_CONFIG_KEYS, loadOptions } from "../src/config.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { prefixAffinity } from "../src/prefix-affinity.ts";
-import { deriveTitle, startServer } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import {
     _resetSessionsForTest,
@@ -39,6 +39,7 @@ import { planIngest, toLegacyLike } from "../src/storage/ingest.ts";
 import { applyRanges } from "../src/stream.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
 import {
+    deriveTitle,
     displaySessionTitle,
     extractAntigravityTaskMessage,
     stripAntigravityTitleEnvelope,

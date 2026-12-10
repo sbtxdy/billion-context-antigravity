@@ -3,7 +3,7 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import type { Session } from "../src/session.ts";
 import type { CoreMessage } from "acp-kernel";
 

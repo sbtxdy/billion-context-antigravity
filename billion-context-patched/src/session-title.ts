@@ -1,3 +1,5 @@
+import type { CoreMessage } from "acp-kernel";
+
 /**
  * Title/display helpers for agent-spawned subagent sessions.
  *
@@ -161,4 +163,100 @@ export function firstBlockTopicLead(
     const fb = blocks.find((b) => b.topic || b.summary);
     if (!fb) return undefined;
     return topicLeadFrom(fb.topic, fb.summary);
+}
+
+// Host-injected contextual user fragments: machine-generated context sent as
+// USER-role messages ahead of the first real question (codex: AGENTS.md
+// instructions, environment context). Using one as the session title locks the
+// title to launch boilerplate forever (#2118). Evidence-permitlist mirroring
+// codex's own type_markers (openai/codex codex-rs/context-fragments/src/fragment.rs
+// matches_marked_text: trimmed text starts with open AND ends with close, ASCII
+// case-insensitive) — extend only with source evidence, never keyword filters.
+const CONTEXTUAL_USER_FRAGMENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
+    ["# AGENTS.md instructions", "</INSTRUCTIONS>"],
+    ["<environment_context>", "</environment_context>"],
+];
+
+function asciiCI(hay: string, needle: string): boolean {
+    if (hay.length !== needle.length) return false;
+    for (let i = 0; i < hay.length; i++) {
+        const h = hay.charCodeAt(i);
+        const n = needle.charCodeAt(i);
+        if (h === n) continue;
+        const hl = h >= 65 && h <= 90 ? h + 32 : h;
+        const nl = n >= 65 && n <= 90 ? n + 32 : n;
+        if (hl !== nl) return false;
+    }
+    return true;
+}
+
+export function isContextualUserFragment(text: string): boolean {
+    const t = text.trim();
+    if (!t) return false;
+    return CONTEXTUAL_USER_FRAGMENT_MARKERS.some(([open, close]) =>
+        asciiCI(t.slice(0, open.length), open) && asciiCI(t.slice(t.length - close.length), close));
+}
+
+// Host-injected notification user fragments (dsh / deepseek-harness): machine-
+// generated notices spliced into the conversation as USER-role messages ahead
+// of the first real question — using one locks the set-once title to launch
+// boilerplate forever (#2286). Same evidence-permitlist discipline as #2118 —
+// extend only with source evidence, never keyword filters. Sources
+// (deepseek-ai/deepseek-harness, MIT):
+//   packages/interaction/user-approval/src/index.ts:
+//     `The approval policy changed from "${previous}" to "${policy}" ...`
+//   packages/core/system-prompt/src/index.ts joinContextSections +
+//   packages/core/agent-loop/src/runtime-context.ts CLEARED:
+//     `Current runtime context ...`
+//   packages/context/time-context/src/index.ts:
+//     `Time sampled while preparing turn N, step M: <ts>` — its
+//     `Browser time zone for this request:` line is embedded in that ONE
+//     message, never sent standalone, so no separate prefix for it.
+//   #7085: dsh 0.2.2-rc.3 wraps its injected notifications (the reworded
+//     runtime-context snapshot and its siblings) in a \x3csystem-reminder\x3e
+//     envelope; the envelope itself is the prefix — a real user question
+//     never opens with it.
+const AUTO_INJECTED_NOTIFICATION_PREFIXES: ReadonlyArray<string> = [
+    "The approval policy changed from",
+    "Current runtime context",
+    "Time sampled while preparing turn",
+    "\x3csystem-reminder\x3e",
+    "The following is a <SYSTEM_MESSAGE>",
+    "<SYSTEM_MESSAGE>",
+];
+
+export function isAutoInjectedNotification(text: string): boolean {
+    const t = text.trim();
+    if (!t) return false;
+    return AUTO_INJECTED_NOTIFICATION_PREFIXES.some((p) => asciiCI(t.slice(0, p.length), p));
+}
+
+/** Derive a short human-readable title from the first real user text message.
+ *  Used so the web UI can show "Fix auth bug" instead of an opaque hash.
+ *  Contextual fragments (#2118) and host-injected notifications (#2286) are
+ *  skipped — if no real question has arrived yet, no title is set and
+ *  derivation retries on later requests. Agent-spawned subagent sessions get
+ *  an identical machine-written dispatch prefix + the parent's task in ONE
+ *  first user message: the prefix is stripped and the task becomes the title
+ *  (a prefix-only prompt yields no title and derivation retries on later
+ *  requests); the web list additionally falls back to the first block topic
+ *  for old sessions that already persisted the boilerplate (#7590). */
+export function deriveTitle(messages: CoreMessage[]): string | undefined {
+    for (const m of messages) {
+        if (m.role !== "user" || m.contentType !== "text") continue;
+        const raw = m.text ?? "";
+        if (!raw.trim()) continue;
+        if (isContextualUserFragment(raw)) continue;
+        const agTask = extractAntigravityTaskMessage(raw);
+        if (agTask) {
+            return agTask.length > 60 ? agTask.slice(0, 57) + "\u2026" : agTask;
+        }
+        if (isAutoInjectedNotification(raw)) continue;
+        const task = subagentPromptTask(raw);
+        const unwrapped = stripAntigravityTitleEnvelope(task === undefined ? raw : task);
+        const clean = unwrapped.replace(/\s+/g, " ").trim();
+        if (!clean) continue;
+        return clean.length > 60 ? clean.slice(0, 57) + "\u2026" : clean;
+    }
+    return undefined;
 }

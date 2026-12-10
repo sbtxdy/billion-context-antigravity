@@ -20,7 +20,10 @@ import {
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
 import { METADATA_SYSTEM_FP } from "../src/fold-reconcile.ts";
-import { forward, resolveUpstream, startServer, type Prepared } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import type { Prepared } from "../src/server/prepared.ts";
+import { forward } from "../src/server/relay.ts";
+import { resolveUpstream } from "../src/server/routing.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import {
     createSession,

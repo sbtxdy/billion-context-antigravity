@@ -7,7 +7,8 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { beginStreamKeepalive, startServer } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { beginStreamKeepalive } from "../src/server/request-liveness.ts";
 import { installV1ResponseFramer } from "../src/server/relay.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";

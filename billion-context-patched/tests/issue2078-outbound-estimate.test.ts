@@ -3,7 +3,7 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { outboundContextEstimate } from "../src/server.ts";
+import { outboundContextEstimate } from "../src/server/token-estimate.ts";
 
 // #2078: forward() now parses the sent wire body ONCE and hands the object to
 // outboundContextEstimate instead of letting it re-parse the largest payload

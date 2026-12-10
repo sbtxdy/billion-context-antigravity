@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import { zeroStats, statusInputBaseline, displayContextBest, staleSmallAnchorFallback, type Session } from "../src/session.ts";
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { handleAcpStatus } from "../src/acp-status.ts";
 
 const EST = 303093; // the issue's calibrated estimate (output-budget line input~303093)

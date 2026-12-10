@@ -4,7 +4,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { settleUsageReport } from "../src/cache-ledger.ts";
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { collectRequestIds, isForeignMembership, probeRequestMembership } from "../src/request-membership.ts";
 import type { Session } from "../src/session.ts";
 import type { CoreMessage } from "acp-kernel";

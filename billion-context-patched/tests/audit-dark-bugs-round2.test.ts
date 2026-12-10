@@ -28,7 +28,8 @@ import {
 } from "../src/session.ts";
 import { gcSessionFiles } from "../src/session-gc.ts";
 import { executeReadOriginalImage } from "../src/image-rescale.ts";
-import { startServer, stripKernelSummaries } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { stripKernelSummaries } from "../src/server/token-estimate.ts";
 import { pipeThrough } from "../src/server/stream-io.ts";
 import { createGoogleAdapter, type ParsedStreamEvent } from "../src/loop/index.ts";
 import { handleConfigPut } from "../src/web/api.ts";

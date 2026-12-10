@@ -19,7 +19,8 @@ import {
 import { auditCompressedBlock } from "../src/compress-audit.ts";
 import { loadOptions } from "../src/config.ts";
 import { createGoogleAdapter, runCompressLoop } from "../src/loop/index.ts";
-import { effectiveTokenCount, startServer } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { createSession, getSession, usageAnchorCycleStale, type Session } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";

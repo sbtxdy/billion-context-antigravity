@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
-import { effectiveTokenCount } from "../src/server.ts";
+import { effectiveTokenCount } from "../src/server/token-estimate.ts";
 import { statusInputBaseline, usageAnchorCycleStale, type Session } from "../src/session.ts";
 import { noteOutboundContextEstimates, settleUsageReport } from "../src/cache-ledger.ts";
 

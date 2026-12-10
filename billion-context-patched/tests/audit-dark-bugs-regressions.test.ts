@@ -624,7 +624,7 @@ test("Fix A: request watchdog calls res.destroy() on stalled streaming response 
     _resetSessionsForTest();
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    const { _setRequestWatchdogDelayForTest, _resetRequestWatchdogSeamsForTest } = await import("../src/server.ts");
+    const { _setRequestWatchdogDelayForTest, _resetRequestWatchdogSeamsForTest } = await import("../src/server/request-liveness.ts");
     let server: http.Server | undefined;
     let upstream: http.Server | undefined;
     try {

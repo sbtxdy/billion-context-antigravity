@@ -1,7 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deriveTitle, isContextualUserFragment, isAutoInjectedNotification } from "../src/server.js";
-import { SUBAGENT_PROMPT_PREFIX, displaySessionTitle, firstBlockTopicLead, topicLeadFrom } from "../src/session-title.js";
+import {
+    SUBAGENT_PROMPT_PREFIX,
+    deriveTitle,
+    displaySessionTitle,
+    firstBlockTopicLead,
+    isAutoInjectedNotification,
+    isContextualUserFragment,
+    topicLeadFrom,
+} from "../src/session-title.js";
 import type { CoreMessage } from "acp-kernel";
 
 let seq = 0;

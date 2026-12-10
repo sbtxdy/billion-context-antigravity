@@ -59,7 +59,9 @@ import {
     peekRegistryCostRow,
 } from "../src/registry.ts";
 import { redactSecretsInText } from "../src/secret-redact.ts";
-import { preflightCompressIfNeeded, startServer, type Prepared } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import { preflightCompressIfNeeded } from "../src/server/preflight-gate.ts";
+import type { Prepared } from "../src/server/prepared.ts";
 import { prepareGoogle, prepareGoogleCountTokens } from "../src/server/prepare-google.ts";
 import {
     _resetSessionsForTest,

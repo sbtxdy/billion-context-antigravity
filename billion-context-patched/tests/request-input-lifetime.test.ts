@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { createCore, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { ProxyOptions } from "../src/config.ts";
-import type { Prepared } from "../src/server.ts";
+import type { Prepared } from "../src/server/prepared.ts";
 import { forward } from "../src/server/relay.ts";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
