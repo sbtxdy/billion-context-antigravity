@@ -248,9 +248,9 @@ function isAllTypeNamedClause(clause) {
     const trimmed = clause.trim();
     if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
     const inner = trimmed.slice(1, -1).trim();
-    if (!inner) return true;
+    if (!inner) return false;
     const specs = inner.split(",").map((s) => s.trim()).filter(Boolean);
-    return specs.length > 0 && specs.every((s) => /^type\s+/.test(s));
+    return specs.length > 0 && specs.every((s) => /^type\s+(?!as\b)/.test(s));
 }
 
 function extractRelativeRuntimeImports(src) {
@@ -282,8 +282,11 @@ function extractRelativeRuntimeImports(src) {
     }
 
     // 4. Runtime dynamic import("...") — exclude TS inline type imports `import("./foo").TypeName`
-    const dynamicRe = /\bimport\s*\(\s*["'](\.[^"'\n]+)["']\s*\)(?!\s*\.)/g;
+    // and `typeof import("./foo")` type queries, while still catching `.then/.catch/.finally` chains.
+    const dynamicRe = /\bimport\s*\(\s*["'](\.[^"'\n]+)["']\s*\)(?!\s*\.(?!\s*(?:then|catch|finally)\s*\())/g;
     for (const m of clean.matchAll(dynamicRe)) {
+        const prefix = clean.slice(Math.max(0, (m.index ?? 0) - 16), m.index ?? 0);
+        if (/\btypeof\s+$/.test(prefix)) continue;
         specs.add(m[1]);
     }
 

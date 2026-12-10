@@ -115,6 +115,7 @@ test("checkCycles ignores type-only cycles and comment mentions", () => {
                 "// import { realCycle } from './b.js';",
                 '/* import "./b.js"; */',
                 'export type InlineB = import("./b.js").BType;',
+                'export type ModB = typeof import("./b.js");',
                 "export const aVal = 1;",
                 "export type AType = { b?: BType; o?: BOther };",
             ].join("\n") + "\n",
@@ -145,7 +146,7 @@ test("checkCycles catches runtime export * from and dynamic import() cycles", ()
     try {
         writeSource(tmp, "src/a.ts", 'export const a = 1;\nexport * from "./b.js";\n');
         writeSource(tmp, "src/b.ts", 'export * from "./a.js";\n');
-        writeSource(tmp, "kernel/src/k1.ts", 'export async function load() { return import("./k2/index.js"); }\n');
+        writeSource(tmp, "kernel/src/k1.ts", 'export async function load() { return import("./k2/index.js").then((m) => m.ok); }\n');
         writeSource(tmp, "kernel/src/k2/index.ts", 'import "../k1";\nexport const ok = true;\n');
 
         const res = checkCycles(tmp, []);
