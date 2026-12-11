@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -84,6 +85,55 @@ async function cleanupDirWithRetry(dir) {
     }
 }
 
+function startMockV1Upstream() {
+    const received = [];
+    const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let parsed = null;
+            try {
+                parsed = JSON.parse(raw);
+            } catch {
+                // keep null
+            }
+            received.push({ method: req.method, url: req.url, raw, parsed });
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            res.end(
+                `data: ${JSON.stringify({
+                    response: {
+                        candidates: [
+                            {
+                                content: { role: "model", parts: [{ text: "VERIFY_E2E_V1_OK" }] },
+                                finishReason: "STOP",
+                            },
+                        ],
+                        usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 12, totalTokenCount: 132 },
+                    },
+                })}\n\n`,
+            );
+        });
+    });
+    return new Promise((resolve, reject) => {
+        server.on("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+            const addr = server.address();
+            if (!addr || typeof addr === "string") {
+                server.close(() => reject(new Error("failed to bind mock v1internal upstream")));
+                return;
+            }
+            resolve({ server, port: addr.port, received });
+        });
+    });
+}
+
+async function closeHttpServer(server) {
+    if (!server) return;
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+}
+
 async function main() {
     const startMs = performance.now();
     const shouldBuild = process.argv.includes("--build");
@@ -109,6 +159,7 @@ async function main() {
 
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "bili-verify-e2e-"));
     let child = null;
+    let mockUpstream = null;
     const exitState = { exited: false, code: null, signal: null };
     const logs = [];
 
@@ -116,14 +167,17 @@ async function main() {
         for (const sub of ["sessions", "data", "state", "cache", "config"]) {
             mkdirSync(path.join(tmpRoot, sub), { recursive: true });
         }
+        mockUpstream = await startMockV1Upstream();
         const port = await getFreePort();
         const baseUrl = `http://127.0.0.1:${port}`;
+        const logFilePath = path.join(tmpRoot, "bili-verify.log");
         const rawConfig = JSON.parse(readFileSync(sourceConfigPath, "utf8").replace(/^\uFEFF/, ""));
         const sandboxConfig = {
             ...rawConfig,
             host: "127.0.0.1",
             port,
-            logFile: path.join(tmpRoot, "bili-verify.log"),
+            debug: false,
+            logFile: logFilePath,
         };
         const tmpConfigPath = path.join(tmpRoot, "config", "bili-antigravity.json");
         writeFileSync(tmpConfigPath, `${JSON.stringify(sandboxConfig, null, 2)}\n`, "utf8");
@@ -175,8 +229,57 @@ async function main() {
         });
         assert(evilReload.status === 403, `expected POST /__bili/config/reload evil Origin -> 403, got ${evilReload.status}`);
 
+        // 1. Dashboard UI & health endpoints smoke check
+        const uiRes = await fetch(`${baseUrl}/__bili/`);
+        assert(uiRes.status === 200, `expected GET /__bili/ -> 200, got ${uiRes.status}`);
+        const uiHtml = await uiRes.text();
+        assert(
+            uiHtml.includes('id="ag-gc-btn"') && uiHtml.includes('id="ag-health-storage"'),
+            "expected dashboard HTML to contain Antigravity health and safe GC controls",
+        );
+
+        const dashHealthRes = await fetch(`${baseUrl}/__bili/dashboard-health`);
+        assert(dashHealthRes.status === 200, `expected GET /__bili/dashboard-health -> 200, got ${dashHealthRes.status}`);
+        const dashHealth = await dashHealthRes.json();
+        assert(dashHealth && dashHealth.ok === true && dashHealth.storage !== undefined, `unexpected dashboard-health: ${JSON.stringify(dashHealth)}`);
+
+        // 2. End-to-end Google v1internal SSE forwarding through /bili/ tunnel (Antigravity route shape)
+        const v1ConvId = "e2e00001-0000-4000-8000-000000000001";
+        const v1ReqBody = {
+            project: "verify-e2e-project",
+            model: "gemini-4-neon-xhigh",
+            request: {
+                systemInstruction: {
+                    parts: [{ text: `Conversation ID: ${v1ConvId}\nYou are a verification assistant.` }],
+                },
+                contents: [{ role: "user", parts: [{ text: "Ping verify:e2e v1internal tunnel." }] }],
+                tools: [{ functionDeclarations: [{ name: "read_file", description: "Read a file" }] }],
+            },
+        };
+        const v1Url = `${baseUrl}/bili/http://127.0.0.1:${mockUpstream.port}/v1internal:streamGenerateContent?alt=sse`;
+        const v1Res = await fetch(v1Url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(v1ReqBody),
+        });
+        assert(v1Res.status === 200, `expected v1internal SSE forward -> 200, got ${v1Res.status}`);
+        const v1Sse = await v1Res.text();
+        assert(v1Sse.includes("VERIFY_E2E_V1_OK"), `expected mock upstream SSE response, got: ${v1Sse.slice(0, 300)}`);
+        assert(mockUpstream.received.length === 1, `expected 1 forwarded upstream request, got ${mockUpstream.received.length}`);
+        const forwarded = mockUpstream.received[0];
+        assert(
+            forwarded.raw.includes("<acp ") && forwarded.raw.includes('"compress"'),
+            "expected forwarded v1internal payload to include injected <acp> tags and compress tool",
+        );
+
+        const sessionsRes = await fetch(`${baseUrl}/__bili/sessions`);
+        assert(sessionsRes.status === 200, `expected GET /__bili/sessions -> 200, got ${sessionsRes.status}`);
+        const sessionsText = await sessionsRes.text();
+        assert(sessionsText.includes(v1ConvId), `expected forwarded v1internal session ${v1ConvId} in /__bili/sessions`);
+
+        // 3. Hot reload and runtime effect verification (toggle debug=true and observe Google debug logs on next request)
         const reloadedConfig = structuredClone(sandboxConfig);
-        reloadedConfig.debug = !Boolean(reloadedConfig.debug);
+        reloadedConfig.debug = true;
         const agOrigin = "https://daily-cloudcode-pa.googleapis.com";
         if (reloadedConfig.providers?.[agOrigin]?.compress) {
             const curBackoff = Number(reloadedConfig.providers[agOrigin].compress.nudgeIgnoredBackoff ?? 2);
@@ -192,6 +295,19 @@ async function main() {
             `expected ok=true and configRestartRequired=false, got ${JSON.stringify(reloadJson)}`,
         );
 
+        const v1Res2 = await fetch(v1Url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(v1ReqBody),
+        });
+        assert(v1Res2.status === 200, `expected post-reload v1internal forward -> 200, got ${v1Res2.status}`);
+        await v1Res2.text();
+        const postReloadLog = existsSync(logFilePath) ? readFileSync(logFilePath, "utf8") : logs.join("");
+        assert(
+            postReloadLog.includes("[debug] INCOMING protocol=google(v1internal)") && postReloadLog.includes("[debug] tools=["),
+            "expected hot-reloaded debug=true to emit Google v1internal debug logs",
+        );
+
         const shutdownRes = await fetch(`${baseUrl}/__bili/shutdown`, { method: "POST" });
         assert(shutdownRes.status === 202, `expected POST /__bili/shutdown -> 202, got ${shutdownRes.status}`);
         const shutdownJson = await shutdownRes.json();
@@ -201,8 +317,9 @@ async function main() {
         assert(exitResult.code === 0, `expected exit code 0, got code=${exitResult.code}, signal=${exitResult.signal}`);
 
         const elapsedMs = Math.round(performance.now() - startMs);
-        console.log(`PASS verify:e2e (port=${port}, status=200, evilOrigin=403/403, reload=200, shutdown=202, exit=0, ${elapsedMs}ms)`);
+        console.log(`PASS verify:e2e (port=${port}, status=200, ui=200, v1internal=200x2, evilOrigin=403/403, reload=200+live, shutdown=202, exit=0, ${elapsedMs}ms)`);
     } finally {
+        await closeHttpServer(mockUpstream?.server);
         if (child && !exitState.exited) {
             try {
                 child.kill("SIGKILL");
