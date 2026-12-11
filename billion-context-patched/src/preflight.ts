@@ -13,7 +13,7 @@ import {
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "./yield-loop.js";
 import { bufferedSseEvents } from "./sse-util.js";
-import { buildCompressSystemPrompt, messageTimestampSections, parseCompressInput } from "./compress-tool.js";
+import { buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, parseCompressInput } from "./compress-tool.js";
 import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js";
 import { applyAbsorbView } from "./absorb.js";
 import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./ccr-store.js";
@@ -1435,7 +1435,7 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     // minimum-summary gate rejects such output anyway), so omit it.
     // #2952: systemOverride carries a tier-distillation TASK (T2/T3 rules) in
     // place of the default tier-1 TASK; absent → byte-identical default below.
-    const system = systemOverride ?? buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
+    const system = systemOverride ?? buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections, "function", coreMessageTimestamps(deps.core))) +
         `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
         summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
     // #626: the session remembers upstreams that require stream:true, so the
@@ -2306,7 +2306,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             const { sourceTier, first, last, lo, hi } = chosen;
             const rules = sourceTier === 1 ? deps.prompts.tier2DistillRules : deps.prompts.tier3CondenseRules;
-            const system = buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections))
+            const system = buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections, "function", coreMessageTimestamps(deps.core)))
                 + `\n\n${rules}\n\nTASK: The tier-${sourceTier} block summaries below must be distilled into ONE tier-${sourceTier + 1} summary because the session context exceeds the model window and raw-message folding alone cannot close the gap. Follow every rule above. Output ONLY the distilled summary text — no preamble, no closing remarks, no tool calls.`;
             const content = spanContent(lo, hi);
             const targetKey = previewFoldTargetKey(deps.core, messages, deps.session.state, activeConfig, first.blockId, last.blockId);

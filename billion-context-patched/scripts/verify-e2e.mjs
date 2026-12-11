@@ -302,7 +302,13 @@ async function main() {
         });
         assert(v1Res2.status === 200, `expected post-reload v1internal forward -> 200, got ${v1Res2.status}`);
         await v1Res2.text();
-        const postReloadLog = existsSync(logFilePath) ? readFileSync(logFilePath, "utf8") : logs.join("");
+        let postReloadLog = "";
+        const logDeadline = Date.now() + 2_000;
+        while (Date.now() < logDeadline) {
+            postReloadLog = existsSync(logFilePath) ? readFileSync(logFilePath, "utf8") : logs.join("");
+            if (postReloadLog.includes("[debug] INCOMING protocol=google(v1internal)") && postReloadLog.includes("[debug] tools=[")) break;
+            await sleep(50);
+        }
         assert(
             postReloadLog.includes("[debug] INCOMING protocol=google(v1internal)") && postReloadLog.includes("[debug] tools=["),
             "expected hot-reloaded debug=true to emit Google v1internal debug logs",

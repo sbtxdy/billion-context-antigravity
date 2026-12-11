@@ -293,20 +293,24 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
         const wireText = typeof state.wireBody === "string" ? state.wireBody : state.wireBody.toString("utf8");
         try {
             const parsed = JSON.parse(wireText);
-            if (opts.debug) {
-                const wire = parsed?.request && typeof parsed.request === "object" && Array.isArray((parsed.request as Record<string, unknown>).contents)
-                    ? (parsed.request as Record<string, unknown>)
-                    : (parsed as Record<string, unknown>);
-                const rawTools = Array.isArray(wire.tools) ? (wire.tools as Array<Record<string, unknown>>) : [];
+            if (opts.debug && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const top = parsed as Record<string, unknown>;
+                const wire = top.request && typeof top.request === "object" && !Array.isArray(top.request) && Array.isArray((top.request as Record<string, unknown>).contents)
+                    ? (top.request as Record<string, unknown>)
+                    : top;
+                const rawTools = Array.isArray(wire.tools) ? wire.tools : [];
                 const toolNames: string[] = [];
-                for (const t of rawTools) {
+                for (const rawT of rawTools) {
+                    if (!rawT || typeof rawT !== "object") continue;
+                    const t = rawT as Record<string, unknown>;
                     if (Array.isArray(t.functionDeclarations)) {
-                        for (const d of t.functionDeclarations as Array<Record<string, unknown>>) {
+                        for (const rawD of t.functionDeclarations) {
+                            const d = rawD && typeof rawD === "object" ? (rawD as Record<string, unknown>) : null;
                             toolNames.push(typeof d?.name === "string" ? d.name : "?");
                         }
                     } else {
-                        const fn = t.function as { name?: string } | undefined;
-                        toolNames.push(fn?.name ?? (t.name as string | undefined) ?? "?");
+                        const fn = t.function && typeof t.function === "object" ? (t.function as { name?: string }) : undefined;
+                        toolNames.push(fn?.name ?? (typeof t.name === "string" ? t.name : "?"));
                     }
                 }
                 const msgsCount = Array.isArray(wire.contents)
@@ -317,10 +321,13 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
                             ? wire.input.length
                             : 0;
                 const streamFlag = prepared?.stream ?? Boolean(wire.stream);
-                const sysLen = wire.systemInstruction !== undefined
+                const sysMsg = Array.isArray(wire.messages)
+                    ? wire.messages.find((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object" && (m as Record<string, unknown>).role === "system")
+                    : undefined;
+                const sysLen = wire.systemInstruction != null
                     ? JSON.stringify(wire.systemInstruction).length
-                    : Array.isArray(wire.messages)
-                        ? JSON.stringify((wire.messages as Array<Record<string, unknown>>).find((m) => m.role === "system")?.content ?? "").length
+                    : sysMsg !== undefined
+                        ? JSON.stringify(sysMsg.content ?? "").length
                         : 0;
                 log("info", `[debug] tools=[${toolNames.join(",")}] msgs=${msgsCount} stream=${streamFlag} system_len=${sysLen}`);
             }
