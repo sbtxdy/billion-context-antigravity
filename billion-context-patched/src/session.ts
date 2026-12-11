@@ -158,6 +158,10 @@ export type Session = {
         v1ContinuationReplay?: {
             body: string;
             at: number;
+            /** Epoch ms after which an idle replay entry is eligible for automatic
+             *  reclamation (short grace after clean completion; longer window after
+             *  MAX_TOKENS / truncation so leg 2 can still replay byte-identical). */
+            expiresAt?: number;
             sendSeq?: number;
             compressInjected?: boolean;
             processedMessages?: CoreMessage[];
@@ -1085,6 +1089,119 @@ let MAX_RESIDENT_BYTES = sessionResidentMaxBytes();
 // still be able to admit.
 const COLD_LOAD_EVICT_GRACE_MS = 10 * 60_000;
 
+/** Short grace window after a clean Google completion (`STOP`, no MAX_TOKENS):
+ *  long enough for any immediate follow-up continuation leg or test, short
+ *  enough that idle sessions promptly release multi-MB replay snapshots. */
+const V1_CONTINUATION_REPLAY_CLEAN_TTL_MS = 30_000;
+/** Retention window while a turn is in-flight, truncated (`MAX_TOKENS`), or
+ *  missing an explicit `expiresAt` stamp. */
+export const V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS = 5 * 60_000;
+
+type V1ContinuationReplayEntry = NonNullable<NonNullable<Session["transient"]>["v1ContinuationReplay"]>;
+
+let v1ReplaySweepTimer: ReturnType<typeof setTimeout> | null = null;
+let v1ReplaySweepDueAt = 0;
+
+function stopV1ContinuationReplaySweep(): void {
+    if (v1ReplaySweepTimer !== null) {
+        clearTimeout(v1ReplaySweepTimer);
+        v1ReplaySweepTimer = null;
+    }
+    v1ReplaySweepDueAt = 0;
+}
+
+function v1ContinuationReplayExpiresAt(replay: V1ContinuationReplayEntry): number {
+    return typeof replay.expiresAt === "number" && Number.isFinite(replay.expiresAt)
+        ? replay.expiresAt
+        : replay.at + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS;
+}
+
+function isV1ContinuationReplayExpired(replay: V1ContinuationReplayEntry, now: number): boolean {
+    return now >= v1ContinuationReplayExpiresAt(replay);
+}
+
+function scheduleV1ContinuationReplaySweep(now = Date.now()): void {
+    let earliestExp = Infinity;
+    for (const s of sessions.values()) {
+        if (s.inFlight > 0) continue;
+        const replay = s.transient?.v1ContinuationReplay;
+        if (!replay) continue;
+        const exp = v1ContinuationReplayExpiresAt(replay);
+        if (exp < earliestExp) earliestExp = exp;
+    }
+    if (!Number.isFinite(earliestExp)) {
+        stopV1ContinuationReplaySweep();
+        return;
+    }
+    const delayMs = Math.max(10, earliestExp - now);
+    const dueAt = now + delayMs;
+    if (v1ReplaySweepTimer !== null && v1ReplaySweepDueAt <= dueAt && v1ReplaySweepDueAt >= now) {
+        return;
+    }
+    stopV1ContinuationReplaySweep();
+    v1ReplaySweepDueAt = dueAt;
+    v1ReplaySweepTimer = setTimeout(() => {
+        v1ReplaySweepTimer = null;
+        v1ReplaySweepDueAt = 0;
+        pruneExpiredV1ContinuationReplays();
+    }, delayMs);
+    v1ReplaySweepTimer.unref();
+}
+
+function pruneExpiredV1ContinuationReplays(now = Date.now()): number {
+    let pruned = 0;
+    for (const s of sessions.values()) {
+        if (s.inFlight > 0) continue;
+        const replay = s.transient?.v1ContinuationReplay;
+        if (!replay) continue;
+        if (isV1ContinuationReplayExpired(replay, now)) {
+            delete s.transient!.v1ContinuationReplay;
+            clearResidentWeight(s);
+            pruned++;
+        }
+    }
+    scheduleV1ContinuationReplaySweep(now);
+    return pruned;
+}
+
+export function ownedV1ContinuationReplay(session: Session, sendSeq: number): V1ContinuationReplayEntry | undefined {
+    const replay = session.transient?.v1ContinuationReplay;
+    return sendSeq > 0 && replay?.sendSeq === sendSeq ? replay : undefined;
+}
+
+/** Adjust the idle TTL of `session.transient.v1ContinuationReplay` when a main
+ *  Google turn settles: clean non-truncated turns shrink to a short grace window
+ *  while `MAX_TOKENS` / truncated turns keep the full continuation window. */
+export function armV1ContinuationReplayExpiry(
+    session: Session,
+    mode: "clean" | "truncated",
+    sendSeq: number,
+    now = Date.now(),
+): boolean {
+    const replay = ownedV1ContinuationReplay(session, sendSeq);
+    if (!replay) return false;
+    replay.expiresAt = now + (mode === "clean" ? V1_CONTINUATION_REPLAY_CLEAN_TTL_MS : V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS);
+    if (session.inFlight === 0) scheduleV1ContinuationReplaySweep(now);
+    return true;
+}
+
+/** Read a session's `v1ContinuationReplay` if still within its TTL; otherwise
+ *  reclaim it immediately so stale multi-MB snapshots are never replayed or retained. */
+export function readLiveV1ContinuationReplay(
+    session: Session,
+    now = Date.now(),
+): { replay?: V1ContinuationReplayEntry; expiredAgeMs?: number } {
+    const replay = session.transient?.v1ContinuationReplay;
+    if (!replay) return {};
+    if (isV1ContinuationReplayExpired(replay, now)) {
+        const expiredAgeMs = Math.max(0, now - replay.at);
+        delete session.transient!.v1ContinuationReplay;
+        clearResidentWeight(session);
+        return { expiredAgeMs };
+    }
+    return { replay };
+}
+
 function isColdLoadGraced(session: Session): boolean {
     return session.coldLoadedAt !== undefined && Date.now() - session.coldLoadedAt < COLD_LOAD_EVICT_GRACE_MS;
 }
@@ -1146,6 +1263,7 @@ export interface MemoryReport {
 }
 
 export function memoryReport(): MemoryReport {
+    pruneExpiredV1ContinuationReplays();
     const rows: MemoryReport["sessions"] = [];
     const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, contentStore: 0, state: 0, metadata: 0, other: 0, total: 0 };
     for (const session of sessions.values()) {
@@ -1198,6 +1316,7 @@ interface ResidentPressure {
 }
 
 export function residentPressure(id: string): ResidentPressure {
+    pruneExpiredV1ContinuationReplays();
     const resident = sessions.get(id);
     const self = resident ? sessionWeight(resident) : 0;
     const total = residentBytes();
@@ -1231,6 +1350,8 @@ function makeResidentRoom(incoming = 0): void {
     // When only graced or in-flight sessions remain, the pool sits over budget;
     // the hot working set stays bounded per-session by sessions.hardMaxBytes and
     // sheds normally once grace expires.
+    // Reclaim expired idle continuation replays before evicting live sessions.
+    pruneExpiredV1ContinuationReplays();
     while (sessions.size > 0 && residentBytes() + incoming > MAX_RESIDENT_BYTES) {
         if (!evictOldest()) break;
     }
@@ -1370,6 +1491,7 @@ export function acquireInFlight(session: Session): void {
 export function releaseInFlight(session: Session): void {
     if (session.inFlight > 0) session.inFlight--;
     clearResidentWeight(session);
+    pruneExpiredV1ContinuationReplays();
     // Active sessions are pinned. Once a request finishes, discharge its
     // growth before admitting more historical sessions into the cache.
     while (residentBytes() > MAX_RESIDENT_BYTES && evictOldest()) { /* bounded cache */ }
@@ -1590,6 +1712,7 @@ export function resetSessionCompression(session: Session): void {
         delete session.transient.lastBatchPruneDeferredSig;
         delete session.transient.latchedMediaTails;
     }
+    clearResidentWeight(session);
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;
     session.ccrReconcilePending = false;
@@ -2357,10 +2480,12 @@ export async function flushAllSessions(opts?: { closeStorage?: boolean }): Promi
 
 /** Close the unified SQLite storage handle after all shutdown-time flushes complete. */
 export function closeSessionStorage(): void {
+    stopV1ContinuationReplaySweep();
     getStore().closeStorage();
 }
 
 export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
+    stopV1ContinuationReplaySweep();
     if (max !== undefined) MAX_SESSIONS = Math.max(1, Math.floor(max));
     if (maxBytes !== undefined) MAX_RESIDENT_BYTES = Math.max(1, Math.floor(maxBytes));
     // A fresh process boots with initialized=false; tests that reset the pool

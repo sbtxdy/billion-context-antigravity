@@ -12,7 +12,7 @@ import { stampBillingPrice } from "../billing.js";
 import { maskHeadersForLog, maskUrlsInText } from "../log-mask.js";
 import { buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound } from "../session-self-heal.js";
-import { markDirty, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, type Session } from "../session.js";
+import { markDirty, readLiveV1ContinuationReplay, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, type Session } from "../session.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { restorePressureNudgeGate } from "./budget.js";
@@ -163,7 +163,10 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             ? findV1Continuation(v1Meta, v1ParsedInner)
             : undefined;
         if (v1Cont !== undefined) {
-            const v1Replay = session.transient?.v1ContinuationReplay;
+            const { replay: v1Replay, expiredAgeMs } = readLiveV1ContinuationReplay(session);
+            if (expiredAgeMs !== undefined) {
+                log("info", `[${session.id}] v1internal continuation replay: cached egress inner expired (age ${expiredAgeMs}ms) — running full pipeline`);
+            }
             let replayInner: Record<string, unknown> | undefined;
             if (v1Replay !== undefined && v1ParsedInner !== null) {
                 try {

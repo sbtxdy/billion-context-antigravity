@@ -17,7 +17,7 @@ import { log as loggerLog } from "../logger.js";
 import { createGoogleAdapter, pickAdapter, runCompressLoop, type LoopCtx } from "../loop/index.js";
 import { containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
-import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, withSessionLock } from "../session.js";
+import { armV1ContinuationReplayExpiry, diagnoseSuccessWithoutUsage, markDirty, ownedV1ContinuationReplay, releaseNudgeHold, withSessionLock } from "../session.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "../ccr-store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
@@ -286,29 +286,28 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                         foldCommittedInTurn = true;
                         nudgeTracker.settle(prepared);
                         prepared.pendingNudgeLatch = undefined;
-                        if (prepared.session.transient?.v1ContinuationReplay) {
-                            delete prepared.session.transient.v1ContinuationReplay.pendingNudgeLatch;
-                        }
+                        const replay = ownedV1ContinuationReplay(prepared.session, mySendSeq);
+                        if (replay) delete replay.pendingNudgeLatch;
                         const liveIds = new Set(out.map((m) => m.id));
                         if (prepared.pendingTailLatches) {
                             const survivingTails = prepared.pendingTailLatches.filter((e) => liveIds.has(e.anchorId));
                             prepared.pendingTailLatches = survivingTails.length > 0 ? survivingTails : undefined;
-                            if (prepared.session.transient?.v1ContinuationReplay) {
+                            if (replay) {
                                 if (survivingTails.length > 0) {
-                                    prepared.session.transient.v1ContinuationReplay.pendingTailLatches = survivingTails;
+                                    replay.pendingTailLatches = survivingTails;
                                 } else {
-                                    delete prepared.session.transient.v1ContinuationReplay.pendingTailLatches;
+                                    delete replay.pendingTailLatches;
                                 }
                             }
                         }
                         if (prepared.pendingMediaTailLatches) {
                             const survivingMediaTails = prepared.pendingMediaTailLatches.filter((e) => liveIds.has(e.anchorId));
                             prepared.pendingMediaTailLatches = survivingMediaTails.length > 0 ? survivingMediaTails : undefined;
-                            if (prepared.session.transient?.v1ContinuationReplay) {
+                            if (replay) {
                                 if (survivingMediaTails.length > 0) {
-                                    prepared.session.transient.v1ContinuationReplay.pendingMediaTailLatches = survivingMediaTails;
+                                    replay.pendingMediaTailLatches = survivingMediaTails;
                                 } else {
-                                    delete prepared.session.transient.v1ContinuationReplay.pendingMediaTailLatches;
+                                    delete replay.pendingMediaTailLatches;
                                 }
                             }
                         }
@@ -380,6 +379,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
             if (
                 settleGoogleTurnLatches(prepared, {
+                    sendSeq: mySendSeq,
                     foldHappened,
                     commitTails: true,
                     commitNudge: commitNudgeOnClean && !foldHappened,
@@ -391,6 +391,9 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
         const onTurnCleanComplete = (): void => {
             nudgeTracker.settle(prepared);
             settleLatchesForOutcome(true);
+            if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
+                armV1ContinuationReplayExpiry(prepared.session, "clean", mySendSeq);
+            }
         };
         const loopCtx: LoopCtx & Pick<RewriteCtx, "lastNudge"> = {
             core,
@@ -415,10 +418,16 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             onTurnCleanComplete,
             onTurnTruncatedComplete: () => {
                 settleLatchesForOutcome(false);
+                if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
+                    armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
+                }
             },
             onTurnDelivered: () => {
                 nudgeTracker.settle(prepared);
                 settleLatchesForOutcome(false);
+                if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
+                    armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
+                }
             },
             onTurnAbortedOrFailed: () => {
                 nudgeTracker.rollback(prepared);
@@ -496,6 +505,7 @@ interface HandleNonStreamingRewriteInput {
     prepared: Prepared;
     wireBody: Buffer | string;
     foldEpochAtStart: number;
+    mySendSeq: number;
     targetOrigin?: string;
     reply?: ReturnType<typeof createHandoffReply>;
     responseBody: ReadableStream<Uint8Array>;
@@ -516,6 +526,7 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
         prepared,
         wireBody,
         foldEpochAtStart,
+        mySendSeq,
         targetOrigin,
         reply,
         responseBody,
@@ -614,10 +625,18 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
                     if (nonStreamValidCompletion || isMaxTokens) {
                         finalizeAttachedRetrievals();
                         settleGoogleTurnLatches(prepared, {
+                            sendSeq: mySendSeq,
                             foldHappened,
                             commitTails: true,
                             commitNudge: !foldHappened && cleanJsonCompletion,
                         });
+                        if (!prepared.sidePassthrough && !prepared.countTokensProbe) {
+                            if (cleanJsonCompletion) {
+                                armV1ContinuationReplayExpiry(prepared.session, "clean", mySendSeq);
+                            } else if (isMaxTokens) {
+                                armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
+                            }
+                        }
                     }
                 } else if (!clientAbort.signal.aborted && (json as Record<string, unknown>).error === undefined) {
                     nonStreamValidCompletion = true;

@@ -14,7 +14,7 @@ import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskUrlForLog } from "../log-mask.js";
 import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, estimateCoreMessages, estimateCoreMessagesUpperBytes, formatForwardFieldSizes } from "../preflight.js";
-import { markDirty, restoreNudgeStamps } from "../session.js";
+import { markDirty, restoreNudgeStamps, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS } from "../session.js";
 import { emitStreamError } from "../stream-error.js";
 import { stripV1ContinuationTokens, wrapV1Internal } from "../v1internal.js";
 import { rollbackBreakerRescued } from "../stream.js";
@@ -146,7 +146,7 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
     const noteV1EgressInner = (innerJson: string, updatedCoreMessages?: CoreMessage[]): void => {
         if (v1CountTokensEgress || isCountTokensReq) return;
         const s = getPrepared();
-        if (s === null) return;
+        if (s === null || s.sidePassthrough) return;
         const t = s.session.transient ??= {};
         const prev = t.v1ContinuationReplay;
         if (mySendSeq > 0 && ((t.sendSeq ?? 0) > mySendSeq || (prev?.sendSeq ?? 0) > mySendSeq)) {
@@ -159,9 +159,11 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
                     ? s.processedMessages
                     : prev?.processedMessages;
         const hasMsgs = (nextProcessed !== undefined && nextProcessed.length > 0) || s.originalMessages.length > 0;
+        const now = Date.now();
         t.v1ContinuationReplay = {
             body: innerJson,
-            at: Date.now(),
+            at: now,
+            expiresAt: now + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS,
             ...(mySendSeq > 0 ? { sendSeq: mySendSeq } : {}),
             compressInjected: hasMsgs ? s.compressInjected : (s.compressInjected || prev?.compressInjected || false),
             processedMessages: nextProcessed,
