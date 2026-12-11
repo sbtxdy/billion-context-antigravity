@@ -28,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
+import { readShadowSources } from "./shadow-sources.ts";
 import { setLogCapture } from "../src/logger.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 
@@ -122,7 +123,7 @@ test("structural failures ALSO never latch — one warn, every save retries, ins
 });
 
 test("no breaker machinery remains in the source (#5188 classifier withdrawn)", () => {
-    const src = fs.readFileSync(path.join(import.meta.dirname ?? ".", "..", "src", "storage", "shadow.ts"), "utf8");
+    const src = readShadowSources();
     assert.doesNotMatch(src, /isTransientContentionError/, "transient/structural classifier is gone");
     assert.doesNotMatch(src, /MAX_CONSECUTIVE_FAILURES/, "strike count is gone");
     assert.doesNotMatch(src, /nextReenableProbeAt|REENABLE_PROBE_COOLDOWN_MS/, "re-enable probe is gone");

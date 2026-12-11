@@ -32,6 +32,7 @@ import * as path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { openSqliteDatabase, setDatabaseSyncFactoryForTests, type NodeSqliteDatabase } from "../src/storage/driver.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
+import { readShadowSources } from "./shadow-sources.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import { setLogCapture } from "../src/logger.ts";
 import type { CoreMessage } from "acp-kernel";
@@ -338,7 +339,7 @@ test("#4949 B: a failing sidecar never self-disables — every save retries, hea
 // ---------------------------------------------------------------------------
 
 test("#4949 C: the 3-strike breaker is gone for good (no re-disable surface left)", () => {
-    const src = fs.readFileSync(path.join(import.meta.dirname ?? ".", "..", "src", "storage", "shadow.ts"), "utf8");
+    const src = readShadowSources();
     assert.doesNotMatch(src, /REENABLE_PROBE_COOLDOWN_MS/, "no re-enable cooldown constant may exist");
     assert.doesNotMatch(src, /nextReenableProbeAt/, "no probe-state field may exist");
     assert.match(src, /NEVER gives up on index writes/, "the no-abandonment policy is documented at the top of the module");

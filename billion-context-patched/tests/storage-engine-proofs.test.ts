@@ -54,6 +54,7 @@ import { SessionStore } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
+import { readShadowSources } from "./shadow-sources.ts";
 import { setSqliteEnginesUnavailableForTests } from "../src/storage/driver.ts";
 import { planIngest, loadLegacyView, toLegacyLike, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { canonicalize, sha256 } from "./golden-canonical.ts";
@@ -371,14 +372,17 @@ test("storage engine: rollback contract — explicit legacy mode serves the iden
 test("storage engine: a failing sidecar NEVER self-disables — writes keep retrying, reads stay unified", () => {
     const dir = tmpdir("bili-engproof-nodisable-");
     try {
+        let attempts = 0;
         const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, () => {
+            attempts++;
             throw new Error("synthetic legacy-load failure");
         });
         assert.ok(shadow, "sidecar did not open");
         assert.equal(shadow.readsUnified, true, "fresh full sidecar must read unified");
-        shadow.record({ some: "record" });
-        shadow.record({ some: "record" });
-        shadow.record({ some: "record" });
+        for (let save = 1; save <= 6; save++) {
+            shadow.record({ some: "record" });
+            assert.equal(attempts, save, "each save must retry despite consecutive failures");
+        }
         assert.equal(shadow.stats.disabled, false, "no breaker any more — repeated failures must not disable the sidecar (2026-10-30 owner policy)");
         assert.equal(shadow.readsUnified, true, "a failing sidecar keeps reading unified — it never falls back on its own");
         assert.match(shadow.stats.lastError ?? "", /synthetic legacy-load failure/, "the failure stays VISIBLE (loud warn), just non-fatal");
@@ -386,7 +390,7 @@ test("storage engine: a failing sidecar NEVER self-disables — writes keep retr
         shadow.close();
 
         // The breaker machinery itself must be gone from the source.
-        const src = fs.readFileSync(path.join(import.meta.dirname ?? ".", "..", "src", "storage", "shadow.ts"), "utf8");
+        const src = readShadowSources();
         assert.doesNotMatch(src, /MAX_CONSECUTIVE_FAILURES/);
         assert.doesNotMatch(src, /REENABLE_PROBE_COOLDOWN_MS/);
 
