@@ -294,12 +294,35 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
         try {
             const parsed = JSON.parse(wireText);
             if (opts.debug) {
-                const toolNames = (parsed.tools ?? []).map((t: Record<string, unknown>) => {
-                    const fn = t.function as { name?: string } | undefined;
-                    // chat completions nests under `function`; Responses API is flat.
-                    return fn?.name ?? (t.name as string | undefined) ?? "?";
-                });
-                log("info", `[debug] tools=[${toolNames.join(",")}] msgs=${parsed.messages?.length ?? 0} stream=${parsed.stream ?? false} system_len=${JSON.stringify(parsed.messages?.find((m: Record<string, string>) => m.role === "system")?.content ?? "").length}`);
+                const wire = parsed?.request && typeof parsed.request === "object" && Array.isArray((parsed.request as Record<string, unknown>).contents)
+                    ? (parsed.request as Record<string, unknown>)
+                    : (parsed as Record<string, unknown>);
+                const rawTools = Array.isArray(wire.tools) ? (wire.tools as Array<Record<string, unknown>>) : [];
+                const toolNames: string[] = [];
+                for (const t of rawTools) {
+                    if (Array.isArray(t.functionDeclarations)) {
+                        for (const d of t.functionDeclarations as Array<Record<string, unknown>>) {
+                            toolNames.push(typeof d?.name === "string" ? d.name : "?");
+                        }
+                    } else {
+                        const fn = t.function as { name?: string } | undefined;
+                        toolNames.push(fn?.name ?? (t.name as string | undefined) ?? "?");
+                    }
+                }
+                const msgsCount = Array.isArray(wire.contents)
+                    ? wire.contents.length
+                    : Array.isArray(wire.messages)
+                        ? wire.messages.length
+                        : Array.isArray(wire.input)
+                            ? wire.input.length
+                            : 0;
+                const streamFlag = prepared?.stream ?? Boolean(wire.stream);
+                const sysLen = wire.systemInstruction !== undefined
+                    ? JSON.stringify(wire.systemInstruction).length
+                    : Array.isArray(wire.messages)
+                        ? JSON.stringify((wire.messages as Array<Record<string, unknown>>).find((m) => m.role === "system")?.content ?? "").length
+                        : 0;
+                log("info", `[debug] tools=[${toolNames.join(",")}] msgs=${msgsCount} stream=${streamFlag} system_len=${sysLen}`);
             }
             if (bodyDumpEnabled() && knobDumpReqAllowed()) {
                 const dumpDir = dumpsDir();

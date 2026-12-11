@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -429,6 +429,103 @@ test("Route1-8: boot-bound messageTimestamps prevents hot-reload split before re
         else process.env.BILI_CONFIG_FILE = prevCfg;
         if (prevEnv === undefined) delete process.env.BILI_MESSAGE_TIMESTAMPS;
         else process.env.BILI_MESSAGE_TIMESTAMPS = prevEnv;
+        rmrf(dir);
+    }
+});
+
+test("Route1-9: debug=true logs Google/v1internal contents, functionDeclarations tools, and stream flag", async () => {
+    const prevCfg = process.env.BILI_CONFIG_FILE;
+    const prevSessDir = process.env.BILI_SESSIONS_DIR;
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-route1-debug-log-"));
+    let store: SessionStore | null = null;
+    let proxy: http.Server | null = null;
+    let upstream: http.Server | null = null;
+    try {
+        const cfgPath = path.join(dir, "bili-antigravity.json");
+        const sessDir = path.join(dir, "sessions");
+        const logFile = path.join(dir, "debug.log");
+        mkdirSync(sessDir, { recursive: true });
+        writeFileSync(cfgPath, JSON.stringify({
+            host: "127.0.0.1",
+            port: 18787,
+            debug: true,
+            sessions: { gc: { enabled: false } },
+        }, null, 2), "utf8");
+        process.env.BILI_CONFIG_FILE = cfgPath;
+        process.env.BILI_SESSIONS_DIR = sessDir;
+
+        upstream = http.createServer((_req, res) => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+                `data: ${JSON.stringify({
+                    response: {
+                        candidates: [{ content: { role: "model", parts: [{ text: "DEBUG_OK" }] }, finishReason: "STOP" }],
+                        usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 5, totalTokenCount: 55 },
+                    },
+                })}\n\n`,
+            );
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const upPort = (upstream.address() as { port: number }).port;
+
+        store = new SessionStore({ dir: sessDir, debounceMs: 0, enabled: true });
+        _setStoreForTest(store);
+        const opts = loadOptions();
+        proxy = await startServer({
+            ...opts,
+            port: 0,
+            host: "127.0.0.1",
+            upstream: `http://127.0.0.1:${upPort}`,
+            debug: true,
+            logFile,
+        });
+        await once(proxy, "listening");
+        const port = (proxy.address() as { port: number }).port;
+
+        const body = {
+            project: "test-proj",
+            model: "gemini-4-neon-xhigh",
+            request: {
+                systemInstruction: { parts: [{ text: "Conversation ID: 11111111-2222-3333-4444-555555555555\nYou are helpful." }] },
+                contents: [{ role: "user", parts: [{ text: "Hello Google debug log!" }] }],
+                tools: [{ functionDeclarations: [{ name: "read_file", description: "Read a file" }] }],
+            },
+        };
+        const res = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        const text = await res.text();
+        assert.ok(text.includes("DEBUG_OK"));
+
+        const logText = readFileSync(logFile, "utf8");
+        assert.ok(
+            logText.includes("[debug] INCOMING protocol=google(v1internal)") && logText.includes("contents=1"),
+            `expected Google v1internal incoming debug line in:\n${logText}`,
+        );
+        assert.ok(
+            logText.includes("[debug] tools=[") && logText.includes("read_file") && logText.includes("msgs=1") && logText.includes("stream=true"),
+            `expected Google tools/msgs/stream debug line in:\n${logText}`,
+        );
+    } finally {
+        if (proxy) {
+            proxy.closeAllConnections?.();
+            await closeServer(proxy);
+        }
+        if (upstream) {
+            upstream.closeAllConnections?.();
+            await closeServer(upstream);
+        }
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        store?.closeQuietly();
+        if (prevCfg === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = prevCfg;
+        if (prevSessDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessDir;
         rmrf(dir);
     }
 });

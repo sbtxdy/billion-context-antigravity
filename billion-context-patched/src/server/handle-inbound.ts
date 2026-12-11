@@ -481,9 +481,15 @@ export async function parseAndAdmitInbound(
     // resolve whether codex sends previous_response_id + full input vs delta.
     if (opts.debug && parsed && typeof parsed === "object") {
         const p = parsed as Record<string, unknown>;
-        const hasPrev = p.previous_response_id !== undefined;
-        const inLen = Array.isArray(p.input) ? p.input.length : 0;
-        log("info", `[debug] INCOMING previous_response_id=${hasPrev ? String(p.previous_response_id).slice(0, 16) : "absent"} input_items=${inLen} instructions=${p.instructions !== undefined ? "present" : "absent"}`);
+        if (protocol === "google") {
+            const contentsLen = Array.isArray(p.contents) ? p.contents.length : 0;
+            const reqType = typeof v1Meta?.requestType === "string" ? v1Meta.requestType : "none";
+            log("info", `[debug] INCOMING protocol=google${v1Meta ? "(v1internal)" : ""} model=${requestModel ?? "?"} contents=${contentsLen} systemInstruction=${p.systemInstruction !== undefined ? "present" : "absent"} requestType=${reqType}`);
+        } else {
+            const hasPrev = p.previous_response_id !== undefined;
+            const inLen = Array.isArray(p.input) ? p.input.length : 0;
+            log("info", `[debug] INCOMING previous_response_id=${hasPrev ? String(p.previous_response_id).slice(0, 16) : "absent"} input_items=${inLen} instructions=${p.instructions !== undefined ? "present" : "absent"}`);
+        }
     }
 
     return {

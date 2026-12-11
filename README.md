@@ -18,7 +18,7 @@
 - **Side-request 超窗防护（#6457 / PR #6586）**：检测并安全截断 `v1internal` 后台辅助请求的超长上下文，避免触发致命 400 中断主循环。
 - **签名文本保留（#6842 / PR #6859）**：在 wire 转发与工具循环重建中保留带签名的普通文本分片（signed ordinary text parts）。
 - **Continuation Token 精确回放（#6963 / PR #6969）**：按字节一致缓存并回放 `v1internal` 续写请求主体，修复续写校验失配。
-- **401 剥离重试（#6964 / PR #6966）**：修复认证失败场景下的请求头处理与重试逻辑。
+- **禁止非 400 错误误走 thinking 剥离重试（#6964 / PR #6966）**：限定仅 HTTP 400 触发 thinking-signature 剥离重试，避免 401/403/404/429 等认证、鉴权或限流错误被误判而触发剥离重试。
 - **Gemini 4 窗口与后缀识别（#7573 / PR #7576）**：支持 Gemini 4 上下文窗口配置与 `-xhigh` 等档位后缀归一化。
 - **无签名 Sibling FunctionCall 处理（#7913 / PR #7915）**：修复 Gemini 3+/4+ 会话中同级函数调用的 `thoughtSignature` 兼容问题。
 
@@ -142,7 +142,7 @@ cd ..
 - `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
 - `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`compactPrompt`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `dedupReads`、`dedupCommands`、`purgeErrorInputs`、`shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
-- `sessions.gc`：默认开启双阈值安全自动清理（`enabled: true`, `maxAgeDays: 4`, `maxAgeDaysWithBlocks: 7`），清理超过 4 天的未压缩临时会话与超过 7 天不活跃的含压缩块冷置会话并增量回收空间（严格守护在途与常驻活会话）。
+- `sessions.gc`：默认开启双阈值安全自动清理（`enabled: true`, `maxAgeDays: 4`, `maxAgeDaysWithBlocks: 7`），清理超过 4 天的未压缩临时会话与超过 7 天不活跃的含压缩块冷置会话（严格守护在途与常驻活会话；在线清理归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」默认仅清理超期未压缩会话，严格保留已压缩会话）。
 - `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标，共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff: 2`、`deferInLoopFoldRefresh: true`、`protectedLatestTools: ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]` 与 `batchPrune.idleColdMinutes: 0` + `idleColdUseCalibratedTtl: true`（基于实测 TTL 校准的冷缓存空闲归档，默认 `1.15×`），并按模型族分别配置 `priceProfile` 缓存读写定价；Gemini 4（512k / `512000`，覆盖 `neon`/`carbon`/`argon`/`helix`/`hydrogen` 系列）默认 `62%` 起提醒（`gemini-4-hydrogen-xhigh` 单独 `78%`）/ `78%` 常规 / `88% → 74%` 无损 Snip / `90%` 紧急；Claude（840k / `840000`，覆盖 `opus`/`sonnet`/`haiku`/`fable` 系列）默认 `56%` 起提醒 / `72%` 常规 / `84% → 70%` 无损 Snip / `88%` 紧急。完整模型清单与阈值以 [`bili-antigravity.json`](./bili-antigravity.json) 为真源，可按需调整。
 
 ---

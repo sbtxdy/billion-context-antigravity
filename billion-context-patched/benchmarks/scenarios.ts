@@ -498,14 +498,19 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
     // Synthetic test-only credentials assembled at runtime (no contiguous literals in source)
     const fakeGh = ["ghp", "FakeGitHubClassicToken0123456789abcdef"].join("_");
     const fakeAws = "AKIA" + "IOSFODNN7EXAMPLE";
+    const fakeYa29 = ["ya29", "a0AfB_byBenchGoogleOAuthToken1234567890abcd"].join(".");
+    const fakeGoogHdr = `x-goog-api-key: ${["goog", "bench", "live", "8877665544332211"].join("_")}`;
+    const fakeDbUrl = ["postgres://svc_app:", "Sup3rS3cretP", "@", "ssw0rd", "@db.internal:5432/prod"].join("");
     const secrets = [
         ["sk", "ant", "api03", "FakeBenchmarkKey0123456789ABCDEFabcdef"].join("-"),
         ["sk", "proj", "FakeOpenAIProjectKey9876543210abcdefGHIJ"].join("-"),
         "AIza" + "SyFakeGoogleApiKey1234567890abcdefG",
+        fakeYa29,
+        fakeGoogHdr,
         fakeGh,
         fakeAws,
         `Bearer ${["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJiZW5jaCJ9", "FakeSignaturePayload12345"].join(".")}`,
-        "postgres://svc_app:Sup3rS3cretP@ssw0rd@db.internal:5432/prod",
+        fakeDbUrl,
         `${"-----BEGIN"} RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAfakekeymaterial\n${"-----END"} RSA PRIVATE KEY-----`,
     ];
     // Safe strings that must NOT be redacted
@@ -530,14 +535,23 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
         "FakeBenchmarkKey",
         "FakeOpenAIProjectKey",
         "SyFakeGoogleApiKey",
+        "byBenchGoogleOAuthToken",
+        "8877665544332211",
         "FakeGitHubClassicToken",
         "IOSFODNN7EXAMPLE",
         "FakeSignaturePayload12345",
-        "Sup3rS3cretP@ssw0rd",
+        ["Sup3rS3cretP", "@", "ssw0rd"].join(""),
         "Sup3rS3cretP",
         "@ssw0rd",
         "MIIEowIBAAKCAQEAfakekeymaterial",
     ];
+    // Precondition guard: every raw needle must exist BEFORE redaction so a pre-scrubbed sample can never pass trivially.
+    const rawSecretsJoined = secrets.join("\n");
+    for (const needle of secretNeedles) {
+        if (!rawSecretsJoined.includes(needle)) {
+            failures.push(`Benchmark bug: raw secret fixture is missing needle ${needle.slice(0, 12)}...`);
+        }
+    }
     let secretsRedacted = 0;
     for (const needle of secretNeedles) {
         if (!envAfter.includes(needle)) secretsRedacted++;
