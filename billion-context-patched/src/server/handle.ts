@@ -15,7 +15,7 @@ import type { Prepared } from "./prepared.js";
 import { logRequestCost } from "./request-cost.js";
 import { parseAndAdmitInbound, type RequestEnv } from "./handle-inbound.js";
 import { resolveInitialWindowConfig, resolveSessionHeadroom } from "./handle-window.js";
-import { bindSessionAndHandleSideLane } from "./handle-session.js";
+import { bindRequestSession, prepareSessionAndHandleSideLane } from "./handle-session.js";
 import { createPreparedPipeline, reconcileOverflowRefold, type PreparedPipelineRunner } from "./handle-pipeline.js";
 
 export type { RequestEnv } from "./handle-inbound.js";
@@ -84,25 +84,26 @@ async function handleRequest(
     // content-level twin of the same decision (verifiable checkpoint present).
     if (!opts.passthrough && !routePassthrough && inbound.hopMarker === undefined && inbound.protocol && inbound.parsed && typeof inbound.parsed === "object" && !Array.isArray(inbound.parsed)) {
         const protocol = inbound.protocol;
-        const sessionOutcome = await bindSessionAndHandleSideLane(req, res, inbound, protocol, initial, env);
-        if (sessionOutcome.kind === "handled") return;
-        const { bound } = sessionOutcome;
-        const headroom = resolveSessionHeadroom(
-            inbound,
-            protocol,
-            initial,
-            bound.session,
-            bound.sessionId,
-            bound.headroomCap,
-            bound.resolvedHeadroomCompress,
-            env,
-        );
-        reqConfig = headroom.reqConfig;
-        // acquireInFlight must precede the lock so evictOldest() cannot flush
-        // this session between getSession and lock acquisition (inFlight===0
-        // window). Released in the outer finally after forward completes.
-        acquireInFlight(bound.session);
+        const binding = bindRequestSession(req, res, inbound, protocol, env);
+        if (!binding) return;
+        // Pin synchronously with lookup, before lineage adoption can wait on a lock.
+        acquireInFlight(binding.session);
+        let spillAfterRelease = false;
         try {
+            const bound = await prepareSessionAndHandleSideLane(req, res, inbound, protocol, initial, env, binding);
+            if (!bound) return;
+            spillAfterRelease = true;
+            const headroom = resolveSessionHeadroom(
+                inbound,
+                protocol,
+                initial,
+                bound.session,
+                bound.sessionId,
+                bound.headroomCap,
+                bound.resolvedHeadroomCompress,
+                env,
+            );
+            reqConfig = headroom.reqConfig;
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
             // preflight). forward() runs UNLOCKED below on purpose — holding it
             // here would head-of-line-block every concurrent request sharing this
@@ -190,13 +191,15 @@ async function handleRequest(
                 }
             }
         } finally {
-            releaseInFlight(bound.session);
+            releaseInFlight(binding.session);
             // #4788 D2: request-end boundary — nothing in this process holds
             // session state anymore, so run the durable-revision-gated idle
             // spill here (it self-verifies every invariant and skips silently
             // when unsafe). Fire-and-forget on purpose: idle upkeep must never
             // delay or perturb the response path.
-            void getStore().spillBetweenTurns(bound.session).catch(() => { /* idle upkeep */ });
+            if (spillAfterRelease) {
+                void getStore().spillBetweenTurns(binding.session).catch(() => { /* idle upkeep */ });
+            }
         }
     }
     if (!prepared && !forwarded) {

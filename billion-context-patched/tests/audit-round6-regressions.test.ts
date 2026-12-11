@@ -68,7 +68,10 @@ import {
     bumpFoldEpoch,
     createSession,
     getSession,
+    memoryReport,
     nextSendSeq,
+    peekSession,
+    totalInFlight,
     type Session,
 } from "../src/session.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
@@ -786,7 +789,7 @@ test("R6-4: sendSeq and foldEpoch prevent stale concurrent requests from clobber
     }
 });
 
-test("R6-4b: sideLane holds inFlight across forward and concurrent first turns serialize resume/fork adoption", async () => {
+test("R6-4b: proxy requests pin their sessions and concurrent first turns serialize adoption", async (t) => {
     let releaseSide!: () => void;
     const sideGate = new Promise<void>((resolve) => { releaseSide = resolve; });
     let sideEntered = false;
@@ -846,15 +849,63 @@ test("R6-4b: sideLane holds inFlight across forward and concurrent first turns s
     } as unknown as ProxyOptions;
 
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    const store = new SessionStore({ enabled: false });
+    _setStoreForTest(store);
     const proxy = await startServer(opts);
     try {
         if (!proxy.listening) await once(proxy, "listening");
         const proxyPort = (proxy.address() as { port: number }).port;
 
+        await t.test("a cold session waiting on its first-turn lock keeps the only pool slot", async (t) => {
+            const capacity = memoryReport().pool.maxSessions;
+            _resetSessionsForTest(1);
+            const session = createSession("pool-first", { protocol: "google" });
+            const loaded = Promise.withResolvers<void>();
+            const gate = Promise.withResolvers<void>();
+            session.lockChain = gate.promise;
+            t.mock.method(store, "loadSync", (id: string) => {
+                if (id !== session.id) return null;
+                loaded.resolve();
+                return session;
+            });
+            const post = (id: string) => fetch(`http://127.0.0.1:${proxyPort}/v1internal:streamGenerateContent?alt=sse`, {
+                method: "POST",
+                signal: AbortSignal.timeout(10_000),
+                headers: { "content-type": "application/json", "x-acp-session": id },
+                body: JSON.stringify({
+                    project: "p",
+                    model: "gemini-4-neon-xhigh",
+                    request: { sessionId: id, contents: [{ role: "user", parts: [{ text: id }] }] },
+                }),
+            });
+            const first = post(session.id).then(async response => {
+                await response.text();
+                return response.status;
+            });
+            try {
+                await Promise.race([loaded.promise, first.then(() => assert.fail("first request skipped session load"))]);
+                const second = await post("pool-second");
+                assert.equal(second.status, 502);
+                assert.match(await second.text(), /session pool exhausted/);
+                assert.equal(peekSession(session.id), session);
+                assert.equal(peekSession("pool-second"), undefined);
+                assert.equal(totalInFlight(), 1);
+
+                gate.resolve();
+                assert.equal(await first, 200);
+                assert.equal(totalInFlight(), 0);
+                const retried = await post("pool-second");
+                await retried.text();
+                assert.equal(retried.status, 200);
+            } finally {
+                gate.resolve();
+                await first.catch(() => {});
+                _resetSessionsForTest(capacity);
+            }
+        });
         // 1. sideLane holds session.inFlight > 0 while forwarding, then releases to 0
         const sideSid = "r6-4b-side-inflight";
-        const sideReqPromise = fetch(`http://127.0.0.1:${proxyPort}/v1internal:generateContent`, {
+        const postSide = (text: string) => fetch(`http://127.0.0.1:${proxyPort}/v1internal:generateContent`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": sideSid },
             body: JSON.stringify({
@@ -863,13 +914,20 @@ test("R6-4b: sideLane holds inFlight across forward and concurrent first turns s
                 request: {
                     sessionId: sideSid,
                     generationConfig: { maxOutputTokens: 100 },
-                    contents: [{ role: "user", parts: [{ text: "side-hold-check" }] }],
+                    contents: [{ role: "user", parts: [{ text }] }],
                 },
             }),
         });
+        const sideReqPromise = postSide("side-hold-check");
         await sideEnteredPromise;
         assert.equal(sideEntered, true);
-        assert.equal(getSession(sideSid).inFlight, 1, "sideLane must hold inFlight=1 during upstream call");
+        const sideSession = getSession(sideSid);
+        assert.equal(sideSession.inFlight, 1, "sideLane must hold inFlight=1 during upstream call");
+        sideSession.stats.overflowArmTokens = 1;
+        const blocked = await postSide("over the armed window");
+        assert.equal(blocked.status, 413);
+        assert.match(await blocked.text(), /side_request_payload_too_large/);
+        assert.equal(sideSession.inFlight, 1, "side guard must release only its own request");
         releaseSide();
         const sideResp = await sideReqPromise;
         assert.equal(sideResp.status, 200);
@@ -963,7 +1021,9 @@ test("R6-4b: sideLane holds inFlight across forward and concurrent first turns s
         assert.equal(childSess.transient?.firstTurnInitDone, true, "firstTurnInitDone must latch after serialized first-turn init");
         assert.equal(childSess.metadata.derivedFromSessionId, parentSid, "child inherits parent lineage once");
         assert.equal(childSess.state.blocks.length, 1, "concurrent first turns must not duplicate adopted parent blocks");
+        assert.equal(childSess.inFlight, 0);
     } finally {
+        releaseSide();
         await new Promise<void>((resolve) => proxy.close(() => resolve()));
         await new Promise<void>((resolve) => upstream.close(() => resolve()));
         _resetSessionsForTest();

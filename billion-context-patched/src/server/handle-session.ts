@@ -5,7 +5,7 @@ import { conversationSignalGoogle, type GoogleRequestBody } from "acp-kernel/wir
 import { resolveCompress, type CompressSettings } from "../compress-settings.js";
 import { clientFamilyOf, recordClientUa } from "../client-ua-registry.js";
 import { maskUrlsInText } from "../log-mask.js";
-import { acquireInFlight, getSessionAsync, markDirty, peekSession, releaseInFlight, withSessionLock, type Session } from "../session.js";
+import { getSession, markDirty, peekSession, withSessionLock, type Session } from "../session.js";
 import { estimateRawBodyTokens } from "../preflight.js";
 import { imageTokensInParsedBody } from "../image-tokens.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -69,45 +69,24 @@ export interface BoundSession {
     headroomCap: number;
 }
 
-type SessionBindOutcome =
-    | { kind: "handled" }
-    | { kind: "main"; bound: BoundSession };
+type SessionBinding = Pick<BoundSession, "session" | "sessionId" | "anonAffinity" | "affinity"> & {
+    clientProvided: boolean;
+};
 
-export async function bindSessionAndHandleSideLane(
+function affinityMessageList(parsed: unknown): unknown[] {
+    const contents = (parsed as GoogleRequestBody).contents;
+    return Array.isArray(contents) ? contents : [];
+}
+
+export function bindRequestSession(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     inbound: InboundRequest,
     protocol: WireProtocol,
-    initial: InitialWindowConfig,
     env: RequestEnv,
-): Promise<SessionBindOutcome> {
-    const { opts, core, log, instanceId } = env;
-    const {
-        bodyBuffer,
-        parsed,
-        urlPath,
-        responsesCompact,
-        route,
-        upstreamOrigin,
-        providerDestUrl,
-        reqT0,
-        bodyDoneT0,
-        tunnelDnsMs,
-        inboundBytes,
-        countTokens,
-        v1Meta,
-        v1ConvId,
-        inboundMsgs,
-        requestModel,
-        throttleModel,
-    } = inbound;
-    const {
-        reqConfig,
-        nativeFromFallback,
-        wsSourceForLog,
-        resolvedCcrCfg,
-        reqModelId,
-    } = initial;
+): SessionBinding | undefined {
+    const { opts, log } = env;
+    const { parsed, upstreamOrigin, v1ConvId } = inbound;
 
     const sessionHeader = headerValue(req, opts.sessionHeader);
     const clientConv = clientConversationHeader(req.headers);
@@ -120,21 +99,14 @@ export async function bindSessionAndHandleSideLane(
     };
     const conversation = googleIdentity.value;
     const clientProvided = googleIdentity.clientProvided;
-    let affinityMessagesCache: unknown[] | null = null;
-    const affinityMessageList = (): unknown[] => {
-        if (affinityMessagesCache !== null) return affinityMessagesCache;
-        const raw = (parsed as GoogleRequestBody).contents ?? [];
-        affinityMessagesCache = Array.isArray(raw) ? raw : [];
-        return affinityMessagesCache;
-    };
     let anonAffinity: AnonymousAffinity | null = null;
     if (!clientProvided) {
-        anonAffinity = prefixAffinity.resolve(affinityMessageList());
+        anonAffinity = prefixAffinity.resolve(affinityMessageList(parsed));
         if (!anonAffinity) {
             log("warn", `400: no stable conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing to create a content-fingerprint session (#286)`);
             res.writeHead(400, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: { type: "invalid_request_error", message: NO_IDENTITY_MESSAGE } }));
-            return { kind: "handled" };
+            return;
         }
         if (anonAffinity.via === "simhash" && anonAffinity.adoption) {
             log("info", `[prefix-affinity] simhash adoption: anonymous ${protocol} request → session ${anonAffinity.sessionId} (chain rewritten client-side; ${Math.round(anonAffinity.adoption.coverage * 100)}% of ${anonAffinity.matchedDepth} positions similar, mean Hamming ${anonAffinity.adoption.meanHamming.toFixed(1)} — re-attaching, compression state preserved #2265)`);
@@ -180,7 +152,40 @@ export async function bindSessionAndHandleSideLane(
     const clientLabel = bodyIdentity.clientProvided
         ? bodyIdentity.value
         : clientConversationHeader(req.headers);
-    const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+    const session = getSession(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+    return { session, sessionId, anonAffinity, affinity, clientProvided };
+}
+
+export async function prepareSessionAndHandleSideLane(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    inbound: InboundRequest,
+    protocol: WireProtocol,
+    initial: InitialWindowConfig,
+    env: RequestEnv,
+    binding: SessionBinding,
+): Promise<BoundSession | undefined> {
+    const { opts, core, log, instanceId } = env;
+    const {
+        bodyBuffer,
+        parsed,
+        urlPath,
+        responsesCompact,
+        route,
+        upstreamOrigin,
+        providerDestUrl,
+        reqT0,
+        bodyDoneT0,
+        tunnelDnsMs,
+        inboundBytes,
+        countTokens,
+        v1Meta,
+        inboundMsgs,
+        requestModel,
+        throttleModel,
+    } = inbound;
+    const { reqConfig, nativeFromFallback, wsSourceForLog, resolvedCcrCfg, reqModelId } = initial;
+    const { session, sessionId, anonAffinity, affinity, clientProvided } = binding;
     memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
     if (reqModelId !== undefined && wsSourceForLog === "default" && nativeFromFallback
         && noteUnresolvedModelSession(reqModelId, session.id)) {
@@ -210,7 +215,7 @@ export async function bindSessionAndHandleSideLane(
         // /compact echo) intentionally does NOT update the chain: that
         // resume degrades to today's fresh-start behavior rather than
         // risking a side-request clobber.
-        const fp = prefixAffinity.chainFingerprint(affinityMessageList());
+        const fp = prefixAffinity.chainFingerprint(affinityMessageList(parsed));
         if (fp) {
             const tracked = prefixAffinity.peekChain(sessionId);
             // #2791: a pre-upgrade (raw-hash) entry is always
@@ -259,7 +264,7 @@ export async function bindSessionAndHandleSideLane(
                 let resume: { sessionId: string; sharedDepth: number; via: string } | null = null;
                 const derivedParent: string | undefined = undefined;
                 if (!resume) {
-                    const affinityList = affinityMessageList();
+                    const affinityList = affinityMessageList(parsed);
                     const matched = derivedParent !== undefined
                         ? prefixAffinity.findResumeParentWithin(derivedParent, affinityList, sessionId)
                         : prefixAffinity.findResumeParent(affinityList, sessionId);
@@ -505,7 +510,7 @@ export async function bindSessionAndHandleSideLane(
                 }));
             }
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, undefined, bodyDoneT0, { dnsMs: tunnelDnsMs });
-            return { kind: "handled" };
+            return;
         }
         const sideReason = sideLane.reason;
         log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
@@ -522,13 +527,8 @@ export async function bindSessionAndHandleSideLane(
             sidePassthrough: true,
         };
         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0, { dnsMs: tunnelDnsMs });
-        acquireInFlight(session);
-        try {
-            await forward({ req, res, opts, body: sideBody, prepared: sidePrepared, core, config: reqConfig, log, route, instanceId, affinity });
-        } finally {
-            releaseInFlight(session);
-        }
-        return { kind: "handled" };
+        await forward({ req, res, opts, body: sideBody, prepared: sidePrepared, core, config: reqConfig, log, route, instanceId, affinity });
+        return;
     }
     // #2170 measure 4 (runtime canary): every legitimately side-shaped
     // LANE-ELIGIBLE request returned inside the lane above. count_tokens,
@@ -546,17 +546,14 @@ export async function bindSessionAndHandleSideLane(
     }
 
     return {
-        kind: "main",
-        bound: {
-            session,
-            sessionId,
-            anonAffinity,
-            affinity,
-            pendingRawInputTokens,
-            pendingCcrCfg,
-            pendingImageRescale,
-            resolvedHeadroomCompress,
-            headroomCap,
-        },
+        session,
+        sessionId,
+        anonAffinity,
+        affinity,
+        pendingRawInputTokens,
+        pendingCcrCfg,
+        pendingImageRescale,
+        resolvedHeadroomCompress,
+        headroomCap,
     };
 }
