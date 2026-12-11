@@ -14,9 +14,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-const root = process.cwd();
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // Keep in sync with tsup.config.ts and kernel/tsup.config.ts `entry`.
 const ENTRY_FILES = new Set([
@@ -27,6 +28,20 @@ const ENTRY_FILES = new Set([
     "kernel/src/persist/index.ts",
 ]);
 
+function resolveLocalTsTarget(fromFile, spec) {
+    const clean = spec.split(/[?#]/)[0];
+    const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), clean));
+    const candidates = base.endsWith(".ts")
+        ? [base]
+        : base.endsWith(".js")
+            ? [`${base.slice(0, -3)}.ts`]
+            : [`${base}.ts`, `${base}/index.ts`];
+    for (const c of candidates) {
+        if (existsSync(path.join(root, c))) return c;
+    }
+    return null;
+}
+
 function expandWildcardReexports(entries) {
     const surface = new Set(entries);
     const queue = [...entries];
@@ -36,17 +51,16 @@ function expandWildcardReexports(entries) {
         if (!existsSync(abs)) continue;
         const sf = ts.createSourceFile(cur, readFileSync(abs, "utf8"), ts.ScriptTarget.Latest);
         ts.forEachChild(sf, (node) => {
+            const isWildcard = !node.exportClause || ts.isNamespaceExport(node.exportClause);
             if (
                 ts.isExportDeclaration(node) &&
-                !node.exportClause &&
+                isWildcard &&
                 node.moduleSpecifier &&
                 ts.isStringLiteralLike(node.moduleSpecifier) &&
                 node.moduleSpecifier.text.startsWith(".")
             ) {
-                const resolved = path.posix
-                    .normalize(path.posix.join(path.posix.dirname(cur), node.moduleSpecifier.text))
-                    .replace(/\.js$/, ".ts");
-                if (!surface.has(resolved) && existsSync(path.join(root, resolved))) {
+                const resolved = resolveLocalTsTarget(cur, node.moduleSpecifier.text);
+                if (resolved && !surface.has(resolved)) {
                     surface.add(resolved);
                     queue.push(resolved);
                 }

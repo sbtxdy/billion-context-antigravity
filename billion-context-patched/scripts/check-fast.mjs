@@ -25,10 +25,16 @@ const STATIC_GATES = [
     { name: "check:file-size", script: "scripts/check-file-size.mjs", repro: "npm run check:file-size" },
 ];
 
-const FAILURE_ANCHOR_RE = /(?:error TS\d+:|^\s*FAIL\b|AssertionError|^\s*not ok \d+|^\s*✗|\b(?:TypeError|SyntaxError|ReferenceError|RangeError|Error):)/;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+const STRONG_FAILURE_ANCHOR_RE = /(?:error TS\d+:|^\s*FAIL\b|AssertionError|^\s*not ok \d+|^\s*[✗✖]\s)/;
+const FALLBACK_FAILURE_ANCHOR_RE = /\b(?:TypeError|SyntaxError|ReferenceError|RangeError|Error):/;
+
+function stripAnsi(text) {
+    return String(text ?? "").replace(ANSI_ESCAPE_RE, "");
+}
 
 export function parseNodeTestSummary(output) {
-    const text = String(output ?? "");
+    const text = stripAnsi(output);
     const grabLast = (label) => {
         const re = new RegExp(`^(?:#|ℹ)\\s+${label}\\s+(\\d+)\\s*$`, "gm");
         let last = null;
@@ -45,12 +51,15 @@ export function parseNodeTestSummary(output) {
 }
 
 export function formatFailureDigest(output, verbose = false, maxLines = 25) {
-    const raw = String(output ?? "").replace(/\r\n/g, "\n").trimEnd();
+    const raw = stripAnsi(output).replace(/\r\n/g, "\n").trimEnd();
     if (!raw) return "";
     const lines = raw.split("\n");
     if (verbose || lines.length <= maxLines) return `${raw}\n`;
 
-    const anchorIdx = lines.findIndex((line) => FAILURE_ANCHOR_RE.test(line));
+    let anchorIdx = lines.findIndex((line) => STRONG_FAILURE_ANCHOR_RE.test(line));
+    if (anchorIdx < 0) {
+        anchorIdx = lines.findIndex((line) => FALLBACK_FAILURE_ANCHOR_RE.test(line));
+    }
     let start;
     if (anchorIdx >= 0) {
         start = Math.max(0, anchorIdx - 2);
@@ -83,6 +92,7 @@ function execAsync(command, args) {
     return new Promise((resolve) => {
         const child = spawn(command, args, {
             cwd: patchedRoot,
+            env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
             shell: false,
             windowsHide: true,
             stdio: ["ignore", "pipe", "pipe"],

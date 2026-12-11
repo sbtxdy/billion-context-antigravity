@@ -16,6 +16,7 @@ const sourceConfigPath = path.join(repoRoot, "bili-antigravity.json");
 
 const FRESHNESS_INPUT_DIRS = ["src", "kernel/src"];
 const FRESHNESS_INPUT_FILES = [
+    "tsconfig.json",
     "tsup.config.ts",
     "package.json",
     "kernel/tsup.config.ts",

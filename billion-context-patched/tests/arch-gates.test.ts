@@ -361,15 +361,25 @@ test("check-fast wires redline suites and parses TAP/spec node:test summaries (a
         parseNodeTestSummary("ℹ tests 4\nℹ pass 3\nℹ fail 1\n"),
         { tests: 4, pass: 3, fail: 1, skipped: 0 },
     );
+    assert.deepEqual(
+        parseNodeTestSummary("\u001b[34mℹ tests 5\u001b[39m\n\u001b[32mℹ pass 5\u001b[39m\n\u001b[31mℹ fail 0\u001b[39m\n"),
+        { tests: 5, pass: 5, fail: 0, skipped: 0 },
+    );
     assert.equal(parseNodeTestSummary("no test summary here"), null);
 
     const noisyLog = [
-        ...Array.from({ length: 15 }, (_, i) => `info line ${i}`),
+        ...Array.from({ length: 15 }, (_, i) => `info line ${i}: harmless Error: logged during pass`),
         "src/foo.ts(10,3): error TS2353: unknown field",
         ...Array.from({ length: 20 }, (_, i) => `after line ${i}`),
     ].join("\n");
     const compact = formatFailureDigest(noisyLog, false, 8);
-    assert.ok(compact.includes("error TS2353: unknown field"), "compact digest must keep first error anchor");
+    assert.ok(compact.includes("error TS2353: unknown field"), "compact digest must keep first strong error anchor");
+    const nodeFailLog = [
+        ...Array.from({ length: 15 }, (_, i) => `log line ${i}: Error: expected error-path test`),
+        "✖ failing suite case (9ms)",
+        ...Array.from({ length: 15 }, (_, i) => `tail ${i}`),
+    ].join("\n");
+    assert.ok(formatFailureDigest(nodeFailLog, false, 8).includes("✖ failing suite case"), "compact digest must prioritize Node 22 ✖ anchor");
     assert.ok(compact.includes("re-run with --verbose"), "compact digest must point to verbose flag");
     assert.ok(compact.split("\n").length <= 12);
     const full = formatFailureDigest(noisyLog, true, 8);
@@ -381,14 +391,18 @@ test("checkCycles blocks src deep imports into kernel/src and kernel external/ho
     const tmp = makeTempPatchedDir("bili-boundaries-");
     try {
         writeSource(tmp, "src/bad-deep.ts", 'import { x } from "../kernel/src/state.js";\nexport const y = x;\n');
-        writeSource(tmp, "kernel/src/state.ts", "export const x = 1;\n");
+        writeSource(tmp, "src/bad-type-deep.ts", 'export type S = import("../kernel/src/state.js").State;\nexport interface Box { s: import("../kernel/src/state.js").State }\n');
+        writeSource(tmp, "kernel/src/state.ts", "export interface State { x: number }\nexport const x = 1;\n");
         writeSource(tmp, "kernel/src/bad-ext.ts", 'import type { CoreMessage } from "acp-kernel";\nexport type M = CoreMessage;\n');
+        writeSource(tmp, "kernel/src/bad-type-ext.ts", 'export type Cfg = import("acp-kernel").Config;\n');
         writeSource(tmp, "kernel/src/bad-host.ts", 'import { y } from "../../src/bad-deep.js";\nexport const z = y;\n');
 
         const res = checkCycles(tmp, []);
         assert.equal(res.ok, false);
         assert.ok(res.violations.some((v) => v.kind === "src-deep-kernel-import" && v.files.includes("src/bad-deep.ts")));
+        assert.ok(res.violations.some((v) => v.kind === "src-deep-kernel-import" && v.files.includes("src/bad-type-deep.ts")));
         assert.ok(res.violations.some((v) => v.kind === "kernel-host-escape" && v.files.includes("kernel/src/bad-ext.ts")));
+        assert.ok(res.violations.some((v) => v.kind === "kernel-host-escape" && v.files.includes("kernel/src/bad-type-ext.ts")));
         assert.ok(res.violations.some((v) => v.kind === "kernel-host-escape" && v.files.includes("kernel/src/bad-host.ts")));
     } finally {
         rmSync(tmp, { recursive: true, force: true });

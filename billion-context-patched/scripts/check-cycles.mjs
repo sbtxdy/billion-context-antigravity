@@ -72,31 +72,35 @@ function extractAllImportSpecs(file, src) {
     const runtimeRelative = new Set();
     const allSpecs = new Set();
 
-    function visit(node) {
+    function visit(node, inTypeOnly = false) {
         if (ts.isImportTypeNode(node)) {
             if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
                 allSpecs.add(node.argument.literal.text);
             }
+            ts.forEachChild(node, (child) => visit(child, true));
             return;
         }
-        if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)
-            || (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.DeclareKeyword))) return;
+        const childTypeOnly =
+            inTypeOnly ||
+            ts.isInterfaceDeclaration(node) ||
+            ts.isTypeAliasDeclaration(node) ||
+            (ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)));
 
         let specifier;
         let isRuntime = false;
         if (ts.isImportDeclaration(node)) {
             specifier = node.moduleSpecifier;
             const clause = node.importClause;
-            isRuntime = !clause?.isTypeOnly && Boolean(clause?.name || !allTypeSpecifiers(clause?.namedBindings));
+            isRuntime = !childTypeOnly && !clause?.isTypeOnly && Boolean(clause?.name || !allTypeSpecifiers(clause?.namedBindings));
         } else if (ts.isExportDeclaration(node)) {
             specifier = node.moduleSpecifier;
-            isRuntime = !node.isTypeOnly && !allTypeSpecifiers(node.exportClause);
+            isRuntime = !childTypeOnly && !node.isTypeOnly && !allTypeSpecifiers(node.exportClause);
         } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
             specifier = node.moduleReference.expression;
-            isRuntime = !node.isTypeOnly;
+            isRuntime = !childTypeOnly && !node.isTypeOnly;
         } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
             specifier = node.arguments[0];
-            isRuntime = true;
+            isRuntime = !childTypeOnly;
         }
         if (specifier && ts.isStringLiteralLike(specifier)) {
             allSpecs.add(specifier.text);
@@ -104,7 +108,7 @@ function extractAllImportSpecs(file, src) {
                 runtimeRelative.add(specifier.text);
             }
         }
-        ts.forEachChild(node, visit);
+        ts.forEachChild(node, (child) => visit(child, childTypeOnly));
     }
 
     visit(source);
@@ -136,7 +140,7 @@ function checkPackageBoundaries(file, allSpecs) {
         } else if (file.startsWith("kernel/src/")) {
             if (cleanSpec.startsWith(".")) {
                 const target = path.posix.normalize(path.posix.join(fromDir, cleanSpec));
-                if (!target.startsWith("kernel/src/")) {
+                if (target !== "kernel/src" && !target.startsWith("kernel/src/")) {
                     violations.push({
                         kind: "kernel-host-escape",
                         files: [file],

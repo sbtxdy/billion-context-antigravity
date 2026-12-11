@@ -129,7 +129,13 @@ export function checkTestImportGraph(rootDir, entryFiles = ENTRY_FILES, whitelis
                 noted.push(`${testFile} → ${target} (whitelisted)`);
                 continue;
             }
-            if (new RegExp(`retired-module pin:[^\\n]*${base.replace(/[-[\]{}()*+?.^$|]/g, "\\$&")}`).test(text)) {
+            const escapeRe = (s) => s.replace(/[-[\]{}()*+?.^$|]/g, "\\$&");
+            const relNoExt = target.replace(/^src\//, "").replace(/\.ts$/, "");
+            const pinTokens = base === "index" ? [relNoExt, target] : [base, relNoExt, target];
+            const pinRe = new RegExp(
+                `retired-module pin:[^\\n]*(?<![A-Za-z0-9_.-])(?:${pinTokens.map(escapeRe).join("|")})(?![A-Za-z0-9_.-])`,
+            );
+            if (pinRe.test(text)) {
                 noted.push(`${testFile} → ${target} (retired-module pin labeled)`);
                 pinnedRetired.add(target);
                 continue;
