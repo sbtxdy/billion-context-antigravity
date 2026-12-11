@@ -2,7 +2,7 @@ import type { CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kerne
 import type { BiliMessage } from "acp-kernel/wire";
 import type { NudgeRecoveryHandle } from "../cache-ledger.js";
 import type { SysPromptRollback } from "../fold-reconcile.js";
-import type { PendingMediaTailLatch } from "../nudge-latch.js";
+import type { PendingMediaTailLatch, PendingNudgeLatch } from "../nudge-latch.js";
 import type { NudgeStamps, PendingRetrieval, Session } from "../session.js";
 import type { WireProtocol } from "../util.js";
 
@@ -105,7 +105,7 @@ export type Prepared = {
     /** Newly injected Google nudge for THIS turn, committed to
      *  session.metadata.latchedNudges only when upstream completes cleanly
      *  without a fold covering the turn. */
-    pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number };
+    pendingNudgeLatch?: PendingNudgeLatch;
     /** Plain-text deferred retrieval / drop-note tails injected on THIS Google
      *  turn, committed to session.metadata.latchedTails on clean completion
      *  when their anchorId survives (preserves prefix KV cache & model recall). */

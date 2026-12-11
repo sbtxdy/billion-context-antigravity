@@ -25,6 +25,13 @@ import {
     sanitizeBlockSummary,
 } from "../src/compress-audit.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
+import {
+    commitLatchedNudge,
+    MAX_LATCHED_NUDGES,
+    pruneLatchedNudgesAtOrAfter,
+    readLatchedNudges,
+    replayLatchedNudgesToMessages,
+} from "../src/nudge-latch.js";
 import { redactSecretsInText } from "../src/secret-redact.js";
 import { pct, type ScenarioResult } from "./metrics.js";
 
@@ -801,9 +808,206 @@ function runCompressAuditAdversarial(): ScenarioResult {
     };
 }
 
+/**
+ * Scenario 5: Multi-turn Long-Session Cache Amortization & Latch Replay Invariant
+ * Simulates a 40-turn heavy tool loop with saturated 8/8 latchedNudges, emergency
+ * reserve latching, sawtooth deep-snip vs legacy shallow 0.74 baseline, and
+ * suffix-offset-aware tail CADOC deduplication.
+ */
+function runLongSessionCacheAmortization(): ScenarioResult {
+    const t0 = performance.now();
+    const failures: string[] = [];
+    const MODEL_LIMIT = 512_000;
+    const TURNS = 75;
+    const CHARS_PER_TOOL = 64_000;
+    const bpCfg: Partial<BatchPruneConfig> = {
+        enabled: true,
+        dedupReads: true,
+        dedupCommands: true,
+        purgeErrorInputs: true,
+        shedOldMedia: true,
+        snipEnabled: true,
+        snipTriggerRatio: 0.88,
+        snipTargetRatio: 0.74,
+        snipKeepRecentMessages: 14,
+        snipMinToolTokens: 250,
+        minCooldownTurns: 8,
+        minSavingsTokens: 8_000,
+        horizonTurns: 6,
+        idleColdMinutes: 0,
+    };
+
+    const runLoop = (legacyConstantTarget: boolean) => {
+        let ledger = createBatchPruneLedger();
+        let store = createContentStore();
+        const meta: Record<string, unknown> = {};
+        const messages: BiliMessage[] = [{ id: "u_0", role: "user", contentType: "text", text: "Long audit session" }];
+        const refByRawId: Record<string, string> = { u_0: "m00001" };
+        const origHashes = new Map<string, string>();
+        let refSeq = 2;
+        let snipCount = 0;
+        let prefixChecks = 0;
+        let prefixMatches = 0;
+        let prevWire: string[] = [];
+        let lastSavedTokens = 0;
+        let emergencyLatched = false;
+
+        for (let t = 0; t < TURNS; t++) {
+            const callId = `c_ls_${t}`;
+            const tcId = `tc_ls_${t}`;
+            const trId = `tr_ls_${t}`;
+            const payload = `// step ${t}\n` + `long_session_chunk_${t}_payload `.repeat(Math.floor(CHARS_PER_TOOL / 30));
+            const ref = `m${String(refSeq++).padStart(5, "0")}`;
+            refByRawId[tcId] = `m${String(refSeq++).padStart(5, "0")}`;
+            refByRawId[trId] = ref;
+            origHashes.set(ref, sha256(payload));
+
+            messages.push(
+                {
+                    id: tcId,
+                    role: "assistant",
+                    contentType: "tool-call",
+                    toolCallId: callId,
+                    toolName: "run_command",
+                    text: JSON.stringify({ cmd: `step_${t}` }),
+                    rawGoogleParts: [{ functionCall: { id: callId, name: "run_command", args: { cmd: `step_${t}` } } }],
+                },
+                makeGoogleToolMsg(trId, "run_command", payload),
+            );
+
+            if (t >= 1 && t <= MAX_LATCHED_NUDGES) {
+                commitLatchedNudge(meta, { anchorId: trId, text: `routine-nudge-${t - 1}` }, 1000 + t);
+            }
+            if (!legacyConstantTarget && t === MAX_LATCHED_NUDGES + 1 && !emergencyLatched) {
+                // Inject true-emergency nudge while latchedNudges is full at 8/8 -> must latch into reserve
+                emergencyLatched = commitLatchedNudge(meta, { anchorId: trId, text: "emergency-nudge-at-cap", emergency: true }, 2000);
+            }
+
+            const passLedger = legacyConstantTarget
+                ? { ...ledger, lastSnipTurn: undefined, recentSnipStreak: undefined }
+                : ledger;
+            const res = applyBatchPrunePass(messages, {
+                config: bpCfg,
+                ledger: passLedger,
+                foldJustCommitted: false,
+                contentStore: store,
+                refByRawId,
+                modelContextLimit: MODEL_LIMIT,
+                priceProfile: { w: 1, r: 0.05, q: 5 },
+                nowMs: 1_700_000_000_000 + t * 15_000,
+            });
+            ledger = res.ledger;
+            if (res.contentStore) store = res.contentStore;
+            if (!legacyConstantTarget && res.committedNow > 0 && res.firstMutatedIndex !== undefined) {
+                pruneLatchedNudgesAtOrAfter(meta, res.messages, res.firstMutatedIndex);
+            }
+            if (res.snipCommittedCount > 0) snipCount++;
+
+            const replayed = replayLatchedNudgesToMessages(res.messages, readLatchedNudges(meta));
+            const wire = coreToGoogle(replayed.messages as BiliMessage[]).map((c) => JSON.stringify(c));
+            if (prevWire.length > 0 && res.committedNow === 0) {
+                prefixChecks++;
+                const samePrefix = prevWire.every((entry, idx) => wire[idx] === entry);
+                if (samePrefix) prefixMatches++;
+            }
+            prevWire = wire;
+            lastSavedTokens = res.replayedSavingsTokens + res.committedSavingsTokens;
+        }
+
+        let losslessExactMatches = 0;
+        const archivedItemsTotal = Object.keys(store.byRef).length;
+        for (const ref of Object.keys(store.byRef)) {
+            const rec = retrieveByRef(store, ref);
+            if (rec.ok && sha256(rec.text) === origHashes.get(ref)) losslessExactMatches++;
+        }
+
+        const rawTokens = totalTokens(messages);
+        const finalTokens = Math.max(0, rawTokens - lastSavedTokens);
+        return {
+            snipCount,
+            prefixChecks,
+            prefixMatches,
+            rawTokens,
+            finalTokens,
+            batchPruneSavedTokens: lastSavedTokens,
+            archivedItemsTotal,
+            losslessExactMatches,
+            emergencyLatched,
+            remainingLatches: readLatchedNudges(meta).length,
+        };
+    };
+
+    const legacy = runLoop(true);
+    const current = runLoop(false);
+
+    if (!current.emergencyLatched) failures.push("Emergency nudge at 8/8 latch cap failed to latch into reserve");
+    if (current.prefixMatches !== current.prefixChecks) {
+        failures.push(`Non-prune prefix stability broke (${current.prefixMatches}/${current.prefixChecks})`);
+    }
+    if (current.snipCount > Math.floor(legacy.snipCount * 0.6)) {
+        failures.push(`Sawtooth deepening failed to cut snips vs legacy (legacy=${legacy.snipCount}, current=${current.snipCount})`);
+    }
+    if (current.remainingLatches >= MAX_LATCHED_NUDGES) {
+        failures.push(`Latch recycling failed to clear 8/8 deadlock (remaining=${current.remainingLatches})`);
+    }
+    if (current.losslessExactMatches !== current.archivedItemsTotal) {
+        failures.push(`Lossless parity mismatch (${current.losslessExactMatches}/${current.archivedItemsTotal})`);
+    }
+
+    return {
+        id: "long-session-cache-amortization",
+        title: "Long-Session Cache Amortization (Sawtooth Deep-Snip + Emergency Latch Reserve)",
+        durationMs: performance.now() - t0,
+        passed: failures.length === 0,
+        failures,
+        efficiency: {
+            rawTokens: current.rawTokens,
+            finalTokens: current.finalTokens,
+            tokenReductionPct: pct(current.rawTokens - current.finalTokens, current.rawTokens),
+            stages: {
+                ingestCleanSavedTokens: 0,
+                ccrSavedTokens: 0,
+                batchPruneSavedTokens: current.batchPruneSavedTokens,
+                foldSavedTokens: 0,
+            },
+        },
+        cacheStability: {
+            prefixByteChecks: current.prefixChecks,
+            prefixByteMatches: current.prefixMatches,
+            prefixStabilityPct: pct(current.prefixMatches, current.prefixChecks),
+        },
+        fidelity: {
+            errorOutputsTotal: 0,
+            errorOutputsPreserved: 0,
+            errorPreservationPct: 100,
+            previewFactsTotal: 0,
+            previewFactsRetained: 0,
+            previewFactRetentionPct: 100,
+            secretsInjected: 0,
+            secretsRedacted: 0,
+            secretFalsePositives: 0,
+            relativeDatesTotal: 0,
+            relativeDatesGrounded: 0,
+            auditBadCasesTotal: 0,
+            auditBadCasesDetected: 0,
+            auditGoodCasesTotal: 0,
+            auditGoodCasesFalsePositive: 0,
+        },
+        recovery: {
+            archivedItemsTotal: current.archivedItemsTotal,
+            losslessExactMatches: current.losslessExactMatches,
+            losslessRecoveryPct: pct(current.losslessExactMatches, current.archivedItemsTotal),
+            fullRetrieveTokens: 0,
+            slicedRetrieveTokens: 0,
+            sliceSavingsPct: 0,
+        },
+    };
+}
+
 export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResult }> = [
     { id: "debug-crash-loop", run: runDebugCrashLoop },
     { id: "refactor-multi-file", run: runRefactorMultiFile },
     { id: "security-and-time-hygiene", run: runSecurityAndTimeHygiene },
     { id: "compress-audit-adversarial", run: runCompressAuditAdversarial },
+    { id: "long-session-cache-amortization", run: runLongSessionCacheAmortization },
 ];

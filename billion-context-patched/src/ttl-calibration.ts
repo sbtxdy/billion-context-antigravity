@@ -371,17 +371,34 @@ export function getConfirmedColdThresholdMs(
 
     if (warmGaps.length < 3 || coldGaps.length < 2) return null;
 
-    const warmMaxMs = warmGaps[warmGaps.length - 1]!;
-
-    const coldAboveWarm = coldGaps.filter((g) => g > warmMaxMs);
+    let warmBoundMs = warmGaps[warmGaps.length - 1]!;
+    let coldAboveWarm = coldGaps.filter((g) => g > warmBoundMs);
+    if (coldAboveWarm.length < 2 || coldAboveWarm.length < Math.ceil(coldGaps.length * 0.5)) {
+        // Resist a single isolated warm outlier (e.g. sleep/wake clock skew >= 2.5x the
+        // second-longest warm gap) blinding an otherwise mature, clean bucket for 7 days,
+        // without downgrading corroborated multi-sample long-TTL tails or noisy relays.
+        if (warmGaps.length >= 8) {
+            const secondMaxMs = warmGaps[warmGaps.length - 2]!;
+            if (warmBoundMs >= secondMaxMs * 2.5) {
+                const coldAboveSecond = coldGaps.filter((g) => g > secondMaxMs);
+                if (
+                    coldAboveSecond.length >= 3 &&
+                    coldAboveSecond.length >= Math.ceil(coldGaps.length * 0.75)
+                ) {
+                    warmBoundMs = secondMaxMs;
+                    coldAboveWarm = coldAboveSecond;
+                }
+            }
+        }
+    }
     if (coldAboveWarm.length < 2 || coldAboveWarm.length < Math.ceil(coldGaps.length * 0.5)) {
         return null;
     }
 
     const medianIdx = Math.ceil((coldAboveWarm.length - 1) * 0.5);
     const rawColdAnchorMs = coldAboveWarm[medianIdx]!;
-    const cappedColdAnchorMs = Math.min(rawColdAnchorMs, Math.max(MAX_CALIBRATED_TTL_MS, warmMaxMs));
-    const anchorMs = Math.max(cappedColdAnchorMs, warmMaxMs, MIN_CALIBRATED_TTL_MS);
+    const cappedColdAnchorMs = Math.min(rawColdAnchorMs, Math.max(MAX_CALIBRATED_TTL_MS, warmBoundMs));
+    const anchorMs = Math.max(cappedColdAnchorMs, warmBoundMs, MIN_CALIBRATED_TTL_MS);
     const rawMult =
         typeof safetyMultiplier === "number" && Number.isFinite(safetyMultiplier)
             ? safetyMultiplier
@@ -391,7 +408,7 @@ export function getConfirmedColdThresholdMs(
     return {
         thresholdMs: Math.round(anchorMs * mult),
         coldAnchorMs: cappedColdAnchorMs,
-        warmBoundMs: warmMaxMs,
+        warmBoundMs,
         warmSamples: warmGaps.length,
         coldSamples: coldAboveWarm.length,
     };

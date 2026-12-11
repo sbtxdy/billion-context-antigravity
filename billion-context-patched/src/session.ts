@@ -173,7 +173,7 @@ export type Session = {
             attachedTailMessages?: CoreMessage[];
             sanctionedLatchedTexts?: string[];
             sanctionedLatchedMediaFingerprints?: string[];
-            pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number };
+            pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number; emergency?: boolean };
             pendingTailLatches?: { anchorId: string; text: string; batchOrder?: number }[];
             pendingMediaTailLatches?: import("./nudge-latch.js").PendingMediaTailLatch[];
         };

@@ -29,6 +29,8 @@ import { posix as posixPath } from "node:path";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
 import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
+import { computeSnipSawtoothPlan, decaySnipSawtoothStreak, evaluateBatchCommitGate, selectProfitablePruneSuffix, type BatchCommitGateReason } from "./batch-prune-policy.js";
+export { evaluateBatchCommitGate };
 
 export interface BatchPruneConfig {
     enabled: boolean;
@@ -95,12 +97,6 @@ const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
     snipYieldToCompress: false,
 });
 
-const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
-    w: 1,
-    r: 0.1,
-    q: 4,
-});
-
 type PruneStrategyKind =
     | "dedup-read"
     | "dedup-command"
@@ -135,6 +131,8 @@ interface BatchPruneLedger {
     /** Turn counter of the most recent emergency-snip commit (persisted so
      *  consecutive high-water turns cannot repeatedly nuke a hot cache). */
     lastSnipTurn?: number;
+    /** Consecutive hot-cache emergency-snip commits within the amortization window. */
+    recentSnipStreak?: number;
 }
 
 interface BatchPruneCandidate {
@@ -146,35 +144,6 @@ interface BatchPruneCandidate {
     entry: Omit<CommittedPruneEntry, "committedAtTurn">;
     /** Optional lossless archive spec committed to MessageContentStore only if applied. */
     storeSpec?: StoreSpec;
-}
-
-type BatchCommitGateReason =
-    | "disabled"
-    | "no-pending"
-    | "fold-piggyback"
-    | "idle-cold-cache"
-    | "emergency-snip"
-    | "awaiting-compress"
-    | "cooldown"
-    | "below-min-savings"
-    | "cadoc-unprofitable"
-    | "cadoc-profitable";
-
-interface BatchCommitGateInput {
-    foldJustCommitted: boolean;
-    idleColdCache?: boolean;
-    pendingSavingsTokens: number;
-    cachedPrefixTokens: number;
-    turnsSinceLastCommit: number;
-    config?: Partial<Pick<BatchPruneConfig, "minCooldownTurns" | "minSavingsTokens" | "horizonTurns">>;
-    priceProfile?: PriceProfile;
-}
-
-interface BatchCommitGateDecision {
-    allow: boolean;
-    reason: Exclude<BatchCommitGateReason, "disabled">;
-    expectedSavingsUnits: number;
-    rewriteCostUnits: number;
 }
 
 interface ImageTokenEstimateInfo {
@@ -303,6 +272,10 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     snipSoftExcludedCount: number;
     /** Newly committed entries from this pass (excludes replayed prior commits). */
     newlyCommitted: Array<{ messageId: string; savedTokens: number }>;
+    /** Earliest message index mutated on this pass (used to recycle stale latches behind the rewrite boundary). */
+    firstMutatedIndex?: number;
+    /** Sawtooth streak count when emergency-snip committed on this pass. */
+    snipSawtoothStreak?: number;
 }
 
 type PlainRecord = Record<string, unknown>;
@@ -586,6 +559,10 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         typeof raw.lastSnipTurn === "number" && Number.isFinite(raw.lastSnipTurn) && raw.lastSnipTurn >= 0
             ? Math.floor(raw.lastSnipTurn)
             : undefined;
+    const recentSnipStreak =
+        typeof raw.recentSnipStreak === "number" && Number.isFinite(raw.recentSnipStreak) && raw.recentSnipStreak > 0
+            ? Math.floor(raw.recentSnipStreak)
+            : undefined;
     return {
         turnCounter: finiteIntAtLeast(raw.turnCounter, 0, 0),
         lastCommitTurn,
@@ -594,6 +571,7 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
         committed,
         ...(lastPassAtMs !== undefined ? { lastPassAtMs } : {}),
         ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
+        ...(recentSnipStreak !== undefined ? { recentSnipStreak } : {}),
     };
 }
 
@@ -740,72 +718,6 @@ function computeMessageTurnAges(messages: readonly BiliMessage[]): number[] {
         }
     }
     return ages;
-}
-
-/**
- * CADOC economic breakeven & cooldown gate for batch history commits.
- * - Piggybacks immediately (`fold-piggyback`) when a compress fold just committed.
- * - Otherwise enforces cooldown, minimum token savings, and:
- *     `pendingSavingsTokens * r * horizonTurns > max(0, cachedPrefixTokens - pendingSavingsTokens) * w`.
- */
-export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommitGateDecision {
-    const pendingSavings = Math.max(0, Number.isFinite(input.pendingSavingsTokens) ? input.pendingSavingsTokens : 0);
-    const cachedPrefix = Math.max(0, Number.isFinite(input.cachedPrefixTokens) ? input.cachedPrefixTokens : 0);
-    const minCooldown = finiteIntAtLeast(
-        input.config?.minCooldownTurns,
-        0,
-        DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
-    );
-    const minSavings = finiteIntAtLeast(
-        input.config?.minSavingsTokens,
-        0,
-        DEFAULT_BATCH_PRUNE_CONFIG.minSavingsTokens,
-    );
-    const horizon = finiteIntAtLeast(
-        input.config?.horizonTurns,
-        1,
-        DEFAULT_BATCH_PRUNE_CONFIG.horizonTurns,
-    );
-
-    const w = finiteNonNegative(input.priceProfile?.w, DEFAULT_BATCH_PRUNE_PRICE_PROFILE.w);
-    const r = finiteNonNegative(input.priceProfile?.r, DEFAULT_BATCH_PRUNE_PRICE_PROFILE.r);
-
-    const expectedSavingsUnits = pendingSavings * r * horizon;
-    const rewriteCostUnits = Math.max(0, cachedPrefix - pendingSavings) * w;
-
-    if (pendingSavings <= 0) {
-        return { allow: false, reason: "no-pending", expectedSavingsUnits: 0, rewriteCostUnits };
-    }
-
-    if (input.foldJustCommitted) {
-        return { allow: true, reason: "fold-piggyback", expectedSavingsUnits, rewriteCostUnits };
-    }
-
-    if (input.idleColdCache === true) {
-        if (pendingSavings < minSavings) {
-            return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits: 0 };
-        }
-        return { allow: true, reason: "idle-cold-cache", expectedSavingsUnits, rewriteCostUnits: 0 };
-    }
-
-    const elapsed = Number.isFinite(input.turnsSinceLastCommit)
-        ? input.turnsSinceLastCommit
-        : input.turnsSinceLastCommit === Number.POSITIVE_INFINITY
-          ? Number.POSITIVE_INFINITY
-          : 0;
-    if (elapsed < minCooldown) {
-        return { allow: false, reason: "cooldown", expectedSavingsUnits, rewriteCostUnits };
-    }
-
-    if (pendingSavings < minSavings) {
-        return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits };
-    }
-
-    if (expectedSavingsUnits > rewriteCostUnits) {
-        return { allow: true, reason: "cadoc-profitable", expectedSavingsUnits, rewriteCostUnits };
-    }
-
-    return { allow: false, reason: "cadoc-unprofitable", expectedSavingsUnits, rewriteCostUnits };
 }
 
 interface ExtractedCall {
@@ -2944,40 +2856,65 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         estimateImageTokens,
         crossFoldRereads: opts.crossFoldRereads,
     });
-    const pendingSavingsTokens = candidates.reduce((sum, c) => sum + c.savedTokens, 0);
 
     const turnsSinceLastCommit =
         baseLedger.commits === 0 && baseLedger.lastCommitTurn < 0
             ? Number.POSITIVE_INFINITY
             : Math.max(0, nextTurn - baseLedger.lastCommitTurn);
 
+    const messageTokens = out.map((m) => {
+        let tok = countTokens(readMessageText(m));
+        for (const info of collectMediaInfos(m)) tok += estimateImageTokens(info);
+        return tok;
+    });
     const cachedPrefixTokens =
         typeof opts.cachedPrefixTokens === "number" && Number.isFinite(opts.cachedPrefixTokens)
             ? Math.max(0, opts.cachedPrefixTokens)
-            : estimatePrefixTokens(out, countTokens, estimateImageTokens);
+            : messageTokens.reduce((sum, n) => sum + n, 0);
 
-    // 3. Evaluate batch commit gate.
-    const gate = evaluateBatchCommitGate({
-        foldJustCommitted: opts.foldJustCommitted === true,
-        idleColdCache: isIdleColdCache,
-        pendingSavingsTokens,
+    // 3. Evaluate suffix-aware CADOC batch commit gate.
+    const freeRewriteBase = opts.foldJustCommitted === true || isIdleColdCache;
+    const gateSelection = selectProfitablePruneSuffix({
+        candidates,
+        messageTokens,
         cachedPrefixTokens,
-        turnsSinceLastCommit,
-        config: cfg,
-        priceProfile: opts.priceProfile,
+        freeRewrite: freeRewriteBase,
+        evaluateGate: (subSavings, affectedPrefixTokens) =>
+            evaluateBatchCommitGate({
+                foldJustCommitted: opts.foldJustCommitted === true,
+                idleColdCache: isIdleColdCache,
+                pendingSavingsTokens: subSavings,
+                cachedPrefixTokens,
+                affectedPrefixTokens,
+                turnsSinceLastCommit,
+                config: cfg,
+                priceProfile: opts.priceProfile,
+            }),
     });
+    const gate = gateSelection.gate;
 
     const nextCommitted: Record<string, CommittedPruneEntry> = { ...baseLedger.committed };
     let nextStore = opts.contentStore;
     let committedNow = 0;
     let committedSavingsTokens = 0;
     let gateReason: BatchCommitGateReason = gate.reason;
-    let pendingCount = candidates.length;
-    let remainingPendingSavings = pendingSavingsTokens;
+    let pendingCount = gateSelection.deferred.length;
+    let remainingPendingSavings = gateSelection.deferred.reduce((sum, c) => sum + c.savedTokens, 0);
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
     let snipSoftExcludedCount = 0;
     let lastSnipTurn = baseLedger.lastSnipTurn;
+    const turnsSinceLastSnipBase =
+        typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0
+            ? Math.max(0, nextTurn - baseLedger.lastSnipTurn)
+            : Number.POSITIVE_INFINITY;
+    let recentSnipStreak = decaySnipSawtoothStreak(
+        baseLedger.recentSnipStreak ?? 0,
+        turnsSinceLastSnipBase,
+        cfg.minCooldownTurns,
+        freeRewriteBase,
+    );
+    let firstMutatedIndex: number | undefined;
     const newlyCommitted: Array<{ messageId: string; savedTokens: number }> = [];
 
     const commitCandidate = (c: BatchPruneCandidate) => {
@@ -2994,15 +2931,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         out[c.messageIndex] = applyCommittedEntry(out[c.messageIndex]!, committedEntry);
         committedNow += 1;
         committedSavingsTokens += c.savedTokens;
+        firstMutatedIndex = firstMutatedIndex === undefined ? c.messageIndex : Math.min(firstMutatedIndex, c.messageIndex);
         newlyCommitted.push({ messageId: c.messageId, savedTokens: c.savedTokens });
     };
 
     if (gate.allow) {
-        for (const c of candidates) {
+        for (const c of gateSelection.selected) {
             commitCandidate(c);
         }
-        pendingCount = 0;
-        remainingPendingSavings = 0;
     }
 
     // 4. Lossless 0-LLM emergency snip when context exceeds snipTriggerRatio.
@@ -3026,7 +2962,16 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         }
         const effectiveTokens = Math.max(0, baselineTokens - committedSavingsTokens);
         const triggerTokens = modelContextLimit * cfg.snipTriggerRatio;
-        const targetTokens = modelContextLimit * Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
+        const baseTargetRatio = Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
+        const sawtoothPlan = computeSnipSawtoothPlan({
+            baseTargetRatio,
+            triggerRatio: cfg.snipTriggerRatio,
+            prevStreak: baseLedger.recentSnipStreak ?? 0,
+            turnsSinceLastSnip: turnsSinceLastSnipBase,
+            minCooldownTurns: cfg.minCooldownTurns,
+            freeRewrite: freeRewriteBase,
+        });
+        const targetTokens = modelContextLimit * sawtoothPlan.effectiveTargetRatio;
 
         if (effectiveTokens >= triggerTokens) {
             const plannedSnip: BatchPruneCandidate[] = [];
@@ -3035,8 +2980,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             let plannedTokens = effectiveTokens;
 
             // 4a. Deferred normal candidates (dedup/error-input/media)
-            if (!gate.allow && candidates.length > 0) {
-                for (const c of candidates) {
+            if (gateSelection.deferred.length > 0) {
+                for (const c of gateSelection.deferred) {
                     if (plannedIds.has(c.messageId)) continue;
                     plannedSnip.push(c);
                     plannedIds.add(c.messageId);
@@ -3195,11 +3140,12 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                             snipSoftExcludedCount += 1;
                         }
                     }
-                    if (!gate.allow && candidates.length > 0) {
+                    if (gateSelection.deferred.length > 0) {
                         pendingCount = 0;
                         remainingPendingSavings = 0;
                     }
                     lastSnipTurn = nextTurn;
+                    recentSnipStreak = sawtoothPlan.nextStreak;
                     gateReason = "emergency-snip";
                 } else if (committedNow === 0 && snipBlockReason !== null) {
                     gateReason = snipBlockReason;
@@ -3236,6 +3182,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             committed: nextCommitted,
             ...(nextPassAtMs !== undefined ? { lastPassAtMs: nextPassAtMs } : {}),
             ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
+            ...(recentSnipStreak > 0 ? { recentSnipStreak } : {}),
         },
         committedNow,
         committedSavingsTokens,
@@ -3258,5 +3205,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         snipSavingsTokens,
         snipSoftExcludedCount,
         newlyCommitted,
+        ...(firstMutatedIndex !== undefined ? { firstMutatedIndex } : {}),
+        ...(snipCommittedCount > 0 && recentSnipStreak > 0 ? { snipSawtoothStreak: recentSnipStreak } : {}),
     };
 }

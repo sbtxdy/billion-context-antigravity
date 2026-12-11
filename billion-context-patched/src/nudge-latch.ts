@@ -32,6 +32,10 @@ export interface PendingNudgeLatch {
     anchorId: string;
     text: string;
     batchOrder?: number;
+    /** True for true-emergency (>= emergencyThresholdPct) nudges that are
+     *  allowed to use the dedicated emergency reserve above `MAX_LATCHED_NUDGES`
+     *  so an already-delivered emergency nudge never disappears on the next turn. */
+    emergency?: boolean;
 }
 
 export interface PendingMediaTailLatch {
@@ -71,6 +75,10 @@ export function compressFoldSignature(state: {
  *  nudges are not latched — existing entries are NEVER evicted mid-history,
  *  because deleting an older latched entry would rewrite an earlier prefix. */
 export const MAX_LATCHED_NUDGES = 8;
+/** Dedicated reserve slots above `MAX_LATCHED_NUDGES` so true-emergency nudges
+ *  that bypass the routine cap still latch and never trigger a next-turn double
+ *  prefix-cache invalidation. */
+export const MAX_EMERGENCY_LATCHED_NUDGES = 4;
 
 /** Upper bound on simultaneously latched deferred tails (retrievals & drop
  *  notes) per session and their combined char budget. When either cap is
@@ -290,9 +298,11 @@ export function canLatchNudge(
     metadata: Record<string, unknown> | undefined,
     anchorId?: string,
     text?: string,
+    opts?: { emergency?: boolean },
 ): boolean {
     const existing = readEntriesForKey(metadata, LATCHED_NUDGES_KEY);
-    if (existing.length < MAX_LATCHED_NUDGES) return true;
+    const cap = opts?.emergency ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES : MAX_LATCHED_NUDGES;
+    if (existing.length < cap) return true;
     return Boolean(
         anchorId &&
         text &&
@@ -353,7 +363,8 @@ export function commitLatchedNudge(
     pending: PendingNudgeLatch,
     nowMs: number = Date.now(),
 ): boolean {
-    return commitEntryForKey(metadata, LATCHED_NUDGES_KEY, pending, MAX_LATCHED_NUDGES, undefined, nowMs);
+    const cap = pending.emergency ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES : MAX_LATCHED_NUDGES;
+    return commitEntryForKey(metadata, LATCHED_NUDGES_KEY, pending, cap, undefined, nowMs);
 }
 
 /** Commit a delivered deferred tail (retrieval/drop-note) into sparse
@@ -415,6 +426,27 @@ export function pruneLatchedNudges(
     liveIds: ReadonlySet<string>,
 ): number {
     return pruneEntriesByPredicate(metadata, LATCHED_NUDGES_KEY, (e) => liveIds.has(e.anchorId));
+}
+
+/** Recycle stale latched nudges whose anchor sits at or after `firstMutatedIndex`
+ *  when a sanctioned prefix rewrite (e.g. emergency-snip or batch-prune) already
+ *  invalidated that suffix. Entries strictly before `firstMutatedIndex` remain
+ *  untouched so the surviving hot prefix stays byte-identical. */
+export function pruneLatchedNudgesAtOrAfter(
+    metadata: Record<string, unknown>,
+    messages: readonly CoreMessage[],
+    firstMutatedIndex: number,
+): number {
+    if (!Number.isFinite(firstMutatedIndex) || firstMutatedIndex < 0) return 0;
+    const start = Math.floor(firstMutatedIndex);
+    if (start >= messages.length) return 0;
+    const invalidatedIds = new Set<string>();
+    for (let i = start; i < messages.length; i++) {
+        const id = messages[i]?.id;
+        if (typeof id === "string" && id.length > 0) invalidatedIds.add(id);
+    }
+    if (invalidatedIds.size === 0) return 0;
+    return pruneEntriesByPredicate(metadata, LATCHED_NUDGES_KEY, (e) => !invalidatedIds.has(e.anchorId));
 }
 
 /** Prune latched tails whose `anchorId` is no longer present in `liveIds`.

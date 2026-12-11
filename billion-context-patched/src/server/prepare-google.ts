@@ -39,7 +39,7 @@ import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clam
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingMediaTailLatch, type PendingNudgeLatch } from "../nudge-latch.js";
+import { canLatchNudge, canLatchTail, compressFoldSignature, findGoogleNudgeAnchorId, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_NUDGES, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedNudgesAtOrAfter, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingMediaTailLatch, type PendingNudgeLatch } from "../nudge-latch.js";
 import { analyzeCrossFoldRereads, findCrossFoldRereadMatches, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
@@ -754,6 +754,7 @@ export async function prepareGoogle(
             }
         }
         const nudgeLatchFull = !isTitleGen && !canLatchNudge(session.metadata);
+        const emergencyLatchFull = nudgeLatchFull && !canLatchNudge(session.metadata, undefined, undefined, { emergency: true });
         const pressureGrowthStep = computePressureGrowthStep(
             config.modelContextLimit,
             loopConfig.nudge.maxContextLimitPct,
@@ -790,8 +791,7 @@ export async function prepareGoogle(
         const emergencyPressureHeld = nudgeEligible && emergencyEscalation;
         const heldByLatchCap =
             nudgeEligible &&
-            nudgeLatchFull &&
-            !isTrueEmergencyNudge &&
+            (isTrueEmergencyNudge ? emergencyLatchFull : nudgeLatchFull) &&
             (turn.nudge!.shouldInject || wouldArmEmergency);
         const bpCfg = resolvedCfg.batchPrune;
         const snipTriggerRatio =
@@ -1067,10 +1067,11 @@ export async function prepareGoogle(
             }
             egressMessages = bpRes.messages;
             session.metadata.batchPrune = bpRes.ledger;
+            const recycledLatches = bpRes.committedNow > 0 && bpRes.firstMutatedIndex !== undefined ? pruneLatchedNudgesAtOrAfter(session.metadata, egressMessages, bpRes.firstMutatedIndex) : 0;
             if (bpRes.contentStoreChanged && bpRes.contentStore) {
                 adoptContentStore(session, bpRes.contentStore);
             }
-            if (bpRes.committedNow > 0 || bpRes.contentStoreChanged) {
+            if (bpRes.committedNow > 0 || bpRes.contentStoreChanged || recycledLatches > 0) {
                 markDirty(session);
             }
             if (bpRes.committedNow > 0) {
@@ -1083,7 +1084,7 @@ export async function prepareGoogle(
                         }
                     }
                 }
-                const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok` : "";
+                const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok${(bpRes.snipSawtoothStreak ?? 0) >= 2 ? ` streak=${bpRes.snipSawtoothStreak}` : ""}` : "";
                 const idleDetail =
                     bpRes.idleColdTriggered && bpRes.idleColdThresholdMs !== undefined
                         ? `, idle=${Math.round((bpRes.idleColdElapsedMs ?? 0) / 60_000)}m>=${Math.round(bpRes.idleColdThresholdMs / 60_000)}m[${bpRes.idleColdSource ?? "static"}]`
@@ -1459,7 +1460,7 @@ export async function prepareGoogle(
                     );
                 }
                 if (anchorId) {
-                    pendingNudgeLatch = { anchorId, text: finalText };
+                    pendingNudgeLatch = { anchorId, text: finalText, ...(isTrueEmergencyNudge ? { emergency: true } : {}) };
                 }
             };
             try {

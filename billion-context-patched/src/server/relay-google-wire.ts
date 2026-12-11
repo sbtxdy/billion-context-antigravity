@@ -8,7 +8,7 @@ import { createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { emitStreamError } from "../stream-error.js";
 import { createSseFramer, finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
 import { wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
-import { commitLatchedMediaTail, commitLatchedNudge, commitLatchedTail, hasLatchedMediaTailAt, hasLatchedTailAt, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, readLatchedMediaTails, readLatchedTails } from "../nudge-latch.js";
+import { commitLatchedMediaTail, commitLatchedNudge, commitLatchedTail, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_EMERGENCY_LATCHED_NUDGES, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_NUDGES, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, readLatchedMediaTails, readLatchedNudges, readLatchedTails } from "../nudge-latch.js";
 import { commitCrossFoldRereadAdvisory, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain } from "./stream-io.js";
 import { type Prepared } from "./prepared.js";
@@ -104,6 +104,21 @@ export function settleGoogleTurnLatches(
     if (opts.commitNudge && prepared.pendingNudgeLatch) {
         if (commitLatchedNudge(prepared.session.metadata, prepared.pendingNudgeLatch)) {
             mutated = true;
+        } else if (
+            !hasLatchedNudgeAt(
+                prepared.session.metadata,
+                prepared.pendingNudgeLatch.anchorId,
+                prepared.pendingNudgeLatch.text,
+            )
+        ) {
+            const cur = readLatchedNudges(prepared.session.metadata);
+            const cap = prepared.pendingNudgeLatch.emergency
+                ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES
+                : MAX_LATCHED_NUDGES;
+            loggerLog(
+                "warn",
+                `[${prepared.session.id}] [nudge-latch] nudge latch cap reached (${cur.length}/${cap}; emergency=${Boolean(prepared.pendingNudgeLatch.emergency)}; anchor=${prepared.pendingNudgeLatch.anchorId}) — unlatched nudge may diverge on next turn`,
+            );
         }
     }
     return mutated;

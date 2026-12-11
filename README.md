@@ -28,7 +28,7 @@
 - **Batch Prune 空闲冷缓存、去重与无损 Emergency Snip**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`，含覆盖写读去重与安全护栏）、重复只读命令去重（`dedupCommands`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并默认启用基于跨会话实测 TTL 校准的冷缓存空闲归档与高水位无损 Emergency Snip（将旧大工具输出无损归档进 CCR 内容库，支持 Google Round 2+ 重放；具体水位与参数以 `bili-antigravity.json` 为唯一真源）。
 - **折叠后防重读护栏与运行观测**：折叠完成后提供防重读引导与缓存安全重读检测器（`reread-guard`），降低模型反复重读已压缩文件击穿前缀缓存的概率；内置 5 小时 `agent_monitoring` 安全监测与经验 TTL 校准，直观反馈缓存热度。
 - **轻量级零 LLM 压缩审计与相对日期锚定**：在 `compress` 提交前执行零 LLM 4 维质量审计（路径锚点、报错信号、幻觉 `mNNNNN` ref、退化占位检测），默认 `warn` 模式在回执附带非阻塞诊断（可切 `strict` 拦截严重缺陷）；同步对摘要中的敏感凭证脱敏，并按消息覆盖时间戳将中英文相对日期（如 `昨天`、`上周`、`yesterday`）幂等锚定为显式 ISO 日期。
-- **Metrics v2 离线评测框架（`benchmarks/`）**：内置 4 个确定性端到端压测场景（`npm run bench -- --assert`），量化 Token 缩减率、Prompt Cache 前缀一致率、报错/预览保真度、脱敏与审计精度、以及 SHA-256 无损切片还原效率。
+- **Metrics v2 离线评测框架（`benchmarks/`）**：内置 5 个确定性端到端压测场景（`npm run bench -- --assert`），量化 Token 缩减率、Prompt Cache 前缀一致率与长会话缓存摊薄、报错/预览保真度、脱敏与审计精度、以及 SHA-256 无损切片还原效率。
 - **Anchored Summary & Self-Compact Rubric**：可选开启锚点槽位增量摘要（`anchoredSummary`）、自压缩触发准绳（`selfCompactRubric`）与用户状态历史化规则，降低多轮压缩的信息衰减。
 - **Antigravity / Gemini 4 & Vertex Claude 细节增强**：
   - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
