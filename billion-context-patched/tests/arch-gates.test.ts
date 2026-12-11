@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +49,22 @@ const { checkFileSize, MAX_LINES, BASELINE_OVERSIZED_FILES } = (await import(siz
         baseline?: Record<string, number>,
         maxLines?: number,
     ) => CheckFileSizeResult;
+};
+
+const e2eSpec = "../scripts/verify-e2e.mjs";
+const { checkDistFreshness } = (await import(e2eSpec)) as {
+    checkDistFreshness: (patchedRoot: string) => {
+        ok: boolean;
+        reason: string;
+        newestFile?: string;
+        message?: string;
+    };
+};
+
+const fastSpec = "../scripts/check-fast.mjs";
+const { parseNodeTestSummary, REDLINE_TEST_SUITES } = (await import(fastSpec)) as {
+    parseNodeTestSummary: (output: string) => { tests: number; pass: number; fail: number; skipped: number } | null;
+    REDLINE_TEST_SUITES: string[];
 };
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -280,4 +296,49 @@ test("checkFileSize enforces MAX_LINES, baseline ceilings, and stale-entry ratch
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
+});
+
+
+test("checkDistFreshness rejects missing or stale dist/index.js and passes when dist is newest", () => {
+    const tmp = makeTempPatchedDir("bili-dist-fresh-");
+    try {
+        writeSource(tmp, "src/index.ts", "export const v = 1;\n");
+        const missing = checkDistFreshness(tmp);
+        assert.equal(missing.ok, false);
+        assert.equal(missing.reason, "missing");
+
+        writeSource(tmp, "dist/index.js", "// built\n");
+        const oldDate = new Date(Date.now() - 60_000);
+        const newDate = new Date(Date.now() + 60_000);
+        utimesSync(path.join(tmp, "dist/index.js"), oldDate, oldDate);
+        utimesSync(path.join(tmp, "src/index.ts"), newDate, newDate);
+        const stale = checkDistFreshness(tmp);
+        assert.equal(stale.ok, false);
+        assert.equal(stale.reason, "stale");
+        assert.equal(stale.newestFile, "src/index.ts");
+
+        utimesSync(path.join(tmp, "src/index.ts"), oldDate, oldDate);
+        utimesSync(path.join(tmp, "dist/index.js"), newDate, newDate);
+        const fresh = checkDistFreshness(tmp);
+        assert.equal(fresh.ok, true);
+        assert.equal(fresh.reason, "fresh");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("check-fast wires redline suites and parses TAP/spec node:test summaries (anti-false-green)", () => {
+    assert.ok(REDLINE_TEST_SUITES.includes("tests/arch-gates.test.ts"));
+    assert.ok(REDLINE_TEST_SUITES.includes("tests/launcher-and-config-contract.test.ts"));
+    assert.ok(REDLINE_TEST_SUITES.includes("tests/admin-origin.test.ts"));
+
+    assert.deepEqual(
+        parseNodeTestSummary("TAP version 13\n# tests 12\n# pass 12\n# fail 0\n# skipped 1\n"),
+        { tests: 12, pass: 12, fail: 0, skipped: 1 },
+    );
+    assert.deepEqual(
+        parseNodeTestSummary("ℹ tests 4\nℹ pass 3\nℹ fail 1\n"),
+        { tests: 4, pass: 3, fail: 1, skipped: 0 },
+    );
+    assert.equal(parseNodeTestSummary("no test summary here"), null);
 });

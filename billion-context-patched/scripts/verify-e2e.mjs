@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,68 @@ const patchedRoot = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(patchedRoot, "..");
 const distEntry = path.join(patchedRoot, "dist", "index.js");
 const sourceConfigPath = path.join(repoRoot, "bili-antigravity.json");
+
+const FRESHNESS_INPUT_DIRS = ["src", "kernel/src"];
+const FRESHNESS_INPUT_FILES = [
+    "tsup.config.ts",
+    "package.json",
+    "kernel/tsup.config.ts",
+    "kernel/package.json",
+    "kernel/tsconfig.json",
+];
+
+export function checkDistFreshness(rootDir = patchedRoot) {
+    const entry = path.join(rootDir, "dist", "index.js");
+    if (!existsSync(entry)) {
+        return {
+            ok: false,
+            reason: "missing",
+            message: "dist/index.js is missing — run `npm run build` first (or pass `--build`)",
+        };
+    }
+    const distMtimeMs = statSync(entry).mtimeMs;
+    let checkedFiles = 0;
+    let newestFile = null;
+    let newestMtimeMs = 0;
+
+    const consider = (absPath, relPath) => {
+        if (!existsSync(absPath)) return;
+        const st = statSync(absPath);
+        if (!st.isFile()) return;
+        checkedFiles++;
+        if (st.mtimeMs > newestMtimeMs) {
+            newestMtimeMs = st.mtimeMs;
+            newestFile = relPath;
+        }
+    };
+
+    const walk = (absDir, relPrefix) => {
+        if (!existsSync(absDir)) return;
+        for (const ent of readdirSync(absDir, { withFileTypes: true })) {
+            if (ent.name === "node_modules" || ent.name === "dist" || ent.name === ".git") continue;
+            const full = path.join(absDir, ent.name);
+            const rel = `${relPrefix}/${ent.name}`;
+            if (ent.isDirectory()) walk(full, rel);
+            else if (ent.isFile()) consider(full, rel);
+        }
+    };
+
+    for (const relDir of FRESHNESS_INPUT_DIRS) walk(path.join(rootDir, relDir), relDir);
+    for (const relFile of FRESHNESS_INPUT_FILES) consider(path.join(rootDir, relFile), relFile);
+
+    if (newestFile && newestMtimeMs > distMtimeMs) {
+        return {
+            ok: false,
+            reason: "stale",
+            checkedFiles,
+            newestFile,
+            distMtimeMs,
+            newestMtimeMs,
+            message: `dist/index.js is stale (older than ${newestFile}) — run \`npm run build\` first (or pass \`--build\`)`,
+        };
+    }
+    return { ok: true, reason: "fresh", checkedFiles, newestFile, distMtimeMs, newestMtimeMs };
+}
 
 function getFreePort() {
     return new Promise((resolve, reject) => {
@@ -169,8 +231,10 @@ async function main() {
             throw new Error(`npm run build failed (status=${buildRes.status ?? "err"})`);
         }
     }
-    if (!existsSync(distEntry)) {
-        throw new Error("dist/index.js is missing — run `npm run build` first (or pass `--build`)");
+    const allowStaleDist = process.argv.includes("--allow-stale-dist");
+    const freshness = checkDistFreshness(patchedRoot);
+    if (!freshness.ok && (freshness.reason === "missing" || !allowStaleDist)) {
+        throw new Error(freshness.message);
     }
 
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "bili-verify-e2e-"));
@@ -391,7 +455,11 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error(`FAIL verify:e2e: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-});
+const invoked = process.argv[1];
+const isMain = !!invoked && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(invoked);
+if (isMain) {
+    main().catch((err) => {
+        console.error(`FAIL verify:e2e: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+    });
+}
