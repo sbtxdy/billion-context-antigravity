@@ -7,8 +7,8 @@
 //   whole message:                        nudge echoes
 //
 // Upstream also stripped ACP panels and embedded chain-checkpoint carriers
-// here; this edition does not ship those emitters (acp-panel.ts /
-// chain-checkpoint.ts), so the `panels` / `carriers` counters stay 0.
+// here; this edition ships neither emitter (acp-panel.ts /
+// chain-checkpoint.ts), so those stages and their counters are gone.
 //
 // The google walk is NEW (#2798): the old generic walk only recognized
 // `content: string | part[]` and google's `content.parts` objects were
@@ -23,12 +23,10 @@ import { isNudgeEchoText } from "./anchors.js";
 import { consumeAcpStatusBody, type StatusBodyResult } from "./status-body.js";
 
 interface RawStripCounts {
-    panels: number;
     statusBodies: number;
     statusBodyLines: number;
     markerLines: number;
     nudges: number;
-    carriers: number;
     // #6018: wall time of this pass (ms, one decimal). The O(history) inbound
     // walk resends every turn; field reports must be able to attribute its
     // share of per-turn latency from the log instead of subtracting phase
@@ -37,7 +35,7 @@ interface RawStripCounts {
 }
 
 function emptyCounts(): RawStripCounts {
-    return { panels: 0, statusBodies: 0, statusBodyLines: 0, markerLines: 0, nudges: 0, carriers: 0, strippedMs: 0 };
+    return { statusBodies: 0, statusBodyLines: 0, markerLines: 0, nudges: 0, strippedMs: 0 };
 }
 
 // #6018: log threshold for the raw-strip wall-time line. A normal session
@@ -246,20 +244,17 @@ export function stripRawStage(parsed: unknown, wire: WireProtocol): RawStripCoun
  *  artifact-laden bytes churning under clean-byte minting is explained —
  *  fold-reconcile must not misread it as substrate destruction (#2815). */
 export function markerArtifactCount(c: RawStripCounts): number {
-    return c.panels + c.statusBodies + c.markerLines + c.nudges + c.carriers;
+    return c.statusBodies + c.markerLines + c.nudges;
 }
 
 // Uniform prepare-side logging for the raw stage. Phrases stay compatible
-// with the per-prepare lines this engine replaced (#359 / #1029 / #1542),
-// plus the two classes that are new at this layer (#2789 / nudge echoes).
+// with the per-prepare lines this engine replaced (#1029), plus the two
+// classes that are new at this layer (#2789 / nudge echoes).
 export function logRawStripCounts(
     counts: RawStripCounts,
     log: (level: "info" | "warn", msg: string) => void,
     sessionId: string,
 ): void {
-    if (counts.panels > 0) {
-        log("info", `[${sessionId}] stripped ${counts.panels} ACP panel message(s) before projection (UI-only, issue #359)`);
-    }
     if (counts.markerLines > 0) {
         log("info", `[${sessionId}] stripped ${counts.markerLines} ACP status marker line(s) from incoming history (ephemeral proxy status, issue #1029)`);
     }
@@ -268,9 +263,6 @@ export function logRawStripCounts(
     }
     if (counts.nudges > 0) {
         log("info", `[${sessionId}] stripped ${counts.nudges} nudge echo message(s) from incoming history (persisted proxy nudge)`);
-    }
-    if (counts.carriers > 0) {
-        log("info", `[${sessionId}] stripped ${counts.carriers} embedded chain checkpoint(s) from incoming history (leaked egress control data, issue #1542)`);
     }
     // Emitted independently of artifact counts: a pass over a huge CLEAN
     // history strips nothing yet still costs wall time — that is exactly the

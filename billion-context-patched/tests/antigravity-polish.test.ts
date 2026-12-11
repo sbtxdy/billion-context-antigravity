@@ -676,8 +676,6 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     byId.get("quick-ptools")!.dispatchEvent({ type: "change" });
     byId.get("quick-never")!.value = "bash, grep";
     byId.get("quick-never")!.dispatchEvent({ type: "change" });
-    byId.get("quick-degen-max")!.value = "3";
-    byId.get("quick-degen-max")!.dispatchEvent({ type: "change" });
 
     const edited = JSON.parse(byId.get("cfg-file-edit")!.value) as {
         compress: Record<string, unknown>;
@@ -692,7 +690,6 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     assert.equal(agAfter.minSummaryLength, 95);
     assert.deepEqual(agAfter.protectedTools, ["read_file", "edit_file"]);
     assert.deepEqual(agAfter.neverPreserveRecentTools, ["bash", "grep"]);
-    assert.equal((agAfter.degenerateRetry as { maxAttempts?: number })?.maxAttempts, 3);
     // Top-level compress stays intact for other routes (and receives messageTimestamps writes)
     assert.equal(edited.compress.preserveRecentMessages, 4);
     assert.deepEqual(edited.compress.protectedTools, ["top_tool"]);
@@ -710,7 +707,6 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     assert.equal(merged.minSummaryLength, 95);
     assert.deepEqual(merged.protectedTools, ["read_file", "edit_file"]);
     assert.deepEqual(merged.neverPreserveRecentTools, ["bash", "grep"]);
-    assert.equal(merged.degenerateRetry?.maxAttempts, 3);
 
     // Unchecking quick-message-ts writes explicit false to top-level compress and disables via mergeCompress
     byId.get("quick-message-ts")!.checked = false;

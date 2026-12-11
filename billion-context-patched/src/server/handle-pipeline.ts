@@ -248,7 +248,6 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             // price clears it (tokens-only display, never fake dollars).
             stampBillingPrice(session, requestModel, priceHost);
             const visibilityMarkers = cs.visibilityMarkers ?? true;
-            const reasoningCfg = cs.reasoning;
             // #1995/#2607: index recoverable historical images by ref from the RAW
             // inbound body on every request — archivable media folds by default
             // and decompress({ imageRef }) must reach those pixels after they
@@ -287,7 +286,6 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             // pluginMode = false: Antigravity server-side proxy lane.
             const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, activeReqConfig, reqPrompts, reqSurface, log, session, false, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild, googleSeparateOutputBudget);
             preparedOut.model = requestModel;
-            void reasoningCfg;
             return preparedOut;
         };
         const runPrepare = runPrepareInner;

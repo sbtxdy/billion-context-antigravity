@@ -494,24 +494,6 @@ export type CompressSettings = {
      *  enabled at some level. Deepest-wins like every other scalar field. */
     rules?: boolean;
 
-    /** [#651] Legacy reasoning-drop settings (upstream src/reasoning-drop.ts:
-     *  drop oversized reasoning from closed-turn `compress` tool calls). Not
-     *  shipped in this Antigravity edition — still parsed and merged
-     *  sub-field-wise across the three config levels like `absorb` so old
-     *  configs round-trip, but no runtime path reads it. */
-    reasoning?: {
-        /** Master switch (default true). Set `drop: false` per-provider for
-         *  models whose reasoning must round-trip unmodified. */
-        drop?: boolean;
-        /** A closed turn's reasoning run must exceed this many chars to be
-         *  dropped (default 2048). */
-        threshold?: number;
-        /** (#7144 follow-up) Also drop the reasoning of ANY closed round in
-         *  the protected tail, not only compress turns — those rounds leave
-         *  the window (and their reasoning) at the next fold anyway. The
-         *  in-flight round is never touched. Default: false. */
-        tail?: boolean;
-    };
     /** Legacy `outputSteering` slot retired in the Antigravity single-line
      *  streamline; retained only for silent backward compatibility with older
      *  config files (unused at runtime). */
@@ -544,22 +526,6 @@ export type CompressSettings = {
      *  Real edits never match (normalized text differs) and honestly
      *  re-enter the wire unfolded, exactly as before. */
     reconcile?: "off" | "warn" | "repair";
-    /** #7666: degenerate-terminal-turn retry budget and nudge wording
-     *  (upstream src/degenerate-retry.ts). NOT wired in this Antigravity
-     *  edition: src/loop/core.ts retries a degenerate terminal (thinking-only,
-     *  bare announcement, draft tail) at most once per turn with the built-in
-     *  DEGENERATE_RETRY_NUDGE (src/degenerate-turn.ts), regardless of these
-     *  fields. They are still parsed, merged sub-field-wise across the three
-     *  levels like `absorb`, and editable from the dashboard so existing
-     *  configs round-trip.
-     *  - `maxAttempts` (integer 0..5; upstream: default 1, 0 = off).
-     *  - `nudges` (1..8 non-empty strings; upstream: attempt i sends nudges[i]). */
-    degenerateRetry?: {
-        /** Max nudge re-issues per turn. Integer 0..5; absent = 1. */
-        maxAttempts?: number;
-        /** Nudge sentence list; the i-th attempt uses the i-th sentence. */
-        nudges?: string[];
-    };
     /** Opt-in Factory.ai anchored iterative summarization rule (additive, does not require acknowledgePromptsRisk). */
     anchoredSummary?: boolean;
     /** Opt-in SelfCompact trigger rubric rule (additive, does not require acknowledgePromptsRisk). */

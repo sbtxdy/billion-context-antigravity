@@ -220,29 +220,6 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
             if (ok) out.absorb = cleaned;
         }
     }
-    if ("degenerateRetry" in obj && obj.degenerateRetry !== undefined) {
-        const d = obj.degenerateRetry;
-        if (!d || typeof d !== "object" || Array.isArray(d)) {
-            ok = false;
-        } else {
-            const dobj = d as Record<string, unknown>;
-            const cleaned: NonNullable<CompressSettings["degenerateRetry"]> = {};
-            if ("maxAttempts" in dobj) {
-                const v = dobj.maxAttempts;
-                // #7666: 0 = off is meaningful, so stricter than takeNumber;
-                // 5 caps the UI/UX contract (each failed attempt still costs a
-                // full generation + ~15-30s of wall time before #870).
-                if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 5) ok = false;
-                else cleaned.maxAttempts = v;
-            }
-            if ("nudges" in dobj) {
-                const v = dobj.nudges;
-                if (!Array.isArray(v) || v.length < 1 || v.length > 8 || v.some((x) => typeof x !== "string" || x.trim().length === 0)) ok = false;
-                else cleaned.nudges = (v as string[]).map((s) => s.trim());
-            }
-            if (ok) out.degenerateRetry = Object.keys(cleaned).length > 0 ? cleaned : undefined;
-        }
-    }
     if ("blockOps" in obj && obj.blockOps !== undefined) {
         const b = obj.blockOps;
         if (!b || typeof b !== "object" || Array.isArray(b)) {

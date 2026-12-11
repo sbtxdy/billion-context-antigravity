@@ -4022,10 +4022,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             gcDaysInp.value = String(gcObj && typeof gcObj.maxAgeDays === "number" && gcObj.maxAgeDays > 0 ? gcObj.maxAgeDays : 7);
             const ab = effectiveCompressObj(draft, "absorb");
             abRow.inp.checked = ab ? ab.enabled === true : false;
-            // #7666: degenerate-retry budget + nudge sentences.
-            const dr = effectiveCompressObj(draft, "degenerateRetry");
-            degenMax.value = dr && typeof dr.maxAttempts === "number" ? String(dr.maxAttempts) : "";
-            degenNudges.value = dr && Array.isArray(dr.nudges) ? dr.nudges.join("\\n") : "";
             rnRow.inp.checked = effectiveCompressVal(draft, "requireNudge") === true;
             rrRow.inp.checked = effectiveCompressVal(draft, "requireRecommendation") === true;
             const rawPack = effectiveCompressVal(draft, "promptPack");
@@ -4211,74 +4207,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         rrHint.className = "dim small";
         rrHint.textContent = t("cfg.q_require_rec_hint");
         rrRow.ctl.appendChild(rrHint);
-        // #7666: degenerate-terminal retry — attempt count + custom nudge
-        // sentences (compress.degenerateRetry; resolved global→provider→model
-        // server-side). The nudge rides the retry request only, never context.
-        const degenMax = textRow("quick-degen-max", t("cfg.q_degen_retry_max"), t("cfg.q_degen_retry_max_ph"));
-        degenMax.type = "number";
-        degenMax.min = "0";
-        degenMax.max = "5";
-        degenMax.style.flex = "0 0 140px";
-        qCtrls.push(degenMax);
-        degenMax.addEventListener("change", () => commit((d) => {
-            const v = degenMax.value.trim();
-            const target = ensureAgCompress(d);
-            const topC = compressOf(d);
-            const topDr = (topC && topC !== target) ? objOf(topC.degenerateRetry) : null;
-            if (v === "" || v === "1") {
-                const dr = objOf(target.degenerateRetry);
-                if (topDr && typeof topDr.maxAttempts === "number" && topDr.maxAttempts !== 1) {
-                    target.degenerateRetry = { ...(dr || {}), maxAttempts: 1 };
-                } else if (dr) {
-                    delete dr.maxAttempts;
-                    if (Object.keys(dr).length === 0) delete target.degenerateRetry;
-                }
-                cleanupEmptyCompress(d);
-                return;
-            }
-            const n = Number(v);
-            if (!Number.isInteger(n) || n < 0 || n > 5) { degenMax.value = ""; cleanupEmptyCompress(d); return; }
-            const dr = objOf(target.degenerateRetry) || {};
-            dr.maxAttempts = n;
-            target.degenerateRetry = dr;
-        }));
-        const degenNudgesRow = document.createElement("div");
-        degenNudgesRow.style.cssText = "display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap";
-        const degenNudgesLab = document.createElement("label");
-        degenNudgesLab.htmlFor = "quick-degen-nudges";
-        degenNudgesLab.style.cssText = "flex:0 1 auto;max-width:520px;align-self:center";
-        degenNudgesLab.textContent = t("cfg.q_degen_retry_nudges");
-        const degenNudges = document.createElement("textarea");
-        degenNudges.id = "quick-degen-nudges";
-        degenNudges.className = "editor mono";
-        degenNudges.spellcheck = false;
-        degenNudges.rows = 3;
-        degenNudges.placeholder = t("cfg.q_degen_retry_nudges_ph");
-        degenNudges.style.cssText = "flex:1 1 480px;max-width:720px";
-        degenNudgesRow.appendChild(degenNudgesLab);
-        degenNudgesRow.appendChild(degenNudges);
-        box.appendChild(degenNudgesRow);
-        qCtrls.push(degenNudges);
-        degenNudges.addEventListener("change", () => commit((d) => {
-            const lines = degenNudges.value.split("\\n").map((s) => s.trim()).filter((s) => s.length > 0);
-            const target = ensureAgCompress(d);
-            const topC = compressOf(d);
-            const topDr = (topC && topC !== target) ? objOf(topC.degenerateRetry) : null;
-            if (lines.length === 0) {
-                const dr = objOf(target.degenerateRetry);
-                if (topDr && Array.isArray(topDr.nudges) && topDr.nudges.length > 0) {
-                    target.degenerateRetry = { ...(dr || {}), nudges: [] };
-                } else if (dr) {
-                    delete dr.nudges;
-                    if (Object.keys(dr).length === 0) delete target.degenerateRetry;
-                }
-                cleanupEmptyCompress(d);
-                return;
-            }
-            const dr = objOf(target.degenerateRetry) || {};
-            dr.nudges = lines.slice(0, 8);
-            target.degenerateRetry = dr;
-        }));
         const packSel = document.createElement("select");
         packSel.className = "field-input mono";
         qCtrls.push(packSel);

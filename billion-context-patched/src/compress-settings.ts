@@ -61,14 +61,10 @@ export function mergeCompress(
     const blockOpsLevels = [global?.blockOps, provider?.blockOps, model?.blockOps].filter(Boolean) as NonNullable<CompressSettings["blockOps"]>[];
     const ccrLevels = [global?.ccr, provider?.ccr, model?.ccr].filter(Boolean) as NonNullable<CompressSettings["ccr"]>[];
     const searchLevels = [global?.search, provider?.search, model?.search].filter(Boolean) as NonNullable<CompressSettings["search"]>[];
-    const reasoningLevels = [global?.reasoning, provider?.reasoning, model?.reasoning].filter(Boolean) as NonNullable<CompressSettings["reasoning"]>[];
     const priceProfileLevels = [global?.priceProfile, provider?.priceProfile, model?.priceProfile].filter(Boolean) as NonNullable<CompressSettings["priceProfile"]>[];
     // `tierNudgeTokens` is another nested-object field merged sub-field-wise
     // like `absorb`: a model-level t2 must not discard a provider-level t1.
     const tierNudgeLevels = [global?.tierNudgeTokens, provider?.tierNudgeTokens, model?.tierNudgeTokens].filter(Boolean) as NonNullable<CompressSettings["tierNudgeTokens"]>[];
-    // #7666: `degenerateRetry` is merged sub-field-wise like `absorb`: a
-    // model-level nudges list must not discard a provider-level maxAttempts.
-    const degenerateRetryLevels = [global?.degenerateRetry, provider?.degenerateRetry, model?.degenerateRetry].filter(Boolean) as NonNullable<CompressSettings["degenerateRetry"]>[];
     const ingestCleanLevels = [global?.ingestClean, provider?.ingestClean, model?.ingestClean].filter(Boolean) as NonNullable<CompressSettings["ingestClean"]>[];
     const batchPruneLevels = [global?.batchPrune, provider?.batchPrune, model?.batchPrune].filter(Boolean) as NonNullable<CompressSettings["batchPrune"]>[];
     const compressAuditLevels = [global?.compressAudit, provider?.compressAudit, model?.compressAudit].filter(Boolean) as NonNullable<CompressSettings["compressAudit"]>[];
@@ -114,14 +110,9 @@ export function mergeCompress(
         // reads the GLOBAL setting, mirroring the single shared core.
         messageTimestamps: pick("messageTimestamps"),
         streamSummary: pick("streamSummary"),
-        // `reasoning` is a third nested-object field merged sub-field-wise
-        // exactly like `absorb`/`prompts`: a model-level `threshold` must not
-        // discard a provider-level `drop: false`.
-        reasoning: reasoningLevels.length > 0 ? Object.assign({}, ...reasoningLevels) : undefined,
         priceProfile: priceProfileLevels.length > 0 ? Object.assign({}, ...priceProfileLevels) : undefined,
         reconcile: pick("reconcile"),
         promptPack: pick("promptPack"),
-        degenerateRetry: degenerateRetryLevels.length > 0 ? Object.assign({}, ...degenerateRetryLevels) : undefined,
         anchoredSummary: pick("anchoredSummary"),
         selfCompactRubric: pick("selfCompactRubric"),
         compactPrompt: pick("compactPrompt"),

@@ -141,8 +141,6 @@ export const COMPRESS_SETTING_FIELDS = new Set([
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
     "maxSummaryLength", "minSummaryLength",
-    // #7666: degenerate-terminal retry budget + nudge wording.
-    "degenerateRetry",
     "anchoredSummary", "selfCompactRubric", "compactPrompt", "deferInLoopFoldRefresh", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
 ]);
 
