@@ -187,6 +187,14 @@ export function formatDbSize(bytes: number): string {
     return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
 }
 
+export function dbFileSize(dbPath: string): number {
+    try {
+        return statSync(dbPath).size;
+    } catch {
+        return -1;
+    }
+}
+
 /** #4175: true when a pid belongs to a live process (EPERM = alive, foreign user). */
 export function processAlive(pid: number): boolean {
     try {

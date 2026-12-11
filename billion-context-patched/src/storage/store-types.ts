@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SqliteDatabase, SqliteEngineName, SqliteEngineSource } from "./driver.js";
 
 /** #3901/#3463: single append-only archive log — one JSON line per
  *  archived session, not one tiny file per session. */
@@ -420,3 +421,59 @@ export interface IngestSessionInput {
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
 }
+
+/** Mutable caches, timers, and open-time metadata owned by a UnifiedStore
+ *  instance and shared with its domain modules via StoreHost. */
+export interface StoreState {
+    /** #3250: ingest counter driving the cadence-tick WAL checkpoint. */
+    ingestCount: number;
+    /** #5744: last periodic checkpoint result (plus its wall time) for the
+     *  slow-ingest warn line. Null until the first tick. */
+    lastWalTick: { busy: number; log: number; checkpointed: number; ms: number } | null;
+    pendingWalCheckpointTimer: ReturnType<typeof setTimeout> | null;
+    webSummaryCache: Map<string, { sig: string; row: WebSummaryRow }>;
+    webSummaryDataVersion: number | null;
+    ingestDataVersion: number | null;
+    /** #4175: the live foreign pid found holding <db>.lock (or peer lock) at open, if any. */
+    readonly foreignLockHolder: { pid: number } | null;
+    readonly lockPath: string | null;
+    readonly peerLockPath: string | null;
+    readonly dbPath: string;
+    lastIntegrityOk: boolean;
+    sawForeignWriter: boolean;
+    releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null;
+    releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null;
+    /** Steady-state saves re-send the same ref array; memoized as (digest, count:max(ord)). */
+    refsSyncMemo: Map<string, { digest: string; stamp: string }>;
+    /** Last state_fields map this process wrote or observed for a session. */
+    stateFieldCache: Map<string, Record<string, string>>;
+    /** Retired-row signature (count:max(retired_at)) per session, recorded by the last ingest. */
+    retiredCountMemo: Map<string, string>;
+    readonly ingestTouchedThisProcess: Set<string>;
+}
+
+/** Internal host bridge constructed once by UnifiedStore and passed to
+ *  `store-*.ts` domain modules. Dynamic `db` getter and method forwarders
+ *  preserve test reflection / monkey-patching on UnifiedStore instances. */
+export interface StoreHost {
+    readonly db: SqliteDatabase;
+    readonly engine: SqliteEngineName;
+    readonly engineSource: SqliteEngineSource;
+    readonly sharedTopology: boolean;
+    readonly state: StoreState;
+    activeForeignWriter(): number | null;
+    vacuum(mode: "full" | "incremental"): void;
+    ingestSession(
+        input: IngestSessionInput,
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; deferWalCheckpoint?: boolean },
+        reanchor?: { trustedTailSeqs: number[] },
+    ): boolean;
+    archiveSession(
+        sessionId: string,
+        opts: { archiveDir: string },
+    ): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number };
+    getCheckpoint(cpId: string): CheckpointRow | undefined;
+    getOrphansJson(sessionId: string): string | null;
+}
+

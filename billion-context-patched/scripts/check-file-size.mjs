@@ -35,7 +35,6 @@ export const BASELINE_OVERSIZED_FILES = {
     "src/session-gc.ts": 840,
     "src/session.ts": 2700,
     "src/storage-backup-repair.ts": 991,
-    "src/storage/store.ts": 5320,
     "src/stream.ts": 2188,
     "src/web/client.ts": 5059,
     "src/web/sessions-data.ts": 2185,

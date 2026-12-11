@@ -70,7 +70,7 @@ function linesText(count: number): string {
 test("real repository passes checkCycles and checkFileSize cleanly", () => {
     assert.equal(BASELINE_RUNTIME_CYCLES.length, 1);
     assert.equal(MAX_LINES, 800);
-    assert.equal(Object.keys(BASELINE_OVERSIZED_FILES).length, 25);
+    assert.equal(Object.keys(BASELINE_OVERSIZED_FILES).length, 24);
 
     const cycleRes = checkCycles(PATCHED_DIR);
     assert.equal(cycleRes.ok, true, `Unexpected cycle violations: ${JSON.stringify(cycleRes.violations, null, 2)}`);
@@ -81,7 +81,7 @@ test("real repository passes checkCycles and checkFileSize cleanly", () => {
     const sizeRes = checkFileSize(PATCHED_DIR);
     assert.equal(sizeRes.ok, true, `Unexpected file-size violations: ${JSON.stringify(sizeRes.violations, null, 2)}`);
     assert.equal(sizeRes.violations.length, 0);
-    assert.equal(sizeRes.oversizedCount, 25);
+    assert.equal(sizeRes.oversizedCount, 24);
     assert.ok(sizeRes.checkedFiles > 100);
 });
 
