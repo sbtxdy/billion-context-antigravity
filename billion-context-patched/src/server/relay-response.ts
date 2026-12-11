@@ -9,7 +9,7 @@ import { warnCacheCollapse } from "../cache-warn.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
-import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
+import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { type ProxyOptions } from "../config.js";
 import { base64ImageCost, upstreamHost } from "../image-tokens.js";
@@ -153,7 +153,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
         );
         const visibilityMarkers = resolvedLoopCompress.visibilityMarkers ?? true;
         const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
-        const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections))), visibilityMarkers), prepared.mcpDialectNote === true));
+        const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(prepared.surface?.promptSections, "function", coreMessageTimestamps(core)))), visibilityMarkers), prepared.mcpDialectNote === true));
         const systemPrompt = baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "");
         const activeAbsorbName = absorbActive ? absorbToolName(loopConfig) : undefined;
         const activeRetrieveName = ccrEnabled(prepared.session) ? retrieveToolName(prepared.session) : undefined;

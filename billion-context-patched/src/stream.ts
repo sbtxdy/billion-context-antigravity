@@ -5,7 +5,7 @@ import { excludeDeadRefRanges, liveCompressionRanges } from "./live-ranges.js";
 import { getCacheLedger, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { bumpFoldEpoch, type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf } from "./session.js";
 import { withoutOutboundSynthetics } from "./turn-separator.js";
-import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
+import { COMPRESS_TOOL_NAME, coreMessageTimestamps, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, ccrEnabled, contentStoreOf } from "./ccr-store.js";
@@ -2101,7 +2101,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const prev = beforeSummaries.get(b.blockId);
             return prev === undefined || prev !== b.summary;
         });
-        const messageTimestampsOn = resolveMessageTimestamps(loadConfigFile().compress);
+        const messageTimestampsOn = coreMessageTimestamps(ctx.core) ?? resolveMessageTimestamps(loadConfigFile().compress);
         for (const b of changedBlocks) {
             msg += `\n${summaryFingerprintLine(b.blockId, b.summary, messageTimestampsOn ? blockCoverageTimes(b, res.state) : null)}`;
             logMsg += `\n${summaryFingerprintLogLine(b.blockId, b.summary)}`;

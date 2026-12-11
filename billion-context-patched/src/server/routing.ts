@@ -3,6 +3,7 @@ import type { ProxyOptions } from "../config.js";
 import { countTokensPassthrough as knobCountTokensPassthrough } from "../knobs.js";
 import { hostIdForLog, maskHostPortForLog, maskUrlForDiagnostics } from "../log-mask.js";
 import { log as loggerLog } from "../logger.js";
+import { configFile } from "../paths.js";
 import { conversationHeaderSource } from "../session-id.js";
 import { BILI_TUNNEL_HEADER, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral } from "../tunnel-guard.js";
 import type { SkippedProxyInfo } from "../upstream-fail.js";
@@ -282,7 +283,7 @@ export function warnRouteMissIfNew(
     if (routeMissWarned.has(key)) return false;
     routeMissWarned.add(key);
     const hosts = knownKeys.map((k) => hostIdForLog(k));
-    let msg = `[route] no provider route matched ${hostIdForLog(origin)} (model=${model}) — its per-provider settings (context/compress/…) are IGNORED; known providers keys: ${hosts.join(", ")}. Add a matching key to the providers block in ~/.config/billion-context/billion-context.json.`;
+    let msg = `[route] no provider route matched ${hostIdForLog(origin)} (model=${model}) — its per-provider settings (context/compress/…) are IGNORED; known providers keys: ${hosts.join(", ")}. Add a matching key to the providers block in ${configFile()}.`;
     // #3632: the #1 silent-miss shape on the MITM lane is a settings entry
     // under the WRONG SCHEME for the same host (https:// where the lane
     // looks up mitm://). Name it instead of leaving "add a matching key"
@@ -318,6 +319,12 @@ export function warnRouteMissIfNew(
 const modelNameMissWarned = new Set<string>();
 
 export function _resetModelNameMissWarnedForTest(): void {
+    modelNameMissWarned.clear();
+}
+
+export function resetRoutingDiagCaches(): void {
+    loggedUpstreamProxyDecisions.clear();
+    routeMissWarned.clear();
     modelNameMissWarned.clear();
 }
 

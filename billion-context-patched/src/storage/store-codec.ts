@@ -48,7 +48,7 @@ export function verifySqliteBackupQuickCheck(filePath: string): { ok: boolean; d
     if (size <= 0) return { ok: false, detail: "backup file is empty" };
     let opened: ReturnType<typeof openSqliteDatabase> | null = null;
     try {
-        opened = openSqliteDatabase(filePath);
+        opened = openSqliteDatabase(filePath, undefined, { readOnly: true });
         opened.db.exec("PRAGMA query_only = ON");
         opened.db.exec("PRAGMA busy_timeout = 5000");
         const rows = opened.db.prepare("PRAGMA quick_check(1)").all() as Array<Record<string, unknown>>;

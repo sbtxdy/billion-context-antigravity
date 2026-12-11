@@ -41,7 +41,7 @@ import {
     ACP_TOOL_NAMES,
     COMPRESS_TOOL_NAME,
 } from "acp-kernel";
-import type { CompressPromptSections, Prompts, SectionOverride, ToolPrompts } from "acp-kernel";
+import type { CompressPromptSections, CompressionCore, Prompts, SectionOverride, ToolPrompts } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
@@ -705,11 +705,23 @@ export function withSummaryBudgetNote(text: string): string {
     return text + SUMMARY_BUDGET_NOTE;
 }
 
+const coreTimestampsMap = new WeakMap<CompressionCore, boolean>();
+
+export function bindCoreMessageTimestamps(core: CompressionCore, enabled: boolean): void {
+    coreTimestampsMap.set(core, enabled);
+}
+
+export function coreMessageTimestamps(core: CompressionCore): boolean | undefined {
+    return coreTimestampsMap.get(core);
+}
+
 export function messageTimestampSections(
     sections: CompressPromptSections | undefined,
     kind: "function" | "hybrid" = "function",
+    timestampsEnabled?: boolean,
 ): CompressPromptSections | undefined {
-    if (!resolveMessageTimestamps(loadConfigFile().compress)) return sections;
+    const enabled = timestampsEnabled ?? resolveMessageTimestamps(loadConfigFile().compress);
+    if (!enabled) return sections;
     const out: CompressPromptSections = { ...sections };
     if (kind === "function" && out.acpTags === undefined) out.acpTags = FUNCTION_ACP_TAGS_TIMESTAMPED;
     if (typeof out.howToCompress === "string" && out.howToCompress.startsWith(LEAN_HOW_TO_COMPRESS)) {

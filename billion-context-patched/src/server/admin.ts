@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
-import type { ProxyOptions } from "../config.js";
-import { captureRestartConfigValues, loadConfigFile, loadOptions } from "../config.js";
+import { captureRestartConfigValues, loadConfigFile, loadOptions, type ProxyOptions } from "../config.js";
+import { resetRoutingDiagCaches } from "./routing.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
 import { clearConflictEvents, conflictEventsOf, summarizeConflicts } from "../conflict-watch.js";
@@ -18,7 +18,7 @@ import { getStore } from "../persist.js";
 import { BodyTooLargeError, headerValue, readBody } from "./request-io.js";
 import { dropSessionForGc, listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
-import { isLoopbackAddress } from "../util.js";
+import { isLoopbackAddress, normalizeUpstreamOrigin } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, BUILD_COMMIT } from "../version.js";
@@ -288,7 +288,7 @@ function applyHotReloadedOptions(
     opts.promptCache = fresh.promptCache;
     opts.imageBilling = fresh.imageBilling;
     opts.imageTokenCap = fresh.imageTokenCap;
-    resetProxyCache();
+    resetProxyCache(); resetRoutingDiagCaches();
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
     Object.assign(opts.routes, fresh.routes);
     opts.namedProviders ??= {};
@@ -471,7 +471,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         const storageWire = storageStatusWire();
         const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
         const fileCfg = loadConfigFile();
-        const agOrigin = "https://daily-cloudcode-pa.googleapis.com";
+        const agOrigin = normalizeUpstreamOrigin(opts.upstream) ?? "https://daily-cloudcode-pa.googleapis.com";
         const agProvEntry = fileCfg.providers?.[agOrigin] as { compress?: typeof fileCfg.compress } | undefined;
         const agProvCompress = agProvEntry?.compress;
         const topCompress = fileCfg.compress;
@@ -726,7 +726,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                         ? null
                         : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
                             ? Math.floor(parsed.maxAgeDaysWithBlocks)
-                            : undefined;
+                            : null;
                     const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
                     invalidateSessionWebCache();
                     const after = cachedStorageDiskSummary(store, true);

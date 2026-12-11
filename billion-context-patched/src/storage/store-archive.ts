@@ -541,11 +541,13 @@ export function archiveBlock(
     let contentRowsDeleted = 0;
     host.db.transaction(() => {
         host.db.prepare("DELETE FROM blocks WHERE session_id = ? AND block_id = ?").run(sessionId, blockId);
+        const released: string[] = [row.summary_hash as string];
         releaseContent(host, row.summary_hash as string);
-        if (row.one_hash !== null && row.one_hash !== undefined) releaseContent(host, row.one_hash as string);
-        const zero = host.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
-        contentRowsDeleted = zero.n;
-        host.db.prepare("DELETE FROM content WHERE refcount <= 0").run();
+        if (row.one_hash !== null && row.one_hash !== undefined) {
+            released.push(row.one_hash as string);
+            releaseContent(host, row.one_hash as string);
+        }
+        contentRowsDeleted = collectZeroRefIn(host, released);
         // Publish only after the sweep, while append failures can still roll it back.
         appendFileSync(exportPath, archiveLine);
     });

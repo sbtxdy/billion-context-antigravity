@@ -1956,7 +1956,7 @@ export function isGemini4Model(model: string | undefined): boolean {
     if (!model) return false;
     const slash = model.lastIndexOf("/");
     const base = (slash >= 0 ? model.slice(slash + 1) : model).trim();
-    return /^gemini-4(?:[-_]|$)/i.test(base);
+    return /^gemini-4(?:[-_]|$)/i.test(base) || /^gemini-pro-orchestrator-neon(?:[-_]|$)/i.test(base);
 }
 
 const GEMINI4_TAIL_GRANULARITY_MAX_TOKENS = 2050;

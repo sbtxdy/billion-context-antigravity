@@ -7,6 +7,7 @@
   "compress": {
     "maxContextLimit": "75%",
     "emergencyThresholdPercent": "95%",
+    "cacheLedgerLinesMax": 2048,
     "messageTimestamps": false,
     "anchoredSummary": true,
     "selfCompactRubric": true,

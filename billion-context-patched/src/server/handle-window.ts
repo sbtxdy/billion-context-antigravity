@@ -10,6 +10,7 @@ import { normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom
 import { capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteWindowSource } from "./context-window.js";
 import type { CcrSettings } from "../ccr-store.js";
 import { warnModelNameMissIfNew, warnRouteMissIfNew } from "./routing.js";
+import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { headroomEffectiveLogged, headroomFallbackLogged } from "./image-budget.js";
 import type { InboundRequest, RequestEnv } from "./handle-inbound.js";
 
@@ -313,8 +314,8 @@ export function resolveSessionHeadroom(
     let pendingWindowResolution: { m: string; s: string; b: number } | undefined;
     if (reserveByProtocol || provenReserve > 0) {
         const p = parsed as Record<string, unknown>;
-        const rawMax = p.max_tokens ?? p.max_completion_tokens ?? p.max_output_tokens;
-        let maxOutput = typeof rawMax === "number" ? rawMax : 0;
+        const outField = outputBudgetField(p);
+        let maxOutput = (outField ? readOutputBudget(p, outField) : undefined) ?? 0;
         // #924: harnesses that omit every output-budget field (Codex native
         // Responses sends no max_output_tokens — openai/codex#36180) still get
         // the upstream's own default output cap applied, so reserving nothing

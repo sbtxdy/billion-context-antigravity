@@ -5,10 +5,10 @@ import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type Config } from "acp-kernel";
-import type { ProxyOptions } from "./config.js";
+import { resolveMessageTimestamps, type ProxyOptions } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { resolveMessageTimestamps } from "./config.js";
+import { bindCoreMessageTimestamps } from "./compress-tool.js";
 import { loadRegistry } from "./registry.js";
 import { upstreamTimeoutMs } from "./fetch-util.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
@@ -136,10 +136,12 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // #7791: the kernel's own diagnostics must not reach a terminal through a raw
     // console call — the sink decides per lane (inline lanes are embedded in a
     // host TUI; this lane's stderr legs are the logger's business).
+    const bootMessageTimestamps = resolveMessageTimestamps(opts.compress);
     const core = createCore({
-        ...(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : {}),
+        ...(bootMessageTimestamps ? { timestamps: true } : {}),
         ...kernelWarnSink("server"),
     });
+    bindCoreMessageTimestamps(core, bootMessageTimestamps);
     const config: Config = opts.kernelConfig;
     const log = (level: string, msg: string) => logMsg(opts, level, msg);
     // #300: per-server identity stamped into the x-bili-hop marker on outbound

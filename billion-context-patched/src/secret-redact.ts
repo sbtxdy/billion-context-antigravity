@@ -141,6 +141,21 @@ const SECRET_RULES: readonly SecretRule[] = [
         re: /\bAIza[0-9A-Za-z_-]{35}\b/g,
         format: (match) => tokenTag("google_api_key", match),
     },
+    // Google OAuth2 access tokens (ya29.<payload>)
+    {
+        kind: "google_oauth_token",
+        re: /(?<![A-Za-z0-9._-])ya29\.[0-9A-Za-z._-]{20,}/g,
+        format: (match) => tokenTag("google_oauth_token", match),
+    },
+    // Explicit Google API key header/kv pairs (e.g. x-goog-api-key: <secret>)
+    {
+        kind: "google_api_key",
+        re: /(\bx-goog-api-key\b["']?[ \t]*[:=][ \t]*)(["']?)([A-Za-z0-9._~+\/-]{12,128})\2/gi,
+        format: (_match, prefix, quote, value) => {
+            if (isPlaceholderValue(value)) return null;
+            return `${prefix}${quote}${tokenTag("google_api_key", value)}${quote}`;
+        },
+    },
     // GitHub classic & fine-grained PATs
     {
         kind: "github_token",
@@ -176,6 +191,16 @@ const SECRET_RULES: readonly SecretRule[] = [
         kind: "bearer_jwt",
         re: /\b(Bearer[ \t]+)(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gi,
         format: (_match, prefix, jwt) => `${prefix}${tokenTag("bearer_jwt", jwt)}`,
+    },
+    // High-confidence opaque Bearer tokens (non-JWT, >=20 chars with digits/entropy)
+    {
+        kind: "bearer_token",
+        re: /\b(Bearer[ \t]+)([A-Za-z0-9._~+\/-]{20,}={0,2})(?![A-Za-z0-9._~+\/=-])/gi,
+        format: (_match, prefix, tok) => {
+            if (isPlaceholderValue(tok)) return null;
+            if (/^eyJ/i.test(tok) || !/\d/.test(tok)) return null;
+            return `${prefix}${tokenTag("bearer_token", tok)}`;
+        },
     },
     // Database / proxy / HTTP URL inline credentials (scheme://user:PASS@host)
     {
