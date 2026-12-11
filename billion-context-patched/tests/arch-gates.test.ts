@@ -80,6 +80,13 @@ const { checkTestImportGraph } = (await import(graphSpec)) as {
     };
 };
 
+const hygieneSpec = "../scripts/check-repo-hygiene.mjs";
+const { checkArchitectureBoundaries } = (await import(hygieneSpec)) as {
+    checkArchitectureBoundaries: (repoRoot: string) => {
+        violations: Array<{ check: string; file: string; message: string }>;
+    };
+};
+
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PATCHED_DIR = path.resolve(TEST_DIR, "..");
 
@@ -404,6 +411,25 @@ test("checkTestImportGraph parses imports via AST and blocks orphan unreachable 
         const good = checkTestImportGraph(tmp);
         assert.equal(good.ok, true);
         assert.deepEqual(good.orphanSources, []);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+
+test("checkArchitectureBoundaries recursively blocks plans/, archives/, and specs/changes/ anywhere", () => {
+    const tmp = makeTempPatchedDir("bili-hygiene-recursive-");
+    try {
+        writeSource(tmp, "docs/plans/scratch.md", "# scratch\n");
+        writeSource(tmp, "billion-context-patched/archives/old.md", "# old\n");
+        writeSource(tmp, "billion-context-patched/specs/changes/c1.md", "# change\n");
+        writeSource(tmp, "billion-context-patched/src/ok.ts", "export const ok = 1;\n");
+
+        const res = checkArchitectureBoundaries(tmp);
+        assert.ok(res.violations.some((v) => v.file === "docs/plans/scratch.md"), "must block nested plans/");
+        assert.ok(res.violations.some((v) => v.file === "billion-context-patched/archives/old.md"), "must block nested archives/");
+        assert.ok(res.violations.some((v) => v.file === "billion-context-patched/specs/changes/c1.md"), "must block nested specs/changes/");
+        assert.equal(res.violations.filter((v) => v.file === "billion-context-patched/src/ok.ts").length, 0);
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }

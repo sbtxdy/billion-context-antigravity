@@ -86,6 +86,13 @@ const RETIRED_PATHS = [
     "billion-context-patched/kernel/src/filter",
 ];
 
+// Ephemeral AI planning/archive directories forbidden anywhere in the tree.
+const FORBIDDEN_RECURSIVE_DIR_PATTERNS = [
+    { re: /(?:^|\/)plans\//i, label: "ephemeral plans/ directory" },
+    { re: /(?:^|\/)archives\//i, label: "ephemeral archives/ directory" },
+    { re: /(?:^|\/)specs\/changes\//i, label: "ephemeral specs/changes/ directory" },
+];
+
 // Detects unsplit secret literals inside benchmark source files (must be
 // constructed dynamically at runtime so secret scanners never trip).
 const BENCHMARK_SECRET_PATTERNS = [
@@ -432,6 +439,19 @@ export function checkArchitectureBoundaries(repoRoot) {
                 file: retiredRel,
                 message: `Retired non-Antigravity directory/module must not be restored: ${retiredRel}`,
             });
+        }
+    }
+
+    for (const rel of listRepoFiles(repoRoot)) {
+        for (const { re, label } of FORBIDDEN_RECURSIVE_DIR_PATTERNS) {
+            if (re.test(rel)) {
+                violations.push({
+                    check: "arch-boundary",
+                    file: rel,
+                    message: `Forbidden ${label} must not be created or committed anywhere in the repository: ${rel}`,
+                });
+                break;
+            }
         }
     }
 

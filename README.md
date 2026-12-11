@@ -143,7 +143,7 @@ cd ..
 - `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
 - `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`compactPrompt`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `dedupReads`、`dedupCommands`、`purgeErrorInputs`、`shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
 - `sessions.gc`：默认开启双阈值安全自动清理（`enabled: true`, `maxAgeDays: 4`, `maxAgeDaysWithBlocks: 7`），清理超过 4 天的未压缩临时会话与超过 7 天不活跃的含压缩块冷置会话（严格守护在途与常驻活会话；在线清理归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」默认仅清理超期未压缩会话，严格保留已压缩会话）。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标，共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff: 2`、`deferInLoopFoldRefresh: true`、`protectedLatestTools: ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]` 与 `batchPrune.idleColdMinutes: 0` + `idleColdUseCalibratedTtl: true`（基于实测 TTL 校准的冷缓存空闲归档，默认 `1.15×`），并按模型族分别配置 `priceProfile` 缓存读写定价；Gemini 4（512k / `512000`，覆盖 `neon`/`carbon`/`argon`/`helix`/`hydrogen` 系列）默认 `62%` 起提醒（`gemini-4-hydrogen-xhigh` 单独 `78%`）/ `78%` 常规 / `88% → 74%` 无损 Snip / `90%` 紧急；Claude（840k / `840000`，覆盖 `opus`/`sonnet`/`haiku`/`fable` 系列）默认 `56%` 起提醒 / `72%` 常规 / `84% → 70%` 无损 Snip / `88%` 紧急。完整模型清单与阈值以 [`bili-antigravity.json`](./bili-antigravity.json) 为真源，可按需调整。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标（Gemini 4 与 Vertex Claude 两大模型族），共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff`、`deferInLoopFoldRefresh: true`、`protectedLatestTools`、基于实测 TTL 校准的冷缓存空闲归档（`idleColdUseCalibratedTtl: true`）以及分模型族的 `priceProfile` 缓存读写定价；完整模型清单、窗口上限与各级触发/无损 Snip 阈值统一以 [`bili-antigravity.json`](./bili-antigravity.json) 为唯一真源（避免文档与配置双源漂移），可按需调整。
 
 ---
 
@@ -152,7 +152,7 @@ cd ..
 在 `billion-context-patched/` 目录下可执行类型检查与测试：
 
 ```powershell
-# 一键快速总门禁（typecheck + 5 项静态门禁 + kernel 单测 + 代理侧 PBT + Metrics v2 离线断言）
+# 一键快速总门禁（typecheck + 5 项并行静态门禁 + kernel 单测 + 6 项红线契约快测 + 代理侧 PBT + Metrics v2 离线断言）
 npm run check:fast
 
 # 沙箱化实机代理端到端冒烟（独立临时目录与随机端口，不碰实机 8787 与真实库）
