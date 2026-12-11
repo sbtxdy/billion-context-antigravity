@@ -405,11 +405,7 @@ export function outboundPayloadBreakdown(
     reqUrl: string,
 ): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number } {
     const billingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(reqUrl) ? reqUrl : opts.upstream);
-    // Image token estimate caliber: the token estimate must judge what the wire
-    // will actually carry. The projection re-parses, so hand it a STRING view
-    // (parsedBody may be the already-parsed object; body may arrive as a Buffer).
-    const imageBodyStr = prepared.parsedBody !== undefined ? JSON.stringify(prepared.parsedBody) : (typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8"));
-    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageBodyStr, opts, billingUpstream);
+    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, prepared.parsedBody ?? prepared.body, opts, billingUpstream);
     // #1498-F2: a kernel-transform failure leaves processedMessages empty while
     // the outbound IS the raw client body — measure that view instead of arming
     // at wire overhead only (the mirror of localInputEstimate's fallback).

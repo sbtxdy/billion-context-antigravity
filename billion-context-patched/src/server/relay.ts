@@ -151,6 +151,7 @@ async function forwardCaptured({
         relayState.preSendEstimateSnapshot = recordMainSendForensics({
             prepared: relayState.prepared,
             wireBody: relayState.wireBody,
+            sentParsed: outbound.sentParsed,
             opts,
             upstreamUrl,
             headers,

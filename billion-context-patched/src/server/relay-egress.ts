@@ -8,7 +8,7 @@ import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibr
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { type ProxyOptions } from "../config.js";
 import type { fetchWithTimeout } from "../fetch-util.js";
-import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
+import { countImagesInParsedBody, upstreamHost } from "../image-tokens.js";
 import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskUrlForLog } from "../log-mask.js";
@@ -127,7 +127,7 @@ export function createNudgeBookingTracker(): NudgeBookingTracker {
 }
 
 export interface V1EgressHelpers {
-    v1Wrap: (b: string | Buffer) => string | Buffer;
+    v1Wrap: (body: string | Buffer, parsed?: Record<string, unknown> | null) => string | Buffer;
     finalizeEgress: (variant: string | Buffer) => string | Buffer;
     wireTransform?: (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[], replayOriginal?: boolean) => Record<string, unknown>;
 }
@@ -219,14 +219,14 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
                         : prev?.pendingMediaTailLatches,
         };
     };
-    const v1Wrap = (b: string | Buffer): string | Buffer => {
-        if (!v1Active || v1Meta === undefined || typeof b !== "string") return b;
+    const v1Wrap = (body: string | Buffer, parsed?: Record<string, unknown> | null): string | Buffer => {
+        if (!v1Active || v1Meta === undefined || typeof body !== "string" || parsed === null) return body;
         try {
-            const inner = JSON.parse(b) as Record<string, unknown>;
-            noteV1EgressInner(b);
+            const inner = parsed ?? JSON.parse(body) as Record<string, unknown>;
+            noteV1EgressInner(body);
             return JSON.stringify(wrapV1Internal(inner, v1Meta));
         } catch {
-            return b;
+            return body;
         }
     };
     const finalizeEgress = (variant: string | Buffer): string | Buffer => v1Wrap(variant);
@@ -260,7 +260,7 @@ interface PrepareOutboundEgressInput {
     log: (level: string, msg: string) => void;
 }
 
-export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init: RelayFetchInit; rawBase: string } | null {
+export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init: RelayFetchInit; rawBase: string; sentParsed: Record<string, unknown> | null } | null {
     const { req, res, opts, state, upstreamUrl, headers, proxyUrl, route, onWireBody, v1Helpers, nudgeTracker, log } = input;
     const prepared = state.prepared;
     // Show the final proxied URL (where the request actually lands) as the
@@ -287,10 +287,11 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
     // #2421: passthrough/side lanes forward Buffer bodies — normalize once so
     // they get the same dumps/ structured view as the string lane; non-JSON
     // payloads still fall out of the parse below (unchanged behavior).
+    let parsedWire = typeof state.wireBody === "string" && prepared?.body === state.wireBody ? prepared.parsedBody : undefined;
     if (opts.debug || bodyDumpEnabled()) {
         const wireText = typeof state.wireBody === "string" ? state.wireBody : state.wireBody.toString("utf8");
         try {
-            const parsed = JSON.parse(wireText);
+            const parsed = parsedWire ??= JSON.parse(wireText);
             if (opts.debug && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const top = parsed as Record<string, unknown>;
                 const wire = top.request && typeof top.request === "object" && !Array.isArray(top.request) && Array.isArray((top.request as Record<string, unknown>).contents)
@@ -335,7 +336,7 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
                 const sid = prepared?.session.id ?? "unknown";
                 const out = path.join(dumpDir, `req-${Date.now()}-${safeSessionId(sid)}.json`);
                 try {
-                    const pretty = JSON.stringify(JSON.parse(wireText), null, 2);
+                    const pretty = JSON.stringify(parsed, null, 2);
                     fs.writeFileSync(out, `${DUMP_PLAINTEXT_BANNER}\n${pretty}`);
                 } catch {
                     fs.writeFileSync(out, `${DUMP_PLAINTEXT_BANNER}\n${wireText}`);
@@ -399,25 +400,30 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
     // ids are HEADERS. Never folded into the header JSON. Evidence table:
     // never pruned, and this must NEVER break the request path.
     const dispatcher = proxyDispatcher(proxyUrl);
-    // #7693: the auto image-shed byte-budget backstop was removed — the proxy no
-    // longer trims images from the outbound copy. An oversized frame reaches the
-    // upstream as-is and a size rejection answers with the size diagnosis (the
-    // close-1009 path below); trimming images is the user's job, not the proxy's.
-    const outboundCopyRewritten = false;
-    if (req.method !== "GET" && req.method !== "HEAD") {
-        if (typeof state.wireBody === "string") {
-            state.wireBody = scrubLoneSurrogatesOnWire(state.wireBody);
-        }
+    const sendsBody = req.method !== "GET" && req.method !== "HEAD";
+    if (sendsBody && typeof state.wireBody === "string") {
+        const scrubbed = scrubLoneSurrogatesOnWire(state.wireBody);
+        if (scrubbed !== state.wireBody) parsedWire = undefined;
+        state.wireBody = scrubbed;
     }
     // #7587: make telemetry-bloat visible at the point where the final bytes
     // are known. Parsing every request would be wasteful, so this runs only
     // for debug sessions or oversized bodies — exactly the cases where the
     // breakdown pays for itself.
     const wireBytes = typeof state.wireBody === "string" ? Buffer.byteLength(state.wireBody) : state.wireBody.byteLength;
-    if (opts.debug || wireBytes >= 1024 * 1024) {
+    const reportFieldSizes = opts.debug || wireBytes >= 1024 * 1024;
+    if (parsedWire === undefined && (reportFieldSizes || (prepared && sendsBody && !prepared.sidePassthrough))) {
         try {
-            const wireText = typeof state.wireBody === "string" ? state.wireBody : state.wireBody.toString("utf8");
-            const sizes = formatForwardFieldSizes(JSON.parse(wireText));
+            parsedWire = JSON.parse(typeof state.wireBody === "string" ? state.wireBody : state.wireBody.toString("utf8"));
+        } catch {
+            parsedWire = null;
+        }
+    }
+    const sentParsed = parsedWire && typeof parsedWire === "object" && !Array.isArray(parsedWire)
+        ? parsedWire as Record<string, unknown> : null;
+    if (reportFieldSizes) {
+        try {
+            const sizes = formatForwardFieldSizes(sentParsed);
             if (sizes) log("info", `[${prepared?.session.id ?? "passthrough"}] [forward] field sizes: ${sizes}`);
         } catch { /* non-JSON bodies keep the existing behavior */ }
     }
@@ -499,7 +505,7 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
                 }
                 return null;
             }
-            const fuseMeasured = measuredOutbound(prepared);
+            const fuseMeasured = sentParsed ? measuredOutbound({ body: state.wireBody, parsedBody: sentParsed }) : undefined;
             const fuseRawTokens = fuseMeasured?.tokens;
             if (fuseMeasured !== undefined && fuseRawTokens !== undefined && fuseRawTokens > fuseWindow) {
                 // #7537 (owner ruling 2026-11-22): no estimate-based refusal —
@@ -518,7 +524,7 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
             }
         }
     }
-    const requestBody = req.method === "GET" || req.method === "HEAD" ? undefined : v1Helpers.v1Wrap(state.wireBody);
+    const requestBody = sendsBody ? v1Helpers.v1Wrap(state.wireBody, sentParsed) : undefined;
     const init: RelayFetchInit = {
         method: req.method ?? "GET",
         headers,
@@ -534,17 +540,10 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
     // image mass = billed total - textSide. Retries within this forward
     // (#5708/#5835 refolds) re-send near-identical image sets — first-send
     // facts stay the pairing source, same as noteForwardedBody's semantics.
-    if (prepared && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof state.wireBody === "string") {
-        // parsedBody (the pre-serialization object) avoids re-parsing the
-        // whole wire body here; a body that fails to parse carries no image
-        // facts to learn — skip exactly like the old raw-probe miss. When the
-        // egress transforms rewrote the bytes, though, the pre-rewrite object
-        // no longer describes the sent body — count the final string then.
+    if (prepared && sendsBody && typeof state.wireBody === "string" && sentParsed) {
         let nImages = 0;
         try {
-            nImages = outboundCopyRewritten
-                ? countImagesInRawBody(prepared.protocol, state.wireBody)
-                : countImagesInParsedBody(prepared.protocol, prepared.parsedBody ?? JSON.parse(state.wireBody));
+            nImages = countImagesInParsedBody(prepared.protocol, sentParsed);
         } catch { /* unparseable — no image facts */ }
         if (nImages > 0) {
             const learnUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
@@ -567,22 +566,19 @@ export function prepareOutboundEgress(input: PrepareOutboundEgressInput): { init
                     : baseMsgs;
             noteForwardedImageFacts(prepared.session, {
                 nImages,
-                // Overhead against the SENT bytes: parsedBody drifts from wireBody
-                // once an egress transform rewrites the body; when nothing was
-                // rewritten, measuring the serialized bytes is exactly what
-                // pre-#5131 measured — one fewer branch, identical value.
-                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, state.wireBody),
+                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, sentParsed),
                 host: upstreamHost(learnUpstream),
                 fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
             });
         }
     }
-    return { init, rawBase };
+    return { init, rawBase, sentParsed };
 }
 
 interface RecordMainSendForensicsInput {
     prepared: Prepared;
     wireBody: string | Buffer;
+    sentParsed: Record<string, unknown> | null;
     opts: ProxyOptions;
     upstreamUrl: string;
     headers: Record<string, string>;
@@ -590,18 +586,8 @@ interface RecordMainSendForensicsInput {
 }
 
 export function recordMainSendForensics(input: RecordMainSendForensicsInput): OutboundEstimateSnapshot | undefined {
-    const { prepared, wireBody, opts, upstreamUrl, headers, mySendSeq } = input;
+    const { prepared, wireBody, sentParsed, opts, upstreamUrl, headers, mySendSeq } = input;
     const sentBody = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
-    // #2078: ONE parse of the outbound body for the whole seam block — the
-    // estimate's projection, its wire-overhead term, and the image reserve
-    // each used to re-parse this same string independently.
-    let sentParsed: Record<string, unknown> | null;
-    try {
-        const p = JSON.parse(sentBody);
-        sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
-    } catch {
-        sentParsed = null;
-    }
     // Publish this send, not a historical usage baseline with a fresh timestamp.
     const est = outboundContextEstimates(prepared, sentBody, opts, upstreamUrl, sentParsed);
     // The char-count upper bound stays the published context value: it is

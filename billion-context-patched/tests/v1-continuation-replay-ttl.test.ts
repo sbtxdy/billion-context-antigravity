@@ -7,6 +7,8 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import type { Prepared } from "../src/server/prepared.ts";
+import { createNudgeBookingTracker, createV1EgressHelpers, prepareOutboundEgress, recordMainSendForensics } from "../src/server/relay-egress.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -15,6 +17,7 @@ import {
     _resetSessionsForTest,
     acquireInFlight,
     armV1ContinuationReplayExpiry,
+    createSession,
     getSession,
     markDirty,
     memoryReport,
@@ -59,6 +62,41 @@ function v1Env(
         request: inner,
     };
 }
+
+test("v1internal egress reuses the prepared object until the wire changes and isolates retries", (context) => {
+    const parser = context.mock.method(JSON, "parse");
+    const upstreamUrl = "http://127.0.0.1/v1internal:generateContent";
+    const opts = { upstream: upstreamUrl, debug: true, routes: {} } as ProxyOptions;
+    for (const text of ["unmodified", "scrub\ud800"]) {
+        const session = createSession("egress-reuse");
+        const parsedBody = { contents: [{ role: "user", parts: [{ text }] }] };
+        const body = JSON.stringify(parsedBody);
+        const prepared: Prepared = {
+            session, body, parsedBody, protocol: "google", stream: false, compressInjected: false,
+            processedMessages: [], originalMessages: [], model: MODEL,
+        };
+        const state = { prepared, wireBody: body, foldEpochAtStart: 0, clientDisconnected: false, preSendEstimateSnapshot: undefined, overflowArmed: false };
+        const v1Helpers = createV1EgressHelpers({
+            v1Active: true, v1Meta: { model: MODEL }, v1CountTokensEgress: false, isCountTokensReq: false,
+            mySendSeq: 1, getPrepared: () => prepared,
+        });
+        const outbound = prepareOutboundEgress({
+            req: { method: "POST", headers: {} } as http.IncomingMessage, res: {} as http.ServerResponse,
+            state, opts, upstreamUrl, headers: {}, v1Helpers, nudgeTracker: createNudgeBookingTracker(), log: () => {},
+        });
+        assert.ok(outbound);
+        recordMainSendForensics({ prepared, wireBody: state.wireBody, sentParsed: outbound.sentParsed, opts, upstreamUrl, headers: {}, mySendSeq: 1 });
+        const fullParses = parser.mock.calls.filter(call => call.arguments[0] === state.wireBody);
+        assert.equal(fullParses.length, text === "unmodified" ? 0 : 1);
+        if (text === "unmodified") assert.equal(outbound.sentParsed, parsedBody);
+        const expected = { contents: [{ role: "user", parts: [{ text: text.replace("\ud800", "\ufffd") }] }] };
+        assert.deepEqual(outbound.sentParsed, expected);
+        assert.equal(outbound.init.body, JSON.stringify({ model: MODEL, request: expected }));
+        const retry = { ...expected, generationConfig: { maxOutputTokens: 512 } };
+        assert.equal(v1Helpers.finalizeEgress(JSON.stringify(retry)), JSON.stringify({ model: MODEL, request: retry }));
+        assert.equal(session.transient?.v1ContinuationReplay?.body, JSON.stringify(retry));
+    }
+});
 
 test("v1ContinuationReplay TTL: clean vs truncated expiry, sendSeq guard, and inFlight protection", () => {
     _resetSessionsForTest();
