@@ -1,9 +1,15 @@
 # Runtime artifacts (proxy logs, PID, local caches)
 bili.log
 bili.log.*
+bili.log.archive/
 *.log
 bili-proxy.pid
 *.pid
+*.db-wal
+*.db-shm
+
+# Local reports (never committed)
+体检报告/
 
 # Dependencies & build outputs
 node_modules/
@@ -12,6 +18,8 @@ billion-context-patched/node_modules/
 billion-context-patched/kernel/node_modules/
 billion-context-patched/dist/
 billion-context-patched/kernel/dist/
+.esbuild-tmp/
+billion-context-patched/.esbuild-tmp/
 
 # Local env and scratch
 .env

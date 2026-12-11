@@ -48,11 +48,10 @@ function repoFiles(dir) {
     const seen = new Set();
     const raw = execFileSync(
         "git",
-        ["ls-files", "--cached", "--others", "--exclude-standard", "--", dir],
+        ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", dir],
         { cwd: root, encoding: "utf8" },
     );
-    for (const line of raw.split("\n")) {
-        const name = line.replace(/\r$/, "");
+    for (const name of raw.split("\0")) {
         if (!name || seen.has(name) || !existsSync(path.join(root, name))) continue;
         if (name.startsWith(prefix) && name.endsWith(".ts") && !name.endsWith(".d.ts")) {
             seen.add(name);

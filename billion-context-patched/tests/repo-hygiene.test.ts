@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -201,4 +202,31 @@ test("loadOptions defaults to loopback host 127.0.0.1 and Antigravity upstream",
     const opts = loadOptions({});
     assert.equal(opts.host, "127.0.0.1");
     assert.equal(opts.upstream, "https://daily-cloudcode-pa.googleapis.com");
+});
+
+test("checkRepoHygiene allows root .ignore and NUL-splits non-ASCII git paths with core.quotepath=true", () => {
+    const tmp = makeTempRepo();
+    try {
+        execFileSync("git", ["init", "-q"], { cwd: tmp });
+        execFileSync("git", ["config", "core.quotepath", "true"], { cwd: tmp });
+        mkdirSync(path.join(tmp, "billion-context-patched"), { recursive: true });
+        mkdirSync(path.join(tmp, "体检报告"), { recursive: true });
+        writeFileSync(path.join(tmp, "LICENSE"), VALID_LICENSE + "\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/LICENSE"), VALID_LICENSE + "\n", "utf8");
+        writeFileSync(path.join(tmp, ".ignore"), "体检报告/\n", "utf8");
+        writeFileSync(path.join(tmp, "体检报告/2026-12-11.md"), "# 体检报告\r\n", "utf8");
+
+        // Unignored non-ASCII directory must be detected verbatim (not octal-escaped) and its CRLF caught
+        const before = checkRepoHygiene(tmp);
+        assert.equal(before.ok, false);
+        assert.ok(before.violations.some((v) => v.check === "root-layout" && v.file === "体检报告"), `expected verbatim root-layout violation: ${JSON.stringify(before.violations)}`);
+        assert.ok(before.violations.some((v) => v.check === "encoding" && v.file === "体检报告/2026-12-11.md"), `expected verbatim encoding violation: ${JSON.stringify(before.violations)}`);
+
+        // Once ignored via .gitignore, root .ignore stays allowed and the local report directory passes cleanly
+        writeFileSync(path.join(tmp, ".gitignore"), "体检报告/\n", "utf8");
+        const after = checkRepoHygiene(tmp);
+        assert.equal(after.ok, true, `expected clean pass after ignoring report dir: ${JSON.stringify(after.violations)}`);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
 });

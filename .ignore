@@ -1,0 +1,20 @@
+# Agent and search ignore rules (mirrors runtime/build/local report noise)
+体检报告/
+node_modules/
+dist/
+billion-context-patched/node_modules/
+billion-context-patched/kernel/node_modules/
+billion-context-patched/dist/
+billion-context-patched/kernel/dist/
+.esbuild-tmp/
+billion-context-patched/.esbuild-tmp/
+bili.log
+bili.log.*
+bili.log.archive/
+*.log
+bili-proxy.pid
+*.pid
+*.db-wal
+*.db-shm
+tmp/
+.tmp/

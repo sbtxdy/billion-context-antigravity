@@ -43,6 +43,7 @@ const ROOT_ALLOWLIST = new Set([
     ...ROOT_NAMED_FILES,
     ".gitignore",
     ".gitattributes",
+    ".ignore",
     "billion-context-patched",
 ]);
 
@@ -99,13 +100,12 @@ function listRepoFiles(repoRoot) {
     if (existsSync(path.join(repoRoot, ".git"))) {
         const raw = execFileSync(
             "git",
-            ["ls-files", "--cached", "--others", "--exclude-standard"],
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             { cwd: repoRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
         );
         const out = [];
         const seen = new Set();
-        for (const line of raw.split("\n")) {
-            const rel = line.replace(/\r$/, "");
+        for (const rel of raw.split("\0")) {
             if (!rel || seen.has(rel)) continue;
             if (!existsSync(path.join(repoRoot, rel))) continue;
             seen.add(rel);
@@ -333,10 +333,10 @@ export function checkForbiddenTrackedArtifacts(repoRoot) {
     if (existsSync(path.join(repoRoot, ".git"))) {
         const raw = execFileSync(
             "git",
-            ["ls-files", "--cached"],
+            ["ls-files", "-z", "--cached"],
             { cwd: repoRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
         );
-        files = raw.split("\n").map((l) => l.replace(/\r$/, "")).filter(Boolean);
+        files = raw.split("\0").filter(Boolean);
     } else {
         files = [];
         const walk = (dir) => {

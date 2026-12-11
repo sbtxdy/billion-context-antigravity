@@ -1,7 +1,15 @@
 node_modules
 dist/
+kernel/dist/
+.esbuild-tmp/
 *.log
+bili.log.*
+bili.log.archive/
+*.pid
+*.db-wal
+*.db-shm
 .env
+.env.*
 *.tgz
 tmp/
 .tmp/
