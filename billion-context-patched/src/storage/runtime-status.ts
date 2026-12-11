@@ -29,8 +29,9 @@ import { log as loggerLog } from "../logger.js";
 import { maskPathsForPublish } from "../log-mask.js";
 import { safePrefix, safeSuffix } from "../text-safe.js";
 import { resolvedSqliteEngineInfo } from "./driver.js";
-import { sqliteOpenFailureHint, type UnifiedShadow } from "./shadow.js";
-import type { StorageMode } from "./shadow.js";
+import { sqliteOpenFailureHint } from "./shadow-policy.js";
+import type { UnifiedShadow } from "./shadow.js";
+import type { StorageMode } from "../knobs.js";
 
 /** The driver's no-engine error text — one predicate, used wherever the
  *  "is this actually an engine problem?" distinction matters (#5108). */

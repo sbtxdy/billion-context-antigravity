@@ -16,13 +16,10 @@
  * field, always guarded by those assertions.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, readSync, readdirSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { inflateRawSync } from "node:zlib";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent } from "./identity.js";
@@ -31,7 +28,81 @@ import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome }
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
+import {
+    ARCHIVE_LOG_NAME,
+    BLOCK_ARCHIVE_LOG_NAME,
+    messageRowReads,
+    sha256Hex,
+    StorageIntegrityError,
+    type BlockRow,
+    type CcrEntryRow,
+    type CheckpointRow,
+    type GcCandidateRow,
+    type GcPlan,
+    type GcPlanCandidate,
+    type IngestSessionInput,
+    type MessageIdContentRow,
+    type MessageRefContentRow,
+    type MessageRow,
+    type RefRow,
+    type SessionRow,
+    type SessionStorageStats,
+    type SessionSummaryRow,
+    type StorageCompactResult,
+    type StorageDiskSummary,
+    type UnifiedGcCandidate,
+    type WebSummaryRow,
+} from "./store-types.js";
+import {
+    CONTENT_ALGO_DEFLATE,
+    CONTENT_COMPRESS_MIN_BYTES,
+    dbFileIsAlreadyWal,
+    decodeContentBytes,
+    decodeInlineBlockBytes,
+    encodeContentBytes,
+    encodeInlineBlockBytes,
+    findLiveForeignWriterPid,
+    formatDbSize,
+    hasInlineBlockMagic,
+    isSharedTopologyPath,
+    likeEscape,
+    mapGcCandidateRow,
+    processAlive,
+    readLockPid,
+    rewriteArchiveLog,
+    serializeExtValue,
+    validateExtKey,
+    verifySqliteBackupQuickCheck,
+} from "./store-codec.js";
 import type { MessageContentStore } from "acp-kernel";
+
+export {
+    messageRowReads,
+    sha256Hex,
+    StorageIntegrityError,
+    StorageSecondWriterError,
+    type BlockRow,
+    type CcrEntryRow,
+    type CheckpointRow,
+    type GcPlan,
+    type IngestSessionInput,
+    type MessageIdContentRow,
+    type MessageRefContentRow,
+    type MessageRow,
+    type RefRow,
+    type SessionRow,
+    type SessionStorageStats,
+    type SessionSummaryRow,
+    type StorageCompactResult,
+    type StorageDiskSummary,
+    type UnifiedGcCandidate,
+    type WebSummaryRow,
+} from "./store-types.js";
+export {
+    dbFileIsAlreadyWal,
+    findLiveForeignWriterPid,
+    verifySqliteBackupQuickCheck,
+} from "./store-codec.js";
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
@@ -66,449 +137,6 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
-function rewriteArchiveLog(file: string, text: string): void {
-    const target = realpathSync(file);
-    const tmp = `${target}.${randomUUID()}.tmp`;
-    let fd: number | undefined;
-    try {
-        const mode = statSync(target).mode & 0o777;
-        fd = openSync(tmp, "wx", mode);
-        fchmodSync(fd, mode);
-        writeFileSync(fd, text);
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = undefined;
-        renameSync(tmp, target);
-    } finally {
-        if (fd !== undefined) closeSync(fd);
-        try { unlinkSync(tmp); } catch { /* rename already consumed the temporary file */ }
-    }
-}
-/** #4739 test instrumentation: message rows materialized by getMessages
- *  (including content decoding + media hydration). Production code never
- *  reads this; tests assert ordinary loads stop decoding the whole
- *  historical log. */
-export const messageRowReads = { count: 0 };
-
-/** Verify a SQLite backup file via a dedicated read-only query_only handle
- *  running `PRAGMA quick_check(1)`. Compatible with node:sqlite, bun:sqlite,
- *  and better-sqlite3 via openSqliteDatabase. Never creates a missing file. */
-export function verifySqliteBackupQuickCheck(filePath: string): { ok: boolean; detail: string } {
-    if (!existsSync(filePath)) return { ok: false, detail: "backup file does not exist" };
-    let size = 0;
-    try {
-        size = statSync(filePath).size;
-    } catch (err) {
-        return { ok: false, detail: String(err) };
-    }
-    if (size <= 0) return { ok: false, detail: "backup file is empty" };
-    let opened: ReturnType<typeof openSqliteDatabase> | null = null;
-    try {
-        opened = openSqliteDatabase(filePath);
-        opened.db.exec("PRAGMA query_only = ON");
-        opened.db.exec("PRAGMA busy_timeout = 5000");
-        const rows = opened.db.prepare("PRAGMA quick_check(1)").all() as Array<Record<string, unknown>>;
-        const values = rows
-            .map((row) => (row && typeof row === "object" ? String(Object.values(row)[0] ?? "") : String(row ?? "")))
-            .map((v) => v.trim())
-            .filter((v) => v.length > 0);
-        const detail = values.join("; ");
-        if (values.length === 1 && values[0]!.toLowerCase() === "ok") {
-            return { ok: true, detail: "ok" };
-        }
-        return { ok: false, detail: detail || "empty quick_check verdict" };
-    } catch (err) {
-        return { ok: false, detail: String((err as Error)?.message ?? err) };
-    } finally {
-        try {
-            opened?.db.close();
-        } catch { /* already closed */ }
-    }
-}
-export function sha256Hex(bytes: string | Buffer): string {
-    return createHash("sha256").update(bytes).digest("hex");
-}
-
-export interface SessionRow {
-    sessionId: string;
-    parentSessionId?: string | null;
-    forkPointSeq?: number | null;
-    /** #7658: the FLOW-clock watermark (MAX op_seq of the parent's
-     *  egress_flow at fork time) the four egress tables were copied at.
-     *  fork_point_seq carries the unified-message through-seq — NULL for
-     *  egress-on parents whose unified leg is frozen, so the egress fork
-     *  point needs its own carrier. NULL = no egress copy (egress-off or
-     *  the MySQL lane, which has no egress tables). */
-    forkEgressWatermark?: number | null;
-    protocol?: string | null;
-    label?: string | null;
-    title?: string | null;
-    hostTitle?: string | null;
-    /** #2960: owning agent namespace (metadata.pluginAgent, "proxy" for
-     *  bare proxy lanes) and the persistence-time upstream origin. Identity
-     *  metadata — R2.1 will make them part of the row key. */
-    namespace?: string;
-    origin?: string | null;
-    status?: string;
-    createdAt: number;
-    updatedAt: number;
-    nextBlockId: number;
-    nextRunId: number;
-    metaJson: string;
-    statsJson: string;
-    metadataJson: string;
-    /** Kernel-state fields with no dedicated tables yet, EXCLUDING
-     *  blocks/messageRefs/deadRefs/nextBlockId/nextRunId (those come from
-     *  tables). Key order inside is irrelevant — loadLegacyView rebuilds the
-     *  state object in mergeState field order. */
-    kstateJson: string;
-    /** View pointers: {tailSeqs: number[]|null, tailFolded: boolean,
-     *  pluginSnapshotSeqs?: number[]|null} (loadLegacyView's contract).
-     *  Content itself lives in messages. */
-    tailJson: string;
-    /** Verbatim CCR store JSON (dying subsystem, Phase 3 removes it). */
-    ccrJson: string | null;
-    /** #3133 ingest watermark: highest absolute message seq whose bytes this
-     *  index has verified (NULL = no trusted prefix → next save ingests
-     *  fully). Computed by ingestSession only (delta provenance or full-path
-     * alignment) — never by planners or callers; read via ingestWatermark(). */
-    lastIngestedSeq?: number | null;
-    /** #3841 reap journal: contents of reaped blocks (state.blocks lost
-     *  the entry, blockContents keeps the text). Served via loadLegacyView
-     *  merge into blockContents; never resurrects state.blocks. */
-    orphansJson?: string | null;
-}
-
-export interface MessageRow {
-    seq: number;
-    msgId: string;
-    /** Verbatim ref token from state.messageRefs.byRaw (may be "BLOCKED"). */
-    ref: string | null;
-    /** Numeric projection of ref (null when ref is null or non-numeric). */
-    refNum: number | null;
-    role: string;
-    kind: string;
-    /** Verbatim serialized message (includes id; exact parsed-file bytes). */
-    content: string;
-    /** #3133: sha256(content) as computed by the planner's intern pass —
-     *  lets ingestSession skip re-hashing every message on every save.
-     *  Identical value to sha256Hex(content); optional for direct callers. */
-    contentHash?: string;
-    /** #3762: media payloads split out of `content` (bytes live in the
-     *  content CAS, refcounted via message_media rows). Ingest-only —
-     *  readers always receive hydrated content. */
-    media?: { hash: string; bytes: string }[];
-    /** #4313: immutable local time-of-occurrence (epoch ms). Ingest input:
-     *  taken from the message's first-sight stamp when present, else the
-     *  per-batch sampled now. Readers: NULL for pre-v10 rows (no backfill).
-     *  Never UPDATEd once written — INSERT OR IGNORE keeps the first value. */
-    ts?: number | null;
-    /** #4390: position-independent identity (stored-bytes serialization
-     *  minus id/wireIndex) — the cross-save JOIN key. content_hash stays
-     *  the byte-faithful CAS key; identity is what remap/sweep/guard join
-     *  on, so a client head-truncation (wireIndex shift) no longer re-mints
-     *  the surviving generation. Optional for direct callers. */
-    identity?: string;
-}
-
-/** #4738: one stored message addressed by its mNNNNN ref number — the web
- *  hydration row, served when the resident window no longer carries the bytes. */
-export type MessageRefContentRow = { refNum: number; role: string; kind: string; content: string };
-
-/** #6029: one stored message addressed by its STABLE msg_id (the content-derived
- *  identity). Unlike ref_num — frozen at index time — msg_id never moves under a
- *  restampRefsToLedger renumbering, so it is the correct join key for the web
- *  hydration lane once the live ref space has diverged from the stored numbers. */
-export type MessageIdContentRow = { msgId: string; role: string; kind: string; content: string };
-
-export interface BlockRow {
-    blockId: string;
-    ord: number;
-    startSeq: number;
-    endSeq: number;
-    startRef: number | null;
-    endRef: number | null;
-    tier: number;
-    /** JSON of the full BlockView {text, count}. */
-    summary: string;
-    /** #5744: sha256(summary) computed by the planner — lets ingest
-     *  compare against the stored row BEFORE any CAS op, so an
-     *  unchanged block costs neither a re-hash nor a refcount dance. */
-    summaryHash: string;
-    /** JSON of the one-line BlockView, or null (legacy #401 collapse). */
-    one: string | null;
-    /** #5744: sha256(one), or null with `one`. */
-    oneHash: string | null;
-    supersedesBlockId: string | null;
-    active: boolean;
-    createdAt: number;
-    coveredHash: string;
-    /** Verbatim serialized CompressionBlock (includes summary). */
-    payloadJson: string;
-    /** #7439 ruling 2: self-contained summary bytes (inline, no content JOIN). */
-    summaryBytes?: string | null;
-    /** #7439 ruling 2: msgid of the first message in the block. */
-    startMsgid?: string | null;
-    /** #7439 ruling 2: msgid of the last message in the block. */
-    endMsgid?: string | null;
-    /** #7439 follow-up (C6): kernel-attested coverage bounds in the 1-based
-     *  flow display space (CoreMessage.ledgerSeq / refs #4316 L3). Bound when
-     *  the kernel could prove the fold covered a single contiguous span of
-     *  stamped messages; absent otherwise. Egress-on sessions bind block seq
-     *  coordinates from these (ingestSession); eg-off never reads them. */
-    provenStartSeq?: number;
-    provenEndSeq?: number;
-}
-
-export interface RefRow {
-    ord: number;
-    rawId: string;
-    /** Verbatim ref token ("m00123" or "BLOCKED"). */
-    ref: string;
-    refNum: number | null;
-}
-
-export interface CcrEntryRow {
-    ord: number;
-    key: string;
-    content: string;
-    /** #5744: sha256(content) from the planner — unchanged entries skip the
-     *  CAS bump/release round-trips entirely on steady-state ingests. */
-    contentHash: string;
-    /** #6785 step 6: the original text behind entry.hash (the byHash half
-     *  of the content store) — the slim ccr_json envelope has no bytes of
-     *  its own, the CAS behind these rows is the content home. */
-    origContent: string | null;
-    /** null with origContent null — the entry HAS a hash but its byHash
-     *  bytes are missing (the file lane stays authority); "" = hashless
-     *  entry (no original exists) or a legitimate empty original. */
-    origHash: string | null;
-}
-
-/** One checkpoint/replica row (Phase 2, #2671). `state_hash` never leaves
- *  the store — list/get return this projection only; the blob itself is
- *  read via checkpointState() when restoring. */
-export interface CheckpointRow {
-    cp_id: string;
-    session_id: string;
-    seq_at: number;
-    block_set_hash: string;
-    kind: "auto" | "manual" | "replica" | "fork_base";
-    created_at: number;
-    pinned: number;
-    label: string | null;
-}
-
-/** Summary row for the export/web list fast path (#2960 R2.1). Parity
- *  contract with the legacy walk in export.ts listSessions. updatedAt (#3199)
- *  = sessions.updated_at (ms epoch, last ingest time) — boot uses it as the
- *  alias savedAt when seeding label aliases from rows without decoding files. */
- export interface SessionSummaryRow {
-     sessionId: string;
-     title: string | undefined;
-     label: string | undefined;
-     protocol: string | undefined;
-     origin: string | undefined;
-     namespace: string;
-     blocks: number;
-     latestBlockAt: number | undefined;
-     contextTokens: number | undefined;
-     updatedAt: number;
-     /** #3928: 'active' or 'archived' — archived rows are tombstones kept for
-      *  restore (see archiveSession); the CLI surfaces both. */
-     status: string;
-     /** #7595: raw stored fields for the display-title fallback (the export
-      *  list + handoff need hostTitle separately from the merged `title`, and
-      *  the first block's topic/summary to fall back to when `title` is the
-      *  subagent dispatch boilerplate). `title` stays the merged
-      *  `hostTitle ?? title` for existing consumers. */
-     hostTitle?: string | null;
-     firstTopic?: string | null;
-     firstSummary?: string | null;
- }
-
-/** #2960 R2.2: row backing the WEB session list in full mode. Carries the
- *  JSON columns the web summaryOf needs (stats/metadata) plus block
- *  aggregates extracted from payloads (topic/summary lead of the first
- *  block, gross compressed tokens over ACTIVE blocks) — everything the
- *  bounded disk index used to decode whole envelope files for. */
- export interface WebSummaryRow {
-     sessionId: string;
-     title: string | undefined;
-     hostTitle: string | undefined;
-     label: string | undefined;
-     protocol: string | undefined;
-     origin: string | undefined;
-     /** #3928: 'active' or 'archived' (see SessionSummaryRow.status). */
-     status: string;
-     updatedAt: number;
-    statsJson: string;
-    metadataJson: string;
-    blocks: number;
-    firstTopic: string | null;
-    firstSummary: string | null;
-    activeCompressedTokens: number;
-    /** #B4 (KDD#25): non-system egress_state rows — set on a 7-table (egress)
-     *  instance (where the legacy `blocks` table is absent and the blocks
-     *  fields are zero); a >0 count marks a session that has egress records,
-     *  so isEmptyStub doesn't mistake a single-turn egress session for an
-     *  empty stub. Always 0 on legacy instances (their block/ledger signals
-     *  already cover it). */
-    egressRecords: number;
-}
-
-/** #3928: per-session footprint inside index.db, backing `bili sessions ls`.
- *  CAS ownership follows the references deleteSession releases: several
- *  references within one session can own one blob, while a pinned checkpoint
- *  retains its reference even after that session is removed. */
-export interface SessionStorageStats {
-    rows: {
-        sessions: number;
-        conversations: number;
-        messages: number;
-        media: number;
-        blocks: number;
-        deadRefs: number;
-        refs: number;
-        ccrEntries: number;
-        /** #6785 step 7: the reaped-block journal rows (orphan_blocks). */
-        orphanBlocks: number;
-        sessionExt: number;
-        checkpoints: number;
-        pinnedCheckpoints: number;
-        /** #5874: the L1 identity entry this session owns (l1_world, keyed
-         *  by the raw host session id). Zero for a never-observed session. */
-        l1Entries: number;
-        /** #6785 step 8: the row-backed CompressionState fields (state_fields). */
-        stateFields: number;
-    };
-    /** Bytes held in inline JSON columns of this session's rows (sessions
-     *  record + blocks payload_json + session_ext value_json) — everything
-     *  except the content-addressed blobs. */
-    inlineBytes: number;
-    /** CAS payload bytes whose last references are released by deletion. */
-    casExclusiveBytes: number;
-    /** Number of the distinct CAS rows represented by casExclusiveBytes. */
-    casExclusiveBlobs: number;
-    /** Referenced CAS blobs retained by other sessions or pinned checkpoints. */
-    casSharedBlobs: number;
-}
-
-/** #3928: one age-sweep candidate in a gc plan. */
-interface GcPlanCandidate {
-    sessionId: string;
-    label?: string;
-    updatedAt: number;
-}
-
-const CONTENT_ALGO_RAW = "sha256";
-const CONTENT_ALGO_DEFLATE = "sha256+deflate";
-const CONTENT_COMPRESS_MIN_BYTES = 256;
-/** 4-byte NUL-prefixed magic framing compressed inline blocks.summary_bytes BLOBs.
- *  Leading NUL cannot occur at byte 0 of valid UTF-8 JSON/text, guaranteeing zero
- *  collision with legacy uncompressed rows or external plaintext drift tampers. */
-const INLINE_BLOCK_DEFLATE_MAGIC = Buffer.from([0x00, 0x42, 0x43, 0x5a]); // "\0BCZ"
-
-function encodeContentBytes(bytes: Buffer): { algo: string; stored: Buffer } {
-    if (bytes.byteLength >= CONTENT_COMPRESS_MIN_BYTES) {
-        const compressed = deflateRawSync(bytes, { level: 3 });
-        if (compressed.byteLength * 10 < bytes.byteLength * 9) {
-            return { algo: CONTENT_ALGO_DEFLATE, stored: compressed };
-        }
-    }
-    return { algo: CONTENT_ALGO_RAW, stored: bytes };
-}
-
-/** Transparently decode a CAS blob back to its original UTF-8 byte sequence.
- *  Legacy 'sha256' rows return verbatim; 'sha256+deflate' rows inflate via node:zlib. */
-function decodeContentBytes(bytes: Buffer | Uint8Array, algo?: string | null): Buffer {
-    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-    if (algo !== CONTENT_ALGO_DEFLATE) return buf;
-    try {
-        return inflateRawSync(buf);
-    } catch {
-        // Fallback to raw bytes if a row was externally tampered or corrupted
-        // without updating algo, allowing downstream integrity/drift checks to catch it.
-        return buf;
-    }
-}
-
-function hasInlineBlockMagic(buf: Buffer): boolean {
-    return buf.byteLength >= INLINE_BLOCK_DEFLATE_MAGIC.byteLength
-        && buf[0] === INLINE_BLOCK_DEFLATE_MAGIC[0]
-        && buf[1] === INLINE_BLOCK_DEFLATE_MAGIC[1]
-        && buf[2] === INLINE_BLOCK_DEFLATE_MAGIC[2]
-        && buf[3] === INLINE_BLOCK_DEFLATE_MAGIC[3];
-}
-
-function encodeInlineBlockBytes(text: string): Buffer {
-    const raw = Buffer.from(text, "utf8");
-    if (raw.byteLength >= CONTENT_COMPRESS_MIN_BYTES) {
-        const compressed = deflateRawSync(raw, { level: 3 });
-        if ((compressed.byteLength + INLINE_BLOCK_DEFLATE_MAGIC.byteLength) * 10 < raw.byteLength * 9) {
-            return Buffer.concat([INLINE_BLOCK_DEFLATE_MAGIC, compressed]);
-        }
-    }
-    return raw;
-}
-
-function decodeInlineBlockBytes(bytes: Buffer | Uint8Array | string): string {
-    const buf = typeof bytes === "string"
-        ? Buffer.from(bytes, "utf8")
-        : Buffer.isBuffer(bytes)
-            ? bytes
-            : Buffer.from(bytes);
-    if (!hasInlineBlockMagic(buf)) return buf.toString("utf8");
-    try {
-        return inflateRawSync(buf.subarray(INLINE_BLOCK_DEFLATE_MAGIC.byteLength)).toString("utf8");
-    } catch {
-        return buf.toString("utf8");
-    }
-}
-
-/** #3928: read-only gc prediction (see UnifiedStore.gcPlan). */
-export interface GcPlan {
-    /** Age cutoff in ms; null when days <= 0 (no age-sweep planned). */
-    cutoff: number | null;
-    candidates: GcPlanCandidate[];
-    zeroRefRows: number;
-    zeroRefBytes: number;
-    pageSize: number;
-}
-
-/** Candidate row evaluated by pure-SQLite safe uncompressed-session GC. */
-export interface UnifiedGcCandidate {
-    sessionId: string;
-    updatedAt: number;
-    statsJson: string;
-    metadataJson: string;
-    blockCount: number;
-    orphanCount: number;
-    ccrBytes: number;
-}
-
-interface GcCandidateRow {
-    session_id: string;
-    updated_at: number;
-    stats_json: string;
-    metadata_json: string;
-    block_count: number;
-    orphan_count: number;
-    ccr_bytes: number;
-}
-
-function mapGcCandidateRow(r: GcCandidateRow): UnifiedGcCandidate {
-    return {
-        sessionId: r.session_id,
-        updatedAt: r.updated_at,
-        statsJson: r.stats_json,
-        metadataJson: r.metadata_json,
-        blockCount: r.block_count,
-        orphanCount: r.orphan_count,
-        ccrBytes: r.ccr_bytes,
-    };
-}
-
 const GC_CANDIDATE_SELECT =
     `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
             (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
@@ -521,275 +149,6 @@ const GC_CANDIDATE_SELECT =
              ) h
              JOIN content c ON c.hash = h.hash) AS ccr_bytes
      FROM sessions s`;
-
-/** Disk footprint and CAS compression summary for the dashboard health card. */
-export interface StorageDiskSummary {
-    dbPath: string;
-    dbBytes: number;
-    walBytes: number;
-    totalBytes: number;
-    contentRows: number;
-    compressedRows: number;
-    uncompressedBytes: number;
-    storedBlobBytes: number;
-    activeSessions: number;
-    archivedSessions: number;
-}
-
-/** Summary returned by lossless in-place storage compaction. */
-export interface StorageCompactResult {
-    contentCompressed: number;
-    contentSavedBytes: number;
-    blocksCompressed: number;
-    blocksSavedBytes: number;
-    zeroRefDeleted: number;
-    /** Rows reclaimed from legacy discontinued `eg_debug` diagnostic table (table schema retained). */
-    egDebugDeleted?: number;
-    /** Rows reclaimed from legacy discontinued `egress_usage` table (table schema retained). */
-    egressUsageDeleted?: number;
-    vacuumed: "full" | "incremental" | "none";
-    aborted?: boolean;
-    bytesBefore: number;
-    bytesAfter: number;
-    durationMs: number;
-}
-
-export interface IngestSessionInput {
-    session: SessionRow;
-    messages: MessageRow[];
-    blocks: BlockRow[];
-    deadRefs: { ord: number; ref: string; refNum: number; recordedAt: number }[];
-    refs: RefRow[];
-    ccrEntries: CcrEntryRow[];
-    /** Plan-space pointer sequences (indices into `messages`), if the caller
-     *  has them. ingestSession rewrites both the rows and these pointers to
-     *  absolute seqs before insert — see remapPlanSeqs. */
-    pluginSnapshotSeqs?: number[] | null;
-    tailSeqs?: number[] | null;
-    /** Serialized orphan map (Record<blockId, {one, full}>) — blockContents
-     *  entries whose block is absent from state.blocks (#4216/#4242: the reap
-     *  shape is REPRESENTABLE; rides the same transaction so the session row,
-     *  blocks and tail keep advancing). MERGE semantics on write: existing
-     *  journal entries survive, because LazyBlockContents means a live
-     *  session's in-memory map may not carry entries trimmed earlier. */
-    orphansJson?: string | null;
-    /** #6785 step 8: the unbounded CompressionState fields as one row each
-     *  (field → JSON value) — the kstate slim split. The kstateJson column
-     *  keeps only the bounded fields; rows are upserted on change and a row
-     *  for a field that becomes undefined is dropped (bounded ≤ 9). */
-    stateFields?: Record<string, string>;
-}
-
-/** Extension-namespace guards (#3069): keys/namespaces are non-empty
- *  printable ASCII-range strings up to 256 chars — loose by design (callers
- *  namespace by convention like "r3:" / "web:" / "lane:"), hostile by
- *  accident is what we guard, not hostile by design. */
-const EXT_KEY_MAX = 256;
-const EXT_VALUE_MAX_BYTES = 4 * 1024 * 1024;
-
-function validateExtKey(value: string, what: string): void {
-    if (typeof value !== "string" || value.length === 0 || value.length > EXT_KEY_MAX) {
-        throw new Error(`[storage] extension ${what} must be a non-empty string of at most ${EXT_KEY_MAX} characters`);
-    }
-    for (let i = 0; i < value.length; i++) {
-        const c = value.charCodeAt(i);
-        if (c < 0x20 || c === 0x7f) {
-            throw new Error(`[storage] extension ${what} must not contain control characters`);
-        }
-    }
-}
-
-function serializeExtValue(value: unknown): string {
-    const json = JSON.stringify(value);
-    if (json === undefined) {
-        throw new Error("[storage] extension values must be JSON-serializable (undefined/functions are not)");
-    }
-    if (Buffer.byteLength(json, "utf8") > EXT_VALUE_MAX_BYTES) {
-        throw new Error(`[storage] extension value exceeds ${EXT_VALUE_MAX_BYTES} bytes — store large payloads in the content CAS instead`);
-    }
-    return json;
-}
-
-/** Escapes LIKE metacharacters for the ESCAPE '\\' clause used by listKv. */
-function likeEscape(prefix: string): string {
-    return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);
-}
-
-
-
-/**
- * #4175: raised when PRAGMA quick_check fails at open. Migrations must never
- * run against a corrupt file, so this fires BEFORE migrateSchema (and from the
- * migration catch for large stores, where the scan was size-skipped); the
- * shadow layer catches it and STARTS WITHOUT THE INDEX — loud alarm, files
- * left EXACTLY in place (no automatic rename/repair/copy/rebuild; auto-
- * recovery from JSON withdrawn because full data recovery cannot be
- * guaranteed without operator involvement). A FAIL verdict is never cached —
- * every boot re-scans fresh; the operator's manual fix (back up, then move
- * index.db{-wal,-shm} aside by hand, start again) is named in the alarm.
- */
-export class StorageIntegrityError extends Error {
-    constructor(public readonly dbPath: string, public readonly detail: string) {
-        super(`[storage] integrity quick_check failed for ${dbPath}: ${detail}`);
-        this.name = "StorageIntegrityError";
-    }
-}
-
-/** #4612: human-readable byte sizing for vacuum start/finish logs.
- *  */
-function formatDbSize(bytes: number): string {
-    if (bytes < 0) return "?";
-    const units = ["B", "KiB", "MiB", "GiB"];
-    let v = bytes;
-    let i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-        v /= 1024;
-        i++;
-    }
-    return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
-}
-
-/** #4175: true when a pid belongs to a live process (EPERM = alive, foreign user). */
-function processAlive(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return (err as NodeJS.ErrnoException).code === "EPERM";
-    }
-}
-
-function readLockPid(lockFilePath: string): { pid: number | null; alive: boolean } {
-    try {
-        if (!existsSync(lockFilePath)) return { pid: null, alive: false };
-        const parsed = JSON.parse(readFileSync(lockFilePath, "utf8")) as { pid?: unknown };
-        const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
-        if (pid === null) return { pid: null, alive: false };
-        return { pid, alive: processAlive(pid) };
-    } catch {
-        return { pid: null, alive: false };
-    }
-}
-
-/** #4175/#8167: scan primary `<db>.lock` AND per-PID sibling `<db>.lock.<pid>`
- *  peer lockfiles so a second writer remains visible even after the first writer
- *  exits and unlinks the primary lock. Self-cleans dead/corrupt peer files. */
-export function findLiveForeignWriterPid(dbPath: string, excludePid: number = process.pid): number | null {
-    const lockPath = `${dbPath}.lock`;
-    const primary = readLockPid(lockPath);
-    if (primary.alive && primary.pid !== null && primary.pid !== excludePid) {
-        return primary.pid;
-    }
-    const dir = dirname(dbPath);
-    const peerPrefix = `${basename(dbPath)}.lock.`;
-    let entries: string[];
-    try {
-        entries = readdirSync(dir);
-    } catch {
-        return null;
-    }
-    for (const name of entries) {
-        if (!name.startsWith(peerPrefix)) continue;
-        const suffix = name.slice(peerPrefix.length);
-        if (!/^\d+$/.test(suffix)) continue;
-        const peerPath = join(dir, name);
-        const res = readLockPid(peerPath);
-        if (res.alive && res.pid !== null) {
-            if (res.pid !== excludePid) return res.pid;
-        } else {
-            try {
-                unlinkSync(peerPath);
-            } catch {
-                /* best-effort cleanup of stale peer lock */
-            }
-        }
-    }
-    return null;
-}
-
-/** @deprecated Public export surface only — no code path inside this repo
- *  throws it anymore (owner decision 2026-10-31: whatever lanes are involved,
- *  a second-writer condition NEVER blocks startup, it reports and coexists).
- *  Under the withdrawn #5046/B policy (2026-10-29→10-30) callers could opt
- *  into secondWriterPolicy:"degrade" and this error made the open REFUSE when
- *  a live foreign bili process held <db>.lock outside a proven cross-lane
- *  share (#3923/#3959). Owner decision 2026-10-31: multiple processes writing
- *  one index.db IS the supported topology (#5082/#5091) — SQLite WAL is
- *  multi-process safe on a local filesystem — so the condition went back to
- *  informational reporting plus the web/status surface; the genuine hazard,
- *  two instances writing the SAME session, alarms via the split-brain contest.
- *  Kept exported for external code that still imports/catches it. */
-export class StorageSecondWriterError extends Error {
-    readonly pid: number;
-    readonly dbPath: string;
-    constructor(pid: number, dbPath: string) {
-        super(`another bili process (pid ${pid}) is already writing ${dbPath}`);
-        this.name = "StorageSecondWriterError";
-        this.pid = pid;
-        this.dbPath = dbPath;
-    }
-}
-
-const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
-
-/**
- * #2195 release-gate fix (e2e-fake-codex failure, 2026-11-13_release-v0.1.214):
- * true when the SQLite file header already declares WAL (magic + header bytes
- * 18-19 == 0x02, 0x02). Reads only the 100-byte SQLite header with no database
- * lock — safe under concurrent writers and immune to large-file OOM/2 GiB cap.
- */
-export function dbFileIsAlreadyWal(dbPath: string): boolean {
-    let fd: number | undefined;
-    try {
-        fd = openSync(dbPath, "r");
-        const head = Buffer.allocUnsafe(100);
-        const bytesRead = readSync(fd, head, 0, 100, 0);
-        if (bytesRead < 100) return false;
-        if (!head.subarray(0, 16).equals(SQLITE_HEADER_MAGIC)) return false;
-        return head[18] === 0x02 && head[19] === 0x02;
-    } catch {
-        return false; // file absent/unreadable → not WAL → let the pragma decide
-    } finally {
-        if (fd !== undefined) {
-            try {
-                closeSync(fd);
-            } catch {
-                // ignore close errors on read probe
-            }
-        }
-    }
-}
-
-function isSameFilesystemPath(a: string, b: string): boolean {
-    const ra = resolve(a);
-    const rb = resolve(b);
-    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-}
-
-function isPathUnderTemp(targetPath: string): boolean {
-    const normTarget = resolve(targetPath);
-    const normTmp = resolve(tmpdir());
-    if (process.platform === "win32") {
-        const lt = normTarget.toLowerCase();
-        const lb = normTmp.toLowerCase();
-        const prefix = lb.endsWith(sep) ? lb : lb + sep;
-        return lt === lb || lt.startsWith(prefix);
-    }
-    const prefix = normTmp.endsWith(sep) ? normTmp : normTmp + sep;
-    return normTarget === normTmp || normTarget.startsWith(prefix);
-}
-
-function isSharedTopologyPath(dbPath: string): boolean {
-    if (!isSameFilesystemPath(dbPath, join(sessionsDir(), "index.db"))) return false;
-    if (
-        process.env.NODE_TEST_CONTEXT !== undefined &&
-        process.env.BILI_TEST_FORCE_SHARED_TOPOLOGY !== "1" &&
-        isPathUnderTemp(dbPath)
-    ) {
-        return false;
-    }
-    return true;
-}
 
 export class UnifiedStore {
     readonly engine: SqliteEngineName;
@@ -3111,12 +2470,12 @@ export class UnifiedStore {
 
     /** #3901/#3463: single append-only archive log — one JSON line per
      *  archived session, not one tiny file per session. */
-    static readonly ARCHIVE_LOG_NAME = "archive.jsonl";
+    static readonly ARCHIVE_LOG_NAME = ARCHIVE_LOG_NAME;
 
     /** #5312: block-granularity archive log — one JSON line per archived fold
      *  block. Separate from the session log so a block archive never rewrites
      *  (or is rewritten by) whole-session exports. */
-    static readonly BLOCK_ARCHIVE_LOG_NAME = "block-archive.jsonl";
+    static readonly BLOCK_ARCHIVE_LOG_NAME = BLOCK_ARCHIVE_LOG_NAME;
 
     /** #3901/#3463: archive one session. The full row bodies (messages,
      *  blocks, refs, dead refs, ccr, session_ext, unpinned checkpoints) are

@@ -22,14 +22,6 @@ export const BASELINE_RUNTIME_CYCLES = [
         "src/store.ts",
         "src/ttl-calibration.ts",
     ],
-    [
-        "src/storage/ingest.ts",
-        "src/storage/integrity-check.ts",
-        "src/storage/runtime-status.ts",
-        "src/storage/shadow.ts",
-        "src/storage/slim.ts",
-        "src/storage/store.ts",
-    ],
 ];
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);
