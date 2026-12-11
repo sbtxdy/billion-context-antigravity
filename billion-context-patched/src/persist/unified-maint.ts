@@ -1,0 +1,483 @@
+import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import * as path from "node:path";
+const { join } = path;
+import {
+    resolveArchiveAfterDays,
+    fileStorageUnified,
+    fileStorageJsonWriter,
+    fileStorageArchiveAfterDays,
+    fileStorageWalJournalSizeLimit,
+} from "../knobs.js";
+import { recordBackupOutcome } from "../storage/runtime-status.js";
+import { UnifiedShadow, hadIntegrityQuickCheckFailure } from "../storage/shadow.js";
+import {
+    verifySqliteBackupQuickCheck,
+    type GcPlan,
+    type SessionStorageStats,
+    type StorageCompactResult,
+    type StorageDiskSummary,
+    type UnifiedGcCandidate,
+} from "../storage/store.js";
+import {
+    SHADOW_REOPEN_COOLDOWN_MS,
+    getShadowReopenCooldownMsOverride,
+    type PersistHost,
+} from "./types.js";
+
+/** #3901/#3463: run the unified-store GC (age-sweep archive + zero-ref
+ *  collection + optional vacuum) through the live sidecar. Returns null
+ *  when the unified store is unavailable (legacy-only lanes). The
+ *  archive dir defaults to <sessions>/archive next to the envelopes. */
+export function unifiedGc(
+    host: PersistHost,
+    opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void } = {},
+): { archived: number; contentRowsDeleted: number } | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        const days = opts.archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
+        return host.shadow.gc({
+            archiveAfterDays: days,
+            archiveDir: opts.archiveDir ?? join(host.sessionsDir, "archive"),
+            vacuum: opts.vacuum,
+            ...(opts.excludeSessionIds ? { excludeSessionIds: opts.excludeSessionIds } : {}),
+            ...(opts.onArchived ? { onArchived: opts.onArchived } : {}),
+        });
+    } catch (err) {
+        host.log("warn", `[persist] unified gc failed: ${String(err)}`);
+        return null;
+    }
+}
+
+/** #4175: online consistent snapshot of the unified store (VACUUM INTO,
+ *  sqlite only). Default destination lives beside the archive dir so a
+ *  backups/ tree grows in one place: sessionsDir/backups/index-<ts>.db.
+ *  When using the default backups/ dir, rotates oldest snapshots beyond
+ *  `keep` (default 3) while never deleting the freshly created snapshot. */
+export function unifiedBackup(
+    host: PersistHost,
+    dst?: string,
+    opts: { keep?: number } = {},
+): { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string } {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    const backupsDir = join(host.sessionsDir, "backups");
+    const defaultTarget = dst === undefined;
+    const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
+    const existedBefore = existsSync(target);
+    try {
+        const bytes = host.shadow.backupInto(target, { verify: false });
+        const verdict = verifySqliteBackupQuickCheck(target);
+        if (!verdict.ok) {
+            if (!existedBefore) {
+                try { unlinkSync(target); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
+                try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
+            }
+            const error = `backup failed PRAGMA quick_check(1): ${verdict.detail}`;
+            host.log("warn", `[persist] unified backup rejected (${target}): ${error}`);
+            return { ok: false, error };
+        }
+        recordBackupOutcome(target, bytes);
+        let pruned = 0;
+        if (defaultTarget) {
+            const keep = Math.max(1, typeof opts.keep === "number" && Number.isFinite(opts.keep) ? Math.floor(opts.keep) : 3);
+            try {
+                const targetResolved = path.resolve(target);
+                const snapshots = readdirSync(backupsDir)
+                    .filter((f) => /^index-.*\.db$/.test(f))
+                    .map((f) => {
+                        const full = join(backupsDir, f);
+                        let mtimeMs = 0;
+                        try { mtimeMs = statSync(full).mtimeMs; } catch { /* skip race */ }
+                        return { full, name: f, mtimeMs };
+                    })
+                    .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+                for (const item of snapshots.slice(keep)) {
+                    if (path.resolve(item.full) === targetResolved) continue;
+                    try {
+                        unlinkSync(item.full);
+                        pruned++;
+                    } catch { /* best-effort rotation */ }
+                }
+            } catch { /* best-effort rotation */ }
+        }
+        host.log("info", `[persist] unified backup written: ${target} (${bytes} bytes${pruned > 0 ? `, rotated ${pruned} old backup(s)` : ""})`);
+        return { ok: true, path: target, bytes, pruned };
+    } catch (err) {
+        if (!existedBefore && existsSync(target)) {
+            try { unlinkSync(target); } catch { /* best-effort cleanup */ }
+            try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
+            try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
+        }
+        const error = String(err);
+        host.log("warn", `[persist] unified backup failed: ${error}`);
+        return { ok: false, error };
+    }
+}
+
+/** #3928: read-only prediction of unifiedGc for `bili storage gc --dry-run`.
+ *  Same mode gate as unifiedGc (null on legacy-only); DB-driven by design —
+ *  the plan must predict what the real run does, and the real run sees only
+ *  index.db. */
+export function unifiedGcPlan(host: PersistHost, archiveAfterDays?: number, now?: number): GcPlan | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        const days = archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
+        return host.shadow.gcPlan(days, now);
+    } catch {
+        return null;
+    }
+}
+
+export function unifiedListGcCandidates(host: PersistHost, cutoffMs: number): UnifiedGcCandidate[] {
+    if (!host.shadow || host.shadow.stats.disabled) return [];
+    try {
+        return host.shadow.listGcCandidates(cutoffMs);
+    } catch {
+        return [];
+    }
+}
+
+export function unifiedGetGcCandidate(host: PersistHost, sessionId: string): UnifiedGcCandidate | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.getGcCandidateById(sessionId);
+    } catch {
+        return null;
+    }
+}
+
+export function unifiedIsArchived(host: PersistHost, sessionId: string): boolean {
+    if (!host.shadow || host.shadow.stats.disabled) return false;
+    try {
+        return host.shadow.isArchived(sessionId);
+    } catch {
+        return false;
+    }
+}
+
+export function isWriterOff(host: PersistHost): boolean {
+    return host.writerOffActive();
+}
+
+export function unifiedStorageDiskSummary(host: PersistHost): StorageDiskSummary | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.storageDiskSummary();
+    } catch {
+        return null;
+    }
+}
+
+/** Signal any in-flight async storage compaction to abort at its next safe
+ *  batch boundary and await its completion (bounded by timeoutMs) before
+ *  graceful shutdown flushes and closes SQLite handles. */
+export async function requestCompactAbortAndWait(host: PersistHost, timeoutMs = 5_000): Promise<void> {
+    host.compactAbortRequested = true;
+    const inflight = host.compactPromise;
+    if (!inflight) return;
+    const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([
+            inflight.then(() => undefined, () => undefined),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, waitMs);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
+/** Losslessly compact legacy uncompressed content + inline block summary blobs,
+ *  ALWAYS taking a consistent online backup first. Refuses if another compact
+ *  is already running in-process, if backup fails, or if another live process
+ *  holds the DB write lock during a full VACUUM. */
+export function unifiedCompact(
+    host: PersistHost,
+    opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {},
+): {
+    ok: boolean;
+    backupPath?: string;
+    backupBytes?: number;
+    result?: StorageCompactResult;
+    conflictPid?: number;
+    inProgress?: boolean;
+    error?: string;
+} {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.compactInProgress) {
+        return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
+    }
+    const vacuum = opts.vacuum ?? "full";
+    if (vacuum === "full") {
+        const writer = host.unifiedActiveWriter();
+        if (writer !== null) {
+            return {
+                ok: false,
+                conflictPid: writer,
+                error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock; stop the other process first or use vacuum="incremental"`,
+            };
+        }
+    }
+    host.compactInProgress = true;
+    try {
+        const backup = host.unifiedBackup(undefined, { keep: opts.keepBackups });
+        if (!backup.ok) {
+            return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
+        }
+        try {
+            const result = host.shadow.compactStorage({ vacuum, batchSize: opts.batchSize });
+            if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
+            host.log(
+                "info",
+                `[persist] unified compact complete: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted}${result.egDebugDeleted ? ` egDebug=${result.egDebugDeleted}` : ""}${result.egressUsageDeleted ? ` egressUsage=${result.egressUsageDeleted}` : ""} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+            );
+            return {
+                ok: true,
+                backupPath: backup.path,
+                backupBytes: backup.bytes,
+                result,
+            };
+        } catch (err) {
+            const error = String(err);
+            host.log("warn", `[persist] unified compact failed: ${error}`);
+            const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
+            const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
+            return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+        }
+    } finally {
+        host.compactInProgress = false;
+    }
+}
+
+/** Event-loop-cooperative async variant of unifiedCompact with in-process
+ *  reentrancy lock, shutdown abort coordination, and automatic backup
+ *  rotation (used by POST /__bili/storage/compact). */
+export async function unifiedCompactAsync(
+    host: PersistHost,
+    opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {},
+): Promise<{
+    ok: boolean;
+    backupPath?: string;
+    backupBytes?: number;
+    result?: StorageCompactResult;
+    conflictPid?: number;
+    inProgress?: boolean;
+    error?: string;
+}> {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.compactAbortRequested) {
+        return { ok: false, error: "storage compact aborted: shutdown in progress" };
+    }
+    if (host.compactInProgress) {
+        return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
+    }
+    const vacuum = opts.vacuum ?? "full";
+    if (vacuum === "full") {
+        const writer = host.unifiedActiveWriter();
+        if (writer !== null) {
+            return {
+                ok: false,
+                conflictPid: writer,
+                error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock; stop the other process first or use vacuum="incremental"`,
+            };
+        }
+    }
+    host.compactInProgress = true;
+    const run = (async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (host.compactAbortRequested) {
+            return { ok: false, error: "storage compact aborted: shutdown in progress" };
+        }
+        const backup = host.unifiedBackup(undefined, { keep: opts.keepBackups });
+        if (!backup.ok) {
+            return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (host.compactAbortRequested) {
+            return {
+                ok: true,
+                backupPath: backup.path,
+                backupBytes: backup.bytes,
+                result: {
+                    contentCompressed: 0,
+                    contentSavedBytes: 0,
+                    blocksCompressed: 0,
+                    blocksSavedBytes: 0,
+                    zeroRefDeleted: 0,
+                    vacuumed: "none" as const,
+                    aborted: true,
+                    bytesBefore: 0,
+                    bytesAfter: 0,
+                    durationMs: 0,
+                },
+            };
+        }
+        try {
+            const result = await host.shadow!.compactStorageAsync({
+                vacuum,
+                batchSize: opts.batchSize,
+                shouldAbort: () => host.compactAbortRequested,
+            });
+            if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
+            host.log(
+                "info",
+                `[persist] unified compact ${result.aborted ? "aborted for shutdown" : "complete"}: content=${result.contentCompressed} (-${result.contentSavedBytes}B) blocks=${result.blocksCompressed} (-${result.blocksSavedBytes}B) zeroRef=${result.zeroRefDeleted}${result.egDebugDeleted ? ` egDebug=${result.egDebugDeleted}` : ""}${result.egressUsageDeleted ? ` egressUsage=${result.egressUsageDeleted}` : ""} vacuum=${result.vacuumed} (${result.bytesBefore} -> ${result.bytesAfter} bytes in ${result.durationMs}ms; backup=${backup.path ?? "-"})`,
+            );
+            return {
+                ok: true,
+                backupPath: backup.path,
+                backupBytes: backup.bytes,
+                result,
+            };
+        } catch (err) {
+            const error = String(err);
+            host.log("warn", `[persist] unified compact failed: ${error}`);
+            const pidMatch = /\[#4612\][^\r\n]*pid\s+(\d+)/i.exec(error);
+            const conflictPid = pidMatch ? Number(pidMatch[1]) : undefined;
+            return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, conflictPid, error };
+        }
+    })();
+    host.compactPromise = run;
+    try {
+        return await run;
+    } finally {
+        host.compactInProgress = false;
+        if (host.compactPromise === run) host.compactPromise = null;
+    }
+}
+
+/** #4612: live foreign writer on the unified db (#4175 lock discipline) —
+ *  the gc full-vacuum preflight signal for the CLI/HTTP surfaces. Null when
+ *  the unified store is unavailable or nobody else is provably writing. */
+export function unifiedActiveWriter(host: PersistHost): number | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.activeForeignWriter();
+    } catch {
+        return null; // sidecar degraded mid-call: no evidence of a writer
+    }
+}
+
+/** #3901/#3463: restore an archived session from its export file. */
+export function unifiedRestoreArchived(host: PersistHost, sessionId: string, archiveDir?: string): { ok: boolean; reason?: string } | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.restoreArchived(sessionId, { archiveDir: archiveDir ?? join(host.sessionsDir, "archive") });
+    } catch (err) {
+        host.log("warn", `[persist] unified restore failed: ${String(err)}`);
+        return null;
+    }
+}
+
+/** #3928: archive one session through the live sidecar (`bili sessions
+ *  archive`) — same single append-only archive log as the gc age-sweep. */
+export function unifiedArchiveSession(
+    host: PersistHost,
+    sessionId: string,
+    archiveDir?: string,
+): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.archiveSession(sessionId, { archiveDir: archiveDir ?? join(host.sessionsDir, "archive") });
+    } catch (err) {
+        host.log("warn", `[persist] unified archive failed: ${String(err)}`);
+        return null;
+    }
+}
+
+/** #5312: reversible single-block archive / restore (see UnifiedStore). */
+export function unifiedArchiveBlock(
+    host: PersistHost,
+    sessionId: string,
+    blockId: string,
+    archiveDir?: string,
+): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.archiveBlock(sessionId, blockId, { archiveDir: archiveDir ?? join(host.sessionsDir, "archive") });
+    } catch (err) {
+        host.log("warn", `[persist] unified block archive failed: ${String(err)}`);
+        return null;
+    }
+}
+
+export function unifiedRestoreBlock(
+    host: PersistHost,
+    sessionId: string,
+    blockId: string,
+    archiveDir?: string,
+): { ok: boolean; reason?: string } | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.restoreBlock(sessionId, blockId, { archiveDir: archiveDir ?? join(host.sessionsDir, "archive") });
+    } catch (err) {
+        host.log("warn", `[persist] unified block restore failed: ${String(err)}`);
+        return null;
+    }
+}
+
+export function liveShadow(host: PersistHost): UnifiedShadow {
+    if (!host.replicasAvailable()) throw new Error("[storage] replicas require the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs legacy-only");
+    return host.shadow as UnifiedShadow;
+}
+
+/** #3928: per-session index.db footprint for `bili sessions ls`. Null when
+ *  the unified store is unavailable (legacy-only lanes) — sizes then
+ *  degrade to the JSON-tree view. */
+export function unifiedSessionStorageStats(host: PersistHost, sessionId: string): SessionStorageStats | null {
+    if (!host.replicasAvailable()) return null;
+    try {
+        return liveShadow(host).sessionStorageStats(sessionId);
+    } catch {
+        return null; // sidecar degraded mid-call: sizes degrade to JSON-only
+    }
+}
+
+export function unifiedVacuum(host: PersistHost, mode: "full" | "incremental" = "full"): void {
+    liveShadow(host).vacuum(mode);
+}
+
+/** #5188: recover a sidecar whose FIRST synchronous open died on a
+ *  transient OS error (fd exhaustion under test/CI load, momentary
+ *  disk-full, a spike of EBUSY). Before this, one failure at
+ *  construction time degraded the whole process for its lifetime and the
+ *  fork raw-tail rebuild failed closed at replicasAvailable() (#5140's
+ *  409s). Two triggers share this attempt: the save path (the natural
+ *  "this store is still wanted" signal), gated by the long cooldown, and
+ *  replicasAvailable() (read path), which bypasses the cooldown but paces
+ *  itself on its own short interval — a read deserves a fresh availability
+ *  answer. Under the 2026-10-30 owner chain MaybeOpen DOES throw for
+ *  transient environment failures (that is how boot refuses), so this
+ *  in-process hook catches: the never-throw save/evict contract survives,
+ *  one log line per cooldown window, no sidecar until a later attempt
+ *  succeeds. A proven-corrupt index (hadIntegrityQuickCheckFailure) is
+ *  never retried in-process — alarm + operator hand-fix by design. */
+export function tryRecoverSidecar(host: PersistHost, force = false): void {
+    const args = host.syncSidecarOpen;
+    if (!args || host.shadow !== undefined) return;
+    if (hadIntegrityQuickCheckFailure()) return;
+    const now = Date.now();
+    if (!force && now < host.sidecarReopenNextAttemptAt) return;
+    const cooldown = getShadowReopenCooldownMsOverride() ?? SHADOW_REOPEN_COOLDOWN_MS;
+    host.sidecarReopenNextAttemptAt = now + cooldown;
+    try {
+        host.shadow = UnifiedShadow.maybeOpen(host.sessionsDir, process.env, args.legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter()) ?? undefined;
+    } catch (err) {
+        // Transient refusal class re-occurred mid-process (unreachable via
+        // boot — that path exits first — kept defensive per #5188):
+        // record loudly once per window, keep serving from envelopes.
+        // The 2026-11-21 proven-corruption refusal latches: no further
+        // in-process retries, the operator fixes the files by hand.
+        host.log("error", hadIntegrityQuickCheckFailure()
+            ? `[storage] sidecar reopen attempt REFUSED — the index is proven corrupt (${String(err)}); no further in-process retries (2026-11-21 refusal policy; operator hand-fix or BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1)`
+            : `[storage] sidecar reopen attempt failed (${String(err)}) — still envelope-served; will retry next window (#5188)`);
+        return;
+    }
+    if (host.shadow !== undefined) {
+        host.log("info", "[storage] unified sidecar recovered after a transient open failure — unified surfaces resume without a restart (#5188)");
+        return;
+    }
+}

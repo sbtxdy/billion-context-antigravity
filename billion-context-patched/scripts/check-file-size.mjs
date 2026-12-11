@@ -25,7 +25,6 @@ export const BASELINE_OVERSIZED_FILES = {
     "src/loop/adapter-google.ts": 1220,
     "src/loop/core.ts": 2582,
     "src/loop/tag-echo-filter.ts": 1744,
-    "src/persist.ts": 4799,
     "src/prefix-affinity.ts": 1299,
     "src/preflight.ts": 3642,
     "src/server.ts": 1786,
