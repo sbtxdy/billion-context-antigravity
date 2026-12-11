@@ -80,7 +80,7 @@ function longGeminiContents() {
 
 function startProxy(upstreamPort: number): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
+    setRegistryForTest({ "google/gemini-test": { limit: { context: 10_000, output: 2048 } } });
     return startServer({
         port: 0,
         host: "127.0.0.1",
@@ -131,6 +131,9 @@ test("e2e preflight (#829): a Gemini summary reply that streams although the cal
 
         const summaries = calls.filter((c) => c.summary);
         assert.ok(summaries.length >= 1, "preflight must have asked Gemini for a summary");
+
+        const cap = JSON.parse(summaries[0]!.raw).generationConfig.maxOutputTokens;
+        assert.ok(cap > 0 && cap <= 2048, "summary output must respect the model output ceiling");
 
         // The preflight request shape is Gemini's: contents + systemInstruction,
         // never the responses `instructions`/`input` pair.
@@ -218,7 +221,7 @@ test("Gemini tool screenshots reach the real preflight summary as recovery notes
         const response = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:streamGenerateContent?alt=sse`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": "google-tool-image-notes" },
-            body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: "You are a test assistant." }] }, generationConfig: { maxOutputTokens: 4096 } }),
+            body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: "You are a test assistant." }] }, generationConfig: { maxOutputTokens: 512 } }),
         });
         const body = await response.text();
         assert.equal(response.status, 200, body.slice(0, 300));

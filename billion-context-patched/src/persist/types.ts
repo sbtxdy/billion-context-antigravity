@@ -249,7 +249,7 @@ export interface PersistHost {
     readonly storageMode: StorageMode;
     readonly jsonWriterOff: boolean;
     readonly debounceMs: number;
-    readonly syncSidecarOpen: { legacyLoad: (rec: unknown) => LegacySessionLike | null } | null;
+    readonly syncSidecarOpen: { backgroundIntegrity?: boolean; legacyLoad: (rec: unknown) => LegacySessionLike | null } | null;
     readonly liveStorageStamp: "legacy" | "shadow" | "full";
 
     shadow: UnifiedShadow | undefined;

@@ -27,6 +27,7 @@ import {
     maybeRunInvariantJudge,
     type JudgeVerdict,
 } from "../src/invariant-judge.ts";
+import { measureGoogleRebuild } from "../src/server/token-estimate.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { _resetSessionsForTest, createSession, getSession } from "../src/session.ts";
 
@@ -39,6 +40,31 @@ function mulberry32(seed: number): () => number {
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
 }
+
+test("rebuild size probes preserve nudge stamps, pruning ledger, content store and request count", () => {
+    const core = createCore();
+    const rng = mulberry32(190341);
+    for (let trial = 0; trial < 18; trial++) {
+        const window = 7000 + Math.floor(rng() * 1000);
+        const config = applyCompressSettings(defaultConfig(window), window, {
+            batchPrune: { enabled: true, snipEnabled: true },
+            ccr: { enabled: true, minToolTokens: 100 },
+        }) as Config;
+        const session = createSession("size-probe-" + trial);
+        session.contentStore = { version: 1, byRef: {}, byHash: {} };
+        session.stats.lastInputTokens = window + 1;
+        session.stats.lastInputTokensSource = "usage";
+        const parsed: GoogleRequestBody = { contents: [
+            { role: "user", parts: [{ text: "begin" }] },
+            { role: "model", parts: [{ functionCall: { name: "read_file", args: { path: "/fixture" } } }] },
+            { role: "user", parts: [{ functionResponse: { name: "read_file", response: { output: "fixture ".repeat(9000 + trial) } } }] },
+        ] };
+        const snapshot = () => JSON.stringify([session.state, session.metadata, session.contentStore, session.stats]);
+        const before = snapshot();
+        assert.ok(measureGoogleRebuild(parsed, core, config, session) > 0);
+        assert.equal(snapshot(), before);
+    }
+});
 
 test("PBT: prepareGoogle recovers trailing turns swallowed by stale blocks without model:model pairs or judge violations", async () => {
     _resetSessionsForTest();

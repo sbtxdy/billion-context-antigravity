@@ -525,6 +525,7 @@ export async function prepareSessionAndHandleSideLane(
             stream: googlePathKind(urlPath) === "stream-generate",
             compressInjected: false,
             sidePassthrough: true,
+            sideV1Wrapped: v1Meta !== undefined,
         };
         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, bodyDoneT0, { dnsMs: tunnelDnsMs });
         await forward({ req, res, opts, body: sideBody, prepared: sidePrepared, core, config: reqConfig, log, route, instanceId, affinity });

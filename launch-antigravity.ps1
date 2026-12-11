@@ -105,6 +105,33 @@ $DashboardUrl    = "http://${UrlHost}:$Port/__bili/"
 $CloudCodeUrl    = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
 $AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
 
+function Invoke-DirectLoopbackRequest {
+    param([hashtable]$Options)
+    $request = [System.Net.HttpWebRequest]::Create([uri]$Options.Uri)
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 1000 * $Options.TimeoutSec
+    $request.ReadWriteTimeout = $request.Timeout
+    if ($Options.Method) { $request.Method = $Options.Method }
+    if ($Options.ContentType) { $request.ContentType = $Options.ContentType }
+    if ($Options.ContainsKey('Body')) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Options.Body)
+        $request.ContentLength = $bytes.Length
+        $stream = $request.GetRequestStream()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+    try { $response = $request.GetResponse() } catch [System.Net.WebException] {
+        $response = $_.Exception.Response
+        if ($null -eq $response) { throw }
+    }
+    try {
+        $reader = [IO.StreamReader]::new($response.GetResponseStream())
+        try {
+            return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $reader.ReadToEnd() }
+        } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
 function Test-ProxyHealthy {
     try {
         $iwrParams = @{
@@ -115,8 +142,10 @@ function Test-ProxyHealthy {
         }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
         }
-        $resp = Invoke-WebRequest @iwrParams
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false
@@ -133,8 +162,10 @@ function Get-ProxyHealth {
         }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
         }
-        $resp = Invoke-WebRequest @iwrParams
         if ($resp.StatusCode -ne 200) { return $null }
         if ($resp.Content) {
             try { return ($resp.Content | ConvertFrom-Json) } catch {}
@@ -155,8 +186,10 @@ function Get-ProxyStatus {
         }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
         }
-        $resp = Invoke-WebRequest @iwrParams
         if ($resp.StatusCode -ne 200) { return $null }
         if ($resp.Content) {
             try { return ($resp.Content | ConvertFrom-Json) } catch {}
@@ -170,72 +203,29 @@ function Wait-ProxyIdle {
         [int]$TimeoutSec = 60,
         [int]$PollIntervalMs = 500
     )
-    if ($TimeoutSec -le 0) {
-        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = 0 }
-    }
-    $readInFlight = {
-        param($StatusObj)
-        if ($null -eq $StatusObj) { return $null }
-        $rawVal = if ($StatusObj -is [System.Collections.IDictionary]) {
-            $StatusObj['inFlight']
-        } elseif ($StatusObj.PSObject.Properties['inFlight']) {
-            $StatusObj.inFlight
-        } else {
-            $null
-        }
-        if ($null -eq $rawVal) { return $null }
-        $parsed = 0
-        if ([int]::TryParse([string]$rawVal, [ref]$parsed)) {
-            return $parsed
-        }
-        return $null
-    }
-
-    $firstStatus = Get-ProxyStatus
-    $inFlight = & $readInFlight $firstStatus
-    if ($null -eq $inFlight) {
-        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = 0 }
-    }
-    if ($inFlight -le 0) {
-        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = 0 }
-    }
-
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $timeoutMs = $TimeoutSec * 1000
-    $lastInFlight = $inFlight
-    $lastLogMs = 0
-    Write-Host "[INFO] 检测到 $inFlight 个活跃请求正在传输，等待空闲后再重启代理（最多等待 ${TimeoutSec}s；加 -ForceRestart 可跳过等待）..." -ForegroundColor Cyan
-
-    while ($true) {
-        $elapsedMs = [int]$watch.ElapsedMilliseconds
-        $remainingMs = $timeoutMs - $elapsedMs
-        if ($remainingMs -le 0) {
-            break
+    $timeoutMs = [Math]::Max(0, $TimeoutSec) * 1000
+    $lastInFlight = $null
+    do {
+        $status = Get-ProxyStatus
+        if ($status -is [PSCustomObject] -or $status -is [System.Collections.IDictionary]) {
+            $hasCount = if ($status -is [System.Collections.IDictionary]) { $status.Contains('inFlight') } else { $null -ne $status.PSObject.Properties['inFlight'] }
+            if (-not $hasCount) {
+                return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = $watch.ElapsedMilliseconds }
+            }
+            $count = 0
+            if ([int]::TryParse([string]$status.inFlight, [ref]$count) -and $count -ge 0) {
+                $lastInFlight = $count
+                if ($count -eq 0) {
+                    return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = $watch.ElapsedMilliseconds }
+                }
+            }
         }
-        $sleepMs = if ($remainingMs -lt $PollIntervalMs) { $remainingMs } else { $PollIntervalMs }
-        Start-Sleep -Milliseconds $sleepMs
-
-        $curStatus = Get-ProxyStatus
-        $curInFlight = & $readInFlight $curStatus
-        if ($null -eq $curInFlight) {
-            $watch.Stop()
-            return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = [int]$watch.ElapsedMilliseconds }
-        }
-        $lastInFlight = $curInFlight
-        if ($curInFlight -le 0) {
-            $watch.Stop()
-            $secText = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
-            Write-Host "[OK] 活跃请求已全部空闲（等待 ${secText}s），开始切换代理..." -ForegroundColor Green
-            return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = [int]$watch.ElapsedMilliseconds }
-        }
-        $nowMs = [int]$watch.ElapsedMilliseconds
-        if ($nowMs - $lastLogMs -ge 5000) {
-            $lastLogMs = $nowMs
-            Write-Host "[INFO] 仍有 $curInFlight 个活跃请求传输中，继续等待（已等待 $([Math]::Round($watch.Elapsed.TotalSeconds, 1))s / ${TimeoutSec}s）..." -ForegroundColor DarkGray
-        }
-    }
-    $watch.Stop()
-    return [PSCustomObject]@{ Idle = $false; InFlight = $lastInFlight; Unknown = $false; WaitedMs = [int]$watch.ElapsedMilliseconds }
+        $remaining = $timeoutMs - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        Start-Sleep -Milliseconds ([Math]::Min([long]$PollIntervalMs, $remaining))
+    } while ($watch.ElapsedMilliseconds -lt $timeoutMs)
+    return [PSCustomObject]@{ Idle = $false; InFlight = $lastInFlight; Unknown = ($null -eq $lastInFlight); WaitedMs = $watch.ElapsedMilliseconds }
 }
 
 function Invoke-ProxyConfigReload {
@@ -251,8 +241,10 @@ function Invoke-ProxyConfigReload {
         }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
         }
-        $resp = Invoke-WebRequest @iwrParams
         $obj = $null
         if ($resp.Content) {
             try { $obj = $resp.Content | ConvertFrom-Json } catch {}
@@ -1020,6 +1012,7 @@ if ($null -ne $healthInfo) {
         if (-not $ForceRestart) {
             $idleRes = Wait-ProxyIdle -TimeoutSec $IdleWaitTimeoutSec
             if (-not $idleRes.Idle) {
+                if ($idleRes.Unknown) { Fail-Exit "等待代理状态超时，无法确认空闲，已取消重启。" }
                 Fail-Exit "等待活跃请求空闲超时 (${IdleWaitTimeoutSec}s，仍有 $($idleRes.InFlight) 个在途请求)，已取消重启以保护当前会话；请稍后重试或加 -ForceRestart 强制重启。"
             }
         } else {
@@ -1050,6 +1043,10 @@ if ($null -ne $healthInfo) {
     }
     if (Test-HasResidualProxy) {
         Write-Host "[WARN] 检测到残留或异常的 billion-context 代理进程，先执行清理以防 split-brain..." -ForegroundColor Yellow
+        if ($RestartProxy -and -not $ForceRestart) {
+            $idleRes = Wait-ProxyIdle -TimeoutSec $IdleWaitTimeoutSec
+            if (-not $idleRes.Idle) { Fail-Exit "检测到代理进程仍在运行，无法确认空闲，已取消重启。" }
+        }
         Stop-ProxyClean
     }
     Start-BiliProxy

@@ -345,6 +345,10 @@ export async function retryOnContextOverflow(
             }
             const epochBeforeRefold = state.prepared?.session.transient?.foldEpoch ?? 0;
             const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
+            if (state.prepared && (s.transient?.foldEpoch ?? 0) !== epochBeforeRefold) {
+                // Even a failed refold can have committed a block before failing.
+                state.prepared.nudgeStampsBefore = undefined;
+            }
             if (refolded) {
                 const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
                 const prevPrepared = state.prepared;

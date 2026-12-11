@@ -191,6 +191,7 @@ export type Prepared = {
      *  retry wrapper, the compress loop, and every usage-sniffing pipe; the
      *  #460 strip pipes in forward() run with session=undefined. */
     sidePassthrough?: boolean;
+    sideV1Wrapped?: boolean;
     /** Elapsed time (ms) spent in egress image rescaling during prepareGoogle. */
     imageRescaleMs?: number;
 };

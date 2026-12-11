@@ -500,6 +500,10 @@ test("#6963 G (AC-P2): continuation leg intercepts proxy tool calls, strips cont
                 return;
             }
             if (reqIdx === 2) {
+                res.end(); // Leg 2 lost its stream before its first frame.
+                return;
+            }
+            if (reqIdx === 3) {
                 // Leg 2 Round 1: model invokes proxy tool acp_status during continuation!
                 res.write(sse(envelope({
                     candidates: [{
@@ -550,12 +554,13 @@ test("#6963 G (AC-P2): continuation leg intercepts proxy tool calls, strips cont
                 token: { location: "generationConfig", value: "tok-g-6963" },
             }));
         assert.equal(leg2.status, 200);
-        assert.equal(calls.length, 3, "Leg 1 + Leg 2 Round 1 (acp_status) + Leg 2 Round 2 (final answer)");
+        assert.equal(calls.length, 4, "Leg 1 + empty Leg 2 + blind replay + tool follow-up");
+        assert.deepEqual(JSON.parse(calls[2]!.raw), JSON.parse(calls[1]!.raw), "blind replay preserves the exact envelope and continuation token");
         assert.ok(!leg2.text.includes("call_cont_status"), "proxy tool call must NOT leak to client on continuation leg");
         assert.ok(leg2.text.includes("continuation-tool-ok"), "Round 2 final answer must reach client");
 
         // Round 2 outbound request must have continuationToken STRIPPED and carry acp_status functionResponse
-        const envRound2 = JSON.parse(calls[2]!.raw) as Record<string, unknown>;
+        const envRound2 = JSON.parse(calls[3]!.raw) as Record<string, unknown>;
         const innerRound2 = envRound2.request as Record<string, unknown>;
         assert.equal(envRound2.continuationToken, undefined, "meta continuationToken must be stripped on Round 2");
         assert.equal(innerRound2.continuationToken, undefined, "inner continuationToken must be stripped on Round 2");

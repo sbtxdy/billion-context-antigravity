@@ -498,8 +498,7 @@ function collectNamedProviders(providers: Record<string, unknown>): Record<strin
  *  ACP_PROVIDERS file entries replace inline ones wholesale). Re-read per
  *  call like every other config-file consumer; the server snapshots it next
  *  to routes and refreshes both on web Apply. */
-export function loadNamedProviders(env: NodeJS.ProcessEnv = process.env): Record<string, NamedProviderRecipe> {
-    const fileConfig = loadConfigFile();
+export function loadNamedProviders(env: NodeJS.ProcessEnv = process.env, fileConfig = loadConfigFile()): Record<string, NamedProviderRecipe> {
     const out: Record<string, NamedProviderRecipe> = {};
     const routesPath = env.ACP_PROVIDERS ?? fileConfig.providersPath ?? "";
     if (routesPath) {
@@ -531,8 +530,7 @@ export function loadNamedProviders(env: NodeJS.ProcessEnv = process.env): Record
  *  `compactionOptIn` only); if it nevertheless carries routing fields, a
  *  startup warning names the key and the inert fields instead of failing
  *  silently. */
-export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes {
-    const fileConfig = loadConfigFile();
+export function loadRoutes(env: NodeJS.ProcessEnv = process.env, fileConfig = loadConfigFile()): ProviderRoutes {
     const routes: ProviderRoutes = {};
     const aliases: Array<{ target: string; route: ProviderRoute }> = [];
     // urlWins=true for the external ACP_PROVIDERS source (its entries replace

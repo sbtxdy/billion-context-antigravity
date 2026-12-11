@@ -287,7 +287,7 @@ export function deepSizeOf(value: unknown): number {
         seen.add(v);
         if (Buffer.isBuffer(v)) return 64 + v.byteLength;
         if (v instanceof LazyBlockContents && v.isDropped) return 64; // #3050 R3 ②b: folded away — measuring must not re-materialize it
-        if (droppedMetadataProxies.has(v)) return 64; // #3050 R3 ②c: same for folded metadata records
+        if (droppedMetadataProxies.has(v) || droppedContentStoreProxies.has(v)) return 64; // #3050 R3 ②c: same for folded metadata records
         let bytes = 64;
         if (v instanceof Map) {
             for (const [key, item] of v) bytes += size(key) + size(item) + 32;

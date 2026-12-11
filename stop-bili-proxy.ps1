@@ -6,6 +6,33 @@
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+function Invoke-DirectLoopbackRequest {
+    param([hashtable]$Options)
+    $request = [System.Net.HttpWebRequest]::Create([uri]$Options.Uri)
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 1000 * $Options.TimeoutSec
+    $request.ReadWriteTimeout = $request.Timeout
+    if ($Options.Method) { $request.Method = $Options.Method }
+    if ($Options.ContentType) { $request.ContentType = $Options.ContentType }
+    if ($Options.ContainsKey('Body')) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Options.Body)
+        $request.ContentLength = $bytes.Length
+        $stream = $request.GetRequestStream()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+    try { $response = $request.GetResponse() } catch [System.Net.WebException] {
+        $response = $_.Exception.Response
+        if ($null -eq $response) { throw }
+    }
+    try {
+        $reader = [IO.StreamReader]::new($response.GetResponseStream())
+        try {
+            return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $reader.ReadToEnd() }
+        } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
 function Resolve-BiliConfigEndpoint {
     param(
         [string]$Path,
@@ -380,8 +407,10 @@ foreach ($ep in $shutdownCandidates) {
         }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
         }
-        $resp = Invoke-WebRequest @iwrParams
         if ($resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
             $shutdownRequested = $true
             $stopped = $true

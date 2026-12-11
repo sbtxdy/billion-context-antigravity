@@ -90,6 +90,17 @@ test("PBT: batch-prune read subsumption never swallows partial/byteOffset-mismat
     }
 });
 
+test("relative reads in distinct working directories cannot supersede each other", () => {
+    const text = "independent file content ".repeat(180);
+    for (const cwd of ["D:/elsewhere", "/elsewhere"]) {
+        const msgs = [...makeReadPair(1, "src/a", 1, 50, text, { cwd: "D:/project" }),
+            ...makeReadPair(2, "src/a", 1, 60, text, { cwd }),
+            { id: "followup", role: "user" as const, contentType: "text" as const, text: "continue" }];
+        const pass = applyBatchPrunePass(msgs, { config: { enabled: true, preserveRecentMessages: 1, dedupReads: true, minSavingsTokens: 1 }, ledger: createBatchPruneLedger() });
+        assert.equal(pass.pendingCount + pass.committedNow, 0);
+    }
+});
+
 test("PBT: batch-prune command dedup only fires on safe idempotent commands (never pipes/redirections/mutating flags)", () => {
     const SEED = 0x77b19e2d;
     const rng = mulberry32(SEED);
@@ -121,9 +132,11 @@ test("PBT: batch-prune command dedup only fires on safe idempotent commands (nev
 
     for (let i = 0; i < 40; i++) {
         const isSafe = i % 2 === 0;
-        const cmd = isSafe
-            ? safeCommands[Math.floor(rng() * safeCommands.length)]!
-            : unsafeCommands[Math.floor(rng() * unsafeCommands.length)]!;
+        const file = "src/" + ["lib", "tests", "path with space"][i % 3] + "/sample-" + i + ".ts";
+        const read = i % 4 < 2 ? 'rg -n sample "' + file + '"' : safeCommands[Math.floor(rng() * safeCommands.length)]!;
+        const op = [">", ">>", "|", "&&"][(i >>> 1) % 4];
+        const gap = i % 3 === 0 ? " " : "";
+        const cmd = isSafe ? read : i % 5 === 1 ? unsafeCommands[i % unsafeCommands.length]! : read + gap + op + gap + "out.log";
         const outBody = `command output line `.repeat(80);
         const msgs: BiliMessage[] = [
             { id: "u0", role: "user", contentType: "text", text: "run" },

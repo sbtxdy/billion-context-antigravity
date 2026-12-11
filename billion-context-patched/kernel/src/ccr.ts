@@ -850,6 +850,9 @@ export function storeLargeResults(
     // this message's own ref skips storage. Ordinary content that merely
     // mentions the marker (source defining it, docs quoting an example) falls
     // through to normal storage below.
+    // A batch-prune command stub already carries its retrieval ref.
+    if (text.startsWith("[acp-pruned: superseded read-only command ") && ref &&
+        current.byRef[ref]?.rawId === message.id && text.includes(`archived at #${ref},`)) return message;
     const placeholder = parseStoredPlaceholder(text);
     if (placeholder && (!ref || placeholder.ref === ref)) return message;
     if (!message.toolCallId) return message;

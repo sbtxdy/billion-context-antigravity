@@ -50,6 +50,7 @@ export function openUnifiedShadow(
     fileUnified: string | undefined,
     fileWalLimit: number | undefined,
     fileJsonWriter: string | undefined,
+    backgroundIntegrity: boolean,
     createShadow: (
         mode: StorageMode,
         store: UnifiedStore,
@@ -65,6 +66,7 @@ export function openUnifiedShadow(
         try {
             store = UnifiedStore.open(`${dir}/index.db`, undefined, {
                 walJournalSizeLimitBytes: walLimit,
+                backgroundIntegrity,
             });
         } catch (err) {
             // #4175: anything else throwing StorageIntegrityError means quick_check

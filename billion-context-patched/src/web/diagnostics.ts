@@ -413,13 +413,27 @@ interface DiagnosticsReport {
 }
 
 
+// The browser may disconnect while a scan is reading a large log. Subsequent
+// requests for that tail share the ongoing scan until the reader finishes.
+const pendingLogTails = new Map<string, ReturnType<typeof candidateLogTails>>();
+function sharedLogTails(topic: string) {
+    const key = JSON.stringify([getLogPath() ?? defaultLogFile(), topic]);
+    let scan = pendingLogTails.get(key);
+    if (!scan) {
+        scan = candidateLogTails(topic === "storage-legacy-only", topic === "conflict-banner")
+            .finally(() => pendingLogTails.delete(key));
+        pendingLogTails.set(key, scan);
+    }
+    return scan;
+}
+
 export async function buildDiagnostics(topic?: string): Promise<DiagnosticsReport> {
     const t = safePrefix(topic?.trim() ?? "", 64);
     const def = t ? TOPICS[t] : undefined;
     const needStorage = t === "storage-legacy-only";
     const needConflict = t === "conflict-banner";
     const tails = needStorage || needConflict
-        ? await candidateLogTails(needStorage, needConflict)
+        ? await sharedLogTails(t)
         : { storage: [], conflict: [], unreadable: [] };
     const ctx: TopicContext = {
         sessions: safeSessionCount(),

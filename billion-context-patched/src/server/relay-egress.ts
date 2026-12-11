@@ -129,7 +129,7 @@ export function createNudgeBookingTracker(): NudgeBookingTracker {
 export interface V1EgressHelpers {
     v1Wrap: (b: string | Buffer) => string | Buffer;
     finalizeEgress: (variant: string | Buffer) => string | Buffer;
-    wireTransform?: (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[]) => Record<string, unknown>;
+    wireTransform?: (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[], replayOriginal?: boolean) => Record<string, unknown>;
 }
 
 interface CreateV1EgressHelpersInput {
@@ -229,19 +229,15 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
     };
     const finalizeEgress = (variant: string | Buffer): string | Buffer => v1Wrap(variant);
     const wireTransform = v1Active && v1Meta !== undefined
-        ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[]): Record<string, unknown> => {
-            let out = b;
-            if (v1Active) {
-                if (getPrepared()?.continuationReplay) {
-                    const stripped = stripV1ContinuationTokens(out, v1Meta);
-                    noteV1EgressInner(JSON.stringify(stripped.inner), loopCoreMessages);
-                    out = wrapV1Internal(stripped.inner, stripped.meta);
-                } else {
-                    noteV1EgressInner(JSON.stringify(out), loopCoreMessages);
-                    out = wrapV1Internal(out, v1Meta);
-                }
+        ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[], replayOriginal = false): Record<string, unknown> => {
+            if (getPrepared()?.continuationReplay) {
+                if (replayOriginal) return wrapV1Internal(b, v1Meta);
+                const stripped = stripV1ContinuationTokens(b, v1Meta);
+                noteV1EgressInner(JSON.stringify(stripped.inner), loopCoreMessages);
+                return wrapV1Internal(stripped.inner, stripped.meta);
             }
-            return out;
+            noteV1EgressInner(JSON.stringify(b), loopCoreMessages);
+            return wrapV1Internal(b, v1Meta);
         }
         : undefined;
     return { v1Wrap, finalizeEgress, wireTransform };

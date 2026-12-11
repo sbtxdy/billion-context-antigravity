@@ -124,6 +124,7 @@ export class UnifiedShadow {
         fileUnified?: string,
         fileWalLimit?: number,
         fileJsonWriter?: string,
+        backgroundIntegrity = true,
     ): UnifiedShadow | null {
         return openUnifiedShadow(
             dir,
@@ -132,6 +133,7 @@ export class UnifiedShadow {
             fileUnified,
             fileWalLimit,
             fileJsonWriter,
+            backgroundIntegrity,
             (mode, store, load, dbPath) => new UnifiedShadow(mode, store, load, dbPath),
         );
     }

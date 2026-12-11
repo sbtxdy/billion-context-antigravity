@@ -340,7 +340,7 @@ test("launch-antigravity.ps1 helper functions validate health probe, BOM PID par
 $ErrorActionPreference = 'Stop'
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
-$fnAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-ProxyHealthy','Get-PidFromFile','Get-ProxyStaleReasons') }, $true)
+$fnAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Invoke-DirectLoopbackRequest','Test-ProxyHealthy','Get-PidFromFile','Get-ProxyStaleReasons') }, $true)
 foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
 
 $HealthUrl = "http://127.0.0.1:${srv.port}/__bili/health"
@@ -382,8 +382,8 @@ $freshReasons = @(Get-ProxyStaleReasons -ProxyProcess $curProc)
                     const psUnhealthy = `
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
-$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ProxyHealthy' }, $true)
-Invoke-Expression $fn.Extent.Text
+$fnAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Invoke-DirectLoopbackRequest','Test-ProxyHealthy') }, $true)
+foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
 $HealthUrl = "http://127.0.0.1:${srv.port}/__bili/health"
 if (Test-ProxyHealthy) { Write-Output "TRUE" } else { Write-Output "FALSE" }
 `;
@@ -1768,7 +1768,7 @@ $launchAst = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote
 foreach ($fn in $launchAst.FindAll({
     param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -in @('Fail-Exit','Get-PidFromFile','Test-IsBiliNodeProcess','Test-ProxyHealthy','Test-HasResidualProxy','Stop-ProxyClean')
+    $n.Name -in @('Invoke-DirectLoopbackRequest','Fail-Exit','Get-PidFromFile','Test-IsBiliNodeProcess','Test-ProxyHealthy','Test-HasResidualProxy','Stop-ProxyClean')
 }, $true)) { Invoke-Expression $fn.Extent.Text }
 
 $Gui = $false
@@ -2503,7 +2503,7 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
     let reloadMode: "ok" | "restartReq" | "bad" = "ok";
     let reloadCalls = 0;
     let statusCalls = 0;
-    let statusQueue: number[] = [];
+    let statusQueue: Array<number | "unavailable"> = [];
     let staticInFlight = 0;
 
     const srv = await startMockLoopbackServer((req, res) => {
@@ -2515,6 +2515,7 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
         if (req.url === "/__bili/status") {
             statusCalls++;
             const val = statusQueue.length > 0 ? statusQueue.shift()! : staticInFlight;
+            if (val === "unavailable") { res.writeHead(503); res.end(); return; }
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ inFlight: val }));
             return;
@@ -2598,11 +2599,11 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
 
                     // 5. -ProxyOnly -RestartProxy -IdleWaitTimeoutSec 5 while inFlight transitions 1 -> 1 -> 0
                     statusCalls = 0;
-                    statusQueue = [1, 1, 0];
+                    statusQueue = ["unavailable", 1, "unavailable", 0];
                     staticInFlight = 0;
                     const r5 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-IdleWaitTimeoutSec", "5", "-Port", String(srv.port)], { cwd: tmpDir });
                     assert.notEqual(r5.status, 0, "tripwire exits before Start-BiliProxy so Stop-ProxyClean fails safely once mock stays healthy");
-                    assert.ok(statusCalls >= 3, `expected >=3 status polls during 1->1->0 transition, got ${statusCalls}`);
+                    assert.ok(statusCalls >= 4, `expected all status polls despite failed reads, got ${statusCalls}`);
                     assert.equal(existsSync(tripwireFile), true, "once inFlight reaches 0, restart must proceed to stop-bili-proxy.ps1");
                     rmSync(tripwireFile, { force: true });
 

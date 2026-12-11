@@ -136,6 +136,7 @@ import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
 import { FORMS as THINKING_MERGE_FORMS } from "../kernel/src/wire/demoted-thinking.js";
 import { simhashHex, hammingHex } from "./affinity-simhash.js";
+import { rebindClaimedMessageRefs } from "./ccr-store.js";
 import { reapDestroyedSubstrate, type Session } from "./session.js";
 import { coveredRealHistoryIds, isResponsesTurnSeparatorId } from "./session.js";
 import { dshNativeCompactionWitness, recordConflict } from "./conflict-watch.js";
@@ -2636,14 +2637,9 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
 
     if (plan.claims.size > 0 && mode === "repair") {
+        rebindClaimedMessageRefs(session, plan.claims, byId);
         rewriteBlocks(blocks, plan.claims);
-        // The kernel pipeline runs reconcileLiveIdsNode (remintCoveredLiveIds)
-        // BEFORE syncBlocks/prune: a live message whose id exactly matches a
-        // covered id but was absent from the previous pass gets its id
-        // re-minted (the verbatim re-send protection) — which would defeat the
-        // rewrite above. Merging the claimed ids into lastPassIds marks them
-        // "already seen live", so remint leaves them and prune strips them as
-        // covered. From this pass on the kernel maintains lastPassIds itself.
+        // Mark the replacements as already seen so kernel remint leaves them covered.
         const prior = new Set(session.state?.lastPassIds ?? []);
         const remintMap = session.state?.remintMap;
         for (const targets of plan.claims.values()) {

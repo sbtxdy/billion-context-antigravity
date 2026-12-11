@@ -464,7 +464,7 @@ export function tryRecoverSidecar(host: PersistHost, force = false): void {
     const cooldown = getShadowReopenCooldownMsOverride() ?? SHADOW_REOPEN_COOLDOWN_MS;
     host.sidecarReopenNextAttemptAt = now + cooldown;
     try {
-        host.shadow = UnifiedShadow.maybeOpen(host.sessionsDir, process.env, args.legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter()) ?? undefined;
+        host.shadow = UnifiedShadow.maybeOpen(host.sessionsDir, process.env, args.legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter(), args.backgroundIntegrity) ?? undefined;
     } catch (err) {
         // Transient refusal class re-occurred mid-process (unreachable via
         // boot — that path exits first — kept defensive per #5188):

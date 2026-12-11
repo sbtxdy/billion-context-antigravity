@@ -390,7 +390,11 @@ export const WEB_CLIENT = `(function () {
             try { body = await res.json(); } catch (e) {}
             // #3488: server errors may be objects ({type, message}); String() on
             // them rendered "[object Object]" in the toast.
-            if (!res.ok) throw new Error(body && body.error ? (typeof body.error === "object" ? String(body.error.message || body.error.type || JSON.stringify(body.error)) : String(body.error)) : "HTTP " + res.status);
+            if (!res.ok) {
+                const error = new Error(body && body.error ? (typeof body.error === "object" ? String(body.error.message || body.error.type || JSON.stringify(body.error)) : String(body.error)) : "HTTP " + res.status);
+                error.status = res.status;
+                throw error;
+            }
             return body;
         } finally {
             if (timer !== null) clearTimeout(timer);
@@ -3148,13 +3152,22 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         parts.push("</div>");
         return parts.join("");
     }
+    let detailRequest = 0;
     async function loadDetail(id) {
+        const request = ++detailRequest;
         const host = $("session-detail-view");
         host.innerHTML = '<div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div>";
         let d = null;
         try {
             d = await json(API_ROOT + "/sessions/" + encodeURIComponent(id) + "/detail");
-        } catch (e) {}
+        } catch (e) {
+            if (request !== detailRequest) return;
+            if (e.status !== 404) {
+                host.textContent = friendlyMsg(e);
+                return;
+            }
+        }
+        if (request !== detailRequest) return;
         if (!d) {
             host.innerHTML = '<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>"
                 + '<div class="card" style="margin-top:12px"><div class="card-b"><div class="empty"><div class="big">🔍</div>' + t("det.not_found") + "<br>" + t("det.not_found_hint") + "</div></div></div>";
@@ -3236,6 +3249,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     // #1937 poll backoff does not cover this fetch).
     const DIAG_CACHE_MS = 60_000;
     const diagCache = {};
+    const diagPending = {};
     const diagToastedOnce = {};
     function bindReport(d, copyBtn, issueLink) {
         if (copyBtn) copyBtn.addEventListener("click", () => copyText(d.blob, copyBtn));
@@ -3245,11 +3259,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const copyBtn = host.querySelector("#report-copy-btn");
         const issueLink = host.querySelector("#report-issue-link");
         const hit = diagCache[topic];
-        if (hit && Date.now() - hit.at < DIAG_CACHE_MS) return bindReport(hit.d, copyBtn, issueLink);
+        if (hit && Date.now() - hit.at < DIAG_CACHE_MS) {
+            if (hit.d) bindReport(hit.d, copyBtn, issueLink);
+            return;
+        }
         busy(copyBtn, true);
         try {
-            const d = await json(API_ROOT + "/diagnostics?topic=" + encodeURIComponent(topic));
-            diagCache[topic] = { at: Date.now(), d };
+            if (!diagPending[topic]) {
+                diagPending[topic] = json(API_ROOT + "/diagnostics?topic=" + encodeURIComponent(topic), { timeoutMs: 180000 })
+                    .then(d => { diagCache[topic] = { at: Date.now(), d }; return d; })
+                    .catch(err => { diagCache[topic] = { at: Date.now() }; throw err; })
+                    .finally(() => { delete diagPending[topic]; });
+            }
+            const d = await diagPending[topic];
             bindReport(d, copyBtn, issueLink);
         } catch (e) {
             if (!diagToastedOnce[topic]) { diagToastedOnce[topic] = true; toast(friendlyMsg(e), "err"); }
@@ -4530,13 +4552,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (ctxChk && ctxChk.checked) return "&ctx=3";
         return "";
     }
+    let logRequest = 0;
     async function loadLogs() {
+        const request = ++logRequest;
         const qEl = $("log-search");
         if (!qEl || !$("log-body")) return true;
         const q = (qEl.value || "").trim();
         try {
             const linesSel = $("log-lines");
             const d = await json(API_ROOT + "/logs?q=" + encodeURIComponent(q) + "&lines=" + (linesSel ? linesSel.value : "500") + logViewExtras());
+            if (request !== logRequest) return true;
             $("log-path").textContent = d.path || t("logs.empty");
             $("copy-log-path").dataset.copy = d.path || "";
             $("log-count").textContent = d.total > 0
@@ -4556,7 +4581,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 bodyEl.textContent = rows.join("\\n");
             }
             return true;
-        } catch (e) { /* the log endpoint is best-effort; stay quiet */ lastErrMsg = friendlyMsg(e); return false; }
+        } catch (e) {
+            if (request !== logRequest) return true;
+            lastErrMsg = friendlyMsg(e);
+            $("log-body").textContent = lastErrMsg;
+            return false;
+        }
     }
 
     function route() {

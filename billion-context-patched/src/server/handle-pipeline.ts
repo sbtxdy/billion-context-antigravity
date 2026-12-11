@@ -24,6 +24,7 @@ import { provenCompletionReserve, type WireProtocol } from "../util.js";
 import { noInjectTool as knobNoInjectTool, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { findV1Continuation, spliceV1ContinuationInner } from "../v1internal.js";
 import { safeSessionId } from "./headers.js";
+import { measureGoogleRebuild } from "./token-estimate.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
@@ -433,6 +434,7 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
                 instanceId,
                 v1Meta,
                 !respondFailFast,
+                () => measureGoogleRebuild(inbound.parsed as GoogleRequestBody, core, activeReqConfig, session),
             );
             if (isPreflightFailFast(outcome)) {
                 rollbackPreparedOnAbort(initialPrepared, foldSigBeforePreflight);

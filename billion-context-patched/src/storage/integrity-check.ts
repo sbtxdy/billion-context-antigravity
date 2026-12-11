@@ -301,11 +301,7 @@ export function scheduleBackgroundIntegrityCheck(
     }
     const finish = (fn: () => void): void => {
         inflight.delete(dbPath);
-        try {
-            fn();
-        } finally {
-            worker.unref();
-        }
+        fn();
     };
     worker.on("message", (msg: { ok?: boolean; corrupt?: boolean; verdict?: string; error?: string }) => {
         finish(() => {
@@ -361,6 +357,7 @@ export function scheduleBackgroundIntegrityCheck(
             finish(() => loggerLog("warn", `[storage] background quick_check worker exited early (code ${code}) for ${dbPath} — the store serves unverified; the next boot rechecks`));
         }
     });
+    worker.unref();
 }
 
 /** Test seam: true when a background check for dbPath is still running. */

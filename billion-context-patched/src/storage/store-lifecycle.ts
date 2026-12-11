@@ -26,7 +26,7 @@ import type { UnifiedStore } from "./store.js";
 export function openUnifiedStore(
     path: string,
     engine: SqliteEngineName | undefined,
-    opts: { walJournalSizeLimitBytes?: number } | undefined,
+    opts: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean } | undefined,
     createStore: (
         db: SqliteDatabase,
         engine: SqliteEngineName,
@@ -298,7 +298,7 @@ export function openUnifiedStore(
     // same foreign-writer evidence as the close-time refresh — the
     // incident's .chk ok was written by THIS path (background quick_check
     // started 19:19:02 while the wedged predecessor was still writing).
-    if (mode.kind === "async") scheduleBackgroundIntegrityCheck(
+    if (mode.kind === "async" && opts?.backgroundIntegrity !== false) scheduleBackgroundIntegrityCheck(
         path,
         (ok) => { if (ok) store.noteIntegrityOk(); },
         () => store.activeForeignWriter(),

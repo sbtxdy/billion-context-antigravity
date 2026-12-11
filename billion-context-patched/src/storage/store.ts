@@ -220,7 +220,7 @@ export class UnifiedStore {
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number },
+        opts?: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean },
     ): UnifiedStore {
         return openUnifiedStore(
             path,

@@ -949,7 +949,8 @@ test("W1b: POST /__bili/config/reload returns 400 on broken config & POST /__bil
             return origReadRaw(f);
         };
 
-        server = await startServer(makeBaseOpts(0));
+        const liveOptions = makeBaseOpts(0);
+        server = await startServer(liveOptions);
         if (!server.listening) await once(server, "listening");
         const port = (server.address() as { port: number }).port;
 
@@ -957,6 +958,23 @@ test("W1b: POST /__bili/config/reload returns 400 on broken config & POST /__bil
         const reloadRes = await adminReq(port, "POST", "/__bili/config/reload");
         assert.equal(reloadRes.status, 400);
         assert.equal(reloadRes.json.ok, false);
+
+        const protectedConfig = { compress: { injectTool: false, ccr: { enabled: true, excludeTools: ["read_file"] } },
+            providers: { "https://fixture.example": { compress: { protectedLatestTools: ["manage_task"] } } } };
+        fs.writeFileSync(cfgPath, JSON.stringify(protectedConfig));
+        const accepted = await adminReq(port, "POST", "/__bili/config/reload");
+        assert.equal(accepted.status, 200);
+        assert.equal(liveOptions.compress.injectTool, false);
+        assert.ok(Object.hasOwn(liveOptions.routes, "https://fixture.example"));
+        const snapshot = structuredClone({ compress: liveOptions.compress, routes: liveOptions.routes });
+        for (const invalid of ['{"compress":,}', '{"compress":{"injectTool":7}}']) {
+            fs.writeFileSync(cfgPath, invalid);
+            assert.equal((await adminReq(port, "POST", "/__bili/config/reload")).status, 400);
+            assert.deepEqual({ compress: liveOptions.compress, routes: liveOptions.routes }, snapshot);
+            const health = await adminReq(port, "GET", "/__bili/health");
+            assert.equal(health.json.lastConfigReloadedAt, accepted.json.lastConfigReloadedAt);
+        }
+        fs.writeFileSync(cfgPath, JSON.stringify(protectedConfig));
 
         // 2. Concurrent safe GC -> first holds, second gets 409 immediately
         const firstGc = adminReq(port, "POST", "/__bili/storage/gc", { mode: "safe" });
@@ -992,13 +1010,42 @@ test("W1b: POST /__bili/config/reload returns 400 on broken config & POST /__bil
     }
 });
 
-test("W1c: src/web/client.ts & src/web/i18n.ts use incremental compact, GC timeout+health refresh, and safe #/sessions/ routing", () => {
-    const clientSrc = fs.readFileSync(path.join(process.cwd(), "src", "web", "client.ts"), "utf8");
-    assert.ok(clientSrc.includes("body: JSON.stringify({ vacuum: 'incremental' })"), "ag-compact-btn defaults to incremental vacuum");
-    assert.ok(clientSrc.includes("/storage/gc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'safe' }), timeoutMs: 180000 }"), "ag-gc-btn has 180s timeout");
-    assert.ok(clientSrc.includes("await Promise.all([loadOverview(true), loadDashboardHealth()]);"), "ag-gc-btn refreshes dashboard health");
-    assert.ok(clientSrc.includes('^#/sessions?/(.+)$'), "refreshTreeMap matches #/sessions/<id>");
-    assert.ok(clientSrc.includes("decodeURIComponent(sid)"), "refreshTreeMap avoids double-encoding sid");
-    const i18nSrc = fs.readFileSync(path.join(process.cwd(), "src", "web", "i18n.ts"), "utf8");
-    assert.ok(i18nSrc.includes("增量空间回收"), "compact confirmation wording reflects incremental vacuum");
+test("W1c: dashboard maintenance submits the requested mode, refreshes health and releases the button on failure", async () => {
+    const { runWebClient, waitFor } = await import("./web-trajectory-harness.ts");
+    const calls: Array<{ url: string; body?: string }> = [];
+    let failGc = false;
+    const { document, timers } = runWebClient({
+        hash: "#/overview",
+        fetchImpl: async (url, init) => {
+            calls.push({ url, body: (init as { body?: string })?.body });
+            if (url.endsWith("/storage/gc") && failGc) throw new Error("busy");
+            return { ok: true, json: async () => ({}) };
+        },
+    });
+    for (const [id, endpoint, payload] of [
+        ["ag-compact-btn", "/storage/compact", { vacuum: "incremental" }],
+        ["ag-gc-btn", "/storage/gc", { mode: "safe" }],
+    ] as const) {
+        const button = document.getElementById(id);
+        const start = calls.length;
+        const timerStart = timers.length;
+        button.click();
+        assert.ok(timers.slice(timerStart).includes(180_000), "long maintenance requests keep the 180s timeout");
+        await waitFor(() => calls.slice(start).some(c => c.url.endsWith("/dashboard-health")));
+        const submitted = calls.slice(start).find(c => c.url.endsWith(endpoint));
+        assert.deepEqual(JSON.parse(submitted?.body ?? "null"), payload);
+        await waitFor(() => !(button as unknown as { disabled: boolean }).disabled);
+    }
+    failGc = true;
+    const gc = document.getElementById("ag-gc-btn");
+    gc.click();
+    assert.equal((gc as unknown as { disabled: boolean }).disabled, true);
+    await waitFor(() => !(gc as unknown as { disabled: boolean }).disabled);
+    const routed: string[] = [];
+    const detail = runWebClient({ hash: "#/sessions/a%2Fb", fetchImpl: async url => {
+        routed.push(url);
+        return { ok: true, json: async () => ({}) };
+    } });
+    await detail.poll();
+    assert.ok(routed.some(url => url.endsWith("/sessions/a%2Fb/tree")));
 });

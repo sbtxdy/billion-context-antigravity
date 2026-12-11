@@ -1350,11 +1350,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 await flushSafetyMonitor();
                 await flushTtlCalibration();
             })());
+            await drainLoggerOnExit();
             closeSessionStorage();
             servedWriter?.dispose();
             clearProxyInstanceFile(instanceId);
             unregisterInstance(instanceId);
-            await drainLoggerOnExit();
             process.exit(0);
         })();
     };

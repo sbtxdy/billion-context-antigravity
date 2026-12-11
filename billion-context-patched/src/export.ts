@@ -69,7 +69,7 @@ function blockLedgerLine(s: Session, b: CompressionBlock): string {
 }
 
 export async function listSessions(opts: ExportOptions = {}): Promise<SessionSummary[]> {
-    const store = new SessionStore({ dir: opts.dir, enabled: true });
+    const store = new SessionStore({ dir: opts.dir, enabled: true, backgroundIntegrity: false });
     // One-shot store: the constructor opens index.db in unified modes, and
     // long-running callers (server exposure tick, web sessions index, plugin
     // lineage) would leak one SQLite connection per call and re-break the
@@ -424,7 +424,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
     const index = path.join(store.dir, "index.db");
     if (existsSync(index)) {
         try {
-            const unified = UnifiedStore.open(index);
+            const unified = UnifiedStore.open(index, undefined, { backgroundIntegrity: false });
             try {
                 if (unified.getSessionRow(session.id)) {
                     const disk = store.loadContentStore(session);
@@ -442,7 +442,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
 }
 
 export async function exportSession(selector: string | undefined, opts: ExportOptions = {}): Promise<string> {
-    const store = new SessionStore({ dir: opts.dir, enabled: true });
+    const store = new SessionStore({ dir: opts.dir, enabled: true, backgroundIntegrity: false });
     try {
     const all = [...(await store.loadAll()).values()];
     if (all.length === 0) {

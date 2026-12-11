@@ -1,4 +1,5 @@
 import test from "node:test";
+import { redactSecretsInText as maskLog, redactForPublish } from "../src/log-mask.ts";
 import assert from "node:assert/strict";
 import { redactSecretsInText } from "../src/secret-redact.ts";
 import { groundRelativeDates } from "../src/compress-audit.ts";
@@ -59,6 +60,13 @@ test("PBT: redactSecretsInText is strictly idempotent over arbitrary secret/norm
         }
         const raw = lines.join("\n");
 
+        const vendorTokens = ["github_pat_", "glpat-", "xoxb-", "rk_live_"].map(prefix => prefix + randToken(rng, 64));
+        vendorTokens.push("AKIA" + "A1".repeat(8), "ASIA" + "B2".repeat(8));
+        for (const mask of [maskLog, redactForPublish]) {
+            const safe = mask([raw, ...vendorTokens].join("\n"));
+            for (const secret of [ghToken, pemBlock.split("\n")[1]!, ...vendorTokens]) assert.ok(!safe.includes(secret));
+            assert.equal(mask(safe), safe);
+        }
         const r1 = redactSecretsInText(raw);
         assert.equal(r1.changed, true, `seed=${SEED} iter=${i}: expected secrets redacted`);
         assert.ok(!r1.text.includes(anthropicKey));

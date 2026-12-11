@@ -16,6 +16,7 @@ import { bufferedSseEvents } from "./sse-util.js";
 import { buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, parseCompressInput } from "./compress-tool.js";
 import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js";
 import { applyAbsorbView } from "./absorb.js";
+import { preflightProjection } from "./preflight-projection.js";
 import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./ccr-store.js";
 import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
@@ -902,7 +903,7 @@ function summaryPayload(protocol: PreflightProtocol, model: string, system: stri
         // generationConfig (there is no top-level max_tokens).
         const payload: Record<string, unknown> = { contents: [{ role: "user", parts: [{ text: content }] }] };
         if (system) payload.systemInstruction = { parts: [{ text: system }] };
-        if (includeMaxOutputTokens) payload.generationConfig = { maxOutputTokens: MAX_SUMMARY_OUTPUT_TOKENS };
+        if (includeMaxOutputTokens) payload.generationConfig = { maxOutputTokens };
         return payload;
     }
     // #488: codex relays reject Responses calls without store:false ("Store must be set to false").
@@ -1875,16 +1876,11 @@ function deterministicDigest(entries: DigestEntry[], startRef: string, endRef: s
     return `${marker} ${"x".repeat(pad)}`;
 }
 
-export async function preflightCompress(deps: PreflightDeps, messages: CoreMessage[]): Promise<PreflightResult> {
+export async function preflightCompress(deps: PreflightDeps, originals: CoreMessage[]): Promise<PreflightResult> {
+    // Size and select ranges on the committed wire view. Snapshot verbatim originals when applying a fold.
+    const messages = preflightProjection(deps.session, deps.config, originals);
     const limit = deps.config.modelContextLimit;
-    // #1843 dual-channel accounting: fold decisions run on the TEXT channel —
-    // text estimate vs `target − imageReserve`. Algebraically the same firing
-    // set as the old total-view check (max(B, T+R) >= C  <=>  max(max(0,B−R), T)
-    // >= max(0,C−R)), but an image-estimate error can no longer start or stop
-    // folding for a fixed wire view. Archived images leave that view, so the host
-    // refreshes their reserve after each fold. Kernel-facing quantities below
-    // keep the total view (reserve added back): conservative direction, and the
-    // kernel's own truncation/absorb behavior stays byte-identical.
+    // #1843: fold text against the target minus the current image reserve. Kernel inputs include both.
     let imageReserve = deps.imageReserve ?? 0;
     const wireOverhead = deps.wireOverhead ?? 0;
     // #1933 F1: capture k̂ once — it only mutates on usage settlement (outside
@@ -2342,7 +2338,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 stopReason = "unavailable";
                 break;
             }
-            const ctx: RewriteCtx = { core: deps.core, config: activeConfig, messages, session: deps.session, lastNudge: measuredNudge, log: (m) => deps.log("info", m) };
+            const ctx: RewriteCtx = { core: deps.core, config: activeConfig, messages: originals, session: deps.session, lastNudge: measuredNudge, log: (m) => deps.log("info", m) };
             const fold = parseCompressInput({ content: [{ startId: first.blockId, endId: last.blockId, summary: outcome.summary, topic: `preflight tier-${sourceTier + 1} distill (#2952)` }] });
             const applied = applyRanges(fold, ctx, { loopTracking: false });
             if (applied.outcome === "refused") {
@@ -2728,7 +2724,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             const ctx: RewriteCtx = {
                 core: deps.core,
                 config: activeConfig,
-                messages,
+                messages: originals,
                 session: deps.session,
                 // #4227: pin the receipt tail to THIS round's own nudge offer —
                 // the same source/scope/moment the walk above just acted on.

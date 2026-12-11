@@ -328,7 +328,7 @@ async function forwardCaptured({
         activePrepared?.stream === true &&
         (upstream.headers.get("content-type") ?? "").includes("text/event-stream")
     ) {
-        beginStreamKeepalive(res, activePrepared.session.id, log, activePrepared.protocol);
+        beginStreamKeepalive(res, activePrepared.session.id, log, activePrepared.protocol, activePrepared.sideV1Wrapped);
     }
     // #1536: origin of the URL fetched for THIS request — cache-invalidation
     // attribution identity shared by the plugin pipes below and the compress

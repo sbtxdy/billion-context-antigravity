@@ -1,5 +1,5 @@
 import { defaultCountTokens, hasMediaPayload, orderedRefPair, type CompressionBlock, type CoreMessage } from "acp-kernel";
-import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
+import { blockContentSnapshot, listSessions, peekSession, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
@@ -2021,30 +2021,30 @@ function sliceUtf8(s: string, maxBytes: number): string {
     return s.slice(0, end);
 }
 
-/** #3917: short-lived decode cache — the tree issues one request per block the
- *  user opens, and every request would otherwise re-decode the whole session
- *  file AND re-materialize its block contents (the expensive part). Keyed by
- *  session id with a small TTL: the panel is read-only diagnostics, so a
- *  sub-minute stale snapshot is acceptable, and the entry disappears on its
- *  own. Bounded at 2 entries so resident memory stays flat. */
+/** Cache decoded cold sessions. Live sessions take precedence. */
 const contentCache = new Map<string, { at: number; session: Session }>();
 const CONTENT_CACHE_MS = 60_000;
 const CONTENT_CACHE_MAX = 2;
 
 async function sessionForContent(id: string): Promise<Session | null> {
+    const live = peekSession(id);
+    if (live) {
+        contentCache.delete(id);
+        return live;
+    }
     const hit = contentCache.get(id);
     if (hit && Date.now() - hit.at <= CONTENT_CACHE_MS) return hit.session;
     const loaded = await loadSessionById(id);
+    const activated = peekSession(id);
+    if (activated) return activated;
     if (!loaded) return null;
-    cachedSession(id, loaded.session);
+    if (!loaded.live) cachedSession(id, loaded.session);
     return loaded.session;
 }
 
 function cachedSession(id: string, session: Session): void {
     const now = Date.now();
-    for (const [key, entry] of contentCache) {
-        if (now - entry.at > CONTENT_CACHE_MS) contentCache.delete(key);
-    }
+    contentCache.delete(id); // refresh insertion order before enforcing the size bound
     while (contentCache.size >= CONTENT_CACHE_MAX) {
         const oldest = contentCache.keys().next();
         if (oldest.done) break;

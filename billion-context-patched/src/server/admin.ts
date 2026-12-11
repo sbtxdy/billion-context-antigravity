@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
-import { captureRestartConfigValues, loadConfigFile, loadOptions, type ProxyOptions } from "../config.js";
+import { captureRestartConfigValues, loadConfigFile, loadOptions, parseCompressSettings, type ProxyOptions } from "../config.js";
 import { resetRoutingDiagCaches } from "./routing.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
@@ -236,11 +236,7 @@ export function captureRestartConfigSnapshot(): Record<string, string> {
 }
 
 function restartSnapshotsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
-    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-    for (const k of keys) {
-        if (a[k] !== b[k]) return true;
-    }
-    return false;
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].some(key => a[key] !== b[key]);
 }
 
 function getConfigReloadState(opts: ProxyOptions, bootSnapshot?: Record<string, string>): ConfigReloadState {
@@ -256,16 +252,19 @@ function getConfigReloadState(opts: ProxyOptions, bootSnapshot?: Record<string, 
     return state;
 }
 
-/** Single shared hot-reload sink used by both PUT /__bili/config and
- *  POST /__bili/config/reload so both paths refresh the exact same ProxyOptions
- *  fields, clear module/proxy caches, and update reload health metadata. */
+/** Both config endpoints validate one snapshot before updating live options. */
 function applyHotReloadedOptions(
     opts: ProxyOptions,
     log: (level: string, msg: string) => void,
     state: ConfigReloadState,
     source: "web config" | "config reload",
 ): { routeNames: string[] } {
-    const fresh = loadOptions();
+    const fileConfig = loadConfigFile(true);
+    if (fileConfig.compress != null && parseCompressSettings(fileConfig.compress) === undefined) {
+        throw new Error("invalid compress settings");
+    }
+    const restartSnapshot = captureRestartConfigValues(fileConfig as Record<string, unknown>);
+    const fresh = loadOptions(process.env, fileConfig);
     if (fresh.passthrough !== opts.passthrough) {
         log(
             fresh.passthrough ? "warn" : "info",
@@ -295,7 +294,7 @@ function applyHotReloadedOptions(
     for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
     Object.assign(opts.namedProviders, fresh.namedProviders ?? {});
     state.lastConfigReloadedAt = Date.now();
-    state.configRestartRequired = restartSnapshotsDiffer(state.bootRestartSnapshot, captureRestartConfigSnapshot());
+    state.configRestartRequired = restartSnapshotsDiffer(state.bootRestartSnapshot, restartSnapshot);
     return { routeNames: Object.keys(opts.routes) };
 }
 

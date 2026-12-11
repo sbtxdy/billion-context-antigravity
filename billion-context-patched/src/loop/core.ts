@@ -369,7 +369,7 @@ export interface RequestOptions {
      *  Applied to every outgoing body this loop re-sends — truncation retry,
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
      *  compat the initial forward() applied. Returns the body to serialize. */
-    wireTransform?: (body: Record<string, unknown>, coreMessages?: CoreMessage[]) => Record<string, unknown>;
+    wireTransform?: (body: Record<string, unknown>, coreMessages?: CoreMessage[], replayOriginal?: boolean) => Record<string, unknown>;
     /** #3280: ingress counterpart of wireTransform — applied to every
      *  loop-originated response stream at the single adoption point
      *  (adoptUpstream) so round-2+ consumers parse the STANDARD wire shape
@@ -746,12 +746,12 @@ export async function* runCompressLoop(
         }
     };
 
-    const fetchUpstream = async (body: Record<string, unknown>, sentCoreMessages: CoreMessage[] = coreMessages) => {
+    const fetchUpstream = async (body: Record<string, unknown>, sentCoreMessages: CoreMessage[] = coreMessages, replayOriginal = false) => {
         // #1592-family seam forensics: remember the body actually sent so the
         // next usage settle can pair it with the previous one (LCP on miss).
         // #2131: also hand over the exact message count — bodies above the
         // forensics cap are stored clipped and parse to zero messages.
-        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body, sentCoreMessages) : body;
+        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body, sentCoreMessages, replayOriginal) : body;
         const requestModel = requestOptions.model ?? (typeof wireObj.model === "string" ? wireObj.model : undefined);
         // #816 family: a lone surrogate anywhere in the body (model-authored
         // text, pre-#816 persisted state) serializes as an unpaired \uXXXX
@@ -1303,7 +1303,7 @@ export async function* runCompressLoop(
                         // was emitted), so the body must stay byte-identical — rebuilding
                         // it would shift prompt-cache leading-edge markers and break
                         // prefix cache reuse on the re-fetch.
-                        const respResult = await fetchUpstream(roundBody);
+                        const respResult = await fetchUpstream(roundBody, coreMessages, roundBody === requestBody);
                         if (!respResult.response.body) {
                             respResult.clearTimer();
                             throw new UpstreamHttpError(respResult.response.status, "(empty response body)", 1);

@@ -120,6 +120,35 @@ test("a STALE cached FAIL (older-version leftover) no longer blocks boots — fr
     }
 });
 
+test("maintenance open leaves the background worker idle and reports a blocked WAL shrink", () => {
+    resetIntegrityCheckStateForTests();
+    const dir = tmpDir();
+    const path = join(dir, "index.db");
+    const seed = UnifiedStore.open(path);
+    seed.close();
+    rmSync(integrityCachePath(path), { force: true });
+    setIntegritySyncThresholdForTests(1);
+    const store = UnifiedStore.open(path, undefined, { backgroundIntegrity: false });
+    const reader = new DatabaseSync(path, { readOnly: true });
+    try {
+        assert.equal(backgroundIntegrityInflightForTests(path), false);
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM sqlite_schema").get();
+        // A live SQLite reader can return busy in the result row without throwing.
+        const writer = (store as unknown as { db: { exec(sql: string): void } }).db;
+        writer.exec("PRAGMA busy_timeout=1");
+        assert.throws(() => store.vacuum("full"), /SQLITE_BUSY/);
+        reader.exec("ROLLBACK");
+        store.vacuum("full");
+        assert.ok(!existsSync(path + "-wal") || statSync(path + "-wal").size === 0);
+    } finally {
+        reader.close();
+        store.close();
+        setIntegritySyncThresholdForTests(null);
+        rmrf(dir);
+    }
+});
+
 test("a large store (threshold overridden) checks in the background without blocking open", async () => {
     resetIntegrityCheckStateForTests();
     setIntegritySyncThresholdForTests(1); // every store is "large"

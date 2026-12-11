@@ -127,18 +127,22 @@ interface RunResult {
     els: Map<string, El>;
     document: Doc;
     window: Record<string, unknown>;
+    poll: () => Promise<void>;
+    timers: number[];
 }
 
 export function runWebClient(opts: { hash: string; fetchImpl: (url: string, init?: unknown) => Promise<unknown>; language?: string }): RunResult {
     const els = new Map<string, El>();
     const document = makeDoc(els, CHART_RECT);
     const window: Record<string, unknown> = { addEventListener() {}, removeEventListener() {}, innerWidth: 1440, innerHeight: 900 };
+    let poll = async () => {};
+    const timers: number[] = [];
     const sandbox: Record<string, unknown> = {
         console,
-        setTimeout,
+        setTimeout: (callback: () => void, ms: number) => { timers.push(ms); return setTimeout(callback, ms); },
         clearTimeout,
         clearInterval,
-        setInterval: () => 0,
+        setInterval: (callback: () => Promise<void>) => { poll = callback; return 0; },
         AbortController,
         URL,
         fetch: opts.fetchImpl,
@@ -149,7 +153,7 @@ export function runWebClient(opts: { hash: string; fetchImpl: (url: string, init
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     };
     vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
-    return { els, document, window };
+    return { els, document, window, poll, timers };
 }
 
 export async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {

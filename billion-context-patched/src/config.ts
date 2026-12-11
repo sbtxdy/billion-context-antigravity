@@ -77,8 +77,8 @@ let removedDshEnvWarned = false;
 
 /** Resolved passthrough state shared by loadOptions and the web config API
  *  (single source of truth — the GET handler must not re-derive it). */
-export function passthroughState(env: NodeJS.ProcessEnv): { enabled: boolean; source: "env" | "file" | null } {
-    const filePassthrough = loadConfigFile().passthrough === true;
+export function passthroughState(env: NodeJS.ProcessEnv, fileConfig = loadConfigFile()): { enabled: boolean; source: "env" | "file" | null } {
+    const filePassthrough = fileConfig.passthrough === true;
     if (env.ACP_PASSTHROUGH !== undefined) return { enabled: env.ACP_PASSTHROUGH === "1", source: "env" };
     return { enabled: filePassthrough, source: filePassthrough ? "file" : null };
 }
@@ -114,11 +114,10 @@ export function isMcpBiliCompress(toolName: string): boolean {
             toolName.slice(MCP_BILI_TOOL_PREFIX.length) === "compress");
 }
 
-export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions {
+export function loadOptions(env: NodeJS.ProcessEnv = process.env, fileConfig = loadConfigFile()): ProxyOptions {
     // --- Source 1: JSON config file (~/.config/billion-context/billion-context.json) ---
     // The canonical, user-editable config. Loaded first so env vars below can
     // override it (env wins for environment-specific overrides).
-    const fileConfig = loadConfigFile();
 
     // #4899: parse billing settings here, but defer publishing via
     // setBillingOverrides until ALL loadOptions validations succeed (#P0-4b),
@@ -143,9 +142,9 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const rawHost = env.ACP_HOST ?? fileConfig.host ?? "127.0.0.1";
     const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
     const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://daily-cloudcode-pa.googleapis.com").replace(/\/$/, "");
-    const routes = loadRoutes(env);
-    const namedProviders = loadNamedProviders(env);
-    const passthrough = passthroughState(env);
+    const routes = loadRoutes(env, fileConfig);
+    const namedProviders = loadNamedProviders(env, fileConfig);
+    const passthrough = passthroughState(env, fileConfig);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
     const biliProxy = nonEmpty(env.BILI_UPSTREAM_PROXY);
     const webProxy = nonEmpty(fileConfig.upstreamProxy);

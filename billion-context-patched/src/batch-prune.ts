@@ -1060,7 +1060,8 @@ export function extractPathArg(args: PlainRecord): { rawPath: string; normPath: 
     for (const key of PATH_ARG_KEYS) {
         const val = args[key];
         if (typeof val === "string" && val.trim().length > 0) {
-            return { rawPath: val.trim(), normPath: normalizeFilePath(val) };
+            const cwd = firstNonEmptyStringField(args, CWD_ARG_KEYS);
+            return { rawPath: val.trim(), normPath: cwd ? resolveEffectiveCwd(cwd, val.trim()) : normalizeFilePath(val) };
         }
     }
     return undefined;
@@ -2179,6 +2180,7 @@ function scanBatchPruneCandidates(
                         tokens,
                         head,
                         command: older.displayCmd,
+                        dedupCommand: true,
                         lines: structured.totalLines || countLinesFast(older.result.text),
                         preview: structured.preview,
                         previewTier: structured.tier,
@@ -2735,28 +2737,8 @@ function boundCommittedEntries(
     }
 }
 
-/**
- * Batch-commit pruning pass with Prompt Cache safety:
- * 1. Deterministically replays all previously committed prune stubs (0% prefix drift).
- * 2. Detects idle cold-cache window (`idleColdMinutes`) from persisted `lastPassAtMs`.
- * 3. Scans uncommitted history candidates across `dedup-read`, `purge-error-input`,
- *    `shed-old-media`, and (when idle cold) lossless `idle-tool-fold`.
- * 4. Atomically commits candidates on `fold-piggyback`, `idle-cold-cache`, or
- *    `cadoc-profitable`.
- * 5. When `snipEnabled` and context exceeds `snipTriggerRatio * modelContextLimit`,
- *    performs lossless 0-LLM emergency snip down to `snipTargetRatio` (archiving
- *    every replaced tool result to `contentStore` first; never touches user turns,
- *    tool calls, thoughts, or `thoughtSignature`).
- */
-/**
- * Pure deterministic replay of previously committed batch-prune entries (no
- * turnCounter increment, no new pruning). Used both as step 1 of
- * `applyBatchPrunePass` and by in-loop `refreshFolded` so Round 2+ re-requests
- * preserve the exact pruned prefix without cache collapse.
- *
- * Also reconciles CCR-archived placeholder refs if `restampContentStore`
- * renumbered `refByRawId[m.id]` after commit.
- */
+/** Replay committed reductions before selecting new candidates. Preserve archived
+ *  command projections after FIFO eviction, and follow restamped retrieval refs. */
 export function replayBatchPruneCommitted<T extends BiliMessage>(
     messages: readonly T[],
     ledger: BatchPruneLedger,
@@ -2844,13 +2826,23 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
             replayedCount++;
             replayedSavingsTokens += entry.savedTokens;
         } else {
-            out[i] = m;
+            const ref = opts?.refByRawId?.[m.id];
+            const archived = ref && opts?.contentStore?.byRef[ref];
+            if (ref && archived && archived.rawId === m.id && archived.dedupCommand && archived.command) {
+                const stub = buildDedupCommandStub(archived.command, archived.chars, { ref, retrieveToolName: toolNameForRetrieve });
+                out[i] = applyDedupReadEntry(m, stub);
+                replayedCount++;
+                replayedSavingsTokens += Math.max(0, archived.tokens - defaultCountTokens(stub));
+            } else {
+                out[i] = m;
+            }
         }
     }
 
     return { messages: out, replayedCount, replayedSavingsTokens };
 }
 
+/** Replay committed stubs, evaluate savings and archive tool originals before committing a new batch. */
 export function applyBatchPrunePass<T extends BiliMessage>(
     messages: readonly T[],
     opts: ApplyBatchPruneOptions = {},

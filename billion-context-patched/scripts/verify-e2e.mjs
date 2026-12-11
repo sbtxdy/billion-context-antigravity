@@ -87,6 +87,7 @@ async function cleanupDirWithRetry(dir) {
 
 function startMockV1Upstream() {
     const received = [];
+    let foldServed = false;
     const server = http.createServer((req, res) => {
         const chunks = [];
         req.on("data", (chunk) => chunks.push(chunk));
@@ -100,12 +101,27 @@ function startMockV1Upstream() {
             }
             received.push({ method: req.method, url: req.url, raw, parsed });
             res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            const contents = parsed?.request?.contents ?? [];
+            const foldFixture = contents.some(item => item.parts?.some(part => part.text?.includes("VERIFY_FOLD_INPUT")));
+            let parts = [{ text: "VERIFY_E2E_V1_OK" }];
+            if (foldFixture && !foldServed) {
+                const refs = [...JSON.stringify(contents).matchAll(/<acp[^>]*>\s*(m\d+)\s*<\/acp>/g)].map(m => m[1]);
+                if (refs.length >= 12) {
+                    parts = [{ thoughtSignature: "verify-e2e-signature", functionCall: {
+                        id: "verify-fold", name: "compress", args: { content: [{
+                            startId: refs[1], endId: refs[7], topic: "Fixture history",
+                            summary: "VERIFY_FOLD_SUMMARY. The earlier turns established the numbered fixture records and confirmed that the proxy forwards each record in chronological order.",
+                        }] },
+                    } }];
+                    foldServed = true;
+                }
+            }
             res.end(
                 `data: ${JSON.stringify({
                     response: {
                         candidates: [
                             {
-                                content: { role: "model", parts: [{ text: "VERIFY_E2E_V1_OK" }] },
+                                content: { role: "model", parts },
                                 finishReason: "STOP",
                             },
                         ],
@@ -314,6 +330,43 @@ async function main() {
             "expected hot-reloaded debug=true to emit Google v1internal debug logs",
         );
 
+        // A rejected reload must preserve both runtime routes and the last accepted reload metadata.
+        for (const invalid of ['{"debug":false,,}', JSON.stringify({ compress: { injectTool: 7 } })]) {
+            writeFileSync(tmpConfigPath, invalid, "utf8");
+            const rejected = await fetch(`${baseUrl}/__bili/config/reload`, { method: "POST" });
+            assert(rejected.status === 400 && (await rejected.json()).ok === false, "invalid reload must be rejected");
+            const stillLive = await fetch(v1Url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(v1ReqBody) });
+            await stillLive.text();
+            assert(stillLive.ok && mockUpstream.received.at(-1).raw.includes('"compress"'), "invalid reload lost live tool configuration");
+        }
+        writeFileSync(tmpConfigPath, JSON.stringify(reloadedConfig), "utf8");
+
+        // Compare PUT's file-to-file delta with reload's boot-to-current result, then return to boot.
+        for (const [changedPort, expectedRestart] of [[port === 65535 ? port - 1 : port + 1, true], [port, false]]) {
+            const file = JSON.stringify({ ...reloadedConfig, port: changedPort });
+            const put = await fetch(`${baseUrl}/__bili/config`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ file }) });
+            const putResult = await put.json();
+            assert(put.ok && putResult.restartKeys?.includes("port"), "PUT must see the port transition in both directions");
+            const reload = await fetch(`${baseUrl}/__bili/config/reload`, { method: "POST" });
+            assert(reload.ok && (await reload.json()).configRestartRequired === expectedRestart, "reload must compare the same key with boot");
+        }
+
+        const foldBody = structuredClone(v1ReqBody);
+        foldBody.request.systemInstruction.parts[0].text = "Conversation ID: e2e00002-0000-4000-8000-000000000002";
+        foldBody.request.contents = Array.from({ length: 25 }, (_, i) => ({
+            role: i % 2 ? "model" : "user", parts: [{ text: "VERIFY_FOLD_INPUT_" + i + " " + ("fixture record " + i + ". ").repeat(420) }],
+        }));
+        const postFold = async () => {
+            const r = await fetch(v1Url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(foldBody) });
+            assert(r.ok && (await r.text()).includes("VERIFY_E2E_V1_OK"), "folded turn must reach a terminal reply");
+        };
+        await postFold();
+        assert(mockUpstream.received.at(-1).raw.includes("VERIFY_FOLD_SUMMARY"), "internal tool round must forward the new summary");
+        foldBody.request.contents.push({ role: "model", parts: [{ text: "ok" }] }, { role: "user", parts: [{ text: "continue" }] });
+        await postFold();
+        const followUp = mockUpstream.received.at(-1).raw;
+        assert(followUp.includes("VERIFY_FOLD_SUMMARY") && !followUp.includes("VERIFY_FOLD_INPUT_4 "), "client resend must retain the fold");
+
         const shutdownRes = await fetch(`${baseUrl}/__bili/shutdown`, { method: "POST" });
         assert(shutdownRes.status === 202, `expected POST /__bili/shutdown -> 202, got ${shutdownRes.status}`);
         const shutdownJson = await shutdownRes.json();
@@ -323,7 +376,7 @@ async function main() {
         assert(exitResult.code === 0, `expected exit code 0, got code=${exitResult.code}, signal=${exitResult.signal}`);
 
         const elapsedMs = Math.round(performance.now() - startMs);
-        console.log(`PASS verify:e2e (port=${port}, status=200, ui=200, v1internal=200x2, evilOrigin=403/403, reload=200+live, shutdown=202, exit=0, ${elapsedMs}ms)`);
+        console.log(`PASS verify:e2e (port=${port}, status=200, ui=200, v1internal=ok, fold+resend=ok, evilOrigin=403/403, reload=400/200+live, restartKeys=roundtrip, shutdown=202, exit=0, ${elapsedMs}ms)`);
     } finally {
         await closeHttpServer(mockUpstream?.server);
         if (child && !exitState.exited) {

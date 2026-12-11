@@ -124,6 +124,41 @@ export function contentStoreOf(session: Session): MessageContentStore {
     return session.contentStore;
 }
 
+/** Preserve citation ordinals and archived originals for unambiguous fold re-anchors. */
+export function rebindClaimedMessageRefs(session: Session, claims: ReadonlyMap<string, string[]>, incoming: ReadonlyMap<string, CoreMessage>): void {
+    const targetCounts = new Map<string, number>();
+    for (const targets of claims.values()) {
+        for (const id of targets) targetCounts.set(id, (targetCounts.get(id) ?? 0) + 1);
+    }
+    const refs = session.state.messageRefs;
+    if (!refs) return;
+    let nextRefs: typeof refs | undefined;
+    let nextStore: MessageContentStore | undefined;
+    for (const [oldId, targets] of claims) {
+        const newId = targets[0];
+        if (incoming.has(oldId) || targets.length !== 1 || targetCounts.get(newId) !== 1 || refs.byRaw[newId]) continue;
+        const ref = refs.byRaw[oldId];
+        if (!ref || refs.byRef[ref] !== oldId) continue;
+        const store = contentStoreOf(session);
+        const entry = store.byRef[ref];
+        if (entry && entry.rawId !== oldId) continue;
+        nextRefs ??= { byRaw: { ...refs.byRaw }, byRef: { ...refs.byRef } };
+        delete nextRefs.byRaw[oldId];
+        nextRefs.byRaw[newId] = ref;
+        nextRefs.byRef[ref] = newId;
+        // startRef and endRef keep the same ordinals across a re-anchor.
+        if (entry) {
+            nextStore ??= { ...store, byRef: { ...store.byRef } };
+            nextStore.byRef[ref] = { ...entry, rawId: newId };
+        }
+    }
+    if (nextRefs) session.state.messageRefs = nextRefs;
+    if (nextStore) {
+        session.contentStore = nextStore;
+        session.contentStoreDirty = true;
+    }
+}
+
 /** Adopt the store returned by kernel processTurn (append-only, first write
  *  wins — refs are never rewritten). Stats and the persist dirty flag move
  *  only when new entries appeared, so a no-growth turn costs nothing. */

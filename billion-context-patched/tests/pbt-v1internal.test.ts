@@ -91,10 +91,14 @@ test("PBT: wrapV1Internal/unwrapV1Internal roundtrip and installV1ResponseFramer
         });
         assert.equal(res.ended, true);
 
-        const framed = res.rawBuffer();
+        const framed = Buffer.concat([Buffer.from("\r\n  \r\n"), res.rawBuffer()]);
         const unwrappedStream = v1UnwrapStream(new ReadableStream<Uint8Array>({
             start(c) {
-                c.enqueue(framed);
+                for (let offset = 0; offset < framed.length;) {
+                    const end = Math.min(framed.length, offset + (trial === 0 ? 1 : 1 + Math.floor(rng() * 9)));
+                    c.enqueue(framed.subarray(offset, end));
+                    offset = end;
+                }
                 c.close();
             },
         }));

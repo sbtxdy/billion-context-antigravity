@@ -141,7 +141,7 @@ function keepaliveFrame(protocol: WireProtocol, name: string, v1Wrapped = false)
 export function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (level: string, msg: string) => void, v1Meta?: Record<string, unknown>): (() => void) | undefined {
     if (res.headersSent || res.destroyed || res.writableEnded) return undefined;
     const sid = prepared.session.id;
-    const keepAlive = prepared.stream ? keepaliveFrame(prepared.protocol, "preflight", v1Meta !== undefined) : " ";
+    const keepAlive = prepared.stream ? keepaliveFrame(prepared.protocol, "preflight", v1Meta !== undefined || prepared.sideV1Wrapped === true) : " ";
     try {
         if (prepared.stream) {
             res.writeHead(200, {
@@ -189,7 +189,7 @@ function streamKeepaliveMs(): number {
     return knobStreamKeepAliveMs();
 }
 
-export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void, protocol: WireProtocol = "anthropic"): void {
+export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void, protocol: WireProtocol = "anthropic", v1Wrapped = false): void {
     const idleMs = streamKeepaliveMs();
     if (idleMs <= 0 || res.destroyed || res.writableEnded) return;
     const sock = res.socket;
@@ -252,7 +252,7 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             // skips — effective cadence ≈ 2×interval. Harmless vs the 300s
             // budget; noted here so the 2× isn't mistaken for a bug.)
             if (anyRes.__biliKeepaliveBoundary === false) return;
-            res.write(keepaliveFrame(protocol, "keepalive"));
+            res.write(keepaliveFrame(protocol, "keepalive", v1Wrapped));
             if (!warned) {
                 warned = true;
                 log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);

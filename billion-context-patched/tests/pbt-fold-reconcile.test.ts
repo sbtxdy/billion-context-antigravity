@@ -95,10 +95,75 @@ function buildReconcileSession(opts: {
     } as unknown as Session;
 }
 
+test("superseded command originals survive replay, re-anchor and ranged decompress", async () => {
+    const { createCore, defaultConfig, createContentStore } = await import("acp-kernel");
+    const { applyBatchPrunePass, createBatchPruneLedger, replayBatchPruneCommitted } = await import("../src/batch-prune.ts");
+    const { createSession } = await import("../src/session.ts");
+    const { resolveDecompress } = await import("../src/decompress-shared.ts");
+    const { storeEffectiveCcr } = await import("../src/ccr-store.ts");
+    const pick = mulberry32(84724);
+    for (let trial = 0; trial < 18; trial++) {
+        const core = createCore();
+        const session = createSession("projected-command-" + trial);
+        const config = defaultConfig(200_000, { ccr: { enabled: true, minToolTokens: 12000, toolName: "acp_retrieve", excludeTools: [], maxHeadChars: 96 }, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+        storeEffectiveCcr(session, { enabled: true });
+        const output = ("output " + trial + " ").repeat(80 + Math.floor(pick() * 40));
+        const extra = "part-only evidence " + trial;
+        const raw = [
+            { id: "u", role: "user", contentType: "text", text: "inspect workspace" },
+            ...["one", "two"].flatMap(cid => [
+                { id: cid + "-call", role: "assistant", contentType: "tool-call", toolCallId: cid, toolName: "run_command", text: JSON.stringify({ CommandLine: "git status", Cwd: "/workspace" }) },
+                { id: cid, role: "tool", contentType: "tool-result", toolCallId: cid, toolName: "run_command", text: output,
+                    rawGoogleParts: [{ functionResponse: { name: "run_command", response: { output }, parts: [{ text: extra }] } }] },
+            ]),
+            ...Array.from({ length: 8 + Math.floor(pick() * 4) }, (_, i) => ({
+                id: "tail-" + i, role: i % 2 ? "assistant" : "user", contentType: "text", text: "next turn " + i,
+            })),
+        ] as import("acp-kernel/wire").BiliMessage[];
+        session.state = core.processTurn({ messages: raw, config, state: session.state, tokenCount: 2000 }).state;
+        const refByRawId = session.state.messageRefs.byRaw;
+        const ref = refByRawId.one!;
+        const pass = applyBatchPrunePass(raw, {
+            config: { enabled: true, dedupCommands: true, preserveRecentMessages: 1, snipKeepRecentMessages: 1, minSavingsTokens: 1 },
+            ledger: createBatchPruneLedger(), foldJustCommitted: true, refByRawId, contentStore: createContentStore(),
+        });
+        assert.equal(pass.committedNow, 1);
+        session.contentStore = pass.contentStore!;
+        const stub = pass.messages[2].text;
+        assert.match(stub!, /archived at #m/);
+        const replayedTurn = core.processTurn({ messages: pass.messages, state: session.state, config,
+            contentStore: session.contentStore, tokenCount: 2000, renderTags: "none" });
+        assert.equal(replayedTurn.messages.find(m => m.id === "one")?.text, stub);
+        const blocks = [{ blockId: "b1", effectiveMessageIds: raw.slice(0, 3).map(m => m.id), directMessageIds: raw.slice(0, 3).map(m => m.id) }];
+        const anchored = buildReconcileSession({ previous: raw, blocks, clean: false });
+        Object.assign(session.metadata, anchored.metadata);
+        session.state.blocks = anchored.state.blocks;
+        session.state.blocks[0].startRef = refByRawId.u;
+        session.state.blocks[0].endRef = ref;
+        const wire = raw.map(m => m.id === "one" ? { ...m, id: "reanchored-" + trial } : m);
+        assert.equal(reconcileFoldCoverage(session, wire, { mode: "repair" }).claims, 1);
+        const newId = wire[2].id;
+        assert.equal(pass.contentStore!.byRef[ref].rawId, "one", "the prior snapshot retains its original owner");
+        assert.equal(session.state.messageRefs.byRef[ref], newId);
+        assert.equal(session.contentStore.byRef[ref].rawId, newId);
+        const replay = replayBatchPruneCommitted(wire, trial % 2 ? pass.ledger : createBatchPruneLedger(), {
+            refByRawId: session.state.messageRefs.byRaw, contentStore: session.contentStore,
+        });
+        assert.equal(replay.messages[2].text, stub);
+        assert.ok(!JSON.stringify(replay.messages[2]).includes(extra));
+        const result = resolveDecompress({ blockId: "b1", startId: ref, endId: ref }, { core, config, session, messages: replay.messages, log: () => {} });
+        assert.equal(result.outcome, "success");
+        const restored = session.pendingRetrievals.at(-1)!.injection!.text!;
+        assert.ok(restored.includes(output) && restored.includes(extra));
+    }
+});
+
 test("PBT: fold-reconcile invariants (no duplicate coverage IDs, fixed-point idempotency, user-edit honesty, fast vs full ladder agreement)", () => {
     const SEED = 0x51a7b309;
     const rng = mulberry32(SEED);
     const CASES = 60;
+    let toolDrifts = 0;
+    let checkedEdits = 0;
 
     for (let c = 0; c < CASES; c++) {
         const len = 10 + Math.floor(rng() * 16);
@@ -128,6 +193,7 @@ test("PBT: fold-reconcile invariants (no duplicate coverage IDs, fixed-point ide
             // Drift a toolCallId on an assistant/tool pair inside block
             const toolIdx = current.findIndex((m, i) => i < split && m.toolCallId);
             if (toolIdx >= 0) {
+                toolDrifts++;
                 current[toolIdx] = { ...current[toolIdx]!, id: `drifted_${c}_${toolIdx}`, toolCallId: `new_call_${c}` };
             }
             current.push(makeWireMessage(len, c, rng));
@@ -173,6 +239,7 @@ test("PBT: fold-reconcile invariants (no duplicate coverage IDs, fixed-point ide
         // (even changing a single critical token) must NOT be silently claimed under that new user text
         const userIdx = current.findIndex((m) => m.role === "user" && covFast.includes(m.id));
         if (userIdx >= 0) {
+            checkedEdits++;
             const mutatedWire = current.map((m) => ({ ...m }));
             const orig = mutatedWire[userIdx]!;
             mutatedWire[userIdx] = {
@@ -194,4 +261,6 @@ test("PBT: fold-reconcile invariants (no duplicate coverage IDs, fixed-point ide
             );
         }
     }
+    assert.ok(toolDrifts > 0);
+    assert.ok(checkedEdits > 0);
 });

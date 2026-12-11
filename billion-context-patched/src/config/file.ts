@@ -215,14 +215,14 @@ function lineColumnOf(text: string, offset: number): string {
     return `line ${line} column ${column}`;
 }
 
-export function loadConfigFile(): FileConfig {
+export function loadConfigFile(strict = false): FileConfig {
     const path = configFile();
     let raw: string | undefined;
     let value: FileConfig | undefined;
     try {
         raw = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
         const cached = configFileCache;
-        if (cached && cached.raw === raw) return cached.value;
+        if (!strict && cached && cached.raw === raw) return cached.value;
         const parsed: unknown = parseBiliConfig(raw);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
@@ -230,9 +230,11 @@ export function loadConfigFile(): FileConfig {
             warnInertResignPassthrough(obj);
             value = obj as FileConfig;
         } else {
+            if (strict) throw new SyntaxError("config must be a JSON object");
             value = {};
         }
     } catch (e) {
+        if (strict) throw e;
         // Same surface as safeReadJson: silent on ENOENT, loud otherwise.
         // Corrupt-but-present content IS cached (as {}) so one bad save does
         // not re-log and re-fail-parse on every knob call until it is fixed.

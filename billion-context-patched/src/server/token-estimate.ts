@@ -1,9 +1,16 @@
-import { isRetiredCompressCallStub, type CompressionState, type CoreMessage } from "acp-kernel";
+import { isRetiredCompressCallStub, type CompressionCore, type Config, type CompressionState, type CoreMessage } from "acp-kernel";
 import { googleToCore, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
+import { preflightProjection } from "../preflight-projection.js";
+import { ccrLoopConfig, contentStoreOf } from "../ccr-store.js";
+import type { ResolvedKernelConfig } from "../compress-settings.js";
+import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
+import { applyAbsorbView } from "../absorb.js";
+import { readAllLatchedEntries, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { renderNone as knobRenderNone } from "../knobs.js";
 import { COMPRESS_TOOL_NAME } from "../compress-tool.js";
 import type { ProxyOptions } from "../config.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, estimateRawBodyBreakdown, type RawBodyBreakdown } from "../preflight.js";
-import { postRebuildAnchorTokens, staleSmallAnchorFallback, usageAnchorCycleStale, type Session } from "../session.js";
+import { coveredRealHistoryIds, postRebuildAnchorTokens, staleSmallAnchorFallback, usageAnchorCycleStale, type Session } from "../session.js";
 import { estimateWireOverhead } from "./budget.js";
 import { imageReserveFor } from "./image-budget.js";
 import type { Prepared } from "./prepared.js";
@@ -352,6 +359,27 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
  *  describes real billing. 0 reads as "unknown" to the kernel. */
 export function usageGradeInputBaseline(session: Session): number {
     return session.stats.lastInputTokensSource === "usage" ? session.stats.lastInputTokens : 0;
+}
+
+/** Measure a rebuild without adopting kernel state, issuing a nudge or pruning new content. */
+export function measureGoogleRebuild(parsed: GoogleRequestBody, core: CompressionCore, config: Config, session: Session): number {
+    const { msgs } = googleToCore(parsed);
+    const settings = config as ResolvedKernelConfig;
+    const clean = settings.ingestClean?.enabled ? applyLiveZoneIngestClean(msgs, {
+        config: settings.ingestClean,
+        ledger: normalizeIngestCleanLedger(session.metadata.ingestClean),
+        alreadySentIds: new Set(Object.keys(session.state.messageRefs.byRaw)),
+        coveredIds: coveredRealHistoryIds(session.state.blocks),
+    }).messages : msgs;
+    const tokenCount = usageGradeInputBaseline(session);
+    const loopConfig = ccrLoopConfig(session, config);
+    const turn = core.processTurn({
+        messages: preflightProjection(session, config, clean), state: session.state, config: loopConfig,
+        tokenCount, renderTags: knobRenderNone() ? "none" : "text-only",
+        contentStore: contentStoreOf(session), absorbViewMode: "inline-summary", deferNewEmergencyTruncate: true,
+    });
+    const visible = applyAbsorbView(turn.messages, turn.state, loopConfig, tokenCount, "inline-summary");
+    return estimateCoreMessages(replayLatchedNudgesToMessages(visible, readAllLatchedEntries(session.metadata, session.transient)).messages);
 }
 
 // #2490/#3146: mathematically-doomed forward guard, priced in UTF-8 BYTES of the

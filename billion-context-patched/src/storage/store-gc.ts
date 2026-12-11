@@ -177,11 +177,16 @@ export function vacuum(host: StoreHost, mode: "full" | "incremental"): void {
         return;
     }
     let lastErr: unknown;
+    let vacuumed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
-            host.db.exec("VACUUM");
+            if (!vacuumed) {
+                host.db.exec("VACUUM");
+                vacuumed = true;
+            }
             if (host.activeForeignWriter() === null) {
-                host.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                const row = host.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+                if (row.busy) throw new Error("SQLITE_BUSY: VACUUM completed but the WAL checkpoint is blocked");
             } else {
                 loggerLog("warn", `[storage] VACUUM checkpoint downgraded TRUNCATE→PASSIVE for ${host.state.dbPath}: a live bili peer may still need the WAL floor (#8167/#7156); the file will not shrink below its read horizon`);
                 host.db.exec("PRAGMA wal_checkpoint(PASSIVE)");

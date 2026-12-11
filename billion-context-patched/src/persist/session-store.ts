@@ -200,7 +200,7 @@ export class SessionStore {
         return st.flushSessionNow(session);
     }
 
-    private readonly syncSidecarOpen: { legacyLoad: (rec: unknown) => LegacySessionLike | null } | null = null;
+    private readonly syncSidecarOpen: { backgroundIntegrity?: boolean; legacyLoad: (rec: unknown) => LegacySessionLike | null } | null = null;
     private sidecarReopenNextAttemptAt = 0;
     private sidecarReadCheckNextAttemptAt = 0;
 
@@ -244,7 +244,7 @@ export class SessionStore {
     private compactPromise: Promise<unknown> | null = null;
     private readonly host: PersistHost;
 
-    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow }) {
+    constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; backgroundIntegrity?: boolean }) {
         const debounceMs = opts?.debounceMs ?? defaultDebounce();
         this.enabled = (opts?.enabled ?? true) && debounceMs >= 0;
         this.debounceMs = Math.max(0, debounceMs);
@@ -266,8 +266,8 @@ export class SessionStore {
         if (opts?.shadow !== undefined) {
             this.shadow = opts.shadow;
         } else if (this.enabled) {
-            this.syncSidecarOpen = { legacyLoad };
-            this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter()) ?? undefined;
+            this.syncSidecarOpen = { legacyLoad, backgroundIntegrity: opts?.backgroundIntegrity };
+            this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageJsonWriter(), opts?.backgroundIntegrity) ?? undefined;
         } else {
             this.shadow = undefined;
         }

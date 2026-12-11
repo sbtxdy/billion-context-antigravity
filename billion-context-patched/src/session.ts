@@ -1561,7 +1561,11 @@ export function cacheBlockContent(session: Session, blockId: string, content: Bl
 }
 
 export function resetSessionCompression(session: Session): void {
+    const ledger = session.metadata.cacheLedger as { lastBlockId?: number; foldSeqCounter?: number } | undefined;
+    const nextBlockId = Math.max(session.state.nextBlockId ?? 1, (ledger?.lastBlockId ?? 0) + 1);
+    if (ledger?.foldSeqCounter) session.metadata.foldSeqBeforeRebase = ledger.foldSeqCounter;
     session.state = createInitialState();
+    session.state.nextBlockId = nextBlockId;
     session.blockContents.clear();
     // The kernel contract ties the store to the state ('host resets the store
     // with the state'): a full rebase restarts refs at m00001, so old entries
@@ -2109,7 +2113,6 @@ export function applyPreTurnRewriteRebase(
     }
 
     const highestBefore = highestUsedIndex(session.state.messageRefs);
-    const nextBlockIdBefore = session.state.nextBlockId;
     const existingDeadRefs = session.state.deadRefs;
     const dropped: string[] = [];
     for (const [ref, rawId] of Object.entries(session.state.messageRefs.byRef)) {
@@ -2120,9 +2123,6 @@ export function applyPreTurnRewriteRebase(
     const mergedDeadRefs = mergeDeadRefs(existingDeadRefs, dropped);
 
     resetSessionCompression(session);
-    if (typeof nextBlockIdBefore === "number" && nextBlockIdBefore > session.state.nextBlockId) {
-        session.state.nextBlockId = nextBlockIdBefore;
-    }
     if (highestBefore > 0) {
         reserveRefsThrough(session, highestBefore);
     }

@@ -2030,7 +2030,7 @@ export function recordCacheSample(
     const pendRefs = s.deferFoldClaim === true
         ? []
         : led.folds.filter(
-            (f) => f.at <= s.at && !f.retired && ((f.claims ?? 0) === 0 || !warmLine),
+            (f) => f.seq > (Number(session.metadata.foldSeqBeforeRebase) || 0) && f.at <= s.at && !f.retired && ((f.claims ?? 0) === 0 || !warmLine),
         );
     const pending: FoldEvent[] = pendRefs.map((f) => ({
         at: f.at,
@@ -2186,10 +2186,12 @@ export function recordCacheSample(
     //       to the pre-#2202 counter;
     //   f — partial coverage → proportional accrual;
     //   0 — verified coverage-lost → accrual frozen until coverage returns.
+    const closedThrough = Number(session.metadata.foldSeqBeforeRebase) || 0;
     const covAll = session.metadata[METADATA_FOLD_COVERAGE] as Record<string, { p?: number; r?: number; t?: number; e?: 1 }> | undefined;
     const lostLogged = (session.metadata[LOST_LOGGED_KEY] as Record<string, true> | undefined) ?? {};
     let lostDirty = false;
     for (const f of led.folds) {
+        if (f.seq <= closedThrough) continue;
         if (s.deferFoldClaim === true && !f.retired && (f.claims ?? 0) === 0) continue;
         if (f.at <= s.at) {
             const cov = f.bid !== undefined ? covAll?.[f.bid] : undefined;

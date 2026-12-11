@@ -187,6 +187,7 @@ export async function preflightCompressIfNeeded(
     instanceId: string,
     v1Meta?: Record<string, unknown>,
     isOverflowRefold = false,
+    measureRebuild?: () => number,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #3450: when an upstream-stated overflow proved this provider bills the
@@ -761,34 +762,12 @@ export async function preflightCompressIfNeeded(
         streamSummaryOff,
     };
     let result: PreflightResult;
-    // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
-    let pendingRebuild: Prepared | undefined;
-    let preflightThrew = true;
     try {
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
-        // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
-        if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            if (prepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
-                prepared.breakerRescueRollback = false;
-                markDirty(session);
-            }
-            const probe = await runPrepare(true);
-            session.stats.requests -= 1;
-            pendingRebuild = probe;
-            const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
-            const probeTextSize = estimateCoreMessages(probeMsgs) + overheadEstimate;
-            // #6865: never let the #5974 probe demote an active overflow-arm
-            // baseline — the arm is the evidence floor that keeps an armed
-            // session folding instead of trusting optimistic local estimates
-            // (same doctrine as the #5880 fix and relay.ts #2484
-            // armFailureShrink). Without this, the probe rewrites the armed
-            // tag to "estimate" before the #5880 guard reads it, re-opening
-            // the #5880 400-livelock on a different code path.
-            if (probeTextSize > session.stats.lastInputTokens
-                && session.stats.lastInputTokensSource !== "overflow-arm") {
-                session.stats.lastInputTokens = probeTextSize;
-                session.stats.lastInputTokensSource = "estimate";
-            }
+        // #5974: when the fold walk exits early, replay the live wire view without committing
+        // another prepare. Significant overage with ranges left gets one corrective pass.
+        if (measureRebuild && result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
+            const probeTextSize = measureRebuild() + overheadEstimate;
             const probeCalibrated = applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens;
             const divergence = Math.round(probeCalibrated - result.payloadEstimate);
             if (probeCalibrated >= limit && divergence >= Math.max(10_000, Math.round(limit * 0.02))) {
@@ -809,25 +788,9 @@ export async function preflightCompressIfNeeded(
                     const prev = result.externalDispatch ?? { calls: 0, attempts: 0 };
                     result.externalDispatch = { calls: prev.calls + corrective.externalDispatch.calls, attempts: prev.attempts + corrective.externalDispatch.attempts };
                 }
-                if (corrective.compressedRanges > 0) {
-                    if (pendingRebuild.breakerRescueRollback && rollbackBreakerRescued(session)) {
-                        pendingRebuild.breakerRescueRollback = false;
-                        markDirty(session);
-                    }
-                    pendingRebuild = undefined; // stale — the standard block below must rebuild fresh
-                }
             }
         }
-        preflightThrew = false;
     } finally {
-        if (preflightThrew && pendingRebuild) {
-            if (pendingRebuild.nudgeStampsBefore) restoreNudgeStamps(session, pendingRebuild.nudgeStampsBefore);
-            if (restorePressureNudgeGate(session, pendingRebuild.pressureNudgeGateRollback)) markDirty(session);
-            if (pendingRebuild.breakerRescueRollback && rollbackBreakerRescued(session)) {
-                pendingRebuild.breakerRescueRollback = false;
-                markDirty(session);
-            }
-        }
         clearTimeout(holdTimer);
         stopHold?.();
         prevAbort?.signal.removeEventListener("abort", onPrevAbort);
@@ -853,19 +816,12 @@ export async function preflightCompressIfNeeded(
     let fits: boolean;
     let foldedCalibratedSize: number | undefined;
     if (result.compressedRanges > 0) {
-        if (pendingRebuild === undefined && prepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
+        if (prepared.breakerRescueRollback && rollbackBreakerRescued(session)) {
             prepared.breakerRescueRollback = false;
             markDirty(session);
         }
-        // #5974: the corrective probe above may already hold the final rebuild —
-        // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await runPrepare(true);
-        if (pendingRebuild === undefined) {
-            // runPrepare re-incremented stats.requests; the rebuild is internal
-            // to this single client request.
-            session.stats.requests -= 1;
-        }
-        pendingRebuild = undefined;
+        const rebuilt = await runPrepare(true);
+        session.stats.requests -= 1; // internal rebuild of the same request
         outbound = rebuilt;
         // #1987: anchor the usage baseline to what ACTUALLY ships — the rebuilt
         // normal-config payload (text + wire overhead; images excluded per the

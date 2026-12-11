@@ -60,6 +60,8 @@ export interface StoredEntry {
    *  outputs or `exemptErrors` tool results as CCR placeholders after block
    *  decompression/expansion. */
   foldBackupOnly?: true;
+  /** Durable short projection for commands superseded by a later run. */
+  dedupCommand?: true;
 }
 
 export interface MessageContentStore {
@@ -84,6 +86,8 @@ export interface StoreSpec {
   previewTier?: "json" | "diff" | "code" | "log" | "prose";
   reprojectExcluded?: true;
   foldBackupOnly?: true;
+  /** Durable short projection for commands superseded by a later run. */
+  dedupCommand?: true;
 }
 
 export function createContentStore(): MessageContentStore {
@@ -106,7 +110,8 @@ export function storeOriginal(
   if (existing) {
     if (
       existing.rawId === spec.rawId &&
-      ((spec.reprojectExcluded === true && existing.reprojectExcluded !== true) ||
+      ((spec.dedupCommand && !existing.dedupCommand) ||
+        (spec.reprojectExcluded === true && existing.reprojectExcluded !== true) ||
         (spec.foldBackupOnly !== true && existing.foldBackupOnly === true))
     ) {
       const upgraded: StoredEntry = { ...existing };
@@ -119,6 +124,7 @@ export function storeOriginal(
         if (spec.preview !== undefined) upgraded.preview = spec.preview;
         if (spec.previewTier !== undefined) upgraded.previewTier = spec.previewTier;
       }
+      if (spec.dedupCommand) upgraded.dedupCommand = true;
       if (spec.reprojectExcluded === true) {
         upgraded.reprojectExcluded = true;
       }
@@ -148,6 +154,7 @@ export function storeOriginal(
   if (spec.previewTier !== undefined) entry.previewTier = spec.previewTier;
   if (spec.reprojectExcluded === true) entry.reprojectExcluded = true;
   if (spec.foldBackupOnly === true) entry.foldBackupOnly = true;
+  if (spec.dedupCommand) entry.dedupCommand = true;
   const byHash =
     store.byHash[hash] === undefined
       ? { ...store.byHash, [hash]: spec.text }

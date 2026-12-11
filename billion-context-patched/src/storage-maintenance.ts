@@ -51,7 +51,8 @@ function indexDbSize(dir: string): number | undefined {
     const p = join(dir, "index.db");
     if (!existsSync(p)) return undefined;
     try {
-        return statSync(p).size;
+        const wal = `${p}-wal`;
+        return statSync(p).size + (existsSync(wal) ? statSync(wal).size : 0);
     } catch {
         return undefined;
     }
@@ -254,7 +255,7 @@ export async function runSessionsCommand(opts: {
     noVacuum?: boolean;
     dir?: string;
 }): Promise<StorageCommandResult> {
-    const store = new SessionStore({ dir: opts.dir, enabled: true });
+    const store = new SessionStore({ dir: opts.dir, enabled: true, backgroundIntegrity: false });
     try {
         switch (opts.sub) {
             case "ls":
@@ -280,7 +281,7 @@ export async function runStorageGcCommand(opts: {
 }): Promise<StorageCommandResult> {
     let store: SessionStore;
     try {
-        store = new SessionStore({ dir: opts.dir, enabled: true });
+        store = new SessionStore({ dir: opts.dir, enabled: true, backgroundIntegrity: false });
     } catch (err) {
         // #4612: a live foreign writer does NOT make the unified open refuse
         // anymore (owner decision 2026-10-31: second-writer conditions are
