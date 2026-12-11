@@ -780,9 +780,9 @@ export function noteClientAbort(session: Session): void {
     lastClientAbort.set(session, Date.now());
 }
 
-// #5795: single source of truth for the credential header names — the 429
-// governor's hold key (upstream-throttle.ts) and the pre-ingest fast path
-// (server/handle.ts) must read exactly these headers or holds go unmatched.
+// #5795: single source of truth for the credential header names — upstream's
+// 429 governor hold key (upstream-throttle.ts) and pre-ingest fast path
+// (server/handle.ts) read exactly these headers or holds go unmatched.
 const CREDENTIAL_HEADER_NAMES = ["authorization", "x-api-key", "api-key", "x-goog-api-key"] as const;
 
 /** #2131: stable fingerprint of the outbound credential — the ONLY form the

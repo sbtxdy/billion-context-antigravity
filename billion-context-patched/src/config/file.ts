@@ -109,7 +109,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
-    // #5706: FileConfig.opencode (opencode lane block, src/agent/opencode-native.ts).
+    // #5706: FileConfig.opencode (upstream opencode lane block, src/agent/opencode-native.ts).
     "pi", "opencode", "storage", "security",
     // #4899: per-model billing prices (web panel pricing editor).
     "billing",
@@ -192,7 +192,7 @@ let configFileCache: { raw: string; value: FileConfig } | null = null;
 // update.registry mirror override never applied). Parse strict JSON first so a
 // valid file takes the exact same path as before (zero behavior change), then
 // fall back to jsonc-parser (comments + trailing commas) — the same way the repo
-// already reads opencode's own JSONC configs (parseConfigText, src/client-config.ts).
+// already read opencode's own JSONC configs upstream (parseConfigText, src/client-config.ts).
 // A genuinely malformed file still fails LOUDLY: jsonc-parser reports the first
 // error and we rethrow it as a SyntaxError, so the caller's catch logs + caches {}
 // exactly as it did for JSON.parse failures.

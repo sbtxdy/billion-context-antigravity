@@ -19,7 +19,7 @@ export const ALWAYS_PROTECTED_TOOLS = ["compress", "acp_rule"] as const;
 
 /** #4289: hosts render a compress tool-result that applied zero ranges with
  *  one of these prefixes. "[Compression FAILED: …]" covers the refused /
- *  errored / zero-block paths in src/stream.ts, src/external-summary-compress.ts
+ *  errored / zero-block paths in src/stream.ts, upstream src/external-summary-compress.ts
  *  and the ACP tool lane; "[Compression refused: …]" covers the two refuse
  *  gates whose draft parses fine but commits nothing (coverage regression, no
  *  net shrink — src/stream.ts gate:coverage-regression / gate:no-net-shrink).

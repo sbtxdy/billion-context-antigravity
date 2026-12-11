@@ -200,7 +200,7 @@ export async function preflightCompressIfNeeded(
     // demonstrated completion share again would count it twice and collapse
     // the wall toward zero whenever a stated count lands on a reserved
     // session (#3450 × #3738 merge regression; case 3 of
-    // tests/fix-arm-headroom-clamp.test.ts pins the recovery). In the rare
+    // upstream tests/fix-arm-headroom-clamp.test.ts pins the recovery). In the rare
     // stated-below-declared corner the min() over-folds slightly — the safe
     // direction (availability over context retention).
     const statedWall = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;

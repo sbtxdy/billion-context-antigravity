@@ -262,7 +262,7 @@ export interface TerminalEscapeSignal {
   stuckEvents: number;
 }
 
-/** A persistent reminder recorded via the acp_rule tool (see rules.ts).
+/** A persistent reminder recorded via the acp_rule tool (upstream rules.ts, not shipped here).
  *  Injected into the system prompt every turn by the adapter and hard-protected
  *  from compression. Ids are never re-issued (see nextRuleId). */
 export interface RuleRecord {
@@ -270,7 +270,7 @@ export interface RuleRecord {
   text: string;
 }
 
-/** Persistent-rule ("acp_rule") feature settings (see rules.ts). Absent or
+/** Persistent-rule ("acp_rule") feature settings (upstream rules.ts, not shipped here). Absent or
  *  enabled !== true = feature off — the adapter never injects the tool; kernel
  *  protection is unconditional but side-effect-free without acp_rule messages.
  *  Deviates from kernel#282's original "no Config field" stance: hosts gate the
@@ -329,7 +329,7 @@ export interface CompressionState {
    *  threshold, viable compression appearing, truncation savings, or a
    *  successful applyCompression. Optional for pre-existing persisted states. */
   terminalStreak?: number;
-  /** Persistent reminders recorded via acp_rule (see rules.ts). Optional:
+  /** Persistent reminders recorded via acp_rule (upstream rules.ts, not shipped here). Optional:
    *  pre-rules persisted states lack it. */
   rules?: RuleRecord[];
   /** Monotonic rule-id counter (`rule${n}`). Never reset by remove/clear so an
@@ -673,7 +673,7 @@ export interface Config {
   /** #5765: block-lifecycle tools (acp_retire/acp_restore/acp_rewrite).
    *  Absent/disabled = feature off (default). */
   blockOps?: BlockOpsConfig;
-  /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
+  /** Persistent acp_rule reminders (upstream rules.ts, not shipped here). Absent/disabled = feature off. */
   rules?: RulesConfig;
   /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
   ccr?: CcrConfig;

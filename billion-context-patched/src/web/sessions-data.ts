@@ -920,7 +920,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
                       : undefined;
               })();
     // Savings — net-$ mirror through the canonical fold formula (validated in
-    // billing.ts + tests/billing-prices.test.ts), gross-$ = avoided turns at
+    // billing.ts + upstream tests/billing-prices.test.ts), gross-$ = avoided turns at
     // the read rate; fold-less sessions estimate flat at the live INPUT rate
     // (uncompressed, those tokens would have been re-sent as input; nothing
     // repayable is known, so gross == net here).

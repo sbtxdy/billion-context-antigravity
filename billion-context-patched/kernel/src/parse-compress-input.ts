@@ -14,7 +14,7 @@
 //     billion-context#1494 / acp-kernel#470)
 //   - the stream cut off mid-arguments, leaving a truncated JSON prefix
 //
-// Hosts parse this on their own today: rebuild.ts (strict, silent skip),
+// Hosts parse this on their own today: upstream rebuild.ts (strict, silent skip),
 // the billion-context proxy (strict, silent {}), billion-context-pi
 // (strict, throw), billion-context-omp (strict, silent null). This module
 // is the shared implementation the adapters converge on (acp-kernel#108).

@@ -4,8 +4,9 @@
 // surfaces (compress-tool.ts) AND recognized by the inbound stripper
 // (marker/anchors.ts::isNudgeEchoText). They used to live as private
 // constants in compress-tool.ts; declaring them here keeps the emitter and
-// the recognizer from drifting apart — the same discipline the chain
-// carriers and the panel wrappers follow (acp-panel.ts, chain-checkpoint.ts).
+// the recognizer from drifting apart — the same discipline upstream applied
+// to its chain carriers and panel wrappers (acp-panel.ts, chain-checkpoint.ts;
+// not shipped in this edition).
 //
 // Leaf module: zero imports.
 

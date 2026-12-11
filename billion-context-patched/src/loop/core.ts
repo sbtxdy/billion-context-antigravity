@@ -2567,13 +2567,6 @@ export async function* runCompressLoop(
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.
         void currentUpstream.cancel().catch(() => {});
-        // #2701: anthropic Threads — persist every response id observed this
-        // turn (round 1's message_start id first, then one per internal
-        // round) so an inbound continue targeting an id the PROXY itself
-        // consumed gets rewritten to the current tail (see
-        // server/thread-tracking.ts). In `finally` on purpose: an id whose
-        // stream later died mid-parse was still consumed upstream, and this
-        // runs on every exit shape including throws.
         if (activeClearTimer) {
             activeClearTimer();
             activeClearTimer = null;

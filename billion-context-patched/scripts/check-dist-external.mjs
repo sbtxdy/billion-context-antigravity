@@ -25,7 +25,7 @@
 // fine. Opaque variable specifiers (`const s="zod"; import(s)`) are invisible
 // to a text scan by design — that is the sanctioned lazy path (opencode V1
 // interop loads the HOST's zod instance through a variable; see
-// src/agent/opencode-native.ts). A literal `import("zod")` is NOT sanctioned
+// upstream src/agent/opencode-native.ts). A literal `import("zod")` is NOT sanctioned
 // (esbuild would bundle or rewrite it) and fails via the allowlist.
 
 import { builtinModules } from "node:module";

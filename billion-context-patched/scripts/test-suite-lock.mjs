@@ -11,7 +11,7 @@
 // deterministic"). This is the suite-level counterpart of #2106 (intra-suite
 // fixed-path cacheDir contention).
 //
-// Mechanism reuses the cross-process update-lock from src/update.ts (#117/#991):
+// Mechanism mirrors the cross-process update-lock of upstream src/update.ts (#117/#991):
 // an O_EXCL ("wx") lock file holding { pid, ts, cmdline, cwd }, liveness via
 // kill(pid, 0), steal-on-dead. A live FRESH suite is never stolen (a local
 // full run can legitimately outlive any small budget); but the pid probe

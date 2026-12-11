@@ -77,7 +77,7 @@ export function buildRecord(session: Session, storageMode: "legacy" | "shadow" |
         // load without the key and render an honest dash.
         // #2671: effective storage mode at write time — with mixed lanes sharing
         // one sessions dir this is the only per-file record of whether a unified
-        // (index.db) copy of this session exists. Digest-neutral: canonical.ts
+        // (index.db) copy of this session exists. Digest-neutral: upstream storage/canonical.ts
         // drops the key entirely (unlike biliVersion's "__VER__" value-mask) —
         // its PRESENCE is new, so value-masking can't keep old corpus pins green.
         metadata: { ...session.metadata, biliVersion: VERSION, storageMode },

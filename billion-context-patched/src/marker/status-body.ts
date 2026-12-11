@@ -16,7 +16,7 @@
 //     ADVISORY / UPDATE, UNDECRYPTED TRAFFIC, UNRECOGNIZED PATHS, PCK
 //     SELF-STAMPING OFF BY DEFAULT)
 //   - conflict view:  src/conflict-watch.ts (COMPRESSION CONFLICTS, Fix (…))
-// tests/marker-render-contract.test.ts covers both emitted and legacy shapes.
+// Upstream tests/marker-render-contract.test.ts covered both emitted and legacy shapes.
 
 export const STATUS_REPORT_OPEN = "[acp-status]";
 export const STATUS_REPORT_CLOSE = "[/acp-status]";

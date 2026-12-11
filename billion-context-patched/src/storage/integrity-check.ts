@@ -232,7 +232,7 @@ export function createIntegrityWorkerStderrFilter(): (line: string) => boolean {
 /** Consume the captured worker stderr (#5940): line-buffer it, drop only the
  * known SQLite experimental-notice block, route every kept line through
  * loggerLog. In the inline lane the logger's stderr leg is muted against the
- * TUI (src/inline-engine.ts), so kept lines land in the durable bili.log
+ * TUI (upstream src/inline-engine.ts), so kept lines land in the durable bili.log
  * file; standalone bili keeps its usual file+stderr surface. Call right
  * after construction — the stream flows immediately and can deliver data
  * even after the verdict message arrives. */

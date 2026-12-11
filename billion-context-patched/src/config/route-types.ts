@@ -120,7 +120,7 @@ export type ProviderRoutes = Record<string, ProviderRoute>; // key = upstream UR
  *  HTTP 429 → immediate stop; ≥3 consecutive other failures → stop.
  *  Configurable at two levels — global (config root `cacheKeepalive`) and
  *  per-provider (`providers[url].cacheKeepalive`) — merged per-field
- *  provider-wins by resolveCacheKeepalive (src/cache-keepalive.ts); env BILI_
+ *  provider-wins by resolveCacheKeepalive (upstream src/cache-keepalive.ts, not shipped here); env BILI_
  *  CACHE_KEEPALIVE* wins over both. All fields optional; unset = default. */
 export interface CacheKeepaliveSettings {
     /** Master switch. Default false (opt-in feature). */

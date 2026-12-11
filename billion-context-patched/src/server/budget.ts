@@ -358,7 +358,7 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
  *  sits at the window wall — bili's folds cannot shrink it (refused
  *  checkpoints never land), so no output budget recovers the session; a
  *  sub-floor clamp would only starve a terminal turn. That surrender is
- *  deliberate, not a gap (pinned in
+ *  deliberate, not a gap (pinned upstream in
  *  tests/issue2490-ledger-floor-doomed-probe.test.ts).
  *  #3071: where a clamp DOES fire (cap >= OUTPUT_CLAMP_FLOOR), the 5% margin drags
  *  cap into the low thousands near the window (observed 1479/2623), starving the

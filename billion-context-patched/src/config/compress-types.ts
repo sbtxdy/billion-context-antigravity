@@ -494,12 +494,11 @@ export type CompressSettings = {
      *  enabled at some level. Deepest-wins like every other scalar field. */
     rules?: boolean;
 
-    /** [#651] Drop oversized reasoning (thinking) from closed-turn `compress`
-     *  tool calls at request time (src/reasoning-drop.ts, aligned with
-     *  billion-context-pi #336/#339 and opencode-acp #377). Compress turns
-     *  are hard-exempt from compression, so their reasoning is otherwise an
-     *  unreclaimable context floor. Merged sub-field-wise across the three
-     *  config levels like `absorb`. */
+    /** [#651] Legacy reasoning-drop settings (upstream src/reasoning-drop.ts:
+     *  drop oversized reasoning from closed-turn `compress` tool calls). Not
+     *  shipped in this Antigravity edition — still parsed and merged
+     *  sub-field-wise across the three config levels like `absorb` so old
+     *  configs round-trip, but no runtime path reads it. */
     reasoning?: {
         /** Master switch (default true). Set `drop: false` per-provider for
          *  models whose reasoning must round-trip unmodified. */
@@ -513,14 +512,6 @@ export type CompressSettings = {
          *  in-flight round is never touched. Default: false. */
         tail?: boolean;
     };
-    /** [#739] Opt-in guard against gpt-5.x/gpt-6.x "lattice" reasoning truncation
-     *  (reasoning stops at exactly base*n+offset tokens, default 518n-2 -> 516,
-     *  1034, ..., mid-thought). When engaged on a matched-model terminal round that
-     *  hits the lattice AND carries an encrypted_content blob, bili buffers the
-     *  response, replays its own reasoning plus a continue nudge (up to maxContinue
-     *  rounds), and folds to ONE response with true summed usage. Merged sub-field-wise
-     *  across the three levels like `absorb`/`reasoning`; off unless enabled at some
-     *  level. See src/reasoning-guard.ts. */
     /** Legacy `outputSteering` slot retired in the Antigravity single-line
      *  streamline; retained only for silent backward compatibility with older
      *  config files (unused at runtime). */
@@ -553,27 +544,16 @@ export type CompressSettings = {
      *  Real edits never match (normalized text differs) and honestly
      *  re-enter the wire unfolded, exactly as before. */
     reconcile?: "off" | "warn" | "repair";
-    /** #7666: degenerate-terminal-turn retry budget and nudge wording. When a
-     *  turn reaches its terminal with nothing usable (tag-echo emptying, bare
-     *  announcement, draft tail), the pipe re-issues the same request with a
-     *  TRANSIENT continuation nudge appended as a trailing user turn — the nudge
-     *  never touches session state, so it is neither persisted nor replayed on
-     *  the client's next request. Merged sub-field-wise across the three levels
-     *  like `absorb` (per-model wording differences are the point).
-     *  - `maxAttempts` (default 1, integer 0..5): how many nudge re-issues one
-     *    turn may spend. 0 = OFF — a degenerate terminal passes through as an
-     *    empty completed turn with no retry and no in-band error (the #5897
-     *    opt-out without an env var). 1 = pre-#7666 behavior byte-for-byte.
-     *    The degenerate budget is INDEPENDENT of the zero-byte-cut re-issue
-     *    (#2171): each keeps its own one-shot, so a turn may now spend one of
-     *    each. On exhaustion the chat lane emits the #870 in-band error naming
-     *    the attempts spent; the responses lane passes the turn through.
-     *  - `nudges` (optional, 1..8 non-empty strings): nudge sentence list —
-     *    attempt i sends nudges[i], cycling when the list is shorter than
-     *    maxAttempts. Absent = built-in list (src/degenerate-retry.ts).
-     *    Cost note: the nudge is appended at the tail, so the prefix cache still
-     *    hits — each extra attempt costs roughly one generation, not one
-     *    full-context read. */
+    /** #7666: degenerate-terminal-turn retry budget and nudge wording
+     *  (upstream src/degenerate-retry.ts). NOT wired in this Antigravity
+     *  edition: src/loop/core.ts retries a degenerate terminal (thinking-only,
+     *  bare announcement, draft tail) at most once per turn with the built-in
+     *  DEGENERATE_RETRY_NUDGE (src/degenerate-turn.ts), regardless of these
+     *  fields. They are still parsed, merged sub-field-wise across the three
+     *  levels like `absorb`, and editable from the dashboard so existing
+     *  configs round-trip.
+     *  - `maxAttempts` (integer 0..5; upstream: default 1, 0 = off).
+     *  - `nudges` (1..8 non-empty strings; upstream: attempt i sends nudges[i]). */
     degenerateRetry?: {
         /** Max nudge re-issues per turn. Integer 0..5; absent = 1. */
         maxAttempts?: number;

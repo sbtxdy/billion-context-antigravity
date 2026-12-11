@@ -196,7 +196,7 @@ export type FileConfig = {
     promptCache?: { routing?: string };
     /** #3376: global idle prompt-cache keepalive block (level 1 of 2);
      *  per-provider overrides live at `providers[url].cacheKeepalive`.
-     *  Resolved by src/cache-keepalive.ts; env BILI_CACHE_KEEPALIVE* wins. */
+     *  Resolved by upstream src/cache-keepalive.ts (not shipped in this edition); env BILI_CACHE_KEEPALIVE* wins. */
     cacheKeepalive?: CacheKeepaliveSettings;
     /** MITM block (#2030: + handshakeTimeoutMs, was env BILI_MITM_HANDSHAKE_TIMEOUT_MS only). */
     mitm?: { enabled?: boolean; domains?: string[]; handshakeTimeoutMs?: number };
@@ -304,7 +304,7 @@ export type FileConfig = {
      *  target (launcher-set BILLION_CONTEXT_PROXY/ATTACH); when unset the
      *  lane behaves exactly as before (attach/spawn). */
     opencode?: { inline?: boolean };
-    /** Feature rollout (canary) block (#3062, resolved by src/rollout.ts):
+    /** Feature rollout (canary) block (#3062, resolved by upstream src/rollout.ts, not shipped here):
      *  per-feature overrides of the version's baked-in rollout plan
      *  (ROLLOUT_FEATURES). `installId` pins the bucketing identity instead of
      *  the auto-generated state-dir UUID (support/testing). Env

@@ -4,15 +4,18 @@
 // a single ordered pipeline every protocol walks the same way:
 //
 //   per text slot (user/assistant text):  status body → stripAcpTags
-//   whole message:                        panels → nudge echoes → carriers
+//   whole message:                        nudge echoes
+//
+// Upstream also stripped ACP panels and embedded chain-checkpoint carriers
+// here; this edition does not ship those emitters (acp-panel.ts /
+// chain-checkpoint.ts), so the `panels` / `carriers` counters stay 0.
 //
 // The google walk is NEW (#2798): the old generic walk only recognized
 // `content: string | part[]` and google's `content.parts` objects were
 // invisible to it, so panels/status lines/nudge echoes rode the rebuild.
 //
-// Counts are returned per class so prepares log recognizable lines and
-// tests/marker-lane-coverage.test.ts can assert every spec id fires on
-// every protocol.
+// Counts are returned per class so prepares log recognizable lines (upstream
+// tests/marker-lane-coverage.test.ts asserted every spec id per protocol).
 
 import { MARKER_LINE, stripMarkerLines } from "../loop/tag-echo-filter.js";
 import type { WireProtocol } from "../util.js";
@@ -219,11 +222,9 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
 }
 
 // One raw stage for every wire protocol. `parsed` is the decoded request
-// body (mutated in place). Carrier stripping runs FIRST and stays in
-// chain-checkpoint.ts — it is whole-PART exact per protocol, and running it
-// after the text-slot pass would hide its strict semantics behind the
-// lenient tag stripper (whitespace zombies instead of message splices,
-// #1542's log line starved).
+// body (mutated in place). Upstream ran whole-PART carrier stripping
+// (chain-checkpoint.ts) before this text-slot pass; that stage is not
+// shipped here (see the header note).
 export function stripRawStage(parsed: unknown, wire: WireProtocol): RawStripCounts {
     const counts = emptyCounts();
     if (!isPlainRecord(parsed)) return counts;

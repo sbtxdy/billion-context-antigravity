@@ -32,7 +32,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     BILI_HOST_RECOVERY_OWNER_HEADER,
     // #5418: watermark fastpath handshake — client→proxy watermark claim and
     // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
-    // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
+    // golden (upstream tests/issue5403-watermark-fastpath.test.ts) pins that neither
     // ever reaches a model endpoint.
     "x-bili-pf-count",
     "x-bili-pf-seq",

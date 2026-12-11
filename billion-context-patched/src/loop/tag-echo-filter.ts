@@ -422,7 +422,7 @@ export interface TagEchoFilter {
 // "[ACP]". Strictly no leading whitespace: an indented occurrence is quoting
 // the format (code block, docs) and must pass through. The multi-line
 // acp_status variant only has its head line stripped HERE too: the body is
-// owned by the INCOMING-history path (stripAcpStatusBlocks, acp-panel.ts),
+// owned by the INCOMING-history path (consumeAcpStatusBody, marker/status-body.ts),
 // which strips the [acp-status] sentinel pair exactly (#2789) and consumes
 // pre-#2789 legacy bodies by report grammar. This FORGED-marker path must
 // stay head-only: a forged body carries no trustworthy terminator, and

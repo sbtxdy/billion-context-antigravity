@@ -316,7 +316,7 @@ export function packOwnsDescription(toolPrompts: ToolPrompts | undefined): Set<s
  *  project, so the model knows what provides its context management and
  *  where problems belong. BOTH lanes inject this block — plugin mode skips
  *  only TOOL injection (the host registers the manifest tools natively);
- *  the system prompt still rides the proxied request (pinned by
+ *  the system prompt still rides the proxied request (pinned upstream by
  *  tests/plugin-nudge-injection.test.ts #451). Static string: the system
  *  block stays byte-stable across turns, so the prefix-cache anchor survives
  *  (one-time invalidation on upgrade only). */
@@ -328,7 +328,7 @@ export function withProjectAttribution(prompt: string): string {
     return prompt + "\n\n" + PROJECT_ATTRIBUTION_LINE;
 }
 
-/** The MCP-dialect name bili's fixed "bili" shim server (src/mcp.ts, #2578)
+/** The MCP-dialect name bili's fixed "bili" shim server (upstream src/mcp.ts, #2578)
  *  exposes an ACP tool under on MCP-bridged hosts: zcode/claude-code lanes
  *  carry `mcp__bili__compress` etc. in their outbound tool tables. */
 export function mcpBiliToolName(name: string): string {

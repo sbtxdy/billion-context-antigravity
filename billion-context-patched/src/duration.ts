@@ -1,7 +1,7 @@
 /**
  * Human-readable duration parsing (#3619).
  *
- * The auto-update policy file and the local config-file stagger keys accept
+ * The local config-file stagger keys (staggerKnobMs in src/knobs/network.ts) accept
  * durations as strings — "15m", "2h", "48h", "2d", "1d12h" — because raw
  * milliseconds are error-prone to hand-edit (`172800000` is unreadable as
  * 48 h). Plain numbers remain valid everywhere (interpreted as raw ms) for
@@ -15,8 +15,8 @@
  *    negative sign) is rejected — callers ignore the field and fall back,
  *    never guess.
  *
- * This module is an import-free leaf by design: it is consumed by both
- * src/knobs.ts and src/update-policy.ts and must never cycle.
+ * This module is an import-free leaf by design: it is consumed by
+ * src/knobs/network.ts and must never cycle.
  */
 
 const DURATION_UNITS_MS: Record<string, number> = {

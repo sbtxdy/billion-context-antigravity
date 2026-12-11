@@ -278,7 +278,7 @@ interface LaneDecisionInput {
 //     copies in openai/google were redundant — compressSurfaceOn already
 //     implies injectTool).
 // Truth-table pinned across all four wires × lanes × tool shapes by
-// tests/lane-decisions-matrix.test.ts: adding or dropping a conjunct must
+// upstream tests/lane-decisions-matrix.test.ts (locally: tests/lane-decisions-b-class.test.ts): adding or dropping a conjunct must
 // land WITH the matrix rows asserting BOTH directions (fires when it should,
 // stays silent when it should not — #3617 negative-assertion discipline).
 export interface NudgeGateInputs {
@@ -324,7 +324,8 @@ export function nudgeOn(i: NudgeGateInputs): boolean {
 }
 
 /** Lane-decision resolver — truth-table pinned across all four wires × lanes
- * × tool shapes by tests/lane-decisions-matrix.test.ts; a new tool shape or
+ * × tool shapes by upstream tests/lane-decisions-matrix.test.ts (locally:
+ * tests/lane-decisions-b-class.test.ts); a new tool shape or
  * profile default lands there as a positive+negative row pair (#3617). */
 export function resolveLaneDecisions(input: LaneDecisionInput): LaneDecisions {
     const profile = hostProfileFor(input.pluginAgent);

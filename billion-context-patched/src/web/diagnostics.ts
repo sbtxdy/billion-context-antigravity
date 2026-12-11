@@ -155,7 +155,7 @@ function storageLogTail(lines: string[]): string[] {
 // (src/server/handle.ts), the inline auto-compact detection + rebase
 // (#3008/#2372, both openai and responses wires), the intercepted forge
 // (trigger form AND endpoint form share the prefix), and the forge failure
-// that passes through (src/server/prepare-responses.ts).
+// that passes through (upstream src/server/prepare-responses.ts).
 const CONFLICT_LOG_PATTERNS = [
     "takeover gate refused",
     "dsh native compaction call identified",
