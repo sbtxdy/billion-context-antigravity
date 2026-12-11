@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -116,6 +117,9 @@ test("checkCycles ignores type-only cycles and comment mentions", () => {
                 '/* import "./b.js"; */',
                 'export type InlineB = import("./b.js").BType;',
                 'export type ModB = typeof import("./b.js");',
+                'export { type BOther as Other } from "./b.js";',
+                'export const example = \'import("./b.js")\';',
+                'export const template = `import("./b.js")`;',
                 "export const aVal = 1;",
                 "export type AType = { b?: BType; o?: BOther };",
             ].join("\n") + "\n",
@@ -157,6 +161,44 @@ test("checkCycles catches runtime export * from and dynamic import() cycles", ()
             ["src/a.ts", "src/b.ts"],
         ]);
         assert.equal(res.violations.length, 2);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("checkCycles follows runtime imports in template expressions and with literal backtick arguments", () => {
+    const tmp = makeTempPatchedDir("bili-cycles-templates-");
+    try {
+        writeSource(tmp, "src/interpolation.ts", 'export const text = `loaded: ${(await import("./a.js")).value}`;');
+        writeSource(tmp, "src/a.ts", 'import "./interpolation.js"; export const value = 1;');
+        writeSource(tmp, "src/literal.ts", 'export const load = () => import(`./b.js`);');
+        writeSource(tmp, "src/b.ts", 'import "./literal.js";');
+
+        assert.deepEqual(checkCycles(tmp).sccs, [
+            ["src/a.ts", "src/interpolation.ts"],
+            ["src/b.ts", "src/literal.ts"],
+        ]);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("both gates check quoted non-ASCII Git paths, tracked and untracked", () => {
+    const tmp = makeTempPatchedDir("bili-gates-git-");
+    try {
+        const git = (...args: string[]) => execFileSync("git", args, { cwd: tmp });
+        git("init", "--quiet");
+        git("config", "--local", "core.quotePath", "true");
+        writeSource(tmp, "src/模块.ts", 'import "./入口.js";\n' + linesText(MAX_LINES));
+        writeSource(tmp, "src/入口.ts", 'import "./模块.js";');
+        git("add", "--", "src/模块.ts");
+
+        assert.deepEqual(checkCycles(tmp).sccs, [["src/入口.ts", "src/模块.ts"]]);
+        const sizes = checkFileSize(tmp, {});
+        assert.equal(sizes.checkedFiles, 2);
+        assert.deepEqual(sizes.violations.map(({ file, kind, lines }) => ({ file, kind, lines })), [
+            { file: "src/模块.ts", kind: "exceeds-max-lines", lines: MAX_LINES + 1 },
+        ]);
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }

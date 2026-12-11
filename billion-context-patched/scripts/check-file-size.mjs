@@ -49,13 +49,12 @@ function discoverSrcFiles(patchedRoot) {
     if (hasGit) {
         const raw = execFileSync(
             "git",
-            ["ls-files", "--cached", "--others", "--exclude-standard", "--", "src"],
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src"],
             { cwd: patchedRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
         );
         const out = [];
         const seen = new Set();
-        for (const line of raw.split("\n")) {
-            const rel = line.replace(/\r$/, "");
+        for (const rel of raw.split("\0")) {
             if (!rel || seen.has(rel)) continue;
             if (!rel.startsWith("src/") || !rel.endsWith(".ts") || rel.endsWith(".d.ts")) continue;
             if (!existsSync(path.join(patchedRoot, rel))) continue;

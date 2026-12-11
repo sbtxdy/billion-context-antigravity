@@ -4,34 +4,18 @@
 // (excluding *.d.ts and type-only references). Enforces ratchet against
 // BASELINE_RUNTIME_CYCLES: no new/expanded/merged cycles, and stale baseline
 // groups or members must be pruned once broken.
-// Zero dependencies — runs with plain Node >= 22.13 on Windows and Unix.
+// Parse runtime edges with the project's TypeScript compiler.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 export const BASELINE_RUNTIME_CYCLES = [];
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);
-const REGEX_PREV_CHARS = "(=[,:!?;!&|^~+-*%<>{}";
-const REGEX_PREV_KEYWORDS = new Set([
-    "return",
-    "case",
-    "throw",
-    "typeof",
-    "void",
-    "delete",
-    "await",
-    "yield",
-    "in",
-    "of",
-    "instanceof",
-    "new",
-    "else",
-    "do",
-]);
 
 function discoverSourceFiles(patchedRoot) {
     const hasGit =
@@ -41,13 +25,12 @@ function discoverSourceFiles(patchedRoot) {
     if (hasGit) {
         const raw = execFileSync(
             "git",
-            ["ls-files", "--cached", "--others", "--exclude-standard", "--", "src", "kernel/src"],
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src", "kernel/src"],
             { cwd: patchedRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
         );
         const out = [];
         const seen = new Set();
-        for (const line of raw.split("\n")) {
-            const rel = line.replace(/\r$/, "");
+        for (const rel of raw.split("\0")) {
             if (!rel || seen.has(rel)) continue;
             if (!rel.startsWith("src/") && !rel.startsWith("kernel/src/")) continue;
             if (!rel.endsWith(".ts") || rel.endsWith(".d.ts")) continue;
@@ -76,192 +59,39 @@ function discoverSourceFiles(patchedRoot) {
     return out.sort();
 }
 
-function findRegexLiteralEnd(src, start) {
-    const n = src.length;
-    let i = start + 1;
-    let inClass = false;
-    while (i < n) {
-        const c = src[i];
-        if (c === "\n" || c === "\r") return -1;
-        if (c === "\\") {
-            if (i + 1 >= n || src[i + 1] === "\n" || src[i + 1] === "\r") return -1;
-            i += 2;
-            continue;
-        }
-        if (c === "[") {
-            inClass = true;
-            i++;
-            continue;
-        }
-        if (c === "]" && inClass) {
-            inClass = false;
-            i++;
-            continue;
-        }
-        if (c === "/" && !inClass) {
-            return i;
-        }
-        i++;
-    }
-    return -1;
+function allTypeSpecifiers(clause) {
+    return clause && (ts.isNamedImports(clause) || ts.isNamedExports(clause))
+        && clause.elements.length > 0 && clause.elements.every(element => element.isTypeOnly);
 }
 
-function stripCommentsAndTemplates(src) {
-    let out = "";
-    let i = 0;
-    const n = src.length;
-    let prevNonWs = "";
-    let prevWord = "";
-
-    while (i < n) {
-        const ch = src[i];
-        const next = src[i + 1];
-
-        if (ch === "/" && next === "/") {
-            i += 2;
-            while (i < n && src[i] !== "\n") i++;
-            continue;
-        }
-        if (ch === "/" && next === "*") {
-            i += 2;
-            while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
-                if (src[i] === "\n") out += "\n";
-                i++;
-            }
-            i += 2;
-            continue;
-        }
-        if (ch === "/" && (prevNonWs === "" || REGEX_PREV_CHARS.includes(prevNonWs) || REGEX_PREV_KEYWORDS.has(prevWord))) {
-            const end = findRegexLiteralEnd(src, i);
-            if (end !== -1) {
-                out += "/(?:)/";
-                i = end + 1;
-                prevNonWs = "/";
-                prevWord = "";
-                continue;
-            }
-        }
-        if (ch === '"' || ch === "'") {
-            const quote = ch;
-            out += ch;
-            i++;
-            while (i < n) {
-                const c = src[i];
-                if (c === "\\") {
-                    out += src.slice(i, i + 2);
-                    i += 2;
-                    continue;
-                }
-                if (c === "\n") {
-                    out += c;
-                    i++;
-                    break;
-                }
-                out += c;
-                i++;
-                if (c === quote) break;
-            }
-            prevNonWs = quote;
-            prevWord = "";
-            continue;
-        }
-        if (ch === "`") {
-            out += "``";
-            i++;
-            let depth = 0;
-            while (i < n) {
-                const c = src[i];
-                if (c === "\\") {
-                    i += 2;
-                    continue;
-                }
-                if (c === "$" && src[i + 1] === "{") {
-                    depth++;
-                    i += 2;
-                    continue;
-                }
-                if (depth > 0 && c === "}") {
-                    depth--;
-                    i++;
-                    continue;
-                }
-                if (depth === 0 && c === "`") {
-                    i++;
-                    break;
-                }
-                if (c === "\n") out += "\n";
-                i++;
-            }
-            prevNonWs = "`";
-            prevWord = "";
-            continue;
-        }
-        if (/[A-Za-z_$]/.test(ch)) {
-            let j = i + 1;
-            while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
-            const word = src.slice(i, j);
-            out += word;
-            prevWord = word;
-            prevNonWs = word[word.length - 1];
-            i = j;
-            continue;
-        }
-        out += ch;
-        if (!/\s/.test(ch)) {
-            prevNonWs = ch;
-            prevWord = "";
-        }
-        i++;
-    }
-    return out;
-}
-
-function isAllTypeNamedClause(clause) {
-    const trimmed = clause.trim();
-    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
-    const inner = trimmed.slice(1, -1).trim();
-    if (!inner) return false;
-    const specs = inner.split(",").map((s) => s.trim()).filter(Boolean);
-    return specs.length > 0 && specs.every((s) => /^type\s+(?!as\b)/.test(s));
-}
-
-function extractRelativeRuntimeImports(src) {
-    const clean = stripCommentsAndTemplates(src);
+function extractRelativeRuntimeImports(file, src) {
+    const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest);
     const specs = new Set();
 
-    // 1. Static import ... from "..." (handles multiline `{ ... }` without crossing `;` or `=`)
-    const importFromRe = /(?:^|[;\n}])\s*import\s*(\*\s*as\s+[A-Za-z_$][\w$]*|\{[^};=]*\}|(?!(?:type(?:\s*[*{\s]|\s+(?!from\b)[A-Za-z_$]))\b)[A-Za-z_$][\w$]*(?:\s*,\s*(?:\*\s*as\s+[A-Za-z_$][\w$]*|\{[^};=]*\}))?)\s*from\s*["'](\.[^"'\n]+)["']/g;
-    for (const m of clean.matchAll(importFromRe)) {
-        const clause = m[1].trim();
-        const spec = m[2];
-        if (!clause || isAllTypeNamedClause(clause)) continue;
-        specs.add(spec);
+    function visit(node) {
+        if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isImportTypeNode(node)
+            || (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.DeclareKeyword))) return;
+
+        let specifier;
+        if (ts.isImportDeclaration(node)) {
+            const clause = node.importClause;
+            if (!clause?.isTypeOnly && (clause?.name || !allTypeSpecifiers(clause?.namedBindings))) {
+                specifier = node.moduleSpecifier;
+            }
+        } else if (ts.isExportDeclaration(node)) {
+            if (!node.isTypeOnly && !allTypeSpecifiers(node.exportClause)) specifier = node.moduleSpecifier;
+        } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+            specifier = node.moduleReference.expression;
+        } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            specifier = node.arguments[0];
+        }
+        if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) {
+            specs.add(specifier.text);
+        }
+        ts.forEachChild(node, visit);
     }
 
-    // 2. Static re-export: export * / export * as ns / export { ... } from "..."
-    const exportFromRe = /(?:^|[;\n}])\s*export\s*(?!type(?:\s*[*{\s]))(\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^};=]*\})\s*from\s*["'](\.[^"'\n]+)["']/g;
-    for (const m of clean.matchAll(exportFromRe)) {
-        const clause = m[1].trim();
-        const spec = m[2];
-        if (!clause || isAllTypeNamedClause(clause)) continue;
-        specs.add(spec);
-    }
-
-    // 3. Side-effect import "..."
-    const sideEffectRe = /(?:^|[;\n}])\s*import\s*["'](\.[^"'\n]+)["']/g;
-    for (const m of clean.matchAll(sideEffectRe)) {
-        specs.add(m[1]);
-    }
-
-    // 4. Runtime dynamic import("...") — exclude TS inline type imports `import("./foo").TypeName`
-    // and `typeof import("./foo")` type queries, while still catching `.then/.catch/.finally` chains.
-    const dynamicRe = /\bimport\s*\(\s*["'](\.[^"'\n]+)["']\s*\)(?!\s*\.(?!\s*(?:then|catch|finally)\s*\())/g;
-    for (const m of clean.matchAll(dynamicRe)) {
-        const prefix = clean.slice(Math.max(0, (m.index ?? 0) - 16), m.index ?? 0);
-        if (/\btypeof\s+$/.test(prefix)) continue;
-        specs.add(m[1]);
-    }
-
+    visit(source);
     return [...specs];
 }
 
@@ -336,7 +166,7 @@ export function checkCycles(patchedRoot, baseline = BASELINE_RUNTIME_CYCLES) {
     for (const file of files) {
         const text = readFileSync(path.join(patchedRoot, file), "utf8");
         const deps = [];
-        for (const spec of extractRelativeRuntimeImports(text)) {
+        for (const spec of extractRelativeRuntimeImports(file, text)) {
             const dep = resolveSpecifier(file, spec, fileSet);
             if (dep) deps.push(dep);
         }
