@@ -1794,7 +1794,7 @@ export function peekSession(id: string): Session | undefined {
 // "record exists" ⇒ "the ACP artifacts this client re-sends are ours" — the
 // exemption the chain-detection content fallback needs before passing a
 // request through verbatim. Read-only: never mutates the session map.
-export function hasProcessedState(id: string, meta?: { protocol?: string }): boolean {
+function hasProcessedState(id: string, meta?: { protocol?: string }): boolean {
     const mem = sessions.get(id);
     if (mem) return processedEvidence(mem);
     const store = getStore();
