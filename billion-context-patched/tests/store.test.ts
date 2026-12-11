@@ -15,7 +15,7 @@ import {
 } from "acp-kernel";
 import { parseCompressSettings } from "../src/config.ts";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.ts";
-import { adoptContentStore, commitRetrievalsWithRollback, drainPendingRetrievals, executeRetrieve, retrieveToolName, rollbackCommittedRetrievals, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes, type CcrSettings } from "../src/store.ts";
+import { adoptContentStore, commitRetrievalsWithRollback, drainPendingRetrievals, executeRetrieve, retrieveToolName, rollbackCommittedRetrievals, storeEffectiveCcr, contentStoreOf, snapshotPendingRetrievals, commitRetrievals, dropRetrievals, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotRetrievalNotes, renderRetrievalNotes, commitRetrievalNotes, type CcrSettings } from "../src/ccr-store.ts";
 import { RETRIEVE_TOOL_NAME } from "../src/compress-tool.ts";
 import { restoreExportDirName } from "../src/image-restore.ts";
 import { getSession, resetSessionCompression } from "../src/session.ts";

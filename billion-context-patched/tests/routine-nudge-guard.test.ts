@@ -12,7 +12,7 @@ import { type ProxyOptions } from "../src/server.ts";
 import { diagNudge } from "../src/server/token-estimate.ts";
 import { _resetSessionsForTest, createSession, getSession, type Session } from "../src/session.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
-import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../src/util.ts";
 
 function makeHistory(count: number, charsEach: number): CoreMessage[] {

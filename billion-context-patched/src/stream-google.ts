@@ -3,7 +3,7 @@ import type { GooglePart } from "acp-kernel/wire";
 import type { Session } from "./session.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { executeProxyToolAsync } from "./loop/core.js";
-import { drainPendingRetrievals } from "./store.js";
+import { drainPendingRetrievals } from "./ccr-store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 

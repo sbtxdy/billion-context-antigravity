@@ -60,7 +60,7 @@ import {
     clearSessionRetrieveLoopState,
     executeRetrieve,
     storeEffectiveCcr,
-} from "../src/store.ts";
+} from "../src/ccr-store.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CONFIG_JSON = path.join(REPO_ROOT, "bili-antigravity.json");

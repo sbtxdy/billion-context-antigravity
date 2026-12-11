@@ -38,7 +38,7 @@ import {
     usageAnchorCycleStale,
     type Session,
 } from "../src/session.ts";
-import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { rmrf } from "./tmp-rm.ts";
 

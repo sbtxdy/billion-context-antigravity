@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { contentStoreOf } from "../src/store.ts";
+import { contentStoreOf } from "../src/ccr-store.ts";
 import { Session } from "../src/session.ts";
 import { createContentStore, createInitialState } from "acp-kernel";
 import { UnifiedStore } from "../src/storage/store.ts";

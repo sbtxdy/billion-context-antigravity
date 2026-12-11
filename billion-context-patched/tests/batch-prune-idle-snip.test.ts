@@ -25,7 +25,7 @@ import { base64ImageCost } from "../src/image-tokens.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
 import { loadOptions, parseCompressSettings, type CompressSettings } from "../src/config.js";
 import { applyCompressSettings, mergeCompress } from "../src/compress-settings.js";
-import { contentStoreOf, parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/store.js";
+import { contentStoreOf, parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/ccr-store.js";
 import { effectiveTokenCountDetailed } from "../src/server/token-estimate.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
 import { _resetSessionsForTest, acquireInFlight, createSession, getSession, markDirty, releaseInFlight, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";

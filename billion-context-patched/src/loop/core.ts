@@ -24,7 +24,7 @@ import {
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../store.js";
+import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../ccr-store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";

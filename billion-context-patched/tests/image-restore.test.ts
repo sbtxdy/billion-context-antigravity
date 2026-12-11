@@ -7,7 +7,7 @@ import { loadOptions } from "../src/config.js";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
 import { _resetSessionsForTest, getSession } from "../src/session.js";
-import { renderRetrievalNotes } from "../src/store.js";
+import { renderRetrievalNotes } from "../src/ccr-store.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { anthropicToCore, googleToCore, openaiToCore, responsesToCore, type BiliMessage } from "acp-kernel/wire";

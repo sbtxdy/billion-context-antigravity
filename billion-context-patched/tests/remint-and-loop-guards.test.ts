@@ -49,7 +49,7 @@ import { COMPRESSION_STATE_FIELDS, mergeState } from "../src/state-hydration.ts"
 import { loadLegacyView, planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { ROW_BACKED_KSTATE_FIELDS, splitKstate } from "../src/storage/slim.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { adoptContentStore, contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { adoptContentStore, contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 
 function emptyStream(): ReadableStream<Uint8Array> {
     return new ReadableStream({ start(c) { c.close(); } });

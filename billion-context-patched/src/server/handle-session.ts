@@ -20,7 +20,7 @@ import { imageRescaleEnabled } from "../knobs.js";
 import { noteUnresolvedModelSession, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE } from "./headers.js";
 import { isAudioOutputCall, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard } from "./side-request.js";
-import type { CcrSettings } from "../store.js";
+import type { CcrSettings } from "../ccr-store.js";
 import { forward } from "./relay.js";
 import { headerValue } from "./request-io.js";
 import { googlePathKind } from "./routing.js";

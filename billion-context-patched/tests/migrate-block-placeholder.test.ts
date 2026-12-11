@@ -11,7 +11,7 @@ process.env.BILI_PERSIST = "0";
 
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { storeEffectiveCcr } from "../src/store.ts";
+import { storeEffectiveCcr } from "../src/ccr-store.ts";
 import { getSession, blockContentSnapshot } from "../src/session.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges } from "../src/stream.ts";

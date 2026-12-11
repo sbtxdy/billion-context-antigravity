@@ -31,7 +31,7 @@ import {
     resetSessionCompression,
     type Session,
 } from "../src/session.ts";
-import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 
 function makeLargeText(tag: string, chars: number): string {
     const unit = `${tag}: payload line with concrete details 0123456789 abcdef\n`;

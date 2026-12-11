@@ -14,7 +14,7 @@ import { parseCompressSettings } from "../src/config.ts";
 import { createSession, getSession, resetSessionCompression } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
-import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { activeSanctionedRewriteIds, judgeInboundOutbound } from "../src/invariant-judge.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { redactSecretsInText } from "../src/secret-redact.ts";

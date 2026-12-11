@@ -6,7 +6,7 @@ import { log as loggerLog } from "../logger.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { maskHeaderForLog, maskHeadersForLog } from "../log-mask.js";
 import { markDirty, nextSendSeq } from "../session.js";
-import { commitRetrievalsWithRollback, dropRetrievals, rollbackCommittedRetrievals, type CommittedRetrievalRollback } from "../store.js";
+import { commitRetrievalsWithRollback, dropRetrievals, rollbackCommittedRetrievals, type CommittedRetrievalRollback } from "../ccr-store.js";
 import { v1UnwrapStream } from "../v1internal.js";
 import { connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { logDumpFailure } from "./observability.js";

@@ -8,7 +8,7 @@ import { conflictClientOf, conflictEventsOf, formatConflictSection } from "./con
 import { getOpenUpstreamCircuits } from "./upstream-alerts.js";
 import { dshLedgerFloorTokens } from "./server/budget.js";
 import { getUnrecognizedPathStats } from "./server/observability.js";
-import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./store.js";
+import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./ccr-store.js";
 import { coveredRefSpan } from "./decompress-shared.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";

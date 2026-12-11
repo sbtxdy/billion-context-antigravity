@@ -39,7 +39,7 @@ import {
     type JudgeVerdict,
 } from "../src/invariant-judge.ts";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { dropRetrievals, pruneExpiredRetrievals, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../src/store.ts";
+import { dropRetrievals, pruneExpiredRetrievals, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../src/ccr-store.ts";
 
 const MODEL = "gemini-4-argon-high";
 const countTokens = (text: string) => Math.ceil(text.length / 4);

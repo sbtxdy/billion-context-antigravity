@@ -28,7 +28,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { storeEffectiveCcr, storeEffectiveImageRescale } from "../store.js";
+import { storeEffectiveCcr, storeEffectiveImageRescale } from "../ccr-store.js";
 import { googlePathKind } from "./routing.js";
 import { isPreflightFailFast, preflightCompressIfNeeded } from "./preflight-gate.js";
 import type { Prepared } from "./prepared.js";

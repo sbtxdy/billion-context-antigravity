@@ -12,7 +12,7 @@ import { executeSearchContextTarget } from "../src/decompress-shared.ts";
 import { buildVisibilityMarker, executeProxyTool, type LoopCtx } from "../src/loop/core.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession, type Session } from "../src/session.ts";
-import { adoptContentStore, storeEffectiveCcr } from "../src/store.ts";
+import { adoptContentStore, storeEffectiveCcr } from "../src/ccr-store.ts";
 
 const core = createCore({ countTokens: (text) => Math.ceil(text.length / 4) });
 const config = defaultConfig(100_000, {

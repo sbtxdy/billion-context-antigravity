@@ -22,7 +22,7 @@ const { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage,
 } = await import("../src/image-rescale.js");
 const { executeProxyToolAsync } = await import("../src/loop/core.js");
 const { buildIncomingImageIndex, messageImageBytes, writeRestoredImage } = await import("../src/image-restore.js");
-const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/store.js");
+const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/ccr-store.js");
 const { assignRefs, defaultConfig } = await import("acp-kernel");
 const { judgeInboundOutbound } = await import("../src/invariant-judge.js");
 const { startServer } = await import("../src/server.js");

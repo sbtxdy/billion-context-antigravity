@@ -4,7 +4,7 @@ import { type ProxyOptions } from "../config.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { markDirty } from "../session.js";
-import { dropRetrievals } from "../store.js";
+import { dropRetrievals } from "../ccr-store.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { acquireUpstreamCircuitPermit, clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, releaseUpstreamCircuitProbe, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";

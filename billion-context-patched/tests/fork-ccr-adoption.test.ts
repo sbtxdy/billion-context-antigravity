@@ -29,7 +29,7 @@ import {
     drainPendingRetrievals,
     executeRetrieve,
     storeEffectiveCcr,
-} from "../src/store.ts";
+} from "../src/ccr-store.ts";
 import { dropSessionForGc, getSession, type Session } from "../src/session.ts";
 import { getStore, SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges } from "../src/stream.ts";

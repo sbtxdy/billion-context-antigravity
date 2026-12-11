@@ -7,7 +7,7 @@ import {
     type NudgeDecision,
     type CompressibleRange,
 } from "acp-kernel";
-import { ccrLoopConfig, contentStoreOf } from "./store.js";
+import { ccrLoopConfig, contentStoreOf } from "./ccr-store.js";
 import { withoutOutboundSynthetics } from "./turn-separator.js";
 import { statusInputBaseline, type Session } from "./session.js";
 

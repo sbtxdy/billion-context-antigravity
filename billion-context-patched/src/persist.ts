@@ -26,19 +26,18 @@ import { log as loggerLog } from "./logger.js";
 import { recordBackupOutcome, recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
 import { defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
-import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
-import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
-import type { Session, BlockContent, BlockView } from "./session.js";
+import { peekSession } from "./session-table.js";
+import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, sessionWeight, type BlockContent, type BlockView } from "./session-lazy.js";
+import type { Session } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, verifySqliteBackupQuickCheck, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
-import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
-import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger.js";
+import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger-shared.js";
 
 /**
  * On-disk persistence for proxy sessions.
@@ -1881,7 +1880,7 @@ export class SessionStore {
             // undefined) and broke the storage-unified parity pin. Storeless
             // sessions have nothing to re-key.
             if (session.contentStore) {
-                const store = contentStoreOf(session);
+                const store = session.contentStore;
                 const restampedStore = restampContentStore(store, state.messageRefs.byRaw);
                 if (restampedStore !== store) session.contentStore = restampedStore;
             }
@@ -3251,7 +3250,8 @@ export class SessionStore {
         if (droppedRetrievals > 0) {
             this.log("warn", `[persist] ${session.id}: dropped ${droppedRetrievals} queued retrieval(s) during state convergence to the newer disk record (#2401)`);
         }
-        markDirty(session);
+        session.revisionEpoch = (session.revisionEpoch ?? 0) + 1;
+        this.scheduleSave(session);
     }
 
     /** Schedule a debounced write for a session. Multiple calls within the

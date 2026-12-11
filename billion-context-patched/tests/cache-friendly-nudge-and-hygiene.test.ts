@@ -49,7 +49,7 @@ import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { isNonOverflowTransient5xx, isPrePayloadNetworkFailure, shouldArmFailureShrink } from "../src/server/relay.ts";
 import { evaluateSelfHealRound, nudgeSuppressed } from "../src/session-self-heal.ts";
 import { _resetSessionsForTest, closeSessionStorage, createSession, flushAllSessions, getSession, initSessions, resetSessionCompression } from "../src/session.ts";
-import { dropRetrievals } from "../src/store.ts";
+import { dropRetrievals } from "../src/ccr-store.ts";
 import { rewriteGoogleJsonResponseAsync } from "../src/stream-google.ts";
 import { _resetUpstreamCircuitsForTest } from "../src/upstream-alerts.ts";
 import { rmrf } from "./tmp-rm.ts";

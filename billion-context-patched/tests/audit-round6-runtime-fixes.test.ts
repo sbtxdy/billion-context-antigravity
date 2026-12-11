@@ -45,7 +45,7 @@ import { _resetStoreForTest } from "../src/persist.ts";
 import { PrefixAffinityResolver, prefixAffinity } from "../src/prefix-affinity.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { _resetSessionsForTest, createSession, getSession } from "../src/session.ts";
-import { adoptContentStore, contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { adoptContentStore, contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import {
     _resetTtlCalibrationForTest,

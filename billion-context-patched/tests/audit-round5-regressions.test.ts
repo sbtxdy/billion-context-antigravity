@@ -36,7 +36,7 @@ import {
     getSession,
     type Session,
 } from "../src/session.ts";
-import { contentStoreOf, storeEffectiveCcr } from "../src/store.ts";
+import { contentStoreOf, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { _resetStoreForTest } from "../src/persist.ts";
 

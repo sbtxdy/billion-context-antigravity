@@ -3,7 +3,7 @@ import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, highestUsedIndex, type Compress
 import { stripRawStage } from "./marker/engine.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
-import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./store.js";
+import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./ccr-store.js";
 import { normalizeIngestCleanLedger } from "./ingest-clean.js";
 import type { WireProtocol } from "./util.js";
 

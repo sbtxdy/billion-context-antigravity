@@ -8,7 +8,7 @@ import { withoutOutboundSynthetics } from "./turn-separator.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { adoptContentStore, ccrEnabled, contentStoreOf } from "./store.js";
+import { adoptContentStore, ccrEnabled, contentStoreOf } from "./ccr-store.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";

@@ -20,7 +20,7 @@ import {
     snapshotMessages,
     type Session,
 } from "../src/session.ts";
-import { executeRetrieve, storeEffectiveCcr, adoptContentStore } from "../src/store.ts";
+import { executeRetrieve, storeEffectiveCcr, adoptContentStore } from "../src/ccr-store.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import {
     applyBatchPrunePass,

@@ -10,7 +10,7 @@ import {
     type MessageContentStore,
 } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { adoptContentStore, contentStoreOf, drainPendingRetrievals, storeEffectiveCcr } from "../src/store.ts";
+import { adoptContentStore, contentStoreOf, drainPendingRetrievals, storeEffectiveCcr } from "../src/ccr-store.ts";
 import { getSession } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";

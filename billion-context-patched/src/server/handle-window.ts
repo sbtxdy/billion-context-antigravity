@@ -8,7 +8,7 @@ import { hostIdForLog } from "../log-mask.js";
 import type { Session } from "../session.js";
 import { normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
 import { capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteWindowSource } from "./context-window.js";
-import type { CcrSettings } from "../store.js";
+import type { CcrSettings } from "../ccr-store.js";
 import { warnModelNameMissIfNew, warnRouteMissIfNew } from "./routing.js";
 import { headroomEffectiveLogged, headroomFallbackLogged } from "./image-budget.js";
 import type { InboundRequest, RequestEnv } from "./handle-inbound.js";

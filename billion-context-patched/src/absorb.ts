@@ -15,7 +15,7 @@ import {
 import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { redactSecretsInText } from "./secret-redact.js";
-import { ccrEnabled, retrieveToolName } from "./store.js";
+import { ccrEnabled, retrieveToolName } from "./ccr-store.js";
 import { log as loggerLog } from "./logger.js";
 import { bumpFoldEpoch, type Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";

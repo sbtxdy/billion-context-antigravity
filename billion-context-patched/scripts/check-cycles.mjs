@@ -12,17 +12,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const BASELINE_RUNTIME_CYCLES = [
-    [
-        "src/cache-ledger.ts",
-        "src/conflict-watch.ts",
-        "src/fold-reconcile.ts",
-        "src/persist.ts",
-        "src/session.ts",
-        "src/store.ts",
-        "src/ttl-calibration.ts",
-    ],
-];
+export const BASELINE_RUNTIME_CYCLES = [];
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);
 const REGEX_PREV_CHARS = "(=[,:!?;!&|^~+-*%<>{}";

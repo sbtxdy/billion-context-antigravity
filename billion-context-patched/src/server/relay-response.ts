@@ -18,7 +18,7 @@ import { createGoogleAdapter, pickAdapter, runCompressLoop, type LoopCtx } from 
 import { containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, withSessionLock } from "../session.js";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "../ccr-store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { v1UnwrapStream } from "../v1internal.js";
