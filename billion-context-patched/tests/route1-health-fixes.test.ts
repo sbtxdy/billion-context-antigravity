@@ -251,9 +251,8 @@ test("Route1-5: isGemini4Model recognizes gemini-pro-orchestrator-neon and prese
     assert.equal(isGemini4Model("claude-opus-4-6"), false);
 });
 
-test("Route1-6: resolveSessionHeadroom reads Google generationConfig.maxOutputTokens and verifySqliteBackupQuickCheck stays readOnly", () => {
-    const cfg = defaultConfig();
-    cfg.modelContextLimit = 512_000;
+test("Route1-6a: resolveSessionHeadroom reads Google generationConfig.maxOutputTokens", () => {
+    const cfg = defaultConfig(512_000);
     const session = createSession("s-headroom");
     const inbound = {
         parsed: {
