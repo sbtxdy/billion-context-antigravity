@@ -3314,7 +3314,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         let activeFolds = 0;
         let totalPending = 0;
         let totalFolded = 0;
-        for (const [j, f] of recEvents.entries()) {
+        for (const f of recEvents) {
             if (f.kind === "n") {
                 nudges += 1;
                 totalPending += f.pending;

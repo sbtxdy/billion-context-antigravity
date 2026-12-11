@@ -25,17 +25,6 @@ export function migrateSchema(db: {
 }): { from: number; to: number } {
     const row = db.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
     const from = row?.user_version ?? 0;
-    // #6785 review fix (owner): DROP COLUMN needs SQLite ≥ 3.35. The host
-    // better-sqlite3 v7 in the engine ladder can carry SQLite 3.32 — there
-    // the redundant columns simply STAY (every reader probes table_info and
-    // every INSERT/UPDATE names its columns explicitly, so a kept column is
-    // inert). Never throw from a migration because the host engine is old.
-    let dropColumnOk = false;
-    try {
-        const v = (db.prepare("PRAGMA sqlite_version").get() as { sqlite_version: string } | undefined)?.sqlite_version ?? "";
-        const m = v.match(/^(\d+)\.(\d+)/);
-        if (m) dropColumnOk = Number(m[1]) > 3 || (Number(m[1]) === 3 && Number(m[2]) >= 35);
-    } catch { /* leave false — keep the columns */ }
     // v12 (#5874) is PROBE-FIRST, not version-gated. A sibling branch may
     // have consumed the version numbers after v11 for its own additive DDL
     // while ours was still unmerged — real-world 2026-11-08: #5855 landed

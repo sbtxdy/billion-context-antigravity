@@ -539,7 +539,7 @@ export function maybeAdoptResume(args: {
      *  suffix sits past the exact prefix and is provably new work. */
     armBoundaryNull?: boolean;
 }): AdoptionOutcome {
-    const { session, parent, sharedDepth, protocol, parsed, upstreamOrigin, blocksEnabled, log } = args;
+    const { session, parent, sharedDepth, protocol, parsed, blocksEnabled, log } = args;
     const rel = args.via ? `${args.via} ${parent.id}` : `resumed ${parent.id} (${sharedDepth} shared msgs)`;
     const incomingMsgs = incomingCoreMessages(protocol, parsed);
     if (!incomingMsgs) {

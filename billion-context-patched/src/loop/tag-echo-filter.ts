@@ -436,12 +436,6 @@ const MARKER_HEAD = /^\p{So}(?:[ \t])?\[ACP\]/u;
 // \p{So} decision happens only in MARKER_HEAD, so prose is never stripped.
 const MARKER_HEAD_PREFIX = /^[^\x00-\x7F](?:[ \t])?(?:\[ACP\]|\[ACP|\[AC|\[A|\[)?$/u;
 export const MARKER_LINE = /^\p{So}(?:[ \t])?\[ACP\][^\n]*\n?/gmu;
-// Conservative tail probe for the streaming fast-path gate below: the chunk's
-// last line is still an undecidable marker-head prefix (icon alone, or icon +
-// partial "[ACP"), so the next chunk must flow through the filter. Any
-// non-ASCII lead is accepted here on purpose — over-pushing costs one no-op
-// filter pass, under-pushing leaks a forged marker.
-const MARKER_TAIL = /(?:^|\n)[^\x00-\x7F](?:[ \t])?(?:\[ACP|\[AC|\[A|\[)?$/u;
 
 export function stripMarkerLines(text: string): string {
     return text.replace(MARKER_LINE, "");
@@ -1556,17 +1550,6 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         },
     };
 }
-
-function stripParts(content: unknown, drop: boolean, requestText?: string): unknown {
-    if (!Array.isArray(content)) return content;
-    return content.map((part) => {
-        if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
-            return { ...(part as Record<string, unknown>), text: stripAcpTags((part as Record<string, unknown>).text as string, drop, requestText) };
-        }
-        return part;
-    });
-}
-
 
 function stripIfString(v: unknown, drop: boolean, requestText?: string): unknown {
     return typeof v === "string" ? stripAcpTags(v, drop, requestText) : v;

@@ -1132,11 +1132,6 @@ export async function prepareGoogle(
         egressMessages = await applyImageRescalePass(egressMessages, { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
         imageRescaleMs = Math.max(0, Math.round(performance.now() - rescaleT0));
         processedMessages = egressMessages;
-        // #7398 all-lanes (ruling 7439-4): the pre-injection core is captured
-        // here; the egress authority seam (egress-lane-io) runs after the
-        // system is assembled below, so the recorded system row is the
-        // lane's OUTBOUND system.
-        const laneCoreForRecord = egressMessages;
         // Replay previously-delivered Google nudges onto their original anchor
         // messages until a later compression fold covers them (or client rewind
         // drops the anchor), keeping ignored-nudge prefixes byte-identical.
@@ -1157,7 +1152,7 @@ export async function prepareGoogle(
                     const prunedText =
                         pruneLatchedNudges(session.metadata, liveIds) +
                         pruneLatchedTails(session.metadata, liveIds);
-                    const prunedMedia = pruneLatchedMediaTails(session.transient, liveIds);
+                    pruneLatchedMediaTails(session.transient, liveIds);
                     if (prunedText > 0) {
                         markDirty(session);
                     }

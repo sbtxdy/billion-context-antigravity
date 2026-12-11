@@ -33,7 +33,7 @@ import { readFile } from "node:fs/promises";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { decodeImageDims } from "./image-tokens.js";
 import { parseImageRef, resolveGoogleInlineImageMime } from "./image-restore.js";
-import { imageRescaleEnabled, imageRescaleMaxDim } from "./knobs.js";
+import { imageRescaleEnabled } from "./knobs.js";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { Session } from "./session.js";

@@ -641,16 +641,6 @@ export type Session = {
     lockChain?: Promise<unknown>;
 };
 
-/** Server-stamped anonymous-prefix-affinity record (#1115/#1486 lane, written
- *  in src/server.ts when an anonymous request resolves onto a pfa-* chain or
- *  mints a fresh one). Typed here so readers don't cast the Record bag. */
-type AnonymousPrefixAffinityStamp = {
-    depth: number;
-    tailHash: string;
-    via: "prefix" | "new";
-    lineage?: { parents: string[]; reason: "truncated" | "forked"; sharedPrefix?: number };
-};
-
 // #833: wire paths resolve the kernel Config per request (global → provider →
 // model compress settings + self-heal + output headroom), while the plugin
 // status/tool API reads sessions with no request context and was falling back

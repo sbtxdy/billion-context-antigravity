@@ -9,10 +9,12 @@
     "noEmit": true,
     "resolveJsonModule": true,
     "allowImportingTsExtensions": true,
-    "isolatedModules": true,
-    "forceConsistentCasingInFileNames": true,
-    "lib": ["ES2024"],
-    "types": ["node"]
-  },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+        "isolatedModules": true,
+        "forceConsistentCasingInFileNames": true,
+        "noFallthroughCasesInSwitch": true,
+        "verbatimModuleSyntax": true,
+        "lib": ["ES2024"],
+        "types": ["node"]
+    },
+    "include": ["src/**/*.ts", "tests/**/*.ts", "benchmarks/**/*.ts"]
 }

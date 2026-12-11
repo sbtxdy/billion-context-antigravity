@@ -113,9 +113,6 @@ function isBiliToolName(name: string): boolean {
     return name.startsWith("mcp__bili__") || PROXY_TOOL_NAMES.has(name);
 }
 
-const TOOL_WALK_MAX_DEPTH = 8;
-// Codex serializes an MCP server on the Responses wire as a namespace entry
-
 export function countBiliToolUses(messages: CoreMessage[]): number {
     let n = 0;
     for (const m of messages) if (m.toolName !== undefined && isBiliToolName(m.toolName)) n += 1;

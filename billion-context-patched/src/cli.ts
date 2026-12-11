@@ -301,7 +301,7 @@ export function parseArgs(argv: string[]): Parsed {
 }
 
 export async function main(): Promise<void> {
-    const { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput } = parseArgs(process.argv.slice(2));
+    const { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput } = parseArgs(process.argv.slice(2));
     const configRef = overrides.BILI_CONFIG_FILE ?? process.env.BILI_CONFIG_FILE;
     if (configRef && command !== "help" && command !== "version") {
         const configErr = checkNamedConfigRef(configRef);

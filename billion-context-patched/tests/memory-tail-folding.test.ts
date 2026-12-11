@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore } from "../src/persist.ts";
-import { Session, residentBreakdown, snapshotMessages } from "../src/session.ts";
+import { type Session, residentBreakdown, snapshotMessages } from "../src/session.ts";
 import { createInitialState, type CoreMessage } from "acp-kernel";
 import { rmrf } from "./tmp-rm.ts";
 

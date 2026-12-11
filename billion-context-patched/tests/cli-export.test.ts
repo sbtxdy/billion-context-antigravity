@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore } from "../src/persist.ts";
-import { Session, cacheBlockContent } from "../src/session.ts";
+import { type Session, cacheBlockContent } from "../src/session.ts";
 import { exportSession, listSessions, renderHandoff } from "../src/export.ts";
 import { parseArgs } from "../src/cli.ts";
 import { createInitialState } from "acp-kernel";

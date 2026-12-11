@@ -65,7 +65,6 @@ function makeStateWithRefs(refByRaw: Record<string, string>) {
     state.messageRefs = {
         byRaw: { ...refByRaw },
         byRef,
-        next: Object.keys(refByRaw).length + 1,
     };
     return state;
 }

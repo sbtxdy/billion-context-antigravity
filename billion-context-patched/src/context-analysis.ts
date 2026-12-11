@@ -313,7 +313,7 @@ export function recordNudgeObservation(
     limit: number,
     willInject: boolean,
     decidePending = false,
-    surfaceOff?: string,
+    _surfaceOff?: string,
 ): string | null {
     const now = Date.now();
     const a = touch(sessionId);

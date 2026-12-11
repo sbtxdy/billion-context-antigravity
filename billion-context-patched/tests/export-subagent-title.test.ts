@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SessionStore } from "../src/persist.ts";
-import { Session, cacheBlockContent } from "../src/session.ts";
+import { type Session, cacheBlockContent } from "../src/session.ts";
 import { exportSession, listSessions } from "../src/export.ts";
 import { SUBAGENT_PROMPT_PREFIX } from "../src/session-title.js";
 import { UnifiedStore } from "../src/storage/store.js";

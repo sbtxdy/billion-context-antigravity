@@ -13,7 +13,7 @@ import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../marker/status-body.j
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
-import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
+import { countImagesInParsedBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
@@ -522,7 +522,7 @@ function forwardImageRescaleLog(ctx: LoopCtx): (level: string, msg: string) => v
 
 export async function executeProxyToolAsync(
     toolName: string, args: Record<string, unknown>, ctx: LoopCtx,
-    callId?: string, rawArguments?: string, signal?: AbortSignal,
+    callId?: string, rawArguments?: string, _signal?: AbortSignal,
     turnDeliveredRetrieveKeys?: Set<string>,
 ): Promise<ProxyToolResult> {
     // #3400: async because it reads the spilled original from disk. The result

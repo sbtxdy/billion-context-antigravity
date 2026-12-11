@@ -1094,7 +1094,7 @@ let armedOverride: boolean | null = null;
 let sink: Sink | null = null;
 let fault: Fault | null = null;
 
-function defaultSink(sessionId: string | undefined, lane: "main" | "loop"): Sink {
+function defaultSink(sessionId: string | undefined, _lane: "main" | "loop"): Sink {
   return (v) => {
     const where = `[${sessionId ?? "unknown"}] [invariant-judge${v.lane ? `/${v.lane}` : ``}]`;
     if (!v.ok) {

@@ -67,11 +67,11 @@ export const headroomEffectiveLogged = new Set<string>();
 // ANY source knows the model can do more. One resolution for "this model's
 // output ceiling" keeps the reservation and the restore from ever disagreeing.
 export function resolveKnownOutputCeiling(
-    headers: Record<string, string | string[] | undefined>,
+    _headers: Record<string, string | string[] | undefined>,
     parsed: Record<string, unknown>,
     routes: ProxyOptions["routes"],
     upstreamUrl: string | undefined,
-    sessionHeaderName?: string,
+    _sessionHeaderName?: string,
     /** The route's already-resolved model, when the caller has one. Needed on
      *  wires that carry the model in the URL path and not in the body
      *  (Anthropic-on-Vertex: `/publishers/anthropic/models/<model>:rawPredict`),

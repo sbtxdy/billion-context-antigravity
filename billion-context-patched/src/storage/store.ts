@@ -372,7 +372,8 @@ export class UnifiedStore {
         return gc(this.host, opts);
     }
 
-    private collectZeroRefContent(batchSize: number): number {
+    /** @internal test seam (also exercised via gc) */
+    collectZeroRefContent(batchSize: number): number {
         return collectZeroRefContent(this.host, batchSize);
     }
 

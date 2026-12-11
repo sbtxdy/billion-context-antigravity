@@ -1024,7 +1024,6 @@ export function planReconciliation(
     const byId = new Map<string, CoreMessage>();
     for (const m of msgs) {
         if (m.id === undefined) continue;
-        const i = newOrder.length;
         newOrder.push(m.id);
         byId.set(m.id, m);
         const priorCanon = canonById.get(m.id);
@@ -1691,7 +1690,6 @@ export function planReconciliation(
     // exists but stayed unclaimable — duplicate mass, transform churn the
     // family discipline could not pair).
     {
-        const residualClasses = new Set(["text", "tool-call", "tool-result", "image", "reasoning", "code"]);
         const classCarrying = plan.unmatched.filter((id) => {
             const anchor = anchors[id];
             return anchor !== undefined && anchor.c !== undefined && anchor.c !== "reasoning";

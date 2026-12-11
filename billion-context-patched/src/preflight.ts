@@ -18,7 +18,7 @@ import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js"
 import { applyAbsorbView } from "./absorb.js";
 import { preflightProjection } from "./preflight-projection.js";
 import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./ccr-store.js";
-import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
+import { applyRanges, type RewriteCtx } from "./stream.js";
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
 import { dumpSummaryRejection } from "./error-dump.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
@@ -74,12 +74,6 @@ const MAX_SUMMARY_OUTPUT_TOKENS = 32768;
 // #574: bound on upstream summarization calls per invocation — the multi-range
 // walk can otherwise spend a call per viable range in a block-dense history.
 const MAX_SUMMARY_CALLS_PER_PREFLIGHT = 16;
-// #2678/#2667: how many disjoint ranges one preflight round nominates into a
-// SINGLE external-summary batch call. Sized at the executor pool's default
-// concurrency (src/external-summary-runtime.ts): beyond that, extra work items
-// only queue inside the same pass. Ranges past the cap fold through the
-// serial walk in later rounds exactly as before.
-const MAX_PREFLIGHT_SUMMARY_BATCH = 4;
 // #2952 Design A: bounded tier-distillation recovery. When raw-range folding
 // alone cannot close the window gap but distilling existing lower-tier BLOCKS
 // (T1->T2, T2->T3) can, preflight performs the distillation ITSELF — the model
@@ -2710,7 +2704,7 @@ export async function preflightCompress(deps: PreflightDeps, originals: CoreMess
         // inline before #2678 hoisted it so the batch path below commits through
         // the same code (one apply path, no drifted copies). Returns false when
         // the kernel refused the fold (the caller records the skip and moves on).
-        const commitFold = (skipKey: string, startRef: string, endRef: string, summary: string, effectiveMessageIds: readonly string[], externalFold: boolean, targetKey: string): boolean => {
+        const commitFold = (skipKey: string, startRef: string, endRef: string, summary: string, effectiveMessageIds: readonly string[], _externalFold: boolean, targetKey: string): boolean => {
             const state = deps.session.state;
             const preview = deps.core.applyCompression({ messages, state, config: activeConfig, ranges: [{ startRef, endRef, summary }] });
             const known = new Set(state.blocks.map((block) => block.blockId));

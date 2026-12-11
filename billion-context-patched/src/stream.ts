@@ -118,7 +118,7 @@ const M_REF_NUM_RE = /^m0*(\d{1,7})$/i;
 // swaps silently — normalize up front so specs and logs stay honest and range
 // validity is validated explicitly instead of implicitly. bN/mixed endpoints
 // have no cross-namespace ordering and are left untouched.
-export function normalizeRangeOrder(ranges: Array<{ startRef: string; endRef: string }>): number {
+function normalizeRangeOrder(ranges: Array<{ startRef: string; endRef: string }>): number {
     let swapped = 0;
     for (const r of ranges) {
         const a = M_REF_NUM_RE.exec(r.startRef.trim());

@@ -171,12 +171,12 @@ export async function preflightCompressIfNeeded(
     prepared: Prepared,
     runPrepare: (internalRebuild?: boolean) => Promise<Prepared>,
     req: http.IncomingMessage,
-    inboundBody: Buffer,
+    _inboundBody: Buffer,
     res: http.ServerResponse,
     opts: ProxyOptions,
     core: CompressionCore,
     config: Config,
-    configuredWindow: number,
+    _configuredWindow: number,
     model: string | undefined,
     resolvedNativeWindow: number | undefined,
     windowShrinkReason: "operator" | "codex" | undefined,
@@ -240,9 +240,6 @@ export async function preflightCompressIfNeeded(
     // host IS codex (a declared plugin host that ships a codex-shaped UA for
     // relay compatibility keeps its full-limit bar).
     const overflowTarget = limit;
-    const autoFoldOn = false;
-    const measuredFloor: number | undefined = undefined;
-    const autoFoldTarget: number | undefined = undefined;
     const growthArmed = false;
     const compressionTarget = overflowTarget;
     // A fresh session (id rotated, e.g. after a model switch) has
@@ -736,7 +733,6 @@ export async function preflightCompressIfNeeded(
     // neither learn path (400 "stream required" nor the 524/504 first-hit
     // learn) may arm streaming summaries for this request's session lane.
     const streamSummaryOff = preflightCompressCfg.streamSummary === false;
-    const responsesProjection = prepared.responsesProjection;
     const preflightDeps: PreflightDeps = {
         core,
         session,

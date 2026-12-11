@@ -468,9 +468,8 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
             const t0 = Math.min(...times), t1 = Math.max(...times);
             const TX = (at: number): number => left + (t1 > t0 ? ((at - t0) / (t1 - t0)) * (right - left) : (right - left) / 2);
             // per-fold points: denominator = the latest nudge's recommendation before the fold
-            let lastP = 0;
             const fPts = revEvs.flatMap((ev) => {
-                if (ev.kind === "n") { lastP = ev.pending || 0; return []; }
+                if (ev.kind === "n") return [];
                 const p = ev.pending || 0;
                 // The server payload may carry the per-fold pct directly (the ledger's p field
                 // is only set on newer ledgers); prefer it and fall back to pending-derived.

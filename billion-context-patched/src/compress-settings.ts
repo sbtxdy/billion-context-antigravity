@@ -453,7 +453,7 @@ function resolveAbsorbSettings(s: CompressSettings["absorb"]): AbsorbConfig | un
     };
 }
 
-export function applyCompressSettings(base: Config, limit: number, s: CompressSettings, recipes: Record<string, NamedProviderRecipe> = {}): ResolvedKernelConfig {
+export function applyCompressSettings(base: Config, limit: number, s: CompressSettings, _recipes: Record<string, NamedProviderRecipe> = {}): ResolvedKernelConfig {
     const nudge = { ...base.nudge };
     const truncate = { ...base.truncate };
     if (s.maxContextLimit !== undefined) {

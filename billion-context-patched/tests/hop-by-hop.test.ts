@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import http, { IncomingHttpHeaders } from "node:http";
+import http, { type IncomingHttpHeaders } from "node:http";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
