@@ -34,7 +34,6 @@ export const BASELINE_OVERSIZED_FILES = {
     "src/server/admin.ts": 1437,
     "src/server/preflight-gate.ts": 1225, // Migrated verbatim from src/server.ts in Wave 1; scheduled for split in Wave 2/3
     "src/server/prepare-google.ts": 1633, // +3 import lines from splitting ../server.js barrel import in Wave 1B
-    "src/server/relay.ts": 2750, // ForwardRequest parameter object (Wave 1C)
     "src/session-gc.ts": 840,
     "src/session.ts": 2700,
     "src/storage-backup-repair.ts": 991,
