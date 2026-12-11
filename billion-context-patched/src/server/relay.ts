@@ -5,7 +5,7 @@ import { noteClientAbort, restoreOutboundContextEstimatesOnAbort, withCacheCaptu
 import { log as loggerLog } from "../logger.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { maskHeaderForLog, maskHeadersForLog } from "../log-mask.js";
-import { armV1ContinuationReplayExpiry, markDirty, nextSendSeq } from "../session.js";
+import { markDirty, nextSendSeq } from "../session.js";
 import { commitRetrievalsWithRollback, dropRetrievals, rollbackCommittedRetrievals, type CommittedRetrievalRollback } from "../ccr-store.js";
 import { v1UnwrapStream } from "../v1internal.js";
 import { connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
@@ -14,7 +14,7 @@ import { dumpStreamToFile, pipeThrough } from "./stream-io.js";
 import { buildForwardTarget, googlePathKind } from "./routing.js";
 import { beginStreamKeepalive, registerRequestAbort } from "./request-liveness.js";
 import { createNudgeBookingTracker, createV1EgressHelpers, prepareOutboundEgress, recordMainSendForensics, type ForwardRequest, type RelayState } from "./relay-egress.js";
-import { installV1ResponseFramer, pipeGoogleWithTagStrip, settleGoogleTurnLatches } from "./relay-google-wire.js";
+import { installV1ResponseFramer, pipeGoogleWithTagStrip, settleGoogleTurn } from "./relay-google-wire.js";
 import { handleNonOkUpstreamResponse } from "./relay-failure.js";
 import { dispatchUpstreamRequest, retryOnContextOverflow } from "./relay-dispatch.js";
 import { handleNonStreamingRewrite, runStreamingCompressLoop } from "./relay-response.js";
@@ -389,24 +389,12 @@ async function forwardCaptured({
                     (msg) => log("info", `[${activePrepared.session.id}] ${msg}`),
                     { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape },
                 );
-                if (!activePrepared.sidePassthrough && !isCountTokensReq && !clientAbort.signal.aborted && !res.destroyed) {
-                    if (completion === "clean") {
-                        nudgeTracker.settle(activePrepared);
-                        finalizeAttachedRetrievals();
-                        if (activePrepared.protocol === "google") {
-                            if (settleGoogleTurnLatches(activePrepared, { sendSeq: mySendSeq, foldHappened: false, commitTails: true, commitNudge: true })) {
-                                markDirty(activePrepared.session);
-                            }
-                            armV1ContinuationReplayExpiry(activePrepared.session, "clean", mySendSeq);
-                        }
-                    } else if (completion === "max_tokens") {
-                        finalizeAttachedRetrievals();
-                        if (activePrepared.protocol === "google") {
-                            if (settleGoogleTurnLatches(activePrepared, { sendSeq: mySendSeq, foldHappened: false, commitTails: true, commitNudge: false })) {
-                                markDirty(activePrepared.session);
-                            }
-                            armV1ContinuationReplayExpiry(activePrepared.session, "truncated", mySendSeq);
-                        }
+                if (completion !== "failed" && !activePrepared.sidePassthrough && !isCountTokensReq && !clientAbort.signal.aborted && !res.destroyed) {
+                    if (completion === "clean") nudgeTracker.settle(activePrepared);
+                    finalizeAttachedRetrievals();
+                    const outcome = completion === "clean" ? "clean" : "truncated";
+                    if (settleGoogleTurn(activePrepared, { sendSeq: mySendSeq, foldHappened: false, outcome })) {
+                        markDirty(activePrepared.session);
                     }
                 }
             } else {

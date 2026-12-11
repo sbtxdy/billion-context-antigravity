@@ -172,12 +172,13 @@ test("v1ContinuationReplay TTL: long turns get a full clean grace period from co
     }
 });
 
-test("v1ContinuationReplay TTL: background unref sweep reclaims idle replay automatically", async () => {
+test("v1ContinuationReplay TTL: sweep follows the earliest idle deadline and re-arms for peers", (context) => {
+    context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
     _resetSessionsForTest();
     _setStoreForTest(new SessionStore({ enabled: false }));
     try {
         const sess = getSession("ttl-timer-1");
-        const bigBody = JSON.stringify({ payload: "y".repeat(150_000) });
+        const bigBody = JSON.stringify({ payload: "\u754c".repeat(150_000) });
         const now = Date.now();
         sess.transient = {
             v1ContinuationReplay: {
@@ -192,11 +193,28 @@ test("v1ContinuationReplay TTL: background unref sweep reclaims idle replay auto
 
         acquireInFlight(sess);
         releaseInFlight(sess);
+        const peer = getSession("ttl-timer-2");
+        peer.transient = { v1ContinuationReplay: { body: "{}", at: now, expiresAt: now + 30 } };
+        acquireInFlight(peer);
+        releaseInFlight(peer);
+        const report = memoryReport();
+        assert.deepEqual(report.replay, {
+            replayCount: 2, replayBodyBytes: Buffer.byteLength(bigBody) + 2, replayHits: 0, replayMisses: 0, replayExpired: 0,
+        });
+        assert.equal(report.sessions.find(row => row.id === sess.id)?.replayBodyBytes, Buffer.byteLength(bigBody));
+        assert.equal(report.pool.residentBytes, heavyWeight + sessionWeight(peer));
+        context.mock.timers.tick(29);
+        assert.ok(peer.transient.v1ContinuationReplay);
+        context.mock.timers.tick(1);
+        assert.equal(peer.transient.v1ContinuationReplay, undefined);
+        context.mock.timers.tick(29);
         assert.ok(sess.transient.v1ContinuationReplay, "must remain live before expiresAt");
-
-        await new Promise((r) => setTimeout(r, 150));
+        context.mock.timers.tick(1);
         assert.equal(sess.transient.v1ContinuationReplay, undefined, "background sweep must delete expired idle replay");
         assert.ok(sessionWeight(sess) < heavyWeight - 200_000, "resident weight must drop after sweep");
+        assert.deepEqual(memoryReport().replay, {
+            replayCount: 0, replayBodyBytes: 0, replayHits: 0, replayMisses: 0, replayExpired: 2,
+        });
     } finally {
         _resetSessionsForTest();
         _resetStoreForTest();
@@ -204,6 +222,7 @@ test("v1ContinuationReplay TTL: background unref sweep reclaims idle replay auto
 });
 
 test("v1ContinuationReplay TTL: expired replays are reclaimed before evicting peer sessions", () => {
+    const { maxSessions, budgetBytes } = memoryReport().pool;
     _resetSessionsForTest(16, 350_000);
     _setStoreForTest(new SessionStore({ enabled: false }));
     try {
@@ -226,7 +245,7 @@ test("v1ContinuationReplay TTL: expired replays are reclaimed before evicting pe
         assert.equal(sessA.transient.v1ContinuationReplay, undefined);
         assert.ok(peekSession("ttl-pool-a"), "sessA must stay resident once its expired replay is reclaimed");
     } finally {
-        _resetSessionsForTest();
+        _resetSessionsForTest(maxSessions, budgetBytes);
         _resetStoreForTest();
     }
 });
@@ -347,10 +366,13 @@ test("v1ContinuationReplay TTL E2E: completion windows, concurrent sends, side/c
         // Non-streaming generateContent STOP also arms short clean TTL.
         const convNonStream = "11111111-aaaa-4bbb-8ccc-000000000002";
         const tBeforeJson = Date.now();
-        await post("/v1internal:generateContent", v1Env(convNonStream, "json-turn-1"));
+        await post("/v1internal:generateContent", v1Env(convNonStream, "json-turn-1\ud800"));
         const sessJson = peekSession(convNonStream)!;
         const jsonTtl = sessJson.transient!.v1ContinuationReplay!.expiresAt! - tBeforeJson;
         assert.ok(jsonTtl > 0 && jsonTtl < 60_000, `STOP non-stream must arm short clean TTL, got ${jsonTtl}ms`);
+        const jsonInner = upstreamBodies.at(-1)!.parsed.request;
+        assert.ok(JSON.stringify(jsonInner).includes("json-turn-1\ufffd"));
+        assert.deepEqual(JSON.parse(sessJson.transient!.v1ContinuationReplay!.body), jsonInner);
 
         // MAX_TOKENS keeps the full 5-minute window; sidePassthrough & countTokens must NOT shorten or wipe it.
         const convMax = "11111111-aaaa-4bbb-8ccc-000000000003";
@@ -380,6 +402,19 @@ test("v1ContinuationReplay TTL E2E: completion windows, concurrent sends, side/c
         assert.ok(sentText.includes("FRESH_AFTER_EXPIRY_MARKER"), "expired replay must fall through to full pipeline");
         assert.ok(!sentText.includes("max-turn-1"), "expired cached body must NOT be replayed");
 
+        await post("/v1internal:streamGenerateContent?alt=sse", v1Env(convMax, "unused", { continuationToken: "leg-next" }));
+        assert.ok(JSON.stringify(upstreamBodies.at(-1)!.parsed).includes("FRESH_AFTER_EXPIRY_MARKER"));
+        const memory = await fetch(`http://127.0.0.1:${proxyPort}/__bili/memory`);
+        assert.equal(memory.status, 200);
+        const diagnostic = await memory.text();
+        assert.doesNotMatch(diagnostic, /FRESH_AFTER_EXPIRY_MARKER|leg-next/);
+        const replayStats = JSON.parse(diagnostic).replay;
+        assert.deepEqual(replayStats, {
+            replayCount: 3,
+            replayBodyBytes: [sessClean, sessJson, sessMax].reduce((sum, session) => sum + Buffer.byteLength(session.transient!.v1ContinuationReplay!.body), 0),
+            replayHits: 1, replayMisses: 1, replayExpired: 1,
+        });
+
         const convConcurrent = "11111111-aaaa-4bbb-8ccc-000000000004";
         const holdTurn = (text: string) => {
             const arrived = Promise.withResolvers<void>();
@@ -394,23 +429,30 @@ test("v1ContinuationReplay TTL E2E: completion windows, concurrent sends, side/c
         const first = holdTurn("earlier");
         await first.arrived;
         const second = holdTurn("later");
+        let third: ReturnType<typeof holdTurn> | undefined;
         try {
             await second.arrived;
+            third = holdTurn("latest");
+            await third.arrived;
             const session = peekSession(convConcurrent)!;
-            assert.equal(session.inFlight, 2);
+            assert.equal(session.inFlight, 3);
             const replay = session.transient!.v1ContinuationReplay!;
-            assert.ok(replay.body.includes("later"));
+            assert.ok(replay.body.includes("latest"));
             replay.pendingNudgeLatch = { anchorId: "later", text: "nudge" };
             replay.pendingTailLatches = [{ anchorId: "later", text: "tail" }];
             replay.pendingMediaTailLatches = [{ anchorId: "later", text: "media", imageBase64: "YQ==", imageMediaType: "image/png" }];
             const snapshot = { ...replay };
+            second.resume();
+            await second.done;
+            assert.deepEqual(session.transient!.v1ContinuationReplay, snapshot, "middle STOP must not mutate the latest replay");
             first.resume();
             await first.done;
             assert.deepEqual(session.transient!.v1ContinuationReplay, snapshot, "older STOP must not mutate the newer replay");
         } finally {
             first.resume();
             second.resume();
-            await Promise.all([first.done, second.done]);
+            third?.resume();
+            await Promise.all([first.done, second.done, third?.done]);
         }
         const settled = peekSession(convConcurrent)!.transient!.v1ContinuationReplay!;
         assert.equal(settled.pendingNudgeLatch, undefined);

@@ -6,7 +6,7 @@ import { type ProxyOptions } from "../config.js";
 import { log as loggerLog } from "../logger.js";
 import { createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { emitStreamError } from "../stream-error.js";
-import { ownedV1ContinuationReplay } from "../session.js";
+import { armV1ContinuationReplayExpiry, ownedV1ContinuationReplay } from "../session.js";
 import { createSseFramer, finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
 import { wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { commitLatchedMediaTail, commitLatchedNudge, commitLatchedTail, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_EMERGENCY_LATCHED_NUDGES, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_NUDGES, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, readLatchedMediaTails, readLatchedNudges, readLatchedTails } from "../nudge-latch.js";
@@ -14,16 +14,17 @@ import { commitCrossFoldRereadAdvisory, REREAD_GUARD_PREFIX } from "../cross-fol
 import { awaitDrain } from "./stream-io.js";
 import { type Prepared } from "./prepared.js";
 
-export function settleGoogleTurnLatches(
+export function settleGoogleTurn(
     prepared: Prepared,
-    opts: { sendSeq: number; foldHappened: boolean; commitTails: boolean; commitNudge: boolean },
+    opts: { sendSeq: number; foldHappened: boolean; outcome: "clean" | "truncated" | "fold-only" },
 ): boolean {
-    if (prepared.sidePassthrough || prepared.countTokensProbe) return false;
-    if (!opts.foldHappened && !opts.commitTails && !opts.commitNudge) return false;
+    if (prepared.protocol !== "google" || prepared.sidePassthrough || prepared.countTokensProbe) return false;
+    const commitNudge = opts.outcome === "clean" && !opts.foldHappened;
+    if (opts.outcome !== "fold-only") armV1ContinuationReplayExpiry(prepared.session, opts.outcome, opts.sendSeq);
     const replay = ownedV1ContinuationReplay(prepared.session, opts.sendSeq);
     const coveredIds = opts.foldHappened ? activeBlockCoveredIds(prepared.session.state) : undefined;
     let mutated = false;
-    if (opts.commitTails) {
+    if (prepared.pendingTailLatches || prepared.pendingMediaTailLatches || replay) {
         const latchNow = Date.now();
         const latchedTexts = new Set<string>();
         const latchedMediaKeys = new Set<string>();
@@ -88,7 +89,7 @@ export function settleGoogleTurnLatches(
             }
         }
     }
-    if (replay && (opts.foldHappened || opts.commitNudge)) {
+    if (replay && (opts.foldHappened || commitNudge)) {
         delete replay.pendingNudgeLatch;
     }
     if (opts.foldHappened) {
@@ -102,7 +103,7 @@ export function settleGoogleTurnLatches(
         }
         return mutated;
     }
-    if (opts.commitNudge && prepared.pendingNudgeLatch) {
+    if (commitNudge && prepared.pendingNudgeLatch) {
         if (commitLatchedNudge(prepared.session.metadata, prepared.pendingNudgeLatch)) {
             mutated = true;
         } else if (

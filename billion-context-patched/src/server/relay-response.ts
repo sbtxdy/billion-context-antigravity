@@ -17,7 +17,7 @@ import { log as loggerLog } from "../logger.js";
 import { createGoogleAdapter, pickAdapter, runCompressLoop, type LoopCtx } from "../loop/index.js";
 import { containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
-import { armV1ContinuationReplayExpiry, diagnoseSuccessWithoutUsage, markDirty, ownedV1ContinuationReplay, releaseNudgeHold, withSessionLock } from "../session.js";
+import { diagnoseSuccessWithoutUsage, markDirty, ownedV1ContinuationReplay, releaseNudgeHold, withSessionLock } from "../session.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "../ccr-store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
@@ -36,7 +36,7 @@ import { effectiveTokenCount, stripKernelSummaries, usageGradeInputBaseline } fr
 import { type Prepared } from "./prepared.js";
 import type { NudgeBookingTracker, V1EgressHelpers } from "./relay-egress.js";
 import { extractModelFromBody } from "./relay-failure.js";
-import { extractVisibleStreamTextForEchoCheck, NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS, settleGoogleTurnLatches } from "./relay-google-wire.js";
+import { extractVisibleStreamTextForEchoCheck, NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS, settleGoogleTurn } from "./relay-google-wire.js";
 
 function createRewriteCtx(
     prepared: Prepared,
@@ -373,26 +373,11 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             if (!fromMeta || fromMeta.size === 0) return loopSanctionedRewriteIds;
             return new Set([...fromMeta, ...loopSanctionedRewriteIds]);
         };
-        const settleLatchesForOutcome = (commitNudgeOnClean: boolean): void => {
+        const settleStreamTurn = (outcome: "clean" | "truncated"): void => {
             finalizeAttachedRetrievals();
-            if (prepared.protocol !== "google") return;
             const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
-            if (
-                settleGoogleTurnLatches(prepared, {
-                    sendSeq: mySendSeq,
-                    foldHappened,
-                    commitTails: true,
-                    commitNudge: commitNudgeOnClean && !foldHappened,
-                })
-            ) {
+            if (settleGoogleTurn(prepared, { sendSeq: mySendSeq, foldHappened, outcome })) {
                 markDirty(prepared.session);
-            }
-        };
-        const onTurnCleanComplete = (): void => {
-            nudgeTracker.settle(prepared);
-            settleLatchesForOutcome(true);
-            if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
-                armV1ContinuationReplayExpiry(prepared.session, "clean", mySendSeq);
             }
         };
         const loopCtx: LoopCtx & Pick<RewriteCtx, "lastNudge"> = {
@@ -415,19 +400,14 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             ...(resolvedLoopCompress.deferInLoopFoldRefresh === true ? { deferInLoopFoldRefresh: true } : {}),
             ...(prepared.continuationReplay === true ? { continuationReplay: true } : {}),
             sanctionedRewriteIds,
-            onTurnCleanComplete,
-            onTurnTruncatedComplete: () => {
-                settleLatchesForOutcome(false);
-                if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
-                    armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
-                }
+            onTurnCleanComplete: () => {
+                nudgeTracker.settle(prepared);
+                settleStreamTurn("clean");
             },
+            onTurnTruncatedComplete: () => settleStreamTurn("truncated"),
             onTurnDelivered: () => {
                 nudgeTracker.settle(prepared);
-                settleLatchesForOutcome(false);
-                if (prepared.protocol === "google" && !prepared.sidePassthrough && !prepared.countTokensProbe) {
-                    armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
-                }
+                settleStreamTurn("truncated");
             },
             onTurnAbortedOrFailed: () => {
                 nudgeTracker.rollback(prepared);
@@ -624,19 +604,11 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
                     nonStreamValidCompletion = foldHappened || cleanJsonCompletion;
                     if (nonStreamValidCompletion || isMaxTokens) {
                         finalizeAttachedRetrievals();
-                        settleGoogleTurnLatches(prepared, {
+                        settleGoogleTurn(prepared, {
                             sendSeq: mySendSeq,
                             foldHappened,
-                            commitTails: true,
-                            commitNudge: !foldHappened && cleanJsonCompletion,
+                            outcome: cleanJsonCompletion ? "clean" : isMaxTokens ? "truncated" : "fold-only",
                         });
-                        if (!prepared.sidePassthrough && !prepared.countTokensProbe) {
-                            if (cleanJsonCompletion) {
-                                armV1ContinuationReplayExpiry(prepared.session, "clean", mySendSeq);
-                            } else if (isMaxTokens) {
-                                armV1ContinuationReplayExpiry(prepared.session, "truncated", mySendSeq);
-                            }
-                        }
                     }
                 } else if (!clientAbort.signal.aborted && (json as Record<string, unknown>).error === undefined) {
                     nonStreamValidCompletion = true;

@@ -1050,6 +1050,7 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
         ok: true,
         process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes },
         pool: report.pool,
+        replay: report.replay,
         breakdown: report.breakdown,
         sessions: report.sessions.slice(0, 25),
     }, null, 2));

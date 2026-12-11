@@ -1101,6 +1101,14 @@ type V1ContinuationReplayEntry = NonNullable<NonNullable<Session["transient"]>["
 
 let v1ReplaySweepTimer: ReturnType<typeof setTimeout> | null = null;
 let v1ReplaySweepDueAt = 0;
+let replayHits = 0;
+let replayMisses = 0;
+let replayExpired = 0;
+
+export function noteV1ContinuationReplayLookup(hit: boolean): void {
+    if (hit) replayHits++;
+    else replayMisses++;
+}
 
 function stopV1ContinuationReplaySweep(): void {
     if (v1ReplaySweepTimer !== null) {
@@ -1116,19 +1124,13 @@ function v1ContinuationReplayExpiresAt(replay: V1ContinuationReplayEntry): numbe
         : replay.at + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS;
 }
 
-function isV1ContinuationReplayExpired(replay: V1ContinuationReplayEntry, now: number): boolean {
-    return now >= v1ContinuationReplayExpiresAt(replay);
+function expireV1ContinuationReplay(session: Session): void {
+    delete session.transient!.v1ContinuationReplay;
+    clearResidentWeight(session);
+    replayExpired++;
 }
 
-function scheduleV1ContinuationReplaySweep(now = Date.now()): void {
-    let earliestExp = Infinity;
-    for (const s of sessions.values()) {
-        if (s.inFlight > 0) continue;
-        const replay = s.transient?.v1ContinuationReplay;
-        if (!replay) continue;
-        const exp = v1ContinuationReplayExpiresAt(replay);
-        if (exp < earliestExp) earliestExp = exp;
-    }
+function scheduleV1ContinuationReplaySweep(earliestExp: number, now: number): void {
     if (!Number.isFinite(earliestExp)) {
         stopV1ContinuationReplaySweep();
         return;
@@ -1148,20 +1150,17 @@ function scheduleV1ContinuationReplaySweep(now = Date.now()): void {
     v1ReplaySweepTimer.unref();
 }
 
-function pruneExpiredV1ContinuationReplays(now = Date.now()): number {
-    let pruned = 0;
-    for (const s of sessions.values()) {
-        if (s.inFlight > 0) continue;
-        const replay = s.transient?.v1ContinuationReplay;
+function pruneExpiredV1ContinuationReplays(now = Date.now()): void {
+    let earliestExp = Infinity;
+    for (const session of sessions.values()) {
+        if (session.inFlight > 0) continue;
+        const replay = session.transient?.v1ContinuationReplay;
         if (!replay) continue;
-        if (isV1ContinuationReplayExpired(replay, now)) {
-            delete s.transient!.v1ContinuationReplay;
-            clearResidentWeight(s);
-            pruned++;
-        }
+        const expiresAt = v1ContinuationReplayExpiresAt(replay);
+        if (now >= expiresAt) expireV1ContinuationReplay(session);
+        else if (expiresAt < earliestExp) earliestExp = expiresAt;
     }
-    scheduleV1ContinuationReplaySweep(now);
-    return pruned;
+    scheduleV1ContinuationReplaySweep(earliestExp, now);
 }
 
 export function ownedV1ContinuationReplay(session: Session, sendSeq: number): V1ContinuationReplayEntry | undefined {
@@ -1181,7 +1180,7 @@ export function armV1ContinuationReplayExpiry(
     const replay = ownedV1ContinuationReplay(session, sendSeq);
     if (!replay) return false;
     replay.expiresAt = now + (mode === "clean" ? V1_CONTINUATION_REPLAY_CLEAN_TTL_MS : V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS);
-    if (session.inFlight === 0) scheduleV1ContinuationReplaySweep(now);
+    if (session.inFlight === 0) scheduleV1ContinuationReplaySweep(replay.expiresAt, now);
     return true;
 }
 
@@ -1193,10 +1192,9 @@ export function readLiveV1ContinuationReplay(
 ): { replay?: V1ContinuationReplayEntry; expiredAgeMs?: number } {
     const replay = session.transient?.v1ContinuationReplay;
     if (!replay) return {};
-    if (isV1ContinuationReplayExpired(replay, now)) {
+    if (now >= v1ContinuationReplayExpiresAt(replay)) {
         const expiredAgeMs = Math.max(0, now - replay.at);
-        delete session.transient!.v1ContinuationReplay;
-        clearResidentWeight(session);
+        expireV1ContinuationReplay(session);
         return { expiredAgeMs };
     }
     return { replay };
@@ -1258,16 +1256,22 @@ export function residentBreakdown(session: Session): ResidentFieldBreakdown {
  * Read-only snapshot — safe to call at any time. */
 export interface MemoryReport {
     pool: { sessions: number; maxSessions: number; residentBytes: number; budgetBytes: number };
+    replay: { replayCount: number; replayBodyBytes: number; replayHits: number; replayMisses: number; replayExpired: number };
     breakdown: ResidentFieldBreakdown;
-    sessions: Array<{ id: string; inFlight: number; lastSeen: number; revision: number; coldLoadedAt?: number; fields: ResidentFieldBreakdown }>;
+    sessions: Array<{ id: string; inFlight: number; lastSeen: number; revision: number; coldLoadedAt?: number; replayBodyBytes: number; fields: ResidentFieldBreakdown }>;
 }
 
 export function memoryReport(): MemoryReport {
     pruneExpiredV1ContinuationReplays();
     const rows: MemoryReport["sessions"] = [];
+    const replay = { replayCount: 0, replayBodyBytes: 0, replayHits, replayMisses, replayExpired };
     const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, contentStore: 0, state: 0, metadata: 0, other: 0, total: 0 };
     for (const session of sessions.values()) {
         const fields = residentBreakdown(session);
+        const entry = session.transient?.v1ContinuationReplay;
+        const replayBodyBytes = entry ? Buffer.byteLength(entry.body, "utf8") : 0;
+        if (entry) replay.replayCount++;
+        replay.replayBodyBytes += replayBodyBytes;
         sums.lastMessages += fields.lastMessages;
         sums.pluginSnapshot += fields.pluginSnapshot;
         sums.blockContents += fields.blockContents;
@@ -1276,11 +1280,12 @@ export function memoryReport(): MemoryReport {
         sums.state += fields.state;
         sums.other += fields.other;
         sums.total += fields.total;
-        rows.push({ id: session.id, inFlight: session.inFlight, lastSeen: session.lastSeen, revision: session.revisionEpoch ?? 0, coldLoadedAt: session.coldLoadedAt, fields });
+        rows.push({ id: session.id, inFlight: session.inFlight, lastSeen: session.lastSeen, revision: session.revisionEpoch ?? 0, coldLoadedAt: session.coldLoadedAt, replayBodyBytes, fields });
     }
     rows.sort((a, b) => b.fields.total - a.fields.total);
     return {
-        pool: { sessions: sessions.size, maxSessions: MAX_SESSIONS, residentBytes: residentBytes(), budgetBytes: MAX_RESIDENT_BYTES },
+        pool: { sessions: sessions.size, maxSessions: MAX_SESSIONS, residentBytes: sums.total, budgetBytes: MAX_RESIDENT_BYTES },
+        replay,
         breakdown: sums,
         sessions: rows,
     };
@@ -2486,6 +2491,7 @@ export function closeSessionStorage(): void {
 
 export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
     stopV1ContinuationReplaySweep();
+    replayHits = replayMisses = replayExpired = 0;
     if (max !== undefined) MAX_SESSIONS = Math.max(1, Math.floor(max));
     if (maxBytes !== undefined) MAX_RESIDENT_BYTES = Math.max(1, Math.floor(maxBytes));
     // A fresh process boots with initialized=false; tests that reset the pool
