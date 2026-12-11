@@ -287,3 +287,16 @@ Write-Output "PARSE_OK"
         assert.match(res.stdout, /PARSE_OK/);
     }
 });
+
+
+test("parseCompressSettings rejects unknown/typo top-level keys and validates reconcile", () => {
+    assert.equal(parseCompressSettings({ nudgeMinUsge: "60%" }), undefined, "typo key must fail validation");
+    assert.equal(parseCompressSettings({ snipEnabled: true }), undefined, "misplaced sub-key must fail validation");
+    assert.equal(parseCompressSettings({ tiers: true, unknownFlag: 1 }), undefined, "mixed valid + unknown key must fail");
+    assert.equal(parseCompressSettings({ reconcile: "off" })?.reconcile, "off");
+    assert.equal(parseCompressSettings({ reconcile: "warn" })?.reconcile, "warn");
+    assert.equal(parseCompressSettings({ reconcile: "repair" })?.reconcile, "repair");
+    assert.equal(parseCompressSettings({ reconcile: "invalid" }), undefined);
+    // Undefined values are ignored (consistent with JS optional spread objects)
+    assert.deepEqual(parseCompressSettings({ tiers: true, unknownOptional: undefined }), { tiers: true });
+});

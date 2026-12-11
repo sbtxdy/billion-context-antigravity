@@ -25,9 +25,8 @@
  *  - dead_refs.ord preserves the kernel's numeric-ascending array order.
  */
 
-import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
+import { refToIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import type { BlockView } from "../session.js";
-import { refToIndex } from "../../kernel/src/refs.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store-types.js";
 import { slimCcrEnvelope, splitKstate } from "./slim.js";
 import { splitMediaContent } from "./identity.js";

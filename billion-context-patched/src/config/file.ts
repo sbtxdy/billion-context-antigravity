@@ -7,6 +7,9 @@ import { log as loggerLog } from "../logger.js";
 import type { CompressSettings } from "./compress-types.js";
 import type { FileConfig } from "./file-types.js";
 import type { ResignFileSettings } from "./route-types.js";
+import { COMPRESS_SETTING_FIELDS } from "./parse-compress.js";
+
+export { COMPRESS_SETTING_FIELDS };
 
 /** Single source of truth for top-level config keys whose edits only take
  *  effect after restarting the proxy process. Consumed by both `web/api.ts`
@@ -121,27 +124,6 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
     "egressTransforms",
-]);
-
-// Every field parseCompressSettings accepts — hint source for misplaced keys:
-// an unknown top-level key that appears here almost certainly belongs one
-// level down under "compress". Keep in sync with parseCompressSettings.
-export const COMPRESS_SETTING_FIELDS = new Set([
-    "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
-    "nudgeGrowthTokens", "nudgeMinUsage", "nudgeIgnoredBackoff", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
-    "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens",
-    "minCompressRange", "minCompressRangeChars",
-    "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
-    "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
-    "neverPreserveRecentTools", "preserveRecentTools",
-    "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
-    "acknowledgePromptsRisk", "absorb", "blockOps", "ccr", "search",
-    "prompts", "promptPack", "outputSteering", "priceProfile",
-    "reconcile", "streamSummary", "externalSummary",
-    // #3635: summary-length caps — previously accepted nowhere, silently dropped.
-    "maxSummaryLength", "minSummaryLength",
-    "anchoredSummary", "selfCompactRubric", "compactPrompt", "deferInLoopFoldRefresh", "ingestClean", "batchPrune", "compressAudit", "summaryModel",
 ]);
 
 // Deduped per unique key set per process (same pattern as

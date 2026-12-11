@@ -68,6 +68,18 @@ const { formatFailureDigest, parseNodeTestSummary, REDLINE_TEST_SUITES } = (awai
     REDLINE_TEST_SUITES: string[];
 };
 
+const graphSpec = "../scripts/check-test-import-graph.mjs";
+const { checkTestImportGraph } = (await import(graphSpec)) as {
+    checkTestImportGraph: (rootDir: string) => {
+        ok: boolean;
+        srcCount: number;
+        reachableCount: number;
+        unreachable: string[];
+        violations: string[];
+        orphanSources: string[];
+    };
+};
+
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PATCHED_DIR = path.resolve(TEST_DIR, "..");
 
@@ -88,19 +100,19 @@ function linesText(count: number): string {
 test("real repository passes checkCycles and checkFileSize cleanly", () => {
     assert.equal(BASELINE_RUNTIME_CYCLES.length, 0);
     assert.equal(MAX_LINES, 800);
-    assert.equal(Object.keys(BASELINE_OVERSIZED_FILES).length, 23);
+    assert.equal(Object.keys(BASELINE_OVERSIZED_FILES).length, 37);
 
     const cycleRes = checkCycles(PATCHED_DIR);
-    assert.equal(cycleRes.ok, true, `Unexpected cycle violations: ${JSON.stringify(cycleRes.violations, null, 2)}`);
+    assert.equal(cycleRes.ok, true, `Unexpected cycle/boundary violations: ${JSON.stringify(cycleRes.violations, null, 2)}`);
     assert.equal(cycleRes.violations.length, 0);
     assert.equal(cycleRes.sccs.length, 0);
-    assert.ok(cycleRes.checkedFiles > 150);
+    assert.ok(cycleRes.checkedFiles > 250);
 
     const sizeRes = checkFileSize(PATCHED_DIR);
     assert.equal(sizeRes.ok, true, `Unexpected file-size violations: ${JSON.stringify(sizeRes.violations, null, 2)}`);
     assert.equal(sizeRes.violations.length, 0);
-    assert.equal(sizeRes.oversizedCount, 23);
-    assert.ok(sizeRes.checkedFiles > 100);
+    assert.equal(sizeRes.oversizedCount, 37);
+    assert.ok(sizeRes.checkedFiles > 250);
 });
 
 test("checkCycles detects a new 2-file runtime cycle across static/multiline imports", () => {
@@ -261,19 +273,20 @@ test("checkFileSize enforces MAX_LINES, baseline ceilings, and stale-entry ratch
         writeSource(tmp, "src/too-big.ts", linesText(801));
         writeSource(tmp, "src/baselined.ts", linesText(900));
         writeSource(tmp, "src/types.d.ts", linesText(950));
-        writeSource(tmp, "kernel/src/ignored.ts", linesText(950));
+        writeSource(tmp, "kernel/src/too-big-kernel.ts", linesText(805));
 
-        // 1. Non-baselined > 800 fails; <= 800 passes; *.d.ts & kernel/ ignored.
+        // 1. Non-baselined > 800 fails in both src/ and kernel/src/; <= 800 passes; *.d.ts ignored.
         const res1 = checkFileSize(tmp, { "src/baselined.ts": 900 }, 800);
         assert.equal(res1.ok, false);
-        assert.equal(res1.checkedFiles, 3);
-        assert.equal(res1.oversizedCount, 2);
-        assert.equal(res1.violations.length, 1);
-        assert.equal(res1.violations[0].kind, "exceeds-max-lines");
-        assert.equal(res1.violations[0].file, "src/too-big.ts");
+        assert.equal(res1.checkedFiles, 4);
+        assert.equal(res1.oversizedCount, 3);
+        assert.equal(res1.violations.length, 2);
+        assert.ok(res1.violations.some((v) => v.kind === "exceeds-max-lines" && v.file === "src/too-big.ts"));
+        assert.ok(res1.violations.some((v) => v.kind === "exceeds-max-lines" && v.file === "kernel/src/too-big-kernel.ts"));
 
         // 2. Baselined file exceeding ceiling fails; <= ceiling passes.
         writeSource(tmp, "src/too-big.ts", linesText(800));
+        writeSource(tmp, "kernel/src/too-big-kernel.ts", linesText(800));
         const passRes = checkFileSize(tmp, { "src/baselined.ts": 900 }, 800);
         assert.equal(passRes.ok, true);
         assert.equal(passRes.violations.length, 0);
@@ -354,4 +367,44 @@ test("check-fast wires redline suites and parses TAP/spec node:test summaries (a
     assert.ok(compact.split("\n").length <= 12);
     const full = formatFailureDigest(noisyLog, true, 8);
     assert.ok(full.includes("info line 0") && full.includes("after line 19"), "verbose digest must keep full output");
+});
+
+
+test("checkCycles blocks src deep imports into kernel/src and kernel external/host escapes", () => {
+    const tmp = makeTempPatchedDir("bili-boundaries-");
+    try {
+        writeSource(tmp, "src/bad-deep.ts", 'import { x } from "../kernel/src/state.js";\nexport const y = x;\n');
+        writeSource(tmp, "kernel/src/state.ts", "export const x = 1;\n");
+        writeSource(tmp, "kernel/src/bad-ext.ts", 'import type { CoreMessage } from "acp-kernel";\nexport type M = CoreMessage;\n');
+        writeSource(tmp, "kernel/src/bad-host.ts", 'import { y } from "../../src/bad-deep.js";\nexport const z = y;\n');
+
+        const res = checkCycles(tmp, []);
+        assert.equal(res.ok, false);
+        assert.ok(res.violations.some((v) => v.kind === "src-deep-kernel-import" && v.files.includes("src/bad-deep.ts")));
+        assert.ok(res.violations.some((v) => v.kind === "kernel-host-escape" && v.files.includes("kernel/src/bad-ext.ts")));
+        assert.ok(res.violations.some((v) => v.kind === "kernel-host-escape" && v.files.includes("kernel/src/bad-host.ts")));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("checkTestImportGraph parses imports via AST and blocks orphan unreachable src modules", () => {
+    const tmp = makeTempPatchedDir("bili-orphan-src-");
+    try {
+        writeSource(tmp, "src/index.ts", 'import { live } from "./live.js";\n// import "./orphan.js";\nexport const run = () => live;\n');
+        writeSource(tmp, "src/live.ts", "export const live = 42;\n");
+        writeSource(tmp, "src/orphan.ts", "export const dead = 0;\n");
+        writeSource(tmp, "tests/live.test.ts", 'import { live } from "../src/live.ts";\nexport const ok = live === 42;\n');
+
+        const bad = checkTestImportGraph(tmp);
+        assert.equal(bad.ok, false);
+        assert.deepEqual(bad.orphanSources, ["src/orphan.ts"]);
+
+        rmSync(path.join(tmp, "src/orphan.ts"));
+        const good = checkTestImportGraph(tmp);
+        assert.equal(good.ok, true);
+        assert.deepEqual(good.orphanSources, []);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
 });

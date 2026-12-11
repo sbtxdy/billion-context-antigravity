@@ -3,7 +3,7 @@
  * helpers split out of src/storage/ingest.ts.
  */
 
-import type { CoreMessage } from "../../kernel/src/types.js";
+import type { CoreMessage } from "acp-kernel";
 import type { BlockView } from "../session.js";
 import type { LegacySessionLike } from "./ingest.js";
 import { type CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue } from "./slim.js";

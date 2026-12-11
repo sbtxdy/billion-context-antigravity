@@ -132,9 +132,7 @@
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
 import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
-// Deep kernel import (same convention as src/storage/ingest.ts): the thinking
-// forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
-import { FORMS as THINKING_MERGE_FORMS } from "../kernel/src/wire/demoted-thinking.js";
+import { FORMS as THINKING_MERGE_FORMS } from "acp-kernel/wire";
 import { simhashHex, hammingHex } from "./affinity-simhash.js";
 import { rebindClaimedMessageRefs } from "./ccr-store.js";
 import { reapDestroyedSubstrate, type Session } from "./session.js";

@@ -5,9 +5,85 @@ import type { BatchPruneConfig } from "../batch-prune.js";
 import type { CompressAuditConfig } from "../compress-audit.js";
 import type { CompressSettings } from "./compress-types.js";
 
+// Compile-time exhaustive key map: adding a field to CompressSettings without
+// updating this map (and parseCompressSettings below) fails `tsc --noEmit`.
+const COMPRESS_SETTING_KEYS_MAP = {
+    modelContextLimit: true,
+    outputHeadroomMaxPct: true,
+    maxContextLimit: true,
+    emergencyThresholdPercent: true,
+    nudgeGrowthTokens: true,
+    nudgeMinUsage: true,
+    nudgeIgnoredBackoff: true,
+    minPressureBenefitTokens: true,
+    requireUsageSampleForPressure: true,
+    maxEstimateHoldRounds: true,
+    tierNudgeTokens: true,
+    nudgeModelDecided: true,
+    nudgeDecisionMaxTokens: true,
+    requireNudge: true,
+    requireRecommendation: true,
+    postComPressTail: true,
+    preserveRecentMessages: true,
+    preserveRecentTokens: true,
+    minCompressRangeChars: true,
+    minCompressRange: true,
+    cacheLedgerLinesMax: true,
+    foldMaxOrder: true,
+    foldFastResendDelta: true,
+    maxSummaryLength: true,
+    minSummaryLength: true,
+    tiers: true,
+    protectedLatestTools: true,
+    protectedTools: true,
+    protectedUserPatterns: true,
+    neverPreserveRecentTools: true,
+    preserveRecentTools: true,
+    visibilityMarkers: true,
+    messageTimestamps: true,
+    streamSummary: true,
+    prompts: true,
+    acknowledgePromptsRisk: true,
+    promptPack: true,
+    absorb: true,
+    blockOps: true,
+    ccr: true,
+    search: true,
+    rules: true,
+    outputSteering: true,
+    priceProfile: true,
+    reconcile: true,
+    anchoredSummary: true,
+    selfCompactRubric: true,
+    compactPrompt: true,
+    deferInLoopFoldRefresh: true,
+    ingestClean: true,
+    batchPrune: true,
+    compressAudit: true,
+    summaryModel: true,
+    injectTool: true,
+    injectNudge: true,
+} as const satisfies Record<keyof CompressSettings | "injectTool" | "injectNudge", true>;
+
+// Retired compress keys tolerated silently for backward compatibility with older configs.
+const RETIRED_COMPRESS_COMPAT_KEYS = new Set<string>([
+    "externalSummary",
+    "compressAtFoldPoint",
+    "compressAtFoldPointClearThinking",
+]);
+
+/** Single source of truth for all valid + retired `compress.*` field names. */
+export const COMPRESS_SETTING_FIELDS: ReadonlySet<string> = new Set([
+    ...Object.keys(COMPRESS_SETTING_KEYS_MAP),
+    ...RETIRED_COMPRESS_COMPAT_KEYS,
+]);
+
 export function parseCompressSettings(v: unknown): (CompressSettings & { injectTool?: boolean; injectNudge?: boolean }) | undefined {
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const obj = v as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+        if (obj[key] !== undefined && !COMPRESS_SETTING_FIELDS.has(key)) return undefined;
+    }
     const out: CompressSettings = {};
     const numberOrPercent = (value: unknown): value is number | string =>
         typeof value === "number" && Number.isFinite(value)
@@ -351,6 +427,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
             }
             if (ok) out.priceProfile = cleaned;
         }
+    }
+    if ("reconcile" in obj && obj.reconcile !== undefined) {
+        if (obj.reconcile !== "off" && obj.reconcile !== "warn" && obj.reconcile !== "repair") ok = false;
+        else out.reconcile = obj.reconcile;
     }
     if ("anchoredSummary" in obj && obj.anchoredSummary !== undefined) {
         if (typeof obj.anchoredSummary !== "boolean") ok = false;

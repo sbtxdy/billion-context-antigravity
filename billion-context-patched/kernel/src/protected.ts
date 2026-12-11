@@ -30,7 +30,7 @@ export const ALWAYS_PROTECTED_TOOLS = ["compress", "acp_rule"] as const;
  *  class — parse ok, ranges legal, nothing left to fold (already covered /
  *  protected zone). Zero blocks committed, so it folds away like the other
  *  zero-applied results instead of lingering as protected residue. */
-export const FAILED_COMPRESS_RESULT_PREFIXES = [
+const FAILED_COMPRESS_RESULT_PREFIXES = [
   "[Compression FAILED",
   "[Compression refused",
   "[Compression no-op",

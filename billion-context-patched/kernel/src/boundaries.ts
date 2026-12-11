@@ -499,7 +499,7 @@ export function blockVisibleInRange(
   return rawIndex !== null && rawIndex >= startIndex && rawIndex <= endIndex;
 }
 
-export function earliestIndexOfIds(
+function earliestIndexOfIds(
   ids: string[],
   indexByMessageId: Map<string, number>,
 ): number | null {

@@ -94,7 +94,7 @@ export function coveredSeqIntervals(
 }
 
 /** True when `seq` falls inside any active block's exact interval claim. */
-export function isCoveredBySeq(
+function isCoveredBySeq(
   seq: number | undefined,
   intervals: Array<{ start: number; end: number }>,
 ): boolean {

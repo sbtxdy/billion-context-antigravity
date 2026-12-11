@@ -340,7 +340,7 @@ export function buildStoredPlaceholder(input: StoredPlaceholderInput): string {
 // by content sanitizers upstream of git push (same reason render-refs.ts uses LT/GT).
 const LEADING_TAG_RE = new RegExp("^\\x3cacp [^>]*>[^\\x3c]*\\x3c\\/acp>\\n?");
 
-export function stripLeadingTag(text: string): string {
+function stripLeadingTag(text: string): string {
   return text.replace(LEADING_TAG_RE, "");
 }
 

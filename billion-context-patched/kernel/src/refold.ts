@@ -19,7 +19,7 @@ export type RefoldDecision =
 
 /** Ref-number span [lo, hi] of a spec boundary: m-refs contribute their
  * number, block refs expand through resolveBlockSpan. */
-export function requestedRefoldSpan(
+function requestedRefoldSpan(
   state: CompressionState,
   spec: { startRef: string; endRef: string },
 ): { lo: number; hi: number } | null {

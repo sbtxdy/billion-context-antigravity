@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// File-size gate: enforces MAX_LINES = 800 on src/**/*.ts (excluding *.d.ts and
-// kernel/). Existing oversized files are capped at their recorded line counts
-// in BASELINE_OVERSIZED_FILES with a ratchet: entries <= MAX_LINES or missing
-// on disk must be removed from the baseline.
+// File-size gate: enforces MAX_LINES = 800 on src/**/*.ts and kernel/src/**/*.ts
+// (excluding *.d.ts). Existing oversized files are capped at their recorded line
+// counts in BASELINE_OVERSIZED_FILES with a ratchet: entries <= MAX_LINES or
+// missing on disk must be removed from the baseline.
 // Zero dependencies — runs with plain Node >= 22.13 on Windows and Unix.
 
 import { execFileSync } from "node:child_process";
@@ -14,6 +14,20 @@ import { fileURLToPath } from "node:url";
 export const MAX_LINES = 800;
 
 export const BASELINE_OVERSIZED_FILES = {
+    "kernel/src/cache-report.ts": 820,
+    "kernel/src/ccr-preview.ts": 1512,
+    "kernel/src/ccr.ts": 1112,
+    "kernel/src/compress-tools.ts": 838,
+    "kernel/src/compress.ts": 3390,
+    "kernel/src/parse-compress-input.ts": 1022,
+    "kernel/src/persist/store.ts": 819,
+    "kernel/src/protected.ts": 872,
+    "kernel/src/recommend.ts": 879,
+    "kernel/src/report.ts": 826,
+    "kernel/src/types.ts": 917,
+    "kernel/src/unit-projection.ts": 1431,
+    "kernel/src/wire/google.ts": 947,
+    "kernel/src/wire/responses.ts": 1214,
     "src/batch-prune.ts": 3270,
     "src/cache-ledger.ts": 3734,
     "src/compress-audit.ts": 1340,
@@ -49,14 +63,14 @@ function discoverSrcFiles(patchedRoot) {
     if (hasGit) {
         const raw = execFileSync(
             "git",
-            ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src"],
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src", "kernel/src"],
             { cwd: patchedRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
         );
         const out = [];
         const seen = new Set();
         for (const rel of raw.split("\0")) {
             if (!rel || seen.has(rel)) continue;
-            if (!rel.startsWith("src/") || !rel.endsWith(".ts") || rel.endsWith(".d.ts")) continue;
+            if ((!rel.startsWith("src/") && !rel.startsWith("kernel/src/")) || !rel.endsWith(".ts") || rel.endsWith(".d.ts")) continue;
             if (!existsSync(path.join(patchedRoot, rel))) continue;
             seen.add(rel);
             out.push(rel);
@@ -78,6 +92,7 @@ function discoverSrcFiles(patchedRoot) {
         }
     };
     walk(path.join(patchedRoot, "src"));
+    walk(path.join(patchedRoot, "kernel", "src"));
     return out.sort();
 }
 

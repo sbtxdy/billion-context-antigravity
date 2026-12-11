@@ -72,7 +72,7 @@ export function viewLatchConfigDigest(ctx: PipelineContext): string {
   });
 }
 
-export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
+function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
   const pre = io.effects.preTransformMessages;
   if (!pre) return io;
   // Config boundary (#3939 ①/⑤): digest change releases the latch — the

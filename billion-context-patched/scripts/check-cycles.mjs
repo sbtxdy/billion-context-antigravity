@@ -8,12 +8,15 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 export const BASELINE_RUNTIME_CYCLES = [];
+
+const NODE_BUILTINS = new Set(builtinModules);
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "tmp", ".tmp", ".esbuild-tmp"]);
 
@@ -64,35 +67,92 @@ function allTypeSpecifiers(clause) {
         && clause.elements.length > 0 && clause.elements.every(element => element.isTypeOnly);
 }
 
-function extractRelativeRuntimeImports(file, src) {
+function extractAllImportSpecs(file, src) {
     const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest);
-    const specs = new Set();
+    const runtimeRelative = new Set();
+    const allSpecs = new Set();
 
     function visit(node) {
-        if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isImportTypeNode(node)
+        if (ts.isImportTypeNode(node)) {
+            if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+                allSpecs.add(node.argument.literal.text);
+            }
+            return;
+        }
+        if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)
             || (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.DeclareKeyword))) return;
 
         let specifier;
+        let isRuntime = false;
         if (ts.isImportDeclaration(node)) {
+            specifier = node.moduleSpecifier;
             const clause = node.importClause;
-            if (!clause?.isTypeOnly && (clause?.name || !allTypeSpecifiers(clause?.namedBindings))) {
-                specifier = node.moduleSpecifier;
-            }
+            isRuntime = !clause?.isTypeOnly && Boolean(clause?.name || !allTypeSpecifiers(clause?.namedBindings));
         } else if (ts.isExportDeclaration(node)) {
-            if (!node.isTypeOnly && !allTypeSpecifiers(node.exportClause)) specifier = node.moduleSpecifier;
-        } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+            specifier = node.moduleSpecifier;
+            isRuntime = !node.isTypeOnly && !allTypeSpecifiers(node.exportClause);
+        } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
             specifier = node.moduleReference.expression;
+            isRuntime = !node.isTypeOnly;
         } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
             specifier = node.arguments[0];
+            isRuntime = true;
         }
-        if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) {
-            specs.add(specifier.text);
+        if (specifier && ts.isStringLiteralLike(specifier)) {
+            allSpecs.add(specifier.text);
+            if (isRuntime && specifier.text.startsWith(".")) {
+                runtimeRelative.add(specifier.text);
+            }
         }
         ts.forEachChild(node, visit);
     }
 
     visit(source);
-    return [...specs];
+    return { runtimeRelative: [...runtimeRelative], allSpecs: [...allSpecs] };
+}
+
+function isNodeBuiltinSpecifier(spec) {
+    if (spec.startsWith("node:")) return true;
+    return NODE_BUILTINS.has(spec.split("/")[0]);
+}
+
+function checkPackageBoundaries(file, allSpecs) {
+    const violations = [];
+    const fromDir = path.posix.dirname(file);
+
+    for (const spec of allSpecs) {
+        const cleanSpec = spec.split(/[?#]/)[0];
+        if (file.startsWith("src/")) {
+            if (cleanSpec.startsWith(".")) {
+                const target = path.posix.normalize(path.posix.join(fromDir, cleanSpec));
+                if (target === "kernel" || target.startsWith("kernel/") || target.includes("/kernel/")) {
+                    violations.push({
+                        kind: "src-deep-kernel-import",
+                        files: [file],
+                        message: `${file} imports "${spec}" directly across the kernel boundary — import from "acp-kernel" (or "acp-kernel/wire") instead`,
+                    });
+                }
+            }
+        } else if (file.startsWith("kernel/src/")) {
+            if (cleanSpec.startsWith(".")) {
+                const target = path.posix.normalize(path.posix.join(fromDir, cleanSpec));
+                if (!target.startsWith("kernel/src/")) {
+                    violations.push({
+                        kind: "kernel-host-escape",
+                        files: [file],
+                        message: `${file} imports "${spec}" escaping kernel/src/ (pure core must not depend on host modules)`,
+                    });
+                }
+            } else if (!isNodeBuiltinSpecifier(cleanSpec)) {
+                violations.push({
+                    kind: "kernel-host-escape",
+                    files: [file],
+                    message: `${file} imports non-builtin external package "${spec}" (pure kernel must stay zero-dependency and use relative imports internally)`,
+                });
+            }
+        }
+    }
+    return violations;
 }
 
 function resolveSpecifier(fromFile, spec, fileSet) {
@@ -163,10 +223,13 @@ export function checkCycles(patchedRoot, baseline = BASELINE_RUNTIME_CYCLES) {
     const fileSet = new Set(files);
     const adj = new Map();
 
+    const boundaryViolations = [];
     for (const file of files) {
         const text = readFileSync(path.join(patchedRoot, file), "utf8");
+        const { runtimeRelative, allSpecs } = extractAllImportSpecs(file, text);
+        boundaryViolations.push(...checkPackageBoundaries(file, allSpecs));
         const deps = [];
-        for (const spec of extractRelativeRuntimeImports(file, text)) {
+        for (const spec of runtimeRelative) {
             const dep = resolveSpecifier(file, spec, fileSet);
             if (dep) deps.push(dep);
         }
@@ -174,7 +237,7 @@ export function checkCycles(patchedRoot, baseline = BASELINE_RUNTIME_CYCLES) {
     }
 
     const sccs = findSccs(files, adj);
-    const violations = [];
+    const violations = [...boundaryViolations];
     const baselineGroups = baseline.map((group, idx) => ({
         idx,
         members: [...group].sort(),

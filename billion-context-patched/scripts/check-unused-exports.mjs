@@ -1,41 +1,95 @@
 #!/usr/bin/env node
-// Unused-export gate (#1440 P6): fails when a non-entry source file exports a
-// symbol nobody references. Two categories, both failures:
+// Unused-export gate (#1440 P6, extended to cover kernel/src internal modules):
+// fails when a non-entry source file exports a symbol nobody references outside
+// its declaring file. Two categories, both failures:
 //   DEAD          — exactly one repo-wide reference: the definition line itself
 //   INTERNAL_ONLY — every reference sits inside the declaring file
-// Reference counting is textual (word-boundary) over all tracked .ts/.mjs/.cjs
-// in src/, tests/, scripts/ and root *.ts — deliberately conservative: a name
-// mentioned in a comment or string counts as used, so false POSITIVES require
-// purely dynamic out-of-corpus dispatch (none exists here); misses are possible
-// for same-named symbols across modules (counting merges them) — safe direction.
-// Entry files are skipped entirely: their exports are external API surface.
-// Zero dependencies — runs as plain `node`, no install step in CI.
+// Reference counting is textual (word-boundary) over all tracked/untracked
+// .ts/.mts/.mjs/.cjs in src/, kernel/src/, tests/, kernel/tests/, benchmarks/,
+// scripts/ and root *.ts — deliberately conservative: a name mentioned in a
+// comment or string counts as used, so false positives are near-zero.
+// Entry files and modules wildcard-reexported (`export * from`) by kernel entry
+// files are external API surface and skipped automatically.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 const root = process.cwd();
 
-// Keep in sync with tsup.config.ts `entry`. Drift is asymmetrically safe:
-// a missing entry here gets over-gated (loud, fixed in seconds); a stale
-// entry here escapes the gate quietly (minor miss).
+// Keep in sync with tsup.config.ts and kernel/tsup.config.ts `entry`.
 const ENTRY_FILES = new Set([
     "src/index.ts",
+    "kernel/src/index.ts",
+    "kernel/src/wire/index.ts",
+    "kernel/src/panel/index.ts",
+    "kernel/src/persist/index.ts",
 ]);
 
-// `--others --exclude-standard` pulls in NEW, not-yet-committed files too:
-// a brand-new module is exactly where INTERNAL_ONLY leaks happen, and a
-// tracked-only scan would pass locally right before CI fails on the same
-// tree (hit on #3273: the fresh src/agent/incremental-client.ts was
-// untracked at the local gate run).
-const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src/", "tests/", "scripts/", "*.ts", "*.mjs", "*.cjs"], {
-    cwd: root,
-    encoding: "utf8",
-}).split("\0").filter(f => f && !f.startsWith("kernel/") && f !== "scripts/check-unused-exports.mjs" && existsSync(path.join(root, f)));
+function expandWildcardReexports(entries) {
+    const surface = new Set(entries);
+    const queue = [...entries];
+    while (queue.length > 0) {
+        const cur = queue.shift();
+        const abs = path.join(root, cur);
+        if (!existsSync(abs)) continue;
+        const sf = ts.createSourceFile(cur, readFileSync(abs, "utf8"), ts.ScriptTarget.Latest);
+        ts.forEachChild(sf, (node) => {
+            if (
+                ts.isExportDeclaration(node) &&
+                !node.exportClause &&
+                node.moduleSpecifier &&
+                ts.isStringLiteralLike(node.moduleSpecifier) &&
+                node.moduleSpecifier.text.startsWith(".")
+            ) {
+                const resolved = path.posix
+                    .normalize(path.posix.join(path.posix.dirname(cur), node.moduleSpecifier.text))
+                    .replace(/\.js$/, ".ts");
+                if (!surface.has(resolved) && existsSync(path.join(root, resolved))) {
+                    surface.add(resolved);
+                    queue.push(resolved);
+                }
+            }
+        });
+    }
+    return surface;
+}
 
-// One token-frequency pass per file (word-boundary counting == identifier
-// token counting here — both split on non-[\w$]).
+const SURFACE_FILES = expandWildcardReexports(ENTRY_FILES);
+
+const files = execFileSync(
+    "git",
+    [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "src/",
+        "kernel/src/",
+        "tests/",
+        "kernel/tests/",
+        "benchmarks/",
+        "scripts/",
+        "*.ts",
+        "*.mjs",
+        "*.cjs",
+    ],
+    { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+)
+    .split("\0")
+    .filter(
+        (f) =>
+            f &&
+            /\.(?:ts|mts|mjs|cjs)$/.test(f) &&
+            !f.endsWith(".d.ts") &&
+            !f.endsWith(".d.mts") &&
+            f !== "scripts/check-unused-exports.mjs" &&
+            existsSync(path.join(root, f)),
+    );
+
 const texts = new Map();
 const freqs = new Map();
 for (const f of files) {
@@ -51,34 +105,37 @@ for (const f of files) {
 const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][\w$]*)/;
 
 // Waivers: exports intentionally kept public although nothing outside their
-// file references them today. This list is the ONLY hole in the gate — every
-// entry must carry its reason here and stay reviewable.
+// file references them directly. Every entry must carry its reason.
 const WAIVERS = new Map([
-    // #2170 lane-guard: ANY hunk in src/server/side-request.ts forces a paired
-    // update of the pinned side-lane suites. These type demotions are
-    // behavior-neutral, so we keep the exports rather than churn suites that
-    // are truth-table-pinned for reasons unrelated to export hygiene.
-    // Remove this waiver when the symbols gain external use or move files.
+    // #2170 lane-guard: behavior-neutral type exports pinned to avoid churning side-lane truth-table suites.
     ["src/server/side-request.ts", new Set(["DemoteGateSignals", "SideLaneSignals", "SideLaneDecision"])],
-    // #R3 memory diagnostics: the two payload interfaces are referenced only
-    // inside src/session.ts (callers use them structurally); the functions
-    // themselves have cross-file refs (admin.ts, tests/) and need none.
+    // #R3 memory diagnostics: structural payload interfaces referenced via getMemoryReport().
     ["src/session.ts", new Set(["ResidentFieldBreakdown", "MemoryReport"])],
-    // #5146 /__bili/upstreams read contract: the two report payload interfaces
-    // are referenced only inside src/upstream-alerts.ts (admin.ts consumes
-    // getUpstreamHealthReport() structurally via JSON.stringify); keep the
-    // exports so the wire shape stays named at its definition site.
+    // #5146 /__bili/upstreams read contract: structural payload interfaces returned by getUpstreamHealthReport().
     ["src/upstream-alerts.ts", new Set(["UpstreamHealthEntry", "UpstreamHealthReport"])],
+    // kernel declaration:true signature types (required by `tsc --emitDeclarationOnly` TS4023):
+    ["kernel/src/boundaries.ts", new Set(["BoundaryKind", "ParsedBoundary", "ResolveBoundariesInput"])],
+    ["kernel/src/decompress.ts", new Set(["RestoredPreviewResult"])],
+    ["kernel/src/instance-reid.ts", new Set(["ReconcileLiveIdsResult"])],
+    ["kernel/src/nudge-text.ts", new Set(["NudgeProtocol"])],
+    ["kernel/src/persist/store.ts", new Set(["LegacyAdoption"])],
+    ["kernel/src/prune.ts", new Set(["PruneOptions"])],
+    ["kernel/src/refs.ts", new Set(["AssignRefsResult", "AssignRefsOptions"])],
+    ["kernel/src/render-refs.ts", new Set(["RenderWithSnapshotResult"])],
+    ["kernel/src/sync.ts", new Set(["SyncResult"])],
+    ["kernel/src/turn-integrity.ts", new Set(["IntegrityWithdrawals"])],
+    ["kernel/src/unit-projection.ts", new Set(["UnitProjectionInput", "UnitProjectionFatal", "BlockIndexSpan"])],
 ]);
 
 const findings = [];
 for (const [file, freq] of freqs) {
-    if (ENTRY_FILES.has(file)) continue;
+    if (!file.startsWith("src/") && !file.startsWith("kernel/src/")) continue;
+    if (SURFACE_FILES.has(file)) continue;
     const names = new Set();
     for (const line of texts.get(file).split("\n")) {
         const m = DECL_RE.exec(line.trimStart());
         if (!m) continue;
-        names.add(m[1]); // same-name merge (interface decls etc.)
+        names.add(m[1]);
     }
     for (const name of names) {
         let total = 0;
@@ -89,14 +146,14 @@ for (const [file, freq] of freqs) {
     }
 }
 
-const waived = findings.filter(f => WAIVERS.get(f.file)?.has(f.name));
-const failures = findings.filter(f => !WAIVERS.get(f.file)?.has(f.name));
+const waived = findings.filter((f) => WAIVERS.get(f.file)?.has(f.name));
+const failures = findings.filter((f) => !WAIVERS.get(f.file)?.has(f.name));
 for (const f of waived) console.log(`~ waived         ${f.file}: ${f.name} (see WAIVERS above)`);
 if (failures.length > 0) {
     console.error(`✗ ${failures.length} unused export(s):\n`);
     for (const f of failures) console.error(`  ${f.kind.padEnd(13)} ${f.file}: ${f.name}`);
     console.error("\nFix: delete the declaration (DEAD) or drop the leading `export` (INTERNAL_ONLY). Or add a reasoned entry to WAIVERS.");
-    console.error("Entry files (tsup.config.ts) are exempt — they are external API surface.");
+    console.error("Entry files and wildcard-reexported kernel surfaces are exempt — they are external API surface.");
     process.exit(1);
 }
 console.log("✓ unused-export gate: clean" + (waived.length ? ` (${waived.length} waived)` : ""));

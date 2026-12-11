@@ -18,7 +18,7 @@
  * `CoreMessage[]` parameter.
  */
 
-import type { CoreMessage } from "acp-kernel";
+import type { CoreMessage } from "../types.js";
 
 /** A message that carries its original protocol block(s) verbatim, so the
  *  reverse conversion can reconstruct losslessly. Every field is optional —
