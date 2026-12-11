@@ -162,7 +162,7 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
             assert.ok(ag.models?.[m], `bili-antigravity.json lists ${m}`);
         }
 
-        // 6. Gemini 4 <2050 delta tail-reprocess skips false providerSideMisses while preserving ledger closure
+        // 6. Gemini 4 <2050 delta with <=2050 tail-block repay skips false providerSideMisses while preserving ledger closure
         const body1 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello".repeat(20) }] }] });
         const body2 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello".repeat(20) }] }, { role: "user", parts: [{ text: "small delta" }] }] });
         const body3 = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello".repeat(20) }] }, { role: "user", parts: [{ text: "small delta" }] }, { role: "user", parts: [{ text: "large delta ".repeat(50) }] }] });
@@ -171,7 +171,7 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
         noteForwardedBody(g4Settle, body1);
         settleUsageReport(g4Settle, { total: 20_000, reportedCached: 18_000, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
         noteForwardedBody(g4Settle, body2);
-        settleUsageReport(g4Settle, { total: 21_200, reportedCached: 1_000, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        settleUsageReport(g4Settle, { total: 21_200, reportedCached: 18_000, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
 
         const ledSettle = getCacheLedger(g4Settle);
         assert.equal(ledSettle.lines[1]?.sdtr, 1, "Gemini 4 <2050 delta miss sets sparse sdtr=1");
@@ -225,8 +225,8 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
 
             noteForwardedBody(sPostSdtr, bSmall);
             const prevSmall = sPostSdtr.stats.lastInputTokens;
-            settleUsageReport(sPostSdtr, { total: 21_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
-            warnCacheCollapse(sPostSdtr, 21_000, 0, prevSmall);
+            settleUsageReport(sPostSdtr, { total: 21_000, reportedCached: 18_000, output: 10, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+            warnCacheCollapse(sPostSdtr, 21_000, 18_000, prevSmall);
             assert.equal(getCacheLedger(sPostSdtr).lines[1]?.sdtr, 1);
 
             for (let i = 0; i < 5; i++) {
