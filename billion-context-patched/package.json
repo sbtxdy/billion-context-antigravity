@@ -13,10 +13,10 @@
     "bili-proxy": "./dist/index.js"
   },
   "scripts": {
-    "build": "npm --prefix kernel run build && tsup && node scripts/write-build-info.mjs && node scripts/check-dist-import-annotations.mjs && node scripts/check-dist-external.mjs",
+    "build": "node scripts/ci-pretest-cache.mjs && tsup && node scripts/write-build-info.mjs && node scripts/check-dist-import-annotations.mjs && node scripts/check-dist-external.mjs",
     "prepare": "node scripts/check-dist-ready.mjs",
     "registry:snapshot": "node scripts/update-registry-snapshot.mjs",
-    "pretypecheck": "npm --prefix kernel run build",
+    "pretypecheck": "node scripts/ci-pretest-cache.mjs",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "check:unused-exports": "node scripts/check-unused-exports.mjs",
     "check:test-import-graph": "node scripts/check-test-import-graph.mjs",

@@ -62,7 +62,8 @@ const { checkDistFreshness } = (await import(e2eSpec)) as {
 };
 
 const fastSpec = "../scripts/check-fast.mjs";
-const { parseNodeTestSummary, REDLINE_TEST_SUITES } = (await import(fastSpec)) as {
+const { formatFailureDigest, parseNodeTestSummary, REDLINE_TEST_SUITES } = (await import(fastSpec)) as {
+    formatFailureDigest: (output: string, verbose?: boolean, maxLines?: number) => string;
     parseNodeTestSummary: (output: string) => { tests: number; pass: number; fail: number; skipped: number } | null;
     REDLINE_TEST_SUITES: string[];
 };
@@ -341,4 +342,16 @@ test("check-fast wires redline suites and parses TAP/spec node:test summaries (a
         { tests: 4, pass: 3, fail: 1, skipped: 0 },
     );
     assert.equal(parseNodeTestSummary("no test summary here"), null);
+
+    const noisyLog = [
+        ...Array.from({ length: 15 }, (_, i) => `info line ${i}`),
+        "src/foo.ts(10,3): error TS2353: unknown field",
+        ...Array.from({ length: 20 }, (_, i) => `after line ${i}`),
+    ].join("\n");
+    const compact = formatFailureDigest(noisyLog, false, 8);
+    assert.ok(compact.includes("error TS2353: unknown field"), "compact digest must keep first error anchor");
+    assert.ok(compact.includes("re-run with --verbose"), "compact digest must point to verbose flag");
+    assert.ok(compact.split("\n").length <= 12);
+    const full = formatFailureDigest(noisyLog, true, 8);
+    assert.ok(full.includes("info line 0") && full.includes("after line 19"), "verbose digest must keep full output");
 });
