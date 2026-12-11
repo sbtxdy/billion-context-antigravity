@@ -15,6 +15,8 @@ export const REDLINE_TEST_SUITES = [
     "tests/admin-origin.test.ts",
     "tests/compress-audit-and-redact.test.ts",
     "tests/web-storage-diagnostics-redaction.test.ts",
+    "tests/issue6963-v1internal-continuation.test.ts",
+    "tests/v1-continuation-replay-ttl.test.ts",
 ];
 
 const STATIC_GATES = [

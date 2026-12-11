@@ -148,10 +148,12 @@ cd ..
 
 ## 验证与测试
 
+通过本机代理的 `GET /__bili/memory` 查看 Antigravity 续传缓存。`replay` 中的 `replayCount` 和 `replayBodyBytes` 表示当前驻留条目数和请求正文的 UTF-8 字节数，后者不是额外的堆内存，不要重复加到 `residentBytes`。`replayHits`、`replayMisses` 和 `replayExpired` 分别统计本进程的续传命中、未命中和过期回收次数。每个会话也单独列出 `replayBodyBytes`，不返回正文或续传令牌。
+
 在 `billion-context-patched/` 目录下可执行类型检查与测试：
 
 ```powershell
-# 一键快速总门禁（typecheck + 全量静态门禁 + kernel 单测 + 红线契约 + 代理侧 PBT + Metrics v2 离线断言）
+# 一键快速总门禁（typecheck + 全量静态门禁 + kernel 单测 + 红线与续传契约 + 代理侧 PBT + Metrics v2 离线断言）
 npm run check:fast
 
 # 沙箱化实机代理端到端冒烟（独立临时目录与随机端口，不碰实机 8787 与真实库）

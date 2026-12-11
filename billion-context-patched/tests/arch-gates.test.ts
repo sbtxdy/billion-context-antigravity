@@ -352,6 +352,8 @@ test("check-fast wires redline suites and parses TAP/spec node:test summaries (a
     assert.ok(REDLINE_TEST_SUITES.includes("tests/arch-gates.test.ts"));
     assert.ok(REDLINE_TEST_SUITES.includes("tests/launcher-and-config-contract.test.ts"));
     assert.ok(REDLINE_TEST_SUITES.includes("tests/admin-origin.test.ts"));
+    assert.ok(REDLINE_TEST_SUITES.includes("tests/issue6963-v1internal-continuation.test.ts"));
+    assert.ok(REDLINE_TEST_SUITES.includes("tests/v1-continuation-replay-ttl.test.ts"));
 
     assert.deepEqual(
         parseNodeTestSummary("TAP version 13\n# tests 12\n# pass 12\n# fail 0\n# skipped 1\n"),
