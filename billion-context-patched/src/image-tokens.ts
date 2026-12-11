@@ -1,4 +1,5 @@
 import { defaultCountTokens } from "acp-kernel";
+import { imageTokenCapEnv } from "./knobs.js";
 
 // #488: images are invisible to the kernel's token model (wire codecs move them
 // out of CoreMessage.text into sidecars), yet they ARE forwarded verbatim — so
@@ -57,8 +58,8 @@ export function resolveImageBilling(mode: ImageBillingMode | undefined, _upstrea
  *  cap. The env tier stays here so unit callers that pass no config cap keep the
  *  historical env-only behavior exactly. */
 function effectiveCap(configuredCap?: number): number {
-    const v = Number(process.env.BILI_IMAGE_TOKEN_CAP ?? "");
-    if (Number.isInteger(v) && v > 0) return v;
+    const v = imageTokenCapEnv();
+    if (v !== undefined) return v;
     return typeof configuredCap === "number" && Number.isInteger(configuredCap) && configuredCap > 0 ? configuredCap : 0;
 }
 

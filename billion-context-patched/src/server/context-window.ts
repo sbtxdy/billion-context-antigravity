@@ -1,5 +1,6 @@
 import { tierGatedStandardWindow } from "../config.js";
 import { log as loggerLog } from "../logger.js";
+import { launcherModelMaxOutputsRaw, launcherModelWindowsRaw } from "../knobs.js";
 
 // #300: bili→bili chain marker. When a bili instance forwards a request it has
 // processed upstream, it stamps this header with its own instance id. A bili
@@ -32,7 +33,7 @@ export function parseLauncherModelWindows(raw: string | undefined): Record<strin
     }
 }
 
-export const LAUNCHER_MODEL_WINDOWS: Readonly<Record<string, number>> = parseLauncherModelWindows(process.env.BILI_LAUNCHER_MODEL_WINDOWS);
+export const LAUNCHER_MODEL_WINDOWS: Readonly<Record<string, number>> = parseLauncherModelWindows(launcherModelWindowsRaw());
 
 // Same channel for configured max output (#971): BILI_LAUNCHER_MODEL_MAX_OUTPUTS
 // (JSON model-id → maxOutput) read from the client's own config at launch
@@ -53,7 +54,7 @@ function parseLauncherModelMaxOutputs(raw: string | undefined): Record<string, n
     }
 }
 
-export const LAUNCHER_MODEL_MAX_OUTPUTS: Readonly<Record<string, number>> = parseLauncherModelMaxOutputs(process.env.BILI_LAUNCHER_MODEL_MAX_OUTPUTS);
+export const LAUNCHER_MODEL_MAX_OUTPUTS: Readonly<Record<string, number>> = parseLauncherModelMaxOutputs(launcherModelMaxOutputsRaw());
 
 export function launcherMaxOutput(model: string): number | undefined {
     return LAUNCHER_MODEL_MAX_OUTPUTS[model];

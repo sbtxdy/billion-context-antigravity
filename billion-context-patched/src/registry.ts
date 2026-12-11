@@ -6,6 +6,7 @@ import { cacheDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { fetchWithTimeout } from "./fetch-util.js";
+import { registryProxyEnv } from "./knobs.js";
 import bundledSnapshot from "./registry-snapshot.json" with { type: "json" };
 
 // catalog.json (not models.json): models.json carries no pricing fields at
@@ -223,7 +224,7 @@ export function _setRegistryFetchForTest(fn: RegistryFetch | undefined): void {
 }
 
 async function fetchFresh(): Promise<LoadedRegistry | null> {
-    const dispatcher = proxyDispatcher(process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY, 15_000);
+    const dispatcher = proxyDispatcher(registryProxyEnv(), 15_000);
     const attempts: Array<{ opts: Parameters<typeof fetchWithTimeout>[1]; label: string }> = dispatcher
         ? [{ opts: { dispatcher }, label: "via proxy" }, { opts: {}, label: "direct" }]
         : [{ opts: {}, label: "direct" }];

@@ -14,7 +14,7 @@ import { upstreamTimeoutMs } from "./fetch-util.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
 import { maskHostPortForLog, setMaskHostsEnabled, maskUrlsInText } from "./log-mask.js";
 import { listSessions, peekSession, initSessions, flushAllSessions, closeSessionStorage, totalInFlight } from "./session.js";
-import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
+import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, type FailFastReason } from "./listen-policy.js";
 import { VERSION } from "./version.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
@@ -22,7 +22,7 @@ import { log as loggerLog, logSyncOnExit, configureLogger, closeLogger, isStream
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
-import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type SameLanePeer } from "./instance.js";
+import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type SameLanePeer } from "./instance.js";
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
@@ -46,6 +46,8 @@ import {
     keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
     logRetentionPolicy as knobLogRetentionPolicy,
     postResponseLingerMs as knobPostResponseLingerMs,
+    launchTokenEnv, launcherLaneEnv, parentWatchPidEnv, retiredStreamStallEnv,
+    spawnFingerprintEnv, startupEnvKnobSummary, strictPortEnv, upgradeReplacementEnv,
 } from "./knobs.js";
 import { LAUNCHER_MODEL_WINDOWS, LAUNCHER_MODEL_MAX_OUTPUTS } from "./server/context-window.js";
 
@@ -126,7 +128,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // the "App frozen" symptom class. A terminal (isTTY) drains by design and
     // keeps the tee; everything else gets the durable bili.log only (a dead
     // file leg still restores the stderr fallback, warnReopenFailed).
-    if (shouldMuteStderrLegAfterFileLive(Boolean(process.env.BILI_LAUNCH_TOKEN?.trim()), process.stderr.isTTY)) {
+    if (shouldMuteStderrLegAfterFileLive(Boolean(launchTokenEnv()), process.stderr.isTTY)) {
         onFileLegLive(() => muteStderrLeg());
     }
     // #4313 toggle (PR #5236): resolved ONCE per instance — stamping/rendering
@@ -160,7 +162,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // the first spawner does. Per-server like instanceId above; armed here
     // (before listen) so a racing first registration can never observe an
     // unarmed watchdog.
-    const parentWatchPid = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
+    const parentWatchPid = parentWatchPidEnv();
     const initialWatcherPid = Number.isInteger(parentWatchPid) && parentWatchPid > 0 && parentWatchPid !== process.pid ? parentWatchPid : null;
     const proxyWatchers = new Set<number>();
     if (initialWatcherPid !== null) proxyWatchers.add(initialWatcherPid);
@@ -273,7 +275,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // file leg for the watchdog and the twin exits BEFORE the engine exists, so
     // the retention policy must already be resolved here (idempotent).
     configureLogRetention(knobLogRetentionPolicy());
-    const launchToken = process.env.BILI_LAUNCH_TOKEN?.trim();
+    const launchToken = launchTokenEnv();
     // #1225: lane identity + code fingerprint recorded into the instance file
     // so later launches can decide reuse by WHO started us and WHICH code we
     // run — not just config shape (same-version stale dist kept serving after
@@ -281,8 +283,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // itself comes from our spawner when we have one (#4125): re-hashing under
     // our own feet diverges from every attach/rotate gate the spawner already
     // ran on the script it exec'd.
-    const launcherLane = process.env.BILI_LAUNCHER_LANE?.trim() || undefined;
-    const ownFingerprint = resolveOwnFingerprint(process.env[SPAWN_FINGERPRINT_ENV], process.argv[1]);
+    const launcherLane = launcherLaneEnv();
+    const ownFingerprint = resolveOwnFingerprint(spawnFingerprintEnv(), process.argv[1]);
     // #3801: our config shape EXACTLY as the registration below will record
     // it — the byte-stable pair for judging whether a contended-port holder
     // is a true duplicate or a config-drifted predecessor.
@@ -508,7 +510,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // export turned every thinking-phase silence into a false truncation).
     // The value is now ignored; name it once at startup so stale shell exports
     // announce themselves instead of silently dying.
-    const retiredStallEnv = process.env.BILI_STREAM_STALL_MS;
+    const retiredStallEnv = retiredStreamStallEnv();
     if (retiredStallEnv !== undefined && retiredStallEnv.trim() !== "") {
         log("warn", `[config] BILI_STREAM_STALL_MS=${retiredStallEnv} is no longer read (#1714) — ignored; upstream silence is bounded by the ${Math.round(upstreamTimeoutMs() / 60000)}-minute idle budget (BILI_UPSTREAM_TIMEOUT_MS)`);
     }
@@ -834,12 +836,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // #964: BILI_STRICT_PORT (claude SessionStart hook) opts OUT of the retry
     // — the native posture dials a static baked-in URL, so a port-hop
     // "success" would strand every model request on the dead original port.
-    const strictPort = process.env.BILI_STRICT_PORT === "1";
+    const strictPort = strictPortEnv();
     // #3044: a self-restart replacement must own exactly the port its
     // predecessor freed — it fails fast instead of inheriting the +1 ladder
     // (hopping strands it serving no client while the old instance keeps the
     // real port: the orphan leak #3044 reports).
-    const upgradeReplacement = process.env[UPGRADE_REPLACEMENT_ENV] === "1";
+    const upgradeReplacement = upgradeReplacementEnv();
     const MAX_LISTEN_ATTEMPTS = 17;
     let listenAttempts = 0;
     let lastTriedPort = opts.port;
@@ -1077,12 +1079,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (launcherLane && actualPort > opts.port) {
             log("warn", `[zone] lane "${launcherLane}" drifted ${opts.port} → ${actualPort} — the preferred port is still occupied by something else; anything pinned to ${opts.port} must re-resolve`);
         }
-        const envKnobs: string[] = [];
-        if (process.env.ACP_PASSTHROUGH !== undefined) envKnobs.push(`ACP_PASSTHROUGH=${process.env.ACP_PASSTHROUGH}`);
-        if (process.env.ACP_MODEL_CONTEXT_LIMIT !== undefined) envKnobs.push(`ACP_MODEL_CONTEXT_LIMIT=${process.env.ACP_MODEL_CONTEXT_LIMIT}`);
-        if (process.env.ACP_COMPRESS_TOOL !== undefined) envKnobs.push(`ACP_COMPRESS_TOOL=${process.env.ACP_COMPRESS_TOOL}`);
-        if (process.env.ACP_COMPRESS_NUDGE !== undefined) envKnobs.push(`ACP_COMPRESS_NUDGE=${process.env.ACP_COMPRESS_NUDGE}`);
-        if (process.env.BILI_PERSIST !== undefined) envKnobs.push(`BILI_PERSIST=${process.env.BILI_PERSIST}`);
+        const envKnobs = startupEnvKnobSummary();
         if (envKnobs.length > 0) {
             log("info", `[config] env overrides active (win over the config file): ${envKnobs.join(", ")}`);
         }

@@ -363,7 +363,7 @@ export function resolveProxy(
  *  Capping our reuse window BELOW the common recycle cadence trades a few
  *  reconnects for that failure mode. Default 55s; env-tunable; 0 = uncapped
  *  (undici defaults). Read per call so tests tune it live. */
-export const PROXY_KEEPALIVE_MAX_MS = 55_000;
+export { PROXY_KEEPALIVE_MAX_MS } from "./knobs/network.js";
 
 export function proxyKeepAliveMaxMs(): number {
     return knobProxyKeepAliveMaxMs();

@@ -28,6 +28,7 @@ import {
     type ResolvedImageBilling,
 } from "./image-tokens.js";
 import { createSseFramer, finalizeSseLineEndings } from "./sse-util.js";
+import { imageTokenCapEnv } from "./knobs.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -270,10 +271,8 @@ const HANDLED_PART_KEYS = new Set([
 ]);
 
 function v1RemoteImageCost(configuredCap?: number): number {
-    const envCap = Number(process.env.BILI_IMAGE_TOKEN_CAP ?? "");
-    const cap = Number.isInteger(envCap) && envCap > 0
-        ? envCap
-        : (typeof configuredCap === "number" && Number.isInteger(configuredCap) && configuredCap > 0 ? configuredCap : 0);
+    const cap = imageTokenCapEnv()
+        ?? (typeof configuredCap === "number" && Number.isInteger(configuredCap) && configuredCap > 0 ? configuredCap : 0);
     return cap > 0 ? Math.min(REMOTE_IMAGE_TOKENS, cap) : REMOTE_IMAGE_TOKENS;
 }
 

@@ -4,6 +4,7 @@ import { countImagesInParsedBody, countImagesInRawBody, imageTokensInParsedBody,
 import { peekRegistryOutputLimit } from "../registry.js";
 import type { Session } from "../session.js";
 import { launcherMaxOutput } from "./context-window.js";
+import { imageBillingEnv } from "../knobs.js";
 
 // #767/#1843: per-request image billing mode — env BILI_IMAGE_BILLING (live)
 // wins over the per-provider route entry, which wins over the global config
@@ -11,8 +12,7 @@ import { launcherMaxOutput } from "./context-window.js";
 // payload-size decision below consults this so one over-estimate cannot block
 // all of them at once.
 export function imageBillingFor(opts: ProxyOptions, upstreamUrl: string | undefined): ResolvedImageBilling {
-    const env = process.env.BILI_IMAGE_BILLING;
-    const configured = env === "pixels" || env === "bytes" ? env : findRoute(opts.routes, upstreamUrl)?.imageBilling ?? opts.imageBilling ?? "auto";
+    const configured = imageBillingEnv() ?? findRoute(opts.routes, upstreamUrl)?.imageBilling ?? opts.imageBilling ?? "auto";
     return resolveImageBilling(configured, upstreamUrl);
 }
 

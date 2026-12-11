@@ -14,16 +14,6 @@ import { fileURLToPath } from "node:url";
 
 export const BASELINE_RUNTIME_CYCLES = [
     [
-        "src/billing.ts",
-        "src/config.ts",
-        "src/fetch-util.ts",
-        "src/knobs.ts",
-        "src/registry.ts",
-        "src/request-body-budget.ts",
-        "src/upstream-ca.ts",
-        "src/upstream-proxy.ts",
-    ],
-    [
         "src/cache-ledger.ts",
         "src/conflict-watch.ts",
         "src/fold-reconcile.ts",
