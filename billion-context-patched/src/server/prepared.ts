@@ -42,9 +42,9 @@ export type Prepared = {
     /** Read-only token probe (`:countTokens`): skip mainSend accounting and shrink arms. */
     countTokensProbe?: boolean;
     /** True when the session is driven by a cooperative agent-side plugin
-     *  (x-bili-plugin header, see src/plugin.ts): tools are native, the
-     *  response must pass through verbatim, and usage is sniffed instead of
-     *  captured by the compress loop. */
+     *  (x-bili-plugin header, upstream src/plugin.ts — retired in Antigravity
+     *  single-line mode): tools are native, the response passes through
+     *  verbatim, and usage is sniffed instead of captured by the compress loop. */
     pluginMode?: boolean;
     /** #4344: this request declared the compress tool ONLY in the MCP dialect
      *  (mcp__bili__compress, no bare `compress`) — the prepared standing
@@ -170,10 +170,9 @@ export type Prepared = {
      *  forward() re-runs processTurn with the same strategy so the re-request
      *  renders tags exactly like the request that produced it. */
     renderTags?: "text-only" | "none";
-    /** [#1592] The exact reasoning-drop closure this wire's steady path applied
-     *  (prepareAnthropic/prepareOpenai/prepareResponses capture theirs; google
-     *  serializes thinking itself and leaves it unset). refreshFolded must
-     *  apply the SAME drop the steady path used, or the folded re-request and
+    /** [#1592] Optional reasoning-drop closure applied on a wire's steady path
+     *  (Google v1internal serializes thinking itself and leaves this unset).
+     *  When present, refreshFolded must apply the SAME drop the steady path used, or the folded re-request and
      *  the next client turn render one history with two shapes (mid-history
      *  byte-prefix break on every fold). */
     dropReasoning?: (msgs: BiliMessage[]) => BiliMessage[];

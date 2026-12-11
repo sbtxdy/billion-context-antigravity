@@ -92,11 +92,8 @@ export function closeQuietly(host: PersistHost): void {
     host.shadow?.close();
 }
 
-/** #3931 step 3: async twin of closeQuietly for network backends —
- *  awaits the mysql sidecar open (no-op for sqlite/legacy), cancels
- *  pending saves, then drains the ingest queue and closes the pool.
- *  Tests and short-lived processes on mysql MUST use this or the pool
- *  keeps the event loop alive forever. */
+/** Async compatibility wrapper around closeQuietly (Antigravity single-line mode
+ *  uses synchronous native node:sqlite). */
 export async function closeQuietlyAsync(host: PersistHost): Promise<void> {
     closeQuietly(host);
 }

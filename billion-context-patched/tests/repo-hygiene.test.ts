@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
     checkArchitectureBoundaries,
+    checkDocNpmScripts,
     checkDocPathRefs,
     checkForbiddenTrackedArtifacts,
     checkRepoHygiene,
@@ -36,6 +37,7 @@ test("real repository passes checkRepoHygiene cleanly", () => {
     assert.equal(res.violations.length, 0);
     assert.ok(res.checkedFiles > 100);
     assert.ok(res.checkedRefs > 30);
+    assert.ok(res.checkedScripts >= 10);
 });
 
 test("checkTextEncodings detects UTF-8 BOM and CRLF while skipping fixtures", () => {
@@ -226,6 +228,78 @@ test("checkRepoHygiene allows root .ignore and NUL-splits non-ASCII git paths wi
         writeFileSync(path.join(tmp, ".gitignore"), "体检报告/\n", "utf8");
         const after = checkRepoHygiene(tmp);
         assert.equal(after.ok, true, `expected clean pass after ignoring report dir: ${JSON.stringify(after.violations)}`);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("checkArchitectureBoundaries blocks singular plan/archive dirs and shadow HANDOFF/CLAUDE/CURSOR/nested AGENTS files", () => {
+    const tmp = makeTempRepo();
+    try {
+        mkdirSync(path.join(tmp, "billion-context-patched/plan"), { recursive: true });
+        mkdirSync(path.join(tmp, "billion-context-patched/archive"), { recursive: true });
+        mkdirSync(path.join(tmp, "billion-context-patched/src"), { recursive: true });
+        writeFileSync(path.join(tmp, "AGENTS.md"), "# root entry\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/plan/draft.md"), "# draft\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/archive/old.md"), "# old\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/HANDOFF.md"), "# handoff\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/CLAUDE.md"), "# claude\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/CURSOR.md"), "# cursor\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/AGENTS.md"), "# nested\n", "utf8");
+        writeFileSync(path.join(tmp, "billion-context-patched/src/ok.ts"), "export const ok = 1;\n", "utf8");
+
+        const res = checkArchitectureBoundaries(tmp);
+        const files = res.violations.map((v) => v.file);
+        assert.ok(files.includes("billion-context-patched/plan/draft.md"));
+        assert.ok(files.includes("billion-context-patched/archive/old.md"));
+        assert.ok(files.includes("billion-context-patched/HANDOFF.md"));
+        assert.ok(files.includes("billion-context-patched/CLAUDE.md"));
+        assert.ok(files.includes("billion-context-patched/CURSOR.md"));
+        assert.ok(files.includes("billion-context-patched/AGENTS.md"));
+        assert.ok(!files.includes("AGENTS.md"), "root AGENTS.md must stay allowed");
+        assert.ok(!files.includes("billion-context-patched/src/ok.ts"));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("checkDocNpmScripts validates npm run commands against package.json while ignoring Non-Goals and placeholders", () => {
+    const tmp = makeTempRepo();
+    try {
+        mkdirSync(path.join(tmp, "billion-context-patched/kernel"), { recursive: true });
+        writeFileSync(
+            path.join(tmp, "billion-context-patched/package.json"),
+            JSON.stringify({ scripts: { "check:fast": "node x.mjs", build: "tsup" } }),
+            "utf8",
+        );
+        writeFileSync(
+            path.join(tmp, "billion-context-patched/kernel/package.json"),
+            JSON.stringify({ scripts: { build: "tsup" } }),
+            "utf8",
+        );
+        writeFileSync(
+            path.join(tmp, "AGENTS.md"),
+            [
+                "# Entry",
+                "- Good: `npm run check:fast`, `npm --prefix kernel run build`, `npm run <placeholder>`.",
+                "- Bad default: `npm run ghost:gate`",
+                "- Bad prefix script: `npm --prefix kernel run ghost-kernel`",
+                "- Bad prefix dir: `npm --prefix missing-pkg run build`",
+                "## Non-Goals",
+                "- Retired: `npm run old-retired-script`",
+            ].join("\n") + "\n",
+            "utf8",
+        );
+
+        const res = checkDocNpmScripts(tmp);
+        assert.equal(res.checkedDocs, 1);
+        assert.equal(res.checkedScripts, 5);
+        assert.equal(res.violations.length, 3);
+        const refs = res.violations.map((v) => v.ref);
+        assert.ok(refs.includes("npm run ghost:gate"));
+        assert.ok(refs.includes("npm --prefix kernel run ghost-kernel"));
+        assert.ok(refs.includes("npm --prefix missing-pkg run build"));
+        assert.ok(!refs.includes("npm run old-retired-script"));
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }

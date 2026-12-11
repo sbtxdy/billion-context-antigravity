@@ -10,7 +10,7 @@
 //     dist (this script started life as the zod-only guard);
 //   #3516 — jimp itself moved to external + lazy dynamic load (allowlisted);
 //   #4008 — mysql2 (declared dep, auto-externalized by tsup) arrived with a
-//     TOP-LEVEL static import in src/storage/mysql.ts; openBackend's
+//     TOP-LEVEL static import in retired upstream src/storage/mysql.ts; openBackend's
 //     internal-module dynamic import got hoisted by the single-file bundle
 //     and the driver import rode along to the top of dist/index.js and
 //     dist/agent/pi-native.js — every thin install crashed at startup with

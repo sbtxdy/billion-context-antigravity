@@ -35,8 +35,8 @@ export function rewriteArchiveLog(file: string, text: string): void {
 }
 
 /** Verify a SQLite backup file via a dedicated read-only query_only handle
- *  running `PRAGMA quick_check(1)`. Compatible with node:sqlite, bun:sqlite,
- *  and better-sqlite3 via openSqliteDatabase. Never creates a missing file. */
+ *  running `PRAGMA quick_check(1)` on native node:sqlite via openSqliteDatabase.
+ *  Never creates a missing file. */
 export function verifySqliteBackupQuickCheck(filePath: string): { ok: boolean; detail: string } {
     if (!existsSync(filePath)) return { ok: false, detail: "backup file does not exist" };
     let size = 0;

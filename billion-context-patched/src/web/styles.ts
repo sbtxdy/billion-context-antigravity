@@ -498,7 +498,7 @@ tr[title] { cursor: pointer; }
 
 /* Handoff document rendering — eWork-style role cards, Markdown bodies, and
    hand-highlighted tool input/output. renderHandoffMd (client) emits the
-   hc-*/hdoc-* classes; the server handoffHtml fallback + blog articles share
+   hc-*/hdoc-* classes; the server handoffHtml fallback shares
    the token colors below (scoped to their own containers). */
 .hdoc-meta { background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 14px; margin: 4px 0 14px; }
 .hdoc-title { font-weight: 700; font-size: 14.5px; margin-bottom: 6px; }

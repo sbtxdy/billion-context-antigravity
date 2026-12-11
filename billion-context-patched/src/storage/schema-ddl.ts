@@ -369,7 +369,7 @@ CREATE INDEX IF NOT EXISTS idx_blocks_summary_hash ON blocks(summary_hash);
 CREATE INDEX IF NOT EXISTS idx_ccr_entries_content_hash ON ccr_entries(content_hash);
 -- #6785 step 6: orig_hash is the SECOND FK child column of content(hash) —
 -- #5539's discipline applies to it too, or every parent delete full-scans
--- ccr_entries (MySQL twin: idx_ccr_entries_orig_hash).
+-- ccr_entries.
 CREATE INDEX IF NOT EXISTS idx_ccr_entries_orig_hash ON ccr_entries(orig_hash);
 CREATE INDEX IF NOT EXISTS idx_message_media_media_hash ON message_media(media_hash);
 CREATE INDEX IF NOT EXISTS idx_checkpoints_state_hash ON checkpoints(state_hash);
@@ -403,15 +403,15 @@ const STORAGE_DDL_V1 = STORAGE_DDL_V1_CORE + "\n" + STORAGE_DDL_V1_LEGACY;
  *  (composite-probe evidence). issued_at precedes armed_at until one full
  *  echo round validates the mapping (the "one round of arming" the proposal
  *  charges for a fresh identity). envelope_json/envelope_checksum carry the
- *  per-element msgid ENVELOPE ({id, pos} canon, #6181 §4.0) — the committed
- *  element-level world M2 delta inbound (src/snapshot/identity.ts matchWorld)
- *  reads/writes; the R3 breaker latch (r3_latched_at, #6181 M3) persists so a
+ *  per-element msgid ENVELOPE ({id, pos} canon, #6181 §4.0) — originally
+ *  consumed by upstream src/snapshot/identity.ts matchWorld (retired here);
+ *  the R3 breaker latch (r3_latched_at, #6181 M3) persists so a
  *  proxy restart does not re-arm a misbehaving host's envelope.
  *
  *  #7064 msgid-storage slimming (owner ruling 2026-11-17): the per-element
  *  world is a BOOKKEEPING CURSOR, not a full canon — tail_json/head_json
  *  hold the last/first id windows of the previous turn's host array
- *  (WORLD_TAIL_K/WORLD_HEAD_K, src/snapshot/identity.ts), count its length,
+ *  (WORLD_TAIL_K/WORLD_HEAD_K in upstream src/snapshot/identity.ts), count its length,
  *  max_pos the append-only pos frontier. The full {id,pos} envelope
  *  (envelope_json/envelope_checksum) is GONE: D1 (an id verdict never
  *  diverges) and D2 (conversation-bound sessions skip the verdict) made the

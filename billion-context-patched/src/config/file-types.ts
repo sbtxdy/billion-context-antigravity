@@ -378,24 +378,16 @@ export type FileConfig = {
          *  ruling 7439) — replaced wholesale by the egress op-log plane,
          *  switched by `rollout.features.egressPlane`. A leftover `snapBase`
          *  key in your config is dead and ignored. */
-        /** SQLite engine self-download (#2833): when unified storage is
-         *  requested but neither builtin node:sqlite nor a host-installed
-         *  better-sqlite3 exists, bili downloads a pinned N-API prebuilt at
-         *  startup instead of degrading to legacy-only. Default true; env
-         *  BILI_SQLITE_AUTO_DOWNLOAD wins. A cached copy is still used when
-         *  this is false — the switch gates the network fetch only. */
+        /** Legacy upstream config field retained only for JSON schema
+         *  compatibility; Antigravity single-line mode always uses Node >= 22.13
+         *  native `node:sqlite` (no external SQLite driver download). */
         sqliteAutoDownload?: boolean;
-        /** Storage backend selection (#3931, step 1 of the #3388 pluggable
-         *  plan): "sqlite" (default, only real implementation today) or
-         *  "mysql" (registered stub — step 2). env BILI_STORAGE_BACKEND
-         *  wins; a non-sqlite selection logs one notice and stays on
-         *  sqlite until the backend ships. */
+        /** Legacy upstream backend selector retained only for config schema
+         *  compatibility; Antigravity single-line mode uses native `node:sqlite`
+         *  only. */
         backend?: string;
-        /** MySQL DSN for storage.backend="mysql" (#3388 step 2, #3931):
-         *  mysql://user:pass@host:3306/db — consumed by the StorageBackend
-         *  contract paths (export/replica/checkpoint). env BILI_MYSQL_DSN
-         *  wins. The proxy hot path stays on sqlite until the step-3 async
-         *  swap; the boot notice names that boundary. */
+        /** Legacy upstream MySQL DSN slot retained only for config schema
+         *  compatibility (MySQL backend is retired in Antigravity single-line mode). */
         mysql?: { dsn?: string };
         /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope AND
          *  the per-session CCR content-store sidecar while storage.unified is

@@ -1,6 +1,6 @@
 /**
  * Dependency-free Markdown → HTML + code-highlight core, shared by the
- * server (web/markdown.ts → handoff fallback / blog articles) and the
+ * server (web/markdown.ts → handoff fallback) and the
  * browser IIFE (web/client.ts inlines it via `.toString()`, same
  * single-implementation discipline as the JSONC helpers there).
  *

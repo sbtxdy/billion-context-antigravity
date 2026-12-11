@@ -23,19 +23,19 @@
 - **无签名 Sibling FunctionCall 处理（#7913 / PR #7915）**：修复 Gemini 3+/4+ 会话中同级函数调用的 `thoughtSignature` 兼容问题。
 
 ### 3. 自研长会话与 Prompt Cache 增强
-- **CCR 报错豁免、结构化预览、切片拉取与 CJK 检索（`kernel/src/ccr-preview.ts`、`kernel/src/ccr.ts`、`kernel/src/search/algorithms/bm25-cjk.ts`、`src/decompress-shared.ts`）**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取（避免整文件回注撑爆上下文），`search_context` 则内置 BM25-CJK 中英文词法回退并可同时检索折叠块与 CCR 内容库。
-- **Ingest Clean 与敏感凭证脱敏（`src/ingest-clean.ts`、`src/secret-redact.ts`）**：实时入站确定性清洗（折叠 ANSI、重复行与冗余空行），并在开启 `redactSecrets` 时对 live-zone 工具输出（含短 `.env` 与 `read_file` 结果）执行线性时间、幂等脱敏，配合前缀缓存安全冻结（replay freeze）避免破坏上游 Prompt Cache。
-- **Batch Prune 空闲冷缓存、去重与无损 Emergency Snip（`src/batch-prune.ts`）**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`，含覆盖写读去重与安全护栏）、重复只读命令去重（`dedupCommands`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并支持冷缓存空窗（`idleColdMinutes` / `idleColdUseCalibratedTtl`）免费归档与高水位无损 Emergency Snip（Antigravity 默认设置 `idleColdMinutes: 0` 并启用基于跨会话实测 TTL 校准的 `idleColdUseCalibratedTtl: true`、`idleColdTtlMultiplier: 1.15`，Gemini 4 512k 默认 `88% → 74%` 抢在 `90%` 紧急阈值前、Claude 840k 默认 `84% → 70%` 抢在 `88%` 紧急阈值前将旧大工具输出归档进 CCR 内容库，支持 Google Round 2+ 重放）。
-- **折叠后防重读护栏与运行观测（`src/cross-fold-reread.ts`、`src/safety-monitor.ts`）**：折叠完成后提供防重读引导与缓存安全重读检测器（`reread-guard`），降低模型反复重读已压缩文件击穿前缀缓存的概率；内置 5 小时 `agent_monitoring` 安全监测与经验 TTL 校准，直观反馈缓存热度。
-- **轻量级零 LLM 压缩审计与相对日期锚定（`src/compress-audit.ts`、`src/stream.ts`）**：在 `compress` 提交前执行零 LLM 4 维质量审计（路径锚点、报错信号、幻觉 `mNNNNN` ref、退化占位检测），默认 `warn` 模式在回执附带非阻塞诊断（可切 `strict` 拦截严重缺陷）；同步对摘要中的敏感凭证脱敏，并按消息覆盖时间戳将中英文相对日期（如 `昨天`、`上周`、`yesterday`）幂等锚定为显式 ISO 日期。
+- **CCR 报错豁免、结构化预览、切片拉取与 CJK 检索**：开启 `exemptErrors` 后自动豁免构建/测试报错与非零退出日志，保留排错现场；开启 `previewMode: "structured"` 为大输出生成确定性 5 级结构化预览（`json` / `diff` / `code` / `log` / `prose`）；`acp_retrieve` 支持 `lineStart` / `lineEnd` / `pattern` / `maxLines` 切片拉取（避免整文件回注撑爆上下文），`search_context` 内置 BM25-CJK 中英文词法回退并可同时检索折叠块与 CCR 内容库。
+- **Ingest Clean 与敏感凭证脱敏**：实时入站确定性清洗（折叠 ANSI、重复行与冗余空行），并在开启 `redactSecrets` 时对 live-zone 工具输出（含短 `.env` 与 `read_file` 结果）执行线性时间、幂等脱敏，配合前缀缓存安全冻结（replay freeze）避免破坏上游 Prompt Cache。
+- **Batch Prune 空闲冷缓存、去重与无损 Emergency Snip**：零 LLM 成本批量边界裁剪，支持重复文件读取去重（`dedupReads`，含覆盖写读去重与安全护栏）、重复只读命令去重（`dedupCommands`）、陈旧失败工具输入清理（`purgeErrorInputs`）、旧图片剥离（`shedOldMedia`），并默认启用基于跨会话实测 TTL 校准的冷缓存空闲归档与高水位无损 Emergency Snip（将旧大工具输出无损归档进 CCR 内容库，支持 Google Round 2+ 重放；具体水位与参数以 `bili-antigravity.json` 为唯一真源）。
+- **折叠后防重读护栏与运行观测**：折叠完成后提供防重读引导与缓存安全重读检测器（`reread-guard`），降低模型反复重读已压缩文件击穿前缀缓存的概率；内置 5 小时 `agent_monitoring` 安全监测与经验 TTL 校准，直观反馈缓存热度。
+- **轻量级零 LLM 压缩审计与相对日期锚定**：在 `compress` 提交前执行零 LLM 4 维质量审计（路径锚点、报错信号、幻觉 `mNNNNN` ref、退化占位检测），默认 `warn` 模式在回执附带非阻塞诊断（可切 `strict` 拦截严重缺陷）；同步对摘要中的敏感凭证脱敏，并按消息覆盖时间戳将中英文相对日期（如 `昨天`、`上周`、`yesterday`）幂等锚定为显式 ISO 日期。
 - **Metrics v2 离线评测框架（`benchmarks/`）**：内置 4 个确定性端到端压测场景（`npm run bench -- --assert`），量化 Token 缩减率、Prompt Cache 前缀一致率、报错/预览保真度、脱敏与审计精度、以及 SHA-256 无损切片还原效率。
-- **Anchored Summary & Self-Compact Rubric（`kernel/src/compression-rules.ts`、`kernel/src/prompts.ts`）**：可选开启的锚点槽位增量摘要（`anchoredSummary`）、自压缩触发准绳（`selfCompactRubric`）与用户状态历史化规则，降低多轮压缩的信息衰减。
+- **Anchored Summary & Self-Compact Rubric**：可选开启锚点槽位增量摘要（`anchoredSummary`）、自压缩触发准绳（`selfCompactRubric`）与用户状态历史化规则，降低多轮压缩的信息衰减。
 - **Antigravity / Gemini 4 & Vertex Claude 细节增强**：
   - 保留 Google `v1internal` 下 Vertex Claude 伴随 `thoughtSignature` 的 `thought: true` 原始分片，防止同通道降级为普通文本导致 400。
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` 图片缩放与 `acp_read_original_image` 原图恢复支持。
   - 提供更稳健的 `v1internal` SSE keepalive、增量 UTF-8 分帧解码、退化轮次重试与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀及 `priceProfile` 缓存定价）。
-  - 本地 SQLite 存储基于 Node 原生 `node:sqlite`，支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（默认清理超过 4 天的未压缩临时会话与超过 7 天不活跃的含压缩块冷置会话，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
+  - 本地 SQLite 存储基于 Node 原生 `node:sqlite`，支持 `node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（按 `sessions.gc` 预设分别清理超期未压缩临时会话与长期不活跃的已压缩会话，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
   - 完成 Antigravity 单线架构收口（移除非 Antigravity 死代码与多数据库驱动），并内置 `check:repo-hygiene`、`check:cycles`、`check:file-size` 等静态门禁。
 
 ---
@@ -137,13 +137,12 @@ cd ..
 
 ## 配置说明
 
-默认配置文件位于仓库根目录的 [`bili-antigravity.json`](./bili-antigravity.json)：
+默认配置、模型清单与全部压缩/清理阈值统一以仓库根目录 [`bili-antigravity.json`](./bili-antigravity.json) 为唯一真源（避免文档与配置双源漂移）：
 
-- `host` / `port`：默认仅绑定本机 `127.0.0.1:8787`。
-- `logFile`：默认 `"../bili.log"`（因代理工作目录为 `billion-context-patched/`，日志会写入仓库根目录下的 `bili.log`）。
-- `compress`：默认启用 `anchoredSummary`、`selfCompactRubric`、`compactPrompt`、`ccr`（含 `exemptErrors`、`structured` 预览并将 `manage_subagents` 纳入 `excludeTools`）、`ingestClean`（含 `redactSecrets`）、`compressAudit`（含 `dateGrounding` + `redactSecrets`）与 `batchPrune`（含 `dedupReads`、`dedupCommands`、`purgeErrorInputs`、`shedOldMedia` + 无损 `snipEnabled`）；`absorb` 默认关闭（保留 `mediaOnly: true` 供看板或配置按需手动开启，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
-- `sessions.gc`：默认开启双阈值安全自动清理（`enabled: true`, `maxAgeDays: 4`, `maxAgeDaysWithBlocks: 7`），清理超过 4 天的未压缩临时会话与超过 7 天不活跃的含压缩块冷置会话（严格守护在途与常驻活会话；在线清理归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」默认仅清理超期未压缩会话，严格保留已压缩会话）。
-- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道双线定标（Gemini 4 与 Vertex Claude 两大模型族），共享 `outputHeadroomMaxPct: 0`（默认禁 25% 输出预留）、`nudgeIgnoredBackoff`、`deferInLoopFoldRefresh: true`、`protectedLatestTools`、基于实测 TTL 校准的冷缓存空闲归档（`idleColdUseCalibratedTtl: true`）以及分模型族的 `priceProfile` 缓存读写定价；完整模型清单、窗口上限与各级触发/无损 Snip 阈值统一以 [`bili-antigravity.json`](./bili-antigravity.json) 为唯一真源（避免文档与配置双源漂移），可按需调整。
+- `host` / `port` / `logFile`：仅绑定本机回环；因代理工作目录为 `billion-context-patched/`，相对路径 `"../bili.log"` 会写入仓库根目录下的 `bili.log`。
+- `compress`：集中控制 CCR、入站清洗与脱敏、压缩审计、Batch Prune / 无损 Snip 与 `absorb`（默认关闭，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
+- `sessions.gc`：开启双阈值自动安全清理，严格守护在途与常驻活会话；在线清理仅归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」仅清理超期未压缩会话，严格保留已压缩会话。
+- `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道 Gemini 4 与 Vertex Claude 双线定标、TTL 校准冷缓存归档及 `priceProfile` 缓存读写定价，可直接按需修改 [`bili-antigravity.json`](./bili-antigravity.json) 并通过 `launch-antigravity.ps1` `-ProxyOnly -ReloadConfig` 热重载。
 
 ---
 
@@ -152,7 +151,7 @@ cd ..
 在 `billion-context-patched/` 目录下可执行类型检查与测试：
 
 ```powershell
-# 一键快速总门禁（typecheck + 5 项并行静态门禁 + kernel 单测 + 6 项红线契约快测 + 代理侧 PBT + Metrics v2 离线断言）
+# 一键快速总门禁（typecheck + 全量静态门禁 + kernel 单测 + 红线契约 + 代理侧 PBT + Metrics v2 离线断言）
 npm run check:fast
 
 # 沙箱化实机代理端到端冒烟（独立临时目录与随机端口，不碰实机 8787 与真实库）
@@ -174,6 +173,8 @@ npm run bench -- --assert
 node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test tests/pbt-*.test.ts
 node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import tsx --test tests/<测试文件>.test.ts
 ```
+
+门禁与校验脚本入口：`scripts/check-fast.mjs`、`scripts/verify-e2e.mjs`、`scripts/check-repo-hygiene.mjs`、`scripts/test-suite-lock.mjs`。
 
 ---
 

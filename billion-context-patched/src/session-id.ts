@@ -44,7 +44,7 @@ export function clientConversationHeader(headers: Record<string, string | string
  *  (#1102), not just its value. */
 export function conversationHeaderSource(headers: Record<string, string | string[] | undefined>): { name: string; value: string } | undefined {
     // x-bili-plugin-conversation first: a cooperative plugin's explicit
-    // statement of which conversation it is driving (see src/plugin.ts).
+    // statement of which conversation it is driving (upstream src/plugin.ts).
     // It outranks every other signal — the plugin owns the session identity
     // in plugin mode (this is what fixes pi's content-fingerprint collision
     // risk for plugin-equipped agents). Honored ONLY when the plugin marker
@@ -88,7 +88,7 @@ export function conversationHeaderSource(headers: Record<string, string | string
     // conversation object id on every model request — measured 2.181.0 across
     // fresh/-c/-r processes: stable across restarts, survives compaction
     // (#5825, decision A: merge low-trust recognition; per-message identity
-    // rides the transcript.jsonl harvest in src/identity-codebuddy.ts).
+    // rides the transcript.jsonl harvest in upstream src/identity-codebuddy.ts).
     // Client-specific name; placed AFTER every stricter client header and the
     // affinity tier, before the bare generic `session-id` names.
     // x-agent-task-id: GitHub Copilot — every model request (main + each
@@ -407,8 +407,8 @@ const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive age
 /** #7439: claude-code ≥2.1.247 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
  *  auxiliary / side_reply) — but ONLY when not on a 3rd-party base URL unless
- *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (bili's launcher sets it, see
- *  the `extras` on the claude preset in src/launcher.ts). Validated against the
+ *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (upstream src/launcher.ts
+ *  claude preset `extras`). Validated against the
  *  observed set; undefined when absent or unknown so callers keep the legacy
  *  agent-id/system-prefix path byte-for-byte. */
 const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;

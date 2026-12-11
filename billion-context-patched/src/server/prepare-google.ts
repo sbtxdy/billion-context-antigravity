@@ -258,8 +258,8 @@ export async function prepareGoogle(
     const genConfig = parsed.generationConfig;
     const declaredMax = genConfig ? genConfig.maxOutputTokens : undefined;
     const maxTokens = typeof declaredMax === "number" ? declaredMax : 8192;
-    // Title-generation requests (tiny budget) get no compress tooling — same
-    // heuristic and same prefix-cache rationale as prepareOpenai.
+    // Title-generation requests (tiny budget) get no compress tooling so
+    // background utility calls stay untouched and do not pollute prefix cache.
     const isTitleGen = maxTokens <= 200;
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
@@ -1169,7 +1169,7 @@ export async function prepareGoogle(
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
         // byte-stable across turns. The per-turn nudge is appended to the
-        // trailing user content below (see prepareOpenai for the rationale).
+        // trailing user content below so changing nudges never bust system cache.
         const sysParts: string[] = [];
         if (googleClientSystem) sysParts.push(googleClientSystem);
         // Same triple-wrap as every other wire (anthropic/responses/openai) and

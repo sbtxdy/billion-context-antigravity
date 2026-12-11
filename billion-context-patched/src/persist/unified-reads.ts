@@ -120,9 +120,9 @@ export function unifiedSeqByRaw(host: PersistHost, id: string): Map<string, numb
  *  inclusive throughSeq, awaited from the (async) fork lane. NOT count - 1
  *  from unifiedLiveRowCount: tombstones keep their seq, so a retired
  *  middle row makes the count shortchange the clone and the child
- *  silently loses the newest live rows. Network backends cannot serve the
- *  sync facade — this twin routes through the backend (#4911). Null when
- *  the unified store is unavailable (kernel-only fork) or no live rows. */
+ *  silently loses the newest live rows. Async compatibility wrapper over
+ *  the native node:sqlite store. Null when the unified store is unavailable
+ *  (kernel-only fork) or no live rows. */
 export function unifiedLastLiveSeqAsync(host: PersistHost, id: string): Promise<number | null> {
     if (!host.shadow) return Promise.resolve(null);
     try {

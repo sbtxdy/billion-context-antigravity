@@ -13,8 +13,8 @@
  *
  * This classifier maps the throwing shapes onto the same decision. It
  * matches ONLY SQLITE_CORRUPT / SQLITE_NOTADB:
- *   - better-sqlite3 stamps err.code with the symbolic name ("SQLITE_CORRUPT",
- *     "SQLITE_NOTADB");
+ *   - symbolic SQLITE_CORRUPT / SQLITE_NOTADB error codes (when stamped on
+ *     err.code);
  *   - node:sqlite throws ERR_SQLITE_ERROR whose message IS the stable English
  *     errmsg text ("database disk image is malformed" / "file is not a
  *     database") — matched by substring, which also catches the

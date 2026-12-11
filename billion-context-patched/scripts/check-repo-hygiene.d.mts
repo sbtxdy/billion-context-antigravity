@@ -17,6 +17,12 @@ export function checkDocPathRefs(repoRoot: string): {
     violations: HygieneViolation[];
 };
 
+export function checkDocNpmScripts(repoRoot: string): {
+    checkedDocs: number;
+    checkedScripts: number;
+    violations: HygieneViolation[];
+};
+
 export function checkRootLayoutAndLicenses(repoRoot: string): {
     checkedTopEntries: number;
     violations: HygieneViolation[];
@@ -35,5 +41,6 @@ export function checkRepoHygiene(repoRoot: string): {
     ok: boolean;
     checkedFiles: number;
     checkedRefs: number;
+    checkedScripts: number;
     violations: HygieneViolation[];
 };

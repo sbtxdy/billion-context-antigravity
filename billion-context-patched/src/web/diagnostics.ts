@@ -13,9 +13,8 @@
  *
  * #3611 enrichment: the first field reports showed the blob was not
  * diagnosable as-is — no client version, no config, no log evidence. Every
- * report now appends `--- host client versions ---` (the dsh profile bundle
- * packages, incl. compaction-basic whose framing bytes bili pins, #2432) and
- * `--- bili config (secrets masked) ---`; the conflict-banner topic also gets
+ * report now appends `--- host client versions ---` (observed client User-Agent
+ * headers) and `--- bili config (secrets masked) ---`; the conflict-banner topic also gets
  * `--- recent conflict-related log lines ---` (the exact signatures a
  * maintainer greps to adjudicate a native-compaction episode).
  *

@@ -162,12 +162,7 @@ const { parentPort, workerData } = require("node:worker_threads");
 // (node:sqlite is NOT in module.builtinModules, so it is not skipped as a
 // builtin); variable indirection is that gate's sanctioned invisible path.
 // Do NOT inline the specifier back into the call — it re-trips the gate
-// (same class as #3511/#3516/#4008; driver.ts uses the same indirection for
-// bun:sqlite).
-// bun is not Node: it has no node:sqlite, and its own builtin speaks the
-// better-sqlite3-shaped API (Database, the "readonly" option instead of node's
-// "readOnly"), so the worker picks the engine by the runtime it actually runs
-// on — the same process.versions.bun test driver.ts uses.
+// (same class as #3511/#3516/#4008).
 const SQLITE_SPEC = "node:sqlite";
 const openReadOnly = (p) => new (require(SQLITE_SPEC).DatabaseSync)(p, { readOnly: true });
 let db;
@@ -285,9 +280,7 @@ export function scheduleBackgroundIntegrityCheck(
         // an experimental feature" once per thread on first node:sqlite use,
         // and with default stdio that printed straight into the agent's TUI
         // mid-session. attachWorkerStderr drops only that known notice block;
-        // every other line still reaches loggerLog diagnostics. Node-only:
-        // bun workers expose no capturable stderr (and bun:sqlite emits no
-        // such notice), so nothing is routed there.
+        // every other line still reaches loggerLog diagnostics.
         worker = new Worker(WORKER_SOURCE, {
             eval: true,
             workerData: { path: dbPath },

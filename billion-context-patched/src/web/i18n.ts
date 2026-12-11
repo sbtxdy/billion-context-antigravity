@@ -109,7 +109,6 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "sys.version": "版本",
         "sys.lane": "运行实例",
         "sys.inflight": "进行中请求",
-        // #3719 phase 2: dedicated 更新/Updates tab
         "sys.pt_on": "Passthrough 已开启：所有请求原样转发，压缩关闭。来源：",
         "sys.pt_env": "ACP_PASSTHROUGH 环境变量（或 --passthrough 参数）",
         "sys.pt_file": "配置文件 passthrough: true",

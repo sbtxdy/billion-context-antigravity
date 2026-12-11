@@ -182,10 +182,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // that survived a restart keep their folded view (otherwise long sessions
     // re-send oversized raw history and hang).
     await initSessions();
-    // No-degradation policy (2026-10-30): an ASYNC storage backend (mysql)
-    // attaches after construction; awaiting here makes "backend never came up"
-    // refuse at boot BEFORE listen() instead of surfacing on the first request
-    // (the old contract was openAsync degrades-to-null + first-request failure).
+    // No-degradation policy (2026-10-30): await store readiness at boot BEFORE
+    // listen() so initialization failure refuses immediately instead of
+    // surfacing on the first request.
     try {
         await getStore().ready();
     } catch (e) {

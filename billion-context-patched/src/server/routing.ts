@@ -48,13 +48,11 @@ export function selfAddressedLocalPath(reqUrl: string, localPort: number | undef
 }
 
 export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, _req?: http.IncomingMessage): { upstream: string; rewrittenUrl: string; explicitProtocol?: WireProtocol; tunnel?: boolean } | undefined {
-    // Zero-config mode: a request like `/bili/https://open.bigmodel.cn/api/anthropic`
-    // embeds the full upstream URL after the `/bili/` prefix. Strip the prefix,
-    // take the rest verbatim as the upstream. This is the ONLY routing mode —
-    // there are no named providers. The `/bili/` prefix doubles as a signal:
-    // client-side billion-context extensions (billion-context-pi / opencode-acp)
-    // can detect it in their own baseUrl and self-disable, avoiding double
-    // compression.
+    // Zero-config mode: a request like `/bili/https://daily-cloudcode-pa.googleapis.com/...`
+    // embeds the full upstream URL after the `/bili/` prefix. Strip the prefix and
+    // forward to that upstream verbatim; provider-level settings are then matched
+    // by URL key in config `providers`. The `/bili/` prefix also signals downstream
+    // layers not to apply double compression.
     const KNOWN_PROTOCOLS = ["responses", "anthropic", "openai", "google"] as const;
     if (reqUrl.startsWith("/bili/")) {
         let rest = reqUrl.slice(6);

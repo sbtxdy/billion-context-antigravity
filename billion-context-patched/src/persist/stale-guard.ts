@@ -448,9 +448,8 @@ export function ingestRowsNow(host: PersistHost, session: Session, opts?: { armS
     }
 }
 
-/** #3931 step 3: the async twin body — sqlite resolves through the same
- *  sync calls (identical behavior, one promise hop); mysql rides the
- *  backend queue. Fire-and-forget from the save paths. */
+/** Async wrapper around the fork-base cut path (Antigravity single-line mode
+ *  runs synchronously on native node:sqlite). Fire-and-forget from save paths. */
 export async function maybeCutForkBaseAsync(host: PersistHost, session: Session): Promise<void> {
     if (!host.shadow || host.shadow.stats.disabled) return;
     // #7577 D5: egress-on sessions fork via point copy (egressPointFork),

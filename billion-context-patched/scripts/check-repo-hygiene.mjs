@@ -86,12 +86,19 @@ const RETIRED_PATHS = [
     "billion-context-patched/kernel/src/filter",
 ];
 
-// Ephemeral AI planning/archive directories forbidden anywhere in the tree.
+// Ephemeral AI planning/archive directories and shadow rule/handoff files forbidden anywhere in the tree.
 const FORBIDDEN_RECURSIVE_DIR_PATTERNS = [
-    { re: /(?:^|\/)plans\//i, label: "ephemeral plans/ directory" },
-    { re: /(?:^|\/)archives\//i, label: "ephemeral archives/ directory" },
+    { re: /(?:^|\/)plans?\//i, label: "ephemeral plan(s)/ directory" },
+    { re: /(?:^|\/)archives?\//i, label: "ephemeral archive(s)/ directory" },
     { re: /(?:^|\/)specs\/changes\//i, label: "ephemeral specs/changes/ directory" },
 ];
+
+const FORBIDDEN_RECURSIVE_FILE_PATTERNS = [
+    { re: /(?:^|\/)(?:HANDOFF|CLAUDE|CURSOR)\.md$/i, label: "shadow handoff/agent instruction file" },
+    { re: /\/AGENTS\.md$/i, label: "nested AGENTS.md (root AGENTS.md is the single entry)" },
+];
+
+const DOC_NPM_RUN_RE = /\bnpm(?:\s+--prefix\s+([A-Za-z0-9._\-/]+))?\s+run\s+([A-Za-z0-9:._\-<>]+)/g;
 
 // Detects unsplit secret literals inside benchmark source files (must be
 // constructed dynamically at runtime so secret scanners never trip).
@@ -282,6 +289,96 @@ export function checkDocPathRefs(repoRoot) {
     return { checkedDocs: docFiles.length, checkedRefs, violations };
 }
 
+function loadPackageScripts(repoRoot, prefix) {
+    const candidates = prefix
+        ? [
+            path.join(repoRoot, "billion-context-patched", prefix, "package.json"),
+            path.join(repoRoot, prefix, "package.json"),
+        ]
+        : [
+            path.join(repoRoot, "billion-context-patched", "package.json"),
+            path.join(repoRoot, "package.json"),
+        ];
+    for (const pkgPath of candidates) {
+        if (!existsSync(pkgPath)) continue;
+        try {
+            const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+            return { found: true, scripts: pkg?.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {} };
+        } catch {
+            return { found: true, scripts: {} };
+        }
+    }
+    return { found: false, scripts: {} };
+}
+
+export function checkDocNpmScripts(repoRoot) {
+    const docFiles = listRepoFiles(repoRoot)
+        .filter((rel) => /\.md$/i.test(rel))
+        .filter((rel) => !/(?:^|\/)(?:node_modules|dist|\.git|bili\.log\.archive|tmp|\.tmp)\//.test(rel))
+        .sort();
+
+    const pkgCache = new Map();
+    const getScripts = (prefix) => {
+        const key = prefix || "";
+        if (!pkgCache.has(key)) pkgCache.set(key, loadPackageScripts(repoRoot, key));
+        return pkgCache.get(key);
+    };
+
+    const violations = [];
+    let checkedScripts = 0;
+
+    for (const docRel of docFiles) {
+        const lines = readFileSync(path.join(repoRoot, docRel), "utf8").split(/\r?\n/);
+        let inNonGoals = false;
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (/^##\s+/.test(line)) {
+                inNonGoals = /^##\s+(?:\d+\.\s*)?(?:明确不做什么(?=$|[\s（(:：])|Non-Goals\b)/i.test(line);
+                continue;
+            }
+            if (inNonGoals) continue;
+
+            const seenOnLine = new Set();
+            DOC_NPM_RUN_RE.lastIndex = 0;
+            let m;
+            while ((m = DOC_NPM_RUN_RE.exec(line)) !== null) {
+                const prefix = (m[1] ?? "").replace(/^\.\//, "");
+                const script = m[2];
+                if (hasWildcardOrPlaceholder(script) || (prefix && hasWildcardOrPlaceholder(prefix))) continue;
+                const key = `${prefix}::${script}`;
+                if (seenOnLine.has(key)) continue;
+                seenOnLine.add(key);
+
+                const target = getScripts(prefix);
+                if (!target.found) {
+                    checkedScripts++;
+                    violations.push({
+                        check: "doc-npm-script",
+                        file: docRel,
+                        line: i + 1,
+                        ref: prefix ? `npm --prefix ${prefix} run ${script}` : `npm run ${script}`,
+                        message: `Referenced npm prefix package.json does not exist: ${prefix || "(default)"}`,
+                    });
+                    continue;
+                }
+                checkedScripts++;
+                if (!Object.prototype.hasOwnProperty.call(target.scripts, script)) {
+                    violations.push({
+                        check: "doc-npm-script",
+                        file: docRel,
+                        line: i + 1,
+                        ref: prefix ? `npm --prefix ${prefix} run ${script}` : `npm run ${script}`,
+                        message: `Referenced npm script "${script}" is not defined in ${prefix ? `${prefix}/` : ""}package.json`,
+                    });
+                }
+            }
+        }
+    }
+
+    return { checkedDocs: docFiles.length, checkedScripts, violations };
+}
+
 export function checkRootLayoutAndLicenses(repoRoot) {
     const violations = [];
     const topEntries = new Set();
@@ -453,6 +550,16 @@ export function checkArchitectureBoundaries(repoRoot) {
                 break;
             }
         }
+        for (const { re, label } of FORBIDDEN_RECURSIVE_FILE_PATTERNS) {
+            if (re.test(rel)) {
+                violations.push({
+                    check: "arch-boundary",
+                    file: rel,
+                    message: `Forbidden ${label} must not be created or committed: ${rel}`,
+                });
+                break;
+            }
+        }
     }
 
     const benchDir = path.join(repoRoot, "billion-context-patched/benchmarks");
@@ -490,12 +597,14 @@ export function checkArchitectureBoundaries(repoRoot) {
 export function checkRepoHygiene(repoRoot) {
     const enc = checkTextEncodings(repoRoot);
     const docs = checkDocPathRefs(repoRoot);
+    const npmScripts = checkDocNpmScripts(repoRoot);
     const layout = checkRootLayoutAndLicenses(repoRoot);
     const artifacts = checkForbiddenTrackedArtifacts(repoRoot);
     const arch = checkArchitectureBoundaries(repoRoot);
     const violations = [
         ...enc.violations,
         ...docs.violations,
+        ...npmScripts.violations,
         ...layout.violations,
         ...artifacts.violations,
         ...arch.violations,
@@ -504,6 +613,7 @@ export function checkRepoHygiene(repoRoot) {
         ok: violations.length === 0,
         checkedFiles: enc.checkedFiles,
         checkedRefs: docs.checkedRefs,
+        checkedScripts: npmScripts.checkedScripts,
         violations,
     };
 }
@@ -522,5 +632,5 @@ if (isMain) {
         }
         process.exit(1);
     }
-    console.log(`repo-hygiene: ok (${result.checkedFiles} text files, ${result.checkedRefs} doc refs verified)`);
+    console.log(`repo-hygiene: ok (${result.checkedFiles} text files, ${result.checkedRefs} doc refs, ${result.checkedScripts} npm scripts verified)`);
 }

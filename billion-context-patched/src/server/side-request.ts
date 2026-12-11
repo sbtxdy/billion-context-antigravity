@@ -12,8 +12,8 @@ import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudg
 export { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField };
 
 // #388: side requests (title-gen etc.) share the main session key but must not
-// touch kernel state. Identified by a tiny output budget (same heuristic as
-// prepareOpenai's isTitleGen); a missing/non-positive budget is never a side req.
+// touch kernel state. Identified by a tiny output budget (<= SIDE_REQUEST_MAX_TOKENS);
+// a missing/non-positive budget is never a side req.
 // #546: a non-empty tools array marks an agent MAIN turn — clients that size the
 // output budget from their raw (uncompressed) history shrink max_tokens to
 // <=200 on long sessions; that must never demote the request to a side pass

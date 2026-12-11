@@ -121,7 +121,7 @@ export type Session = {
          *  its own round's prepare. */
         unpromptedGate?: UnpromptedGateState;
         /** #5981: the last model stream on this conversation was CUT before its
-         *  terminal event (src/plugin.ts emitUpstreamTruncation sites). A tool
+         *  terminal event (upstream src/plugin.ts emitUpstreamTruncation sites). A tool
          *  call dispatched out of such a stream can carry EMPTY arguments —
          *  the argument deltas never arrived — and an empty `compress` call is
          *  otherwise indistinguishable from the model's own "empty companion"
@@ -918,8 +918,8 @@ export const ABORT_REANCHOR_MAX_AGE_MS = 30 * 60 * 1000;
 export const TRUNCATED_UPSTREAM_MAX_AGE_MS = 5 * 60 * 1000;
 
 /** #5981: record that the model stream just served on this conversation was
- *  CUT before its terminal event. Called from the four emitUpstreamTruncation
- *  sites in src/plugin.ts (chat eof/read-error, responses eof/read-error).
+ *  CUT before its terminal event. Originally called from upstream src/plugin.ts
+ *  emitUpstreamTruncation sites (chat/responses eof & read-error).
  *  The fact is what lets the compress receipt distinguish "the argument bytes
  *  never arrived" from "the model sent an empty call" — the two are bytewise
  *  identical by the time the parser sees them (#1366). */

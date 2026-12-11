@@ -218,9 +218,7 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
  *  absent default is pure-sqlite: after the dual-write fleet ran since #3818
  *  with digest reconciliation holding, JSON envelopes stop being written by
  *  default; explicit "full" keeps the historical #3818 semantics (dual-write
- *  by default), and "legacy" remains the one-line escape hatch. Future
- *  spellings follow the same shape (mysql = network backend mode, json =
- *  envelope-only alias for legacy). */
+ *  by default), and "legacy" remains the one-line escape hatch. */
 export type StorageMode = "legacy" | "shadow" | "full";
 
 /** Resolve the unified-storage level. Pure: env + file tier value in, mode out
