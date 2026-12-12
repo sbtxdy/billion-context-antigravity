@@ -36,7 +36,7 @@ import { effectiveTokenCount, stripKernelSummaries, usageGradeInputBaseline } fr
 import { type Prepared } from "./prepared.js";
 import type { NudgeBookingTracker, V1EgressHelpers } from "./relay-egress.js";
 import { extractModelFromBody } from "./relay-failure.js";
-import { extractVisibleStreamTextForEchoCheck, NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS, settleGoogleTurn } from "./relay-google-wire.js";
+import { compactCommittedCompressLoopRecords, extractVisibleStreamTextForEchoCheck, NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS, settleGoogleTurn } from "./relay-google-wire.js";
 
 function createRewriteCtx(
     prepared: Prepared,
@@ -190,6 +190,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                         (m.id.startsWith("acp_loop_") ||
                             (m.id.startsWith("acp_retrieved_") && !attachedTailIds.has(m.id))),
                 );
+                let finalRecords = records as BiliMessage[];
                 let out = stripKernelSummaries(viewed as BiliMessage[], turn.state) as BiliMessage[];
                 if (prepared.protocol === "google") {
                     const resolvedLoopCfg = loopConfig as ResolvedKernelConfig;
@@ -320,6 +321,19 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                             markDirty(prepared.session);
                         }
                     }
+                    if (foldActuallyCommitted) {
+                        const compacted = compactCommittedCompressLoopRecords(finalRecords, {
+                            model: prepared.google?.model ?? (parsedReq as { model?: string }).model ?? prepared.model,
+                            isCompressTool: loopConfig.isCompressTool,
+                        });
+                        finalRecords = compacted.records;
+                        if (compacted.compactedCalls > 0 || compacted.droppedReasoning > 0) {
+                            log(
+                                "info",
+                                `[${prepared.session.id}] [acp-loop] compacted refreshFolded tail (${compacted.compactedCalls} compress call(s), ${compacted.droppedReasoning} reasoning part(s)) to keep ephemeral suffix under cache-page boundary`,
+                            );
+                        }
+                    }
                     const loopLatched = readAllLatchedEntries(prepared.session.metadata, prepared.session.transient);
                     if (loopLatched.length > 0) {
                         out = replayLatchedNudgesToMessages(out, loopLatched).messages as BiliMessage[];
@@ -340,7 +354,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                     ...out,
                     ...(prepared.attachedTailMessages ?? []),
                     ...pendingNudgeTail,
-                    ...(records as BiliMessage[]),
+                    ...finalRecords,
                 ];
                 return prepared.dropReasoning ? prepared.dropReasoning(out) : out;
             });

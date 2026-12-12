@@ -15,7 +15,7 @@ import {
     refForRaw,
     type CoreMessage,
 } from "acp-kernel";
-import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import { coreToGoogle, GOOGLE_SIGNATURE_BYPASS, googleToCore, type BiliMessage, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
 import { resolveRequestConfig } from "../src/compress-settings.ts";
 import { parseCompressSettings, type ProviderRoutes, type ProxyOptions } from "../src/config.ts";
 import {
@@ -27,6 +27,7 @@ import {
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startServer } from "../src/server.ts";
+import { compactCommittedCompressLoopRecords } from "../src/server/relay-google-wire.ts";
 import {
     V1_CHECKPOINT_WITNESS_TTL_MS,
     _resetSessionsForTest,
@@ -103,7 +104,7 @@ test("P0 config: bili-antigravity.json calibrates Gemini 4 to 512000, keeps Clau
     }
 });
 
-test("P0 headroom guard: deferInLoopFoldRefresh defers at 390K (<85%) and refreshes immediately at 450K (>=85%) on 512000 window", async () => {
+test("P0 headroom guard: deferInLoopFoldRefresh defers at 390K & 450K (<92% projected) and refreshes at 472K or large Round-1 delta (>=92% projected) on 512000 window", async () => {
     const core = createCore();
     const limit = 512_000;
     const cfg = defaultConfig(limit);
@@ -118,128 +119,95 @@ test("P0 headroom guard: deferInLoopFoldRefresh defers at 390K (<85%) and refres
     }
     const assigned = assignRefs(baseMsgs, { existing: emptyRefMap(), nextIndex: 1 });
 
-    // 1. 390_000 / 512_000 = 76.2% (<85% and >32K headroom) -> defers refresh
-    const lowSess = createSession("p0-defer-390k");
-    lowSess.state.messageRefs = { byRaw: { ...assigned.map.byRaw }, byRef: { ...assigned.map.byRef } };
-    lowSess.stats.lastInputTokens = 390_000;
-    lowSess.stats.lastInputTokensSource = "usage";
+    const runCase = async (
+        sessionId: string,
+        preFoldTokens: number,
+        compressArgsContent: string,
+        reasoningText?: string,
+    ): Promise<{ refreshCalls: number; builtRequests: Array<{ roundIdx: number; msgs: CoreMessage[] }>; finalLastInputTokens: number }> => {
+        const sess = createSession(sessionId);
+        sess.state.messageRefs = { byRaw: { ...assigned.map.byRaw }, byRef: { ...assigned.map.byRef } };
+        sess.stats.lastInputTokens = preFoldTokens;
+        sess.stats.lastInputTokensSource = "usage";
 
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
-    let lowRefreshCalls = 0;
-    try {
-        const roundsLow: ParsedStreamEvent[][] = [
-            [
-                { kind: "usage", inputTokens: 390_000, cachedTokens: 380_000, outputTokens: 120 },
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+        let refreshCalls = 0;
+        try {
+            const round1Events: ParsedStreamEvent[] = [
+                { kind: "usage", inputTokens: preFoldTokens, cachedTokens: preFoldTokens - 10_000, outputTokens: 120 },
+                ...(reasoningText ? [{ kind: "reasoning" as const, delta: reasoningText }] : []),
                 {
                     kind: "tool_call",
-                    callId: "c_low",
+                    callId: `c_${sessionId}`,
                     name: "compress",
-                    arguments: JSON.stringify({
-                        content: "m00001–m00006 Early exploration\nSummary with exact path src/loop/core.ts:2060 and metrics.",
-                    }),
+                    arguments: JSON.stringify({ content: compressArgsContent }),
                 },
                 { kind: "done", finishReason: "tool_calls" },
-            ],
-            [
-                { kind: "usage", inputTokens: 392_000, cachedTokens: 390_000, outputTokens: 80 },
-                { kind: "text", delta: "Done." },
-                { kind: "done", finishReason: "stop" },
-            ],
-        ];
-        const { adapter } = makeFakeLoopAdapter(roundsLow);
-        const ctx: LoopCtx = {
-            core,
-            config: cfg,
-            messages: baseMsgs,
-            compressMessages: baseMsgs,
-            session: lowSess,
-            log: () => {},
-            protocol: "google",
-            upstreamOrigin: AG_ORIGIN,
-            deferInLoopFoldRefresh: true,
-            refreshFolded: async (cur) => {
-                lowRefreshCalls += 1;
-                return cur.slice(-3);
-            },
-        };
-        for await (const _chunk of runCompressLoop(
-            emptyStream(),
-            ctx,
-            { contents: [] },
-            { url: `${AG_ORIGIN}/v1internal:streamGenerateContent`, headers: {} },
-            adapter,
-            "sys",
-        )) {
-            // drain
-        }
-        assert.equal(lowRefreshCalls, 0, "390K (<85% of 512K) must defer Round-2 fold refresh");
-    } finally {
-        globalThis.fetch = origFetch;
-    }
-
-    // 2. 450_000 / 512_000 = 87.9% (>=85%, previously deferred under 92%) -> refreshes immediately!
-    const highSess = createSession("p0-refresh-450k");
-    highSess.state.messageRefs = { byRaw: { ...assigned.map.byRaw }, byRef: { ...assigned.map.byRef } };
-    highSess.stats.lastInputTokens = 450_000;
-    highSess.stats.lastInputTokensSource = "usage";
-
-    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
-    let highRefreshCalls = 0;
-    const emittedChunks: string[] = [];
-    try {
-        const roundsHigh: ParsedStreamEvent[][] = [
-            [
-                { kind: "usage", inputTokens: 450_000, cachedTokens: 440_000, outputTokens: 120 },
-                {
-                    kind: "tool_call",
-                    callId: "c_high",
-                    name: "compress",
-                    arguments: JSON.stringify({
-                        content: "m00001–m00006 High-water exploration\nSummary with exact path src/loop/core.ts:2060 and metrics.",
-                    }),
+            ];
+            const rounds: ParsedStreamEvent[][] = [
+                round1Events,
+                [
+                    { kind: "usage", inputTokens: refreshCalls > 0 ? 190_000 : preFoldTokens + 2_000, cachedTokens: 12_000, outputTokens: 80 },
+                    { kind: "text", delta: "Done." },
+                    { kind: "done", finishReason: "stop" },
+                ],
+            ];
+            const { adapter, builtRequests } = makeFakeLoopAdapter(rounds);
+            const ctx: LoopCtx = {
+                core,
+                config: cfg,
+                messages: baseMsgs,
+                compressMessages: baseMsgs,
+                session: sess,
+                log: () => {},
+                protocol: "google",
+                upstreamOrigin: AG_ORIGIN,
+                deferInLoopFoldRefresh: true,
+                refreshFolded: async (cur) => {
+                    refreshCalls += 1;
+                    // Also adjust Round-2 mock usage to reflect post-fold settlement
+                    rounds[1]![0] = { kind: "usage", inputTokens: 190_000, cachedTokens: 12_000, outputTokens: 80 };
+                    return cur.slice(-3);
                 },
-                { kind: "done", finishReason: "tool_calls" },
-            ],
-            [
-                { kind: "usage", inputTokens: 190_000, cachedTokens: 12_000, outputTokens: 80 },
-                { kind: "text", delta: "Continued cleanly below 512K." },
-                { kind: "done", finishReason: "stop" },
-            ],
-        ];
-        const { adapter, builtRequests } = makeFakeLoopAdapter(roundsHigh);
-        const ctx: LoopCtx = {
-            core,
-            config: cfg,
-            messages: baseMsgs,
-            compressMessages: baseMsgs,
-            session: highSess,
-            log: () => {},
-            protocol: "google",
-            upstreamOrigin: AG_ORIGIN,
-            deferInLoopFoldRefresh: true,
-            refreshFolded: async (cur) => {
-                highRefreshCalls += 1;
-                return cur.slice(-3);
-            },
-        };
-        for await (const chunk of runCompressLoop(
-            emptyStream(),
-            ctx,
-            { contents: [] },
-            { url: `${AG_ORIGIN}/v1internal:streamGenerateContent`, headers: {} },
-            adapter,
-            "sys",
-        )) {
-            emittedChunks.push(chunk.toString("utf8"));
+            };
+            for await (const _chunk of runCompressLoop(
+                emptyStream(),
+                ctx,
+                { contents: [] },
+                { url: `${AG_ORIGIN}/v1internal:streamGenerateContent`, headers: {} },
+                adapter,
+                "sys",
+            )) {
+                // drain
+            }
+            return { refreshCalls, builtRequests, finalLastInputTokens: sess.stats.lastInputTokens };
+        } finally {
+            globalThis.fetch = origFetch;
         }
-        assert.equal(highRefreshCalls, 1, "450K (>=85% of 512K) must refresh immediately in Round 2");
-        assert.equal(builtRequests.length, 1);
-        assert.equal(builtRequests[0]!.msgs.length, 3, "Round 2 must send refreshed post-fold view");
-        assert.equal(highSess.stats.lastInputTokens, 190_000, "Round 2 settles post-fold lower token count");
-    } finally {
-        globalThis.fetch = origFetch;
-    }
+    };
+
+    const smallSummary = "m00001–m00006 Early exploration\nSummary with exact path src/loop/core.ts:2060 and metrics.";
+
+    // 1. 390K / 512K = 76.2% -> defers refresh
+    const res390 = await runCase("p0-defer-390k", 390_000, smallSummary);
+    assert.equal(res390.refreshCalls, 0, "390K (<92% of 512K) must defer Round-2 fold refresh");
+
+    // 2. 450K / 512K = 87.9% + small compress call (~450.1K < 471K) -> defers cleanly instead of causing double miss
+    const res450 = await runCase("p0-defer-450k", 450_000, smallSummary);
+    assert.equal(res450.refreshCalls, 0, "450K with small Round-1 delta (<92% projected & >32K headroom) must defer Round-2 fold refresh");
+
+    // 3. 472K / 512K = 92.2% (>=92%) -> refreshes immediately
+    const res472 = await runCase("p0-refresh-472k", 472_000, smallSummary);
+    assert.equal(res472.refreshCalls, 1, "472K (>=92% of 512K) must refresh immediately in Round 2");
+    assert.equal(res472.builtRequests.length, 1);
+    assert.equal(res472.builtRequests[0]!.msgs.length, 3, "Round 2 must send refreshed post-fold view");
+    assert.equal(res472.finalLastInputTokens, 190_000, "Round 2 settles post-fold lower token count");
+
+    // 4. 458K + huge Round-1 reasoning (~16K tok) => projected ~474K (>=92% of 512K) -> refreshes immediately!
+    const hugeReasoning = makeText("round1-thinking-burst", 64_000);
+    const resProjected = await runCase("p0-refresh-projected-458k", 458_000, smallSummary, hugeReasoning);
+    assert.equal(resProjected.refreshCalls, 1, "458K + ~16K Round-1 loop frames (>=92% projected) must refresh immediately");
 });
 
 test("P1 unit: extractV1CheckpointConvId, recordV1CheckpointWitness, TTL expiry, and clearV1CheckpointWitness", () => {
@@ -582,4 +550,330 @@ test("P2 protectedLatestTools: bili-antigravity.json protects latest update_step
     const covered = coveredMessageIds(applied.state);
     assert.ok(covered.has("tc1") && covered.has("tr1"), "superseded update_steps pair must fold normally");
     assert.ok(!covered.has("tc2") && !covered.has("tr2"), "latest update_steps pair must remain uncovered");
+});
+
+test("P0 refreshFolded compaction unit: shrinks pure committed compress rounds on Gemini and skips Claude, mixed, and failed rounds", () => {
+    const hugeSummary = makeText("summary-detail", 10_000);
+    const hugeThought = makeText("round1-thought", 12_000);
+    const pureRecords: BiliMessage[] = [
+        {
+            id: "acp_loop_r1_reasoning",
+            role: "assistant",
+            contentType: "reasoning",
+            text: hugeThought,
+            reasoningContent: hugeThought,
+            googleThoughtSignature: "real_thought_sig_1",
+            rawGoogleParts: [{ text: hugeThought, thought: true, thoughtSignature: "real_thought_sig_1" }],
+        },
+        {
+            id: "acp_loop_r1_asst_sig",
+            role: "assistant",
+            contentType: "text",
+            text: "",
+            googleThoughtSignature: "standalone_sig_1",
+            rawGoogleParts: [{ thoughtSignature: "standalone_sig_1" }],
+        },
+        {
+            id: "acp_loop_r1_asst",
+            role: "assistant",
+            contentType: "text",
+            text: "Compressing now.",
+            googleThoughtSignature: "stale_text_sig",
+            rawGoogleParts: [{ text: "Compressing now.", thoughtSignature: "stale_text_sig" }],
+        },
+        {
+            id: "acp_loop_r1_asst_tc_c1",
+            role: "assistant",
+            contentType: "tool-call",
+            toolName: "compress",
+            toolCallId: "c1",
+            text: JSON.stringify({ content: `m00003–m00020 Early\n${hugeSummary}` }),
+            googleThoughtSignature: "real_call_sig_1",
+        },
+        {
+            id: "acp_loop_r1_tool_c1",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "compress",
+            toolCallId: "c1",
+            text: "[Compressed m00003–m00020 → 1 block(s), ~240000 tokens saved.]",
+        },
+    ];
+
+    // 1. Gemini 4 pure committed compress round -> drops reasoning/sig, stubs args, strips stale sig, coreToGoogle attaches bypass
+    const geminiRes = compactCommittedCompressLoopRecords(pureRecords, { model: "gemini-4-hydrogen-tiered-xhigh" });
+    assert.equal(geminiRes.compactedCalls, 1);
+    assert.equal(geminiRes.droppedReasoning, 2);
+    assert.equal(geminiRes.records.length, 3, "surviving asst prose + stubbed tool-call + real tool-result");
+    const wireContents = coreToGoogle(geminiRes.records, { model: "gemini-4-hydrogen-tiered-xhigh" });
+    const wireJson = JSON.stringify(wireContents);
+    assert.ok(!wireJson.includes("round1-thought"), "Round-1 thought text must be dropped");
+    assert.ok(!wireJson.includes("summary-detail"), "Duplicate 10KB summary in compress args must be stubbed");
+    assert.ok(!wireJson.includes("real_call_sig_1") && !wireJson.includes("stale_text_sig"), "stale real signatures must be stripped");
+    assert.ok(wireJson.includes(GOOGLE_SIGNATURE_BYPASS), "coreToGoogle must attach skip_thought_signature_validator");
+    assert.ok(wireJson.includes("[Compressed m00003–m00020"), "tool-result receipt must remain intact");
+    assert.ok(Buffer.byteLength(wireJson, "utf8") < 1_000, `compacted ephemeral wire must stay tiny, got ${Buffer.byteLength(wireJson, "utf8")}B`);
+
+    // 2. Claude-family model over Google v1internal -> untouched
+    const claudeRes = compactCommittedCompressLoopRecords(pureRecords, { model: "claude-opus-5-5-high" });
+    assert.equal(claudeRes.compactedCalls, 0);
+    assert.equal(claudeRes.droppedReasoning, 0);
+    assert.equal(claudeRes.records.length, pureRecords.length);
+
+    // 3. Mixed round (compress + decompress in parallel) -> untouched
+    const mixedRecords: BiliMessage[] = [
+        ...pureRecords.slice(0, 4),
+        {
+            id: "acp_loop_r1_asst_tc_d1",
+            role: "assistant",
+            contentType: "tool-call",
+            toolName: "decompress",
+            toolCallId: "d1",
+            text: JSON.stringify({ blockId: "b1" }),
+        },
+        pureRecords[4]!,
+        {
+            id: "acp_loop_r1_tool_d1",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "decompress",
+            toolCallId: "d1",
+            text: "[Restored b1]",
+        },
+    ];
+    const mixedRes = compactCommittedCompressLoopRecords(mixedRecords, { model: "gemini-4-hydrogen-tiered-xhigh" });
+    assert.equal(mixedRes.compactedCalls, 0);
+    assert.equal(mixedRes.droppedReasoning, 0);
+    assert.equal(mixedRes.records.length, mixedRecords.length);
+
+    // 4. Failed/refused compress -> untouched
+    const failedRecords: BiliMessage[] = pureRecords.map((m) =>
+        m.id === "acp_loop_r1_tool_c1" ? { ...m, text: "[Compression refused: range too small]" } : m,
+    );
+    const failedRes = compactCommittedCompressLoopRecords(failedRecords, { model: "gemini-4-hydrogen-tiered-xhigh" });
+    assert.equal(failedRes.compactedCalls, 0);
+    assert.equal(failedRes.droppedReasoning, 0);
+
+    // 5. Id-less Gemini functionCall/functionResponse pair matched by synthetic suffix -> compacted cleanly
+    const idlessRecords: BiliMessage[] = [
+        {
+            id: "acp_loop_r1_reasoning",
+            role: "assistant",
+            contentType: "reasoning",
+            text: hugeThought,
+            rawGoogleParts: [{ text: hugeThought, thought: true }],
+        },
+        {
+            id: "acp_loop_r1_asst_tc_noid_0",
+            role: "assistant",
+            contentType: "tool-call",
+            toolName: "compress",
+            toolCallId: "",
+            text: JSON.stringify({ content: `m00003–m00010\n${hugeSummary}` }),
+            googleThoughtSignature: "idless_sig",
+        },
+        {
+            id: "acp_loop_r1_tool_noid_0",
+            role: "tool",
+            contentType: "tool-result",
+            toolName: "compress",
+            toolCallId: "",
+            text: "[Compressed m00003–m00010 → 1 block(s), ~100000 tokens saved.]",
+        },
+    ];
+    const idlessRes = compactCommittedCompressLoopRecords(idlessRecords, { model: "gemini-4-neon-xhigh" });
+    assert.equal(idlessRes.compactedCalls, 1);
+    assert.equal(idlessRes.droppedReasoning, 1);
+    assert.equal(idlessRes.records.length, 2);
+});
+
+test("P0 refreshFolded E2E: Round 2 compacts ephemeral compress tail (<2048 tok) with bypass signature and stays byte-identical to Turn 2 prefix", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    setRegistryForTest({});
+
+    const CONV_ID = "55555555-6666-4777-8888-999999999995";
+    const MODEL = "gemini-4-hydrogen-tiered-xhigh";
+    const hugeThought = "EPHEMERAL_THOUGHT_NOISE_999 " + makeText("thought-draft", 12_000);
+    const hugeSummary = "MATERIALIZED_FOLD_SUMMARY_777 " + makeText("summary-facts", 9_000);
+    const upstreamBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+
+    const sseFrame = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+            upstreamBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+            callNum += 1;
+            res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (callNum === 1) {
+                // Turn 1 Round 1: emits large signed thought + 9KB compress call -> triggers immediate refreshFolded
+                res.end(
+                    sseFrame({
+                        response: {
+                            candidates: [{
+                                content: {
+                                    role: "model",
+                                    parts: [
+                                        { text: hugeThought, thought: true, thoughtSignature: "real_crypto_thought_sig" },
+                                        {
+                                            functionCall: {
+                                                id: "cmp_e2e_1",
+                                                name: "compress",
+                                                args: { content: `m00003–m00008 Exploration\n${hugeSummary}` },
+                                            },
+                                            thoughtSignature: "real_crypto_call_sig",
+                                        },
+                                    ],
+                                },
+                                finishReason: "STOP",
+                            }],
+                            usageMetadata: { promptTokenCount: 480_000, cachedContentTokenCount: 470_000, candidatesTokenCount: 3_500 },
+                        },
+                    }),
+                );
+            } else if (callNum === 2) {
+                // Turn 1 Round 2: after refreshFolded
+                res.end(
+                    sseFrame({
+                        response: {
+                            candidates: [{
+                                content: { role: "model", parts: [{ text: "Fold completed; continuing work." }] },
+                                finishReason: "STOP",
+                            }],
+                            usageMetadata: { promptTokenCount: 120_000, cachedContentTokenCount: 0, candidatesTokenCount: 30 },
+                        },
+                    }),
+                );
+            } else {
+                // Turn 2 Round 1: next client turn
+                res.end(
+                    sseFrame({
+                        response: {
+                            candidates: [{
+                                content: { role: "model", parts: [{ text: "Turn 2 reply." }] },
+                                finishReason: "STOP",
+                            }],
+                            usageMetadata: { promptTokenCount: 122_000, cachedContentTokenCount: 119_000, candidatesTokenCount: 20 },
+                        },
+                    }),
+                );
+            }
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upPort = (upstream.address() as { port: number }).port;
+    const upstreamOrigin = `http://127.0.0.1:${upPort}`;
+
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: { [upstreamOrigin]: { models: { [MODEL]: { context: 512_000 } } } },
+        modelContextLimit: 512_000,
+        kernelConfig: { ...defaultConfig(512_000), preserveRecentMessages: 2, preserveRecentTokens: 100 },
+        compress: { injectTool: true, injectNudge: false, deferInLoopFoldRefresh: false },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    if (!proxy.listening) await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    const baseContents: Array<{ role: string; parts: GooglePart[] }> = [
+        { role: "user", parts: [{ text: "Main user goal: audit cache hits." }] },
+        { role: "user", parts: [{ text: "<SYSTEM_MESSAGE>Workspace snapshot.</SYSTEM_MESSAGE>" }] },
+    ];
+    for (let i = 0; i < 4; i++) {
+        baseContents.push({ role: "model", parts: [{ text: makeText(`explore-a-${i}`, 6_000) }] });
+        baseContents.push({ role: "user", parts: [{ text: makeText(`explore-u-${i}`, 6_000) }] });
+    }
+    baseContents.push({ role: "model", parts: [{ text: "Recent assistant message kept live." }] });
+    baseContents.push({ role: "user", parts: [{ text: "Recent user message kept live." }] });
+
+    const sys = { parts: [{ text: `<user_information>\nConversation ID: ${CONV_ID}\n</user_information>` }] };
+    const postTurn = async (reqId: string, contents: Array<{ role: string; parts: GooglePart[] }>) => {
+        const resp = await fetch(`http://127.0.0.1:${proxyPort}/bili/${upstreamOrigin}/v1internal:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                project: "aicode-consumers",
+                requestId: reqId,
+                model: MODEL,
+                requestType: "agent",
+                request: {
+                    systemInstruction: sys,
+                    contents,
+                    generationConfig: { maxOutputTokens: 4096 },
+                },
+            }),
+        });
+        assert.equal(resp.status, 200);
+        await resp.text();
+    };
+
+    try {
+        await postTurn("req-t1", baseContents);
+        assert.equal(upstreamBodies.length, 2, "Turn 1 must execute Round 1 + refreshFolded Round 2");
+
+        const r2Req = upstreamBodies[1]!.request as {
+            systemInstruction?: unknown;
+            tools?: unknown;
+            contents: Array<{ role?: string; parts?: GooglePart[] }>;
+        };
+        const r2Json = JSON.stringify(r2Req.contents);
+        assert.ok(r2Json.includes("MATERIALIZED_FOLD_SUMMARY_777"), "Round 2 must contain materialized fold summary block");
+        assert.ok(!r2Json.includes("EPHEMERAL_THOUGHT_NOISE_999"), "Round 2 must drop ephemeral Round-1 thought text");
+        assert.ok(!r2Json.includes("real_crypto_call_sig") && !r2Json.includes("real_crypto_thought_sig"), "Round 2 must strip stale real signatures from compacted compress turn");
+
+        const tailModel = r2Req.contents[r2Req.contents.length - 2]!;
+        const tailUser = r2Req.contents[r2Req.contents.length - 1]!;
+        assert.equal(tailModel.role, "model");
+        assert.equal(tailUser.role, "user");
+        const fcPart = (tailModel.parts ?? []).find((p) => p.functionCall !== undefined);
+        assert.ok(fcPart, "Round 2 tail must retain stubbed compress functionCall");
+        assert.equal(fcPart!.thoughtSignature, GOOGLE_SIGNATURE_BYPASS, "stubbed compress functionCall must carry skip_thought_signature_validator");
+        const tailBytes = Buffer.byteLength(JSON.stringify([tailModel, tailUser]), "utf8");
+        assert.ok(tailBytes < 2_000, `Round 2 ephemeral tail must stay well under 2048-token page cliff, got ${tailBytes} bytes`);
+
+        // Turn 2: client resends original history + Round 2's reply + next user prompt
+        await postTurn("req-t2", [
+            ...baseContents,
+            { role: "model", parts: [{ text: "Fold completed; continuing work." }] },
+            { role: "user", parts: [{ text: "Proceed with the next step." }] },
+        ]);
+        assert.equal(upstreamBodies.length, 3);
+        const t2Req = upstreamBodies[2]!.request as {
+            systemInstruction?: unknown;
+            tools?: unknown;
+            contents: Array<{ role?: string; parts?: GooglePart[] }>;
+        };
+        assert.equal(JSON.stringify(r2Req.systemInstruction), JSON.stringify(t2Req.systemInstruction), "systemInstruction must match Round 2 byte-for-byte");
+        assert.equal(JSON.stringify(r2Req.tools), JSON.stringify(t2Req.tools), "tools must match Round 2 byte-for-byte");
+        const preLoopCount = r2Req.contents.length - 2;
+        assert.ok(preLoopCount >= 3, "folded prefix before ephemeral loop tail must be non-empty");
+        for (let i = 0; i < preLoopCount; i++) {
+            assert.equal(
+                JSON.stringify(r2Req.contents[i]),
+                JSON.stringify(t2Req.contents[i]),
+                `contents[${i}] must remain byte-identical between refreshFolded Round 2 and Turn 2`,
+            );
+        }
+    } finally {
+        proxy.close();
+        upstream.close();
+        _resetSessionsForTest();
+    }
 });

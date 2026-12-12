@@ -513,3 +513,123 @@ export function installV1ResponseFramer(res: http.ServerResponse): void {
         return origEnd(cb);
     }) as typeof res.end;
 }
+
+const CLAUDE_WIRE_MODEL_RE = /claude/i;
+const LOOP_ROUND_PREFIX_RE = /^(acp_loop_r\d+)_/;
+const COMPACTED_COMPRESS_ARGS = JSON.stringify({
+    content: "[applied — folded summary already materialized in context above]",
+});
+
+/** Shrink ephemeral `acp_loop_r<N>_*` frames of a pure committed `compress` round
+ *  after `refreshFolded` has already materialized the fold into `acp_summary_b*`.
+ *
+ *  On Gemini 4 (`v1internal`), appending >2,048 ephemeral tokens on Round 2 and
+ *  dropping them on the next client turn causes upstream implicit prefix-cache
+ *  eviction of the entire newly-folded `contents` prefix (a double cache miss).
+ *  Dropping Round-N thinking and replacing the duplicate full summary inside the
+ *  `compress` tool-call arguments with a tiny stub keeps the Round-2 ephemeral
+ *  tail well below 2,048 tokens while preserving a valid `functionCall` /
+ *  `functionResponse` pair (clearing stale real `thoughtSignature` so
+ *  `coreToGoogle`'s `signLeadingFunctionCall` attaches `skip_thought_signature_validator`).
+ *
+ *  Skipped for Claude-family wire models (which require intact signed thinking)
+ *  and for mixed/failed rounds carrying non-compress or uncommitted calls. */
+export function compactCommittedCompressLoopRecords(
+    records: readonly BiliMessage[],
+    opts: { model?: string; isCompressTool?: (toolName: string) => boolean },
+): { records: BiliMessage[]; compactedCalls: number; droppedReasoning: number } {
+    if (records.length === 0) return { records: [], compactedCalls: 0, droppedReasoning: 0 };
+    if (typeof opts.model === "string" && CLAUDE_WIRE_MODEL_RE.test(opts.model)) {
+        return { records: records.slice(), compactedCalls: 0, droppedReasoning: 0 };
+    }
+    const isCompress = opts.isCompressTool ?? ((name: string) => name === "compress");
+
+    const committedCallIds = new Set<string>();
+    const committedSuffixKeys = new Set<string>();
+    for (const m of records) {
+        if (m.contentType !== "tool-result") continue;
+        if (typeof m.text !== "string" || !m.text.trimStart().startsWith("[Compressed ")) continue;
+        if (m.toolName && !isCompress(m.toolName)) continue;
+        if (typeof m.toolCallId === "string" && m.toolCallId.length > 0) {
+            committedCallIds.add(m.toolCallId);
+        }
+        if (typeof m.id === "string") {
+            const toolIdx = m.id.indexOf("_tool_");
+            if (toolIdx > 0) {
+                committedSuffixKeys.add(`${m.id.slice(0, toolIdx)}:${m.id.slice(toolIdx + "_tool_".length)}`);
+            }
+        }
+    }
+    if (committedCallIds.size === 0 && committedSuffixKeys.size === 0) {
+        return { records: records.slice(), compactedCalls: 0, droppedReasoning: 0 };
+    }
+
+    const roundStats = new Map<string, { totalCalls: number; committedCompressCalls: number }>();
+    const committedCompressMsgIds = new Set<string>();
+    for (const m of records) {
+        if (m.contentType !== "tool-call" || typeof m.id !== "string") continue;
+        const match = LOOP_ROUND_PREFIX_RE.exec(m.id);
+        if (!match) continue;
+        const roundPrefix = match[1]!;
+        let st = roundStats.get(roundPrefix);
+        if (!st) {
+            st = { totalCalls: 0, committedCompressCalls: 0 };
+            roundStats.set(roundPrefix, st);
+        }
+        st.totalCalls += 1;
+        const nameOk = typeof m.toolName === "string" && isCompress(m.toolName);
+        let suffixOk = false;
+        const tcIdx = m.id.indexOf("_asst_tc_");
+        if (tcIdx > 0) {
+            suffixOk = committedSuffixKeys.has(`${m.id.slice(0, tcIdx)}:${m.id.slice(tcIdx + "_asst_tc_".length)}`);
+        }
+        const idOk = typeof m.toolCallId === "string" && m.toolCallId.length > 0 && committedCallIds.has(m.toolCallId);
+        if (nameOk && (idOk || suffixOk)) {
+            st.committedCompressCalls += 1;
+            committedCompressMsgIds.add(m.id);
+        }
+    }
+
+    const pureCommittedRounds = new Set<string>();
+    for (const [roundPrefix, st] of roundStats) {
+        if (st.totalCalls > 0 && st.totalCalls === st.committedCompressCalls) {
+            pureCommittedRounds.add(roundPrefix);
+        }
+    }
+    if (pureCommittedRounds.size === 0) {
+        return { records: records.slice(), compactedCalls: 0, droppedReasoning: 0 };
+    }
+
+    const out: BiliMessage[] = [];
+    let compactedCalls = 0;
+    let droppedReasoning = 0;
+    for (const m of records) {
+        const match = typeof m.id === "string" ? LOOP_ROUND_PREFIX_RE.exec(m.id) : null;
+        const roundPrefix = match?.[1];
+        if (!roundPrefix || !pureCommittedRounds.has(roundPrefix)) {
+            out.push(m);
+            continue;
+        }
+        if (
+            m.contentType === "reasoning" ||
+            m.id.startsWith(`${roundPrefix}_reasoning`) ||
+            m.id.startsWith(`${roundPrefix}_asst_sig`)
+        ) {
+            droppedReasoning += 1;
+            continue;
+        }
+        if (committedCompressMsgIds.has(m.id)) {
+            const { googleThoughtSignature: _sig, rawGoogleParts: _raw, ...rest } = m;
+            out.push({ ...rest, text: COMPACTED_COMPRESS_ARGS });
+            compactedCalls += 1;
+            continue;
+        }
+        if (m.role === "assistant") {
+            const { googleThoughtSignature: _sig, rawGoogleParts: _raw, ...rest } = m;
+            out.push(rest);
+            continue;
+        }
+        out.push(m);
+    }
+    return { records: out, compactedCalls, droppedReasoning };
+}

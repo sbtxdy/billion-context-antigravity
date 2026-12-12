@@ -2157,11 +2157,14 @@ export async function* runCompressLoop(
                 const roundHasDecompress = proxyResults.some((pr) => pr.name === "decompress");
                 const preFoldTokens = Math.max(latestRoundInputTokens, round1ReportedInputTokens, persistentBaseline?.lastInputTokens ?? 0);
                 const foldWindowLimit = ctx.config.modelContextLimit ?? 0;
+                const roundLoopPrefix = `acp_loop_r${frameRound}_`;
+                const roundEphemeralTokens = estimateCoreMessages(coreMessages.filter((m) => typeof m.id === "string" && m.id.startsWith(roundLoopPrefix)));
+                const projectedPreFoldTokens = preFoldTokens + roundEphemeralTokens;
                 const hasSafePreFoldHeadroom =
                     foldWindowLimit > 0 &&
                     preFoldTokens > 0 &&
-                    preFoldTokens + 32_000 < foldWindowLimit &&
-                    preFoldTokens < foldWindowLimit * 0.85;
+                    projectedPreFoldTokens + 32_000 < foldWindowLimit &&
+                    projectedPreFoldTokens < foldWindowLimit * 0.92;
                 const deferFoldRefresh =
                     willReRequest &&
                     roundCommittedFold &&
@@ -2179,7 +2182,7 @@ export async function* runCompressLoop(
                     deferredFoldForNextTurn = true;
                 }
                 if (deferFoldRefresh) {
-                    ctx.log(`[acp-loop] round ${round}: deferring fold materialization to next turn (preFold≈${preFoldTokens}/${foldWindowLimit}, preserving warm prefix cache)`);
+                    ctx.log(`[acp-loop] round ${round}: deferring fold materialization to next turn (projected≈${projectedPreFoldTokens}/${foldWindowLimit}, preFold≈${preFoldTokens}, +${roundEphemeralTokens} loop, preserving warm prefix cache)`);
                 } else if (
                     willReRequest &&
                     ctx.refreshFolded &&
