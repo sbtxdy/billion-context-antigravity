@@ -174,6 +174,13 @@ export function gcPlan(host: StoreHost, archiveAfterDays: number, now: number = 
 export function vacuum(host: StoreHost, mode: "full" | "incremental"): void {
     if (mode === "incremental") {
         host.db.exec("PRAGMA incremental_vacuum");
+        // Converge frames written by an incremental GC sweep without taking a
+        // TRUNCATE floor reclaim (#7674); when an explicit journal_size_limit
+        // cap is active on a single-writer store, SQLite also reclaims any
+        // transient GC WAL spike back to the configured cap.
+        try {
+            host.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+        } catch { /* best-effort; periodic checkpoint retries */ }
         return;
     }
     let lastErr: unknown;

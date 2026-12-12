@@ -172,7 +172,10 @@ export function openUnifiedShadow(
     const shadow = createShadow(mode, store, legacyLoad ?? (() => null), path.join(dir, "index.db"));
     recordSidecarInstance(shadow);
     const engineTag = ` [engine: ${store.engine}/${store.engineSource}]`;
-    const walTag = ` [wal-cap: ${walLimit}]`;
+    const walTag =
+        walLimit > 0 && store.lockHolder() !== null
+            ? ` [wal-cap: 0 (bypassed ${walLimit}: foreign-writer)]`
+            : ` [wal-cap: ${walLimit}]`;
     // #7408: the FULL-mode line must state the ACTUAL writer state and
     // selection — the pre-#6480 wording ("legacy files keep being
     // written — unset the knob to roll back") is false under the

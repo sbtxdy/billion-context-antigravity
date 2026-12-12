@@ -78,6 +78,9 @@
       "maxAgeDaysWithBlocks": 7
     }
   },
+  "storage": {
+    "walJournalSizeLimitBytes": 16777216
+  },
   "providers": {
     "https://daily-cloudcode-pa.googleapis.com": {
       "compress": {

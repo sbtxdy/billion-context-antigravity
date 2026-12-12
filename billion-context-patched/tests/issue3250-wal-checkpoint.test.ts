@@ -364,3 +364,79 @@ test("#8215: fresh databases carry auto_vacuum=0 (pragma order per #6323 kept)",
     assert.equal(Object.values(row)[0], 0, "#8215 default: auto_vacuum=0 (opencode-aligned layout; INCREMENTAL retired)");
     db.close();
 });
+
+test("#7674/#7156 defense-in-depth: explicit walJournalSizeLimitBytes is bypassed when a live foreign writer lock is present", () => {
+    const dir = tmpdir("bili-3250-foreign-cap-");
+    let store: UnifiedStore | undefined;
+    let pin: ReturnType<typeof rawOpen> | undefined;
+    try {
+        const dbPath = indexDb(dir);
+        // Seed a live foreign-writer lock using parent PID (guaranteed alive and != process.pid).
+        const foreignPid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : 1;
+        fs.writeFileSync(`${dbPath}.lock`, JSON.stringify({ pid: foreignPid, boot: Date.now() }));
+        pin = rawOpen(dir);
+        store = UnifiedStore.open(dbPath, undefined, { walJournalSizeLimitBytes: 1 * MiB });
+        assert.equal(store.lockHolder()?.pid, foreignPid, "must recognize the live foreign lock holder");
+        // Write a 3 MiB burst + small ingests; with journal_size_limit bypassed to 0, WAL must NOT shrink.
+        ingest(store, "big-foreign", 3 * MiB, 120);
+        const peakWal = walSize(dir);
+        assert.ok(peakWal > 2 * MiB, `expected burst WAL > 2 MiB, got ${peakWal}`);
+        for (let i = 1; i <= CHECKPOINT_EVERY_N; i++) ingest(store, `fsmall${i}`, 64 * KiB, 4);
+        assert.ok(
+            walSize(dir) >= peakWal - NO_SHRINK_SLACK,
+            `foreign writer active: WAL must NOT shrink below peak ${peakWal} (got ${walSize(dir)})`,
+        );
+    } finally {
+        store?.close();
+        pin?.close();
+        rmBestEffort(dir);
+    }
+});
+
+test("incremental GC vacuum runs PASSIVE WAL checkpoint: converges frames under default 0 without shrinking and reclaims to explicit cap", () => {
+    // 1. Default 0: incremental GC converges frames without shrinking WAL (#7674 preserved)
+    const dir0 = tmpdir("bili-3250-incgc-default-");
+    let store0: UnifiedStore | undefined;
+    let pin0: ReturnType<typeof rawOpen> | undefined;
+    try {
+        pin0 = rawOpen(dir0);
+        store0 = UnifiedStore.open(indexDb(dir0));
+        ingest(store0, "gc-burst-0", 2 * MiB, 80);
+        const peak0 = walSize(dir0);
+        store0.deleteSession("gc-burst-0");
+        store0.gc({ archiveAfterDays: 0, archiveDir: path.join(dir0, "arch"), vacuum: "incremental" });
+        const after0 = walSize(dir0);
+        assert.ok(after0 >= peak0 - NO_SHRINK_SLACK, `default 0 incremental GC must not shrink WAL (peak=${peak0}, after=${after0})`);
+    } finally {
+        store0?.close();
+        pin0?.close();
+        rmBestEffort(dir0);
+    }
+
+    // 2. Explicit 1 MiB cap: incremental GC's PASSIVE checkpoint reclaims transient GC WAL spike to cap
+    const dirCap = tmpdir("bili-3250-incgc-cap-");
+    let storeCap: UnifiedStore | undefined;
+    let pinCap: ReturnType<typeof rawOpen> | undefined;
+    try {
+        const cap = 1 * MiB;
+        pinCap = rawOpen(dirCap);
+        // Attach pinCap to the WAL/SHM without pinning an active transaction
+        pinCap.db.prepare("SELECT COUNT(*) FROM sessions").get();
+        storeCap = UnifiedStore.open(indexDb(dirCap), undefined, { walJournalSizeLimitBytes: cap });
+        ingest(storeCap, "gc-burst-cap", 3 * MiB, 120);
+        assert.ok(walSize(dirCap) > cap, "burst must exceed explicit 1 MiB cap before GC");
+        storeCap.deleteSession("gc-burst-cap");
+        storeCap.gc({ archiveAfterDays: 0, archiveDir: path.join(dirCap, "arch"), vacuum: "incremental" });
+        // One tiny follow-up write + incremental GC guarantees WAL reset + truncate when autocheckpoint already ran
+        ingest(storeCap, "gc-tail", 8 * KiB, 2);
+        storeCap.gc({ archiveAfterDays: 0, archiveDir: path.join(dirCap, "arch"), vacuum: "incremental" });
+        assert.ok(
+            walSize(dirCap) <= cap + CUSTOM_CAP_SLACK,
+            `explicit cap incremental GC must reclaim WAL back to <= ${cap + CUSTOM_CAP_SLACK} (got ${walSize(dirCap)})`,
+        );
+    } finally {
+        storeCap?.close();
+        pinCap?.close();
+        rmBestEffort(dirCap);
+    }
+});

@@ -178,6 +178,13 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
         "sessions.gc.maxAgeDaysWithBlocks must be >= maxAgeDays",
     );
 
+    const agyStorage = asRecord(raw.storage);
+    assert.equal(
+        agyStorage?.walJournalSizeLimitBytes,
+        16 * 1024 * 1024,
+        "bili-antigravity.json must set explicit 16 MiB single-daemon WAL journal cap",
+    );
+
     const providers = asRecord(raw.providers);
     const agyProvider = asRecord(providers?.["https://daily-cloudcode-pa.googleapis.com"]);
     assert.ok(agyProvider, "Antigravity provider block must exist");

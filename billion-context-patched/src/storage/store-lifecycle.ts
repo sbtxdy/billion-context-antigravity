@@ -202,7 +202,14 @@ export function openUnifiedStore(
         loggerLog("warn", `[storage] lockfile discipline skipped for ${path}: ${String(err)}`);
     }
     try {
-        const limit = opts?.walJournalSizeLimitBytes ?? WAL_JOURNAL_SIZE_LIMIT;
+        const requestedLimit = opts?.walJournalSizeLimitBytes ?? WAL_JOURNAL_SIZE_LIMIT;
+        const limit = requestedLimit > 0 && foreignLockHolder !== null ? 0 : requestedLimit;
+        if (requestedLimit > 0 && foreignLockHolder !== null) {
+            loggerLog(
+                "warn",
+                `[storage] walJournalSizeLimitBytes=${requestedLimit} bypassed for ${path}: live foreign writer pid ${foreignLockHolder.pid} active (#7674/#7156)`,
+            );
+        }
         for (const pragma of storagePragmas(limit)) {
             if (pragma === "PRAGMA journal_mode = WAL") {
                 // The #2195 trap: `PRAGMA journal_mode` needs exclusive
