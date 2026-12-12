@@ -1041,25 +1041,27 @@ export async function prepareGoogle(
             });
             if (bpRes.gateReason === "awaiting-compress") snipYieldedThisTurn = true;
             if (
-                willInjectNudge &&
                 bpRes.snipCommittedCount > 0 &&
                 bpRes.committedSavingsTokens > 0 &&
                 config.modelContextLimit > 0
             ) {
-                const postSnipUsageRatio =
-                    Math.max(0, effectiveTokenCount - ccrNewSavedTokens - bpRes.committedSavingsTokens) /
-                    config.modelContextLimit;
-                if (bpRes.snipSoftExcludedCount > 0) {
-                    log(
-                        "info",
-                        `[${sessionId}] [batch-prune] emergency-snip archived ${bpRes.snipSoftExcludedCount} excludeTools item(s) — keeping compress nudge so the model folds cleanly instead of re-fetching`,
-                    );
-                } else if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct) {
-                    nudgeSuppressedBySameTurnSnip = true;
-                    log(
-                        "info",
-                        `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%) — skipping stale pre-snip nudge`,
-                    );
+                const postSnipSaved = Math.round(bpRes.committedSavingsTokens * archiveSavingsScale);
+                const postSnipUnreplayed = snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale);
+                const postSnipUsageRatio = Math.max(0, snipCurrentTokens - postSnipUnreplayed - postSnipSaved) / config.modelContextLimit;
+                const isSawtoothStreak = (bpRes.snipSawtoothStreak ?? 0) >= 2;
+                if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct && !isSawtoothStreak) {
+                    const gateSnap = snapshotPressureNudgeGate(session);
+                    if (gateSnap.existed) {
+                        clearPressureNudgeGate(session);
+                        if (!pressureNudgeGateRollback) pressureNudgeGateRollback = gateSnap;
+                    }
+                    if (willInjectNudge) {
+                        nudgeSuppressedBySameTurnSnip = true;
+                        const softTag = bpRes.snipSoftExcludedCount > 0 ? `, softExcluded=${bpRes.snipSoftExcludedCount}` : "";
+                        log("info", `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%${softTag}) — skipping stale pre-snip nudge`);
+                    }
+                } else if (willInjectNudge && isSawtoothStreak) {
+                    log("info", `[${sessionId}] [batch-prune] emergency-snip sawtooth streak=${bpRes.snipSawtoothStreak} (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge to break repeated snipping`);
                 }
             }
             if (hasPendingFoldPrune) {

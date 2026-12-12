@@ -3096,3 +3096,130 @@ test("yieldCliffRatio decouples one-shot compress yield from hardCliffRatio and 
     assert.equal(aboveYield.snipCommittedCount, 2);
     assert.equal(aboveYield.snipSoftExcludedCount, 2, "must report exact count of snipped excludeTools items");
 });
+
+test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGate even with excludeTools, but keeps nudge on sawtooth streak >= 2 or insufficient relief", async () => {
+    const buildHistory = (readBytes: number): BiliMessage[] => {
+        const msgs: BiliMessage[] = [{ id: "u0", role: "user", contentType: "text", text: "audit files" }];
+        for (let i = 0; i < 3; i++) {
+            msgs.push(
+                { id: `ou_${i}`, role: "user", contentType: "text", text: makeText(`old_user_${i}`, 12_000) },
+                { id: `oa_${i}`, role: "assistant", contentType: "text", text: makeText(`old_asst_${i}`, 12_000) },
+            );
+        }
+        const count = 3;
+        const perRead = Math.floor(readBytes / count);
+        for (let i = 0; i < count; i++) {
+            msgs.push(
+                { id: `tc_${i}`, role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: `cr_${i}`, text: JSON.stringify({ path: `/src/f${i}.ts` }) },
+                makeGoogleToolResult(`tr_${i}`, `cr_${i}`, "read_file", makeText(`file${i}`, perRead)),
+            );
+        }
+        for (let i = 0; i < 4; i++) {
+            msgs.push(
+                { id: `ru_${i}`, role: "user", contentType: "text", text: `follow-up ${i}` },
+                { id: `ra_${i}`, role: "assistant", contentType: "text", text: `reply ${i}` },
+            );
+        }
+        return msgs;
+    };
+
+    const runScenario = async (optsIn: {
+        sid: string;
+        usageTokens: number;
+        readBytes: number;
+        priorLedger?: ReturnType<typeof createBatchPruneLedger>;
+    }) => {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        try {
+            const core = createCore({});
+            const ccrCfg = { enabled: true, minToolTokens: 80_000, excludeTools: ["read_file"], exemptErrors: true };
+            const cfg = applyCompressSettings(defaultConfig(100_000), 100_000, {
+                maxContextLimit: "78%",
+                emergencyThresholdPercent: "90%",
+                nudgeMinUsage: "62%",
+                nudgeGrowthTokens: 20_000,
+                ccr: ccrCfg,
+                batchPrune: {
+                    enabled: true,
+                    snipEnabled: true,
+                    snipTriggerRatio: 0.88,
+                    snipTargetRatio: 0.65,
+                    snipKeepRecentMessages: 4,
+                    snipMinToolTokens: 200,
+                    snipYieldToCompress: true,
+                    minSavingsTokens: 1_000,
+                },
+            });
+            const prompts = resolvePrompts();
+            const opts = loadOptions({});
+            const session = createSession(optsIn.sid);
+            storeEffectiveCcr(session, ccrCfg);
+            if (optsIn.priorLedger) session.metadata.batchPrune = optsIn.priorLedger;
+            session.stats.lastInputTokens = optsIn.usageTokens;
+            session.stats.lastInputTokensSource = "usage";
+            session.metadata.pressureNudgeGate = {
+                at: Date.now() - 10_000,
+                tokens: 90_000,
+                reductionKey: `${session.state.nextBlockId}:0`,
+                level: "over-limit",
+                snipYieldGranted: true,
+            };
+            const logs: string[] = [];
+            const fakeReq = { headers: {} } as Parameters<typeof prepareGoogle>[14];
+            const prep = await prepareGoogle(
+                { contents: coreToGoogle(buildHistory(optsIn.readBytes)) },
+                opts,
+                core,
+                cfg,
+                prompts,
+                {},
+                (_lvl, msg) => logs.push(msg),
+                session,
+                false,
+                100_000,
+                "gemini-4-hydrogen-tiered-xhigh",
+                true,
+                false,
+                "https://daily-cloudcode-pa.googleapis.com",
+                fakeReq,
+            );
+            return { prep, logs };
+        } finally {
+            _resetSessionsForTest();
+            _resetStoreForTest();
+        }
+    };
+
+    // 1. First emergency-snip archives excludeTools (read_file) and relieves 94% -> ~70% (< 78%):
+    //    must suppress stale pre-snip nudge AND clear stale pressureNudgeGate (with rollback saved).
+    const relieved = await runScenario({ sid: "snip-relieved-soft", usageTokens: 94_000, readBytes: 100_000 });
+    assert.ok(relieved.prep.body.includes("[acp-stored"), "emergency-snip must archive read_file payloads");
+    assert.equal(relieved.prep.nudgeOutcome, "gated", "stale pre-snip nudge must be suppressed when first snip relieves context < maxContextLimitPct");
+    assert.equal(relieved.prep.pendingNudgeLatch, undefined, "suppressed pre-snip nudge must not latch");
+    assert.equal(relieved.prep.session.metadata.pressureNudgeGate, undefined, "stale pre-snip pressureNudgeGate must clear so next 78% cycle arms cleanly");
+    assert.equal(relieved.prep.pressureNudgeGateRollback?.existed, true, "pressureNudgeGate rollback snapshot must be preserved");
+    assert.ok(
+        relieved.logs.some((l) => l.includes("skipping stale pre-snip nudge") && l.includes("softExcluded=")),
+        `expected suppression log with softExcluded tag, got:\n${relieved.logs.join("\n")}`,
+    );
+
+    // 2. Repeated emergency-snip (sawtooth streak >= 2) keeps compress nudge even when relieved < 78%.
+    const sawtooth = await runScenario({
+        sid: "snip-sawtooth-keep",
+        usageTokens: 94_000,
+        readBytes: 100_000,
+        priorLedger: { ...createBatchPruneLedger(), turnCounter: 5, lastSnipTurn: 3, recentSnipStreak: 1 },
+    });
+    assert.ok(sawtooth.prep.body.includes("[acp-stored"), "sawtooth emergency-snip must still archive");
+    assert.equal(sawtooth.prep.nudgeOutcome, "injected", "sawtooth streak >= 2 must keep compress nudge to break repeated snipping");
+    assert.ok(
+        sawtooth.logs.some((l) => l.includes("sawtooth streak=2") && l.includes("keeping compress nudge")),
+        `expected sawtooth keep log, got:\n${sawtooth.logs.join("\n")}`,
+    );
+
+    // 3. First emergency-snip with insufficient relief (post-snip still >= 78%) keeps compress nudge.
+    const partial = await runScenario({ sid: "snip-partial-keep", usageTokens: 96_000, readBytes: 24_000 });
+    assert.ok(partial.prep.body.includes("[acp-stored"), "partial emergency-snip must still archive");
+    assert.equal(partial.prep.nudgeOutcome, "injected", "when post-snip remains >= maxContextLimitPct, compress nudge must still be injected");
+});

@@ -244,6 +244,12 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
         assert.equal(entry?.context, 512_000, `${reqModel} must declare 512k context`);
         assert.equal(entry?.output, 262_144, `${reqModel} must declare 256k output`);
     }
+    const hydrogenModels = Object.keys(models).filter((m) => m.startsWith("gemini-4-hydrogen"));
+    assert.ok(hydrogenModels.includes("gemini-4-hydrogen-tiered-xhigh"), "tiered hydrogen variant must be declared");
+    for (const hm of hydrogenModels) {
+        const hCompress = asRecord(asRecord(models[hm])?.compress);
+        assert.equal(hCompress?.nudgeMinUsage, "78%", `${hm} must pin nudgeMinUsage="78%" to avoid ignored <78% nudges`);
+    }
 
     const prevCfg = process.env.BILI_CONFIG_FILE;
     process.env.BILI_CONFIG_FILE = CONFIG_JSON;
