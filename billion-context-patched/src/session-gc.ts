@@ -105,17 +105,31 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 function num(v: unknown): number | null {
     return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
-function isUnifiedCandidateEligible(
-    c: UnifiedGcCandidate,
-    now: number,
-    cfg: GcConfig,
-): "eligible" | "keep" | "unreadable" {
+
+function isRetentionEligible(
+    ageMs: number,
+    hasBlocks: boolean,
+    rawInputTokens: number | null,
+    contextTokens: number,
+    storedTokens: number,
+    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens">,
+): boolean {
+    if (hasBlocks) return cfg.maxAgeWithBlocksMs !== null && ageMs >= cfg.maxAgeWithBlocksMs;
+    if (ageMs < cfg.maxAgeMs) return false;
+    // rawInputTokens measures full inbound payload BEFORE CCR/snip externalization, so
+    // use max() instead of summing to avoid double-counting while still bounding
+    // historical CCR originals if live history shrank; sum when rawInputTokens is absent.
+    const effective = rawInputTokens !== null ? Math.max(rawInputTokens, storedTokens) : contextTokens + storedTokens;
+    if (effective <= cfg.maxTokens) return true;
+    // Oversized uncompressed sessions skip fast maxAgeMs sweep, but expire once
+    // past maxAgeWithBlocksMs so they never outlive folded sessions.
+    return cfg.maxAgeWithBlocksMs !== null && ageMs >= Math.max(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs);
+}
+
+function isUnifiedCandidateEligible(c: UnifiedGcCandidate, now: number, cfg: GcConfig): "eligible" | "keep" | "unreadable" {
+    const ageMs = now - c.updatedAt;
     const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
-    if (hasBlocks) {
-        if (cfg.maxAgeWithBlocksMs === null || now - c.updatedAt < cfg.maxAgeWithBlocksMs) {
-            return "keep";
-        }
-    } else if (now - c.updatedAt < cfg.maxAgeMs) {
+    if (hasBlocks ? (cfg.maxAgeWithBlocksMs === null || ageMs < cfg.maxAgeWithBlocksMs) : ageMs < cfg.maxAgeMs) {
         return "keep";
     }
     let statsObj: Record<string, unknown> | null = null;
@@ -126,19 +140,12 @@ function isUnifiedCandidateEligible(
     } catch {
         return "unreadable";
     }
-    if (!statsObj || !metaObj) {
-        return "unreadable";
-    }
-    if (!hasBlocks) {
-        const contextTokens = num(statsObj.contextTokens) ?? 0;
-        const rawInputTokens = num(metaObj.rawInputTokens);
-        const baseTokens = rawInputTokens !== null ? rawInputTokens : contextTokens;
-        const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
-        if (baseTokens + ccrTokens > cfg.maxTokens) {
-            return "keep";
-        }
-    }
-    return "eligible";
+    if (!statsObj || !metaObj) return "unreadable";
+    if (hasBlocks) return "eligible";
+    const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
+    return isRetentionEligible(ageMs, false, num(metaObj.rawInputTokens), num(statsObj.contextTokens) ?? 0, ccrTokens, cfg)
+        ? "eligible"
+        : "keep";
 }
 
 /** Interpret a parsed session record (v3 envelope or legacy flat, grouped-then-
@@ -196,15 +203,7 @@ function contentStoreTokens(parsed: unknown): number | null {
 }
 
 function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens">): boolean {
-    if (view.everCompressed) {
-        if (cfg.maxAgeWithBlocksMs === null) return false;
-        return now - view.savedAt >= cfg.maxAgeWithBlocksMs;
-    }
-    if (now - view.savedAt < cfg.maxAgeMs) return false;
-    // #1180: the companion store's lossless originals die with this file, so
-    // its footprint joins the re-send size in the gate.
-    const base = view.rawInputTokens !== null ? view.rawInputTokens : view.contextTokens;
-    return base + (view.storedTokens ?? 0) <= cfg.maxTokens;
+    return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg);
 }
 
 async function walkSessionFiles(dir: string): Promise<string[]> {

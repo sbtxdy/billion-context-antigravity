@@ -1053,6 +1053,144 @@ test("AC-S2: session GC counts CCR orig_hash bytes and protects SQLite rows back
     }
 });
 
+test("session GC avoids rawInputTokens+CCR double-counting, excludes preview wrapper when orig_hash exists, and caps oversized uncompressed sessions via maxAgeDaysWithBlocks", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-gc-dedup-cap-"));
+    const prevStateDir = process.env.BILI_STATE_DIR;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    const prevGcMaxTokens = process.env.BILI_SESSION_GC_MAX_TOKENS;
+    let store: SessionStore | null = null;
+    try {
+        process.env.BILI_STATE_DIR = dir;
+        process.env.BILI_STORAGE_UNIFIED = "sqlite";
+        process.env.BILI_SESSION_GC_MAX_TOKENS = "20000";
+        const sessionsDir = path.join(dir, "sessions");
+        mkdirSync(sessionsDir, { recursive: true });
+        const dbPath = path.join(sessionsDir, "index.db");
+
+        const now = Date.now();
+        const age5d = now - 5 * 86_400_000;
+        const age8d = now - 8 * 86_400_000;
+        const previewJson = "P".repeat(20_000); // 20 KB (~5k tok) preview metadata wrapper
+        const orig15k = "O".repeat(60_000); // 60 KB (~15k tok) CCR original
+        const legacyInline24k = "L".repeat(96_000); // 96 KB (~24k tok) pre-step-6 entry with orig_hash=null
+        const hugeOrig120k = "H".repeat(120_000); // 120 KB (~30k tok > 20k gate)
+
+        const ingestRow = (
+            u: UnifiedStore,
+            id: string,
+            updatedAt: number,
+            stats: Record<string, unknown>,
+            meta: Record<string, unknown>,
+            ccrEntries: Array<{ ord: number; key: string; content: string; origContent?: string }>,
+        ) => {
+            u.ingestSession({
+                session: {
+                    sessionId: id,
+                    createdAt: updatedAt,
+                    updatedAt,
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                    metaJson: "{}",
+                    statsJson: JSON.stringify(stats),
+                    metadataJson: JSON.stringify(meta),
+                    kstateJson: "{}",
+                    tailJson: "{}",
+                    ccrJson: null,
+                    orphansJson: null,
+                },
+                messages: [
+                    { seq: 0, msgId: "m0", ref: "m00001", refNum: 1, role: "user", kind: "message", content: '{"text":"hi"}' },
+                ],
+                refs: [],
+                deadRefs: [],
+                ccrEntries: ccrEntries.map((e) => ({
+                    ord: e.ord,
+                    key: e.key,
+                    content: e.content,
+                    contentHash: sha256Hex(e.content),
+                    origContent: e.origContent ?? null,
+                    origHash: e.origContent !== undefined ? sha256Hex(e.origContent) : null,
+                })),
+                orphansJson: null,
+                blocks: [],
+            });
+        };
+
+        const u = UnifiedStore.open(dbPath);
+        try {
+            // 1. Double-count case: rawInputTokens=18k + ccrOrig=15k (sum 33k > 20k, max 18k <= 20k).
+            //    Also has a 20KB previewJson that must NOT be added on top of orig_hash.
+            ingestRow(u, "s-no-double-count", age5d, { contextTokens: 8000 }, { rawInputTokens: 18_000 }, [
+                { ord: 0, key: "m00002", content: previewJson, origContent: orig15k },
+            ]);
+            // 2. Client shrank live history (rawInputTokens=4k) while CCR retains 30k original (>20k gate):
+            //    max(4k, 30k) = 30k > 20k -> protected at 5d, expired at 8d with maxAgeDaysWithBlocks=7.
+            ingestRow(u, "s-shrunk-live-5d", age5d, { contextTokens: 4000 }, { rawInputTokens: 4000 }, [
+                { ord: 0, key: "m00002", content: "tiny", origContent: hugeOrig120k },
+            ]);
+            // 3. Absent rawInputTokens: contextTokens=10k + ccrOrig=15k = 25k > 20k -> protected at 5d.
+            ingestRow(u, "s-no-raw-sum-5d", age5d, { contextTokens: 10_000 }, {}, [
+                { ord: 0, key: "m00002", content: "tiny", origContent: orig15k },
+            ]);
+            // 4. Legacy pre-step-6 CCR row (orig_hash=null): must fall back to content_hash (24k > 20k).
+            ingestRow(u, "s-legacy-ccr-5d", age5d, { contextTokens: 1000 }, { rawInputTokens: 1000 }, [
+                { ord: 0, key: "m00002", content: legacyInline24k },
+            ]);
+            // 5. Truly oversized uncompressed sessions (rawInputTokens=35k > 20k): 5d vs 8d.
+            ingestRow(u, "s-oversized-5d", age5d, { contextTokens: 12_000 }, { rawInputTokens: 35_000 }, [
+                { ord: 0, key: "m00002", content: "tiny", origContent: orig15k },
+            ]);
+            ingestRow(u, "s-oversized-8d", age8d, { contextTokens: 12_000 }, { rawInputTokens: 35_000 }, [
+                { ord: 0, key: "m00002", content: "tiny", origContent: orig15k },
+            ]);
+
+            const cands = u.listGcCandidates(now - 4 * 86_400_000);
+            const dedupCand = cands.find((c) => c.sessionId === "s-no-double-count");
+            assert.equal(dedupCand?.ccrBytes, Buffer.byteLength(orig15k, "utf8"), "ccrBytes must count orig_hash without adding preview content_hash");
+            const legacyCand = cands.find((c) => c.sessionId === "s-legacy-ccr-5d");
+            assert.equal(legacyCand?.ccrBytes, Buffer.byteLength(legacyInline24k, "utf8"), "ccrBytes must fall back to content_hash when orig_hash is null");
+        } finally {
+            u.close();
+        }
+
+        store = new SessionStore({ dir: sessionsDir, enabled: true, debounceMs: 0 });
+
+        // Pass 1: maxAgeDays=4, maxAgeDaysWithBlocks=null (safe GC) -> only s-no-double-count removed;
+        // s-oversized-8d MUST survive when maxAgeDaysWithBlocks is unset.
+        const pass1 = await gcSessionFiles({ dir: sessionsDir, store, now, forceEnabled: true, maxAgeDays: 4, maxAgeDaysWithBlocks: null });
+        assert.equal(pass1.unifiedRemoved, 1, `expected only s-no-double-count removed in pass 1, got ${JSON.stringify(pass1)}`);
+
+        // Pass 2: maxAgeDays=4, maxAgeDaysWithBlocks=7 -> s-oversized-8d expires via cap; all 5d oversized sessions survive.
+        const pass2 = await gcSessionFiles({ dir: sessionsDir, store, now, forceEnabled: true, maxAgeDays: 4, maxAgeDaysWithBlocks: 7 });
+        assert.equal(pass2.unifiedRemoved, 1, `expected only s-oversized-8d removed in pass 2, got ${JSON.stringify(pass2)}`);
+
+        store.closeQuietly();
+        store = null;
+
+        const verify = new DatabaseSync(dbPath);
+        try {
+            const exists = (sid: string) => Boolean(verify.prepare("SELECT 1 FROM sessions WHERE session_id = ?").get(sid));
+            assert.equal(exists("s-no-double-count"), false, "non-oversized session must not be double-counted past maxTokens");
+            assert.equal(exists("s-oversized-8d"), false, "oversized uncompressed session > maxAgeDaysWithBlocks must expire");
+            assert.equal(exists("s-oversized-5d"), true, "5d oversized uncompressed session (<7d cap) survives");
+            assert.equal(exists("s-shrunk-live-5d"), true, "shrunk live session with huge CCR original survives under 7d cap");
+            assert.equal(exists("s-no-raw-sum-5d"), true, "session without rawInputTokens uses contextTokens+ccrTokens and survives under 7d cap");
+            assert.equal(exists("s-legacy-ccr-5d"), true, "legacy orig_hash=null CCR session survives under 7d cap");
+        } finally {
+            verify.close();
+        }
+    } finally {
+        store?.closeQuietly();
+        if (prevStateDir === undefined) delete process.env.BILI_STATE_DIR;
+        else process.env.BILI_STATE_DIR = prevStateDir;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        if (prevGcMaxTokens === undefined) delete process.env.BILI_SESSION_GC_MAX_TOKENS;
+        else process.env.BILI_SESSION_GC_MAX_TOKENS = prevGcMaxTokens;
+        rmrf(dir);
+    }
+});
+
 test("AC-S3: real dashboard JS execution verifies clear-passthrough visibility, quick-absorb sibling preservation, null-DOM safety, and live opts.debug sync", async () => {
     // Part A: Execute the REAL rendered dashboard <script> inside Node vm
     const html = renderPage("http://127.0.0.1:8787", "0.1.218");

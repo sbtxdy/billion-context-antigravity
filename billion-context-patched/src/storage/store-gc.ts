@@ -30,9 +30,9 @@ const GC_CANDIDATE_SELECT =
             (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
             (SELECT COALESCE(SUM(c.byte_len), 0)
              FROM (
-                 SELECT content_hash AS hash FROM ccr_entries WHERE session_id = s.session_id
-                 UNION
-                 SELECT orig_hash AS hash FROM ccr_entries WHERE session_id = s.session_id AND orig_hash IS NOT NULL
+                 SELECT DISTINCT COALESCE(orig_hash, content_hash) AS hash
+                 FROM ccr_entries
+                 WHERE session_id = s.session_id
              ) h
              JOIN content c ON c.hash = h.hash) AS ccr_bytes
      FROM sessions s`;

@@ -347,3 +347,76 @@ test("AC-R2-1: pure-SQLite GC co-deletes retrieve/text/<dir> for removed unified
         else process.env.BILI_STORAGE_UNIFIED = prevUnified;
     }
 });
+
+test("legacy file GC avoids rawInputTokens+companion double-counting and caps oversized uncompressed sessions via maxAgeDaysWithBlocks", async () => {
+    const prevMaxTok = process.env.BILI_SESSION_GC_MAX_TOKENS;
+    process.env.BILI_SESSION_GC_MAX_TOKENS = "1000";
+    try {
+        await fixture(async ({ write, store, dir }) => {
+            const age5d = now - 5 * day;
+            const age8d = now - 8 * day;
+            const writeAged = (name: string, payload: unknown, ts: number) => {
+                const full = write(name, payload, true);
+                const d = new Date(ts);
+                utimesSync(full, d, d);
+                return full;
+            };
+            const store600Tok = { version: 1, byHash: { h1: "word ".repeat(600) }, byRef: {} };
+            const store1500Tok = { version: 1, byHash: { h2: "word ".repeat(1500) }, byRef: {} };
+
+            // 1. rawInputTokens=800 + companion~600 (sum 1400 > 1000, max 800 <= 1000) -> removed at 5d (>4d).
+            const noDouble = writeAged("openai/no-double.json", {
+                version: 1, id: "no-double", savedAt: age5d, state: { blocks: [] },
+                stats: { contextTokens: 300 }, metadata: { rawInputTokens: 800 },
+            }, age5d);
+            const noDoubleComp = writeAged("openai/no-double.content-store.json", store600Tok, age5d);
+
+            // 2. Absent rawInputTokens: contextTokens=600 + companion~600 = 1200 > 1000 -> kept at 5d.
+            const noRaw = writeAged("openai/no-raw.json", {
+                version: 1, id: "no-raw", savedAt: age5d, state: { blocks: [] },
+                stats: { contextTokens: 600 }, metadata: {},
+            }, age5d);
+            writeAged("openai/no-raw.content-store.json", store600Tok, age5d);
+
+            // 3. Oversized uncompressed (rawInputTokens=1500 > 1000): 5d vs 8d.
+            const over5d = writeAged("openai/over-5d.json", {
+                version: 1, id: "over-5d", savedAt: age5d, state: { blocks: [] },
+                stats: { contextTokens: 400 }, metadata: { rawInputTokens: 1500 },
+            }, age5d);
+            const over8d = writeAged("openai/over-8d.json", {
+                version: 1, id: "over-8d", savedAt: age8d, state: { blocks: [] },
+                stats: { contextTokens: 400 }, metadata: { rawInputTokens: 1500 },
+            }, age8d);
+            const over8dComp = writeAged("openai/over-8d.content-store.json", store1500Tok, age8d);
+
+            // Reversed thresholds (maxAgeDays=10, maxAgeDaysWithBlocks=7): 8d oversized must still survive (< max(10,7)).
+            const revRes = await gcSessionFiles({
+                dir, store, now, forceEnabled: true, maxAgeDays: 10, maxAgeDaysWithBlocks: 7,
+                imgRoot: path.join(dir, "retrieve", "img"),
+                textRoot: path.join(dir, "retrieve", "text"),
+                legacyRetrieveRoot: path.join(dir, "retrieve"),
+            });
+            assert.equal(revRes.removed, 0, "oversized uncompressed session must not expire earlier than maxAgeDays");
+            assert.equal(existsSync(over8d), true);
+
+            // Standard dual thresholds (maxAgeDays=4, maxAgeDaysWithBlocks=7):
+            // removes no-double (5d, not double-counted) and over-8d (8d >= 7d cap); keeps no-raw (5d) and over-5d (5d).
+            const res = await gcSessionFiles({
+                dir, store, now, forceEnabled: true, maxAgeDays: 4, maxAgeDaysWithBlocks: 7,
+                imgRoot: path.join(dir, "retrieve", "img"),
+                textRoot: path.join(dir, "retrieve", "text"),
+                legacyRetrieveRoot: path.join(dir, "retrieve"),
+            });
+            assert.equal(res.removed, 2);
+            assert.equal(existsSync(noDouble), false);
+            assert.equal(existsSync(noDoubleComp), false);
+            assert.equal(existsSync(over8d), false);
+            assert.equal(existsSync(over8dComp), false);
+            assert.equal(existsSync(noRaw), true);
+            assert.equal(existsSync(over5d), true);
+        });
+    } finally {
+        if (prevMaxTok === undefined) delete process.env.BILI_SESSION_GC_MAX_TOKENS;
+        else process.env.BILI_SESSION_GC_MAX_TOKENS = prevMaxTok;
+    }
+});
