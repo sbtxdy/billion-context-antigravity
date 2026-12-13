@@ -11,6 +11,7 @@ import { forgetAffinitySessions } from "./affinity-persist.js";
 import { stateDir } from "./paths.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
+import { shouldSkipGcForBackgroundIntegrity, type GcIntegrityGateOptions } from "./storage/integrity-check.js";
 
 /**
  * Session-file garbage collection (#1082). OPT-IN: disabled unless
@@ -289,6 +290,10 @@ export function registerGcMutationListener(listener: () => void): () => void {
     };
 }
 
+function emptyGcResult(): GcResult {
+    return { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, textDirsRemoved: 0, legacyRetrieveFilesRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
+}
+
 export async function gcSessionFiles(opts?: {
     dir?: string;
     store?: SessionStore;
@@ -299,7 +304,10 @@ export async function gcSessionFiles(opts?: {
     forceEnabled?: boolean;
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
-}): Promise<GcResult> {
+} & GcIntegrityGateOptions): Promise<GcResult> {
+    if (opts?.forceEnabled !== true && !gcConfigFromEnv().enabled) return emptyGcResult();
+    if (await shouldSkipGcForBackgroundIntegrity(opts)) return emptyGcResult();
+    if (opts?.deferWhileIntegrityInflight && !(opts.store ?? getStore()).enabled) return emptyGcResult();
     const dirKey = path.resolve(opts?.dir ?? sessionsDir());
     const existing = activeGcByDir.get(dirKey);
     if (existing) return existing;
@@ -349,18 +357,7 @@ async function runGcSessionFiles(opts?: {
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
 }): Promise<GcResult> {
-    const result: GcResult = {
-        removed: 0,
-        kept: 0,
-        unreadable: 0,
-        bytesFreed: 0,
-        companionsRemoved: 0,
-        imgDirsRemoved: 0,
-        textDirsRemoved: 0,
-        legacyRetrieveFilesRemoved: 0,
-        unifiedRemoved: 0,
-        zeroRefDeleted: 0,
-    };
+    const result = emptyGcResult();
     const envCfg = gcConfigFromEnv();
     const maxAgeWithBlocksMs =
         opts?.maxAgeDaysWithBlocks === null || opts?.maxAgeDaysWithBlocks === 0

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderNudgeText } from "../src/nudge-text.js";
+import { LARGE_RANGE_SPLIT_HINT, renderNudgeText } from "../src/nudge-text.js";
 import type {
   NudgeDecision,
   CompressibleRange,
@@ -536,5 +536,126 @@ test("anthropic lane note adds no blank-line artifacts beyond the baseline", () 
   assert.ok(
     anthropic.text.endsWith("ends the turn."),
     "the lane note is the final line, not a dangling separator",
+  );
+});
+
+test("large-range split hint appears only for >=80 msgs or >=120K compressible ranges", () => {
+  const small = renderNudgeText(
+    makeDecision({
+      compressibleRanges: [
+        {
+          startRef: "m00001",
+          endRef: "m00020",
+          count: 20,
+          tokens: 25_000,
+          toolPct: 0.8,
+          textPct: 0.2,
+        },
+      ],
+    }),
+  );
+  assert.ok(
+    !small.text.includes(LARGE_RANGE_SPLIT_HINT),
+    "small range must stay byte-identical without split hint",
+  );
+
+  const largeByMsgs = renderNudgeText(
+    makeDecision({
+      contextUsage: 0.82,
+      breakdown: { overLimit: 1 },
+      compressibleRanges: [
+        {
+          startRef: "m00003",
+          endRef: "m00048",
+          startIndex: 2,
+          endIndex: 47,
+          count: 46,
+          tokens: 40_000,
+          toolPct: 0.9,
+          textPct: 0.1,
+        },
+        {
+          startRef: "m00049",
+          endRef: "m00090",
+          startIndex: 48,
+          endIndex: 89,
+          count: 42,
+          tokens: 45_000,
+          toolPct: 0.9,
+          textPct: 0.1,
+        },
+      ],
+    }),
+    undefined,
+    {},
+    "anthropic",
+  );
+  assert.ok(
+    largeByMsgs.text.includes(LARGE_RANGE_SPLIT_HINT),
+    "adjacent ranges merging to >=80 msgs must emit large-range split hint",
+  );
+  assert.ok(
+    largeByMsgs.text.endsWith("ends the turn."),
+    "anthropic lane note must remain the final line after split hint",
+  );
+
+  const largeByTokens = renderNudgeText(
+    makeDecision({
+      contextUsage: 0.55,
+      compressibleRanges: [
+        {
+          startRef: "m00003",
+          endRef: "m00040",
+          count: 38,
+          tokens: 135_000,
+          toolPct: 0.85,
+          textPct: 0.15,
+        },
+      ],
+    }),
+  );
+  assert.ok(
+    largeByTokens.text.includes(LARGE_RANGE_SPLIT_HINT),
+    "gentle nudge with >=120K single range must also carry split hint",
+  );
+
+  const protectedOnlyLarge = renderNudgeText(
+    makeDecision({
+      compressibleRanges: [],
+      protectedRanges: [
+        {
+          startRef: "m00001",
+          endRef: "m00120",
+          count: 120,
+          tokens: 180_000,
+          tools: ["read_file"],
+        },
+      ],
+    }),
+  );
+  assert.ok(
+    !protectedOnlyLarge.text.includes(LARGE_RANGE_SPLIT_HINT),
+    "protected-only large span must not trigger split hint",
+  );
+
+  const t2 = renderNudgeText(
+    makeDecision({
+      tier: 2,
+      tierTargetBlocks: [],
+      compressibleRanges: [
+        {
+          startRef: "m00001",
+          endRef: "m00150",
+          count: 150,
+          tokens: 250_000,
+          toolPct: 0.9,
+          textPct: 0.1,
+        },
+      ],
+    }),
+  );
+  assert.ok(
+    !t2.text.includes(LARGE_RANGE_SPLIT_HINT),
+    "T2 distillation nudges fold blocks and must not emit T1 split hint",
   );
 });

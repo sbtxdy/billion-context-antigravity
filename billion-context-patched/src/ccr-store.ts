@@ -223,6 +223,11 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : null;
 }
 
+export function normalizeRetrieveRef(raw: unknown): string {
+    if (typeof raw !== "string") return "";
+    return raw.trim().replace(/^#+/, "");
+}
+
 export function parseRetrieveSliceArgs(args: Record<string, unknown>): {
     lineStart?: number;
     lineEnd?: number;
@@ -258,8 +263,7 @@ const REPEAT_SLICE_EXPORT_THRESHOLD = 3;
 
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
-    const rawRef = args.ref;
-    const ref = typeof rawRef === "string" ? rawRef.trim() : "";
+    const ref = normalizeRetrieveRef(args.ref);
     if (!ref) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
@@ -731,11 +735,24 @@ type SliceRetrieveEntry = { hash: string; count: number };
 const sliceRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
 const exactRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
 
+const DEFAULT_RETRIEVE_SLICE_MAX_LINES = 200;
+
 export function retrieveCallKey(
     ref: string,
     sliceArgs: ReturnType<typeof parseRetrieveSliceArgs>,
 ): string {
-    return `${ref}\0${sliceArgs.lineStart ?? ""}\0${sliceArgs.lineEnd ?? ""}\0${sliceArgs.pattern ?? ""}\0${sliceArgs.maxLines ?? ""}`;
+    const normRef = normalizeRetrieveRef(ref);
+    const hasSlice =
+        sliceArgs.lineStart !== undefined
+        || sliceArgs.lineEnd !== undefined
+        || sliceArgs.pattern !== undefined;
+    const normMaxLines =
+        !hasSlice
+            ? ""
+            : sliceArgs.maxLines === undefined || Math.floor(sliceArgs.maxLines) === DEFAULT_RETRIEVE_SLICE_MAX_LINES
+                ? ""
+                : String(Math.floor(sliceArgs.maxLines));
+    return `${normRef}\0${sliceArgs.lineStart ?? ""}\0${sliceArgs.lineEnd ?? ""}\0${sliceArgs.pattern ?? ""}\0${normMaxLines}`;
 }
 
 function getSessionHashCount(

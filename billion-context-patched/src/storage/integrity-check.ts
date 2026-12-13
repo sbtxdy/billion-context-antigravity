@@ -256,6 +256,78 @@ function attachWorkerStderr(worker: Worker, dbPath: string): void {
 /** Paths with a background check still running (close-time cache refresh
  * defers to the worker's own completion write). */
 const inflight = new Set<string>();
+const inflightWaiters = new Set<() => void>();
+
+function notifyInflightIdle(): void {
+    if (inflight.size > 0 || inflightWaiters.size === 0) return;
+    const waiters = Array.from(inflightWaiters);
+    inflightWaiters.clear();
+    for (const resolve of waiters) {
+        try {
+            resolve();
+        } catch {
+            // Best-effort waiter notification.
+        }
+    }
+}
+
+export function hasBackgroundIntegrityInflight(): boolean {
+    return inflight.size > 0;
+}
+
+export function waitForBackgroundIntegrityIdle(timeoutMs = 180_000): Promise<"idle" | "timeout"> {
+    if (inflight.size === 0) return Promise.resolve("idle");
+    return new Promise<"idle" | "timeout">((resolve) => {
+        let settled = false;
+        const onIdle = (): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            resolve("idle");
+        };
+        inflightWaiters.add(onIdle);
+        const timer =
+            Number.isFinite(timeoutMs) && timeoutMs > 0
+                ? setTimeout(() => {
+                      if (settled) return;
+                      settled = true;
+                      inflightWaiters.delete(onIdle);
+                      resolve("timeout");
+                  }, Math.floor(timeoutMs))
+                : undefined;
+        timer?.unref?.();
+    });
+}
+
+export interface GcIntegrityGateOptions {
+    deferWhileIntegrityInflight?: boolean;
+    skipIfIntegrityInflight?: boolean;
+    integrityWaitTimeoutMs?: number;
+    isIntegrityInflight?: () => boolean;
+    waitForIntegrityIdle?: (timeoutMs?: number) => Promise<"idle" | "timeout">;
+}
+
+/** Coordinate session-gc sweeps with background quick_check so startup/periodic
+ *  deletes do not write large WAL batches while the read-only quick_check worker
+ *  pins a WAL read mark. Returns true when this GC pass should be skipped. */
+export async function shouldSkipGcForBackgroundIntegrity(opts?: GcIntegrityGateOptions): Promise<boolean> {
+    if (!opts?.skipIfIntegrityInflight && !opts?.deferWhileIntegrityInflight) return false;
+    const isInflight = opts.isIntegrityInflight ?? hasBackgroundIntegrityInflight;
+    if (!isInflight()) return false;
+    if (opts.skipIfIntegrityInflight) {
+        loggerLog("debug", "[gc] skipping scheduled sweep while background quick_check is still in flight");
+        return true;
+    }
+    const waitMs = opts.integrityWaitTimeoutMs ?? 180_000;
+    loggerLog("info", "[gc] deferring startup sweep until background quick_check completes (avoids pinning WAL frames)");
+    const waitFn = opts.waitForIntegrityIdle ?? waitForBackgroundIntegrityIdle;
+    const outcome = await waitFn(waitMs);
+    if (outcome === "timeout") {
+        loggerLog("warn", `[gc] startup sweep timed out after ${waitMs}ms waiting for background quick_check; skipping boot pass (next periodic sweep will retry)`);
+        return true;
+    }
+    return false;
+}
 
 /** Fire-and-forget background quick_check on a second read-only connection
  * (#4609). Records the outcome for the operator's alarms (ok or fail —
@@ -289,12 +361,17 @@ export function scheduleBackgroundIntegrityCheck(
         attachWorkerStderr(worker, dbPath);
     } catch (err) {
         inflight.delete(dbPath);
+        notifyInflightIdle();
         loggerLog("warn", `[storage] background quick_check could not start for ${dbPath}: ${String(err)} — the store serves unverified; the next boot rechecks`);
         return;
     }
     const finish = (fn: () => void): void => {
         inflight.delete(dbPath);
-        fn();
+        try {
+            fn();
+        } finally {
+            notifyInflightIdle();
+        }
     };
     worker.on("message", (msg: { ok?: boolean; corrupt?: boolean; verdict?: string; error?: string }) => {
         finish(() => {

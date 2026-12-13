@@ -216,12 +216,12 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     const gcCfg = gcConfigFromEnv();
     if (getStore().enabled) {
         if (gcCfg.enabled) {
-            void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
+            void gcSessionFiles({ deferWhileIntegrityInflight: true }).catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
         }
         // Keep the periodic tick armed so hot-enabling sessions.gc in the dashboard
         // takes effect without restarting the proxy (gcSessionFiles exits immediately when disabled).
         const gcTimer = setInterval(() => {
-            void gcSessionFiles().catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
+            void gcSessionFiles({ skipIfIntegrityInflight: true }).catch((err) => log("warn", `[gc] sweep failed: ${String(err)}`));
         }, gcCfg.intervalMs);
         gcTimer.unref?.();
     }

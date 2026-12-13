@@ -19,6 +19,8 @@ import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "./ingest-clean.js";
+import { computeFoldCreditTokens } from "./fold-credit.js";
+import { currentCalibrationFactor } from "./util.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import {
     auditCompressedBlock,
@@ -50,6 +52,7 @@ export type RewriteCtx = {
      *  one falls back to the live recompute below. */
     lastNudge?: NudgeDecision;
     absorbViewMode?: AbsorbViewMode;
+    upstreamOrigin?: string;
 };
 
 
@@ -2138,20 +2141,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             msg += staged;
             logMsg += staged;
         }
-        // The fold materializes only at the NEXT request's processTurn; the
-        // post-compress re-request re-sends the unfolded history (prefix-cache
-        // friendly), so usage reports until then over-report. Net the savings
-        // out immediately and keep them as a credit the usage recorders apply,
-        // so the next nudge decision sees post-compress reality instead of
-        // re-firing on the stale pre-compress number (#252 double-inject).
-        ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + liveTokensCompressed;
-        // #1911: deliberately NO estimate fallback here. Writing viewTokens − S
-        // into lastInputTokens would leave an estimate-grade value in a
-        // usage-grade field (source stays "usage") and arm kernel context-space
-        // truncation differently from master — mid-history rewrites that break
-        // the #1592 render contract (proven by A/B on fold-round2-shape).
-        // Zero-baseline sessions are handled by the existing #728 machinery.
-        ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - liveTokensCompressed);
+        // Net post-fold savings into compressCreditTokens/lastInputTokens (#252, #1911: no estimate fallback).
+        const preFoldUsageTokens = ctx.session.stats.lastInputTokens;
+        const creditKFactor = currentCalibrationFactor(ctx.session.stats, ctx.session.metadata?.lastModel);
+        const creditOrigin = ctx.upstreamOrigin ?? ctx.session.meta?.upstreamOrigin ?? (typeof ctx.session.metadata?.upstreamOrigin === "string" ? ctx.session.metadata.upstreamOrigin : undefined);
+        const creditTokens = computeFoldCreditTokens({ liveTokensCompressed, viewTokens, postCtx, preFoldUsageTokens, lastInputTokensSource: ctx.session.stats.lastInputTokensSource, kFactor: creditKFactor, kOrigin: ctx.session.stats.calibratedEstimateOrigin, upstreamOrigin: creditOrigin });
+        ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + creditTokens;
+        ctx.session.stats.lastInputTokens = Math.max(0, ctx.session.stats.lastInputTokens - creditTokens);
+        if (creditTokens !== liveTokensCompressed && creditKFactor !== undefined) {
+            ctx.log(`[acp-compress-credit] calibrated credit=${creditTokens} (raw=${liveTokensCompressed}, k=${creditKFactor.toFixed(2)}, preFold=${preFoldUsageTokens} -> post=${ctx.session.stats.lastInputTokens})`);
+        }
         // #1387: post-compress snapshot / stop signal ride on the netted
         // (post-compress) token count, matching what the next turn sees.
         // #2404: base the "remaining ranges" on this request's pre-fold offer

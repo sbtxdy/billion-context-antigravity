@@ -1,0 +1,186 @@
+import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+
+const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
+const IN_TURN_MAX_RETRIEVE_HITS = 8;
+const IN_TURN_MAX_RETRIEVE_ROUNDS = 4;
+const IN_TURN_MAX_SEARCH_HITS = 8;
+
+interface TurnRetrieveBudgetState {
+    deliveredKeys: Set<string>;
+    hits: number;
+    rounds: number;
+    inlineTokens: number;
+    searchHits: number;
+    consecutivePausedOnlyRounds: number;
+    countByRef: Map<string, number>;
+    exportedPathByRef: Map<string, string>;
+}
+
+interface RoundRetrieveTracking {
+    executedRetrieve: boolean;
+    executedUsefulWork: boolean;
+    hadPausedOrSkipped: boolean;
+    lastDeliveredRetrieveIdx: number;
+    retrievedInlineTokens: number;
+}
+
+export function createTurnRetrieveBudgetState(): TurnRetrieveBudgetState {
+    return {
+        deliveredKeys: new Set<string>(),
+        hits: 0,
+        rounds: 0,
+        inlineTokens: 0,
+        searchHits: 0,
+        consecutivePausedOnlyRounds: 0,
+        countByRef: new Map<string, number>(),
+        exportedPathByRef: new Map<string, string>(),
+    };
+}
+
+export function createRoundRetrieveTracking(): RoundRetrieveTracking {
+    return {
+        executedRetrieve: false,
+        executedUsefulWork: false,
+        hadPausedOrSkipped: false,
+        lastDeliveredRetrieveIdx: -1,
+        retrievedInlineTokens: 0,
+    };
+}
+
+export function evaluateInTurnRetrieveOrSearchGate(input: {
+    state: TurnRetrieveBudgetState;
+    roundState: RoundRetrieveTracking;
+    round: number;
+    toolName: string;
+    isRetrieveCall: boolean;
+    isSearchCall: boolean;
+    rawRetrieveRef: string;
+    loopContextLimit: number;
+    currentLoopTokens: number;
+    log: (msg: string) => void;
+}): ProxyToolResult | undefined {
+    const { state, roundState, round, toolName, isRetrieveCall, isSearchCall, rawRetrieveRef } = input;
+    const projectedLoopTokens = input.currentLoopTokens + roundState.retrievedInlineTokens;
+    if (
+        isRetrieveCall &&
+        state.hits >= 2 &&
+        input.loopContextLimit > 0 &&
+        projectedLoopTokens >= input.loopContextLimit * 0.90
+    ) {
+        input.log(
+            `[acp-loop] round ${round}: blocked ${toolName} under high context pressure (${projectedLoopTokens}/${input.loopContextLimit} tok, ${state.hits} retrieve(s) / ~${state.inlineTokens} tok already inline this turn)`,
+        );
+        return toolFail(
+            `[${toolName} PAUSED: context is at ${Math.round((projectedLoopTokens / input.loopContextLimit) * 100)}% (${projectedLoopTokens}/${input.loopContextLimit} tok) after ${state.hits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
+        );
+    }
+    if (isRetrieveCall && rawRetrieveRef && state.exportedPathByRef.has(rawRetrieveRef)) {
+        const exportedPath = state.exportedPathByRef.get(rawRetrieveRef)!;
+        input.log(`[acp-loop] round ${round}: skipped ${toolName} for #${rawRetrieveRef} (already exported this turn)`);
+        return toolOk(
+            `[${toolName} skipped: #${rawRetrieveRef} was already exported in full to ${exportedPath} earlier in this turn. Finish this step and read ${exportedPath} with your file tool, or answer using the slices already returned above.]`,
+        );
+    }
+    if (isRetrieveCall && rawRetrieveRef && (state.countByRef.get(rawRetrieveRef) ?? 0) >= IN_TURN_PER_REF_RETRIEVE_LIMIT) {
+        const count = state.countByRef.get(rawRetrieveRef) ?? 0;
+        input.log(`[acp-loop] round ${round}: paused ${toolName} for #${rawRetrieveRef} (per-ref in-turn limit ${IN_TURN_PER_REF_RETRIEVE_LIMIT})`);
+        return toolOk(
+            `[${toolName} PAUSED for #${rawRetrieveRef}: already retrieved ${count}× in this turn. Stop re-paging #${rawRetrieveRef} and use the slices or exported file already returned above.]`,
+        );
+    }
+    if (isRetrieveCall && state.hits >= IN_TURN_MAX_RETRIEVE_HITS) {
+        input.log(`[acp-loop] round ${round}: paused ${toolName} (in-turn retrieve hit limit ${IN_TURN_MAX_RETRIEVE_HITS})`);
+        return toolOk(
+            `[${toolName} PAUSED: reached ${state.hits} in-turn retrieval(s) (budget ${IN_TURN_MAX_RETRIEVE_HITS}). Stop paging archived blobs and produce your response or host tool call now using the retrieved content above.]`,
+        );
+    }
+    if (isRetrieveCall && round >= 2 && state.rounds >= IN_TURN_MAX_RETRIEVE_ROUNDS) {
+        input.log(`[acp-loop] round ${round}: paused ${toolName} (in-turn retrieve round limit ${IN_TURN_MAX_RETRIEVE_ROUNDS})`);
+        return toolOk(
+            `[${toolName} PAUSED: reached ${state.rounds} in-turn retrieval round(s) (budget ${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds / ${IN_TURN_MAX_RETRIEVE_HITS} hits). Stop serial paging and produce your response or host tool call now using the retrieved content above; batch multiple ${toolName} calls in one turn when needed.]`,
+        );
+    }
+    if (isSearchCall && state.searchHits >= IN_TURN_MAX_SEARCH_HITS) {
+        input.log(`[acp-loop] round ${round}: paused search_context (in-turn search hit limit ${IN_TURN_MAX_SEARCH_HITS})`);
+        return toolOk(
+            `[search_context PAUSED: reached ${state.searchHits} in-turn search(es) (budget ${IN_TURN_MAX_SEARCH_HITS}). Stop issuing additional search_context queries this turn and produce your response or host tool call now using the matches already returned above.]`,
+        );
+    }
+    return undefined;
+}
+
+export function recordExecutedProxyToolOutcome(input: {
+    state: TurnRetrieveBudgetState;
+    roundState: RoundRetrieveTracking;
+    toolName: string;
+    argumentsText: string;
+    isRetrieveCall: boolean;
+    isSearchCall: boolean;
+    rawRetrieveRef: string;
+    result: ProxyToolResult;
+    calFactor: number;
+    resultIndex: number;
+}): void {
+    const { state, roundState, toolName, isRetrieveCall, isSearchCall, rawRetrieveRef, result } = input;
+    if (isRetrieveCall && rawRetrieveRef && result.exportedPath) {
+        state.exportedPathByRef.set(rawRetrieveRef, result.exportedPath);
+    }
+    if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${toolName} skipped:`)) {
+        state.hits += 1;
+        roundState.executedRetrieve = true;
+        roundState.executedUsefulWork = true;
+        roundState.lastDeliveredRetrieveIdx = input.resultIndex;
+        const estInlineTok = Math.ceil(((result.text.length + input.argumentsText.length) / 4) * input.calFactor);
+        roundState.retrievedInlineTokens += estInlineTok;
+        state.inlineTokens += estInlineTok;
+        if (rawRetrieveRef) {
+            state.countByRef.set(rawRetrieveRef, (state.countByRef.get(rawRetrieveRef) ?? 0) + 1);
+        }
+        return;
+    }
+    if (isRetrieveCall && (result.text.startsWith(`[${toolName} skipped:`) || result.text.startsWith(`[${toolName} BLOCKED:`))) {
+        roundState.hadPausedOrSkipped = true;
+        return;
+    }
+    if (isSearchCall && result.outcome === "success" && !result.text.startsWith("[search_context skipped:")) {
+        state.searchHits += 1;
+        roundState.executedUsefulWork = true;
+        return;
+    }
+    if (isSearchCall && result.text.startsWith("[search_context skipped:")) {
+        roundState.hadPausedOrSkipped = true;
+        return;
+    }
+    roundState.executedUsefulWork = true;
+}
+
+export function finishRetrieveRound(
+    state: TurnRetrieveBudgetState,
+    roundState: RoundRetrieveTracking,
+    proxyResults: Array<{ name: string; result: string }>,
+    realCalls: number,
+): void {
+    if (!roundState.executedRetrieve) return;
+    state.rounds += 1;
+    if (realCalls !== 0 || roundState.lastDeliveredRetrieveIdx < 0) return;
+    if (state.hits < IN_TURN_MAX_RETRIEVE_HITS && state.rounds < IN_TURN_MAX_RETRIEVE_ROUNDS) return;
+    const entry = proxyResults[roundState.lastDeliveredRetrieveIdx];
+    if (!entry || entry.result.includes("BUDGET WARNING:")) return;
+    const why =
+        state.hits >= IN_TURN_MAX_RETRIEVE_HITS
+            ? `${state.hits}/${IN_TURN_MAX_RETRIEVE_HITS} hits`
+            : `${state.rounds}/${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds`;
+    entry.result = `${entry.result}\n\n[${entry.name} BUDGET REACHED (${why} this turn): do NOT call ${entry.name} again in this turn — further calls will be paused and waste an extra round. Produce your response or host tool call now using the content above.]`;
+}
+
+export function noteConsecutivePausedOnlyRound(
+    state: TurnRetrieveBudgetState,
+    roundState: RoundRetrieveTracking,
+    reRequest: boolean,
+): number {
+    state.consecutivePausedOnlyRounds =
+        reRequest && roundState.hadPausedOrSkipped && !roundState.executedUsefulWork
+            ? state.consecutivePausedOnlyRounds + 1
+            : 0;
+    return state.consecutivePausedOnlyRounds;
+}

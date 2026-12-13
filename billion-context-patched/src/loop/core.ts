@@ -24,7 +24,7 @@ import {
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../ccr-store.js";
+import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, normalizeRetrieveRef, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../ccr-store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -41,12 +41,9 @@ import { log as loggerLog } from "../logger.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, normalizeUpstreamOrigin, promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
+import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
 
 export const MAX_LOOP_ROUNDS = 10;
-const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
-const IN_TURN_MAX_RETRIEVE_HITS = 8;
-const IN_TURN_MAX_RETRIEVE_ROUNDS = 4;
-const IN_TURN_MAX_SEARCH_HITS = 8;
 const IN_TURN_MARKER_CONSOLIDATE_MIN = 3;
 
 /** Keep the shared view's identity without expanding long histories into function arguments. */
@@ -590,7 +587,7 @@ export function executeProxyTool(
         return executeAbsorb(args, callId, absorb, { ...ctx, viewMode: ctx.absorbViewMode ?? "inline-summary" });
     }
     if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        const rawRef = typeof args.ref === "string" ? args.ref.trim() : "";
+        const rawRef = normalizeRetrieveRef(args.ref);
         const callKey = rawRef ? retrieveCallKey(rawRef, parseRetrieveSliceArgs(args)) : "";
         if (callKey && turnDeliveredRetrieveKeys?.has(callKey)) {
             return toolOk(`[${toolName} skipped: #${rawRef} with identical parameters was already returned earlier in this same turn — use the preceding tool result above instead of re-fetching.]`);
@@ -701,15 +698,9 @@ export async function* runCompressLoop(
     let deferredFoldForNextTurn = false;
     const deferContinuationFold = (): boolean => ctx.continuationReplay === true && !inLoopFoldMaterialized;
     let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
-    const turnDeliveredRetrieveKeys = new Set<string>();
+    const retrieveBudget = createTurnRetrieveBudgetState();
     let round1ReportedInputTokens = 0;
     let latestRoundInputTokens = 0;
-    let turnRetrieveHits = 0;
-    let turnRetrieveRounds = 0;
-    let turnRetrievedInlineTokens = 0;
-    let turnSearchHits = 0;
-    const turnRetrieveCountByRef = new Map<string, number>();
-    const turnExportedRetrievePathByRef = new Map<string, string>();
     interface PersistentLoopBaseline {
         lastInputTokens: number;
         lastUsageGradeTokens: number | undefined;
@@ -1571,8 +1562,7 @@ export async function* runCompressLoop(
             }
 
             let realCalls = 0;
-            let roundExecutedRetrieve = false;
-            let roundRetrievedInlineTokens = 0;
+            const roundRetrieve = createRoundRetrieveTracking();
             const realToolCalls: ToolCallEmit[] = [];
             const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
             type RoundMarkerEntry =
@@ -1615,76 +1605,44 @@ export async function* runCompressLoop(
                     }
                     const isRetrieveCall = ccrEnabled(ctx.session) && call.name === retrieveToolName(ctx.session);
                     const isSearchCall = call.name === "search_context";
-                    const rawRetrieveRef = isRetrieveCall && typeof parsedArgs.ref === "string" ? parsedArgs.ref.trim() : "";
-                    const loopContextLimit = ctx.config.modelContextLimit ?? 0;
+                    const rawRetrieveRef = isRetrieveCall ? normalizeRetrieveRef(parsedArgs.ref) : "";
                     const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
-                    const projectedLoopTokens = currentLoopTokens + roundRetrievedInlineTokens;
                     let result: ProxyToolResult;
-                    if (
-                        isRetrieveCall &&
-                        turnRetrieveHits >= 2 &&
-                        loopContextLimit > 0 &&
-                        projectedLoopTokens >= loopContextLimit * 0.90
-                    ) {
-                        ctx.log(`[acp-loop] round ${round}: blocked ${call.name} under high context pressure (${projectedLoopTokens}/${loopContextLimit} tok, ${turnRetrieveHits} retrieve(s) / ~${turnRetrievedInlineTokens} tok already inline this turn)`);
-                        result = toolFail(
-                            `[${call.name} PAUSED: context is at ${Math.round((projectedLoopTokens / loopContextLimit) * 100)}% (${projectedLoopTokens}/${loopContextLimit} tok) after ${turnRetrieveHits} in-turn retrieval(s). Stop paging raw archived blobs into this turn — call compress on consumed spans first, or use files/facts already retrieved above.]`,
-                        );
-                    } else if (isRetrieveCall && rawRetrieveRef && turnExportedRetrievePathByRef.has(rawRetrieveRef)) {
-                        const exportedPath = turnExportedRetrievePathByRef.get(rawRetrieveRef)!;
-                        ctx.log(`[acp-loop] round ${round}: skipped ${call.name} for #${rawRetrieveRef} (already exported this turn)`);
-                        result = toolOk(
-                            `[${call.name} skipped: #${rawRetrieveRef} was already exported in full to ${exportedPath} earlier in this turn. Finish this step and read ${exportedPath} with your file tool, or answer using the slices already returned above.]`,
-                        );
-                    } else if (
-                        isRetrieveCall &&
-                        rawRetrieveRef &&
-                        (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) >= IN_TURN_PER_REF_RETRIEVE_LIMIT
-                    ) {
-                        const count = turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0;
-                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} for #${rawRetrieveRef} (per-ref in-turn limit ${IN_TURN_PER_REF_RETRIEVE_LIMIT})`);
-                        result = toolOk(
-                            `[${call.name} PAUSED for #${rawRetrieveRef}: already retrieved ${count}× in this turn. Stop re-paging #${rawRetrieveRef} and use the slices or exported file already returned above.]`,
-                        );
-                    } else if (isRetrieveCall && turnRetrieveHits >= IN_TURN_MAX_RETRIEVE_HITS) {
-                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve hit limit ${IN_TURN_MAX_RETRIEVE_HITS})`);
-                        result = toolOk(
-                            `[${call.name} PAUSED: reached ${turnRetrieveHits} in-turn retrieval(s) (budget ${IN_TURN_MAX_RETRIEVE_HITS}). Stop paging archived blobs and produce your response or host tool call now using the retrieved content above.]`,
-                        );
-                    } else if (isRetrieveCall && round >= 2 && turnRetrieveRounds >= IN_TURN_MAX_RETRIEVE_ROUNDS) {
-                        ctx.log(`[acp-loop] round ${round}: paused ${call.name} (in-turn retrieve round limit ${IN_TURN_MAX_RETRIEVE_ROUNDS})`);
-                        result = toolOk(
-                            `[${call.name} PAUSED: reached ${turnRetrieveRounds} in-turn retrieval round(s) (budget ${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds / ${IN_TURN_MAX_RETRIEVE_HITS} hits). Stop serial paging and produce your response or host tool call now using the retrieved content above; batch multiple ${call.name} calls in one turn when needed.]`,
-                        );
-                    } else if (isSearchCall && turnSearchHits >= IN_TURN_MAX_SEARCH_HITS) {
-                        ctx.log(`[acp-loop] round ${round}: paused search_context (in-turn search hit limit ${IN_TURN_MAX_SEARCH_HITS})`);
-                        result = toolOk(
-                            `[search_context PAUSED: reached ${turnSearchHits} in-turn search(es) (budget ${IN_TURN_MAX_SEARCH_HITS}). Stop issuing additional search_context queries this turn and produce your response or host tool call now using the matches already returned above.]`,
-                        );
+                    const gated = evaluateInTurnRetrieveOrSearchGate({
+                        state: retrieveBudget,
+                        roundState: roundRetrieve,
+                        round,
+                        toolName: call.name,
+                        isRetrieveCall,
+                        isSearchCall,
+                        rawRetrieveRef,
+                        loopContextLimit: ctx.config.modelContextLimit ?? 0,
+                        currentLoopTokens,
+                        log: ctx.log,
+                    });
+                    if (gated !== undefined) {
+                        roundRetrieve.hadPausedOrSkipped = true;
+                        result = gated;
                     } else {
                         result = await withSessionLock(ctx.session, async () => {
                             const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
-                            const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, turnDeliveredRetrieveKeys);
+                            const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, retrieveBudget.deliveredKeys);
                             const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
                             if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
                             return r;
                         });
-                        if (isRetrieveCall && rawRetrieveRef && result.exportedPath) {
-                            turnExportedRetrievePathByRef.set(rawRetrieveRef, result.exportedPath);
-                        }
-                        if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${call.name} skipped:`)) {
-                            turnRetrieveHits += 1;
-                            roundExecutedRetrieve = true;
-                            const calFactor = Math.min(2.0, Math.max(1.0, currentCalibrationFactor(ctx.session.stats) ?? 1.0));
-                            const estInlineTok = Math.ceil(((result.text.length + call.arguments.length) / 4) * calFactor);
-                            roundRetrievedInlineTokens += estInlineTok;
-                            turnRetrievedInlineTokens += estInlineTok;
-                            if (rawRetrieveRef) {
-                                turnRetrieveCountByRef.set(rawRetrieveRef, (turnRetrieveCountByRef.get(rawRetrieveRef) ?? 0) + 1);
-                            }
-                        } else if (isSearchCall && result.outcome === "success" && !result.text.startsWith("[search_context skipped:")) {
-                            turnSearchHits += 1;
-                        }
+                        recordExecutedProxyToolOutcome({
+                            state: retrieveBudget,
+                            roundState: roundRetrieve,
+                            toolName: call.name,
+                            argumentsText: call.arguments,
+                            isRetrieveCall,
+                            isSearchCall,
+                            rawRetrieveRef,
+                            result,
+                            calFactor: Math.min(2.0, Math.max(1.0, currentCalibrationFactor(ctx.session.stats) ?? 1.0)),
+                            resultIndex: proxyResults.length,
+                        });
                     }
                     if (round === MAX_LOOP_ROUNDS - 1) {
                         result = {
@@ -1780,7 +1738,7 @@ export async function* runCompressLoop(
                     }
                 }
             }
-            if (roundExecutedRetrieve) turnRetrieveRounds += 1;
+            finishRetrieveRound(retrieveBudget, roundRetrieve, proxyResults, realCalls);
 
             if (ctx.debug) {
                 const callSummary = allCalls.map(c => {
@@ -2273,6 +2231,15 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                if (!signal?.aborted) ctx.onTurnDelivered?.();
+                yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
+                return;
+            }
+
+            const pausedStreak = noteConsecutivePausedOnlyRound(retrieveBudget, roundRetrieve, reRequest);
+            if (pausedStreak >= 2) {
+                ctx.log(`[acp-loop] round ${round}: ${pausedStreak} consecutive paused/skipped-only retrieve/search rounds; completing gracefully instead of spinning`);
+                loggerLog("warn", `[acp-loop] breaking after ${pausedStreak} consecutive paused/skipped-only retrieve/search rounds (session ${ctx.session.id})`);
                 if (!signal?.aborted) ctx.onTurnDelivered?.();
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;

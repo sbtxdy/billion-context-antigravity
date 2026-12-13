@@ -95,43 +95,43 @@ function formatBlockMap(spans: BlockSpan[]): string {
   return `Active blocks (${spans.length}): ${prefix}${items.join(" · ")}`;
 }
 
-export function formatRanges(
+interface MergedRangeEntry {
+  startRef: string;
+  endRef: string;
+  startNum: number;
+  endNum: number;
+  startPos: number;
+  endPos: number;
+  count: number;
+  tokens: number;
+  userMsgs: number;
+  compressibleTokens: number;
+  compressibleCount: number;
+  protectedTokens: number;
+  protectedCount: number;
+  protectedTools: string[];
+  toolPct: number;
+  textPct: number;
+  dangerous: boolean;
+  noMergeBefore: boolean;
+}
+
+const LARGE_RANGE_SPLIT_MIN_MSGS = 80;
+const LARGE_RANGE_SPLIT_MIN_TOKENS = 120_000;
+
+export const LARGE_RANGE_SPLIT_HINT =
+  "Large-range split rule: for any single range >=80 msgs or >=120K tokens, split it into 2–3 logical sub-ranges inside the SAME single compress call (keeps each summary safely under the per-summary character cap), and leave recent actively-used file reads/working state unfolded to avoid immediate re-reads.";
+
+function mergeRangeEntries(
   compressible: CompressibleRange[],
   protectedRanges: ProtectedRange[],
-): string {
-  if (compressible.length === 0 && protectedRanges.length === 0) {
-    return "[No specific ranges detected — compress any consumed content.]";
-  }
-
-  // Merge compressible + protected into a single oldest-first list, mirroring
-  // opencode-acp's formatCompressibleRanges. Splitting them into two sections
-  // lost the time order and hid overlaps; a range can be partly compressible
-  // and partly protected, which only the merged view shows correctly.
-  interface Merged {
-    startRef: string;
-    endRef: string;
-    startNum: number;
-    endNum: number;
-    startPos: number;
-    endPos: number;
-    count: number;
-    tokens: number;
-    userMsgs: number;
-    compressibleTokens: number;
-    compressibleCount: number;
-    protectedTokens: number;
-    protectedCount: number;
-    protectedTools: string[];
-    toolPct: number;
-    textPct: number;
-    dangerous: boolean;
-    noMergeBefore: boolean;
-  }
+): MergedRangeEntry[] {
+  if (compressible.length === 0 && protectedRanges.length === 0) return [];
   const refNum = (ref: string): number => {
     const m = ref.match(/\d+/);
     return m ? parseInt(m[0], 10) : 0;
   };
-  const entries: Merged[] = [];
+  const entries: MergedRangeEntry[] = [];
   for (const r of compressible) {
     entries.push({
       startRef: r.startRef,
@@ -181,7 +181,7 @@ export function formatRanges(
   // then yields endpoints resolveBoundaries collapses to a tiny slice (#887).
   entries.sort((a, b) => a.startPos - b.startPos || a.startNum - b.startNum);
   // Merge positionally adjacent/overlapping ranges (gap ≤ 1 slot).
-  const merged: Merged[] = [];
+  const merged: MergedRangeEntry[] = [];
   for (const e of entries) {
     const last = merged[merged.length - 1];
     // #3192/#3205: a dead-hole boundary has no index gap, so position adjacency
@@ -205,6 +205,13 @@ export function formatRanges(
       merged.push({ ...e });
     }
   }
+  return merged;
+}
+
+function formatMergedRanges(merged: MergedRangeEntry[]): string {
+  if (merged.length === 0) {
+    return "[No specific ranges detected — compress any consumed content.]";
+  }
   const userNote = (n: number): string =>
     n > 0 ? ` · ${n} user msg${n > 1 ? "s" : ""}` : "";
   const lines = merged.map((e) => {
@@ -225,6 +232,17 @@ export function formatRanges(
     return `  ${lo}–${hi}  ${e.count} msgs  ${formatK(e.tokens)} [tool ${e.toolPct}% | text ${e.textPct}%]${userNote(e.userMsgs)}${suffix}`;
   });
   return `Compressible ranges (${merged.length}, oldest first):\n${lines.join("\n")}`;
+}
+
+export function formatRanges(
+  compressible: CompressibleRange[],
+  protectedRanges: ProtectedRange[],
+): string {
+  // Merge compressible + protected into a single oldest-first list, mirroring
+  // opencode-acp's formatCompressibleRanges. Splitting them into two sections
+  // lost the time order and hid overlaps; a range can be partly compressible
+  // and partly protected, which only the merged view shows correctly.
+  return formatMergedRanges(mergeRangeEntries(compressible, protectedRanges));
 }
 
 const DEFAULT_T2_GUIDANCE = `Your tier-1 compression summaries have accumulated. Distill them into a single denser tier-2 summary. Use block IDs as boundaries (startId and endId as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-2 block as well — apply HOW TO COMPRESS to those raw messages and the TIER 2 distillation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
@@ -290,10 +308,17 @@ export function renderNudgeText(
   protocol?: NudgeProtocol,
 ): RenderedNudge {
   const breakdownStr = formatBreakdown(decision.contextBreakdown);
-  const rangesStr = formatRanges(
+  const mergedRanges = mergeRangeEntries(
     decision.compressibleRanges,
     decision.protectedRanges ?? [],
   );
+  const rangesStr = formatMergedRanges(mergedRanges);
+  const hasLargeRange = mergedRanges.some(
+    (e) =>
+      e.compressibleCount >= LARGE_RANGE_SPLIT_MIN_MSGS ||
+      e.compressibleTokens >= LARGE_RANGE_SPLIT_MIN_TOKENS,
+  );
+  const largeRangeNote = hasLargeRange ? LARGE_RANGE_SPLIT_HINT : null;
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
   const howTo = howToCompressSection(prompts, sections);
@@ -352,6 +377,7 @@ export function renderNudgeText(
         ...(blockMapStr ? ["", blockMapStr] : []),
         "",
         ONE_CALL_HINT,
+        ...(largeRangeNote === null ? [] : ["", largeRangeNote]),
         ...(laneNote === null ? [] : ["", laneNote]),
       ]).join("\n"),
     };
@@ -370,6 +396,7 @@ export function renderNudgeText(
       ...(blockMapStr ? ["", blockMapStr] : []),
       "",
       `💡 If you compress, fold the ranges you keep in ONE call — ONE plain string holding every range, each block starting with its 'mNNNNN–mNNNNN topic' header line (a valid JSON string: \\" and \\n). Ranges the task still needs can wait — they reappear in later nudges.`,
+      ...(largeRangeNote === null ? [] : ["", largeRangeNote]),
       ...(laneNote === null ? [] : ["", laneNote]),
     ]).join("\n"),
   };
