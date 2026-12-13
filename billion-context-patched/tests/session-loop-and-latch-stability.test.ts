@@ -2198,7 +2198,7 @@ test("prepareGoogle coordinates snipYieldGranted with self-heal and skips stale 
     assert.ok((prepStillHigh.sanctionedTailTexts?.length ?? 0) > 0);
 });
 
-test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and preserves compress nudge when hardCliff snips excludeTools", async () => {
+test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and suppresses stale pre-snip nudge on first hardCliff relief even with excludeTools", async () => {
     const modelLimit = 512_000;
     const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19999", modelLimit, {
         maxContextLimit: "78%",
@@ -2285,9 +2285,10 @@ test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and preserv
     assert.ok(jumpLogs2.some((l) => l.includes("gate=emergency-snip")), "Turn 2 without fold must fire emergency-snip");
     assert.ok(((sJump.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
 
-    // 2. HardCliff (>= 92%) snip archiving excludeTools (read_file) drops usage < 78%:
-    //    must keep the compress nudge so the model folds cleanly instead of re-fetching via acp_retrieve.
-    const sExcl = createSession("hardcliff-snip-exclude-tools-keeps-nudge");
+    // 2. HardCliff (>= 92%) first snip archiving excludeTools (read_file) drops usage < 78%:
+    //    suppresses the stale pre-snip nudge on first relief (sawtooth streak < 2, 8b239ea)
+    //    while logging softExcluded= so repeated sawtooth snips can still escalate to compress.
+    const sExcl = createSession("hardcliff-snip-exclude-tools-suppresses-first-relief");
     sExcl.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
     storeEffectiveCcr(sExcl, { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] });
     settleUsageReport(sExcl, { total: 475_000, reportedCached: 460_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
@@ -2312,8 +2313,7 @@ test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and preserv
         "http://127.0.0.1:19999",
         fakeReq(),
     );
-    assert.equal(pExcl.nudgeOutcome, "injected", "compress nudge must NOT be suppressed when emergency-snip archived excludeTools");
-    assert.ok((pExcl.sanctionedTailTexts?.length ?? 0) > 0);
-    assert.ok(exclLogs.some((l) => l.includes("keeping compress nudge so the model folds cleanly")));
-    assert.equal(exclLogs.some((l) => l.includes("skipping stale pre-snip nudge")), false);
+    assert.equal(pExcl.nudgeOutcome, "gated", "stale pre-snip nudge must be suppressed when first hardCliff relief drops usage < maxContextLimitPct");
+    assert.equal(pExcl.pendingNudgeLatch, undefined, "suppressed pre-snip nudge must not latch");
+    assert.ok(exclLogs.some((l) => l.includes("skipping stale pre-snip nudge") && l.includes("softExcluded=")));
 });
