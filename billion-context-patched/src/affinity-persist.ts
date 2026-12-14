@@ -296,6 +296,23 @@ export function _resetAffinityPersistForTest(): void {
     timer = null;
 }
 
+/** Return stale orphan prefix-affinity session IDs older than `orphanCutoffMs`
+ *  that are absent from the live SQLite/file session sets and in-memory cache. */
+export function collectStaleOrphanAffinities(opts: {
+    orphanCutoffMs: number;
+    liveSessionIds: ReadonlySet<string>;
+    isProtected?: (sessionId: string) => boolean;
+}): string[] {
+    const orphans: string[] = [];
+    for (const entry of prefixAffinity.exportSnapshot()) {
+        if (entry.lastSeen >= opts.orphanCutoffMs) continue;
+        if (opts.liveSessionIds.has(entry.sessionId)) continue;
+        if (opts.isProtected?.(entry.sessionId)) continue;
+        orphans.push(entry.sessionId);
+    }
+    return orphans;
+}
+
 /** Drop GC-purged session IDs from in-memory and persisted prefix-affinity
  *  snapshots so dead sessions do not linger as orphans in kv_store. */
 export function forgetAffinitySessions(sessionIds: Iterable<string>): number {

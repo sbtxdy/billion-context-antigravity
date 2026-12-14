@@ -60,6 +60,10 @@ export type PendingRetrieval = {
      *  non-retryable 4xx, eviction, or TTL expiry (without double-counting
      *  retrieveDelivered on HTTP 2xx). */
     deferredProxy?: boolean;
+    /** Optional dedup metadata for deferred acp_retrieve items so the immediate
+     *  next turn knows this exact (ref, sliceArgs) payload was just delivered
+     *  in its trailing user turn (rollback-safe on 2xx stream failure). */
+    retrieveDedup?: { callKey: string; ref: string; hash: string };
 };
 
 export type Session = {

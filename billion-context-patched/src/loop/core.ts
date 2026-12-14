@@ -9,7 +9,6 @@ import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
-import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../marker/status-body.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
@@ -24,7 +23,7 @@ import {
     READ_ORIGINAL_IMAGE_TOOL_NAME,
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
-import { ccrEnabled, drainPendingRetrievals, dropRetrievals, executeRetrieve, imageRescaleToolArmed, normalizeRetrieveRef, parseRetrieveSliceArgs, retrieveCallKey, retrieveToolName } from "../ccr-store.js";
+import { ccrEnabled, consumeJustDeliveredDeferredRetrieveKeys, drainPendingRetrievals, dropRetrievals, executeRetrieve, getSessionExportedRetrievePath, imageRescaleToolArmed, normalizeRetrieveRef, parseRetrieveSliceArgs, resolveEffectiveRetrieveTarget, retrieveCallKey, retrieveToolName } from "../ccr-store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -42,6 +41,8 @@ import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverf
 import { DEGENERATE_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
+import { buildVisibilityMarker } from "./visibility-marker.js";
+export { buildVisibilityMarker };
 
 export const MAX_LOOP_ROUNDS = 10;
 const IN_TURN_MARKER_CONSOLIDATE_MIN = 3;
@@ -75,54 +76,6 @@ export function failedCallSignature(name: string, argsJson: string): string {
         /* keep raw */
     }
     return `${name}:${norm}`;
-}
-
-export function buildVisibilityMarker(toolName: string, result: string): string {
-    const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-    const firstLine = lines[0] ?? "";
-    const isRetrievedHeader = firstLine.startsWith("[acp-retrieved ");
-    const failed = isRetrievedHeader
-        ? false
-        : (toolName === "acp_retrieve"
-            || /^retrieve\s+\S+:/.test(firstLine)
-            || lines.some((l) =>
-                l.includes("FAILED")
-                || l.includes("not found")
-                || l.includes("is required")
-            ));
-    const icons: Record<string, string> = {
-        compress: "📦",
-        decompress: "📤",
-        search_context: "🔍",
-        acp_status: "📊",
-        acp_retrieve: "📄",
-        acp_retire: "🗄️",
-        acp_restore: "♻️",
-        acp_rewrite: "✂️",
-        absorb: "🫧",
-    };
-    const icon = failed ? "❌" : (icons[toolName] ?? (isRetrievedHeader ? "📄" : "📦"));
-
-    if (toolName === "acp_status") {
-        // #2789: the status report is multi-line BY DESIGN — wrap the body in
-        // the sentinel pair so replayed-history strips remove the WHOLE unit
-        // (a line-granular strip left the 10–40 line report orphaned).
-        return `\n${icon} [ACP] acp_status result:\n${STATUS_REPORT_OPEN}\n${result.trim()}\n${STATUS_REPORT_CLOSE}\n`;
-    }
-
-    // For acp_retrieve (and custom ccr.toolName aliases), keep only the clean
-    // bracketed header so the UI banner doesn't leak a stray `]` or internal
-    // untrusted-data prompt notice.
-    if (!failed && isRetrievedHeader) {
-        const noticeIdx = firstLine.lastIndexOf("] Stored original ");
-        const header = noticeIdx > 1
-            ? firstLine.slice(1, noticeIdx)
-            : firstLine.replace(/^\[/, "").replace(/\]$/, "");
-        return `\n${icon} [ACP] ${header.trim()}\n`;
-    }
-
-    const inner = firstLine.replace(/^\[/, "").replace(/\]$/, "").trim();
-    return `\n${icon} [ACP] ${inner}\n`;
 }
 
 // #3302 (Ask 6): accumulate endpoint values from failed compress receipts and
@@ -544,6 +497,13 @@ function searchContextCallKey(args: Record<string, unknown>, foldEpoch: number):
     return `search_context|${foldEpoch}|${convId}|${limit}|${normQuery}`;
 }
 
+function acpStatusCallKey(args: Record<string, unknown>, foldEpoch: number): string {
+    const entries = Object.entries(args)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b));
+    return `acp_status|${foldEpoch}|${JSON.stringify(entries)}`;
+}
+
 export function executeProxyTool(
     toolName: string,
     args: Record<string, unknown>,
@@ -577,7 +537,18 @@ export function executeProxyTool(
         return res;
     }
     if (toolName === "acp_status") {
-        return handleAcpStatus(args, ctx);
+        const foldEpoch = ctx.session.transient?.foldEpoch ?? 0;
+        const callKey = acpStatusCallKey(args, foldEpoch);
+        if (turnDeliveredRetrieveKeys?.has(callKey)) {
+            return toolOk(
+                "[acp_status skipped: identical acp_status query was already returned earlier in this same turn with no intervening fold — use the status report above instead of repeating it.]",
+            );
+        }
+        const res = handleAcpStatus(args, ctx);
+        if (res.outcome !== "failure") {
+            turnDeliveredRetrieveKeys?.add(callKey);
+        }
+        return res;
     }
     if (toolName === "acp_cache") {
         return handleAcpCache(ctx.session, args);
@@ -698,7 +669,7 @@ export async function* runCompressLoop(
     let deferredFoldForNextTurn = false;
     const deferContinuationFold = (): boolean => ctx.continuationReplay === true && !inLoopFoldMaterialized;
     let ownedFoldEpoch = ctx.session.transient?.foldEpoch ?? 0;
-    const retrieveBudget = createTurnRetrieveBudgetState();
+    const retrieveBudget = createTurnRetrieveBudgetState(consumeJustDeliveredDeferredRetrieveKeys(ctx.session));
     let round1ReportedInputTokens = 0;
     let latestRoundInputTokens = 0;
     interface PersistentLoopBaseline {
@@ -1564,7 +1535,7 @@ export async function* runCompressLoop(
             let realCalls = 0;
             const roundRetrieve = createRoundRetrieveTracking();
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string }; retrieveDedup?: { callKey: string; ref: string; hash: string } }[] = [];
             type RoundMarkerEntry =
                 | { kind: "immediate"; name: string; text: string }
                 | { kind: "retrieve-group" }
@@ -1606,6 +1577,16 @@ export async function* runCompressLoop(
                     const isRetrieveCall = ccrEnabled(ctx.session) && call.name === retrieveToolName(ctx.session);
                     const isSearchCall = call.name === "search_context";
                     const rawRetrieveRef = isRetrieveCall ? normalizeRetrieveRef(parsedArgs.ref) : "";
+                    const resolvedRetrieveTarget = isRetrieveCall && rawRetrieveRef
+                        ? resolveEffectiveRetrieveTarget(ctx.session, rawRetrieveRef)
+                        : undefined;
+                    const rawRetrieveCallKey = isRetrieveCall && rawRetrieveRef
+                        ? retrieveCallKey(resolvedRetrieveTarget?.effectiveRef ?? rawRetrieveRef, parseRetrieveSliceArgs(parsedArgs))
+                        : undefined;
+                    const rawRetrieveEntryHash = resolvedRetrieveTarget?.hash;
+                    const sessionExportedPath = isRetrieveCall && rawRetrieveRef
+                        ? getSessionExportedRetrievePath(ctx.session, rawRetrieveRef)
+                        : undefined;
                     const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
                     let result: ProxyToolResult;
                     const gated = evaluateInTurnRetrieveOrSearchGate({
@@ -1616,6 +1597,9 @@ export async function* runCompressLoop(
                         isRetrieveCall,
                         isSearchCall,
                         rawRetrieveRef,
+                        sessionExportedPath,
+                        retrieveCallKey: rawRetrieveCallKey,
+                        retrieveEntryHash: rawRetrieveEntryHash,
                         loopContextLimit: ctx.config.modelContextLimit ?? 0,
                         currentLoopTokens,
                         log: ctx.log,
@@ -1650,7 +1634,18 @@ export async function* runCompressLoop(
                             text: `${result.text}\n\n[${call.name} BUDGET WARNING: round ${round}/${MAX_LOOP_ROUNDS} — this is the final proxy-tool round. Do NOT call any proxy tool again on the next step or this turn will stop at the loop limit; produce your response or host tool call now using the content above.]`,
                         };
                     }
-                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    const retrieveDedup =
+                        isRetrieveCall &&
+                        rawRetrieveRef &&
+                        rawRetrieveCallKey &&
+                        rawRetrieveEntryHash &&
+                        result.outcome === "success" &&
+                        !result.text.startsWith(`[${call.name} skipped:`) &&
+                        !result.text.startsWith(`[${call.name} PAUSED`) &&
+                        !result.text.startsWith(`[${call.name} BLOCKED`)
+                            ? { callKey: rawRetrieveCallKey, ref: resolvedRetrieveTarget?.effectiveRef ?? rawRetrieveRef, hash: rawRetrieveEntryHash }
+                            : undefined;
+                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}), ...(retrieveDedup ? { retrieveDedup } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const isBatchableRetrieve =
                             isRetrieveCall &&
@@ -2046,6 +2041,7 @@ export async function* runCompressLoop(
                             queuedAt: Date.now(),
                             ccr: false,
                             deferredProxy: true,
+                            ...(pr.retrieveDedup ? { retrieveDedup: pr.retrieveDedup } : {}),
                             injection,
                         });
                         while (queue.length > 16) {

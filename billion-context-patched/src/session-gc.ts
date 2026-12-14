@@ -7,7 +7,7 @@ import { getStore, relPathFor, type SessionStore } from "./persist.js";
 import type { UnifiedGcCandidate } from "./storage/store.js";
 import { sessionsDir } from "./paths.js";
 import { dropSessionForGc, peekSession } from "./session.js";
-import { forgetAffinitySessions } from "./affinity-persist.js";
+import { collectStaleOrphanAffinities, forgetAffinitySessions } from "./affinity-persist.js";
 import { stateDir } from "./paths.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
@@ -294,7 +294,7 @@ function emptyGcResult(): GcResult {
     return { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, textDirsRemoved: 0, legacyRetrieveFilesRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
 }
 
-export async function gcSessionFiles(opts?: {
+interface GcRunOptions {
     dir?: string;
     store?: SessionStore;
     now?: number;
@@ -304,7 +304,10 @@ export async function gcSessionFiles(opts?: {
     forceEnabled?: boolean;
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
-} & GcIntegrityGateOptions): Promise<GcResult> {
+    reconcileOrphanAffinities?: boolean;
+}
+
+export async function gcSessionFiles(opts?: GcRunOptions & GcIntegrityGateOptions): Promise<GcResult> {
     if (opts?.forceEnabled !== true && !gcConfigFromEnv().enabled) return emptyGcResult();
     if (await shouldSkipGcForBackgroundIntegrity(opts)) return emptyGcResult();
     if (opts?.deferWhileIntegrityInflight && !(opts.store ?? getStore()).enabled) return emptyGcResult();
@@ -346,17 +349,7 @@ export async function gcSessionFiles(opts?: {
     }
 }
 
-async function runGcSessionFiles(opts?: {
-    dir?: string;
-    store?: SessionStore;
-    now?: number;
-    imgRoot?: string;
-    textRoot?: string;
-    legacyRetrieveRoot?: string;
-    forceEnabled?: boolean;
-    maxAgeDays?: number;
-    maxAgeDaysWithBlocks?: number | null;
-}): Promise<GcResult> {
+async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     const result = emptyGcResult();
     const envCfg = gcConfigFromEnv();
     const maxAgeWithBlocksMs =
@@ -822,6 +815,12 @@ async function runGcSessionFiles(opts?: {
             if (swept && swept.contentRowsDeleted > 0) {
                 result.zeroRefDeleted += swept.contentRowsDeleted;
             }
+        }
+        const liveUnifiedIds = (opts?.reconcileOrphanAffinities === true || opts?.store === undefined) ? store.unifiedListSessionIds() : null;
+        if (liveUnifiedIds !== null) {
+            const orphans = collectStaleOrphanAffinities({ orphanCutoffMs: now - cfg.maxAgeMs, liveSessionIds: new Set(liveUnifiedIds), isProtected: (id) => fileBackedSessionIds.has(id) || fileBackedStems.has(id) || peekSession(id) !== undefined });
+            for (const id of orphans) deletedSessionIds.add(id);
+            if (orphans.length > 0) loggerLog("info", `[gc] pruning ${orphans.length} stale orphan prefix-affinity chain(s) (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d)`);
         }
     }
     if (deletedSessionIds.size > 0) {

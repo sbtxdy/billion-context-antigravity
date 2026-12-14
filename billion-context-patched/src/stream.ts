@@ -23,7 +23,7 @@ import { computeFoldCreditTokens } from "./fold-credit.js";
 import { currentCalibrationFactor } from "./util.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import {
-    auditCompressedBlock,
+    auditCompressedBatch,
     formatAuditLogSummary,
     formatAuditReceipt,
     resolveCompressAuditConfig,
@@ -1671,6 +1671,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 if (b.endRef) knownRefs.add(b.endRef);
             }
             const nowMs = Date.now();
+            const touchedBlocks: Array<{ blockId: string; summary: string; compressedTokens: number; coveredMsgs: CoreMessage[] }> = [];
             for (const b of res.state.blocks) {
                 const prev = beforeSummaries.get(b.blockId);
                 if (prev !== undefined && prev === b.summary) continue;
@@ -1697,15 +1698,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                         totalSummaryGrounded += sanitized.groundedCount;
                     }
                 }
-                if (auditCfg.enabled) {
-                    auditReports.push(
-                        auditCompressedBlock(b.blockId, b.summary, coveredMsgs, {
-                            config: auditCfg,
-                            knownRefs,
-                            sourceTokens: b.compressedTokens,
-                        }),
-                    );
-                }
+                touchedBlocks.push({ blockId: b.blockId, summary: b.summary, compressedTokens: b.compressedTokens, coveredMsgs });
+            }
+            if (auditCfg.enabled && touchedBlocks.length > 0) {
+                auditReports.push(...auditCompressedBatch(touchedBlocks, { config: auditCfg, knownRefs }));
             }
             if (auditCfg.enabled && auditCfg.mode === "strict") {
                 const criticalReports = auditReports.filter((rep) => rep.criticalCount > 0);

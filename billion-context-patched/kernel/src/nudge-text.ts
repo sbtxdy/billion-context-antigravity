@@ -120,7 +120,7 @@ const LARGE_RANGE_SPLIT_MIN_MSGS = 80;
 const LARGE_RANGE_SPLIT_MIN_TOKENS = 120_000;
 
 export const LARGE_RANGE_SPLIT_HINT =
-  "Large-range split rule: for any single range >=80 msgs or >=120K tokens, split it into 2–3 logical sub-ranges inside the SAME single compress call (keeps each summary safely under the per-summary character cap), and leave recent actively-used file reads/working state unfolded to avoid immediate re-reads.";
+  "Large-range split rule: for any single range >=80 msgs or >=120K tokens, split it into 2–3 logical sub-ranges inside the SAME single compress call (keeps each summary safely under the per-summary character cap), keep each sub-range's key file paths inside its own summary, and leave recent actively-used file reads/working state unfolded to avoid immediate re-reads.";
 
 function mergeRangeEntries(
   compressible: CompressibleRange[],

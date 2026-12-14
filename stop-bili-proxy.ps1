@@ -463,10 +463,15 @@ if ($initialPids.Count -gt 0 -and $afterPids.Count -lt $initialPids.Count) {
     $stopped = $true
 }
 
-# 4. Clean up PID file only after all verified and unverified node listeners have exited
+# 4. Clean up PID file and startup stderr temp logs only after all verified and unverified node listeners have exited
 if ($afterPids.Count -eq 0 -and $unverifiedNodePids.Count -eq 0) {
     if (Test-Path $PidFile) {
         Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+    }
+    $tempDir = [System.IO.Path]::GetTempPath()
+    foreach ($wp in $watchPortArr) {
+        Get-ChildItem -Path $tempDir -Filter "bili-proxy-startup-$wp-*.err.log" -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
     }
 } elseif ($afterPids.Count -gt 0) {
     try {

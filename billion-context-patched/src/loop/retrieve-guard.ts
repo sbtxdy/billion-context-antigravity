@@ -7,6 +7,7 @@ const IN_TURN_MAX_SEARCH_HITS = 8;
 
 interface TurnRetrieveBudgetState {
     deliveredKeys: Set<string>;
+    deferredDeliveredKeys: Map<string, string>;
     hits: number;
     rounds: number;
     inlineTokens: number;
@@ -24,9 +25,12 @@ interface RoundRetrieveTracking {
     retrievedInlineTokens: number;
 }
 
-export function createTurnRetrieveBudgetState(): TurnRetrieveBudgetState {
+export function createTurnRetrieveBudgetState(
+    initialDeferredKeys?: ReadonlyMap<string, string>,
+): TurnRetrieveBudgetState {
     return {
         deliveredKeys: new Set<string>(),
+        deferredDeliveredKeys: initialDeferredKeys ? new Map(initialDeferredKeys) : new Map<string, string>(),
         hits: 0,
         rounds: 0,
         inlineTokens: 0,
@@ -55,6 +59,9 @@ export function evaluateInTurnRetrieveOrSearchGate(input: {
     isRetrieveCall: boolean;
     isSearchCall: boolean;
     rawRetrieveRef: string;
+    sessionExportedPath?: string;
+    retrieveCallKey?: string;
+    retrieveEntryHash?: string;
     loopContextLimit: number;
     currentLoopTokens: number;
     log: (msg: string) => void;
@@ -79,6 +86,24 @@ export function evaluateInTurnRetrieveOrSearchGate(input: {
         input.log(`[acp-loop] round ${round}: skipped ${toolName} for #${rawRetrieveRef} (already exported this turn)`);
         return toolOk(
             `[${toolName} skipped: #${rawRetrieveRef} was already exported in full to ${exportedPath} earlier in this turn. Finish this step and read ${exportedPath} with your file tool, or answer using the slices already returned above.]`,
+        );
+    }
+    if (isRetrieveCall && rawRetrieveRef && input.sessionExportedPath) {
+        input.log(`[acp-loop] round ${round}: skipped ${toolName} for #${rawRetrieveRef} (already exported earlier in this session)`);
+        return toolOk(
+            `[${toolName} skipped: #${rawRetrieveRef} was already exported in full to ${input.sessionExportedPath} earlier in this session. Read ${input.sessionExportedPath} directly with your file tool instead of re-fetching via ${toolName}.]`,
+        );
+    }
+    if (
+        isRetrieveCall &&
+        rawRetrieveRef &&
+        input.retrieveCallKey &&
+        input.retrieveEntryHash &&
+        state.deferredDeliveredKeys.get(input.retrieveCallKey) === input.retrieveEntryHash
+    ) {
+        input.log(`[acp-loop] round ${round}: skipped ${toolName} for #${rawRetrieveRef} (identical deferred result already delivered in preceding user turn)`);
+        return toolOk(
+            `[${toolName} skipped: #${rawRetrieveRef} with identical parameters was just delivered in the preceding deferred result turn above — read that content instead of re-fetching.]`,
         );
     }
     if (isRetrieveCall && rawRetrieveRef && (state.countByRef.get(rawRetrieveRef) ?? 0) >= IN_TURN_PER_REF_RETRIEVE_LIMIT) {
@@ -148,6 +173,10 @@ export function recordExecutedProxyToolOutcome(input: {
         return;
     }
     if (isSearchCall && result.text.startsWith("[search_context skipped:")) {
+        roundState.hadPausedOrSkipped = true;
+        return;
+    }
+    if (toolName === "acp_status" && result.text.startsWith("[acp_status skipped:")) {
         roundState.hadPausedOrSkipped = true;
         return;
     }

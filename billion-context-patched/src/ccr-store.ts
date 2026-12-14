@@ -22,6 +22,32 @@ import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import {
+    clearSessionRetrieveLoopState,
+    consumeJustDeliveredDeferredRetrieveKeys,
+    EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD,
+    exactRetrieveCountsBySession,
+    getSessionHashCount,
+    lookupVerifiedExportedPath,
+    normalizeRetrieveRef,
+    parseRetrieveSliceArgs,
+    recordJustDeliveredDeferredRetrieveKey,
+    recordRetrieveHit,
+    recordSessionExportedPath,
+    recordSessionHashCount,
+    resolveEffectiveRetrieveTargetFromStore,
+    retrieveCallKey,
+    rollbackJustDeliveredDeferredRetrieveKeys,
+    sliceRetrieveCountsBySession,
+} from "./ccr-retrieve-state.js";
+
+export {
+    clearSessionRetrieveLoopState,
+    consumeJustDeliveredDeferredRetrieveKeys,
+    normalizeRetrieveRef,
+    parseRetrieveSliceArgs,
+    retrieveCallKey,
+};
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]> & { retrieveInlineTokens?: number };
 
@@ -223,29 +249,6 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : null;
 }
 
-export function normalizeRetrieveRef(raw: unknown): string {
-    if (typeof raw !== "string") return "";
-    return raw.trim().replace(/^#+/, "");
-}
-
-export function parseRetrieveSliceArgs(args: Record<string, unknown>): {
-    lineStart?: number;
-    lineEnd?: number;
-    pattern?: string;
-    maxLines?: number;
-} {
-    const lineStart = typeof args.lineStart === "number" && Number.isFinite(args.lineStart) ? args.lineStart : undefined;
-    const lineEnd = typeof args.lineEnd === "number" && Number.isFinite(args.lineEnd) ? args.lineEnd : undefined;
-    const pattern = typeof args.pattern === "string" && args.pattern.length > 0 ? args.pattern : undefined;
-    const maxLines = typeof args.maxLines === "number" && Number.isFinite(args.maxLines) ? args.maxLines : undefined;
-    return {
-        ...(lineStart !== undefined ? { lineStart } : {}),
-        ...(lineEnd !== undefined ? { lineEnd } : {}),
-        ...(pattern !== undefined ? { pattern } : {}),
-        ...(maxLines !== undefined ? { maxLines } : {}),
-    };
-}
-
 /** Execute a retrieve-tool call against the kernel store: resolve the ref,
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
@@ -308,6 +311,7 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
             const exportPath = join(retrievalExportDir(session.id), `${effectiveRef}.txt`);
             const rawText = store.byHash[entryHash]!;
             if (writeRetrievalExport({ path: exportPath, text: rawText })) {
+                recordSessionExportedPath(session, effectiveRef, entryHash, exportPath);
                 exportHint = ` Exported file: ${exportPath}.`;
                 exportedPath = exportPath;
             }
@@ -370,6 +374,9 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         // The pointer names a file we could not write — degrade to a bounded
         // head preview instead of handing the model a dead path.
         return toolFail(`[${retrieveToolName(session)} FAILED: could not write ${result.export.path} — head preview follows]\n${result.entry.head}`);
+    }
+    if (result.export !== undefined) {
+        recordSessionExportedPath(session, effectiveRef, result.entry.hash, result.export.path);
     }
     recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, result.entry.hash);
     // Delivery is the tool result itself (the #1343 queued-injection
@@ -607,6 +614,7 @@ export function commitRetrievalNotes(session: Session, ids: Iterable<string>): v
 
 export interface CommittedRetrievalRollback {
     deferredItems: PendingRetrieval[];
+    deliveredDeferredKeys: Array<{ callKey: string; hash: string }>;
     ccrRefs: string[];
     ccrTokens: number;
     notes: DropNote[];
@@ -644,12 +652,19 @@ export function commitRetrievalsWithRollback(
     const notes = noteSet.size > 0
         ? snapshotRetrievalNotes(session).filter((n) => noteSet.has(n.id))
         : [];
+    const deliveredDeferredKeys: Array<{ callKey: string; hash: string }> = [];
+    for (const item of deferredItems) {
+        if (item.retrieveDedup) {
+            deliveredDeferredKeys.push({ callKey: item.retrieveDedup.callKey, hash: item.retrieveDedup.hash });
+            recordJustDeliveredDeferredRetrieveKey(session, item.retrieveDedup.callKey, item.retrieveDedup.hash);
+        }
+    }
     if (requestedRefs.length > 0) commitRetrievals(session, requestedRefs);
     if (requestedNotes.length > 0) commitRetrievalNotes(session, requestedNotes);
     if (deferredItems.length === 0 && ccrRefs.length === 0 && notes.length === 0) {
         return undefined;
     }
-    return { deferredItems, ccrRefs, ccrTokens, notes };
+    return { deferredItems, deliveredDeferredKeys, ccrRefs, ccrTokens, notes };
 }
 
 /** Restore items consumed optimistically at 2xx headers when the response body
@@ -662,6 +677,9 @@ export function rollbackCommittedRetrievals(
     reason: string,
 ): boolean {
     let mutated = false;
+    if (rb.deliveredDeferredKeys.length > 0) {
+        rollbackJustDeliveredDeferredRetrieveKeys(session, rb.deliveredDeferredKeys);
+    }
     if (rb.deferredItems.length > 0) {
         const existing = carrierOf(session);
         const existingRefs = new Set(existing.map((p) => p.ref));
@@ -709,85 +727,16 @@ export function drainPendingRetrievals(session: Session): CoreMessage[] {
     return items.map((i) => i.injection);
 }
 
-// #1336: per-ref hit counts feed plan-aware search steering (repeat-retrieve
-// hint). In-memory only, bounded — an unbounded map would grow with every
-// distinct ref across a long session. Map insertion order gives FIFO trim.
-const RETRIEVE_COUNT_CAP = 512;
-
-function recordRetrieveHit(session: Session, ref: string): void {
-    const counts = session.retrieveCountsByRef ?? new Map<string, number>();
-    counts.set(ref, (counts.get(ref) ?? 0) + 1);
-    while (counts.size > RETRIEVE_COUNT_CAP) {
-        const oldest = counts.keys().next().value;
-        if (oldest === undefined) break;
-        counts.delete(oldest);
-    }
-    session.retrieveCountsByRef = counts;
-}
-
-// Per-session slice and exact-call hit counts for repeat-retrieve warnings,
-// REPEAT_SLICE_EXPORT_THRESHOLD, and EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD. Kept
-// separate from session.retrieveCountsByRef (which feeds plan-aware search
-// steering across all retrieves) and bound to entry.hash so a cross-generation
-// rebase starts fresh for reused mNNNNN numbers.
-const EXACT_REPEAT_RETRIEVE_BLOCK_THRESHOLD = 5;
-type SliceRetrieveEntry = { hash: string; count: number };
-const sliceRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
-const exactRetrieveCountsBySession = new WeakMap<Session, Map<string, SliceRetrieveEntry>>();
-
-const DEFAULT_RETRIEVE_SLICE_MAX_LINES = 200;
-
-export function retrieveCallKey(
-    ref: string,
-    sliceArgs: ReturnType<typeof parseRetrieveSliceArgs>,
-): string {
-    const normRef = normalizeRetrieveRef(ref);
-    const hasSlice =
-        sliceArgs.lineStart !== undefined
-        || sliceArgs.lineEnd !== undefined
-        || sliceArgs.pattern !== undefined;
-    const normMaxLines =
-        !hasSlice
-            ? ""
-            : sliceArgs.maxLines === undefined || Math.floor(sliceArgs.maxLines) === DEFAULT_RETRIEVE_SLICE_MAX_LINES
-                ? ""
-                : String(Math.floor(sliceArgs.maxLines));
-    return `${normRef}\0${sliceArgs.lineStart ?? ""}\0${sliceArgs.lineEnd ?? ""}\0${sliceArgs.pattern ?? ""}\0${normMaxLines}`;
-}
-
-function getSessionHashCount(
-    map: WeakMap<Session, Map<string, SliceRetrieveEntry>>,
+export function resolveEffectiveRetrieveTarget(
     session: Session,
-    key: string,
-    entryHash: string | undefined,
-): number {
-    if (entryHash === undefined) return 0;
-    const entry = map.get(session)?.get(key);
-    return entry && entry.hash === entryHash ? entry.count : 0;
+    rawRef: string,
+): { effectiveRef: string; hash: string } | undefined {
+    const store = session.contentStore ?? (ccrEnabled(session) ? contentStoreOf(session) : undefined);
+    return resolveEffectiveRetrieveTargetFromStore(session, store, rawRef);
 }
 
-function recordSessionHashCount(
-    map: WeakMap<Session, Map<string, SliceRetrieveEntry>>,
-    session: Session,
-    key: string,
-    entryHash: string,
-): void {
-    let counts = map.get(session);
-    if (!counts) {
-        counts = new Map<string, SliceRetrieveEntry>();
-        map.set(session, counts);
-    }
-    const prev = counts.get(key);
-    const next = prev && prev.hash === entryHash ? prev.count + 1 : 1;
-    counts.set(key, { hash: entryHash, count: next });
-    while (counts.size > RETRIEVE_COUNT_CAP) {
-        const oldest = counts.keys().next().value;
-        if (oldest === undefined) break;
-        counts.delete(oldest);
-    }
-}
-
-export function clearSessionRetrieveLoopState(session: Session): void {
-    sliceRetrieveCountsBySession.delete(session);
-    exactRetrieveCountsBySession.delete(session);
+/** Look up a previously exported full-text retrieval path for this session and
+ *  verify both content hash continuity (safe across rebase) and disk presence. */
+export function getSessionExportedRetrievePath(session: Session, rawRef: string): string | undefined {
+    return lookupVerifiedExportedPath(session, resolveEffectiveRetrieveTarget(session, rawRef));
 }
