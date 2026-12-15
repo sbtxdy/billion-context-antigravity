@@ -142,6 +142,12 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
         assert.doesNotMatch(content, /\bsetx\b/i, `${name} must not call setx`);
         assert.doesNotMatch(content, /SetEnvironmentVariable/i, `${name} must not mutate global env`);
         assert.doesNotMatch(content, /HKCU:\\Environment|HKLM:\\/i, `${name} must not modify registry env`);
+        assert.doesNotMatch(content, /CurrentVersion\\Run\b/i, `${name} must not touch Windows Run registry keys`);
+        assert.doesNotMatch(
+            content,
+            /\b(?:Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|CreateSubKey|SetValue)\b|\breg(?:\.exe)?\s+(?:add|delete)\b/i,
+            `${name} must never write to Windows registry`,
+        );
         assert.doesNotMatch(content, /0\.0\.0\.0/, `${name} must stay loopback-only`);
     }
 
@@ -154,9 +160,24 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
     assert.match(launchPs1, /Enter-LauncherMutex/);
     assert.match(launchPs1, /Exit-LauncherMutex/);
     assert.match(launchPs1, /AbandonedMutexException/);
+    assert.match(launchPs1, /\[switch\]\$Diagnose/);
+    assert.match(launchPs1, /\[switch\]\$Supervised/);
+    assert.match(launchPs1, /\[switch\]\$NoTray/);
+    assert.match(launchPs1, /\[switch\]\$InstallDesktopShortcut/);
+    assert.match(launchPs1, /\[switch\]\$InstallStartupShortcut/);
+    assert.match(launchPs1, /\[switch\]\$RemoveShortcuts/);
+    assert.match(launchPs1, /\[string\]\$ShortcutTargetDir/);
     assert.match(stopPs1, /bili-launcher-common\.ps1/);
     assert.match(stopPs1, /\/__bili\/shutdown/);
     assert.match(commonPs1, /GetActiveTcpListeners\(\)/);
+    assert.match(commonPs1, /function Protect-DiagnosticText/);
+    assert.match(commonPs1, /function Invoke-BiliDiagnose/);
+    assert.match(commonPs1, /function Step-SupervisorOnExit/);
+    assert.match(commonPs1, /function Invoke-BiliSupervisorLoop/);
+    assert.match(commonPs1, /function New-BiliTrayNotifier/);
+    assert.match(commonPs1, /function Install-BiliShortcuts/);
+    assert.match(commonPs1, /function Remove-BiliShortcuts/);
+    assert.match(commonPs1, /CreateShortcut\(/);
 });
 
 test("bili-antigravity.json enforces loopback, redaction, error exemption, safe snip watermarks, and parses via runtime loader", () => {

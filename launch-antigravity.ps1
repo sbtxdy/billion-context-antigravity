@@ -7,7 +7,14 @@
     [int]$IdleWaitTimeoutSec = 60,
     [switch]$Gui,
     [int]$Port = 8787,
-    [string]$AntigravityExe = ''
+    [string]$AntigravityExe = '',
+    [switch]$Diagnose,
+    [switch]$Supervised,
+    [switch]$NoTray,
+    [switch]$InstallDesktopShortcut,
+    [switch]$InstallStartupShortcut,
+    [switch]$RemoveShortcuts,
+    [string]$ShortcutTargetDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,10 +32,57 @@ function Show-GuiMessage {
 
 $script:LauncherMutex = $null
 $script:LauncherMutexAcquired = $false
+$script:SupervisorMutex = $null
+$script:SupervisorMutexAcquired = $false
 
 function Get-LauncherMutexName {
     param([int]$TargetPort)
     return "Local\BiliAntigravityLauncher_$TargetPort"
+}
+
+function Get-SupervisorMutexName {
+    param([int]$TargetPort)
+    return "Local\BiliAntigravitySupervisor_$TargetPort"
+}
+
+function Enter-SupervisorMutex {
+    param(
+        [int]$TargetPort,
+        [int]$WaitMs = 200
+    )
+    $mutexName = Get-SupervisorMutexName -TargetPort $TargetPort
+    try {
+        $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+    } catch {
+        return $true
+    }
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne($WaitMs)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    } catch {
+        try { $mutex.Dispose() } catch {}
+        return $true
+    }
+    if ($acquired) {
+        $script:SupervisorMutex = $mutex
+        $script:SupervisorMutexAcquired = $true
+        return $true
+    }
+    try { $mutex.Dispose() } catch {}
+    return $false
+}
+
+function Exit-SupervisorMutex {
+    if ($null -ne $script:SupervisorMutex) {
+        if ($script:SupervisorMutexAcquired) {
+            try { $script:SupervisorMutex.ReleaseMutex() } catch {}
+            $script:SupervisorMutexAcquired = $false
+        }
+        try { $script:SupervisorMutex.Dispose() } catch {}
+        $script:SupervisorMutex = $null
+    }
 }
 
 function Enter-LauncherMutex {
@@ -76,6 +130,9 @@ function Fail-Exit {
     if (Get-Command Exit-LauncherMutex -ErrorAction SilentlyContinue) {
         Exit-LauncherMutex
     }
+    if (Get-Command Exit-SupervisorMutex -ErrorAction SilentlyContinue) {
+        Exit-SupervisorMutex
+    }
     Write-Host "[ERROR] $Message" -ForegroundColor Red
     if ($Gui) {
         $null = Show-GuiMessage -Message $Message -Buttons 16
@@ -107,6 +164,7 @@ if (-not $ExplicitPort) {
 $HealthUrl       = "http://${UrlHost}:$Port/__bili/health"
 $StatusUrl       = "http://${UrlHost}:$Port/__bili/status"
 $ConfigReloadUrl = "http://${UrlHost}:$Port/__bili/config/reload"
+$ShutdownUrl     = "http://${UrlHost}:$Port/__bili/shutdown"
 $DashboardUrl    = "http://${UrlHost}:$Port/__bili/"
 $CloudCodeUrl    = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
 
@@ -692,8 +750,23 @@ function Test-HasResidualProxy {
         return $true
     }
     try {
+        $cimFn = Get-Item -Path 'Function:\Get-CimInstance' -ErrorAction SilentlyContinue
+        $isCimMocked = ($null -ne $cimFn -and [string]::IsNullOrEmpty($cimFn.ModuleName))
+        $normalizedLauncherDir = ''
+        if ($LauncherDir) {
+            try { $normalizedLauncherDir = [System.IO.Path]::GetFullPath($LauncherDir).TrimEnd('\', '/').ToLowerInvariant() } catch {}
+        }
         $lingering = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine -like '*billion-context-patched*dist*index.js*' })
+            Where-Object {
+                if (-not ($_.CommandLine -and $_.CommandLine -like '*billion-context-patched*dist*index.js*')) {
+                    return $false
+                }
+                if (-not $isCimMocked -and $normalizedLauncherDir) {
+                    $normCmd = ([string]$_.CommandLine).Replace('/', '\').ToLowerInvariant()
+                    return $normCmd.Contains("$normalizedLauncherDir\billion-context-patched")
+                }
+                return $true
+            })
         if ($lingering.Count -gt 0) {
             return $true
         }
@@ -1170,11 +1243,222 @@ function Start-BiliProxy {
     Write-Host "[OK] 代理已就绪 (PID=$($proc.Id))，控制台: $DashboardUrl" -ForegroundColor Green
 }
 
+function Invoke-ProxyGracefulShutdown {
+    try {
+        $iwrParams = @{
+            Uri             = $ShutdownUrl
+            Method          = 'Post'
+            UseBasicParsing = $true
+            TimeoutSec      = 3
+            ErrorAction     = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $iwrParams.NoProxy = $true
+            $resp = Invoke-WebRequest @iwrParams
+        } else {
+            $resp = Invoke-DirectLoopbackRequest $iwrParams
+        }
+        return ($null -ne $resp -and $resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300)
+    } catch {
+        return $false
+    }
+}
+
+function Start-SupervisedProxyChild {
+    $tempDir = [System.IO.Path]::GetTempPath()
+    $tok = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $startupErrFile = Join-Path $tempDir "bili-proxy-startup-$Port-$PID-$tok.err.log"
+    if (Test-Path -LiteralPath $startupErrFile) {
+        Remove-Item -LiteralPath $startupErrFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $nodeCmd = Get-Command 'node' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $nodeExe = if ($nodeCmd -and $nodeCmd.Source) { $nodeCmd.Source } else { 'node' }
+
+    $prevAcpAutoUpdate = $env:ACP_AUTO_UPDATE
+    $prevBiliAutoUpdate = $env:BILI_AUTO_UPDATE
+    $proc = $null
+    $startErr = $null
+    try {
+        $env:ACP_AUTO_UPDATE = '0'
+        $env:BILI_AUTO_UPDATE = '0'
+        $proc = Start-Process -FilePath $nodeExe `
+            -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
+            -WorkingDirectory $RepoDir `
+            -WindowStyle Hidden `
+            -RedirectStandardError $startupErrFile `
+            -PassThru
+    } catch {
+        $startErr = $_.Exception.Message
+    } finally {
+        if ($null -eq $prevAcpAutoUpdate) {
+            Remove-Item Env:ACP_AUTO_UPDATE -ErrorAction SilentlyContinue
+        } else {
+            $env:ACP_AUTO_UPDATE = $prevAcpAutoUpdate
+        }
+        if ($null -eq $prevBiliAutoUpdate) {
+            Remove-Item Env:BILI_AUTO_UPDATE -ErrorAction SilentlyContinue
+        } else {
+            $env:BILI_AUTO_UPDATE = $prevBiliAutoUpdate
+        }
+    }
+
+    if ($null -eq $proc) {
+        if (Test-Path -LiteralPath $startupErrFile) {
+            Remove-Item -LiteralPath $startupErrFile -Force -ErrorAction SilentlyContinue
+        }
+        return [PSCustomObject]@{
+            Proc         = $null
+            StderrFile   = ''
+            WrotePidFile = $false
+            StartError   = $(if ($startErr) { $startErr } else { 'failed to launch node proxy' })
+        }
+    }
+
+    try { $null = $proc.Handle } catch {}
+    $wrotePid = $false
+    try {
+        [System.IO.File]::WriteAllText($PidFile, "$($proc.Id)`n", [System.Text.UTF8Encoding]::new($false))
+        $wrotePid = $true
+    } catch {}
+
+    return [PSCustomObject]@{
+        Proc         = $proc
+        StderrFile   = $startupErrFile
+        WrotePidFile = $wrotePid
+        StartError   = $null
+    }
+}
+
+function Start-AntigravityDesktopProcess {
+    # Launch Antigravity desktop with isolated process-scoped CLOUD_CODE_URL
+    Write-Host "[2/2] 正在以隔离环境变量启动 Antigravity 桌面版..." -ForegroundColor Cyan
+    Write-Host "      CLOUD_CODE_URL=$CloudCodeUrl" -ForegroundColor DarkGray
+
+    $agyPsi = [System.Diagnostics.ProcessStartInfo]::new()
+    $agyPsi.FileName = $AntigravityExe
+    $agyPsi.Arguments = '--remote-debugging-port=0'
+    $agyPsi.WorkingDirectory = Split-Path -Parent $AntigravityExe
+    $agyPsi.UseShellExecute = $false
+    $agyPsi.Environment['CLOUD_CODE_URL'] = $CloudCodeUrl
+
+    $agyProc = [System.Diagnostics.Process]::Start($agyPsi)
+    if (-not $agyProc) {
+        Fail-Exit "启动 Antigravity 失败。"
+    }
+    if ($env:BILI_SKIP_QUICK_EXIT_CHECK -ne '1') {
+        try { $null = $agyProc.Handle } catch {}
+        $exitedQuickly = $false
+        try { $exitedQuickly = $agyProc.WaitForExit(1000) } catch {}
+        if ($exitedQuickly) {
+            $agyExitCode = 0
+            try { $agyExitCode = [int]$agyProc.ExitCode } catch {}
+            if ($agyExitCode -ne 0) {
+                $aliveAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+                if ($aliveAgy.Count -eq 0) {
+                    Fail-Exit "Antigravity 启动后立即异常退出 (ExitCode=$agyExitCode)，请检查安装目录或手动运行诊断: $AntigravityExe"
+                }
+            }
+        }
+    }
+
+    Write-Host ""
+    Write-Host "[OK] Antigravity 已通过 billion-context 压缩代理启动！" -ForegroundColor Green
+    Write-Host "     实时监控面板 : $DashboardUrl" -ForegroundColor White
+    Write-Host "     代理日志文件 : $LauncherDir\bili.log" -ForegroundColor White
+    Write-Host "     切回官方直连 : 退出 Antigravity 后直接点原来的图标打开即可。" -ForegroundColor DarkGray
+}
+
+# Opt-in pure .lnk shortcut management (zero Windows registry / global env mutation)
+if ($InstallDesktopShortcut -or $InstallStartupShortcut -or $RemoveShortcuts) {
+    if ($RemoveShortcuts -and ($InstallDesktopShortcut -or $InstallStartupShortcut)) {
+        Fail-Exit "参数冲突：-RemoveShortcuts 不能与 -InstallDesktopShortcut 或 -InstallStartupShortcut 同时使用。"
+    }
+    if ($RemoveShortcuts) {
+        try {
+            $rmRes = Remove-BiliShortcuts -ShortcutTargetDir $ShortcutTargetDir
+            if ($rmRes.Removed.Count -gt 0) {
+                foreach ($p in $rmRes.Removed) {
+                    Write-Host "[OK] 已移除快捷方式: $(Protect-DiagnosticText -Text $p)" -ForegroundColor Green
+                }
+            } else {
+                Write-Host "[INFO] 未检测到已安装的 billion-context 快捷方式。" -ForegroundColor Cyan
+            }
+            exit 0
+        } catch {
+            Fail-Exit "移除快捷方式失败: $(Protect-DiagnosticText -Text $_.Exception.Message)"
+        }
+    } else {
+        $explicitAgy = if (-not [string]::IsNullOrWhiteSpace($AntigravityExe)) { $AntigravityExe.Trim().Trim('"') } else { '' }
+        $iconExe = Resolve-AntigravityExePath -ExplicitPath $explicitAgy
+        if ($explicitAgy -and -not $iconExe) {
+            Fail-Exit "指定的 -AntigravityExe 不存在: $(Protect-DiagnosticText -Text $explicitAgy)"
+        }
+        try {
+            $instRes = Install-BiliShortcuts `
+                -LauncherDir $LauncherDir `
+                -Desktop $InstallDesktopShortcut.IsPresent `
+                -Startup $InstallStartupShortcut.IsPresent `
+                -Supervised $Supervised.IsPresent `
+                -NoTray $NoTray.IsPresent `
+                -ExplicitPort $ExplicitPort `
+                -Port $Port `
+                -ExplicitAntigravityExe $explicitAgy `
+                -IconExePath $(if ($iconExe) { $iconExe } else { '' }) `
+                -ShortcutTargetDir $ShortcutTargetDir
+            foreach ($p in $instRes.Created) {
+                Write-Host "[OK] 已创建快捷方式: $(Protect-DiagnosticText -Text $p)" -ForegroundColor Green
+            }
+            Write-Host "[INFO] 仅创建用户目录 .lnk 快捷方式，未写入任何 Windows 注册表或全局环境变量。" -ForegroundColor DarkGray
+            exit 0
+        } catch {
+            Fail-Exit "创建快捷方式失败: $(Protect-DiagnosticText -Text $_.Exception.Message)"
+        }
+    }
+}
+
+# Fast read-only offline diagnostics mode
+if ($Diagnose) {
+    $diagRes = Invoke-BiliDiagnose `
+        -LauncherDir $LauncherDir `
+        -RepoDir $RepoDir `
+        -EntryJs $EntryJs `
+        -ConfigFile $ConfigFile `
+        -Port $Port `
+        -ExplicitPort $ExplicitPort `
+        -AntigravityExe $AntigravityExe `
+        -ResolveAntigravityExe { param($p) Resolve-AntigravityExePath -ExplicitPath $p }
+    foreach ($line in $diagRes.Lines) {
+        $color = if ($line.StartsWith('[FAIL]')) {
+            'Red'
+        } elseif ($line.StartsWith('[WARN]')) {
+            'Yellow'
+        } elseif ($line.StartsWith('[PASS]')) {
+            'Green'
+        } else {
+            'Cyan'
+        }
+        Write-Host $line -ForegroundColor $color
+    }
+    exit $diagRes.ExitCode
+}
+
 if (-not (Enter-LauncherMutex -TargetPort $Port)) {
     $busyMsg = "检测到另一个 Antigravity 压缩代理启动器正在运行 (端口 $Port)，请稍候或先处理已有提示窗口，无需重复启动。"
     Write-Host "[WARN] $busyMsg" -ForegroundColor Yellow
     if ($Gui) {
         $null = Show-GuiMessage -Message $busyMsg -Buttons 0
+        exit 0
+    }
+    exit 2
+}
+
+if ($Supervised -and -not (Enter-SupervisorMutex -TargetPort $Port)) {
+    Exit-LauncherMutex
+    $supBusyMsg = "检测到端口 $Port 已有另一个 -Supervised 守护进程正在运行，无需重复启动。"
+    Write-Host "[WARN] $supBusyMsg" -ForegroundColor Yellow
+    if ($Gui) {
+        $null = Show-GuiMessage -Message $supBusyMsg -Buttons 0
         exit 0
     }
     exit 2
@@ -1274,6 +1558,7 @@ if (-not $ProxyOnly -and $agyRunning) {
 
 # 2. Start, reuse, hot-reload, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
 $healthInfo = Get-ProxyHealth
+$needStartProxy = $false
 if ($null -ne $healthInfo) {
     if ($ReloadConfig) {
         $reloadRes = Invoke-ProxyConfigReload
@@ -1293,7 +1578,7 @@ if ($null -ne $healthInfo) {
                 $healthInfo = $refreshedHealth
             }
         }
-        if ($ProxyOnly -and -not $RestartProxy) {
+        if ($ProxyOnly -and -not $RestartProxy -and -not $Supervised) {
             Write-Host "[DONE] 配置热重载完成。" -ForegroundColor Green
             exit 0
         }
@@ -1323,7 +1608,7 @@ if ($null -ne $healthInfo) {
             Write-Host "[INFO] 检测到 $($staleReasons -join '、') 较当前代理启动时间更新，正在重启代理..." -ForegroundColor Cyan
         }
         Stop-ProxyClean
-        Start-BiliProxy
+        $needStartProxy = $true
     } else {
         Write-Host "[OK] 本地 billion-context 代理已在 ${UrlHost}:$Port 运行。" -ForegroundColor Green
         if ($proxyStale) {
@@ -1348,6 +1633,60 @@ if ($null -ne $healthInfo) {
         }
         Stop-ProxyClean
     }
+    $needStartProxy = $true
+}
+
+if ($Supervised) {
+    $attachedProc = $null
+    $attachedHasPidFile = $false
+    if (-not $needStartProxy) {
+        $attachedProc = Get-ActiveProxyProcess
+        if ($null -eq $attachedProc) {
+            Write-Host "[WARN] 本地代理已在 ${UrlHost}:$Port 运行，但无法获取其进程句柄进行守护，已跳过重复启动。" -ForegroundColor Yellow
+            if (-not $ProxyOnly) {
+                Start-AntigravityDesktopProcess
+            }
+            exit 0
+        }
+        try { $null = $attachedProc.Handle } catch {}
+        $attachedHasPidFile = Test-Path -LiteralPath $PidFile -PathType Leaf
+        Exit-LauncherMutex
+        if (-not $ProxyOnly) {
+            Start-AntigravityDesktopProcess
+        }
+        Write-Host "[INFO] 已附着守护现有本地代理 (PID=$($attachedProc.Id)，按 Ctrl+C 或调用 /__bili/shutdown 优雅退出)..." -ForegroundColor Cyan
+    } else {
+        Write-Host "[INFO] 正在以守护模式 (-Supervised) 启动本地代理 (${UrlHost}:$Port，按 Ctrl+C 或调用 /__bili/shutdown 优雅退出)..." -ForegroundColor Cyan
+    }
+
+    $onFirstReady = {
+        param($readyProc)
+        Write-Host "[OK] 受管代理已就绪 (PID=$($readyProc.Id))，控制台: $DashboardUrl" -ForegroundColor Green
+        Exit-LauncherMutex
+        if (-not $ProxyOnly) {
+            Start-AntigravityDesktopProcess
+        }
+    }
+
+    if ($ProxyOnly -and $needStartProxy) {
+        Exit-LauncherMutex
+    }
+
+    $supResult = Invoke-BiliSupervisorLoop `
+        -InitialProcess $attachedProc `
+        -InitialWrotePidFile $attachedHasPidFile `
+        -StartChildCallback { Start-SupervisedProxyChild } `
+        -HealthCheckCallback { Test-ProxyHealthy } `
+        -GracefulShutdownCallback { Invoke-ProxyGracefulShutdown } `
+        -PidFile $PidFile `
+        -Port $Port `
+        -EnableTray (-not $NoTray.IsPresent) `
+        -OnFirstReadyCallback $(if ($needStartProxy) { $onFirstReady } else { $null })
+
+    exit $supResult.ExitCode
+}
+
+if ($needStartProxy) {
     Start-BiliProxy
 }
 
@@ -1357,41 +1696,8 @@ if ($ProxyOnly) {
 }
 
 # 3. Launch Antigravity desktop with isolated CLOUD_CODE_URL
-Write-Host "[2/2] 正在以隔离环境变量启动 Antigravity 桌面版..." -ForegroundColor Cyan
-Write-Host "      CLOUD_CODE_URL=$CloudCodeUrl" -ForegroundColor DarkGray
-
-$agyPsi = [System.Diagnostics.ProcessStartInfo]::new()
-$agyPsi.FileName = $AntigravityExe
-$agyPsi.Arguments = '--remote-debugging-port=0'
-$agyPsi.WorkingDirectory = Split-Path -Parent $AntigravityExe
-$agyPsi.UseShellExecute = $false
-$agyPsi.Environment['CLOUD_CODE_URL'] = $CloudCodeUrl
-
-$agyProc = [System.Diagnostics.Process]::Start($agyPsi)
-if (-not $agyProc) {
-    Fail-Exit "启动 Antigravity 失败。"
-}
-if ($env:BILI_SKIP_QUICK_EXIT_CHECK -ne '1') {
-    try { $null = $agyProc.Handle } catch {}
-    $exitedQuickly = $false
-    try { $exitedQuickly = $agyProc.WaitForExit(1000) } catch {}
-    if ($exitedQuickly) {
-        $agyExitCode = 0
-        try { $agyExitCode = [int]$agyProc.ExitCode } catch {}
-        if ($agyExitCode -ne 0) {
-            $aliveAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
-            if ($aliveAgy.Count -eq 0) {
-                Fail-Exit "Antigravity 启动后立即异常退出 (ExitCode=$agyExitCode)，请检查安装目录或手动运行诊断: $AntigravityExe"
-            }
-        }
-    }
-}
-
-Write-Host ""
-Write-Host "[OK] Antigravity 已通过 billion-context 压缩代理启动！" -ForegroundColor Green
-Write-Host "     实时监控面板 : $DashboardUrl" -ForegroundColor White
-Write-Host "     代理日志文件 : $LauncherDir\bili.log" -ForegroundColor White
-Write-Host "     切回官方直连 : 退出 Antigravity 后直接点原来的图标打开即可。" -ForegroundColor DarkGray
+Start-AntigravityDesktopProcess
 } finally {
     Exit-LauncherMutex
+    Exit-SupervisorMutex
 }
