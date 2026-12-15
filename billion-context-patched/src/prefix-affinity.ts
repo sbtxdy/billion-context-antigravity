@@ -595,53 +595,107 @@ export function describeResumeMiss(report: ResumeMissReport): string {
     }
 }
 
+/** Maximum raw message count treated as a cold-start first turn (e.g. newly
+ *  spawned Antigravity subagents) that skips full-chain scans over trackedChains. */
+const FIRST_TURN_AFFINITY_MAX_MESSAGES = 2;
+
+function hasMultiSplitToolResults(messages: unknown[]): boolean {
+    for (const m of messages) {
+        if (!m || typeof m !== "object") continue;
+        const rec = m as { parts?: unknown; content?: unknown };
+        if (Array.isArray(rec.parts)) {
+            let responses = 0;
+            for (const p of rec.parts) {
+                if (p && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined) {
+                    if (++responses > FIRST_TURN_AFFINITY_MAX_MESSAGES) return true;
+                }
+            }
+        }
+        if (Array.isArray(rec.content)) {
+            let results = 0;
+            for (const b of rec.content) {
+                if (b && typeof b === "object" && (b as { type?: unknown }).type === "tool_result") {
+                    if (++results > FIRST_TURN_AFFINITY_MAX_MESSAGES) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/** True when an incoming message list is a cold-start first turn (<= 2 messages
+ *  without packed multi-result tool arrays) that cannot match deep historical chains. */
+export function isColdStartFirstTurn(messages: unknown[]): boolean {
+    return messages.length <= FIRST_TURN_AFFINITY_MAX_MESSAGES && !hasMultiSplitToolResults(messages);
+}
+
 export class PrefixAffinityResolver {
     private trackedChains = new Map<string, ChainEntry>();
+    private hv1Count = 0;
+    private shallowAnonIndex = new Map<string, Set<ChainEntry>>();
 
-    /**
-     * Resolve an anonymous request to a session id.
-     * Returns null when the request carries no usable conversation signal
-     * (caller keeps the #286 explicit 400).
-     */
+    private shallowKey(hv: 1 | 2, depth: number, tailHash: string): string {
+        return `${hv}:${depth}:${tailHash}`;
+    }
+
+    private setTracked(entry: ChainEntry): void {
+        this.deleteTracked(entry.sessionId);
+        this.trackedChains.set(entry.sessionId, entry);
+        if (entry.hv === 1) this.hv1Count++;
+        if (!entry.identified && entry.depth >= 1 && entry.depth <= FIRST_TURN_AFFINITY_MAX_MESSAGES) {
+            const k = this.shallowKey(entry.hv === 2 ? 2 : 1, entry.depth, entry.tailHash);
+            let bucket = this.shallowAnonIndex.get(k);
+            if (!bucket) { bucket = new Set(); this.shallowAnonIndex.set(k, bucket); }
+            bucket.add(entry);
+        }
+    }
+
+    private deleteTracked(sessionId: string): boolean {
+        const prev = this.trackedChains.get(sessionId);
+        if (!prev) return false;
+        this.trackedChains.delete(sessionId);
+        if (prev.hv === 1) this.hv1Count--;
+        if (!prev.identified && prev.depth >= 1 && prev.depth <= FIRST_TURN_AFFINITY_MAX_MESSAGES) {
+            const k = this.shallowKey(prev.hv === 2 ? 2 : 1, prev.depth, prev.tailHash);
+            const bucket = this.shallowAnonIndex.get(k);
+            if (bucket) {
+                bucket.delete(prev);
+                if (bucket.size === 0) this.shallowAnonIndex.delete(k);
+            }
+        }
+        return true;
+    }
+
+    private matchShallowAnon(hashes: string[], v1Hashes: string[]): ChainEntry | undefined {
+        const pickLatest = (bucket: Set<ChainEntry> | undefined): ChainEntry | undefined => {
+            if (!bucket) return undefined;
+            let best: ChainEntry | undefined;
+            for (const entry of bucket) {
+                if (!best || entry.lastSeen > best.lastSeen) best = entry;
+            }
+            return best;
+        };
+        for (let d = Math.min(hashes.length, FIRST_TURN_AFFINITY_MAX_MESSAGES); d >= 1; d--) {
+            const hit = pickLatest(this.shallowAnonIndex.get(this.shallowKey(2, d, hashes[d - 1]!)));
+            if (hit) return hit;
+        }
+        for (let d = Math.min(v1Hashes.length, FIRST_TURN_AFFINITY_MAX_MESSAGES); d >= 1; d--) {
+            const hit = pickLatest(this.shallowAnonIndex.get(this.shallowKey(1, d, v1Hashes[d - 1]!)));
+            if (hit) return hit;
+        }
+        return undefined;
+    }
+
+    /** Resolve an anonymous request to a session id, or null when degenerate. */
     resolve(input: unknown[]): AnonymousAffinity | null {
-        // #2791: the identity chain hashes the WIRE-NEUTRAL projection of
-        //  the transcript, so the same conversation resolves identically on
-        //  every protocol (a stateless client switching openai ↔ anthropic
-        //  mid-session re-renders its history on the other wire; hashing
-        //  raw bytes forked a fresh pfa-* session and orphaned the fold
-        //  ledger on every switch). The RAW-wire products are still
-        //  computed for exactly one purpose: matching pre-upgrade (hv1)
-        //  entries — any hit re-notes the entry on the neutral products
-        //  (hv2), so the v1 fallback rung decays away as sessions return.
         if (!hasUserMessage(input)) return null;
         const turns = neutralTurns(input);
-        // #2824: sketches only where the adoption rung can read them — alignLen
-        //  is bounded by the stored side's SKETCH_MAX_DEPTH, so deeper incoming
-        //  positions are never compared and note() would slice them away.
-        const fingerprints = neutralFingerprints(turns, SKETCH_MAX_DEPTH);
+        const fingerprints = neutralFingerprints(turns, turns.length >= ALIGN_MIN_DEPTH ? SKETCH_MAX_DEPTH : 0);
         const hashes = fingerprints.hashes;
         const incomingDepth = hashes.length;
         const messages = normalizeAffinityMessages(input);
-        // v1 (raw-wire) products are consumable in exactly two situations:
-        // a pre-#2791 chain is still tracked — identified or not (the
-        // orphan-suspect scan at the new-session path also reads v1Hashes
-        // for identified hv1 entries) — or the neutral projection is empty
-        // (incomingDepth === 0): the degenerate-request guard below and the
-        // mint path's tailHash are anchored on the raw domain, so a
-        // machinery-only request (user content the projection drops — client
-        // markers, image placeholders, empty content) keeps its pre-#2791
-        // deterministic mint instead of flipping to the #286 400. In the
-        // steady state (incomingDepth > 0 without an hv1 chain) both the
-        // progressive chainHashes pass and the perItemHashes lineage pass
-        // are dead work — every consumer is guarded by v1Depth > 0 or by an
-        // hv1 entry existing — and skipping them is zero behavior change
-        // (those consumers take their exact v1Depth === 0 branch) instead of
-        // paying two O(n²)-bytes passes per anonymous request.
-        let hasHv1 = false;
-        for (const entry of this.trackedChains.values()) {
-            if (entry.hv === 1) { hasHv1 = true; break; }
-        }
-        const v1Hashes = (hasHv1 || incomingDepth === 0) ? chainHashes(messages) : [];
+        // Compute raw-wire (v1) hashes only when a legacy hv1 chain exists or neutral depth is 0.
+        const v1Hashes = (this.hv1Count > 0 || incomingDepth === 0) ? chainHashes(messages) : [];
         const v1Depth = v1Hashes.length;
         if (incomingDepth === 0 && v1Depth === 0) return null;
         const tailHash = incomingDepth > 0 ? hashes[incomingDepth - 1]! : v1Hashes[v1Depth - 1]!;
@@ -651,35 +705,27 @@ export class PrefixAffinityResolver {
         const storedItemHashes = incItemHashes.slice(-MAX_STORED_ITEMS);
         const tracked = this.trackedChains;
         const tailFragments = turns.length > 0 ? turns[turns.length - 1]!.frags : undefined;
+        const shallowFirstTurn = incomingDepth <= FIRST_TURN_AFFINITY_MAX_MESSAGES && v1Depth <= FIRST_TURN_AFFINITY_MAX_MESSAGES;
 
-        // 1. Full-depth prefix match (the original radix-style resolution).
-        //    #2791: each candidate is judged in the hash domain it was
-        //    noted in — hv2 chains against the neutral chain hashes,
-        //    legacy hv1 chains against the raw-wire ones (both computed
-        //    above; the domains cannot collide, they are seeded apart).
-        //    When BOTH domains carry a matching chain (an hv2 hit exists),
-        //    the hv2 hit WINS regardless of raw depth: the conversation has
-        //    already re-noted neutrally, so the hv1 copy is a stale
-        //    pre-upgrade duplicate of the SAME conversation — its sessionId
-        //    (pfa-<raw-tail>) diverges from the live neutral one and would
-        //    otherwise steal the request away from the session holding the
-        //    fold ledger and the usage anchor. hv1 chains still resolve
-        //    untouched when no neutral chain matches (the legacy bridge
-        //    first post-upgrade request).
+        // 1. Full-depth prefix match (O(1) shallow index on <=2-turn cold starts; hv2 outranks hv1).
         let best: ChainEntry | undefined;
-        for (const entry of tracked.values()) {
-            if (entry.identified) continue;
-            if (entry.hv === 2) {
-                if (incomingDepth === 0 || entry.depth > incomingDepth) continue;
-                if (hashes[entry.depth - 1] !== entry.tailHash) continue;
-            } else {
-                if (v1Depth === 0 || entry.depth > v1Depth) continue;
-                if (v1Hashes[entry.depth - 1] !== entry.tailHash) continue;
+        if (shallowFirstTurn) {
+            best = this.matchShallowAnon(hashes, v1Hashes);
+        } else {
+            for (const entry of tracked.values()) {
+                if (entry.identified) continue;
+                if (entry.hv === 2) {
+                    if (incomingDepth === 0 || entry.depth > incomingDepth) continue;
+                    if (hashes[entry.depth - 1] !== entry.tailHash) continue;
+                } else {
+                    if (v1Depth === 0 || entry.depth > v1Depth) continue;
+                    if (v1Hashes[entry.depth - 1] !== entry.tailHash) continue;
+                }
+                const better = !best
+                    || (entry.hv === 2 && best.hv === 1)
+                    || (entry.hv === best.hv && (entry.depth > best.depth || (entry.depth === best.depth && entry.lastSeen > best.lastSeen)));
+                if (better) best = entry;
             }
-            const better = !best
-                || (entry.hv === 2 && best.hv === 1)
-                || (entry.hv === best.hv && (entry.depth > best.depth || (entry.depth === best.depth && entry.lastSeen > best.lastSeen)));
-            if (better) best = entry;
         }
         if (best) {
             return {
@@ -696,28 +742,8 @@ export class PrefixAffinityResolver {
             };
         }
 
-        // 1.4 #2807 append-continuation: the neutral projection MERGES a run
-        //     of consecutive assistant messages into ONE turn (cross-wire
-        //     equality — the anthropic render joins the run into a single
-        //     message). The merge makes the projection append-UNstable at
-        //     exactly one place: a client that APPENDS another assistant
-        //     message after an assistant tail (a harness hard-coding model
-        //     replies, a multi-step agent) re-renders the stored tail turn as
-        //     an extended run, so the tail item's hash changes and the exact
-        //     ladder above fails by ONE item — minting a fresh pfa-* session,
-        //     orphaning the fold ledger and the usage anchor (the #2767 CI
-        //     regressions: spurious fork-of-fork children, anchor-sized
-        //     session re-folding). Continuation rule: a stored hv2 chain
-        //     whose first K-1 per-item hashes are byte-equal AND whose
-        //     stored tail FRAGMENTS (per-source-message hashes of its final
-        //     turn) are a strict PREFIX of the incoming turn-at-K-1's
-        //     fragments is the same conversation extended in place — match
-        //     it; note() re-anchors tail hash, fragments and depth. A
-        //     cross-wire boundary extension still mints (fragment split is
-        //     wire-shaped) — same as before #2807, no adoption discipline
-        //     is weakened: ownership still rests on byte-exact items plus
-        //     the user-visible content of the tail run.
-        if (incomingDepth >= 2) {
+        // 1.4 #2807 append-continuation: requires depth >= 2 and incomingDepth >= depth + 1 (so >= 3).
+        if (incomingDepth >= 3) {
             let cont: ChainEntry | undefined;
             for (const entry of tracked.values()) {
                 if (entry.identified || entry.hv !== 2) continue;
@@ -725,7 +751,6 @@ export class PrefixAffinityResolver {
                 if (storedFrags === undefined || storedFrags.length === 0) continue;
                 const depth = entry.depth;
                 if (depth < 2 || depth > MAX_STORED_ITEMS || incomingDepth < depth + 1) continue;
-                // K ≤ MAX_STORED_ITEMS → entry.itemHashes are positions 0..K-1
                 let eq = true;
                 for (let i = 0; i < depth - 1; i++) {
                     if (incItemHashes[i] !== entry.itemHashes[i]) { eq = false; break; }
@@ -756,21 +781,8 @@ export class PrefixAffinityResolver {
             }
         }
 
-        // 1.5 #2265 simhash chain alignment — before minting fresh, try to
-        //     recognize the incoming list as a NEAR-SIMILAR REWRITE of a
-        //     tracked chain: same length (or a short tail append), every
-        //     position within a small Hamming distance. That shape is a
-        //     client-side decorative mutation (Trae model-tag re-stamp), not
-        //     a different conversation — adopting keeps the session and its
-        //     fold state, and note() below re-anchors the stored chain on the
-        //     mutated bytes so the NEXT request resolves by exact prefix
-        //     again (self-healing back to the fast path). Guards: unique
-        //     candidate only (two passing chains = ambiguity, refuse to
-        //     guess, same ladder discipline as #1692), and any position with
-        //     a completely different message fails the candidate — a forked
-        //     conversation diverges hard somewhere, which is exactly what
-        //     distinguishes adoption from the #1115 symmetric mid-chain match.
-        if (simhashAdoptionEnabled && incomingDepth > 0) {
+        // 1.5 #2265 simhash chain alignment (requires >= ALIGN_MIN_DEPTH turns).
+        if (simhashAdoptionEnabled && incomingDepth >= ALIGN_MIN_DEPTH) {
             const adopted = this.simhashAdopt(incomingDepth, incSketches, incItemHashes, incUserFlags);
             if (adopted) {
                 return {
@@ -789,37 +801,21 @@ export class PrefixAffinityResolver {
             }
         }
 
-        // 2. New session, anchored deterministically on its current tail so an
-        //    identical replay after a proxy restart reattaches the same id.
-        //    Lineage (UI/debug ONLY — never used for matching, #1115):
-        //    "forked" when the incoming shares a leading prefix with a tracked
-        //    chain (diverged/edited history); else "truncated" when its leading
-        //    run sits strictly INSIDE a tracked chain (the client dropped its
-        //    oldest messages). That second case used to ADOPT the parent
-        //    session (tail-window reattach, #316); #1115 removed the adoption
-        //    because a mid-chain contiguous match is symmetric evidence, not
-        //    ownership — the scan survives solely so logs show where such a
-        //    fork was born.
-        // #2791: lineage scans run in the neutral domain first, then over
-        //  the raw-wire products for pre-upgrade chains (UI/debug only —
-        //  never used for matching).
-        let lineage = this.lineageOf(storedItemHashes, incomingDepth);
-        // v1Depth > 0 implies hasHv1 (chainHashes only ran then), so the raw
-        // lineage scan has at least one hv1 chain to fork/truncate against.
-        if (lineage === undefined && v1Depth > 0) {
+        // 2. New session anchored deterministically on its current tail; skip lineage & orphan scans when below floors.
+        let lineage = incomingDepth >= MIN_FORK_PREFIX ? this.lineageOf(storedItemHashes, incomingDepth) : undefined;
+        if (lineage === undefined && v1Depth >= MIN_FORK_PREFIX) {
             lineage = this.lineageOf(perItemHashes(messages).slice(-MAX_STORED_ITEMS), v1Depth);
         }
-        // Identified histories are diagnostic candidates only. Reuse the resume
-        // evidence floor and require a unique full-prefix match in its hash domain;
-        // one shared tail (e.g. a title request's opener) cannot establish replay.
         let orphanSuspect: string[] | undefined;
-        for (const entry of tracked.values()) {
-            if (!entry.identified || entry.depth < MIN_RESUME_PREFIX) continue;
-            const domainHashes = entry.hv === 2 ? hashes : v1Hashes;
-            if (domainHashes.length < entry.depth || domainHashes.length > entry.depth + ALIGN_TAIL_APPEND_MAX) continue;
-            if (domainHashes[entry.depth - 1] !== entry.tailHash) continue;
-            if (orphanSuspect) { orphanSuspect = undefined; break; }
-            orphanSuspect = [entry.sessionId];
+        if (incomingDepth >= MIN_RESUME_PREFIX || v1Depth >= MIN_RESUME_PREFIX) {
+            for (const entry of tracked.values()) {
+                if (!entry.identified || entry.depth < MIN_RESUME_PREFIX) continue;
+                const domainHashes = entry.hv === 2 ? hashes : v1Hashes;
+                if (domainHashes.length < entry.depth || domainHashes.length > entry.depth + ALIGN_TAIL_APPEND_MAX) continue;
+                if (domainHashes[entry.depth - 1] !== entry.tailHash) continue;
+                if (orphanSuspect) { orphanSuspect = undefined; break; }
+                orphanSuspect = [entry.sessionId];
+            }
         }
         const sessionId = `pfa-${sha256(`${tailHash}\u0000${incomingDepth}`).slice(0, 16)}`;
         return {
@@ -945,17 +941,10 @@ export class PrefixAffinityResolver {
      *  here, so the legacy domain decays away as sessions return. */
     note(sessionId: string, depth: number, tailHash: string, itemHashes: string[], identified = false, sketches?: string[], userFlags?: boolean[], normTailHash?: string, tailFrags?: string[]): void {
         const tracked = this.trackedChains;
-        tracked.delete(sessionId);
         const storedSketches = !identified && sketches && sketches.length > 0 ? sketches.slice(0, SKETCH_MAX_DEPTH) : undefined;
         const storedUsers = storedSketches !== undefined && userFlags && userFlags.length > 0 ? userFlags.slice(-MAX_STORED_ITEMS) : undefined;
-        // tailFrags is only consulted on anonymous hv2 entries (append-continuation
-        // rung skips entry.identified); omitting it on identified sessions avoids
-        // persisting ~1 MB of dead per-turn fragment hashes in prefix-affinity/v1.
         const storedTailFrags = !identified && tailFrags && tailFrags.length > 0 ? tailFrags.slice(0, MAX_TURN_FRAGS) : undefined;
-        tracked.set(sessionId, { sessionId, hv: 2, depth, tailHash, itemHashes, lastSeen: Date.now(), identified, sketches: storedSketches, userFlags: storedUsers, ...(normTailHash ? { normTailHash } : {}), ...(storedTailFrags ? { tailFrags: storedTailFrags } : {}) });
-        // #2265 sketch retention: bound how many chains carry sketches. A
-        //  fresh note re-anchors the winner, so an eviction from the sketch
-        //  window only degrades that chain to exact-hash resolution.
+        this.setTracked({ sessionId, hv: 2, depth, tailHash, itemHashes, lastSeen: Date.now(), identified, sketches: storedSketches, userFlags: storedUsers, ...(normTailHash ? { normTailHash } : {}), ...(storedTailFrags ? { tailFrags: storedTailFrags } : {}) });
         if (storedSketches !== undefined) {
             const withSketches = [...tracked.values()].filter((e) => e.sketches !== undefined);
             if (withSketches.length > SKETCH_MAX_CHAINS) {
@@ -974,7 +963,7 @@ export class PrefixAffinityResolver {
         while (tracked.size > MAX_TRACKED_SESSIONS) {
             const oldest = [...tracked.values()].sort((a, b) => a.lastSeen - b.lastSeen)[0];
             if (!oldest) break;
-            tracked.delete(oldest.sessionId);
+            this.deleteTracked(oldest.sessionId);
         }
     }
 
@@ -1026,13 +1015,12 @@ export class PrefixAffinityResolver {
      *  chain must be >= MIN_RESUME_PREFIX deep. Deepest match wins; ties go
      *  to the most recently seen. */
     findResumeParent(messages: unknown[], selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
+        if (this.trackedChains.size === 0 || isColdStartFirstTurn(messages)) return null;
         const msgs = normalizeAffinityMessages(messages);
         if (!hasUserMessage(msgs)) return null;
-        // #2791: candidates are judged in the hash domain they were noted
-        //  in (neutral for hv2 entries, raw-wire for pre-upgrade ones).
         const turns = neutralTurns(messages);
-        const hashesV2 = neutralFingerprints(turns, 0).hashes; // #2824: hashes-only — no adoption rung here
-        const hashesV1 = chainHashes(msgs);
+        const hashesV2 = neutralFingerprints(turns, 0).hashes;
+        const hashesV1 = this.hv1Count > 0 ? chainHashes(msgs) : [];
         if (hashesV2.length < MIN_RESUME_PREFIX && hashesV1.length < MIN_RESUME_PREFIX) return null;
         let best: { sessionId: string; sharedDepth: number; lastSeen: number } | null = null;
         for (const [id, entry] of this.trackedChains) {
@@ -1087,17 +1075,25 @@ export class PrefixAffinityResolver {
      *  the per-item divergence scan runs ONCE on the single best near-miss,
      *  over its stored trailing window (≤ MAX_STORED_ITEMS compares). */
     diagnoseResumeMiss(messages: unknown[], selfSessionId: string, declaredParent?: string): ResumeMissReport {
+        if (declaredParent === undefined && (this.trackedChains.size === 0 || isColdStartFirstTurn(messages))) {
+            return { eligible: 0 };
+        }
+        if (declaredParent !== undefined && isColdStartFirstTurn(messages)) {
+            if (declaredParent === selfSessionId) return { eligible: 0 };
+            const entry = this.trackedChains.get(declaredParent);
+            const declaredParentState = entry === undefined ? "untracked" : entry.depth < MIN_RESUME_PREFIX ? "too-shallow" : undefined;
+            return { eligible: 0, ...(declaredParentState !== undefined ? { declaredParentState } : {}) };
+        }
         const msgs = normalizeAffinityMessages(messages);
         if (!hasUserMessage(msgs)) return { eligible: 0 };
-        // #2791: judge each candidate in the hash domain it was noted in —
-        // same dual-domain discipline as findResumeParent. #2824: hashes-only
-        // consumers pay nothing for sketches; itemHashes come from the same
-        // fused pass at no extra cost.
         const turns = neutralTurns(messages);
         const fp2 = neutralFingerprints(turns, 0);
         const hashesV2 = fp2.hashes;
-        const hashesV1 = chainHashes(msgs);
+        const hashesV1 = this.hv1Count > 0 ? chainHashes(msgs) : [];
         if (hashesV2.length === 0 && hashesV1.length === 0) return { eligible: 0 };
+        if (declaredParent === undefined && hashesV2.length < MIN_RESUME_PREFIX && hashesV1.length < MIN_RESUME_PREFIX) {
+            return { eligible: 0 };
+        }
         type Candidate = { id: string; entry: ChainEntry; kind: ResumeMissCandidate["kind"]; rank: number };
         const cands: Candidate[] = [];
         let declaredParentState: "untracked" | "too-shallow" | undefined;
@@ -1192,13 +1188,13 @@ export class PrefixAffinityResolver {
 
     /** Drop tracking for a removed session. */
     forget(sessionId: string): void {
-        this.trackedChains.delete(sessionId);
+        this.deleteTracked(sessionId);
     }
 
     forgetSessions(sessionIds: Iterable<string>): number {
         let removed = 0;
         for (const id of sessionIds) {
-            if (this.trackedChains.delete(id)) removed++;
+            if (this.deleteTracked(id)) removed++;
         }
         return removed;
     }
@@ -1282,14 +1278,13 @@ export class PrefixAffinityResolver {
                 if (frags.every((f): f is string => typeof f === "string" && /^[0-9a-f]{64}$/.test(f)) &&
                     frags.length > 0) entry.tailFrags = frags.slice(0, MAX_TURN_FRAGS);
             }
-            this.trackedChains.delete(entry.sessionId);
-            this.trackedChains.set(entry.sessionId, entry);
+            this.setTracked(entry);
             imported++;
         }
         while (this.trackedChains.size > MAX_TRACKED_SESSIONS) {
             const oldest = [...this.trackedChains.values()].sort((a, b) => a.lastSeen - b.lastSeen)[0];
             if (!oldest) break;
-            this.trackedChains.delete(oldest.sessionId);
+            this.deleteTracked(oldest.sessionId);
         }
         return imported;
     }

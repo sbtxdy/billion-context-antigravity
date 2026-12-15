@@ -1,5 +1,7 @@
 import { statSync } from "node:fs";
 import { log as loggerLog } from "../logger.js";
+import { subagentGcMaxAgeMs } from "../knobs/storage-diag.js";
+import { isEphemeralSubagentSession } from "../session-title.js";
 import { putContent, releaseContent } from "./store-cas.js";
 import {
     sha256Hex,
@@ -31,8 +33,19 @@ const RETIRED_TEXT_GC_BATCH_SIZE = 500;
 export const RETIRED_TEXT_GC_PLACEHOLDER = "[retired-gc]";
 const RETIRED_TEXT_GC_PLACEHOLDER_HASH = sha256Hex(RETIRED_TEXT_GC_PLACEHOLDER);
 
+export interface UnifiedGcCandidateWithSubagent extends UnifiedGcCandidate {
+    title?: string | null;
+    metaJson?: string | null;
+}
+
+type GcCandidateQueryRow = GcCandidateRow & {
+    title?: string | null;
+    meta_json?: string | null;
+};
+
 const GC_CANDIDATE_SELECT =
     `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
+            s.title, s.meta_json,
             (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
             (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
             (SELECT COALESCE(SUM(c.byte_len), 0)
@@ -43,6 +56,69 @@ const GC_CANDIDATE_SELECT =
              ) h
              JOIN content c ON c.hash = h.hash) AS ccr_bytes
      FROM sessions s`;
+
+function parseJsonRecordSafe(raw: string | null | undefined): Record<string, unknown> | null {
+    if (typeof raw !== "string" || raw.trim().length === 0) return null;
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+function mapExtendedGcCandidateRow(r: GcCandidateQueryRow): UnifiedGcCandidateWithSubagent {
+    const base = mapGcCandidateRow(r);
+    return {
+        ...base,
+        ...(r.title ? { title: r.title } : {}),
+        ...(r.meta_json ? { metaJson: r.meta_json } : {}),
+    };
+}
+
+function listArchiveSweepCandidates(
+    host: StoreHost,
+    archiveAfterDays: number,
+    now: number,
+): Array<{ session_id: string; label: string | null; updated_at: number }> {
+    if (archiveAfterDays <= 0) return [];
+    const normalCutoff = now - archiveAfterDays * 86_400_000;
+    const subagentMaxAge = subagentGcMaxAgeMs();
+    const subagentCutoff = subagentMaxAge !== null ? Math.max(normalCutoff, now - subagentMaxAge) : normalCutoff;
+    if (subagentCutoff <= normalCutoff) {
+        return host.db
+            .prepare("SELECT session_id, label, updated_at FROM sessions WHERE status = 'active' AND updated_at < ? ORDER BY updated_at")
+            .all(normalCutoff) as Array<{ session_id: string; label: string | null; updated_at: number }>;
+    }
+    const rows = host.db
+        .prepare(
+            "SELECT session_id, label, updated_at, title, meta_json, metadata_json " +
+                "FROM sessions WHERE status = 'active' AND updated_at < ? ORDER BY updated_at",
+        )
+        .all(subagentCutoff) as Array<{
+        session_id: string;
+        label: string | null;
+        updated_at: number;
+        title: string | null;
+        meta_json: string | null;
+        metadata_json: string | null;
+    }>;
+    return rows.filter((r) => {
+        if (r.updated_at < normalCutoff) return true;
+        const metadata = parseJsonRecordSafe(r.metadata_json);
+        if (typeof r.metadata_json === "string" && r.metadata_json.trim().length > 0 && metadata === null) {
+            return false;
+        }
+        return isEphemeralSubagentSession({
+            sessionId: r.session_id,
+            title: r.title,
+            meta: parseJsonRecordSafe(r.meta_json),
+            metadata,
+        });
+    });
+}
 
 /** #3928: per-session storage footprint for `bili sessions ls`. Counts
  *  never cascade into each other: inline bytes cover only JSON columns,
@@ -146,11 +222,7 @@ export function contentZeroRefReport(host: StoreHost): { rows: number; bytesTota
 export function gcPlan(host: StoreHost, archiveAfterDays: number, now: number = Date.now()): GcPlan {
     let candidates: GcPlanCandidate[] = [];
     if (archiveAfterDays > 0) {
-        const cutoff = now - archiveAfterDays * 86_400_000;
-        const rows = (host.db
-            .prepare("SELECT session_id, label, updated_at FROM sessions WHERE status = 'active' AND updated_at < ? ORDER BY updated_at")
-            .all(cutoff) as Array<{ session_id: string; label: string | null; updated_at: number }>
-        );
+        const rows = listArchiveSweepCandidates(host, archiveAfterDays, now);
         for (const r of rows) {
             candidates.push({ sessionId: r.session_id, label: r.label ?? undefined, updatedAt: r.updated_at });
         }
@@ -264,8 +336,7 @@ export function gc(
     let archived = 0;
     let contentRowsDeleted = 0;
     if (opts.archiveAfterDays > 0) {
-        const cutoff = now - opts.archiveAfterDays * 86_400_000;
-        const stale = host.db.prepare("SELECT session_id, updated_at FROM sessions WHERE status = 'active' AND updated_at < ?").all(cutoff) as { session_id: string; updated_at: number }[];
+        const stale = listArchiveSweepCandidates(host, opts.archiveAfterDays, now);
         for (const s of stale) {
             if (opts.excludeSessionIds?.has(s.session_id)) continue;
             const r = host.archiveSession(s.session_id, { archiveDir: opts.archiveDir });
@@ -460,25 +531,25 @@ export function contentRefCountOfBody(host: StoreHost, needle: string): number {
     return 0;
 }
 
-/** Active sessions older than `cutoffMs` with block/orphan/CCR counts for
- *  pure-SQLite safe GC (only never-compressed sessions qualify). */
-export function listGcCandidates(host: StoreHost, cutoffMs: number): UnifiedGcCandidate[] {
+/** Active sessions older than `cutoffMs` with block/orphan/CCR counts and
+ *  hot subagent/title metadata for pure-SQLite safe GC. */
+export function listGcCandidates(host: StoreHost, cutoffMs: number): UnifiedGcCandidateWithSubagent[] {
     const rows = host.db.prepare(
         `${GC_CANDIDATE_SELECT}
          WHERE s.status = 'active' AND s.updated_at < ?
          ORDER BY s.updated_at ASC`,
-    ).all(cutoffMs) as GcCandidateRow[];
-    return rows.map(mapGcCandidateRow);
+    ).all(cutoffMs) as GcCandidateQueryRow[];
+    return rows.map(mapExtendedGcCandidateRow);
 }
 
 /** Single-session lookup for Loop 1 cross-check so stale legacy .json files
  *  cannot trigger deletion of an active or block-bearing SQLite session. */
-export function getGcCandidateById(host: StoreHost, sessionId: string): UnifiedGcCandidate | null {
+export function getGcCandidateById(host: StoreHost, sessionId: string): UnifiedGcCandidateWithSubagent | null {
     const row = host.db.prepare(
         `${GC_CANDIDATE_SELECT}
          WHERE s.status = 'active' AND s.session_id = ?`,
-    ).get(sessionId) as GcCandidateRow | undefined;
-    return row ? mapGcCandidateRow(row) : null;
+    ).get(sessionId) as GcCandidateQueryRow | undefined;
+    return row ? mapExtendedGcCandidateRow(row) : null;
 }
 
 /** Disk footprint + CAS compression statistics for the dashboard health card. */

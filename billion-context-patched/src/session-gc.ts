@@ -4,7 +4,7 @@ import path from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { defaultCountTokens } from "acp-kernel";
 import { getStore, relPathFor, type SessionStore } from "./persist.js";
-import type { UnifiedGcCandidate } from "./storage/store.js";
+import type { UnifiedGcCandidateWithSubagent } from "./storage/store-gc.js";
 import { sessionsDir } from "./paths.js";
 import { dropSessionForGc, peekSession } from "./session.js";
 import { collectStaleOrphanAffinities, forgetAffinitySessions } from "./affinity-persist.js";
@@ -12,82 +12,38 @@ import { stateDir } from "./paths.js";
 import { sweepDecompressExports } from "./decompress-export.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
+import { clampSubagentGcMaxAgeHours, subagentGcMaxAgeMs as knobSubagentGcMaxAgeMs } from "./knobs/storage-diag.js";
+import { isEphemeralSubagentSession } from "./session-title.js";
 import { shouldSkipGcForBackgroundIntegrity, type GcIntegrityGateOptions } from "./storage/integrity-check.js";
 
 /**
- * Session-file garbage collection (#1082). OPT-IN: disabled unless
- * BILI_SESSION_GC is set to 1/true/on. Session files are user data
- * (exportable, resumable), so there is no silent deletion policy — the
- * kernel store never deletes, and this sweep only runs when asked to.
- *
- * When enabled, the sweep deletes a file only when BOTH conditions hold
- * (owner requirement #1082: both are load-bearing, neither alone suffices):
- *
- *   1. AGE: last activity (envelope savedAt) older than
- *      BILI_SESSION_GC_MAX_AGE_DAYS (default 7d). The threshold must stay far
- *      beyond any plausible resume window: after deletion a resumed session
- *      restarts numbering from m00001 while a resuming agent's transcript may
- *      still cite old numbers (kernel contract: ids are never reused), so a
- *      short threshold risks silent misattribution.
- *   2. SMALL / LOSSLESS REBUILD: the session was NEVER compressed (zero
- *      blocks, active or inactive, and no blockContents) AND its re-send size
- *      is bounded — deleting it loses no summaries, only bytes:
- *        2a. metadata.rawInputTokens known (recorded per turn since #1082):
- *            rawInputTokens <= BILI_SESSION_GC_MAX_TOKENS (default 1M);
- *        2b. unknown (legacy/pre-upgrade file): stats.contextTokens <= the
- *            same threshold. A session WITH folds can read small in context
- *            yet carry huge raw history (compressed 300K → 20K) and its
- *            summaries cannot be rebuilt losslessly — those files are always
- *            kept, regardless of size.
- *
- * Every deletion is audit-logged individually (path, size, age) plus one
- * summary line per non-empty sweep. The sweep touches ONLY the sessions dir.
- *
- * The sweep walks the DISK tree, not the in-memory map: sessions evicted by
- * the MAX_SESSIONS LRU cap or dropped at boot still have files, and only a
- * disk walk sees them. mtime is a cheap pre-filter; only age-eligible files
- * are decoded (any codec-framed file — encrypted today, zstd-compressed
- * once #1083 lands — works via the store's format-agnostic reader).
- * Corrupt/unreadable files are left in place, never guessed at.
- *
- * #1180: the per-session CCR content store (#1097) lives next to its session
- * file as `<hash>.content-store.json` and shares the session's lifecycle —
- * it holds lossless payload bytes (originals of oversized tool results), so
- * deleting the session loses exactly those bytes, the class of file this
- * sweep exists to clean:
- *   - co-deleted with its session file (the sweep never leaves orphans) —
- *     except when a surviving twin of the same id lacks its own store: after
- *     meta fill-once migrates _unknown/ -> ns/ without cleaning the old path
- *     (kernel writes never delete), the stale duplicate's sibling may still be
- *     the live fallback store; it is kept then and orphan-swept once the twin
- *     goes;
- *   - swept directly when orphaned (session file already gone — leftovers
- *     from versions that deleted sessions without their stores);
- *   - its token footprint (unique-content via the kernel's CJK-aware
- *     defaultCountTokens, same estimator as rawInputTokens) counts toward the
- *     size gate, so a tiny session with a huge store does not slip under it;
- *   - attached to a kept session → kept untouched; an unreadable/foreign
- *     companion next to an otherwise-eligible session → both kept (never
- *     guess at unreadable files).
+ * Session-file & unified SQLite garbage collection (#1082, #1180).
+ * Opt-in unless BILI_SESSION_GC is enabled (or forceEnabled=true).
+ * - Normal sessions require age >= maxAgeDays and either never-compressed +
+ *   bounded token footprint (<= maxTokens) or age >= maxAgeDaysWithBlocks.
+ * - Ephemeral Antigravity subagent / `/swarm` sessions use an independent
+ *   short-cycle TTL tier (default 18h via BILI_SESSION_GC_SUBAGENT_MAX_AGE_HOURS),
+ *   strictly protecting active/live sessions, archived tombstones, and parents.
+ * - Co-deletes companion CCR content stores (with surviving-twin fallback guard),
+ *   image spill dirs, text export dirs, and SQLite rows + zero-ref CAS blobs.
+ * - Corrupt/unreadable session or companion files are always left in place.
  */
 
 interface GcConfig {
     enabled: boolean;
     maxAgeMs: number;
     maxAgeWithBlocksMs: number | null;
+    subagentMaxAgeMs: number | null;
     maxTokens: number;
     intervalMs: number;
 }
 
-// Owner decision (#1082): aggressive by design — a cold rebuild (client re-sends
-// full history, proxy folds via preflight) is acceptable even for large idle
-// sessions, so the size gate rarely bites; the age gate does the work. Defaults
-// live in knobs.gcSettings (config `sessions.gc.*`, env BILI_SESSION_GC* win).
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
 /** Opt-in only (owner requirement #1082): unset means disabled. */
 export function gcConfigFromEnv(): GcConfig {
-    return knobGcSettings();
+    return { ...knobGcSettings(), subagentMaxAgeMs: knobSubagentGcMaxAgeMs() };
 }
 
 interface FileView {
@@ -96,6 +52,7 @@ interface FileView {
     contextTokens: number;
     everCompressed: boolean;
     rawInputTokens: number | null;
+    isSubagent: boolean;
     /** #1180: companion content-store (#1097) footprint folded into the size gate by isGcEligible; absent = no companion */
     storedTokens?: number;
 }
@@ -108,32 +65,35 @@ function num(v: unknown): number | null {
     return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+function formatGcAge(ageMs: number): string {
+    return ageMs < 2 * DAY_MS ? `${Math.round(ageMs / HOUR_MS)}h` : `${Math.round(ageMs / DAY_MS)}d`;
+}
+
 function isRetentionEligible(
     ageMs: number,
     hasBlocks: boolean,
     rawInputTokens: number | null,
     contextTokens: number,
     storedTokens: number,
-    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens">,
+    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs">,
+    isSubagent = false,
 ): boolean {
+    if (isSubagent && cfg.subagentMaxAgeMs !== null) {
+        return ageMs >= Math.min(cfg.maxAgeMs, cfg.subagentMaxAgeMs);
+    }
     if (hasBlocks) return cfg.maxAgeWithBlocksMs !== null && ageMs >= cfg.maxAgeWithBlocksMs;
     if (ageMs < cfg.maxAgeMs) return false;
-    // rawInputTokens measures full inbound payload BEFORE CCR/snip externalization, so
-    // use max() instead of summing to avoid double-counting while still bounding
-    // historical CCR originals if live history shrank; sum when rawInputTokens is absent.
     const effective = rawInputTokens !== null ? Math.max(rawInputTokens, storedTokens) : contextTokens + storedTokens;
     if (effective <= cfg.maxTokens) return true;
-    // Oversized uncompressed sessions skip fast maxAgeMs sweep, but expire once
-    // past maxAgeWithBlocksMs so they never outlive folded sessions.
     return cfg.maxAgeWithBlocksMs !== null && ageMs >= Math.max(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs);
 }
 
-function isUnifiedCandidateEligible(c: UnifiedGcCandidate, now: number, cfg: GcConfig): "eligible" | "keep" | "unreadable" {
+function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: number, cfg: GcConfig): "eligible" | "keep" | "unreadable" {
     const ageMs = now - c.updatedAt;
     const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
-    if (hasBlocks ? (cfg.maxAgeWithBlocksMs === null || ageMs < cfg.maxAgeWithBlocksMs) : ageMs < cfg.maxAgeMs) {
-        return "keep";
-    }
+    const normalMin = hasBlocks ? (cfg.maxAgeWithBlocksMs ?? Infinity) : cfg.maxAgeMs;
+    const minPossible = cfg.subagentMaxAgeMs !== null ? Math.min(normalMin, cfg.subagentMaxAgeMs) : normalMin;
+    if (ageMs < minPossible) return "keep";
     let statsObj: Record<string, unknown> | null = null;
     let metaObj: Record<string, unknown> | null = null;
     try {
@@ -143,9 +103,18 @@ function isUnifiedCandidateEligible(c: UnifiedGcCandidate, now: number, cfg: GcC
         return "unreadable";
     }
     if (!statsObj || !metaObj) return "unreadable";
-    if (hasBlocks) return "eligible";
+    let sessionMetaObj: Record<string, unknown> | null = null;
+    if (typeof c.metaJson === "string" && c.metaJson.trim().length > 0) {
+        try { sessionMetaObj = asRecord(JSON.parse(c.metaJson)); } catch { sessionMetaObj = null; }
+    }
+    const isSubagent = isEphemeralSubagentSession({
+        sessionId: c.sessionId,
+        title: c.title,
+        meta: sessionMetaObj,
+        metadata: metaObj,
+    });
     const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
-    return isRetentionEligible(ageMs, false, num(metaObj.rawInputTokens), num(statsObj.contextTokens) ?? 0, ccrTokens, cfg)
+    return isRetentionEligible(ageMs, hasBlocks, num(metaObj.rawInputTokens), num(statsObj.contextTokens) ?? 0, ccrTokens, cfg, isSubagent)
         ? "eligible"
         : "keep";
 }
@@ -178,10 +147,15 @@ function viewFromParsed(parsed: unknown): FileView | null {
         && (typeof value !== "number" || !Number.isFinite(value) || value < 0))) return null;
     const contextTokens = num(contextValue) ?? 0;
     const rawInputTokens = num(rawValue);
+    const meta = asRecord(rec.meta);
+    const title = typeof meta?.title === "string" ? meta.title
+        : typeof rec.title === "string" ? rec.title
+            : typeof top.title === "string" ? top.title : null;
     const id = typeof top.id === "string" ? top.id
         : typeof rec.id === "string" ? rec.id
             : null;
-    return { id, savedAt, contextTokens, everCompressed, rawInputTokens };
+    const isSubagent = isEphemeralSubagentSession({ sessionId: id, title, meta, metadata, lastMessages: rec.lastMessages });
+    return { id, savedAt, contextTokens, everCompressed, rawInputTokens, isSubagent };
 }
 
 /** Approximate token footprint of a parsed CCR content-store envelope
@@ -204,8 +178,8 @@ function contentStoreTokens(parsed: unknown): number | null {
     return tokens;
 }
 
-function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens">): boolean {
-    return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg);
+function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs">): boolean {
+    return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg, view.isSubagent);
 }
 
 async function walkSessionFiles(dir: string): Promise<string[]> {
@@ -308,6 +282,7 @@ interface GcRunOptions {
     forceEnabled?: boolean;
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
+    subagentMaxAgeHours?: number | null;
     reconcileOrphanAffinities?: boolean;
 }
 
@@ -365,6 +340,12 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             : typeof opts?.maxAgeDaysWithBlocks === "number" && Number.isFinite(opts.maxAgeDaysWithBlocks) && Math.floor(opts.maxAgeDaysWithBlocks) >= 1
                 ? Math.floor(opts.maxAgeDaysWithBlocks) * DAY_MS
                 : envCfg.maxAgeWithBlocksMs;
+    const subagentMaxAgeMs =
+        opts?.subagentMaxAgeHours === null || (typeof opts?.subagentMaxAgeHours === "number" && opts.subagentMaxAgeHours <= 0)
+            ? null
+            : typeof opts?.subagentMaxAgeHours === "number" && Number.isFinite(opts.subagentMaxAgeHours)
+                ? Math.round(clampSubagentGcMaxAgeHours(opts.subagentMaxAgeHours) * HOUR_MS)
+                : envCfg.subagentMaxAgeMs;
     const cfg: GcConfig = {
         ...envCfg,
         enabled: opts?.forceEnabled === true ? true : envCfg.enabled,
@@ -372,6 +353,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             ? Math.floor(opts.maxAgeDays) * DAY_MS
             : envCfg.maxAgeMs,
         maxAgeWithBlocksMs,
+        subagentMaxAgeMs,
     };
     if (!cfg.enabled) return result;
     const store = opts?.store ?? getStore();
@@ -407,7 +389,20 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     const coDeleted = new Set<string>();
     const fileBackedSessionIds = new Set<string>();
     const fileBackedStems = new Set<string>();
-    const minFileAgeMs = cfg.maxAgeWithBlocksMs !== null ? Math.min(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs) : cfg.maxAgeMs;
+    let minFileAgeMs = cfg.maxAgeWithBlocksMs !== null ? Math.min(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs) : cfg.maxAgeMs;
+    if (cfg.subagentMaxAgeMs !== null) minFileAgeMs = Math.min(minFileAgeMs, cfg.subagentMaxAgeMs);
+    const pruneStaleLegacyJson = async (file: string, size: number, id: string, reason: string): Promise<void> => {
+        try {
+            await rm(file, { force: true });
+            deletedSessions.add(file);
+            fileBackedSessionIds.delete(id);
+            const stem = path.basename(file, ".json");
+            if (!matchingSessions(stem).some((s) => !deletedSessions.has(s))) fileBackedStems.delete(stem);
+            loggerLog("info", `[gc] pruned stale legacy json ${path.relative(dir, file)} (${size} B, ${reason} ${id})`);
+            const parent = path.dirname(file);
+            if (parent !== dir) await rmdir(parent).catch(() => {});
+        } catch { /* keep file on error */ }
+    };
     for (const file of sessionFiles) {
         fileBackedStems.add(path.basename(file, ".json"));
         let st;
@@ -491,28 +486,14 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             result.kept++;
             continue;
         }
-        let dbCandidate: UnifiedGcCandidate | null = null;
+        let dbCandidate: UnifiedGcCandidateWithSubagent | null = null;
         if (view.id !== null && store.isUnifiedAuthoritative()) {
             dbCandidate = typeof store.unifiedGetGcCandidate === "function"
                 ? store.unifiedGetGcCandidate(view.id)
                 : null;
             if (dbCandidate === null && typeof store.unifiedIsArchived === "function" && store.unifiedIsArchived(view.id)) {
-                const writerOff = typeof store.isWriterOff === "function" && store.isWriterOff();
-                if (writerOff && !compSt) {
-                    // In pure-sqlite mode legacy .json files are frozen; prune
-                    // only the stale legacy file while preserving the archived SQLite tombstone.
-                    try {
-                        await rm(file, { force: true });
-                        deletedSessions.add(file);
-                        fileBackedSessionIds.delete(view.id);
-                        const stem = path.basename(file, ".json");
-                        if (!matchingSessions(stem).some((s) => !deletedSessions.has(s))) {
-                            fileBackedStems.delete(stem);
-                        }
-                        loggerLog("info", `[gc] pruned stale legacy json ${path.relative(dir, file)} (${st.size} B, kept archived sqlite tombstone ${view.id})`);
-                        const parent = path.dirname(file);
-                        if (parent !== dir) await rmdir(parent).catch(() => {});
-                    } catch { /* keep file on error */ }
+                if (typeof store.isWriterOff === "function" && store.isWriterOff() && !compSt) {
+                    await pruneStaleLegacyJson(file, st.size, view.id, "kept archived sqlite tombstone");
                 }
                 result.kept++;
                 continue;
@@ -524,22 +505,8 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                     continue;
                 }
                 if (verdict === "keep") {
-                    const writerOff = typeof store.isWriterOff === "function" && store.isWriterOff();
-                    if (writerOff && !compSt) {
-                        // In pure-sqlite mode legacy .json files are frozen; prune
-                        // only the stale legacy file while keeping the live SQLite session.
-                        try {
-                            await rm(file, { force: true });
-                            deletedSessions.add(file);
-                            fileBackedSessionIds.delete(view.id);
-                            const stem = path.basename(file, ".json");
-                            if (!matchingSessions(stem).some((s) => !deletedSessions.has(s))) {
-                                fileBackedStems.delete(stem);
-                            }
-                            loggerLog("info", `[gc] pruned stale legacy json ${path.relative(dir, file)} (${st.size} B, kept active sqlite session ${view.id})`);
-                            const parent = path.dirname(file);
-                            if (parent !== dir) await rmdir(parent).catch(() => {});
-                        } catch { /* keep file on error */ }
+                    if (typeof store.isWriterOff === "function" && store.isWriterOff() && !compSt) {
+                        await pruneStaleLegacyJson(file, st.size, view.id, "kept active sqlite session");
                     }
                     result.kept++;
                     continue;
@@ -547,14 +514,14 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             }
         }
         if (view.id !== null) {
+            if (store.hasPending(view.id)) {
+                result.kept++;
+                continue;
+            }
             const resident = peekSession(view.id);
             if (resident) {
-                // Resident + fresh in memory (activity after the on-disk write,
-                // in-flight request, or pending debounced save) → deleting the
-                // file would lose live state or be undone by the writer. Defer
-                // to the next sweep.
                 const freshCutoff = Math.max(view.savedAt, dbCandidate?.updatedAt ?? 0) + 1000;
-                if (resident.inFlight > 0 || store.hasPending(view.id) || resident.lastSeen > freshCutoff) {
+                if (resident.inFlight > 0 || resident.lastSeen > freshCutoff) {
                     result.kept++;
                     continue;
                 }
@@ -567,9 +534,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             result.kept++;
             continue;
         }
-        // Audit trail (owner requirement #1082/#1180): every deletion is
-        // individually traceable — which file, how big, how old.
-        loggerLog("info", `[gc] removed ${path.relative(dir, file)} (${st.size} B, age ${Math.round((now - view.savedAt) / DAY_MS)}d)`);
+        loggerLog("info", `[gc] removed ${path.relative(dir, file)} (${st.size} B, age ${formatGcAge(now - view.savedAt)}${view.isSubagent ? ", subagent" : ""})`);
         result.removed++;
         result.bytesFreed += st.size;
         deletedSessions.add(file);
@@ -761,10 +726,11 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     // never shadow-only) and skips any session backed by a legacy .json file on disk so
     // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
     if (store.isUnifiedAuthoritative()) {
-        const queryCutoffMs = cfg.maxAgeWithBlocksMs !== null
+        let queryCutoffMs = cfg.maxAgeWithBlocksMs !== null
             ? Math.max(now - cfg.maxAgeMs, now - cfg.maxAgeWithBlocksMs)
             : now - cfg.maxAgeMs;
-        const candidates = store.unifiedListGcCandidates(queryCutoffMs);
+        if (cfg.subagentMaxAgeMs !== null) queryCutoffMs = Math.max(queryCutoffMs, now - cfg.subagentMaxAgeMs);
+        const candidates = store.unifiedListGcCandidates(queryCutoffMs) as UnifiedGcCandidateWithSubagent[];
         for (const c of candidates) {
             if (fileBackedSessionIds.has(c.sessionId) || fileBackedStems.has(c.sessionId)) {
                 continue;
@@ -778,9 +744,13 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                 result.kept++;
                 continue;
             }
+            if (store.hasPending(c.sessionId)) {
+                result.kept++;
+                continue;
+            }
             const resident = peekSession(c.sessionId);
             if (resident) {
-                if (resident.inFlight > 0 || store.hasPending(c.sessionId) || resident.lastSeen > c.updatedAt + 1000) {
+                if (resident.inFlight > 0 || resident.lastSeen > c.updatedAt + 1000) {
                     result.kept++;
                     continue;
                 }
@@ -793,7 +763,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                 result.removed++;
                 result.unifiedRemoved++;
                 result.bytesFreed += freed;
-                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${Math.round((now - c.updatedAt) / DAY_MS)}d, blocks=${c.blockCount}${c.orphanCount > 0 ? `, orphans=${c.orphanCount}` : ""})`);
+                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${formatGcAge(now - c.updatedAt)}, blocks=${c.blockCount}${c.orphanCount > 0 ? `, orphans=${c.orphanCount}` : ""})`);
                 const imgDir = opts?.imgRoot !== undefined
                     ? path.join(opts.imgRoot, restoreExportDirName(c.sessionId))
                     : restoreExportDir(c.sessionId);
@@ -829,8 +799,9 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     }
     if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.decompressFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";
+        const subagentNote = cfg.subagentMaxAgeMs !== null ? `, subagent>${Math.round(cfg.subagentMaxAgeMs / HOUR_MS)}h` : "";
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.decompressFilesRemoved > 0 ? ` + ${result.decompressFilesRemoved} decompress export file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.decompressFilesRemoved > 0 ? ` + ${result.decompressFilesRemoved} decompress export file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}${subagentNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }

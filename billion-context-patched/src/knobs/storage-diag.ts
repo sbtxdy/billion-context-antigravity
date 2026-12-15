@@ -206,6 +206,59 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
     return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
 }
 
+/** Default independent short-cycle GC TTL (hours) for ephemeral Antigravity subagent / /swarm sessions. */
+const DEFAULT_SUBAGENT_GC_MAX_AGE_HOURS = 18;
+const MIN_SUBAGENT_GC_MAX_AGE_HOURS = 1;
+const MAX_SUBAGENT_GC_MAX_AGE_HOURS = 720;
+
+export function clampSubagentGcMaxAgeHours(hours: number): number {
+    return Math.min(MAX_SUBAGENT_GC_MAX_AGE_HOURS, Math.max(MIN_SUBAGENT_GC_MAX_AGE_HOURS, hours));
+}
+
+function fileSubagentGcMaxAgeHours(): number | null | undefined {
+    const gc = loadConfigFile().sessions?.gc as Record<string, unknown> | undefined;
+    if (!gc || !Object.prototype.hasOwnProperty.call(gc, "subagentMaxAgeHours")) return undefined;
+    const v = gc.subagentMaxAgeHours;
+    if (v === null || v === false) return null;
+    if (typeof v === "number" && Number.isFinite(v)) {
+        return v > 0 ? clampSubagentGcMaxAgeHours(v) : null;
+    }
+    return undefined;
+}
+
+/** BILI_SESSION_GC_SUBAGENT_MAX_AGE_HOURS > sessions.gc.subagentMaxAgeHours > 18h.
+ *  Positive finite values are safely clamped to [1, 720] hours; 0 / negative /
+ *  "off" / "false" / null disables the independent short-cycle subagent tier. */
+function resolveSubagentGcMaxAgeHours(
+    env: NodeJS.ProcessEnv = process.env,
+    fileHours?: number | null,
+): number | null {
+    const raw = env.BILI_SESSION_GC_SUBAGENT_MAX_AGE_HOURS;
+    if (raw !== undefined) {
+        const trimmed = raw.trim().toLowerCase();
+        if (trimmed !== "") {
+            if (trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "disabled") return null;
+            const n = Number(trimmed);
+            if (!Number.isFinite(n)) return DEFAULT_SUBAGENT_GC_MAX_AGE_HOURS;
+            return n > 0 ? clampSubagentGcMaxAgeHours(n) : null;
+        }
+    }
+    if (fileHours === null) return null;
+    if (typeof fileHours === "number" && Number.isFinite(fileHours)) {
+        return fileHours > 0 ? clampSubagentGcMaxAgeHours(fileHours) : null;
+    }
+    return DEFAULT_SUBAGENT_GC_MAX_AGE_HOURS;
+}
+
+/** Resolved short-cycle GC max age in ms for ephemeral subagent / /swarm sessions, or null when disabled. */
+export function subagentGcMaxAgeMs(
+    env: NodeJS.ProcessEnv = process.env,
+    fileHours: number | null | undefined = fileSubagentGcMaxAgeHours(),
+): number | null {
+    const hours = resolveSubagentGcMaxAgeHours(env, fileHours);
+    return hours === null ? null : Math.round(hours * 3_600_000);
+}
+
 
 /** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED

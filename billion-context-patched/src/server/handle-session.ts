@@ -12,7 +12,8 @@ import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { affinityToken, clientConversationHeader } from "../session-id.js";
-import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
+import { prefixAffinity, describeResumeMiss, isColdStartFirstTurn, type AnonymousAffinity } from "../prefix-affinity.js";
+import { detectAntigravitySubagentRequest } from "../session-title.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "../fork-adoption.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { normalizeUpstreamOrigin, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
@@ -195,6 +196,8 @@ export async function prepareSessionAndHandleSideLane(
         parsed !== null && typeof parsed === "object"
             ? estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin))
             : undefined;
+    const affinityList = affinityMessageList(parsed);
+    const coldStartFirstTurn = isColdStartFirstTurn(affinityList);
     if (anonAffinity) {
         prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
         scheduleAffinityPersist();
@@ -204,18 +207,11 @@ export async function prepareSessionAndHandleSideLane(
             via: anonAffinity.via,
             ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
         };
-    } else if (clientProvided) {
-        // #1486: track identified clients' chains too, so a resume that
-        // forks a NEW client id (cc --resume) can be matched back to its
-        // parent across requests and proxy restarts (the #499 snapshot
-        // carries these entries verbatim). Append-only discipline (#1075):
-        // side requests reuse the session id with FEWER messages — never
-        // shrink the tracked chain; a longer-or-equal payload extends or
-        // rewrites it (both are newer truth). A shrunken rewrite (native
-        // /compact echo) intentionally does NOT update the chain: that
-        // resume degrades to today's fresh-start behavior rather than
-        // risking a side-request clobber.
-        const fp = prefixAffinity.chainFingerprint(affinityMessageList(parsed));
+    } else if (clientProvided && !coldStartFirstTurn) {
+        // #1486: track identified clients' chains once past the cold-start first
+        // turn (<= 2 messages cannot reach MIN_RESUME_PREFIX=8 and skipping them
+        // keeps ephemeral subagents from hashing/churning trackedChains).
+        const fp = prefixAffinity.chainFingerprint(affinityList);
         if (fp) {
             const tracked = prefixAffinity.peekChain(sessionId);
             // #2791: a pre-upgrade (raw-hash) entry is always
@@ -236,10 +232,14 @@ export async function prepareSessionAndHandleSideLane(
     }
     // Fork block-adoption (#629) and resume-inheritance (#1486): serialize
     // first-turn adoption per session across concurrent initial requests.
+    // Skip full-chain resume scan on cold-start <=2-message identified first
+    // turns without burning firstTurnInitDone (so a 1-msg side request before a
+    // resumed >=8-msg turn still adopts normally).
     const needsFirstTurnAdoption =
         session.stats.requests === 0 &&
         session.transient?.firstTurnInitDone !== true &&
-        ((anonAffinity?.via === "new" && anonAffinity.lineage?.reason === "forked") || clientProvided);
+        ((anonAffinity?.via === "new" && anonAffinity.lineage?.reason === "forked") ||
+            (clientProvided && !coldStartFirstTurn));
     if (needsFirstTurnAdoption) {
         await withSessionLock(session, async () => {
             if (session.stats.requests !== 0 || session.transient?.firstTurnInitDone === true) return;
@@ -544,6 +544,17 @@ export async function prepareSessionAndHandleSideLane(
     if (!countTokens && !responsesCompact && protocol !== null && (sideIntent || demotedSide)) {
         session.metadata.sideEffectLeaks = (typeof session.metadata.sideEffectLeaks === "number" ? session.metadata.sideEffectLeaks : 0) + 1;
         log("warn", `[${session.id}] SIDE-EFFECT LEAK (#2170 canary): ${sideLane.reason} request entered the full pipeline — expected the #388 side passthrough; kernel state pollution likely (cf. #2156/#2164)`);
+    }
+
+    if (session.stats.requests === 0 && session.metadata.antigravitySubagent === undefined) {
+        const subagentInfo = detectAntigravitySubagentRequest(parsed, sessionId);
+        if (subagentInfo) {
+            session.metadata.antigravitySubagent = true;
+            session.metadata.subagentKind = subagentInfo.kind;
+            if (subagentInfo.parentSessionId && session.metadata.parentSessionId === undefined) {
+                session.metadata.parentSessionId = subagentInfo.parentSessionId;
+            }
+        }
     }
 
     return {

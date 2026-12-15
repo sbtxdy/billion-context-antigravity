@@ -260,3 +260,256 @@ export function deriveTitle(messages: CoreMessage[]): string | undefined {
     }
     return undefined;
 }
+
+const SWARM_ASSIGNMENT_RE = /^You have just started\.\s+Your assignment \(recorded on the board as #\d+/i;
+
+const SWARM_TITLE_PREFIXES: ReadonlyArray<RegExp> = [
+    /^\[swarm\]\s+new board message #\d+/i,
+    SWARM_ASSIGNMENT_RE,
+];
+
+const AG_SENDER_UUID_RE = /\[Message\][^\r\n]*?\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+
+function isSwarmAssignmentText(text: string | undefined): boolean {
+    const s = (text ?? "").trim();
+    return s.length > 0 && SWARM_ASSIGNMENT_RE.test(s);
+}
+
+function isSwarmTitleMarker(text: string | undefined): boolean {
+    const s = (text ?? "").trim();
+    return s.length > 0 && SWARM_TITLE_PREFIXES.some((re) => re.test(s));
+}
+
+/** Extract the parent conversation UUID from an Antigravity `[Message] ... sender=<uuid> ... content=...`
+ *  dispatch envelope when present (ignores `sender=system` and non-UUID senders). */
+function extractAntigravityTaskSender(text: string | undefined): string | undefined {
+    const s = (text ?? "").trim();
+    if (!isAntigravitySystemNotice(s)) return undefined;
+    const blockRe = /^<SYSTEM_MESSAGE\b[^>]*>\r?\n?([\s\S]*?)(?:\r?\n?<\/SYSTEM_MESSAGE>(?=\s*(?:\r?\n|$))|$)/gim;
+    let m: RegExpExecArray | null;
+    while ((m = blockRe.exec(s)) !== null) {
+        const inner = (m[1] ?? "").trim();
+        if (!/\[Message\][^\r\n]*?\bcontent=/i.test(inner)) continue;
+        const sender = AG_SENDER_UUID_RE.exec(inner);
+        if (sender?.[1]) return sender[1];
+    }
+    return undefined;
+}
+
+interface AntigravitySubagentDetection {
+    kind: "swarm" | "antigravity" | "subagent";
+    parentSessionId?: string;
+}
+
+function googleSystemInstructionText(parsed: Record<string, unknown>): string {
+    const si = parsed.systemInstruction;
+    if (typeof si === "string") return si;
+    if (si && typeof si === "object" && !Array.isArray(si)) {
+        const parts = (si as { parts?: unknown }).parts;
+        if (Array.isArray(parts)) {
+            return parts.map((p) => (typeof p === "string" ? p : (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : ""))).join("\n");
+        }
+    }
+    return "";
+}
+
+function extractUserPartTexts(msg: unknown): string[] {
+    if (!msg || typeof msg !== "object") return [];
+    const rec = msg as { role?: unknown; parts?: unknown; content?: unknown; text?: unknown };
+    if (rec.role !== "user") return [];
+    const out: string[] = [];
+    if (typeof rec.text === "string" && rec.text.trim()) out.push(rec.text);
+    if (typeof rec.content === "string" && rec.content.trim()) out.push(rec.content);
+    if (Array.isArray(rec.parts)) {
+        for (const p of rec.parts) {
+            if (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" && (p as { text: string }).text.trim()) {
+                out.push((p as { text: string }).text);
+            }
+        }
+    }
+    if (Array.isArray(rec.content)) {
+        for (const b of rec.content) {
+            if (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string" && (b as { text: string }).text.trim()) {
+                out.push((b as { text: string }).text);
+            }
+        }
+    }
+    return out;
+}
+
+/** Detect whether a first-turn request body belongs to an ephemeral Antigravity
+ *  subagent or `/swarm` worker. Inspects only Turn-1 user messages (before the
+ *  first model/assistant reply): any `<USER_REQUEST>` / normal user prompt in
+ *  Turn 1 immediately rejects non-`<swarm_worker>` requests, and non-swarm
+ *  `<SYSTEM_MESSAGE>[Message]` blocks require a non-self UUID parent sender or
+ *  explicit swarm assignment so generic `sender=system` notices never false-positive. */
+export function detectAntigravitySubagentRequest(
+    parsed: unknown,
+    selfSessionId?: string,
+): AntigravitySubagentDetection | null {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    const sysText = googleSystemInstructionText(rec);
+    const hasSwarmPrompt = /<swarm_worker\b/i.test(sysText);
+    const list = Array.isArray(rec.contents) ? rec.contents : Array.isArray(rec.messages) ? rec.messages : [];
+    let matchedVerifiedTask = false;
+    let matchedSwarmTask = hasSwarmPrompt;
+    let matchedSubagentPrefix = false;
+    let parentSessionId: string | undefined;
+
+    for (const msg of list) {
+        if (!msg || typeof msg !== "object") continue;
+        const role = (msg as { role?: unknown }).role;
+        if (role !== "user") {
+            if (role === "assistant" || role === "model") break;
+            continue;
+        }
+        const texts = extractUserPartTexts(msg);
+        if (texts.length === 0) continue;
+        for (const raw of texts) {
+            if (isContextualUserFragment(raw)) continue;
+            if (isSubagentPrompt(raw)) {
+                matchedSubagentPrefix = true;
+                continue;
+            }
+            const agTask = extractAntigravityTaskMessage(raw);
+            if (agTask !== undefined) {
+                const sender = extractAntigravityTaskSender(raw);
+                const hasNonSelfUuidSender = sender !== undefined && sender !== selfSessionId;
+                if (hasNonSelfUuidSender && !parentSessionId) {
+                    parentSessionId = sender;
+                }
+                if (isSwarmAssignmentText(agTask)) {
+                    matchedSwarmTask = true;
+                    matchedVerifiedTask = true;
+                } else if (hasNonSelfUuidSender) {
+                    matchedVerifiedTask = true;
+                    if (isSwarmTitleMarker(agTask)) matchedSwarmTask = true;
+                }
+                continue;
+            }
+            if (isAutoInjectedNotification(raw)) continue;
+            // Real user prompt / <USER_REQUEST> in Turn 1 => normal/coordinator session.
+            if (!hasSwarmPrompt) return null;
+        }
+    }
+
+    if (matchedSwarmTask) {
+        return { kind: "swarm", ...(parentSessionId ? { parentSessionId } : {}) };
+    }
+    if (matchedVerifiedTask) {
+        return { kind: "antigravity", ...(parentSessionId ? { parentSessionId } : {}) };
+    }
+    if (matchedSubagentPrefix) {
+        return { kind: "subagent", ...(parentSessionId ? { parentSessionId } : {}) };
+    }
+    return null;
+}
+
+function nonEmptyParent(value: unknown, selfId: string | null | undefined): string | null {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed || (selfId && trimmed === selfId)) return null;
+    return trimmed;
+}
+
+function hasSubagentDispatchInLastMessages(lastMessages: unknown, selfSessionId?: string | null): boolean {
+    if (!Array.isArray(lastMessages)) return false;
+    let sawVerifiedDispatch = false;
+    for (const msg of lastMessages) {
+        if (!msg || typeof msg !== "object") continue;
+        const role = (msg as { role?: unknown }).role;
+        if (role !== "user") {
+            if (role === "assistant" || role === "model") break;
+            continue;
+        }
+        const texts = extractUserPartTexts(msg);
+        if (texts.length === 0) continue;
+        for (const raw of texts) {
+            if (isContextualUserFragment(raw)) continue;
+            if (isSubagentPrompt(raw)) {
+                sawVerifiedDispatch = true;
+                continue;
+            }
+            const agTask = extractAntigravityTaskMessage(raw);
+            if (agTask !== undefined) {
+                const sender = extractAntigravityTaskSender(raw);
+                const hasNonSelfUuidSender = sender !== undefined && sender !== selfSessionId;
+                if (hasNonSelfUuidSender || isSwarmAssignmentText(agTask)) {
+                    sawVerifiedDispatch = true;
+                }
+                continue;
+            }
+            if (isAutoInjectedNotification(raw)) continue;
+            // Any real user prompt / <USER_REQUEST> in Turn 1 => parent/main session.
+            return false;
+        }
+    }
+    return sawVerifiedDispatch;
+}
+
+/** True when a persisted session (JSON envelope or SQLite row) carries explicit
+ *  ephemeral Antigravity subagent / `/swarm` evidence eligible for short-cycle GC.
+ *  Bare `sessions.parent_session_id` / `derivedFromSessionId` / `derivedFrom`
+ *  (which record normal user resume/fork lineage in this repo) NEVER qualify on
+ *  their own without explicit subagent markers. */
+export function isEphemeralSubagentSession(input: {
+    sessionId?: string | null;
+    title?: string | null;
+    meta?: Record<string, unknown> | null;
+    metadata?: Record<string, unknown> | null;
+    lastMessages?: unknown;
+}): boolean {
+    const meta = input.meta ?? null;
+    const md = input.metadata ?? null;
+    const selfId = input.sessionId ?? null;
+
+    if (
+        md?.antigravitySubagent === true
+        || md?.isSubagent === true
+        || md?.subagent === true
+        || md?.swarmWorker === true
+        || md?.sessionKind === "subagent"
+        || md?.sessionKind === "swarm"
+        || (typeof md?.subagentKind === "string" && md.subagentKind.trim().length > 0)
+    ) {
+        return true;
+    }
+
+    const titles = [
+        input.title,
+        typeof meta?.title === "string" ? meta.title : undefined,
+        typeof md?.title === "string" ? md.title : undefined,
+    ];
+    for (const t of titles) {
+        if (!t) continue;
+        if (isSubagentPrompt(t) || isSwarmTitleMarker(t)) return true;
+        const agTask = extractAntigravityTaskMessage(t);
+        if (agTask !== undefined) {
+            const sender = extractAntigravityTaskSender(t);
+            const hasNonSelfUuidSender = sender !== undefined && sender !== selfId;
+            if (hasNonSelfUuidSender || isSwarmAssignmentText(agTask) || isSwarmTitleMarker(agTask)) {
+                return true;
+            }
+        }
+    }
+
+    if (hasSubagentDispatchInLastMessages(input.lastMessages, selfId)) {
+        return true;
+    }
+
+    const anonAff = md?.anonymousPrefixAffinity;
+    const anonLineageReason = anonAff && typeof anonAff === "object"
+        ? ((anonAff as { lineage?: { reason?: unknown } }).lineage?.reason)
+        : undefined;
+    const isForkOrResumeAdopted =
+        md?.derivedBlocksAdopted === true
+        || md?.publicForkReceipt !== undefined
+        || anonLineageReason === "forked";
+
+    if (nonEmptyParent(md?.parentSessionId, selfId) !== null && !isForkOrResumeAdopted) {
+        return true;
+    }
+
+    return false;
+}
