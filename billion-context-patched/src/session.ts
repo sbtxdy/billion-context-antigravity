@@ -146,6 +146,12 @@ export type Session = {
         foldEpoch?: number;
         /** Dedup signature for `[batch-prune] deferred ...` debug logs within a session. */
         lastBatchPruneDeferredSig?: string;
+        /** Normalized upstream model prepared on the previous non-titleGen, non-internal turn (Wave 4.1). */
+        lastPreparedModel?: string;
+        /** Wave 4.2: exact outbound tail anchor stamped by prepareGoogle, promoted on measured settle. */
+        pendingHotTailAnchor?: { tailMessageId: string; trailingOverheadTokens: number; model?: string; ledgerSeq?: number };
+        /** Wave 4.2: 1:1 settled anchor matching the latest measured ledger line. */
+        settledHotTailAnchor?: { tailMessageId: string; trailingOverheadTokens: number; model?: string; ledgerSeq?: number };
         /** Guards concurrent first-turn fork/resume adoption before stats.requests increments. */
         firstTurnInitDone?: boolean;
         /** Guards cold-load derived lineage reconciliation (avoid repeat store scans per resident lifecycle). */
@@ -1702,6 +1708,9 @@ export function resetSessionCompression(session: Session): void {
         delete session.transient.unsettledArchiveSavingsByRawId;
         delete session.transient.v1ContinuationReplay;
         delete session.transient.lastBatchPruneDeferredSig;
+        delete session.transient.lastPreparedModel;
+        delete session.transient.pendingHotTailAnchor;
+        delete session.transient.settledHotTailAnchor;
         delete session.transient.latchedMediaTails;
     }
     clearResidentWeight(session);

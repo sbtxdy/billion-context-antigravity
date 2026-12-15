@@ -31,111 +31,29 @@ import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
 import { normalizeFilePath, pathCompareKey } from "./path-normalize.js";
 import { ANTIGRAVITY_READ_TOOLS, extractAntigravityMutationPaths, isAntigravityMutationTool, isAntigravityShellTool, normalizeAntigravityToolName } from "./antigravity-tools.js";
 import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
-import { computeSnipSawtoothPlan, decaySnipSawtoothStreak, evaluateBatchCommitGate, selectProfitablePruneSuffix, type BatchCommitGateReason } from "./batch-prune-policy.js";
-export { evaluateBatchCommitGate };
-
-export interface BatchPruneConfig {
-    enabled: boolean;
-    dedupReads: boolean;
-    dedupCommands: boolean;
-    purgeErrorInputs: boolean;
-    shedOldMedia: boolean;
-    preserveRecentMessages: number;
-    errorMinAgeTurns: number;
-    errorInputMinChars: number;
-    keepRecentMediaTurns: number;
-    minSavingsTokens: number;
-    horizonTurns: number;
-    minCooldownTurns: number;
-    /** Idle minutes after which upstream Prompt Cache is presumed cold (0 = disabled). */
-    idleColdMinutes: number;
-    /** Use empirical calibrated cold-cache TTL threshold when provided by host (false = static idleColdMinutes only). */
-    idleColdUseCalibratedTtl?: boolean;
-    /** Safety multiplier applied to calibrated cold TTL threshold (clamped to [1, 4], default 1.15). */
-    idleColdTtlMultiplier?: number;
-    /** Minimum tokens for an aged tool result to be archived on idle cold-cache passes. */
-    idleMinToolTokens: number;
-    /** Number of most recent tool results preserved verbatim during idle cold-cache folding. */
-    idleKeepRecentTools: number;
-    /** Enable lossless 0-LLM emergency snip when context exceeds snipTriggerRatio. */
-    snipEnabled: boolean;
-    /** Context ratio (0..1] that triggers emergency snip (default 0.85). */
-    snipTriggerRatio: number;
-    /** Target context ratio (0..1] emergency snip aims to shed down to (default 0.72). */
-    snipTargetRatio: number;
-    /** Trailing messages strictly protected during emergency snip (default 6). */
-    snipKeepRecentMessages: number;
-    /** Minimum tokens for a tool result to be archived during emergency snip (default 250). */
-    snipMinToolTokens: number;
-    /** Opt-in: below hardCliffRatio, defer emergency-snip for 1 turn when a compress
-     *  nudge is actively being delivered so the model can compress semantically first
-     *  instead of triggering back-to-back snip + compress cache rebuilds. */
-    snipYieldToCompress?: boolean;
-}
-
-const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
-    enabled: false,
-    dedupReads: true,
-    dedupCommands: true,
-    purgeErrorInputs: true,
-    shedOldMedia: true,
-    preserveRecentMessages: 8,
-    errorMinAgeTurns: 4,
-    errorInputMinChars: 1500,
-    keepRecentMediaTurns: 3,
-    minSavingsTokens: 12000,
-    horizonTurns: 6,
-    minCooldownTurns: 8,
-    idleColdMinutes: 0,
-    idleColdUseCalibratedTtl: false,
-    idleColdTtlMultiplier: 1.15,
-    idleMinToolTokens: 500,
-    idleKeepRecentTools: 5,
-    snipEnabled: false,
-    snipTriggerRatio: 0.85,
-    snipTargetRatio: 0.72,
-    snipKeepRecentMessages: 6,
-    snipMinToolTokens: 250,
-    snipYieldToCompress: false,
-});
-
-type PruneStrategyKind =
-    | "dedup-read"
-    | "dedup-command"
-    | "purge-error-input"
-    | "shed-old-media"
-    | "idle-tool-fold"
-    | "emergency-snip";
-
-interface CommittedPruneEntry {
-    kind: PruneStrategyKind;
-    stubText?: string;
-    argFieldPatches?: Record<string, string>;
-    googleCallPatches?: Record<string, Record<string, string>>;
-    toolCallPatches?: Record<string, Record<string, string>>;
-    replacementText?: string;
-    savedTokens: number;
-    committedAtTurn: number;
-    /** Epoch ms when this entry was committed (used by cache-ledger to tell
-     *  fresh commits apart from pre-upgrade hydrated history). */
-    committedAt?: number;
-}
-
-interface BatchPruneLedger {
-    turnCounter: number;
-    lastCommitTurn: number;
-    commits: number;
-    totalSavedTokens: number;
-    committed: Record<string, CommittedPruneEntry>;
-    /** Epoch ms of the last batch-prune pass (persisted so idle detection is
-     *  unaffected by session.lastSeen refresh at request arrival). */
-    lastPassAtMs?: number;
-    /** Turn counter of the most recent emergency-snip commit (persisted so
-     *  consecutive high-water turns cannot repeatedly nuke a hot cache). */
-    lastSnipTurn?: number;
-    /** Consecutive hot-cache emergency-snip commits within the amortization window. */
-    recentSnipStreak?: number;
-}
+import { isGemini4Model, normalizeModelCacheIdentity } from "./cache-ledger-shared.js";
+import {
+    createBatchPruneLedger,
+    estimateConservativeGeminiMessageTokens,
+    normalizeBatchPruneLedger,
+    type BatchPruneLedger,
+    type CommittedPruneEntry,
+    type PruneStrategyKind,
+} from "./batch-prune-free-window.js";
+import {
+    computeGeminiHotTailBoundary,
+    computeSnipSawtoothPlan,
+    decaySnipSawtoothStreak,
+    detectCrossModelSwitch,
+    evaluateBatchCommitGate,
+    resolveBatchPruneConfig,
+    selectProfitablePruneSuffix,
+    type BatchCommitGateReason,
+    type BatchPruneConfig,
+    type GeminiHotTailBoundary,
+} from "./batch-prune-policy.js";
+export { createBatchPruneLedger, evaluateBatchCommitGate, normalizeBatchPruneLedger };
+export type { BatchPruneConfig };
 
 interface BatchPruneCandidate {
     messageId: string;
@@ -169,6 +87,8 @@ interface ScanBatchPruneOptions {
     refByRawId?: Readonly<Record<string, string>>;
     /** Include idle-window aged tool-result archiving candidates. */
     includeIdleToolFold?: boolean;
+    /** Include aged oversized failed tool-result archiving candidates (CCR-backed, Wave 4.1). */
+    includeErrorOutputs?: boolean;
     /** Gate allowing lossless CCR placeholder archiving (should match ccrEnabled). */
     allowCcrArchive?: boolean;
     /** Tool-name patterns excluded from lossless CCR archiving (mirrors ccr.excludeTools). */
@@ -258,6 +178,22 @@ interface ApplyBatchPruneOptions {
     estimateImageTokens?: (info: ImageTokenEstimateInfo) => number;
     /** Live unmodified cross-fold file re-reads keyed by result message ID. */
     crossFoldRereads?: ReadonlyMap<string, CrossFoldRereadTarget>;
+    /** Current upstream model id (Wave 4.1 cross-model switch + Wave 4.2 Gemini 4 hot-tail). */
+    currentModel?: string;
+    /** Previous upstream model id (falls back to `ledger.lastModel` when omitted). */
+    previousModel?: string;
+    /** Explicit cross-model switch override (takes precedence over previousModel vs currentModel). */
+    modelSwitched?: boolean;
+    /** Wave 4.2: authoritative provider-billed promptTokenCount from previous settled Gemini 4 turn. */
+    hotTailAnchorTokens?: number;
+    /** Wave 4.2: optional cachedContentTokenCount from that same anchor turn. */
+    hotTailCachedTokens?: number;
+    /** Wave 4.2: exact final message ID of the settled anchor turn (strict 1:1 anchor). */
+    hotTailAnchorTailId?: string;
+    /** Wave 4.2: raw IDs already sent on the anchor turn (separates sealed prefix from new tail). */
+    hotTailPrevSentIds?: ReadonlySet<string>;
+    /** Wave 4.2: extra conservative trailing tokens outside `messages` (e.g. latched nudges). */
+    hotTailTrailingOverheadTokens?: number;
 }
 
 interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
@@ -277,6 +213,14 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     idleColdSource?: "calibrated-ttl" | "static-minutes";
     idleColdElapsedMs?: number;
     idleColdThresholdMs?: number;
+    /** Wave 4.1: true when a cross-model switch free-window sweep committed on this pass. */
+    modelSwitchTriggered: boolean;
+    modelSwitchFrom?: string;
+    modelSwitchTo?: string;
+    /** Wave 4.2: items & tokens cleaned inside Gemini 4's trailing unsealed <2048-tok hot tail. */
+    hotTailCommittedCount: number;
+    hotTailSavingsTokens: number;
+    hotTailBoundary?: GeminiHotTailBoundary;
     snipCommittedCount: number;
     snipSavingsTokens: number;
     /** Number of committed emergency-snip items that came from soft-excluded `excludeTools` (passC/passD). */
@@ -386,210 +330,6 @@ function hasOwn(obj: object, key: string): boolean {
 
 function isPlainRecord(v: unknown): v is PlainRecord {
     return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function finiteIntAtLeast(v: unknown, min: number, fallback: number): number {
-    return typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.floor(v)) : fallback;
-}
-
-function finiteNonNegative(v: unknown, fallback: number): number {
-    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback;
-}
-
-function finiteRatioInUnit(v: unknown, fallback: number): number {
-    return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
-}
-
-function finiteClamped(v: unknown, min: number, max: number, fallback: number): number {
-    return typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
-}
-
-function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
-    if (!raw || typeof raw !== "object") {
-        return { ...DEFAULT_BATCH_PRUNE_CONFIG };
-    }
-    const snipTriggerRatio = finiteRatioInUnit(raw.snipTriggerRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTriggerRatio);
-    const snipTargetRaw = finiteRatioInUnit(raw.snipTargetRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTargetRatio);
-    return {
-        enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_BATCH_PRUNE_CONFIG.enabled,
-        dedupReads: typeof raw.dedupReads === "boolean" ? raw.dedupReads : DEFAULT_BATCH_PRUNE_CONFIG.dedupReads,
-        dedupCommands:
-            typeof raw.dedupCommands === "boolean"
-                ? raw.dedupCommands
-                : DEFAULT_BATCH_PRUNE_CONFIG.dedupCommands,
-        purgeErrorInputs:
-            typeof raw.purgeErrorInputs === "boolean"
-                ? raw.purgeErrorInputs
-                : DEFAULT_BATCH_PRUNE_CONFIG.purgeErrorInputs,
-        shedOldMedia:
-            typeof raw.shedOldMedia === "boolean"
-                ? raw.shedOldMedia
-                : DEFAULT_BATCH_PRUNE_CONFIG.shedOldMedia,
-        preserveRecentMessages: finiteIntAtLeast(
-            raw.preserveRecentMessages,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.preserveRecentMessages,
-        ),
-        errorMinAgeTurns: finiteIntAtLeast(
-            raw.errorMinAgeTurns,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.errorMinAgeTurns,
-        ),
-        errorInputMinChars: finiteIntAtLeast(
-            raw.errorInputMinChars,
-            1,
-            DEFAULT_BATCH_PRUNE_CONFIG.errorInputMinChars,
-        ),
-        keepRecentMediaTurns: finiteIntAtLeast(
-            raw.keepRecentMediaTurns,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.keepRecentMediaTurns,
-        ),
-        minSavingsTokens: finiteIntAtLeast(
-            raw.minSavingsTokens,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.minSavingsTokens,
-        ),
-        horizonTurns: finiteIntAtLeast(raw.horizonTurns, 1, DEFAULT_BATCH_PRUNE_CONFIG.horizonTurns),
-        minCooldownTurns: finiteIntAtLeast(
-            raw.minCooldownTurns,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns,
-        ),
-        idleColdMinutes: finiteNonNegative(raw.idleColdMinutes, DEFAULT_BATCH_PRUNE_CONFIG.idleColdMinutes),
-        idleColdUseCalibratedTtl:
-            typeof raw.idleColdUseCalibratedTtl === "boolean"
-                ? raw.idleColdUseCalibratedTtl
-                : DEFAULT_BATCH_PRUNE_CONFIG.idleColdUseCalibratedTtl,
-        idleColdTtlMultiplier: finiteClamped(
-            raw.idleColdTtlMultiplier,
-            1,
-            4,
-            DEFAULT_BATCH_PRUNE_CONFIG.idleColdTtlMultiplier ?? 1.15,
-        ),
-        idleMinToolTokens: finiteIntAtLeast(
-            raw.idleMinToolTokens,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.idleMinToolTokens,
-        ),
-        idleKeepRecentTools: finiteIntAtLeast(
-            raw.idleKeepRecentTools,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.idleKeepRecentTools,
-        ),
-        snipEnabled: typeof raw.snipEnabled === "boolean" ? raw.snipEnabled : DEFAULT_BATCH_PRUNE_CONFIG.snipEnabled,
-        snipTriggerRatio,
-        snipTargetRatio: Math.min(snipTargetRaw, snipTriggerRatio),
-        snipKeepRecentMessages: finiteIntAtLeast(
-            raw.snipKeepRecentMessages,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.snipKeepRecentMessages,
-        ),
-        snipMinToolTokens: finiteIntAtLeast(
-            raw.snipMinToolTokens,
-            0,
-            DEFAULT_BATCH_PRUNE_CONFIG.snipMinToolTokens,
-        ),
-        snipYieldToCompress:
-            typeof raw.snipYieldToCompress === "boolean"
-                ? raw.snipYieldToCompress
-                : DEFAULT_BATCH_PRUNE_CONFIG.snipYieldToCompress,
-    };
-}
-
-export function createBatchPruneLedger(): BatchPruneLedger {
-    return {
-        turnCounter: 0,
-        lastCommitTurn: -1,
-        commits: 0,
-        totalSavedTokens: 0,
-        committed: {},
-    };
-}
-
-export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
-    if (!isPlainRecord(raw)) return createBatchPruneLedger();
-    const committed: Record<string, CommittedPruneEntry> = {};
-    if (isPlainRecord(raw.committed)) {
-        for (const [id, entry] of Object.entries(raw.committed)) {
-            if (!id || !isPlainRecord(entry)) continue;
-            const kind = entry.kind;
-            if (
-                kind !== "dedup-read" &&
-                kind !== "dedup-command" &&
-                kind !== "purge-error-input" &&
-                kind !== "shed-old-media" &&
-                kind !== "idle-tool-fold" &&
-                kind !== "emergency-snip"
-            ) {
-                continue;
-            }
-            committed[id] = {
-                kind,
-                ...(typeof entry.stubText === "string" ? { stubText: entry.stubText } : {}),
-                ...(isPlainRecord(entry.argFieldPatches)
-                    ? { argFieldPatches: cloneStringMap(entry.argFieldPatches) }
-                    : {}),
-                ...(isPlainRecord(entry.googleCallPatches)
-                    ? { googleCallPatches: cloneNestedStringMap(entry.googleCallPatches) }
-                    : {}),
-                ...(isPlainRecord(entry.toolCallPatches)
-                    ? { toolCallPatches: cloneNestedStringMap(entry.toolCallPatches) }
-                    : {}),
-                ...(typeof entry.replacementText === "string"
-                    ? { replacementText: entry.replacementText }
-                    : {}),
-                savedTokens: finiteNonNegative(entry.savedTokens, 0),
-                committedAtTurn: finiteIntAtLeast(entry.committedAtTurn, 0, 0),
-                ...(typeof entry.committedAt === "number" && Number.isFinite(entry.committedAt) && entry.committedAt > 0
-                    ? { committedAt: Math.floor(entry.committedAt) }
-                    : {}),
-            };
-        }
-    }
-    const lastCommitTurnRaw = raw.lastCommitTurn;
-    const lastCommitTurn =
-        typeof lastCommitTurnRaw === "number" && Number.isFinite(lastCommitTurnRaw)
-            ? Math.floor(lastCommitTurnRaw)
-            : -1;
-    const lastPassAtMs =
-        typeof raw.lastPassAtMs === "number" && Number.isFinite(raw.lastPassAtMs) && raw.lastPassAtMs > 0
-            ? Math.floor(raw.lastPassAtMs)
-            : undefined;
-    const lastSnipTurn =
-        typeof raw.lastSnipTurn === "number" && Number.isFinite(raw.lastSnipTurn) && raw.lastSnipTurn >= 0
-            ? Math.floor(raw.lastSnipTurn)
-            : undefined;
-    const recentSnipStreak =
-        typeof raw.recentSnipStreak === "number" && Number.isFinite(raw.recentSnipStreak) && raw.recentSnipStreak > 0
-            ? Math.floor(raw.recentSnipStreak)
-            : undefined;
-    return {
-        turnCounter: finiteIntAtLeast(raw.turnCounter, 0, 0),
-        lastCommitTurn,
-        commits: finiteIntAtLeast(raw.commits, 0, 0),
-        totalSavedTokens: finiteNonNegative(raw.totalSavedTokens, 0),
-        committed,
-        ...(lastPassAtMs !== undefined ? { lastPassAtMs } : {}),
-        ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
-        ...(recentSnipStreak !== undefined ? { recentSnipStreak } : {}),
-    };
-}
-
-function cloneStringMap(obj: PlainRecord): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(obj)) {
-        if (typeof v === "string") out[k] = v;
-    }
-    return out;
-}
-
-function cloneNestedStringMap(obj: PlainRecord): Record<string, Record<string, string>> {
-    const out: Record<string, Record<string, string>> = {};
-    for (const [k, v] of Object.entries(obj)) {
-        if (isPlainRecord(v)) out[k] = cloneStringMap(v);
-    }
-    return out;
 }
 
 function isSyntheticAcpMessage(m: BiliMessage): boolean {
@@ -1589,7 +1329,7 @@ function buildArchivedToolFoldCandidate(params: {
     toolName?: string;
     callArgsText?: string;
     ref: string;
-    strategyKind: "idle-tool-fold" | "emergency-snip";
+    strategyKind: "idle-tool-fold" | "emergency-snip" | "purge-error-output";
     retrieveToolName: string;
     ccrPreview?: CcrPreviewHints;
     countTokens: TokenCountFn;
@@ -2228,6 +1968,60 @@ function scanBatchPruneCandidates(
         }
     }
 
+    // Strategy 2b: purge-error-output (Wave 4.1 free-window lossless CCR archiving of aged oversized failed tool outputs)
+    if (
+        opts.includeErrorOutputs === true &&
+        cfg.purgeErrorInputs &&
+        opts.allowCcrArchive !== false &&
+        opts.contentStore &&
+        opts.refByRawId
+    ) {
+        const protectedCcrResultIdx = collectProtectedCcrResultIndices(
+            messages,
+            opts.protectedTools,
+            opts.protectedLatestTools,
+        );
+        const callArgsById = buildCallArgsByCallId(calls);
+        const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
+        for (let i = 0; i < protectedStartIndex; i++) {
+            if (protectedCcrResultIdx.has(i)) continue;
+            const msg = messages[i]!;
+            if (msg.role !== "tool" && msg.contentType !== "tool-result") continue;
+            if (!isEligibleTarget(i, msg)) continue;
+            if (turnAges[i]! < cfg.errorMinAgeTurns) continue;
+            if (messageCarriesInlineImage(msg)) continue;
+            const toolName = effectiveToolResultName(msg);
+            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+            const text = readMessageText(msg);
+            const frTexts = extractGoogleFrTextParts(msg);
+            if (text.length > 0 ? !isArchivableToolResultText(text) : frTexts.length === 0) continue;
+            const archiveText = combineToolArchiveText(text, frTexts);
+            if (!isToolResultError(msg, archiveText, toolName)) continue;
+            if (archiveText.length < cfg.errorInputMinChars) continue;
+            const ref = opts.refByRawId[msg.id];
+            if (!isValidArchiveRef(ref)) continue;
+            const callId = effectiveToolResultCallId(msg);
+            const callArgsText = callId ? callArgsById.get(callId) : undefined;
+            if (extractRetrieveExportRef(toolName, callArgsText)) continue;
+            const candidate = buildArchivedToolFoldCandidate({
+                msg,
+                messageIndex: i,
+                turnAge: turnAges[i]!,
+                text: archiveText,
+                toolName,
+                callArgsText,
+                ref,
+                strategyKind: "purge-error-output",
+                retrieveToolName: toolNameForRetrieve,
+                ccrPreview: opts.ccrPreview,
+                countTokens,
+            });
+            if (!candidate) continue;
+            claimedMessageIds.add(msg.id);
+            candidates.push(candidate);
+        }
+    }
+
     // Strategy 3: shed-old-media (strictly gated on recoverableRefs)
     if (cfg.shedOldMedia && opts.recoverableRefs && opts.refByRawId) {
         for (let i = 0; i < messages.length; i++) {
@@ -2609,6 +2403,7 @@ function applyCommittedEntry<T extends BiliMessage>(m: T, entry: CommittedPruneE
     if (
         (entry.kind === "dedup-read" ||
             entry.kind === "dedup-command" ||
+            entry.kind === "purge-error-output" ||
             entry.kind === "idle-tool-fold" ||
             entry.kind === "emergency-snip") &&
         typeof entry.stubText === "string"
@@ -2648,7 +2443,7 @@ function boundCommittedEntries(
     if (keys.length <= MAX_COMMITTED_ENTRIES) return;
     const dropCount = keys.length - MAX_COMMITTED_ENTRIES;
     const isCcrBacked = (kind: CommittedPruneEntry["kind"]): boolean =>
-        kind === "idle-tool-fold" || kind === "emergency-snip";
+        kind === "idle-tool-fold" || kind === "emergency-snip" || kind === "purge-error-output";
     const ranked = keys.map((key, idx) => {
         const entry = committed[key]!;
         const live = liveRawIds ? liveRawIds.has(key) : false;
@@ -2708,7 +2503,9 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
         ) {
             let entry = ledger.committed[m.id]!;
             if (
-                (entry.kind === "idle-tool-fold" || entry.kind === "emergency-snip") &&
+                (entry.kind === "idle-tool-fold" ||
+                    entry.kind === "emergency-snip" ||
+                    entry.kind === "purge-error-output") &&
                 typeof entry.stubText === "string" &&
                 opts?.refByRawId &&
                 opts?.contentStore
@@ -2808,6 +2605,9 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             contentStore: opts.contentStore,
             contentStoreChanged: false,
             idleColdTriggered: false,
+            modelSwitchTriggered: false,
+            hotTailCommittedCount: 0,
+            hotTailSavingsTokens: 0,
             snipCommittedCount: 0,
             snipSavingsTokens: 0,
             snipSoftExcludedCount: 0,
@@ -2855,6 +2655,23 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             ? Math.max(0, nowMs - refActivityAtMs)
             : 0;
     const isIdleColdCache = idleColdSource !== undefined && elapsedIdleMs >= idleThresholdMs;
+    const normalizedCurrentModel = normalizeModelCacheIdentity(opts.currentModel);
+    const effectivePrevModel = opts.previousModel ?? baseLedger.lastModel;
+    const switchCheck = detectCrossModelSwitch(effectivePrevModel, opts.currentModel);
+    const modelSwitchEligible = cfg.modelSwitchFreePrune !== false && opts.advanceTurn !== false;
+    const isModelSwitch =
+        modelSwitchEligible &&
+        (opts.modelSwitched === true || (opts.modelSwitched !== false && switchCheck.switched));
+    const modelSwitchFrom = isModelSwitch
+        ? (switchCheck.fromModel ?? normalizeModelCacheIdentity(effectivePrevModel) ?? "unknown")
+        : undefined;
+    const modelSwitchTo = isModelSwitch
+        ? (switchCheck.toModel ?? normalizedCurrentModel ?? "unknown")
+        : undefined;
+    const nextLastModel =
+        opts.advanceTurn === false
+            ? baseLedger.lastModel
+            : (normalizedCurrentModel ?? baseLedger.lastModel);
     const allowCcrArchive = opts.allowCcrArchive !== false;
     const toolNameForRetrieve = opts.retrieveToolName ?? RETRIEVE_TOOL_NAME;
 
@@ -2877,6 +2694,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         recoverableRefs: opts.recoverableRefs,
         refByRawId: opts.refByRawId,
         includeIdleToolFold: isIdleColdCache,
+        includeErrorOutputs: isModelSwitch,
         allowCcrArchive,
         excludeTools: opts.excludeTools,
         protectedTools: opts.protectedTools,
@@ -2905,18 +2723,19 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             : messageTokens.reduce((sum, n) => sum + n, 0);
 
     // 3. Evaluate suffix-aware CADOC batch commit gate.
-    const freeRewriteBase = opts.foldJustCommitted === true || isIdleColdCache;
+    const freeRewriteBase = opts.foldJustCommitted === true || isIdleColdCache || isModelSwitch;
     const gateSelection = selectProfitablePruneSuffix({
         candidates,
         messageTokens,
         cachedPrefixTokens,
         freeRewrite: freeRewriteBase,
-        ...(!isIdleColdCache && opts.foldJustCommitted === true && typeof opts.freeRewriteFromIndex === "number"
+        ...(!isIdleColdCache && !isModelSwitch && opts.foldJustCommitted === true && typeof opts.freeRewriteFromIndex === "number"
             ? { freeRewriteFromIndex: opts.freeRewriteFromIndex }
             : {}),
         evaluateGate: (subSavings, affectedPrefixTokens) =>
             evaluateBatchCommitGate({
                 foldJustCommitted: opts.foldJustCommitted === true,
+                modelSwitch: isModelSwitch,
                 idleColdCache: isIdleColdCache,
                 pendingSavingsTokens: subSavings,
                 cachedPrefixTokens,
@@ -2933,8 +2752,13 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let committedNow = 0;
     let committedSavingsTokens = 0;
     let gateReason: BatchCommitGateReason = gate.reason;
-    let pendingCount = gateSelection.deferred.length;
-    let remainingPendingSavings = gateSelection.deferred.reduce((sum, c) => sum + c.savedTokens, 0);
+    let remainingDeferred = gateSelection.deferred;
+    let pendingCount = remainingDeferred.length;
+    let remainingPendingSavings = remainingDeferred.reduce((sum, c) => sum + c.savedTokens, 0);
+    let hadNonHotTailCommit = false;
+    let hotTailCommittedCount = 0;
+    let hotTailSavingsTokens = 0;
+    let hotTailBoundary: GeminiHotTailBoundary | undefined;
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
     let snipSoftExcludedCount = 0;
@@ -2968,26 +2792,81 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         for (const c of gateSelection.selected) {
             commitCandidate(c);
         }
+        if (gateSelection.selected.length > 0) hadNonHotTailCommit = true;
     }
 
-    let recentSnipStreak = decaySnipSawtoothStreak(
-        baseLedger.recentSnipStreak ?? 0,
-        turnsSinceLastSnipBase,
-        cfg.minCooldownTurns,
-        freeRewriteBase && (opts.foldJustCommitted === true || committedNow > 0),
-    );
-
-    // 4. Lossless 0-LLM emergency snip when context exceeds snipTriggerRatio.
-    //    Pre-plan all snip candidates BEFORE mutating so we can enforce an economic
-    //    minimum-relief floor and post-snip cooldown (never nuke a 400k+ hot cache
-    //    for a few thousand tokens, nor fire turn-after-turn when excludeTools
-    //    prevents reaching targetRatio).
     const savingsScale =
         typeof opts.savingsScale === "number" && Number.isFinite(opts.savingsScale)
             ? Math.min(2.5, Math.max(0.5, opts.savingsScale))
             : 1;
     const scaleSavings = (raw: number): number =>
         raw <= 0 ? 0 : savingsScale === 1 ? raw : Math.round(raw * savingsScale);
+
+    // 3b. Wave 4.2: Gemini 4 2048-token cache block unsealed hot-tail zero-cost cleanup.
+    if (cfg.hotTailZeroCostPrune !== false && !isModelSwitch && isGemini4Model(opts.currentModel)) {
+        const conservativeTokens = out.map((m) => {
+            let imgTok = 0;
+            for (const info of collectMediaInfos(m)) imgTok += estimateImageTokens(info);
+            return estimateConservativeGeminiMessageTokens(m, readMessageText(m), imgTok, savingsScale);
+        });
+        hotTailBoundary = computeGeminiHotTailBoundary({
+            model: opts.currentModel,
+            anchorPromptTokens: opts.hotTailAnchorTokens,
+            anchorCachedTokens: opts.hotTailCachedTokens,
+            messageConservativeTokens: conservativeTokens,
+            messageIds: out.map((m) => m.id),
+            anchorTailMessageId: opts.hotTailAnchorTailId,
+            prevSentIds: opts.hotTailPrevSentIds,
+            trailingOverheadTokens: opts.hotTailTrailingOverheadTokens,
+            safetyMarginTokens: cfg.hotTailSafetyMarginTokens,
+        });
+        if (hotTailBoundary.eligible && remainingDeferred.length > 0) {
+            const hotTailCandidates: BatchPruneCandidate[] = [];
+            const stillDeferred: BatchPruneCandidate[] = [];
+            for (const c of remainingDeferred) {
+                if (
+                    c.messageIndex >= hotTailBoundary.hotTailStartIndex &&
+                    (c.kind === "dedup-read" || c.kind === "purge-error-input") &&
+                    !committedIds.has(c.messageId)
+                ) {
+                    hotTailCandidates.push(c);
+                } else {
+                    stillDeferred.push(c);
+                }
+            }
+            if (hotTailCandidates.length > 0) {
+                const hotTailSavings = hotTailCandidates.reduce((sum, c) => sum + c.savedTokens, 0);
+                const hotTailGate = evaluateBatchCommitGate({
+                    foldJustCommitted: false,
+                    hotTailUnsealed: true,
+                    pendingSavingsTokens: hotTailSavings,
+                    cachedPrefixTokens,
+                    affectedPrefixTokens: 0,
+                    turnsSinceLastCommit,
+                    config: cfg,
+                    priceProfile: opts.priceProfile,
+                });
+                if (hotTailGate.allow) {
+                    for (const c of hotTailCandidates) {
+                        commitCandidate(c);
+                        hotTailCommittedCount += 1;
+                        hotTailSavingsTokens += c.savedTokens;
+                    }
+                    remainingDeferred = stillDeferred;
+                    pendingCount = remainingDeferred.length;
+                    remainingPendingSavings = remainingDeferred.reduce((sum, c) => sum + c.savedTokens, 0);
+                    if (!hadNonHotTailCommit) gateReason = "hot-tail-unsealed";
+                }
+            }
+        }
+    }
+
+    let recentSnipStreak = decaySnipSawtoothStreak(
+        baseLedger.recentSnipStreak ?? 0,
+        turnsSinceLastSnipBase,
+        cfg.minCooldownTurns,
+        freeRewriteBase && (opts.foldJustCommitted === true || hadNonHotTailCommit),
+    );
 
     const modelContextLimit =
         typeof opts.modelContextLimit === "number" && Number.isFinite(opts.modelContextLimit) && opts.modelContextLimit > 0
@@ -3040,8 +2919,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             let plannedTokens = effectiveTokens;
 
             // 4a. Deferred normal candidates (dedup/error-input/media)
-            if (gateSelection.deferred.length > 0) {
-                for (const c of gateSelection.deferred) {
+            if (remainingDeferred.length > 0) {
+                for (const c of remainingDeferred) {
                     if (plannedIds.has(c.messageId)) continue;
                     plannedSnip.push(c);
                     plannedIds.add(c.messageId);
@@ -3142,7 +3021,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             if (plannedSnipSavings > 0) {
                 const needToShed = Math.max(1, effectiveTokens - targetTokens);
                 const reachesTarget = effectiveTokens - plannedSnipSavings <= targetTokens;
-                const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache;
+                const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache || isModelSwitch;
                 const turnsSinceLastSnip =
                     typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0
                         ? Math.max(0, nextTurn - baseLedger.lastSnipTurn)
@@ -3190,10 +3069,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                             snipSoftExcludedCount += 1;
                         }
                     }
-                    if (gateSelection.deferred.length > 0) {
+                    if (remainingDeferred.length > 0) {
                         pendingCount = 0;
                         remainingPendingSavings = 0;
                     }
+                    hadNonHotTailCommit = true;
                     lastSnipTurn = nextTurn;
                     recentSnipStreak = sawtoothPlan.nextStreak;
                     gateReason = "emergency-snip";
@@ -3222,17 +3102,45 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     }
 
     const idleColdTriggered = isIdleColdCache && gate.allow && gate.reason === "idle-cold-cache";
+    const modelSwitchTriggered = isModelSwitch && gate.allow && gate.reason === "model-switch";
+    const modelSwitchBatchSavings = modelSwitchTriggered
+        ? gateSelection.selected.reduce((sum, c) => sum + c.savedTokens, 0)
+        : 0;
+    const nextModelSwitchSweeps =
+        (baseLedger.modelSwitchSweeps ?? 0) + (modelSwitchTriggered ? 1 : 0);
+    const nextModelSwitchSavedTokens =
+        (baseLedger.modelSwitchSavedTokens ?? 0) + modelSwitchBatchSavings;
+    const nextLastModelSwitch = modelSwitchTriggered && modelSwitchFrom && modelSwitchTo
+        ? {
+              from: modelSwitchFrom,
+              to: modelSwitchTo,
+              turn: nextTurn,
+              at: nowMs ?? Date.now(),
+              committed: gateSelection.selected.length,
+              savedTokens: modelSwitchBatchSavings,
+          }
+        : baseLedger.lastModelSwitch;
+    const nextHotTailSweeps =
+        (baseLedger.hotTailSweeps ?? 0) + (hotTailCommittedCount > 0 ? 1 : 0);
+    const nextHotTailSavedTokens =
+        (baseLedger.hotTailSavedTokens ?? 0) + hotTailSavingsTokens;
     return {
         messages: out,
         ledger: {
             turnCounter: nextTurn,
-            lastCommitTurn: committedNow > 0 ? nextTurn : baseLedger.lastCommitTurn,
+            lastCommitTurn: hadNonHotTailCommit ? nextTurn : baseLedger.lastCommitTurn,
             commits: committedNow > 0 ? baseLedger.commits + 1 : baseLedger.commits,
             totalSavedTokens: baseLedger.totalSavedTokens + committedSavingsTokens,
             committed: nextCommitted,
             ...(nextPassAtMs !== undefined ? { lastPassAtMs: nextPassAtMs } : {}),
             ...(lastSnipTurn !== undefined ? { lastSnipTurn } : {}),
             ...(recentSnipStreak > 0 ? { recentSnipStreak } : {}),
+            ...(nextLastModel !== undefined ? { lastModel: nextLastModel } : {}),
+            ...(nextModelSwitchSweeps > 0 ? { modelSwitchSweeps: nextModelSwitchSweeps } : {}),
+            ...(nextModelSwitchSavedTokens > 0 ? { modelSwitchSavedTokens: nextModelSwitchSavedTokens } : {}),
+            ...(nextLastModelSwitch !== undefined ? { lastModelSwitch: nextLastModelSwitch } : {}),
+            ...(nextHotTailSweeps > 0 ? { hotTailSweeps: nextHotTailSweeps } : {}),
+            ...(nextHotTailSavedTokens > 0 ? { hotTailSavedTokens: nextHotTailSavedTokens } : {}),
         },
         committedNow,
         committedSavingsTokens,
@@ -3251,6 +3159,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                   idleColdThresholdMs: idleThresholdMs,
               }
             : {}),
+        modelSwitchTriggered,
+        ...(modelSwitchTriggered && modelSwitchFrom && modelSwitchTo ? { modelSwitchFrom, modelSwitchTo } : {}),
+        hotTailCommittedCount,
+        hotTailSavingsTokens,
+        ...(hotTailBoundary ? { hotTailBoundary } : {}),
         snipCommittedCount,
         snipSavingsTokens,
         snipSoftExcludedCount,

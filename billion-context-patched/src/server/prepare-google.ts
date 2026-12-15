@@ -33,7 +33,9 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
-import { findFoldFreeRewriteFromIndex, resolveCachedPrefixForPrune } from "../batch-prune-policy.js";
+import { stampPendingHotTailAnchor } from "../batch-prune-free-window.js";
+import { findFoldFreeRewriteFromIndex, formatBatchPruneCommitDetail, resolveCachedPrefixForPrune, resolveSessionPruneContext } from "../batch-prune-policy.js";
+import { normalizeModelCacheIdentity } from "../cache-ledger-shared.js";
 import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
 import { GOOGLE_SLIM_NUDGE_DEFAULTS, resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
@@ -288,6 +290,8 @@ export async function prepareGoogle(
     let pressureNudgeGateRollback: Prepared["pressureNudgeGateRollback"];
     let breakerRescueRollback = false;
     let imageRescaleMs = 0;
+    let recoveredTrailingTurn = false;
+    let preparedModelNorm: string | undefined;
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -921,11 +925,13 @@ export async function prepareGoogle(
             (session.stats.pendingFoldPrune === undefined && session.stats.pendingFoldUsage === true);
         let snipYieldedThisTurn = false;
         let nudgeSuppressedBySameTurnSnip = false;
+        preparedModelNorm = !isTitleGen ? normalizeModelCacheIdentity(model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined)) : undefined;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
             const imageBilling = imageBillingFor(opts, upstreamOrigin);
             const imageCap = imageTokenCapFor(opts, upstreamOrigin);
+            const latchedForPrune = readAllLatchedEntries(session.metadata, session.transient);
             const snipSizing = ((): { currentTokens: number; currentTokensReflectsReplay: boolean } => {
                 if (tokenCountSource === "usage" || postRebuildAnchor === true) {
                     return {
@@ -937,7 +943,7 @@ export async function prepareGoogle(
                 // (or pre-fold inbound bound); size emergency-snip against the current
                 // post-fold egress payload (k-hat calibrated when provenance matches)
                 // so low-water sessions never trigger false emergency-snip / hardCliff.
-                const latched = !isTitleGen ? readAllLatchedEntries(session.metadata, session.transient) : [];
+                const latched = latchedForPrune;
                 let sizingMessages = egressMessages;
                 if (latched.length > 0) {
                     const liveIds = new Set(egressMessages.map((m) => m.id));
@@ -996,12 +1002,8 @@ export async function prepareGoogle(
                 internalRebuild === true
                     ? { ...resolvedCfg.batchPrune, idleColdMinutes: 0, idleColdUseCalibratedTtl: false }
                     : resolvedCfg.batchPrune;
-            const ttlModelName = model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined);
-            const confirmedCold = internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true
-                ? getConfirmedColdThresholdMs(upstreamOrigin, ttlModelName, effectiveBpConfig.idleColdTtlMultiplier)
-                : null;
-            const ledMeta = session.metadata?.cacheLedger as { lines?: Array<{ at?: number }> } | undefined;
-            const lastLedgerAt = Array.isArray(ledMeta?.lines) && ledMeta.lines.length > 0 ? ledMeta.lines[ledMeta.lines.length - 1]?.at : undefined;
+            const pruneCtx = resolveSessionPruneContext({ sessionMetadata: session.metadata, sessionStats: session.stats, sessionTransient: session.transient, bpLedger, model, internalRebuild: internalRebuild === true, tokenCountSource, postRebuildAnchor, preTurnRewriteHandled, latchedEntries: latchedForPrune });
+            const confirmedCold = internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true ? getConfirmedColdThresholdMs(upstreamOrigin, pruneCtx.currentModel, effectiveBpConfig.idleColdTtlMultiplier) : null;
             const foldFreeRewriteFromIndex = hasPendingFoldPrune ? findFoldFreeRewriteFromIndex(egressMessages, session.stats.pendingFoldBlockIds) : undefined;
             const rawCachedPrefix = session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : tokenCount;
             const bpRes = applyBatchPrunePass(egressMessages, {
@@ -1013,7 +1015,10 @@ export async function prepareGoogle(
                 snipExcludeToolsOnlyAtHardCliff: true,
                 advanceTurn: internalRebuild !== true,
                 ...(confirmedCold ? { calibratedIdleColdMs: confirmedCold.thresholdMs } : {}),
-                ...(typeof lastLedgerAt === "number" && Number.isFinite(lastLedgerAt) && lastLedgerAt > 0 ? { lastUpstreamAtMs: lastLedgerAt } : {}),
+                ...(pruneCtx.lastLedgerAt !== undefined ? { lastUpstreamAtMs: pruneCtx.lastLedgerAt } : {}),
+                ...(pruneCtx.currentModel ? { currentModel: pruneCtx.currentModel } : {}),
+                ...(pruneCtx.previousModel ? { previousModel: pruneCtx.previousModel } : {}),
+                ...(pruneCtx.hotTailAnchorTokens !== undefined ? { hotTailAnchorTokens: pruneCtx.hotTailAnchorTokens, hotTailCachedTokens: pruneCtx.hotTailCachedTokens, hotTailAnchorTailId: pruneCtx.hotTailAnchorTailId, hotTailTrailingOverheadTokens: pruneCtx.hotTailTrailingOverheadTokens } : {}),
                 cachedPrefixTokens: resolveCachedPrefixForPrune(rawCachedPrefix, session.metadata.systemPromptTokens),
                 priceProfile: session.metadata.cachePriceProfile as PriceProfile | undefined,
                 recoverableRefs,
@@ -1078,7 +1083,7 @@ export async function prepareGoogle(
             if (bpRes.contentStoreChanged && bpRes.contentStore) {
                 adoptContentStore(session, bpRes.contentStore);
             }
-            if (bpRes.committedNow > 0 || bpRes.contentStoreChanged || recycledLatches > 0) {
+            if (bpRes.committedNow > 0 || bpRes.contentStoreChanged || recycledLatches > 0 || bpRes.ledger.lastModel !== bpLedger.lastModel) {
                 markDirty(session);
             }
             if (bpRes.committedNow > 0) {
@@ -1091,12 +1096,7 @@ export async function prepareGoogle(
                         }
                     }
                 }
-                const snipDetail = bpRes.snipCommittedCount > 0 ? `, snip=${bpRes.snipCommittedCount}/~${bpRes.snipSavingsTokens} tok${(bpRes.snipSawtoothStreak ?? 0) >= 2 ? ` streak=${bpRes.snipSawtoothStreak}` : ""}` : "";
-                const idleDetail =
-                    bpRes.idleColdTriggered && bpRes.idleColdThresholdMs !== undefined
-                        ? `, idle=${Math.round((bpRes.idleColdElapsedMs ?? 0) / 60_000)}m>=${Math.round(bpRes.idleColdThresholdMs / 60_000)}m[${bpRes.idleColdSource ?? "static"}]`
-                        : "";
-                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${snipDetail}${idleDetail}), replayed ${bpRes.replayedCount}`);
+                log("info", `[${sessionId}] [batch-prune] committed ${bpRes.committedNow} item(s) (~${bpRes.committedSavingsTokens} tok, gate=${bpRes.gateReason}${formatBatchPruneCommitDetail(bpRes)}), replayed ${bpRes.replayedCount}`);
             } else if (bpRes.pendingCount > 0) {
                 const sig = `${bpRes.pendingCount}:${bpRes.pendingSavingsTokens}:${bpRes.gateReason}:${bpRes.replayedCount}`;
                 if (session.transient?.lastBatchPruneDeferredSig !== sig) {
@@ -1135,6 +1135,9 @@ export async function prepareGoogle(
             session.stats.pendingFoldPrune = false;
             session.stats.pendingFoldBlockIds = undefined;
         }
+        if (!isTitleGen && internalRebuild !== true && preparedModelNorm) {
+            (session.transient ??= {}).lastPreparedModel = preparedModelNorm;
+        }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
         const rescaleT0 = performance.now();
@@ -1168,12 +1171,9 @@ export async function prepareGoogle(
                 }
             }
         }
-        rebuiltContents = recoverDroppedGoogleTrailingTurn(
-            Array.isArray(parsed.contents) ? parsed.contents : [],
-            coreToGoogle(wireMessages, { model }),
-            sessionId,
-            log,
-        );
+        const coreGoogle = coreToGoogle(wireMessages, { model });
+        rebuiltContents = recoverDroppedGoogleTrailingTurn(Array.isArray(parsed.contents) ? parsed.contents : [], coreGoogle, sessionId, log);
+        recoveredTrailingTurn = rebuiltContents !== coreGoogle;
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
@@ -1539,6 +1539,7 @@ export async function prepareGoogle(
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
+    if (!isTitleGen) stampPendingHotTailAnchor(session.transient ??= {}, { egressMessages: processedMessages, latchedTexts: sanctionedLatchedTexts, latchedMediaCount: sanctionedLatchedMediaFingerprints.length, tailTexts: sanctionedTailTexts, tailMediaCount: pendingMediaTailLatches.length, recoveredTrailingTurn, model: preparedModelNorm });
     const baseOutboundMsgs = wireMessages.length > 0 ? wireMessages : (processedMessages.length > 0 ? processedMessages : originalMessages);
     const outboundEstimateMessages: CoreMessage[] =
         sanctionedTailTexts.length > 0

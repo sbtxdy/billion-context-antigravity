@@ -58,3 +58,310 @@ export function canonicalJson(v: unknown): string {
     const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
     return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") + "}";
 }
+
+/** Gemini 4 implicit prompt caching seals prefix blocks at 2048-token boundaries. */
+export const GEMINI4_CACHE_BLOCK_TOKENS = 2048;
+
+/** Canonical cache-partition model identity: strips optional resource path
+ *  prefix (e.g. `models/` or `publishers/.../models/`), trims, and lowercases.
+ *  Empty/missing values return `undefined` so unknown sides never falsely trip
+ *  cross-model switch detection. */
+export function normalizeModelCacheIdentity(model: string | undefined): string | undefined {
+    if (typeof model !== "string") return undefined;
+    const trimmed = model.trim();
+    if (trimmed.length === 0) return undefined;
+    const slash = trimmed.lastIndexOf("/");
+    const base = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim();
+    if (base.length === 0) return undefined;
+    return base.toLowerCase();
+}
+
+/** True for Gemini 4 / orchestrator-neon models that use 2048-token implicit
+ *  cache blocks (false for Vertex Claude, GPT, legacy Gemini, or unknown). */
+export function isGemini4Model(model: string | undefined): boolean {
+    const base = normalizeModelCacheIdentity(model);
+    if (!base) return false;
+    return /^gemini-4(?:[-_]|$)/i.test(base) || /^gemini-pro-orchestrator-neon(?:[-_]|$)/i.test(base);
+}
+
+export const HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS = 256;
+export const HOT_TAIL_MIN_SAFETY_MARGIN_TOKENS = 128;
+export const HOT_TAIL_MAX_SAFETY_MARGIN_TOKENS = 1024;
+export const HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS = 32;
+
+/** Detect an upstream model transition between two model identifiers after
+ *  stripping optional resource path prefixes (`models/`, `publishers/.../models/`).
+ *  Unknown/empty sides never trigger a false switch. */
+export function detectCrossModelSwitch(
+    previousModel: string | undefined,
+    currentModel: string | undefined,
+): { switched: boolean; fromModel?: string; toModel?: string } {
+    const prevNorm = normalizeModelCacheIdentity(previousModel);
+    const curNorm = normalizeModelCacheIdentity(currentModel);
+    if (!curNorm) return { switched: false };
+    if (!prevNorm || prevNorm === curNorm) return { switched: false, toModel: curNorm };
+    return { switched: true, fromModel: prevNorm, toModel: curNorm };
+}
+
+/** Conservative upper-bound token estimator tuned for Gemini SentencePiece:
+ *  - ASCII digits (`0-9`) tokenize 1:1 on Gemini -> 1.0 tok/char
+ *  - ASCII letters & spaces -> 0.55 tok/char (~2x safety over prose)
+ *  - ASCII punctuation/control/newlines -> 1.0 tok/char
+ *  - CJK/Kana/Hangul/Fullwidth -> 1.5 tok/char (absorbs rare Han / byte-fallback)
+ *  - Other non-ASCII / surrogate pairs (emoji, box-drawing, etc.) -> 2.0 tok/unit
+ *  Used strictly for Wave 4.2 boundary safety so a sealed 2048-token block is
+ *  never crossed under mixed CJK/ASCII/code/numeric estimation skew. */
+export function conservativeGeminiTextTokens(text: string): number {
+    if (!text) return 0;
+    let total = 0;
+    for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        if (
+            (c >= 0x4e00 && c <= 0x9fff) ||
+            (c >= 0x3000 && c <= 0x30ff) ||
+            (c >= 0xac00 && c <= 0xd7af) ||
+            (c >= 0xff00 && c <= 0xffef)
+        ) {
+            total += 1.5;
+        } else if (c >= 0x80) {
+            total += 2.0;
+        } else if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x20) {
+            total += 0.55;
+        } else {
+            total += 1.0;
+        }
+    }
+    return Math.ceil(total);
+}
+
+export interface GeminiHotTailBoundary {
+    readonly eligible: boolean;
+    readonly reason: "ok" | "non-gemini4-model" | "no-usage-anchor" | "prev-ids-mismatch" | "no-unsealed-messages";
+    readonly sealedBoundaryTokens: number;
+    readonly unsealedTailTokens: number;
+    readonly usableBudgetTokens: number;
+    readonly safetyMarginTokens: number;
+    readonly hotTailStartIndex: number;
+    readonly prevTailEndIndex: number;
+}
+
+export interface HotTailAnchorSlot {
+    /** Exact raw ID of the final message in `egressMessages` sent on the anchored turn. */
+    tailMessageId: string;
+    /** Conservative upper-bound token cost of any trailing content appended outside
+     *  `egressMessages` on the anchored turn (latched/unlatched nudges, sysNotes, media). */
+    trailingOverheadTokens: number;
+    /** Normalized upstream model prepared on the anchored turn. */
+    model?: string;
+    /** Ledger sample sequence (`led.sampleSeq`) bound 1:1 when usage settles. */
+    ledgerSeq?: number;
+}
+
+export interface GeminiHotTailBoundaryInput {
+    readonly model: string | undefined;
+    readonly anchorPromptTokens: number | undefined;
+    readonly anchorCachedTokens?: number;
+    readonly messageConservativeTokens: readonly number[];
+    readonly messageIds?: readonly (string | undefined)[];
+    /** Exact final message ID of the settled anchor turn; when provided, `scanEndIdx`
+     *  must match this ID verbatim or fail closed (`prev-ids-mismatch`). */
+    readonly anchorTailMessageId?: string;
+    readonly prevSentIds?: ReadonlySet<string>;
+    readonly trailingOverheadTokens?: number;
+    readonly safetyMarginTokens?: number;
+}
+
+/**
+ * Compute the earliest message index `hotTailStartIndex` provably strictly
+ * after Gemini 4's last sealed 2048-token cache block boundary.
+ */
+export function computeGeminiHotTailBoundary(input: GeminiHotTailBoundaryInput): GeminiHotTailBoundary {
+    const n = input.messageConservativeTokens.length;
+    const rawMargin = input.safetyMarginTokens;
+    const margin = Math.floor(
+        typeof rawMargin === "number" && Number.isFinite(rawMargin)
+            ? Math.min(HOT_TAIL_MAX_SAFETY_MARGIN_TOKENS, Math.max(HOT_TAIL_MIN_SAFETY_MARGIN_TOKENS, rawMargin))
+            : HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS,
+    );
+    const closed = (
+        reason: Exclude<GeminiHotTailBoundary["reason"], "ok">,
+        sealedBoundaryTokens = 0,
+        unsealedTailTokens = 0,
+        usableBudgetTokens = 0,
+        prevTailEndIndex = n - 1,
+    ): GeminiHotTailBoundary => ({
+        eligible: false,
+        reason,
+        sealedBoundaryTokens,
+        unsealedTailTokens,
+        usableBudgetTokens,
+        safetyMarginTokens: margin,
+        hotTailStartIndex: n,
+        prevTailEndIndex,
+    });
+
+    if (!isGemini4Model(input.model)) return closed("non-gemini4-model");
+    if (typeof input.anchorPromptTokens !== "number" || !Number.isFinite(input.anchorPromptTokens) || input.anchorPromptTokens <= 0) {
+        return closed("no-usage-anchor");
+    }
+    if (n === 0) return closed("no-unsealed-messages");
+
+    const anchor = Math.floor(input.anchorPromptTokens);
+    const blockSealed = Math.floor(anchor / GEMINI4_CACHE_BLOCK_TOKENS) * GEMINI4_CACHE_BLOCK_TOKENS;
+    const sealedBoundaryTokens =
+        typeof input.anchorCachedTokens === "number" &&
+        Number.isFinite(input.anchorCachedTokens) &&
+        input.anchorCachedTokens > blockSealed
+            ? Math.min(anchor, Math.floor(input.anchorCachedTokens))
+            : blockSealed;
+    const unsealedTailTokens = Math.max(0, anchor - sealedBoundaryTokens);
+    const overhead =
+        typeof input.trailingOverheadTokens === "number" && Number.isFinite(input.trailingOverheadTokens) && input.trailingOverheadTokens > 0
+            ? input.trailingOverheadTokens
+            : 0;
+    const usableBudgetTokens = Math.max(0, unsealedTailTokens - margin - overhead);
+
+    let scanEndIdx = n - 1;
+    if (input.anchorTailMessageId !== undefined) {
+        if (input.anchorTailMessageId.length === 0 || !input.messageIds) {
+            return closed("prev-ids-mismatch", sealedBoundaryTokens, unsealedTailTokens, usableBudgetTokens, -1);
+        }
+        let exactIdx = -1;
+        for (let j = n - 1; j >= 0; j--) {
+            if (input.messageIds[j] === input.anchorTailMessageId) {
+                exactIdx = j;
+                break;
+            }
+        }
+        if (exactIdx < 0) {
+            return closed("prev-ids-mismatch", sealedBoundaryTokens, unsealedTailTokens, usableBudgetTokens, -1);
+        }
+        scanEndIdx = exactIdx;
+    } else if (input.prevSentIds && input.prevSentIds.size > 0 && input.messageIds) {
+        let lastPrevIdx = -1;
+        for (let j = n - 1; j >= 0; j--) {
+            const id = input.messageIds[j];
+            if (typeof id === "string" && id.length > 0 && input.prevSentIds.has(id)) {
+                lastPrevIdx = j;
+                break;
+            }
+        }
+        if (lastPrevIdx < 0) {
+            return closed("prev-ids-mismatch", sealedBoundaryTokens, unsealedTailTokens, usableBudgetTokens, -1);
+        }
+        scanEndIdx = lastPrevIdx;
+    }
+
+    let accUpper = 0;
+    let hotTailStartIndex = scanEndIdx + 1;
+    for (let j = scanEndIdx; j >= 0; j--) {
+        const rawTok = input.messageConservativeTokens[j];
+        const msgUpper = Math.max(
+            HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS,
+            typeof rawTok === "number" && Number.isFinite(rawTok) && rawTok >= 0 ? rawTok : HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS,
+        );
+        if (accUpper + msgUpper > usableBudgetTokens) break;
+        accUpper += msgUpper;
+        hotTailStartIndex = j;
+    }
+
+    if (hotTailStartIndex >= n) {
+        return closed("no-unsealed-messages", sealedBoundaryTokens, unsealedTailTokens, usableBudgetTokens, scanEndIdx);
+    }
+
+    return {
+        eligible: true,
+        reason: "ok",
+        sealedBoundaryTokens,
+        unsealedTailTokens,
+        usableBudgetTokens,
+        safetyMarginTokens: margin,
+        hotTailStartIndex,
+        prevTailEndIndex: scanEndIdx,
+    };
+}
+
+export interface FreeWindowPruneSummary {
+    modelSwitchSweeps: number;
+    modelSwitchSavedTokens: number;
+    lastModelSwitch?: {
+        from: string;
+        to: string;
+        turn: number;
+        at: number;
+        committed: number;
+        savedTokens: number;
+    };
+    hotTailSweeps: number;
+    hotTailSavedTokens: number;
+}
+
+/** Read-only summary of Wave 4.1 (cross-model switch) & Wave 4.2 (Gemini 4
+ *  unsealed hot-tail) zero-penalty sweeps from `session.metadata.batchPrune`.
+ *  Returns `undefined` when neither free-window mechanism has fired (sparse). */
+export function readFreeWindowPruneSummary(session: Session): FreeWindowPruneSummary | undefined {
+    const raw = session.metadata?.batchPrune;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const bp = raw as Record<string, unknown>;
+    const modelSwitchSweeps =
+        typeof bp.modelSwitchSweeps === "number" && Number.isFinite(bp.modelSwitchSweeps) && bp.modelSwitchSweeps > 0
+            ? Math.floor(bp.modelSwitchSweeps)
+            : 0;
+    const modelSwitchSavedTokens =
+        typeof bp.modelSwitchSavedTokens === "number" && Number.isFinite(bp.modelSwitchSavedTokens) && bp.modelSwitchSavedTokens > 0
+            ? Math.floor(bp.modelSwitchSavedTokens)
+            : 0;
+    const hotTailSweeps =
+        typeof bp.hotTailSweeps === "number" && Number.isFinite(bp.hotTailSweeps) && bp.hotTailSweeps > 0
+            ? Math.floor(bp.hotTailSweeps)
+            : 0;
+    const hotTailSavedTokens =
+        typeof bp.hotTailSavedTokens === "number" && Number.isFinite(bp.hotTailSavedTokens) && bp.hotTailSavedTokens > 0
+            ? Math.floor(bp.hotTailSavedTokens)
+            : 0;
+    if (modelSwitchSweeps === 0 && hotTailSweeps === 0) return undefined;
+    let lastModelSwitch: FreeWindowPruneSummary["lastModelSwitch"];
+    if (bp.lastModelSwitch && typeof bp.lastModelSwitch === "object" && !Array.isArray(bp.lastModelSwitch)) {
+        const lm = bp.lastModelSwitch as Record<string, unknown>;
+        if (
+            typeof lm.from === "string" &&
+            typeof lm.to === "string" &&
+            typeof lm.turn === "number" && Number.isFinite(lm.turn) &&
+            typeof lm.at === "number" && Number.isFinite(lm.at) &&
+            typeof lm.committed === "number" && Number.isFinite(lm.committed) &&
+            typeof lm.savedTokens === "number" && Number.isFinite(lm.savedTokens)
+        ) {
+            lastModelSwitch = {
+                from: lm.from,
+                to: lm.to,
+                turn: Math.floor(lm.turn),
+                at: Math.floor(lm.at),
+                committed: Math.floor(lm.committed),
+                savedTokens: Math.floor(lm.savedTokens),
+            };
+        }
+    }
+    return {
+        modelSwitchSweeps,
+        modelSwitchSavedTokens,
+        ...(lastModelSwitch ? { lastModelSwitch } : {}),
+        hotTailSweeps,
+        hotTailSavedTokens,
+    };
+}
+
+export function formatFreeWindowPruneLine(
+    fw: FreeWindowPruneSummary | undefined,
+    fmtTok: (n: number) => string,
+): string | undefined {
+    if (!fw) return undefined;
+    const parts: string[] = [];
+    if (fw.modelSwitchSweeps > 0) {
+        const last = fw.lastModelSwitch ? ` last ${fw.lastModelSwitch.from}->${fw.lastModelSwitch.to}` : "";
+        parts.push(`model-switch ${fw.modelSwitchSweeps}x (~${fmtTok(fw.modelSwitchSavedTokens)} tok saved${last})`);
+    }
+    if (fw.hotTailSweeps > 0) {
+        parts.push(`hot-tail ${fw.hotTailSweeps}x (~${fmtTok(fw.hotTailSavedTokens)} tok saved)`);
+    }
+    return parts.length > 0 ? `    free-window prune: ${parts.join(" · ")} — zero cache penalty` : undefined;
+}

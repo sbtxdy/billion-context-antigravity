@@ -6,8 +6,110 @@
  */
 
 import type { PriceProfile } from "acp-kernel";
+import {
+    computeGeminiHotTailBoundary,
+    conservativeGeminiTextTokens,
+    detectCrossModelSwitch,
+    GEMINI4_CACHE_BLOCK_TOKENS,
+    HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_MAX_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_MIN_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS,
+    isGemini4Model,
+    normalizeModelCacheIdentity,
+    type GeminiHotTailBoundary,
+    type GeminiHotTailBoundaryInput,
+    type HotTailAnchorSlot,
+} from "./cache-ledger-shared.js";
+export {
+    computeGeminiHotTailBoundary,
+    conservativeGeminiTextTokens,
+    detectCrossModelSwitch,
+    HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_MAX_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_MIN_SAFETY_MARGIN_TOKENS,
+    HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS,
+};
+export type { GeminiHotTailBoundary, GeminiHotTailBoundaryInput };
 
 const SAWTOOTH_WINDOW_MIN_TURNS = 16;
+
+export interface BatchPruneConfig {
+    enabled: boolean;
+    dedupReads: boolean;
+    dedupCommands: boolean;
+    purgeErrorInputs: boolean;
+    shedOldMedia: boolean;
+    preserveRecentMessages: number;
+    errorMinAgeTurns: number;
+    errorInputMinChars: number;
+    keepRecentMediaTurns: number;
+    minSavingsTokens: number;
+    horizonTurns: number;
+    minCooldownTurns: number;
+    /** Idle minutes after which upstream Prompt Cache is presumed cold (0 = disabled). */
+    idleColdMinutes: number;
+    /** Use empirical calibrated cold-cache TTL threshold when provided by host (false = static idleColdMinutes only). */
+    idleColdUseCalibratedTtl?: boolean;
+    /** Safety multiplier applied to calibrated cold TTL threshold (clamped to [1, 4], default 1.15). */
+    idleColdTtlMultiplier?: number;
+    /** Minimum tokens for an aged tool result to be archived on idle cold-cache passes. */
+    idleMinToolTokens: number;
+    /** Number of most recent tool results preserved verbatim during idle cold-cache folding. */
+    idleKeepRecentTools: number;
+    /** Enable lossless 0-LLM emergency snip when context exceeds snipTriggerRatio. */
+    snipEnabled: boolean;
+    /** Context ratio (0..1] that triggers emergency snip (default 0.85). */
+    snipTriggerRatio: number;
+    /** Target context ratio (0..1] emergency snip aims to shed down to (default 0.72). */
+    snipTargetRatio: number;
+    /** Trailing messages strictly protected during emergency snip (default 6). */
+    snipKeepRecentMessages: number;
+    /** Minimum tokens for a tool result to be archived during emergency snip (default 250). */
+    snipMinToolTokens: number;
+    /** Opt-in: below hardCliffRatio, defer emergency-snip for 1 turn when a compress
+     *  nudge is actively being delivered so the model can compress semantically first
+     *  instead of triggering back-to-back snip + compress cache rebuilds. */
+    snipYieldToCompress?: boolean;
+    /** Wave 4.1: exempt accumulated redundant reads and failed tool inputs/outputs
+     *  from CADOC rewrite penalty when the session switches upstream model (default true). */
+    modelSwitchFreePrune?: boolean;
+    /** Wave 4.2: prune stale reads / failed tool inputs strictly inside Gemini 4's
+     *  trailing unsealed <2048-token cache block with zero CADOC penalty (default true). */
+    hotTailZeroCostPrune?: boolean;
+    /** Conservative safety margin (tokens, clamped [128, 1024], default 256) kept
+     *  after the last sealed 2048-token boundary so estimation skew never busts a block. */
+    hotTailSafetyMarginTokens?: number;
+}
+
+const DEFAULT_BATCH_PRUNE_CONFIG: Readonly<BatchPruneConfig> = Object.freeze({
+    enabled: false,
+    dedupReads: true,
+    dedupCommands: true,
+    purgeErrorInputs: true,
+    shedOldMedia: true,
+    preserveRecentMessages: 8,
+    errorMinAgeTurns: 4,
+    errorInputMinChars: 1500,
+    keepRecentMediaTurns: 3,
+    minSavingsTokens: 12000,
+    horizonTurns: 6,
+    minCooldownTurns: 8,
+    idleColdMinutes: 0,
+    idleColdUseCalibratedTtl: false,
+    idleColdTtlMultiplier: 1.15,
+    idleMinToolTokens: 500,
+    idleKeepRecentTools: 5,
+    snipEnabled: false,
+    snipTriggerRatio: 0.85,
+    snipTargetRatio: 0.72,
+    snipKeepRecentMessages: 6,
+    snipMinToolTokens: 250,
+    snipYieldToCompress: false,
+    modelSwitchFreePrune: true,
+    hotTailZeroCostPrune: true,
+    hotTailSafetyMarginTokens: HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS,
+});
 
 const DEFAULT_BATCH_PRUNE_PRICE_PROFILE: Readonly<Required<PriceProfile>> = Object.freeze({
     w: 1,
@@ -23,7 +125,9 @@ export type BatchCommitGateReason =
     | "disabled"
     | "no-pending"
     | "fold-piggyback"
+    | "model-switch"
     | "idle-cold-cache"
+    | "hot-tail-unsealed"
     | "emergency-snip"
     | "awaiting-compress"
     | "cooldown"
@@ -33,7 +137,9 @@ export type BatchCommitGateReason =
 
 interface BatchCommitGateInput {
     foldJustCommitted: boolean;
+    modelSwitch?: boolean;
     idleColdCache?: boolean;
+    hotTailUnsealed?: boolean;
     pendingSavingsTokens: number;
     cachedPrefixTokens: number;
     /** Optional actual invalidated suffix tokens starting at the earliest mutated
@@ -61,9 +167,63 @@ function finiteNonNegative(v: unknown, fallback: number): number {
     return v;
 }
 
+function finiteRatioInUnit(v: unknown, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
+}
+
+function finiteClamped(v: unknown, min: number, max: number, fallback: number): number {
+    return typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+}
+
+export function resolveBatchPruneConfig(raw?: Partial<BatchPruneConfig>): BatchPruneConfig {
+    if (!raw || typeof raw !== "object") {
+        return { ...DEFAULT_BATCH_PRUNE_CONFIG };
+    }
+    const snipTriggerRatio = finiteRatioInUnit(raw.snipTriggerRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTriggerRatio);
+    const snipTargetRaw = finiteRatioInUnit(raw.snipTargetRatio, DEFAULT_BATCH_PRUNE_CONFIG.snipTargetRatio);
+    return {
+        enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_BATCH_PRUNE_CONFIG.enabled,
+        dedupReads: typeof raw.dedupReads === "boolean" ? raw.dedupReads : DEFAULT_BATCH_PRUNE_CONFIG.dedupReads,
+        dedupCommands: typeof raw.dedupCommands === "boolean" ? raw.dedupCommands : DEFAULT_BATCH_PRUNE_CONFIG.dedupCommands,
+        purgeErrorInputs: typeof raw.purgeErrorInputs === "boolean" ? raw.purgeErrorInputs : DEFAULT_BATCH_PRUNE_CONFIG.purgeErrorInputs,
+        shedOldMedia: typeof raw.shedOldMedia === "boolean" ? raw.shedOldMedia : DEFAULT_BATCH_PRUNE_CONFIG.shedOldMedia,
+        preserveRecentMessages: finiteIntAtLeast(raw.preserveRecentMessages, 0, DEFAULT_BATCH_PRUNE_CONFIG.preserveRecentMessages),
+        errorMinAgeTurns: finiteIntAtLeast(raw.errorMinAgeTurns, 0, DEFAULT_BATCH_PRUNE_CONFIG.errorMinAgeTurns),
+        errorInputMinChars: finiteIntAtLeast(raw.errorInputMinChars, 1, DEFAULT_BATCH_PRUNE_CONFIG.errorInputMinChars),
+        keepRecentMediaTurns: finiteIntAtLeast(raw.keepRecentMediaTurns, 0, DEFAULT_BATCH_PRUNE_CONFIG.keepRecentMediaTurns),
+        minSavingsTokens: finiteIntAtLeast(raw.minSavingsTokens, 0, DEFAULT_BATCH_PRUNE_CONFIG.minSavingsTokens),
+        horizonTurns: finiteIntAtLeast(raw.horizonTurns, 1, DEFAULT_BATCH_PRUNE_CONFIG.horizonTurns),
+        minCooldownTurns: finiteIntAtLeast(raw.minCooldownTurns, 0, DEFAULT_BATCH_PRUNE_CONFIG.minCooldownTurns),
+        idleColdMinutes: finiteNonNegative(raw.idleColdMinutes, DEFAULT_BATCH_PRUNE_CONFIG.idleColdMinutes),
+        idleColdUseCalibratedTtl: typeof raw.idleColdUseCalibratedTtl === "boolean" ? raw.idleColdUseCalibratedTtl : DEFAULT_BATCH_PRUNE_CONFIG.idleColdUseCalibratedTtl,
+        idleColdTtlMultiplier: finiteClamped(raw.idleColdTtlMultiplier, 1, 4, DEFAULT_BATCH_PRUNE_CONFIG.idleColdTtlMultiplier ?? 1.15),
+        idleMinToolTokens: finiteIntAtLeast(raw.idleMinToolTokens, 0, DEFAULT_BATCH_PRUNE_CONFIG.idleMinToolTokens),
+        idleKeepRecentTools: finiteIntAtLeast(raw.idleKeepRecentTools, 0, DEFAULT_BATCH_PRUNE_CONFIG.idleKeepRecentTools),
+        snipEnabled: typeof raw.snipEnabled === "boolean" ? raw.snipEnabled : DEFAULT_BATCH_PRUNE_CONFIG.snipEnabled,
+        snipTriggerRatio,
+        snipTargetRatio: Math.min(snipTargetRaw, snipTriggerRatio),
+        snipKeepRecentMessages: finiteIntAtLeast(raw.snipKeepRecentMessages, 0, DEFAULT_BATCH_PRUNE_CONFIG.snipKeepRecentMessages),
+        snipMinToolTokens: finiteIntAtLeast(raw.snipMinToolTokens, 0, DEFAULT_BATCH_PRUNE_CONFIG.snipMinToolTokens),
+        snipYieldToCompress: typeof raw.snipYieldToCompress === "boolean" ? raw.snipYieldToCompress : DEFAULT_BATCH_PRUNE_CONFIG.snipYieldToCompress,
+        modelSwitchFreePrune: typeof raw.modelSwitchFreePrune === "boolean" ? raw.modelSwitchFreePrune : DEFAULT_BATCH_PRUNE_CONFIG.modelSwitchFreePrune,
+        hotTailZeroCostPrune: typeof raw.hotTailZeroCostPrune === "boolean" ? raw.hotTailZeroCostPrune : DEFAULT_BATCH_PRUNE_CONFIG.hotTailZeroCostPrune,
+        hotTailSafetyMarginTokens: Math.floor(
+            finiteClamped(
+                raw.hotTailSafetyMarginTokens,
+                HOT_TAIL_MIN_SAFETY_MARGIN_TOKENS,
+                HOT_TAIL_MAX_SAFETY_MARGIN_TOKENS,
+                HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS,
+            ),
+        ),
+    };
+}
+
 /**
  * CADOC economic breakeven & cooldown gate for batch history commits.
- * - Piggybacks immediately (`fold-piggyback`) when a compress fold just committed.
+ * - Model-switch (`model-switch`) sweeps free with zero marginal rewrite cost.
+ * - Fold piggyback (`fold-piggyback`) rides an already-committed fold boundary.
+ * - Idle cold-cache (`idle-cold-cache`) sweeps when idle TTL elapsed and floor met.
+ * - Gemini 4 unsealed hot-tail (`hot-tail-unsealed`) cleans trailing unsealed items at zero cost.
  * - Otherwise enforces cooldown, minimum token savings, and:
  *     `pendingSavingsTokens * r * horizonTurns > max(0, affectedPrefixTokens - pendingSavingsTokens) * w`.
  */
@@ -88,6 +248,10 @@ export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommi
         return { allow: false, reason: "no-pending", expectedSavingsUnits: 0, rewriteCostUnits };
     }
 
+    if (input.modelSwitch === true) {
+        return { allow: true, reason: "model-switch", expectedSavingsUnits, rewriteCostUnits: 0 };
+    }
+
     if (input.foldJustCommitted) {
         return { allow: true, reason: "fold-piggyback", expectedSavingsUnits, rewriteCostUnits };
     }
@@ -98,6 +262,10 @@ export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommi
             return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits: 0 };
         }
         return { allow: true, reason: "idle-cold-cache", expectedSavingsUnits, rewriteCostUnits: 0 };
+    }
+
+    if (input.hotTailUnsealed === true) {
+        return { allow: true, reason: "hot-tail-unsealed", expectedSavingsUnits, rewriteCostUnits: 0 };
     }
 
     const elapsed = Number.isFinite(input.turnsSinceLastCommit)
@@ -345,4 +513,186 @@ export function resolveCachedPrefixForPrune(rawCachedPrefix: number, systemPromp
         ? systemPromptTokens
         : 0;
     return Math.max(0, raw - sys);
+}
+
+interface SessionPruneContextInput {
+    readonly sessionMetadata: Record<string, unknown>;
+    readonly sessionStats: {
+        lastInputTokens?: number;
+        lastInputTokensSource?: string;
+        lastInputTokensModel?: string;
+        compressCreditTokens?: number;
+        pendingFoldUsage?: boolean;
+    };
+    readonly sessionTransient?: {
+        lastPreparedModel?: string;
+        settledBody?: { endedWithLoopFrames?: boolean };
+        settledHotTailAnchor?: HotTailAnchorSlot;
+        unsettledArchiveSavingsByRawId?: Map<string, number>;
+    };
+    readonly bpLedger: { lastModel?: string; lastPassAtMs?: number };
+    readonly model: string | undefined;
+    readonly internalRebuild: boolean;
+    readonly tokenCountSource: "usage" | "estimate";
+    readonly postRebuildAnchor?: boolean;
+    readonly preTurnRewriteHandled: boolean;
+    readonly latchedEntries?: ReadonlyArray<{ text?: string; imageBase64?: string }>;
+}
+
+interface SessionPruneContext {
+    readonly currentModel?: string;
+    readonly previousModel?: string;
+    readonly lastLedgerAt?: number;
+    readonly hotTailAnchorTokens?: number;
+    readonly hotTailCachedTokens?: number;
+    readonly hotTailAnchorTailId?: string;
+    readonly hotTailTrailingOverheadTokens: number;
+}
+
+/** Resolve previous upstream model (for Wave 4.1) and authoritative Gemini 4
+ *  prompt-token anchor (for Wave 4.2) from session metadata/ledger/transient
+ *  state without false triggers from title-gen, retries, or stale anchors. */
+export function resolveSessionPruneContext(input: SessionPruneContextInput): SessionPruneContext {
+    const rawCurrent = input.model ?? (typeof input.sessionMetadata.lastModel === "string" ? input.sessionMetadata.lastModel : undefined);
+    const currentModel = normalizeModelCacheIdentity(rawCurrent);
+    const ledMeta = input.sessionMetadata.cacheLedger as
+        | {
+              lastKnownModel?: unknown;
+              lines?: Array<{ seq?: unknown; at?: unknown; input?: unknown; cached?: unknown; model?: unknown; unk?: unknown }>;
+          }
+        | undefined;
+    const lines = Array.isArray(ledMeta?.lines) ? ledMeta.lines : [];
+    const lastLine = lines.length > 0 ? lines[lines.length - 1] : undefined;
+    const lastLedgerAt =
+        typeof lastLine?.at === "number" && Number.isFinite(lastLine.at) && lastLine.at > 0
+            ? lastLine.at
+            : undefined;
+    const ledgerModel = normalizeModelCacheIdentity(
+        typeof ledMeta?.lastKnownModel === "string" ? ledMeta.lastKnownModel : undefined,
+    );
+    const bpModel = normalizeModelCacheIdentity(input.bpLedger.lastModel);
+    const statsModel = normalizeModelCacheIdentity(input.sessionStats.lastInputTokensModel);
+    const transientPrev = normalizeModelCacheIdentity(input.sessionTransient?.lastPreparedModel);
+
+    let previousModel: string | undefined;
+    if (transientPrev) {
+        previousModel = transientPrev;
+    } else if (
+        ledgerModel &&
+        (!bpModel || (lastLedgerAt !== undefined && lastLedgerAt > (input.bpLedger.lastPassAtMs ?? 0)))
+    ) {
+        previousModel = ledgerModel;
+    } else {
+        previousModel = bpModel ?? ledgerModel ?? statsModel;
+    }
+
+    let currentLatchedOverhead = 0;
+    if (input.latchedEntries && input.latchedEntries.length > 0) {
+        for (const entry of input.latchedEntries) {
+            if (typeof entry.imageBase64 === "string" && entry.imageBase64.length > 0) {
+                currentLatchedOverhead += GEMINI4_CACHE_BLOCK_TOKENS;
+            }
+            if (typeof entry.text === "string" && entry.text.length > 0) {
+                currentLatchedOverhead += conservativeGeminiTextTokens(entry.text) + HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS;
+            }
+        }
+    }
+
+    const settledAnchor = input.sessionTransient?.settledHotTailAnchor;
+    let hotTailAnchorTokens: number | undefined;
+    let hotTailCachedTokens: number | undefined;
+    let hotTailAnchorTailId: string | undefined;
+    let hotTailTrailingOverheadTokens = currentLatchedOverhead;
+    const sw = detectCrossModelSwitch(previousModel, currentModel);
+    const canUseUsageAnchor =
+        !input.internalRebuild &&
+        !sw.switched &&
+        !input.preTurnRewriteHandled &&
+        !input.postRebuildAnchor &&
+        input.tokenCountSource === "usage" &&
+        input.sessionStats.lastInputTokensSource === "usage" &&
+        (input.sessionStats.compressCreditTokens ?? 0) === 0 &&
+        input.sessionStats.pendingFoldUsage !== true &&
+        input.sessionTransient?.settledBody?.endedWithLoopFrames !== true &&
+        (input.sessionTransient?.unsettledArchiveSavingsByRawId?.size ?? 0) === 0 &&
+        isGemini4Model(currentModel) &&
+        settledAnchor !== undefined &&
+        typeof settledAnchor.tailMessageId === "string" &&
+        settledAnchor.tailMessageId.length > 0 &&
+        (!settledAnchor.model || settledAnchor.model === currentModel);
+
+    if (canUseUsageAnchor) {
+        // Strict latest-line rule: never skip back past a trailing unk:1 line,
+        // and require 1:1 ledgerSeq parity with the promoted settled anchor.
+        const latestMeasured =
+            lastLine !== undefined &&
+            lastLine.unk !== 1 &&
+            typeof lastLine.input === "number" &&
+            Number.isFinite(lastLine.input) &&
+            lastLine.input > 0;
+        if (latestMeasured) {
+            const lineModel = normalizeModelCacheIdentity(typeof lastLine.model === "string" ? lastLine.model : undefined);
+            const seqMatches =
+                settledAnchor.ledgerSeq === undefined ||
+                (typeof lastLine.seq === "number" && lastLine.seq === settledAnchor.ledgerSeq);
+            if (seqMatches && (!lineModel || lineModel === currentModel)) {
+                hotTailAnchorTokens = Math.floor(lastLine.input as number);
+                hotTailCachedTokens =
+                    typeof lastLine.cached === "number" && Number.isFinite(lastLine.cached) && lastLine.cached >= 0
+                        ? Math.floor(lastLine.cached)
+                        : undefined;
+                hotTailAnchorTailId = settledAnchor.tailMessageId;
+                hotTailTrailingOverheadTokens = Math.max(
+                    currentLatchedOverhead,
+                    finiteNonNegative(settledAnchor.trailingOverheadTokens, 0),
+                );
+            }
+        }
+    }
+
+    return {
+        ...(currentModel ? { currentModel } : {}),
+        ...(previousModel ? { previousModel } : {}),
+        ...(lastLedgerAt !== undefined ? { lastLedgerAt } : {}),
+        ...(hotTailAnchorTokens !== undefined ? { hotTailAnchorTokens } : {}),
+        ...(hotTailCachedTokens !== undefined ? { hotTailCachedTokens } : {}),
+        ...(hotTailAnchorTailId ? { hotTailAnchorTailId } : {}),
+        hotTailTrailingOverheadTokens,
+    };
+}
+
+export function formatBatchPruneCommitDetail(res: {
+    snipCommittedCount: number;
+    snipSavingsTokens: number;
+    snipSawtoothStreak?: number;
+    idleColdTriggered: boolean;
+    idleColdSource?: string;
+    idleColdElapsedMs?: number;
+    idleColdThresholdMs?: number;
+    modelSwitchTriggered?: boolean;
+    modelSwitchFrom?: string;
+    modelSwitchTo?: string;
+    hotTailCommittedCount?: number;
+    hotTailSavingsTokens?: number;
+    hotTailBoundary?: { unsealedTailTokens: number };
+}): string {
+    const parts: string[] = [];
+    if (res.snipCommittedCount > 0) {
+        parts.push(
+            `, snip=${res.snipCommittedCount}/~${res.snipSavingsTokens} tok${(res.snipSawtoothStreak ?? 0) >= 2 ? ` streak=${res.snipSawtoothStreak}` : ""}`,
+        );
+    }
+    if (res.idleColdTriggered && res.idleColdThresholdMs !== undefined) {
+        parts.push(
+            `, idle=${Math.round((res.idleColdElapsedMs ?? 0) / 60_000)}m>=${Math.round(res.idleColdThresholdMs / 60_000)}m[${res.idleColdSource ?? "static"}]`,
+        );
+    }
+    if (res.modelSwitchTriggered && res.modelSwitchFrom && res.modelSwitchTo) {
+        parts.push(`, modelSwitch=${res.modelSwitchFrom}->${res.modelSwitchTo}`);
+    }
+    if ((res.hotTailCommittedCount ?? 0) > 0) {
+        const unsealed = res.hotTailBoundary ? ` unsealed=${res.hotTailBoundary.unsealedTailTokens}` : "";
+        parts.push(`, hotTail=${res.hotTailCommittedCount}/~${res.hotTailSavingsTokens ?? 0} tok${unsealed}`);
+    }
+    return parts.join("");
 }

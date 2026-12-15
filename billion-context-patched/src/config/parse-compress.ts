@@ -498,7 +498,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const bpo = bp as Record<string, unknown>;
             const cleaned: Partial<BatchPruneConfig> = {};
-            const boolKeys = new Set(["enabled", "dedupReads", "dedupCommands", "purgeErrorInputs", "shedOldMedia", "idleColdUseCalibratedTtl", "snipEnabled", "snipYieldToCompress"]);
+            const boolKeys = new Set(["enabled", "dedupReads", "dedupCommands", "purgeErrorInputs", "shedOldMedia", "idleColdUseCalibratedTtl", "snipEnabled", "snipYieldToCompress", "modelSwitchFreePrune", "hotTailZeroCostPrune"]);
             const intKeys = new Set([
                 "preserveRecentMessages",
                 "errorMinAgeTurns",
@@ -511,6 +511,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 "idleKeepRecentTools",
                 "snipKeepRecentMessages",
                 "snipMinToolTokens",
+                "hotTailSafetyMarginTokens",
             ]);
             const floatNonNegKeys = new Set(["idleColdMinutes"]);
             const ratioKeys = new Set(["snipTriggerRatio", "snipTargetRatio"]);
@@ -521,6 +522,11 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                     if (typeof v !== "boolean") { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = v;
                 } else if (intKeys.has(key)) {
+                    if (key === "hotTailSafetyMarginTokens") {
+                        if (typeof v !== "number" || !Number.isFinite(v) || v < 128 || v > 1024) { ok = false; continue; }
+                        cleaned.hotTailSafetyMarginTokens = Math.floor(v);
+                        continue;
+                    }
                     const minVal = key === "horizonTurns" || key === "errorInputMinChars" ? 1 : 0;
                     if (typeof v !== "number" || !Number.isFinite(v) || v < minVal) { ok = false; continue; }
                     (cleaned as Record<string, unknown>)[key] = Math.floor(v);

@@ -26,26 +26,9 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import {
-    canonicalJson,
-    CALIBRATION_CLAMP_MAX,
-    CALIBRATION_CLAMP_MIN,
-    CALIBRATION_SAMPLE_MAX,
-    CALIBRATION_SAMPLE_MIN,
-    CALIBRATION_SAMPLE_WINDOW,
-    currentContextObservation,
-    type ContextObservation,
-} from "./cache-ledger-shared.js";
-export {
-    currentContextObservation,
-    canonicalJson,
-    CALIBRATION_SAMPLE_MIN,
-    CALIBRATION_SAMPLE_MAX,
-    CALIBRATION_CLAMP_MIN,
-    CALIBRATION_CLAMP_MAX,
-    CALIBRATION_SAMPLE_WINDOW,
-};
-export type { ContextObservation };
+import { canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary } from "./cache-ledger-shared.js";
+export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
+export type { ContextObservation, FreeWindowPruneSummary };
 
 // Render window for handleAcpCache's detail:"full" text view (#1489): bounds
 // how many ledger lines the text listing shows so a marathon session cannot
@@ -1980,13 +1963,6 @@ function detectEmergencyTruncateCommits(session: Session, led: CacheLedger): voi
     else delete led.emergencyTruncateThisSample;
 }
 
-export function isGemini4Model(model: string | undefined): boolean {
-    if (!model) return false;
-    const slash = model.lastIndexOf("/");
-    const base = (slash >= 0 ? model.slice(slash + 1) : model).trim();
-    return /^gemini-4(?:[-_]|$)/i.test(base) || /^gemini-pro-orchestrator-neon(?:[-_]|$)/i.test(base);
-}
-
 const GEMINI4_TAIL_GRANULARITY_MAX_TOKENS = 2050;
 const INVALIDATION_WARN_MIN_REMAINING_TOKENS = 1000;
 
@@ -2269,14 +2245,15 @@ export function recordCacheSample(
         inv !== undefined && !isWarm && seq - inv.seq <= SWITCH_COLD_ROUNDS;
     const deltaInput = prevLine ? s.input - prevLine.input : 0;
     const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
+    const hotTailShrink =
+        (led.batchPruneThisSample ?? 0) > 0 && isWarm && deltaInput <= 0 && deltaInput > -GEMINI4_CACHE_BLOCK_TOKENS;
     const smallDeltaTailReprocess =
         known &&
         !noBaseline &&
         prevLine !== undefined &&
         isGemini4Model(model) &&
         gapSincePrevMs < 300_000 &&
-        deltaInput > 0 &&
-        deltaInput < 2050 &&
+        ((deltaInput > 0 && deltaInput < 2050) || hotTailShrink) &&
         dec.missed > 0 &&
         dec.ttlRepay > 0 &&
         dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
@@ -2974,6 +2951,15 @@ export function settleUsageReport(
     if (seamBody !== undefined && seamIn !== undefined && !backwards) settled.settledInBody = seamIn;
     else delete settled.settledInBody;
     delete pending.inBody;
+    const pendingAnchor = settled.pendingHotTailAnchor;
+    const latestLine = led.lines[led.lines.length - 1];
+    const anchorMeasured = latestLine !== undefined && latestLine.unk !== 1 && latestLine.input > 0 && !backwards;
+    if (pendingAnchor !== undefined && anchorMeasured && seamBody?.endedWithLoopFrames !== true) {
+        settled.settledHotTailAnchor = { ...pendingAnchor, ledgerSeq: latestLine.seq };
+    } else {
+        delete settled.settledHotTailAnchor;
+    }
+    delete settled.pendingHotTailAnchor;
 }
 
 /** [#1279] Price profile stamped by the last request (server.ts runPrepare).
@@ -3118,6 +3104,7 @@ interface BiliCacheReport extends CacheReport {
     initialBills: { samples: number; inputTokens: number };
     invalidation: InvalidationTokenBreakdown;
     seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; batchPrune: { count: number; missed: number }; emergencyTruncate: { count: number; missed: number }; ephemeralLoop: { count: number; missed: number } };
+    freeWindowPrune?: FreeWindowPruneSummary;
 }
 
 export function buildSessionCacheReport(session: Session): BiliCacheReport {
@@ -3397,6 +3384,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
             episodes,
         };
     }
+    const freeWindowPrune = readFreeWindowPruneSummary(session);
     return {
         generatedAt: Date.now(),
         profile: effective,
@@ -3444,6 +3432,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         stability,
         recovery,
         seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, batchPrune: { count: a.batchPruneSeams ?? 0, missed: a.batchPruneMissed ?? 0 }, emergencyTruncate: { count: a.emergencyTruncateSeams ?? 0, missed: a.emergencyTruncateMissed ?? 0 }, ephemeralLoop: { count: a.ephemeralLoopSeams ?? 0, missed: a.ephemeralLoopMissed ?? 0 } },
+        ...(freeWindowPrune ? { freeWindowPrune } : {}),
     };
 }
 
@@ -3686,6 +3675,8 @@ function formatInvalidation(r: BiliCacheReport): string {
     if (b.batchPrune > 0 || r.seam.batchPrune.count > 0) {
         out.push(`    batch prune:     ${fmtTok(b.batchPrune)} (${r.seam.batchPrune.count}) — sanctioned local pruning (emergency-snip / idle-cold-cache / cadoc-profitable)`);
     }
+    const fwLine = formatFreeWindowPruneLine(r.freeWindowPrune, fmtTok);
+    if (fwLine) out.push(fwLine);
     if (b.ephemeralLoop > 0 || r.seam.ephemeralLoop.count > 0) {
         out.push(`    ephemeral loop:  ${fmtTok(b.ephemeralLoop)} (${r.seam.ephemeralLoop.count}) — non-fold proxy tool loop rollback`);
     }
