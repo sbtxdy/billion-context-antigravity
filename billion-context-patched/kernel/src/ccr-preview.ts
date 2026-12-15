@@ -14,6 +14,7 @@ import {
   DIAGNOSTIC_ERROR_LOG_LINE_RE,
   DIFF_GIT_HEADER_RE,
   DIFF_NOISE_FILE_RE,
+  extractSourceLines,
   FILE_READ_TOOL_RE,
   HIGH_SIGNAL_LOG_LINE_RE,
   LARGE_JSON_EDGE_ERROR_FIELD_RE,
@@ -28,6 +29,7 @@ import {
   READ_ONLY_SEARCH_TOOL_RE,
   unquoteDiffPath,
 } from "./ccr-preview-patterns.js";
+import { buildSymbolOutline, DEFAULT_OUTLINE_MAX_CHARS } from "./ccr-symbol-outline.js";
 
 export type CcrPreviewTier = "json" | "diff" | "code" | "log" | "prose";
 
@@ -41,6 +43,8 @@ export interface StructuredPreviewOptions {
   kind?: string;
   maxChars?: number;
   maxLines?: number;
+  includeOutline?: boolean;
+  outlineMaxChars?: number;
 }
 
 export interface StructuredPreviewResult {
@@ -959,19 +963,19 @@ function buildCodePreview(
   maxLines: number,
   maxChars: number,
 ): { preview: string; truncated: boolean } {
+  const { lines: srcLines } = extractSourceLines(lines);
   const symbols: string[] = [];
-  for (let i = 0; i < lines.length && symbols.length < 8; i++) {
-    const raw = lines[i] ?? "";
-    const stripped = raw.replace(LINE_NUMBER_PREFIX_RE, "");
-    if (CODE_SYMBOL_LINE_RE.test(stripped)) {
-      symbols.push(`L${i + 1}: ${stripped.trim()}`);
+  for (let i = 0; i < srcLines.length && symbols.length < 8; i++) {
+    const src = srcLines[i]!;
+    if (CODE_SYMBOL_LINE_RE.test(src.text)) {
+      symbols.push(`L${src.lineNo}: ${src.text.trim()}`);
     }
   }
 
   const out: string[] = [];
   const firstSym = symbols[0];
   if (firstSym !== undefined) {
-    const firstNonEmpty = lines.find((l) => l.trim().length > 0);
+    const firstNonEmpty = srcLines.find((l) => l.text.trim().length > 0)?.text;
     if (firstNonEmpty && !firstSym.includes(firstNonEmpty.trim().slice(0, 24))) {
       out.push(`head: ${firstNonEmpty.trim()}`);
     }
@@ -1260,8 +1264,18 @@ export function buildStructuredPreview(
 
   if (looksLikeCode(lines, options.toolName, options.kind)) {
     const codeRes = buildCodePreview(lines, totalLines, maxLines, maxChars);
+    const outlineRes =
+      options.includeOutline !== false && totalLines > maxLines && text.length > maxChars
+        ? buildSymbolOutline(text, {
+            toolName: options.toolName,
+            kind: options.kind,
+            maxChars:
+              options.outlineMaxChars ??
+              Math.min(DEFAULT_OUTLINE_MAX_CHARS, Math.max(180, Math.floor((text.length - maxChars) * 0.22))),
+          })
+        : null;
     return {
-      preview: codeRes.preview,
+      preview: outlineRes ? `${codeRes.preview}\n${outlineRes.outline}` : codeRes.preview,
       tier: "code",
       totalLines,
       truncated: codeRes.truncated || scanTruncated || totalLines > maxLines,

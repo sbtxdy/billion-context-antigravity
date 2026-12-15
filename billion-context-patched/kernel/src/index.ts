@@ -252,6 +252,27 @@ export type {
   SliceStoredTextResult,
 } from "./ccr-preview.js";
 export {
+  buildSymbolOutline,
+  detectOutlineLanguage,
+  extractSourceLines,
+  extractSymbolEntries,
+  MAX_OUTLINE_SCAN_CHARS,
+  MAX_OUTLINE_SCAN_LINES,
+  DEFAULT_OUTLINE_MAX_CHARS,
+  DEFAULT_OUTLINE_MAX_TOKENS,
+  DEFAULT_OUTLINE_MIN_LINES,
+  DEFAULT_OUTLINE_MIN_CHARS,
+} from "./ccr-symbol-outline.js";
+export type {
+  ExtractedSourceLines,
+  OutlineLanguage,
+  SourceLine,
+  SymbolEntry,
+  SymbolKind,
+  SymbolOutlineOptions,
+  SymbolOutlineResult,
+} from "./ccr-symbol-outline.js";
+export {
   ABSORB_PROMPT_MARKER,
   ABSORBED_SUMMARY_PREFIX,
   DEFAULT_ABSORB_CONFIG,
