@@ -11,6 +11,13 @@ import {
     maxShrinkPerCompress as knobMaxShrinkPerCompress,
 } from "./knobs.js";
 import { log } from "./logger.js";
+import { encodeGzipRequestBody } from "./content-encoding.js";
+import {
+    _resetUpstreamGzipCacheForTest,
+    applyGzipRequestHeaders,
+    maybeFallbackFromGzipRejection,
+    selectUpstreamGzipPlan,
+} from "./upstream-gzip.js";
 
 /** HTTP robustness helpers for the proxy.
 
@@ -152,6 +159,7 @@ function closeDirectDispatchers(): void {
 export function _resetFetchUtilForTest(): void {
     closeDirectDispatchers();
     _resetUpstreamCaForTest();
+    _resetUpstreamGzipCacheForTest();
 }
 
 // Test seam (#8065): the cached direct Agent (created on demand), so a test can
@@ -311,6 +319,23 @@ export async function fetchWithTimeout(
         if (onExternalAbort && externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
     };
     try {
+        const restrictedHeaders = restrictAcceptEncoding(opts.headers);
+        const headerRecord =
+            restrictedHeaders !== undefined && !Array.isArray(restrictedHeaders) && !(restrictedHeaders instanceof Headers)
+                ? (restrictedHeaders as Record<string, string>)
+                : {};
+        const gzipPlan = selectUpstreamGzipPlan(url, {
+            method: opts.method,
+            headers: headerRecord,
+            body: opts.body,
+        });
+        let compressedBody: Uint8Array<ArrayBuffer> | null = null;
+        if (gzipPlan !== null) {
+            const gz = await encodeGzipRequestBody(gzipPlan.rawBody, { signal: controller.signal });
+            if (gz.byteLength < gzipPlan.rawBytes) {
+                compressedBody = new Uint8Array(gz);
+            }
+        }
         const finalOpts: Omit<RequestInit, "dispatcher"> & { dispatcher?: object } = {
             ...opts,
             signal: controller.signal,
@@ -328,7 +353,7 @@ export async function fetchWithTimeout(
             redirect: opts.redirect ?? "manual",
             // bili parses every body it fetches here — never advertise a content-coding
             // undici cannot decode (#2993).
-            headers: restrictAcceptEncoding(opts.headers),
+            headers: restrictedHeaders,
         };
         // `fetch` is undici's global; it accepts `dispatcher` at runtime. @types/node
         // types RequestInit.dispatcher as its internal `Dispatcher` interface,
@@ -336,9 +361,35 @@ export async function fetchWithTimeout(
         // Dispatcher — but at runtime they're the same thing. Assert to the
         // concrete RequestInit type (no `as any`) to satisfy the call site.
         const transport = forceDirect ? undefined : currentFetchTransport();
-        const raw = transport
-            ? await transport(url, finalOpts)
-            : await fetch(url, finalOpts as RequestInit) as Response;
+        const dispatchOnce = (reqOpts: FetchOptions): Promise<Response> =>
+            transport
+                ? transport(url, reqOpts)
+                : (fetch(url, reqOpts as RequestInit) as Promise<Response>);
+        let raw = await dispatchOnce(
+            compressedBody !== null
+                ? {
+                      ...finalOpts,
+                      headers: applyGzipRequestHeaders(headerRecord),
+                      body: compressedBody,
+                  }
+                : finalOpts,
+        );
+        if (compressedBody !== null && gzipPlan !== null && (raw.status === 400 || raw.status === 415 || raw.status === 501)) {
+            raw = await maybeFallbackFromGzipRejection({
+                url,
+                origin: gzipPlan.origin,
+                response: raw,
+                signal: controller.signal,
+                resetPhase1Timer: () => {
+                    if (cleared) return;
+                    clearTimeout(timer);
+                    liveUpstreamTimers.delete(timer);
+                    phase = "first-byte";
+                    timer = armTimer(firstByteBudget);
+                },
+                retryUncompressed: () => dispatchOnce(finalOpts),
+            });
+        }
         // #5904: phase 1 ends HERE — undici resolves the fetch around the
         // FIRST BODY DATA (a headers-only-then-silent upstream stays pending,
         // as observed live: headers written at t=0, fetch resolved at the first

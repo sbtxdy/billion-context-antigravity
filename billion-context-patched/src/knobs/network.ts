@@ -333,3 +333,54 @@ export function limitsMaxMessages(): number {
     const v = tInt("BILI_MAX_MESSAGES", loadConfigFile().network?.maxMessages);
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
 }
+
+// --- Wave 4.7 cross-border upstream request body gzip compression ---
+
+type UpstreamGzipMode = "auto" | "on" | "off";
+
+/** Minimum uncompressed JSON request size (16 KiB) before gzip is applied. */
+export const UPSTREAM_GZIP_MIN_BYTES = 16 * 1024;
+/** Negative-cache TTL (30 min) after an origin rejects Content-Encoding: gzip. */
+export const UPSTREAM_GZIP_NEGATIVE_TTL_MS = 30 * 60 * 1000;
+
+function fileNetworkExtra(): Record<string, unknown> {
+    return fileNetwork() as Record<string, unknown>;
+}
+
+/** BILI_UPSTREAM_GZIP > network.upstreamGzip > "auto".
+ *  - "auto" (default): compress large JSON request bodies sent to remote/public
+ *    upstreams (skips loopback & private LAN hosts so local mocks/relays keep
+ *    zero overhead) with transparent 400/415/501 fallback + negative cache.
+ *  - "on" / "1" / "true": force gzip eligibility on all HTTP(S) origins
+ *    (including loopback tunnels), still subject to threshold & negative cache.
+ *  - "off" / "0" / "false": disable outbound request-body gzip completely. */
+export function upstreamGzipMode(): UpstreamGzipMode {
+    const envRaw = process.env.BILI_UPSTREAM_GZIP;
+    if (envRaw !== undefined && envRaw.trim() !== "") {
+        const norm = envRaw.trim().toLowerCase();
+        if (norm === "0" || norm === "false" || norm === "off") return "off";
+        if (norm === "1" || norm === "true" || norm === "on" || norm === "force" || norm === "always") return "on";
+        return "auto";
+    }
+    const fileVal = fileNetworkExtra().upstreamGzip;
+    if (fileVal === false) return "off";
+    if (fileVal === true) return "on";
+    if (typeof fileVal === "string") {
+        const norm = fileVal.trim().toLowerCase();
+        if (norm === "0" || norm === "false" || norm === "off") return "off";
+        if (norm === "1" || norm === "true" || norm === "on" || norm === "force" || norm === "always") return "on";
+    }
+    return "auto";
+}
+
+/** BILI_UPSTREAM_GZIP_MIN_BYTES > network.upstreamGzipMinBytes > 16384 (16 KiB). */
+export function upstreamGzipMinBytes(): number {
+    const v = tIntLoose("BILI_UPSTREAM_GZIP_MIN_BYTES", fileNetworkExtra().upstreamGzipMinBytes);
+    return Number.isInteger(v) && v > 0 ? v : UPSTREAM_GZIP_MIN_BYTES;
+}
+
+/** BILI_UPSTREAM_GZIP_NEGATIVE_TTL_MS > network.upstreamGzipNegativeTtlMs > 1800000 (30m). */
+export function upstreamGzipNegativeTtlMs(): number {
+    const v = tNumLoose("BILI_UPSTREAM_GZIP_NEGATIVE_TTL_MS", fileNetworkExtra().upstreamGzipNegativeTtlMs);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : UPSTREAM_GZIP_NEGATIVE_TTL_MS;
+}

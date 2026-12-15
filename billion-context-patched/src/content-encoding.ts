@@ -195,3 +195,38 @@ export async function decodeRequestBody(
     }
     return { body, decoded: true };
 }
+
+const DEFAULT_OUTBOUND_GZIP_LEVEL = 4;
+
+/** Compress an outbound request body asynchronously on libuv's worker pool via
+ *  Node's built-in `node:zlib` so large JSON payloads never stall the event
+ *  loop. Honors `AbortSignal` both before and during compression. */
+export function encodeGzipRequestBody(
+    input: Buffer | Uint8Array | string,
+    options?: { level?: number; signal?: AbortSignal },
+): Promise<Buffer> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+        return Promise.reject(signal.reason ?? new DOMException("request encoding aborted", "AbortError"));
+    }
+    const level =
+        typeof options?.level === "number" && Number.isInteger(options.level) && options.level >= 1 && options.level <= 9
+            ? options.level
+            : DEFAULT_OUTBOUND_GZIP_LEVEL;
+    return new Promise<Buffer>((resolve, reject) => {
+        let settled = false;
+        const onAbort = (): void => {
+            if (settled) return;
+            settled = true;
+            reject(signal?.reason ?? new DOMException("request encoding aborted", "AbortError"));
+        };
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        zlib.gzip(input, { level }, (err, compressed) => {
+            if (signal) signal.removeEventListener("abort", onAbort);
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve(compressed);
+        });
+    });
+}

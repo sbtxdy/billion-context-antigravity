@@ -44,8 +44,10 @@ import { type Logger } from "./logger.js";
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
 /** Keep-smaller rule: adopt the re-encoding only when it saves ≥20%. */
 const KEEP_RATIO = 0.8;
-/** Explicit JPEG quality — pinned so the output is deterministic. */
+/** Explicit JPEG quality for already-JPEG inputs — pinned so output is deterministic. */
 const JPEG_QUALITY = 80;
+/** Perceptual photo transcode JPEG quality (PNG/BMP -> JPEG dual-path, Wave 4.7). */
+const PHOTO_JPEG_QUALITY = 88;
 /** Process-lifetime encode cache cap (unique images per process). */
 const ENCODE_CACHE_MAX = 512;
 /** Retained base64 payloads, excluding temporary buffers used by the codec. */
@@ -160,7 +162,7 @@ async function doRescale(mime: RescaledMime, b64: string, origBytes: number, max
             return null;
         }
     }
-    const res = await rescaleImageInWorker({ mime, b64, origBytes, maxDim, keepRatio: KEEP_RATIO, jpegQuality: JPEG_QUALITY, triggerBytes: RESCALE_TRIGGER_BYTES });
+    const res = await rescaleImageInWorker({ mime, b64, origBytes, maxDim, keepRatio: KEEP_RATIO, jpegQuality: JPEG_QUALITY, photoJpegQuality: PHOTO_JPEG_QUALITY, triggerBytes: RESCALE_TRIGGER_BYTES });
     return res ? { ...res, fresh: true } : null;
 }
 
@@ -308,7 +310,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
         if (!r) return undefined;
         const ref = refFor(ctx.session, m.id);
         logCompression(ctx, ref, r);
-        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : {}), data: r.base64 } } };
+        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : r.mime !== "image/png" ? { media_type: r.mime } : {}), data: r.base64 } } };
         // The codec drops m.text ("[image]") when rawAnthropicBlock is set, so
         // the annotation rides a SEPARATE adjacent core message: same role →
         // coreToAnthropic merges both into one wire message [image, text].
@@ -333,7 +335,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
                         if (r) {
                             any = true;
                             logCompression(ctx, imgRef, r);
-                            changed.push({ ...p, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : {}), data: r.base64 } });
+                            changed.push({ ...p, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : r.mime !== "image/png" ? { media_type: r.mime } : {}), data: r.base64 } });
                             changed.push({ type: "text", text: noteFor(ctx, imgRef, r) });
                             continue;
                         }
@@ -462,7 +464,7 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
                     if (r) {
                         any = true;
                         logCompression(ctx, imgRef, r);
-                        const mimePatch = r.mime !== normalizeMime(topMime) ? ("mimeType" in topInline.inline ? { mimeType: r.mime } : "mime_type" in topInline.inline ? { mime_type: r.mime } : {}) : {};
+                        const mimePatch = r.mime !== normalizeMime(topMime) ? ("mimeType" in topInline.inline ? { mimeType: r.mime } : "mime_type" in topInline.inline ? { mime_type: r.mime } : topInline.key === "inline_data" ? { mime_type: r.mime } : { mimeType: r.mime }) : {};
                         changed.push({ ...p, [topInline.key]: { ...topInline.inline, ...mimePatch, data: r.base64 } });
                         notes.push(noteFor(ctx, imgRef, r));
                         continue;
@@ -500,7 +502,7 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
                                     frAny = true;
                                     rescaledFunctionResponse = true;
                                     logCompression(ctx, imgRef, r);
-                                    const mimePatch = r.mime !== normalizeMime(subMime) ? ("mimeType" in subInline.inline ? { mimeType: r.mime } : "mime_type" in subInline.inline ? { mime_type: r.mime } : {}) : {};
+                                    const mimePatch = r.mime !== normalizeMime(subMime) ? ("mimeType" in subInline.inline ? { mimeType: r.mime } : "mime_type" in subInline.inline ? { mime_type: r.mime } : subInline.key === "inline_data" ? { mime_type: r.mime } : { mimeType: r.mime }) : {};
                                     changedFrParts.push({ ...sp, [subInline.key]: { ...subInline.inline, ...mimePatch, data: r.base64 } });
                                     notes.push(noteFor(ctx, imgRef, r));
                                     continue;
@@ -653,7 +655,7 @@ async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
     logCompression(ctx, ref, r);
     const note = noteFor(ctx, ref, r);
     const text = (m.text ?? "") + ((m.text ?? "").length > 0 ? "\n\n" : "") + note;
-    return [{ ...m, imageBase64: r.base64, ...(m.imageMediaType ? { imageMediaType: outputMimeFor(m.imageMediaType, r.mime) } : {}), text }];
+    return [{ ...m, imageBase64: r.base64, ...(m.imageMediaType ? { imageMediaType: outputMimeFor(m.imageMediaType, r.mime) } : r.mime !== "image/png" ? { imageMediaType: r.mime } : {}), text }];
 }
 
 /** The shared egress pass: walks the generic message structure once and

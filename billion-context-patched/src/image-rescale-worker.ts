@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
+import { classifyImagePixels, isValidJpegBuffer, type PerceptualImageKind } from "./image-perceptual.js";
 import { log } from "./logger.js";
 
 export type RescaleWorkerMime = "image/png" | "image/jpeg" | "image/bmp";
@@ -11,6 +12,7 @@ interface WorkerRescaleRequest {
     maxDim: number;
     keepRatio: number;
     jpegQuality: number;
+    photoJpegQuality?: number;
     triggerBytes: number;
 }
 
@@ -23,6 +25,7 @@ interface WorkerRescaleResult {
     origBytes: number;
     newBytes: number;
     mime: string;
+    classification?: PerceptualImageKind;
 }
 
 const JIMP_SPEC = "jimp";
@@ -33,9 +36,13 @@ const RESCALE_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const jimpMod = require(workerData.jimpPath);
 const Jimp = jimpMod.Jimp || jimpMod.default || jimpMod;
+const classifyImagePixels = (${classifyImagePixels.toString()});
+const isValidJpegBuffer = (${isValidJpegBuffer.toString()});
 
 parentPort.on("message", async (msg) => {
-    const { id, mime, b64, origBytes, maxDim, keepRatio, jpegQuality, triggerBytes } = msg;
+    const { id, mime, b64, origBytes, maxDim, keepRatio, jpegQuality, photoJpegQuality, triggerBytes } = msg;
+    const photoQuality = typeof photoJpegQuality === "number" && photoJpegQuality > 0 ? photoJpegQuality : 88;
+    const maxKeptBytes = Math.min(origBytes, origBytes * keepRatio);
     try {
         const img = await Jimp.read(Buffer.from(b64, "base64"));
         const ow = img.width;
@@ -45,26 +52,121 @@ parentPort.on("message", async (msg) => {
             parentPort.postMessage({ id, result: null });
             return;
         }
-        // Already within maxDim: skip pointless PNG re-encoding unless payload is
-        // uncompressed raw-like (>= 3.5 bytes/pixel, e.g. deflateLevel=0 RGBA).
-        if (scale >= 1 && mime === "image/png" && origBytes < ow * oh * 3.5) {
-            parentPort.postMessage({ id, result: null });
-            return;
-        }
         const tw = Math.max(1, Math.round(ow * scale));
         const th = Math.max(1, Math.round(oh * scale));
-        // Keep low-benefit BMPs untouched when dimensions barely shrink;
-        // downscaled BMPs unify onto image/png output.
-        if (mime === "image/bmp" && tw * th >= ow * oh * keepRatio) {
+
+        if (mime === "image/jpeg") {
+            if (tw !== ow || th !== oh) await img.resize({ w: tw, h: th });
+            const out = await img.getBuffer("image/jpeg", { quality: jpegQuality });
+            if (!isValidJpegBuffer(out) || out.length >= maxKeptBytes) {
+                parentPort.postMessage({ id, result: null });
+                return;
+            }
+            parentPort.postMessage({
+                id,
+                result: {
+                    base64: out.toString("base64"),
+                    width: tw,
+                    height: th,
+                    origWidth: ow,
+                    origHeight: oh,
+                    origBytes,
+                    newBytes: out.length,
+                    mime: "image/jpeg",
+                },
+            });
+            return;
+        }
+
+        // Classify on the ORIGINAL decoded RGBA pixels BEFORE resizing so
+        // bilinear downscaling never blurs sharp 1px code/UI edges into fake
+        // photographic gradients.
+        const cls = classifyImagePixels(img.bitmap.data, ow, oh);
+        const isRawLikePng = mime === "image/png" && origBytes >= ow * oh * 3.5;
+
+        // Already within maxDim: skip pointless PNG->PNG re-encoding for
+        // compressed UI/code/transparent screenshots; photographic PNGs still
+        // proceed to JPEG q=88 evaluation.
+        if (scale >= 1 && mime === "image/png" && cls.kind !== "photo" && !isRawLikePng) {
             parentPort.postMessage({ id, result: null });
             return;
         }
+        // Keep low-benefit UI BMPs untouched when dimensions barely shrink;
+        // downscaled UI BMPs unify onto lossless image/png output.
+        if (mime === "image/bmp" && cls.kind !== "photo" && tw * th >= ow * oh * keepRatio) {
+            parentPort.postMessage({ id, result: null });
+            return;
+        }
+
         if (tw !== ow || th !== oh) await img.resize({ w: tw, h: th });
-        const outMime = mime === "image/bmp" ? "image/png" : mime;
-        const out = outMime === "image/jpeg"
-            ? await img.getBuffer("image/jpeg", { quality: jpegQuality })
-            : await img.getBuffer(outMime);
-        if (out.length >= origBytes * keepRatio) {
+
+        if (cls.kind === "photo") {
+            const jpgOut = await img.getBuffer("image/jpeg", { quality: photoQuality });
+            const jpgValid = isValidJpegBuffer(jpgOut);
+            if (scale >= 1 && mime === "image/png" && !isRawLikePng) {
+                // Same-dimension compressed PNG: original bytes ARE the PNG baseline.
+                if (!jpgValid || jpgOut.length >= maxKeptBytes) {
+                    parentPort.postMessage({ id, result: null });
+                    return;
+                }
+                parentPort.postMessage({
+                    id,
+                    result: {
+                        base64: jpgOut.toString("base64"),
+                        width: tw,
+                        height: th,
+                        origWidth: ow,
+                        origHeight: oh,
+                        origBytes,
+                        newBytes: jpgOut.length,
+                        mime: "image/jpeg",
+                        classification: "photo",
+                    },
+                });
+                return;
+            }
+            const pngOut = await img.getBuffer("image/png");
+            if (jpgValid && jpgOut.length < pngOut.length && jpgOut.length < maxKeptBytes) {
+                parentPort.postMessage({
+                    id,
+                    result: {
+                        base64: jpgOut.toString("base64"),
+                        width: tw,
+                        height: th,
+                        origWidth: ow,
+                        origHeight: oh,
+                        origBytes,
+                        newBytes: jpgOut.length,
+                        mime: "image/jpeg",
+                        classification: "photo",
+                    },
+                });
+                return;
+            }
+            if (pngOut.length < maxKeptBytes) {
+                parentPort.postMessage({
+                    id,
+                    result: {
+                        base64: pngOut.toString("base64"),
+                        width: tw,
+                        height: th,
+                        origWidth: ow,
+                        origHeight: oh,
+                        origBytes,
+                        newBytes: pngOut.length,
+                        mime: "image/png",
+                        classification: "photo",
+                    },
+                });
+                return;
+            }
+            parentPort.postMessage({ id, result: null });
+            return;
+        }
+
+        // Sharp code / terminal / UI / transparent path: preserve lossless PNG.
+        const out = await img.getBuffer("image/png");
+        if (out.length >= maxKeptBytes) {
             parentPort.postMessage({ id, result: null });
             return;
         }
@@ -78,7 +180,8 @@ parentPort.on("message", async (msg) => {
                 origHeight: oh,
                 origBytes,
                 newBytes: out.length,
-                mime: outMime,
+                mime: "image/png",
+                classification: "ui",
             },
         });
     } catch {
