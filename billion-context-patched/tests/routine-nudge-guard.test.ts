@@ -101,24 +101,24 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
     assert.equal(merged.modelContextLimit, 512_000);
     assert.equal(merged.maxContextLimit, "78%");
-    assert.equal(merged.emergencyThresholdPercent, "90%");
-    assert.equal(merged.nudgeMinUsage, "62%");
+    assert.equal(merged.emergencyThresholdPercent, "92%");
+    assert.equal(merged.nudgeMinUsage, "54%");
     assert.equal(merged.nudgeIgnoredBackoff, 2);
-    assert.equal(merged.nudgeGrowthTokens, 180_000);
-    assert.equal(merged.tierNudgeTokens?.t1, 240_000);
-    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
-    assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
+    assert.equal(merged.nudgeGrowthTokens, 110_000);
+    assert.equal(merged.tierNudgeTokens?.t1, 140_000);
+    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.89);
+    assert.equal(merged.batchPrune?.snipTargetRatio, 0.78);
 
     const limit = 512_000;
     const kernelCfg = applyCompressSettings(defaultConfig(limit), limit, merged);
     assert.deepEqual(validateConfig(kernelCfg), []);
     assert.equal(kernelCfg.modelContextLimit, 512_000);
-    assert.equal(kernelCfg.nudge.minRoutineUsagePct, 0.62);
+    assert.equal(kernelCfg.nudge.minRoutineUsagePct, 0.54);
     assert.equal(kernelCfg.nudge.ignoredGrowthBackoffMultiplier, 2);
-    assert.equal(kernelCfg.nudge.growthFloor, 180_000);
-    assert.equal(kernelCfg.nudge.tierGrowthTokens?.t1, 240_000);
+    assert.equal(kernelCfg.nudge.growthFloor, 110_000);
+    assert.equal(kernelCfg.nudge.tierGrowthTokens?.t1, 140_000);
     assert.equal(kernelCfg.nudge.maxContextLimitPct, 0.78);
-    assert.equal(kernelCfg.nudge.emergencyThresholdPct, 0.90);
+    assert.equal(kernelCfg.nudge.emergencyThresholdPct, 0.92);
 
     // Claude 840k model-level override merges cleanly while inheriting provider guardrails
     const claudeModelParsed = parseCompressSettings(providerEntry?.models?.["claude-opus-5-5-high"]?.compress);
@@ -129,54 +129,54 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     assert.equal(claudeCfg.modelContextLimit, 840_000);
     assert.equal(claudeCfg.nudge.minRoutineUsagePct, 0.56);
     assert.equal(claudeCfg.nudge.ignoredGrowthBackoffMultiplier, 2);
-    assert.equal(claudeCfg.nudge.growthFloor, 200_000);
-    assert.equal(claudeCfg.nudge.tierGrowthTokens?.t1, 280_000);
+    assert.equal(claudeCfg.nudge.growthFloor, 130_000);
+    assert.equal(claudeCfg.nudge.tierGrowthTokens?.t1, 180_000);
     assert.equal(claudeCfg.nudge.maxContextLimitPct, 0.72);
-    assert.equal(claudeCfg.nudge.emergencyThresholdPct, 0.88);
-    assert.equal(claudeCfg.batchPrune?.idleColdMinutes, 0);
-    assert.equal(claudeCfg.batchPrune?.snipTriggerRatio, 0.84);
-    assert.equal(claudeCfg.batchPrune?.snipTargetRatio, 0.70);
+    assert.equal(claudeCfg.nudge.emergencyThresholdPct, 0.90);
+    assert.equal(claudeCfg.batchPrune?.idleColdMinutes, 10);
+    assert.equal(claudeCfg.batchPrune?.snipTriggerRatio, 0.86);
+    assert.equal(claudeCfg.batchPrune?.snipTargetRatio, 0.76);
 
-    // End-to-end Google 512k preset trajectory: 55% held -> 63% fires once -> 68% backed off (floor 162K) -> 79% OVER-LIMIT fires
+    // End-to-end Google 512k preset trajectory: 50% held -> 56% fires once -> 61% backed off (floor 99K) -> 79% OVER-LIMIT fires
     const core = createCore();
-    const messages = makeHistory(24, 54_000); // ~270K+ pending (>240K t1 bar)
+    const messages = makeHistory(24, 54_000); // ~270K+ pending (>140K t1 bar)
     const initState = createInitialState();
     initState.nudge.lastPerMessageNudgeTokens = 30_000;
 
-    const at55 = core.processTurn({
+    const at50 = core.processTurn({
         messages,
         state: initState,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.55),
+        tokenCount: Math.round(limit * 0.50),
         tokenCountSource: "usage",
     });
-    assert.equal(at55.nudge?.shouldInject, false, "55% must be held below 62% routine floor");
+    assert.equal(at50.nudge?.shouldInject, false, "50% must be held below 54% routine floor");
 
-    const at63 = core.processTurn({
+    const at56 = core.processTurn({
         messages,
-        state: at55.state,
+        state: at50.state,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.63),
+        tokenCount: Math.round(limit * 0.56),
         tokenCountSource: "usage",
     });
-    assert.equal(at63.nudge?.shouldInject, true, "63% with >=240K pending must inject gentle T1 once");
-    assert.equal(at63.nudge?.tier, 1);
+    assert.equal(at56.nudge?.shouldInject, true, "56% with >=140K pending must inject gentle T1 once");
+    assert.equal(at56.nudge?.tier, 1);
 
-    // Model ignores gentle T1 at 63% (330.3K): 68% (356.5K, +26.2K < backoff floor 162K) stays silent
-    const at68 = core.processTurn({
+    // Model ignores gentle T1 at 56% (286.7K): 61% (312.3K, +25.6K < backoff floor 99K) stays silent
+    const at61 = core.processTurn({
         messages,
-        state: at63.state,
+        state: at56.state,
         config: kernelCfg,
-        tokenCount: Math.round(limit * 0.68),
+        tokenCount: Math.round(limit * 0.61),
         tokenCountSource: "usage",
     });
-    assert.equal(at68.nudge?.shouldInject, false, "68% after ignored 63% nudge must not re-fire before 78%");
-    assert.equal(at68.nudge?.breakdown.growthFloor, 162_000);
+    assert.equal(at61.nudge?.shouldInject, false, "61% after ignored 56% nudge must not re-fire before 78%");
+    assert.equal(at61.nudge?.breakdown.growthFloor, 99_000);
 
     // Crossing 78% immediately fires OVER-LIMIT
     const at79 = core.processTurn({
         messages,
-        state: at68.state,
+        state: at61.state,
         config: kernelCfg,
         tokenCount: Math.round(limit * 0.79),
         tokenCountSource: "usage",
@@ -465,8 +465,8 @@ test("AC-22: prepareGoogle replays 1f3cf632 read_file burst on 512k window with 
             s2.state.nudge.lastPerMessageNudgeTokens = 30_000;
             const hist = [
                 { role: "user", parts: [{ text: "start" }] },
-                ...makeReadTurn(1, 240_000),
-                ...makeReadTurn(2, 240_000),
+                ...makeReadTurn(1, 160_000),
+                ...makeReadTurn(2, 160_000),
                 ...makeReadTurn(3, 160_000),
                 { role: "model", parts: [{ text: "tail model" }] },
                 { role: "user", parts: [{ text: "tail user" }] },

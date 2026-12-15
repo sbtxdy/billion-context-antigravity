@@ -280,7 +280,7 @@ export function gc(
     const zero = host.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
     if (zero.n > 0) {
         loggerLog("info", `[#4796] gc: collecting ${zero.n} zero-ref content rows in batches of ${GC_ZERO_REF_BATCH_SIZE}`);
-        contentRowsDeleted += collectZeroRefContent(host, GC_ZERO_REF_BATCH_SIZE, opts.vacuum === "full");
+        contentRowsDeleted += collectZeroRefContent(host, GC_ZERO_REF_BATCH_SIZE);
     }
     if (opts.vacuum === "full") {
         const sizeBefore = dbFileSize(host.state.dbPath);
@@ -422,7 +422,7 @@ function reclaimRetiredLargeTextMessages(host: StoreHost, now: number): number {
     return contentDeleted;
 }
 
-export function collectZeroRefContent(host: StoreHost, batchSize: number, allowTruncate = false): number {
+export function collectZeroRefContent(host: StoreHost, batchSize: number, allowTruncate = true): number {
     let deleted = 0;
     let batchNo = 0;
     for (;;) {

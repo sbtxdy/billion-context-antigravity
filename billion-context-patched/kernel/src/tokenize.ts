@@ -39,10 +39,10 @@ export function defaultCountTokens(text: string): number {
   }
   const other = text.length - cjkCount;
   // Continuous, provably monotonic symbol calibration: for <=25% symbol density
-  // other*2 dominates (exact Math.ceil(other/4)); above 25% dense JSON/code
-  // punctuation smoothly adds 0.5 token per excess symbol without ever decreasing
-  // when characters are appended.
-  const weightedEighths = Math.max(other * 2, other + symbolCount * 4);
+  // and tiny JSON shells ("[]", "{}") other*2 dominates (exact Math.ceil(other/4));
+  // above that threshold dense JSON/code punctuation smoothly adds 0.5 token per
+  // excess symbol without ever decreasing when characters are appended.
+  const weightedEighths = Math.max(other * 2, other + symbolCount * 4 - 6);
   return cjkCount + Math.ceil(weightedEighths / 8);
 }
 

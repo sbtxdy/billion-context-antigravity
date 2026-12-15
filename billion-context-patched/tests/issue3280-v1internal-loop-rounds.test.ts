@@ -189,7 +189,7 @@ test("#3280 A: round-2+ of the compress loop reads the standard shape and reache
         for (const f of frames) {
             assert.ok((f as Record<string, unknown>).response !== undefined, "client frame re-wrapped in {response}");
         }
-        assert.match(text, /acp_status result/, "round-1 visibility marker reached the client");
+        assert.match(text, /\[ACP\] acp_status:/, "round-1 visibility marker reached the client");
         assert.match(text, /Final answer after status\./, "round-2+ content reached the client (the #3280 regression)");
         const clientParts = (frames as { response: { candidates?: { content?: { parts?: unknown[] } }[] } }[])
             .flatMap(frame => frame.response.candidates?.flatMap(candidate => candidate.content?.parts ?? []) ?? []);

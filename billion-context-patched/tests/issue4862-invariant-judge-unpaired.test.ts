@@ -236,20 +236,19 @@ test("I3 POS same-id reuse answers by precedence, not multiplicity (Agent Teams 
 
 // --- Wired: the real body parse path (main lane) and loop continuity lane ---
 
-function anthropicBody(withResult: boolean): string {
+function googleBody(withResult: boolean): string {
   return JSON.stringify({
-    model: "claude-test",
-    max_tokens: 32,
-    messages: [
-      { role: "user", content: "run ls" },
-      { role: "assistant", content: [{ type: "tool_use", id: "tu_1", name: "bash", input: { cmd: "ls" } }] },
-      ...(withResult ? [{ role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: "fileA" }] }] : []),
-      { role: "user", content: "next question" },
+    model: "gemini-4-neon-xhigh",
+    contents: [
+      { role: "user", parts: [{ text: "run ls" }] },
+      { role: "model", parts: [{ functionCall: { id: "tu_1", name: "bash", args: { cmd: "ls" } } }] },
+      ...(withResult ? [{ role: "user", parts: [{ functionResponse: { id: "tu_1", name: "bash", response: { output: "fileA" } } }] }] : []),
+      { role: "user", parts: [{ text: "next question" }] },
     ],
   });
 }
 
-test("I3 wired main lane: real anthropic body with the result half stripped goes red", () => {
+test("I3 wired main lane: real google body with the result half stripped goes red", () => {
   const verdicts: JudgeVerdict[] = [];
   _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
   try {
@@ -259,7 +258,7 @@ test("I3 wired main lane: real anthropic body with the result half stripped goes
       mk("tool", "tool-result", "fileA", { toolCallId: "tu_1" }),
       mk("user", "text", "next question"),
     ];
-    maybeRunInvariantJudge({ originalMessages: entry, body: anthropicBody(false), protocol: "anthropic", sessionId: "s-i3" });
+    maybeRunInvariantJudge({ originalMessages: entry, body: googleBody(false), protocol: "google", sessionId: "s-i3" });
     assert.equal(verdicts.length, 1);
     assert.equal(verdicts[0]!.ok, false);
     assert.equal(has(verdicts[0]!, "unpaired-tool-call"), true, JSON.stringify(verdicts[0]!.violations));
@@ -279,7 +278,7 @@ test("I3 wired main lane: paired body stays clean", () => {
       mk("tool", "tool-result", "fileA", { toolCallId: "tu_1" }),
       mk("user", "text", "next question"),
     ];
-    maybeRunInvariantJudge({ originalMessages: entry, body: anthropicBody(true), protocol: "anthropic", sessionId: "s-i3" });
+    maybeRunInvariantJudge({ originalMessages: entry, body: googleBody(true), protocol: "google", sessionId: "s-i3" });
     assert.equal(verdicts.length, 1);
     assert.equal(verdicts[0]!.ok, true, JSON.stringify(verdicts[0]!.violations));
   } finally {
@@ -291,7 +290,7 @@ test("I3 wired loop lane: continuity judge fires when round 2+ loses a half", ()
   const verdicts: JudgeVerdict[] = [];
   _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
   try {
-    maybeJudgeContinuity(anthropicBody(true), anthropicBody(false), "anthropic", "s-i3-loop");
+    maybeJudgeContinuity(googleBody(true), googleBody(false), "google", "s-i3-loop");
     assert.equal(verdicts.length, 1);
     assert.equal(verdicts[0]!.ok, false);
     assert.equal(has(verdicts[0]!, "unpaired-tool-call"), true, JSON.stringify(verdicts[0]!.violations));

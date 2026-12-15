@@ -91,12 +91,12 @@ test("#6557 guard: a text echo whose body is a refs-only run still dies whole (#
     assert.equal(stripAcpTags(`a ${textOpen}m00120–m00300${close} b`), "a  b");
 });
 
-test("#6557 guard: a tool-typed echo inside a fenced code block still goes (no fence exemption elsewhere in the filter)", () => {
-    // Documented behavior of the whole channel: the filter has no markdown
-    // awareness (see tag-echo.test.ts), so the assertion here only pins that
-    // the tool-typed branch did not invent one.
+test("#6557 guard: a tool-typed echo inside a CommonMark fenced code block is preserved verbatim by Wave 2D fence bypass", () => {
+    // Wave 2D added CommonMark fenced code block awareness across the whole
+    // tag-echo channel so code/doc examples quoting <acp ...> inside ``` fences
+    // survive verbatim while unfenced tool-typed echoes still strip.
     const text = "```\n" + `${toolOpen()}${FABRICATED}${close}` + "\n```";
-    assert.equal(stripAcpTags(text), "```\n\n```");
+    assert.equal(stripAcpTags(text), text);
 });
 
 // ── self-close corner: `<acp …/>` is a complete unit, not an opening ──

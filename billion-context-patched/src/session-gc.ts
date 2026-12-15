@@ -313,7 +313,9 @@ interface GcRunOptions {
 
 export async function gcSessionFiles(opts?: GcRunOptions & GcIntegrityGateOptions): Promise<GcResult> {
     if (opts?.forceEnabled !== true && !gcConfigFromEnv().enabled) return emptyGcResult();
-    if (await shouldSkipGcForBackgroundIntegrity(opts)) return emptyGcResult();
+    if (opts?.skipIfIntegrityInflight || opts?.deferWhileIntegrityInflight) {
+        if (await shouldSkipGcForBackgroundIntegrity(opts)) return emptyGcResult();
+    }
     if (opts?.deferWhileIntegrityInflight && !(opts.store ?? getStore()).enabled) return emptyGcResult();
     const dirKey = path.resolve(opts?.dir ?? sessionsDir());
     const existing = activeGcByDir.get(dirKey);

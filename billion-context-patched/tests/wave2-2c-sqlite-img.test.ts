@@ -269,6 +269,16 @@ test("backup-worker: checkBackupDiskSpaceSync enforces 1.5x headroom, runVacuumB
         assert.equal(r2.ok, false, "concurrent second async backup must be rejected");
         assert.equal(r2.inProgress, true, "concurrent rejection flags inProgress=true");
         assert.equal(verifySqliteBackupQuickCheck(dst1).ok, true);
+
+        // unifiedCompactAsync and unifiedBackupAsync share mutual exclusion from the very first tick (no setImmediate race).
+        const dst3 = path.join(dir, "backups", "async-during-compact.db");
+        const compactP = sessionStore.unifiedCompactAsync({ vacuum: "none", batchSize: 10 });
+        const concurrentBk = await sessionStore.unifiedBackupAsync(dst3);
+        const compactRes = await compactP;
+        assert.equal(compactRes.ok, true, `async compact should succeed: ${compactRes.error ?? ""}`);
+        assert.equal(concurrentBk.ok, false, "concurrent backup during compact must be rejected");
+        assert.equal(concurrentBk.inProgress, true, "concurrent backup during compact must report inProgress=true");
+        assert.equal(fs.existsSync(dst3), false, "rejected concurrent backup must not write target file");
     } finally {
         sessionStore?.closeQuietly();
         if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;

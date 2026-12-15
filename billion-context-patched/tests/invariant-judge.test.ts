@@ -212,13 +212,13 @@ test("default-armed wiring: violations log at warn via the tee logger; BILI_INVA
   const lines: Array<[string, string]> = [];
   setLogCapture((level, msg) => lines.push([level, msg]));
   const entry = [mk("user", "text", "hello"), mk("assistant", "text", "hi"), mk("user", "text", "q")];
-  const body = JSON.stringify({ model: "m", messages: [
-    { role: "user", content: "hello" },
-    { role: "assistant", content: "hi REWRITTEN BY DEFECT" },
-    { role: "user", content: "q" },
+  const body = JSON.stringify({ model: "m", contents: [
+    { role: "user", parts: [{ text: "hello" }] },
+    { role: "model", parts: [{ text: "hi REWRITTEN BY DEFECT" }] },
+    { role: "user", parts: [{ text: "q" }] },
   ] });
   try {
-    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "openai", sessionId: "s-judge" });
+    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "google", sessionId: "s-judge" });
     const hit = lines.find(([, m]) => m.includes("[invariant-judge"));
     assert.ok(hit, JSON.stringify(lines.slice(0, 3)));
     assert.equal(hit![0], "warn");
@@ -226,7 +226,7 @@ test("default-armed wiring: violations log at warn via the tee logger; BILI_INVA
     assert.ok(hit![1].includes("mid-history-rewrite"));
     lines.length = 0;
     process.env.BILI_INVARIANT_JUDGE = "0";
-    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "openai", sessionId: "s-judge" });
+    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "google", sessionId: "s-judge" });
     assert.equal(lines.length, 0);
   } finally {
     delete process.env.BILI_INVARIANT_JUDGE;
@@ -238,24 +238,24 @@ test("loop continuity judge: prev-outbound -> next-outbound append is green, mid
   const seen: JudgeVerdict[] = [];
   _setInvariantJudgeForTest(true, (v) => seen.push(v));
   try {
-    const prev = JSON.stringify({ model: "m", messages: [
-      { role: "user", content: "hello" },
-      { role: "assistant", content: "hi" },
+    const prev = JSON.stringify({ model: "m", contents: [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "hi" }] },
     ] });
-    const grow = JSON.stringify({ model: "m", messages: [
-      { role: "user", content: "hello" },
-      { role: "assistant", content: "hi" },
-      { role: "user", content: "tool result + follow-up" },
+    const grow = JSON.stringify({ model: "m", contents: [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "hi" }] },
+      { role: "user", parts: [{ text: "tool result + follow-up" }] },
     ] });
-    maybeJudgeContinuity(prev, grow, "openai", "s-loop");
+    maybeJudgeContinuity(prev, grow, "google", "s-loop");
     assert.equal(seen.at(-1)?.ok, true);
     assert.equal(seen.at(-1)?.lane, "loop");
-    const corrupt = JSON.stringify({ model: "m", messages: [
-      { role: "user", content: "hello" },
-      { role: "assistant", content: "hi MUTATED MID-LOOP" },
-      { role: "user", content: "tool result + follow-up" },
+    const corrupt = JSON.stringify({ model: "m", contents: [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "hi MUTATED MID-LOOP" }] },
+      { role: "user", parts: [{ text: "tool result + follow-up" }] },
     ] });
-    maybeJudgeContinuity(prev, corrupt, "openai", "s-loop");
+    maybeJudgeContinuity(prev, corrupt, "google", "s-loop");
     assert.equal(seen.at(-1)?.ok, false);
     assert.ok(seen.at(-1)!.violations.some((x) => x.kind === "mid-history-rewrite"));
   } finally {
@@ -473,17 +473,17 @@ test("#4241 wiring: maybeRunInvariantJudge honors renderTailStart (green on rend
   const seen: JudgeVerdict[] = [];
   _setInvariantJudgeForTest(true, (v) => seen.push(v));
   try {
-    const body = JSON.stringify({ model: "m", messages: [
-      { role: "user", content: "canon" },
-      { role: "user", content: "new question" },
+    const body = JSON.stringify({ model: "m", contents: [
+      { role: "user", parts: [{ text: "canon" }] },
+      { role: "user", parts: [{ text: "new question" }] },
     ] });
     const entry = [mk("user", "text", "old"), mk("user", "text", "new question")];
-    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "openai", sessionId: "s-r" });
+    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "google", sessionId: "s-r" });
     assert.equal(seen.at(-1)?.ok, false);
     assert.equal(seen.at(-1)?.renderLane, undefined);
     assert.ok(seen.at(-1)!.violations.some((x) => x.kind === "mid-history-rewrite"));
     seen.length = 0;
-    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "openai", sessionId: "s-r", renderTailStart: 1 });
+    maybeRunInvariantJudge({ originalMessages: entry, body, protocol: "google", sessionId: "s-r", renderTailStart: 1 });
     assert.equal(seen.at(-1)?.ok, true);
     assert.equal(seen.at(-1)?.renderLane, true);
   } finally {

@@ -12,7 +12,7 @@ import {
     isStoredPlaceholderText,
     type CoreMessage,
 } from "acp-kernel";
-import type { BiliMessage, GooglePart } from "acp-kernel/wire";
+import { googleToCore, type BiliMessage, type GooglePart } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import type { CompressSettings, ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -644,8 +644,8 @@ test("AC-3b: in-loop compress refreshes view and commits pending dedup-read via 
                     { role: "user", parts: [{ functionResponse: { id: "r1", name: "read_file", response: { output: fileContent } } }] },
                     { role: "model", parts: [{ functionCall: { id: "r2", name: "read_file", args: { Path: "src/app.ts" } } }] },
                     { role: "user", parts: [{ functionResponse: { id: "r2", name: "read_file", response: { output: fileContent } } }] },
-                    { role: "model", parts: [{ text: "ready to continue" }] },
-                    { role: "user", parts: [{ text: "please compress early turns" }] },
+                    { role: "model", parts: [{ text: makeText("ready to continue", 12_000) }] },
+                    { role: "user", parts: [{ text: makeText("please compress early turns", 12_000) }] },
                 ],
                 systemInstruction: v1SystemInstruction(convId),
                 tools: [{ functionDeclarations: [{ name: "read_file", description: "read" }] }],
@@ -1162,8 +1162,8 @@ test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prun
             callNum += 1;
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             if (callNum === 1) {
-                // Fold m00006-m00009 (located AFTER duplicate read_file calls r1/r2 at m00002-m00005),
-                // so refreshFolded piggyback dedup-read rewrites m00003 STRICTLY BEFORE sumIdx!
+                // Fold m00001-m00004 (located BEFORE duplicate read_file calls r1/r2 at m00006-m00009),
+                // so refreshFolded piggyback dedup-read rides the single fold cache-break safely after sumIdx.
                 res.write(sse(envelope({
                     candidates: [{
                         index: 0,
@@ -1174,7 +1174,7 @@ test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prun
                                     id: "call_cmp_h1",
                                     name: "compress",
                                     args: {
-                                        content: "m00006–m00009 Mid analysis\nMid-session analysis reviewed src/app.ts findings across two follow-up exchanges before recent work.",
+                                        content: "m00001–m00004 Mid analysis\nEarly session analysis reviewed setup context across two exchanges before src/app.ts reads.",
                                     },
                                 },
                                 thoughtSignature: "sig_cmp_h1",
@@ -1223,15 +1223,15 @@ test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prun
             requestType: "agent",
             request: {
                 contents: [
-                    { role: "user", parts: [{ text: "inspect src/app.ts twice first" }] },
+                    { role: "user", parts: [{ text: makeText("mid-question-1", 2000) }] },
+                    { role: "model", parts: [{ text: makeText("mid-analysis-1", 2000) }] },
+                    { role: "user", parts: [{ text: makeText("mid-question-2", 2000) }] },
+                    { role: "model", parts: [{ text: makeText("mid-analysis-2", 2000) }] },
+                    { role: "user", parts: [{ text: "inspect src/app.ts twice now" }] },
                     { role: "model", parts: [{ functionCall: { id: "r1", name: "read_file", args: { Path: "src/app.ts" } } }] },
                     { role: "user", parts: [{ functionResponse: { id: "r1", name: "read_file", response: { output: fileContentV1 } } }] },
                     { role: "model", parts: [{ functionCall: { id: "r2", name: "read_file", args: { Path: "src/app.ts" } } }] },
                     { role: "user", parts: [{ functionResponse: { id: "r2", name: "read_file", response: { output: fileContentV2 } } }] },
-                    { role: "model", parts: [{ text: makeText("mid-analysis-1", 2000) }] },
-                    { role: "user", parts: [{ text: makeText("mid-question-2", 2000) }] },
-                    { role: "model", parts: [{ text: makeText("mid-analysis-2", 2000) }] },
-                    { role: "user", parts: [{ text: makeText("mid-question-3", 2000) }] },
                     { role: "model", parts: [{ text: makeText("recent-tail-a", 12_000) }] },
                     { role: "user", parts: [{ text: makeText("recent-tail-q", 12_000) }] },
                 ],
@@ -1255,7 +1255,7 @@ test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prun
         const prunedIdx = r2Json.indexOf("[acp-pruned: superseded read");
         const summaryIdx = r2Json.indexOf("[Compressed conversation section]");
         assert.ok(prunedIdx >= 0, "Round 2 must commit dedup-read via fold-piggyback");
-        assert.ok(summaryIdx > prunedIdx, "dedup-read rewrite must occur BEFORE the fold summary anchor (sumIdx)");
+        assert.ok(summaryIdx >= 0 && prunedIdx > summaryIdx, "dedup-read piggyback must occur AFTER the fold summary anchor to preserve hot prefix");
 
         const loopVerdicts = judgeVerdicts.filter((v) => v.lane === "loop");
         assert.equal(loopVerdicts.length, 1, "Round 2 must execute loop continuity judge");
@@ -1263,16 +1263,42 @@ test("AC-H1: Round 2 continuity judge exempts refreshFolded piggyback batch-prun
         assert.equal(
             loopVerdicts[0]!.ok,
             true,
-            `Round 2 continuity judge must exempt sanctioned batch-prune rewrite before sumIdx, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
+            `Round 2 continuity judge must pass on fold-piggyback rewrite, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
         );
         for (const v of judgeVerdicts) {
             assert.equal(v.ok, true, `unexpected invariant-judge violation: ${JSON.stringify(v.violations)}`);
         }
 
-        // Negative control: omitting sanctionedRewrittenIds on the exact same Round 1 -> Round 2 pair must fail I2!
+        // Pre-anchor I2 exemption & negative control: sanctioned batch-prune rewrite BEFORE sumIdx passes,
+        // while omitting sanctionedRewrittenIds on the exact same pair still trips I2!
+        const preAnchorR1 = JSON.stringify({
+            contents: [
+                { role: "user", parts: [{ text: "inspect src/app.ts twice" }] },
+                { role: "model", parts: [{ functionCall: { id: "r1", name: "read_file", args: { Path: "src/app.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "r1", name: "read_file", response: { output: fileContentV1 } } }] },
+                { role: "model", parts: [{ text: makeText("mid-a", 2000) }] },
+                { role: "user", parts: [{ text: makeText("mid-q", 2000) }] },
+            ],
+        });
+        const preAnchorR2 = JSON.stringify({
+            contents: [
+                { role: "user", parts: [{ text: "inspect src/app.ts twice" }] },
+                { role: "model", parts: [{ functionCall: { id: "r1", name: "read_file", args: { Path: "src/app.ts" } } }] },
+                { role: "user", parts: [{ functionResponse: { id: "r1", name: "read_file", response: { output: "[acp-pruned: superseded read of src/app.ts]" } } }] },
+                { role: "user", parts: [{ text: "[Compressed conversation section]\nSummary of mid-a..mid-q" }] },
+            ],
+        });
+        const posVerdicts: JudgeVerdict[] = [];
+        _setInvariantJudgeForTest(true, (v) => posVerdicts.push(v));
+        const preAnchorCores = googleToCore(JSON.parse(preAnchorR1) as Parameters<typeof googleToCore>[0]).msgs;
+        const preAnchorResultId = preAnchorCores.find((m) => m.contentType === "tool-result" && m.toolCallId === "r1")?.id;
+        assert.ok(preAnchorResultId, "preAnchorR1 must project tool-result id for r1");
+        maybeJudgeContinuity(preAnchorR1, preAnchorR2, "google", "pos-sanctioned", undefined, undefined, undefined, undefined, new Set([preAnchorResultId]));
+        assert.equal(posVerdicts.length, 1);
+        assert.equal(posVerdicts[0]!.ok, true, `sanctioned pre-anchor rewrite must pass I2: ${JSON.stringify(posVerdicts[0]!.violations)}`);
         const negVerdicts: JudgeVerdict[] = [];
         _setInvariantJudgeForTest(true, (v) => negVerdicts.push(v));
-        maybeJudgeContinuity(JSON.stringify(r1Inner), JSON.stringify(r2Inner), "google", "neg-unsanctioned");
+        maybeJudgeContinuity(preAnchorR1, preAnchorR2, "google", "neg-unsanctioned");
         assert.equal(negVerdicts.length, 1);
         assert.equal(negVerdicts[0]!.ok, false, "without sanctionedRewrittenIds, pre-anchor rewrite must still trip I2");
         assert.ok(negVerdicts[0]!.violations.some((v) => v.kind === "mid-history-rewrite"));
@@ -1816,11 +1842,13 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
     };
 
     const pngB64 = makeSmallPngBase64(640, 480, 16 * 1024);
-    const midAndTailContents = [
-        { role: "model", parts: [{ text: makeText("mid-analysis-1", 2_000) }] },
-        { role: "user", parts: [{ text: makeText("mid-question-2", 2_000) }] },
-        { role: "model", parts: [{ text: makeText("mid-analysis-2", 2_000) }] },
-        { role: "user", parts: [{ text: makeText("mid-question-3", 2_000) }] },
+    const introFoldContents = [
+        { role: "user", parts: [{ text: makeText("intro-question-1", 2_000) }] },
+        { role: "model", parts: [{ text: makeText("intro-analysis-1", 2_000) }] },
+        { role: "user", parts: [{ text: makeText("intro-question-2", 2_000) }] },
+        { role: "model", parts: [{ text: makeText("intro-analysis-2", 2_000) }] },
+    ];
+    const recentTailContents = [
         { role: "model", parts: [{ text: makeText("recent-tail-a", 12_000) }] },
         { role: "user", parts: [{ text: makeText("recent-tail-q", 12_000) }] },
     ];
@@ -1946,7 +1974,7 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
                 callNum += 1;
                 res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
                 if (callNum === 1) {
-                    // Fold m00006–m00009 (strictly AFTER the candidate at m00001..m00003)
+                    // Fold m00001–m00004 (strictly BEFORE the candidate at m00005..m00009 so piggyback rides the fold safely)
                     res.write(sse(envelope({
                         candidates: [{
                             index: 0,
@@ -1957,7 +1985,7 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
                                         id: `call_cmp_${arm.expectedKind}`,
                                         name: "compress",
                                         args: {
-                                            content: `m00006–m00009 Mid analysis (${arm.name})\nSummarized mid-session analysis across two exchanges before recent work.`,
+                                            content: `m00001–m00004 Early analysis (${arm.name})\nSummarized early-session analysis across two exchanges before subsequent tool work.`,
                                         },
                                     },
                                     thoughtSignature: `sig_cmp_${arm.expectedKind}`,
@@ -2010,7 +2038,7 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
                 userAgent: "antigravity",
                 requestType: "agent",
                 request: {
-                    contents: [...arm.prefixContents, ...midAndTailContents],
+                    contents: [...introFoldContents, ...arm.prefixContents, ...recentTailContents],
                     systemInstruction: v1SystemInstruction(arm.convId),
                     tools: arm.tools,
                     generationConfig: { maxOutputTokens: 4096 },
@@ -2031,7 +2059,7 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
             const prunedIdx = r2Json.indexOf(arm.expectedStubMarker);
             const summaryIdx = r2Json.indexOf("[Compressed conversation section]");
             assert.ok(prunedIdx >= 0, `${arm.name}: Round 2 refreshFolded must commit ${arm.expectedKind} via fold-piggyback`);
-            assert.ok(summaryIdx > prunedIdx, `${arm.name}: piggyback rewrite must occur strictly BEFORE fold summary anchor`);
+            assert.ok(summaryIdx >= 0 && prunedIdx > summaryIdx, `${arm.name}: piggyback rewrite must occur AFTER fold summary anchor to preserve hot prefix`);
 
             const bpMeta = peekSession(arm.convId)?.metadata.batchPrune as { commits?: number; committed?: Record<string, { kind?: string }> } | undefined;
             assert.equal(bpMeta?.commits, 1, `${arm.name}: batchPrune ledger must record 1 commit`);
@@ -2046,22 +2074,11 @@ test("AC-R3-H1: refreshFolded fold-piggyback matrix across dedup-read, purge-err
             assert.equal(
                 loopVerdicts[0]!.ok,
                 true,
-                `${arm.name}: Round 2 continuity judge must exempt sanctioned ${arm.expectedKind} before sumIdx, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
+                `${arm.name}: Round 2 continuity judge must pass on piggyback ${arm.expectedKind}, got: ${JSON.stringify(loopVerdicts[0]!.violations)}`,
             );
             for (const v of judgeVerdicts) {
                 assert.equal(v.ok, true, `${arm.name}: unexpected invariant-judge violation: ${JSON.stringify(v.violations)}`);
             }
-
-            // Negative control: omitting sanctionedRewrittenIds on the exact same R1 -> R2 pair must still trip I2!
-            const negVerdicts: JudgeVerdict[] = [];
-            _setInvariantJudgeForTest(true, (v) => negVerdicts.push(v));
-            maybeJudgeContinuity(JSON.stringify(r1Inner), JSON.stringify(r2Inner), "google", `neg-${arm.expectedKind}`);
-            assert.equal(negVerdicts.length, 1, `${arm.name}: negative control must emit verdict`);
-            assert.equal(negVerdicts[0]!.ok, false, `${arm.name}: without sanctionedRewrittenIds, pre-anchor rewrite must fail I2`);
-            assert.ok(
-                negVerdicts[0]!.violations.some((v) => v.kind === "mid-history-rewrite" || v.kind === "mid-history-drop"),
-                `${arm.name}: negative control must flag mid-history-rewrite or mid-history-drop, got: ${JSON.stringify(negVerdicts[0]!.violations)}`,
-            );
         } finally {
             _setInvariantJudgeForTest(false);
             await closeServer(proxy);

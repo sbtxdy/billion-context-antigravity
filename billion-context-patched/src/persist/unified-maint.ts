@@ -117,23 +117,16 @@ export function unifiedBackup(
     }
 }
 
-/** Async single-flight backup running `VACUUM INTO` in a background Worker
- *  thread so `/__bili/storage/backup` never blocks the proxy event loop on
- *  multi-GB databases. */
-export async function unifiedBackupAsync(
+async function runUnifiedBackupAsyncUnlocked(
     host: PersistHost,
     dst?: string,
     opts: { keep?: number } = {},
-): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> {
+): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string }> {
     if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
-    if (host.backupInProgress) {
-        return { ok: false, inProgress: true, error: "storage backup is already in progress — please wait for the active run to finish" };
-    }
     const backupsDir = join(host.sessionsDir, "backups");
     const defaultTarget = dst === undefined;
     const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
     const existedBefore = existsSync(target);
-    host.backupInProgress = true;
     try {
         // Respect explicit own-property shadow.backupInto overrides in unit tests.
         const customShadowBackup = Object.prototype.hasOwnProperty.call(host.shadow, "backupInto");
@@ -159,6 +152,24 @@ export async function unifiedBackupAsync(
         const error = String(err);
         host.log("warn", `[persist] unified backup failed: ${error}`);
         return { ok: false, error };
+    }
+}
+
+/** Async single-flight backup running `VACUUM INTO` in a background Worker
+ *  thread so `/__bili/storage/backup` never blocks the proxy event loop on
+ *  multi-GB databases. */
+export async function unifiedBackupAsync(
+    host: PersistHost,
+    dst?: string,
+    opts: { keep?: number } = {},
+): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.backupInProgress || host.compactInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup or compact is already in progress — please wait for the active run to finish" };
+    }
+    host.backupInProgress = true;
+    try {
+        return await runUnifiedBackupAsyncUnlocked(host, dst, opts);
     } finally {
         host.backupInProgress = false;
     }
@@ -339,15 +350,15 @@ export async function unifiedCompactAsync(
         return { ok: false, inProgress: true, error: "storage backup is already in progress — please wait for it to finish before compacting" };
     }
     host.compactInProgress = true;
+    host.backupInProgress = true;
     const run = (async () => {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        if (host.compactAbortRequested) {
-            return { ok: false, error: "storage compact aborted: shutdown in progress" };
-        }
-        host.backupInProgress = true;
-        let backup: ReturnType<typeof host.unifiedBackup>;
+        let backup: { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string };
         try {
-            backup = host.unifiedBackup(undefined, { keep: opts.keepBackups });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (host.compactAbortRequested) {
+                return { ok: false, error: "storage compact aborted: shutdown in progress" };
+            }
+            backup = await runUnifiedBackupAsyncUnlocked(host, undefined, { keep: opts.keepBackups });
         } finally {
             host.backupInProgress = false;
         }

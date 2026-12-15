@@ -321,21 +321,6 @@ function resolveAnchorIndex(
         `${label}="${boundary.raw}" is a hidden orphan compress call with no adjacent visible message to anchor to — run acp_status for current refs.`,
       );
     }
-    if (state.deadRefs?.includes(paddedRef)) {
-      const neighbor = snapToNeighborVisible(
-        state,
-        indexByMessageId,
-        boundary.numericId,
-        endpoint,
-        boundRef,
-      );
-      if (neighbor !== null) {
-        return {
-          index: neighbor.index,
-          snapped: `${label}="${boundary.raw}" no longer backs any visible message (its content was pruned or removed by the client) — anchored to the nearest visible message instead, so the range folds slightly less than requested.`,
-        };
-      }
-    }
     if (boundRef !== undefined && isCoveredByActiveBlock(state, rawId)) {
       const neighbor = snapToNeighborVisible(
         state,

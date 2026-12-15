@@ -152,7 +152,7 @@ test("PBT: defaultCountTokens charCodeAt loop matches calibrated CJK + symbol fo
     const syms = text.match(/[!"&'()*+,/:;<=>?[\]\\{|}]/g);
     const symbolCount = syms?.length ?? 0;
     const other = text.length - cjkCount;
-    return cjkCount + Math.ceil(Math.max(other * 2, other + symbolCount * 4) / 8);
+    return cjkCount + Math.ceil(Math.max(other * 2, other + symbolCount * 4 - 6) / 8);
   };
 
   assert.equal(defaultCountTokens(""), 0);

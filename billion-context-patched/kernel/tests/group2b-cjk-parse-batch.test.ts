@@ -226,11 +226,15 @@ describe("Group 2B Item 3: parse-compress-input Chinese/Unicode connectors, mark
     ];
     let state: CompressionState = assignStateRefs(createInitialState(), allMsgs);
 
-    // Hide m00001 (deadRef), m00002 (hiddenOrphanRef), and mark m00005 covered by an active block.
+    // Hide m00001 (host-pruned deadRef with no byRef entry, #3302), m00002 (hiddenOrphanRef),
+    // and mark m00005 covered by an active block.
     // Leave m00003 as an UNKNOWN hole (not dead, not hidden orphan, not covered).
     const visible = [allMsgs[3]!, allMsgs[5]!]; // m00004, m00006 visible
+    const hostPrunedByRef = { ...state.messageRefs.byRef };
+    delete hostPrunedByRef["m00001"];
     const stateWithHoles: CompressionState = {
       ...state,
+      messageRefs: { ...state.messageRefs, byRef: hostPrunedByRef },
       deadRefs: ["m00001"],
       hiddenOrphanRefs: ["m00002"],
       blocks: [

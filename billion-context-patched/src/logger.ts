@@ -117,10 +117,9 @@ let rotationRetryAfterMs = 0;
 
 // Throttle synchronous fstatSync+statSync inode/size probes on the hot log path.
 // Steady-state files (>=16 KiB) probe at most once every 2000ms or 50 lines;
-// small/fresh files keep a shorter 50ms interval so external rename/unlink
-// checks after brief pauses stay prompt while synchronous bursts stay throttled.
+// small/fresh files (<16 KiB) probe directly so external unlink/clobber is
+// caught immediately and stderr un-muting stays prompt.
 const STAT_CHECK_INTERVAL_MS = 2_000;
-const STAT_CHECK_SMALL_FILE_INTERVAL_MS = 50;
 const STAT_CHECK_SMALL_FILE_BYTES = 16 * 1024;
 const STAT_CHECK_LINE_INTERVAL = 50;
 let lastStatAtMs = 0;
@@ -309,7 +308,7 @@ function openStream(file: string, deferRetention = false): WriteStream {
                     recordRotationFailure(now);
                 }
             }
-        } else {
+        } else if (Date.now() >= rotationRetryAfterMs) {
             resetRotationBackoff();
         }
     } catch {
@@ -352,14 +351,12 @@ function openStream(file: string, deferRetention = false): WriteStream {
 function activeFileSize(s: WriteStream): number | undefined {
     if (stream === s && streamFd === undefined) return 0; // open still in flight
     const now = Date.now();
-    const intervalMs = bytesWritten < STAT_CHECK_SMALL_FILE_BYTES
-        ? STAT_CHECK_SMALL_FILE_INTERVAL_MS
-        : STAT_CHECK_INTERVAL_MS;
     if (
-        lastStatAtMs > 0
+        bytesWritten >= STAT_CHECK_SMALL_FILE_BYTES
+        && lastStatAtMs > 0
         && linesSinceStat < STAT_CHECK_LINE_INTERVAL
         && now >= lastStatAtMs
-        && now - lastStatAtMs < intervalMs
+        && now - lastStatAtMs < STAT_CHECK_INTERVAL_MS
     ) {
         return bytesWritten;
     }
@@ -587,13 +584,18 @@ export const log: Logger = (level, msg) => {
         if (bytesWritten >= MAX_BYTES()) {
             const now = Date.now();
             if (now >= rotationRetryAfterMs) {
+                const prevBytesWritten = bytesWritten;
                 retireCurrentStream();
-                if (sealActiveLogWithRetry(logPath!, now).sealed !== null) {
+                const sealed = sealActiveLogWithRetry(logPath!, now).sealed !== null;
+                if (sealed) {
                     resetRotationBackoff();
                 } else {
                     recordRotationFailure(now);
                 }
                 s = getStream();
+                if (!sealed) {
+                    bytesWritten = Math.max(bytesWritten, prevBytesWritten);
+                }
             }
         }
         if (s) {
