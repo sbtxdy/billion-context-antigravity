@@ -35,6 +35,7 @@ export function imageReserveFor(
     body: unknown,
     opts: ProxyOptions,
     upstreamUrl: string | undefined,
+    model?: string,
 ): number {
     const billing = imageBillingFor(opts, upstreamUrl);
     const cap = imageTokenCapFor(opts, upstreamUrl);
@@ -45,9 +46,15 @@ export function imageReserveFor(
     if (prior <= 0) return prior;
     const nImages = raw ? countImagesInRawBody(protocol, body as string | Buffer) : countImagesInParsedBody(protocol, body);
     if (nImages <= 0) return prior;
+    const bodyModel =
+        !raw && body && typeof body === "object" && typeof (body as Record<string, unknown>).model === "string"
+            ? ((body as Record<string, unknown>).model as string)
+            : undefined;
+    const resolvedModel =
+        model || bodyModel || (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined);
     // Pass the payload's own prior so the learned value is bounded against it (#4153):
     // without this a poisoned learned cost sails past every window gate unclamped.
-    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior) ?? prior;
+    return learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap, prior, resolvedModel) ?? prior;
 }
 
 // #924: one-time-per-model log for the output-budget fallback (request carries

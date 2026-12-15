@@ -12,6 +12,8 @@
     "anchoredSummary": true,
     "selfCompactRubric": true,
     "compactPrompt": true,
+    "cjkWeightedGates": true,
+    "partialPrefixCommit": true,
     "absorb": {
       "enabled": false,
       "mediaOnly": true
@@ -37,11 +39,26 @@
         "mcp_agyrs_agyrs_diff_impact",
         "mcp_agyrs_agyrs_dep_graph",
         "mcp_agyrs_agyrs_apply_edits",
+        "mcp_agyrs_agyrs_inspect",
+        "mcp_agyrs_agyrs_trace",
+        "mcp_agyrs_agyrs_analyze",
+        "mcp_agyrs_agyrs_changes",
+        "mcp_agyrs_agyrs_code_actions",
+        "mcp_agyrs_agyrs_verify_delta",
+        "mcp_agyrs_agyrs_checkpoint",
+        "mcp_agyrs_agyrs_rename_symbol",
+        "invoke_subagent",
+        "send_message",
+        "view_file_outline",
+        "view_code_item",
+        "list_dir",
         "update_steps",
         "update_focus",
         "manage_task",
         "ask_question",
-        "mcp_win-explorer_explorer_ask_card"
+        "mcp_win-explorer_explorer_ask_card",
+        "mcp_win-explorer_explorer_show_files_inline",
+        "notify_user"
       ]
     },
     "ingestClean": {
@@ -100,7 +117,7 @@
         "tierNudgeTokens": { "t1": 140000 },
         "priceProfile": { "w": 1, "r": 0.05, "q": 5 },
         "deferInLoopFoldRefresh": true,
-        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode", "update_focus", "invoke_subagent", "send_message", "ask_question", "mcp_win-explorer_explorer_ask_card"],
+        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode", "update_focus", "invoke_subagent", "send_message", "ask_question", "mcp_win-explorer_explorer_ask_card", "mcp_win-explorer_explorer_show_files_inline", "notify_user"],
         "batchPrune": {
           "idleColdUseCalibratedTtl": true,
           "idleColdTtlMultiplier": 1.15,

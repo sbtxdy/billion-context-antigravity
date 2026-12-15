@@ -59,25 +59,25 @@ async function collect(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
 
 test("core: 200 identical codepoints trips as text-run (threshold parity with pi minRun)", () => {
     const g = createRunawayGuard();
-    const v = g.feedText("=".repeat(TEXT_RUN_THRESHOLD));
+    const v = g.feedText("x".repeat(TEXT_RUN_THRESHOLD));
     assert.equal(v.tripped, true);
     assert.equal(v.reason, "text-run");
     assert.equal(v.detail?.maxTextRun, TEXT_RUN_THRESHOLD);
-    assert.equal(v.detail?.textRunChar, "=");
+    assert.equal(v.detail?.textRunChar, "x");
 });
 
 test("core: threshold-1 does not trip; the final codepoint across calls trips (stateful)", () => {
     const g = createRunawayGuard();
-    let v = g.feedText("=".repeat(TEXT_RUN_THRESHOLD - 1));
+    let v = g.feedText("x".repeat(TEXT_RUN_THRESHOLD - 1));
     assert.equal(v.tripped, false);
-    v = g.feedText("=");
+    v = g.feedText("x");
     assert.equal(v.tripped, true);
     assert.equal(v.reason, "text-run");
 });
 
 test("core: a different codepoint resets the run (199 + x + 199 stays under)", () => {
     const g = createRunawayGuard();
-    const v = g.feedText("=".repeat(TEXT_RUN_THRESHOLD - 1) + "x" + "=".repeat(TEXT_RUN_THRESHOLD - 1));
+    const v = g.feedText("a".repeat(TEXT_RUN_THRESHOLD - 1) + "x" + "a".repeat(TEXT_RUN_THRESHOLD - 1));
     assert.equal(v.tripped, false, JSON.stringify(v.detail));
 });
 
@@ -104,11 +104,11 @@ test("core: sub-threshold runs expose maxTextRun in detail (near-miss observabil
 });
 
 test("wrap: openai SSE frames building the run across frames trip; byte-exact prefix, clean EOF", async () => {
-    // 37 '=' per frame: cumulative 185 after 5 frames (< 200), 222 reached inside frame
+    // 37 'a' per frame: cumulative 185 after 5 frames (< 200), 222 reached inside frame
     // 6, so the guard trips while inspecting frame 6 and exactly frames 1..5 forward.
     const pieceLen = 37;
     const parts: Uint8Array[] = [];
-    for (let i = 0; i < 7; i++) parts.push(sseFrame(openaiDelta("=".repeat(pieceLen))));
+    for (let i = 0; i < 7; i++) parts.push(sseFrame(openaiDelta("a".repeat(pieceLen))));
     const tail = enc.encode("TAIL-MUST-NOT-BE-FORWARDED");
     parts.push(tail);
     const verdicts: RunawayVerdict[] = [];
@@ -125,7 +125,7 @@ test("wrap: exactly threshold-1 across frames does NOT trip; all bytes forwarded
     let emitted = 0;
     while (emitted < TEXT_RUN_THRESHOLD - 1) {
         const n = Math.min(37, TEXT_RUN_THRESHOLD - 1 - emitted);
-        parts.push(sseFrame(openaiDelta("=".repeat(n))));
+        parts.push(sseFrame(openaiDelta("a".repeat(n))));
         emitted += n;
     }
     const verdicts: RunawayVerdict[] = [];
@@ -134,8 +134,8 @@ test("wrap: exactly threshold-1 across frames does NOT trip; all bytes forwarded
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: 300 '=' inside a tool-call ARGUMENT must NOT trip (#1039 user intent)", async () => {
-    const argPayload = JSON.stringify({ path: "/tmp/blob.bin", data: "=".repeat(300) });
+test("wrap: 300 'a' inside a tool-call ARGUMENT must NOT trip (#1039 user intent)", async () => {
+    const argPayload = JSON.stringify({ path: "/tmp/blob.bin", data: "a".repeat(300) });
     const frame = JSON.stringify({
         choices: [
             {
@@ -155,16 +155,16 @@ test("wrap: 300 '=' inside a tool-call ARGUMENT must NOT trip (#1039 user intent
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: anthropic content_block_delta frames (spaces x240) trip", async () => {
+test("wrap: anthropic content_block_delta frames (general char x240) trip", async () => {
     const frame = (t: string): string =>
         JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } });
     const parts: Uint8Array[] = [];
-    for (let i = 0; i < 6; i++) parts.push(sseFrame(frame(" ".repeat(40))));
+    for (let i = 0; i < 6; i++) parts.push(sseFrame(frame("x".repeat(40))));
     const verdicts: RunawayVerdict[] = [];
     const out = await collect(wrapParts(parts, verdicts));
     assert.equal(verdicts.length, 1);
     assert.equal(verdicts[0].reason, "text-run");
-    assert.equal(verdicts[0].detail?.textRunChar, " ");
+    assert.equal(verdicts[0].detail?.textRunChar, "x");
     assert.ok(out.length < Buffer.concat(parts).length, "stream cut before the tail");
 });
 
@@ -172,7 +172,7 @@ test("wrap: responses output_text.delta trips; a .completed snapshot ALONE does 
     const deltaFrame = (t: string): string =>
         JSON.stringify({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: t });
     const parts: Uint8Array[] = [];
-    for (let i = 0; i < 5; i++) parts.push(sseFrame(deltaFrame("-".repeat(45))));
+    for (let i = 0; i < 5; i++) parts.push(sseFrame(deltaFrame("a".repeat(45))));
     const verdicts: RunawayVerdict[] = [];
     await collect(wrapParts(parts, verdicts));
     assert.equal(verdicts.length, 1);
@@ -188,7 +188,7 @@ test("wrap: responses output_text.delta trips; a .completed snapshot ALONE does 
                     id: "msg_1",
                     role: "assistant",
                     status: "completed",
-                    content: [{ type: "output_text", text: "-".repeat(300), annotations: [] }],
+                    content: [{ type: "output_text", text: "a".repeat(300), annotations: [] }],
                 },
             ],
         },
@@ -198,18 +198,18 @@ test("wrap: responses output_text.delta trips; a .completed snapshot ALONE does 
     assert.equal(snapVerdicts.length, 0, JSON.stringify(snapVerdicts));
 });
 
-test("wrap: responses function_call_arguments.delta with 300 '=' does NOT trip (argument bytes)", async () => {
+test("wrap: responses function_call_arguments.delta with 300 'a' does NOT trip (argument bytes)", async () => {
     const f = (t: string): string =>
         JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", call_id: "call_1", delta: t });
     const parts: Uint8Array[] = [];
-    for (let i = 0; i < 3; i++) parts.push(sseFrame(f("=".repeat(120))));
+    for (let i = 0; i < 3; i++) parts.push(sseFrame(f("a".repeat(120))));
     const verdicts: RunawayVerdict[] = [];
     const out = await collect(wrapParts(parts, verdicts));
     assert.equal(verdicts.length, 0, JSON.stringify(verdicts));
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: Google wire functionCall.args with 300 '=' does NOT trip (argument bytes)", async () => {
+test("wrap: Google wire functionCall.args with 300 'a' does NOT trip (argument bytes)", async () => {
     // Google streaming chunk: the tool call rides candidates[].content.parts[].functionCall.args
     // and its payload leaf is typically named `content` — a TEXT_LEAF_KEYS name. Google events
     // carry no top-level `type`, so the function_call frame gate cannot exempt them; only the
@@ -220,7 +220,7 @@ test("wrap: Google wire functionCall.args with 300 '=' does NOT trip (argument b
             {
                 content: {
                     role: "model",
-                    parts: [{ functionCall: { name: "write", args: { path: "notes.ts", content: "=".repeat(300) } } }],
+                    parts: [{ functionCall: { name: "write", args: { path: "notes.ts", content: "a".repeat(300) } } }],
                 },
             },
         ],
@@ -232,7 +232,7 @@ test("wrap: Google wire functionCall.args with 300 '=' does NOT trip (argument b
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: Google wire functionCall.args.text (second leaf-key spelling) with 300 '-' does NOT trip", async () => {
+test("wrap: Google wire functionCall.args.text (second leaf-key spelling) with 300 'a' does NOT trip", async () => {
     // The argument field can carry ANY TEXT_LEAF_KEYS name; pin the second spelling
     // so the exclusion holds by BRANCH name (functionCall/args), not field-name luck.
     // Ported from duplicate PR #3375 (closed as a dup of this PR; #3358).
@@ -241,7 +241,7 @@ test("wrap: Google wire functionCall.args.text (second leaf-key spelling) with 3
             {
                 content: {
                     role: "model",
-                    parts: [{ functionCall: { name: "edit", args: { text: "-".repeat(300) } } }],
+                    parts: [{ functionCall: { name: "edit", args: { text: "a".repeat(300) } } }],
                 },
             },
         ],
@@ -253,7 +253,7 @@ test("wrap: Google wire functionCall.args.text (second leaf-key spelling) with 3
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: mixed Google frame — prose part + 300-'=' arg part coexist without tripping", async () => {
+test("wrap: mixed Google frame — prose part + 300-'a' arg part coexist without tripping", async () => {
     // One frame carrying BOTH a model-text part and a huge argument part: the run
     // tracker must see only the prose, and every byte forwards untouched.
     // Ported from duplicate PR #3375 (closed as a dup of this PR; #3358).
@@ -264,7 +264,7 @@ test("wrap: mixed Google frame — prose part + 300-'=' arg part coexist without
                     role: "model",
                     parts: [
                         { text: "Writing the file now." },
-                        { functionCall: { name: "write", args: { path: "/tmp/x.txt", content: "=".repeat(300) } } },
+                        { functionCall: { name: "write", args: { path: "/tmp/x.txt", content: "a".repeat(300) } } },
                     ],
                 },
             },
@@ -280,14 +280,14 @@ test("wrap: mixed Google frame — prose part + 300-'=' arg part coexist without
     assert.deepEqual(out, Buffer.concat(parts));
 });
 
-test("wrap: Google wire parts[].text with 300 '=' still trips (exclusion must not swallow model text)", async () => {
+test("wrap: Google wire parts[].text with 300 'a' still trips (exclusion must not swallow model text)", async () => {
     // Companion to the args test: the same carrier shape with the run in the MODEL TEXT
     // leaf (parts[].text) must still trip — proves the branch exclusion is scoped to
     // functionCall.args, not to the whole Google candidates/content/parts subtree.
     const parts: Uint8Array[] = [];
     for (let i = 0; i < 3; i++) {
         parts.push(sseFrame(JSON.stringify({
-            candidates: [{ content: { role: "model", parts: [{ text: "=".repeat(120) }] } }],
+            candidates: [{ content: { role: "model", parts: [{ text: "a".repeat(120) }] } }],
         })));
     }
     const verdicts: RunawayVerdict[] = [];
@@ -297,7 +297,7 @@ test("wrap: Google wire parts[].text with 300 '=' still trips (exclusion must no
 });
 
 test("wrap: 3-byte-at-a-time feed crosses decoder/frame boundary splits and still trips", async () => {
-    const sse = Array.from({ length: 7 }, () => `data: ${openaiDelta("=".repeat(37))}\n\n`).join("");
+    const sse = Array.from({ length: 7 }, () => `data: ${openaiDelta("a".repeat(37))}\n\n`).join("");
     const full = enc.encode(sse);
     const src = new ReadableStream<Uint8Array>({
         start(c) {
@@ -312,7 +312,7 @@ test("wrap: 3-byte-at-a-time feed crosses decoder/frame boundary splits and stil
 });
 
 test("wrap: NDJSON server (bare-newline events, no blank line) trips via the fallback splitter", async () => {
-    const line = openaiDelta("==");
+    const line = openaiDelta("aa");
     const body = Array.from({ length: 2000 }, () => line).join("\n");
     assert.ok(Buffer.byteLength(body) >= 65536, "sanity: large enough to engage the NDJSON fallback");
     const verdicts: RunawayVerdict[] = [];
@@ -362,8 +362,8 @@ test("knob: default 200 stays ON with the env var unset (behavior unchanged, #34
     delete process.env.BILI_GUARDRAIL_TEXT_RUN_THRESHOLD;
     try {
         const g = createRunawayGuard();
-        assert.equal(g.feedText("=".repeat(199)).tripped, false);
-        assert.equal(g.feedText("=").tripped, true, "exactly 200 still trips — default unchanged");
+        assert.equal(g.feedText("x".repeat(199)).tripped, false);
+        assert.equal(g.feedText("x").tripped, true, "exactly 200 still trips — default unchanged");
     } finally {
         if (saved !== undefined) process.env.BILI_GUARDRAIL_TEXT_RUN_THRESHOLD = saved;
     }
@@ -372,8 +372,8 @@ test("knob: default 200 stays ON with the env var unset (behavior unchanged, #34
 test("knob: BILI_GUARDRAIL_TEXT_RUN_THRESHOLD=1000 raises the trip point (env tier)", async () => {
     await withEnv({ BILI_GUARDRAIL_TEXT_RUN_THRESHOLD: "1000" }, () => {
         const g = createRunawayGuard();
-        assert.equal(g.feedText("=".repeat(500)).tripped, false, "a 500-run that would die at the default 200 survives");
-        const v = g.feedText("=".repeat(500));
+        assert.equal(g.feedText("x".repeat(500)).tripped, false, "a 500-run that would die at the default 200 survives");
+        const v = g.feedText("x".repeat(500));
         assert.equal(v.tripped, true, "still trips at the raised threshold (stateful across calls)");
         assert.equal(v.reason, "text-run");
         assert.equal(v.detail?.maxTextRun, 1000);
@@ -382,12 +382,11 @@ test("knob: BILI_GUARDRAIL_TEXT_RUN_THRESHOLD=1000 raises the trip point (env ti
 
 test("knob: threshold 0 disables the lane — 5000-char same-codepoint run streams through byte-exact", async () => {
     await withEnv({ BILI_GUARDRAIL_TEXT_RUN_THRESHOLD: "0" }, async () => {
-        // A code-comment separator wall: 5000 '=' as text deltas — far past the 200
-        // default; with the knob off nothing trips and every byte forwards.
+        // A 5000-'a' wall as text deltas — far past the 200 default; with the knob off nothing trips and every byte forwards.
         const parts: Uint8Array[] = [];
-        for (let i = 0; i < 25; i++) parts.push(sseFrame(openaiDelta("=".repeat(200))));
+        for (let i = 0; i < 25; i++) parts.push(sseFrame(openaiDelta("a".repeat(200))));
         // The thinking channel sits inside the lane too — it must switch off with it.
-        const think = JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "-".repeat(1000) } }] });
+        const think = JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "b".repeat(1000) } }] });
         parts.push(sseFrame(think));
         parts.push(sseFrame(openaiDelta(" done.")));
         const verdicts: RunawayVerdict[] = [];
@@ -407,4 +406,45 @@ test("knob: threshold 0 disables ONLY the text-run lane — acp-tag flood still 
         assert.equal(verdicts.length, 1);
         assert.equal(verdicts[0].reason, "acp-enumeration", "disabling the text-run lane must not disarm the other lanes");
     });
+});
+
+test("relaxed whitespace/separator chars (' ', '\\t', '-', '=', '_') tolerate <1500 and trip at 1500", () => {
+    for (const ch of [" ", "\t", "-", "=", "_"]) {
+        const g = createRunawayGuard();
+        assert.equal(g.feedText(ch.repeat(1499)).tripped, false, `${JSON.stringify(ch)} x1499 must not trip`);
+        const v = g.feedText(ch);
+        assert.equal(v.tripped, true, `${JSON.stringify(ch)} x1500 must trip`);
+        assert.equal(v.reason, "text-run");
+        assert.equal(v.detail?.textRunChar, ch);
+    }
+});
+
+test("wrap: Google functionCall.args with dense tool-XML / acp-tag payload never false-trips", async () => {
+    const xmlBlob = Array.from({ length: 420 }, () => "<antml:invoke name=\"t\"><antml:parameter name=\"k\">v</antml:parameter></antml:invoke>").join("");
+    const acpBlob = Array.from({ length: 265 }, (_, i) => `<acp tokens="0" type="text">m${String(2040 + i).padStart(5, "0")}</acp>`).join("\n");
+    const frame1 = JSON.stringify({
+        response: {
+            candidates: [{
+                content: {
+                    role: "model",
+                    parts: [{ functionCall: { name: "write_file", args: { path: "fixture.xml", content: xmlBlob } } }],
+                },
+            }],
+        },
+    });
+    const frame2 = JSON.stringify({
+        candidates: [{
+            content: {
+                role: "model",
+                parts: [{ functionCall: { name: "write_file", args: { path: "fixture.txt", content: acpBlob } } }],
+            },
+        }],
+    });
+    const full = enc.encode(`data: ${frame1}\n\ndata: ${frame2}\n\n`);
+    const parts: Uint8Array[] = [];
+    for (let i = 0; i < full.length; i += 257) parts.push(full.subarray(i, i + 257));
+    const verdicts: RunawayVerdict[] = [];
+    const out = await collect(wrapParts(parts, verdicts));
+    assert.equal(verdicts.length, 0, `functionCall.args XML/ACP must not trip: ${JSON.stringify(verdicts)}`);
+    assert.deepEqual(out, Buffer.from(full));
 });

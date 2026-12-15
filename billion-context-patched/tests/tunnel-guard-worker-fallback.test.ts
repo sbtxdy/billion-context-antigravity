@@ -18,6 +18,7 @@ test("#5222 positive: main pool wedged + fresh worker resolves → admitted (no 
     let probeCalls = 0;
     const v = await checkTunnelDestination("https://api.deepseek.com/anthropic/v1/messages", {
         ...base, clientLoopback: true, resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => { probeCalls++; return ["14.215.177.38"]; },
     });
     assert.equal(v.ok, true, "a healthy machine must not be denied because THIS process's pool is wedged");
@@ -27,6 +28,7 @@ test("#5222 positive: main pool wedged + fresh worker resolves → admitted (no 
 test("#5222 negative: main pool AND fresh worker fail → unresolvable, message names both failures", async () => {
     const v = await checkTunnelDestination("https://api.deepseek.com/v1/messages", {
         ...base, clientLoopback: true, resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => { throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }); },
     });
     assert.equal(v.ok, false);
@@ -51,17 +53,20 @@ test("#5222 disabled: workerFallback:false keeps legacy behavior and never spawn
 test("#5222 classification parity: the worker answer still passes every range layer", async () => {
     const priv = await checkTunnelDestination("http://relay.example:9000/v1", {
         ...base, clientLoopback: false, resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => ["192.168.1.9"],
     });
     assert.equal(priv.ok, false);
     assert.equal(priv.code, "privateRemote", "private-resolving name denied for remote clients even via the worker path");
     const allowed = await checkTunnelDestination("http://relay.example:9000/v1", {
         ...base, clientLoopback: false, allowlist: ["relay.example"], resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => ["192.168.1.9"],
     });
     assert.equal(allowed.ok, true, "allowlist row behaves identically on the worker path");
     const meta = await checkTunnelDestination("http://meta.internal/latest/meta-data/", {
         ...base, clientLoopback: true, resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => ["169.254.169.254"],
     });
     assert.equal(meta.ok, false);
@@ -71,6 +76,7 @@ test("#5222 classification parity: the worker answer still passes every range la
 test("#5222 empty worker answer is definitive (the resolver said so)", async () => {
     const v = await checkTunnelDestination("https://empty.answer.invalid/", {
         ...base, clientLoopback: true, resolveHost: deadPool, resolveBackoffMs: 1,
+        workerFallback: true,
         workerProbe: async () => [],
     });
     assert.equal(v.ok, false);

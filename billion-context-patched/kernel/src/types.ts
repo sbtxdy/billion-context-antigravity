@@ -580,12 +580,12 @@ export interface CompressValidationConfig {
   minCompressRange: number;
   /** Maximum summary length (chars). Summary exceeding this is rejected unless summaryMaxChars override is used. 0 = disabled. Default 20000. */
   maxSummaryLength: number;
-  /** Minimum summary length (chars). A single folding range with a shorter
-   *  summary is rejected; a multi-range batch is judged on the COMBINED total
-   *  of its fold candidates' summaries (#5894) — one trivial span may earn a
-   *  short summary without killing the batch. Empty summaries are always
-   *  rejected per range. 0 = disabled. Default 50. */
+  /** Minimum summary length (chars); multi-range batches judge combined total (#5894). 0 = disabled. Default 50. */
   minSummaryLength: number;
+  /** Scale CJK-dense text to ASCII-equivalent chars (`max(len, tokens*4)`) in size gates. Default false. */
+  cjkWeightedGates?: boolean;
+  /** Commit oldest contiguous valid prefix on multi-range maxSummaryLength overflow instead of rejecting all. Default false. */
+  partialPrefixCommit?: boolean;
 }
 
 export interface Config {

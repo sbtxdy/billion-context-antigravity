@@ -321,6 +321,10 @@ async function forwardCaptured({
         }
         return;
     }
+    const useRewriter =
+        activePrepared !== null &&
+        activePrepared.compressInjected &&
+        activePrepared.processedMessages.length > 0;
     // #1647: hold the client across streaming-phase silence — upstream pings
     // swallowed by the rewrite/strip pipes, buffered rounds (see
     // beginStreamKeepalive). SSE only: comment injection is framing-safe only
@@ -329,7 +333,13 @@ async function forwardCaptured({
         activePrepared?.stream === true &&
         (upstream.headers.get("content-type") ?? "").includes("text/event-stream")
     ) {
-        beginStreamKeepalive(res, activePrepared.session.id, log, activePrepared.protocol, activePrepared.sideV1Wrapped);
+        beginStreamKeepalive(
+            res,
+            activePrepared.session.id,
+            log,
+            activePrepared.protocol,
+            activePrepared.sideV1Wrapped || (v1Active && !useRewriter),
+        );
     }
     // #1536: origin of the URL fetched for THIS request — cache-invalidation
     // attribution identity shared by the plugin pipes below and the compress
@@ -351,12 +361,12 @@ async function forwardCaptured({
             responseBody = a;
             dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(activePrepared.session.id)}-raw.sse`);
         }
-        // #3129: v1internal response envelope — unwrap upstream frames so every
-        // branch below (compress loop, strip pipes, JSON rewriter) reads a standard
-        // GenerateContentResponse, and wrap every frame written back to the client
-        // (including bili's synthesized acp_status / Compressed markers) into the
-        // {"response":...} envelope Antigravity's language_server requires.
-        if (v1Active && activePrepared !== null) {
+        // #3129: v1internal response envelope — unwrap upstream frames and wrap
+        // outbound frames only for rewriter lanes (compress loop / non-streaming
+        // JSON rewriter). When v1Active && !useRewriter, feed the raw enveloped
+        // upstream stream directly to pipeGoogleWithTagStrip (zero unwrap/rewrap
+        // round-trip; preserves upstream traceId/metadata verbatim).
+        if (v1Active && activePrepared !== null && useRewriter) {
             installV1ResponseFramer(res);
             if (responseBody) responseBody = v1UnwrapStream(responseBody);
         }
@@ -366,10 +376,6 @@ async function forwardCaptured({
         // enter the compress loop — but their chat SSE still gets render-tag
         // echo stripping (#460) below, so history-borne tags echoed in model
         // prose cannot leak to the client and amplify via its replay.
-        const useRewriter =
-            activePrepared !== null &&
-            activePrepared.compressInjected &&
-            activePrepared.processedMessages.length > 0;
         if (!useRewriter || activePrepared === null) {
             if (activePrepared !== null && !activePrepared.sidePassthrough && !isCountTokensReq) {
                 if ((activePrepared.session.transient?.foldEpoch ?? 0) === relayState.foldEpochAtStart) {
@@ -388,7 +394,7 @@ async function forwardCaptured({
                     res,
                     activePrepared.stream,
                     (msg) => log("info", `[${activePrepared.session.id}] ${msg}`),
-                    { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape },
+                    { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape, v1Wrapped: v1Active },
                 );
                 if (completion !== "failed" && !activePrepared.sidePassthrough && !isCountTokensReq && !clientAbort.signal.aborted && !res.destroyed) {
                     if (completion === "clean") nudgeTracker.settle(activePrepared);

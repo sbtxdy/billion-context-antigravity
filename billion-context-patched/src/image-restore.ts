@@ -525,12 +525,38 @@ function extFor(mediaType: string): string {
  *  bytes — the skip stays a correct idempotency check — and different content
  *  lands in a different file, so a stale hit is impossible (orphaned old-gen
  *  files age out via the 7d prune). Returns null on write failure. */
+const RESTORED_IMAGE_DIGEST_CACHE_MAX = 1024;
+const restoredImageDigestCache = new Map<string, { digest: string; byteLength: number }>();
+
+function cacheRestoredImageDigest(b64Key: string, entry: { digest: string; byteLength: number }): void {
+    if (restoredImageDigestCache.has(b64Key)) restoredImageDigestCache.delete(b64Key);
+    restoredImageDigestCache.set(b64Key, entry);
+    while (restoredImageDigestCache.size > RESTORED_IMAGE_DIGEST_CACHE_MAX) {
+        const oldest = restoredImageDigestCache.keys().next().value;
+        if (oldest === undefined) break;
+        restoredImageDigestCache.delete(oldest);
+    }
+}
+
 export function writeRestoredImage(ref: string, idx: number, img: RestorableImage, sessionId: string): string | null {
     const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, "-");
     const dir = restoreExportDir(sessionId);
+    const ext = extFor(img.mediaType);
+    const b64Key = createHash("sha256").update(img.b64, "utf8").digest("hex");
+    const cached = restoredImageDigestCache.get(b64Key);
+    if (cached !== undefined) {
+        const cachedPath = join(dir, `${safeRef}${idx > 0 ? `-${idx}` : ""}-${cached.digest}.${ext}`);
+        try {
+            const existing = statSync(cachedPath, { throwIfNoEntry: false });
+            if (existing?.isFile() && existing.size === cached.byteLength) return cachedPath;
+        } catch {
+            /* fall through to decode & rewrite */
+        }
+    }
     const body = Buffer.from(img.b64, "base64");
     const digest = createHash("sha256").update(body).digest("hex").slice(0, 8);
-    const path = join(dir, `${safeRef}${idx > 0 ? `-${idx}` : ""}-${digest}.${extFor(img.mediaType)}`);
+    cacheRestoredImageDigest(b64Key, { digest, byteLength: body.length });
+    const path = join(dir, `${safeRef}${idx > 0 ? `-${idx}` : ""}-${digest}.${ext}`);
     try {
         const existing = statSync(path, { throwIfNoEntry: false });
         if (existing?.isFile() && existing.size === body.length) return path;

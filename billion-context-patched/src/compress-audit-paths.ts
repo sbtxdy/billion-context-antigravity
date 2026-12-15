@@ -1,35 +1,57 @@
 import type { CoreMessage } from "acp-kernel";
+import { normalizeAntigravityToolName } from "./antigravity-tools.js";
 
 const MAX_AUDIT_SCAN_CHARS = 262_144;
 const MAX_TOP_PATHS = 6;
 const TOOL_CALL_MIN_SCAN_BUDGET = 4096;
 
 const PATH_EXTENSIONS =
-    "ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sql|json|jsonc|yaml|yml|toml|md|sh|bash|ps1|css|scss|html|vue|svelte|env|cfg|ini|xml";
+    "ts|tsx|mts|cts|js|jsx|mjs|cjs|py|rs|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sql|json|jsonc|yaml|yml|toml|md|sh|bash|ps1|psm1|psd1|cmd|bat|vbs|css|scss|html|vue|svelte|env|cfg|ini|xml";
 
 const FILE_PATH_RE = new RegExp(
-    `(?<![A-Za-z0-9_@.-])(?:(?:[A-Za-z]:\\\\|\\.{0,2}\\/)?(?:[A-Za-z0-9_@.-]+[\\\\/])+[A-Za-z0-9_.-]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?\\b`,
+    `(?<![A-Za-z0-9_@.-])(?:(?:[A-Za-z]:[\\\\/]|\\.{0,2}\\/)?(?:[A-Za-z0-9_@.-]+[\\\\/])+[A-Za-z0-9_.-]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?\\b`,
     "gi",
 );
 
+const CJK_FILE_PATH_RE = new RegExp(
+    `(?:(?:[A-Za-z]:[\\\\/]|(?<![A-Za-z0-9_@.\\u4e00-\\u9fff-])(?:\\.{0,2}[\\\\/])?)(?:[A-Za-z0-9_@.\\u4e00-\\u9fff-]+[\\\\/])+[A-Za-z0-9_.\\u4e00-\\u9fff-]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?\\b`,
+    "gi",
+);
+
+const QUOTED_FILE_PATH_RE = new RegExp(
+    `[\`"']((?:[A-Za-z]:[\\\\/]|\\.{0,2}[\\\\/])?(?:[^\`"'\\r\\n<>|*?:\\\\/]+[\\\\/])+[^\`"'\\r\\n<>|*?:\\\\/]+\\.(?:${PATH_EXTENSIONS}))(?::\\d+(?:-\\d+)?)?[\`"']`,
+    "gi",
+);
+
+const QUOTED_PATH_PROSE_NOISE_RE = /[，。；：！？,;]|\s{2,}|\b(?:and|or|the|with|from|into|that|this|were|have)\b/i;
+
 const NON_VERIFYING_TOOL_RE =
-    /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file|grep|grep_search|find_by_name|list_dir|edit_file|write_file|replace_file_content|multi_replace_file_content|search_context|acp_status|acp_retrieve|acp_cache|agyrs_batch_search|agyrs_read_slices|agyrs_quick_outline|agyrs_apply_edits|enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user|explorer_ask_card|explorer_show_files_inline)$/i;
+    /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|head|tail|open_file|open|get_file|file_read|read_slices|grep|grep_search|find_by_name|list_dir|glob|batch_search|quick_outline|inspect|trace|analyze|changes|code_actions|checkpoint|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|multi_edit|patch_file|apply_edits|rename_symbol|delete_file|move_file|rename_file|create_file|search_context|acp_status|acp_retrieve|acp_cache|acp_read_original_image|enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user|explorer_ask_card|explorer_show_files_inline|open_explorer_browser|reveal_in_explorer|manage_subagents|invoke_subagent|send_message|manage_task|bm_read|bm_search|bm_find|bm_list|bm_context|bm_recent|bm_write|bm_edit|query|get|multi_get|status|metadata)$/i;
 
 const BROAD_LISTING_TOOL_RE =
-    /^(?:batch_search|agyrs_batch_search|grep|grep_search|find_by_name|list_dir|glob|quick_outline|agyrs_quick_outline|find_files|list_files|search|ripgrep|rg)$/i;
+    /^(?:batch_search|grep|grep_search|find_by_name|list_dir|glob|quick_outline|find_files|list_files|search|ripgrep|rg|analyze|changes|bm_search|bm_find|bm_list|query)$/i;
 
 const TARGETED_WRITE_TOOL_RE =
-    /^(?:edit_file|write_file|write_to_file|apply_edits|agyrs_apply_edits|replace_file_content|multi_replace_file_content|create_file|patch_file)$/i;
+    /^(?:edit_file|write_file|write_to_file|apply_edits|replace_file_content|multi_replace_file_content|multi_edit|create_file|patch_file|rename_symbol|delete_file|move_file|rename_file|edit|write)$/i;
 
 const TARGETED_READ_TOOL_RE =
-    /^(?:read|read_file|view_file|view_file_outline|view_code_item|read_slices|agyrs_read_slices|open_file|cat|head|tail)$/i;
+    /^(?:read|read_file|view_file|view_file_outline|view_code_item|read_slices|open_file|open|get_file|file_read|cat|head|tail|inspect|trace)$/i;
+
+const GENERIC_BASENAME_BLACKLIST = new Set([
+    "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.mts", "index.cts",
+    "mod.rs", "lib.rs", "main.rs", "main.ts", "main.js", "main.py", "main.go", "__init__.py",
+    "package.json", "tsconfig.json", "readme.md",
+    "config.ts", "config.js", "types.ts", "types.js", "utils.ts", "utils.js", "util.ts", "util.js",
+    "constants.ts", "constants.js", "helpers.ts", "helpers.js", "schema.ts", "errors.ts", "styles.css",
+    "app.ts", "app.tsx",
+]);
 
 const FULL_URL_RE = /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]]+/gi;
 const KNOWN_FILE_EXT_RE = new RegExp(`\\.(?:${PATH_EXTENSIONS})$`, "i");
+const SEGMENT_EMBEDDED_EXT_SPACE_RE = new RegExp(`\\.(?:${PATH_EXTENSIONS})\\s`, "i");
 
 export function normalizeBareToolName(toolName?: string): string {
-    if (!toolName) return "";
-    return (toolName.split(/[./:]/).pop() ?? toolName).replace(/^mcp_agyrs_/, "");
+    return normalizeAntigravityToolName(toolName);
 }
 
 export function isNonVerifyingTool(toolName?: string): boolean {
@@ -114,7 +136,7 @@ function sanitizeTextForPathScan(text: string): string {
             return " ";
         })
         .replace(FULL_URL_RE, " ")
-        .replace(/\\{2,}(?=[A-Za-z0-9_@.-])/g, "\\");
+        .replace(/\\{2,}(?=[A-Za-z0-9_@.\u4e00-\u9fff-])/g, "\\");
 }
 
 function mergeSuffixDuplicatePaths(
@@ -178,14 +200,28 @@ export function extractTopSourcePaths(messages: readonly CoreMessage[]): string[
 
         const cleanSlice = sanitizeTextForPathScan(slice);
         const seenInMessage = new Set<string>();
-        FILE_PATH_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = FILE_PATH_RE.exec(cleanSlice)) !== null) {
-            const prevIdx = match.index - 3;
-            if (prevIdx >= 0 && cleanSlice.slice(prevIdx, match.index) === "://") continue;
-            const norm = normalizeExtractedPath(match[0]);
-            if (!norm || seenInMessage.has(norm)) continue;
-            seenInMessage.add(norm);
+        const unquotedSlice = cleanSlice.replace(QUOTED_FILE_PATH_RE, (fullMatch, inner: string) => {
+            if (inner.length > 180 || QUOTED_PATH_PROSE_NOISE_RE.test(inner) || SEGMENT_EMBEDDED_EXT_SPACE_RE.test(inner)) {
+                return fullMatch;
+            }
+            const segs = inner.replace(/\\/g, "/").split("/").filter(Boolean);
+            if (segs.some((seg) => (seg.match(/ /g)?.length ?? 0) > 2)) {
+                return fullMatch;
+            }
+            const norm = normalizeExtractedPath(inner);
+            if (norm) seenInMessage.add(norm);
+            return " ".repeat(fullMatch.length);
+        });
+        for (const pathRe of [FILE_PATH_RE, CJK_FILE_PATH_RE]) {
+            pathRe.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = pathRe.exec(unquotedSlice)) !== null) {
+                const prevIdx = match.index - 3;
+                if (prevIdx >= 0 && unquotedSlice.slice(prevIdx, match.index) === "://") continue;
+                const norm = normalizeExtractedPath(match[0]);
+                if (!norm || seenInMessage.has(norm)) continue;
+                seenInMessage.add(norm);
+            }
         }
         if (seenInMessage.size === 0) continue;
 
@@ -375,6 +411,6 @@ export function summaryMentionsPath(normalizedSummaryLower: string, filePath: st
         if (normalizedSummaryLower.includes(lastTwo)) return true;
     }
     const base = parts[parts.length - 1];
-    if (base && base.length >= 6 && normalizedSummaryLower.includes(base)) return true;
+    if (base && base.length >= 6 && !GENERIC_BASENAME_BLACKLIST.has(base) && normalizedSummaryLower.includes(base)) return true;
     return false;
 }

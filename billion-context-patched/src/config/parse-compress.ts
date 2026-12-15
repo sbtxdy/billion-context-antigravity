@@ -57,6 +57,8 @@ const COMPRESS_SETTING_KEYS_MAP = {
     selfCompactRubric: true,
     compactPrompt: true,
     deferInLoopFoldRefresh: true,
+    cjkWeightedGates: true,
+    partialPrefixCommit: true,
     ingestClean: true,
     batchPrune: true,
     compressAudit: true,
@@ -447,6 +449,14 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("deferInLoopFoldRefresh" in obj && obj.deferInLoopFoldRefresh !== undefined) {
         if (typeof obj.deferInLoopFoldRefresh !== "boolean") ok = false;
         else out.deferInLoopFoldRefresh = obj.deferInLoopFoldRefresh;
+    }
+    if ("cjkWeightedGates" in obj && obj.cjkWeightedGates !== undefined) {
+        if (typeof obj.cjkWeightedGates !== "boolean") ok = false;
+        else out.cjkWeightedGates = obj.cjkWeightedGates;
+    }
+    if ("partialPrefixCommit" in obj && obj.partialPrefixCommit !== undefined) {
+        if (typeof obj.partialPrefixCommit !== "boolean") ok = false;
+        else out.partialPrefixCommit = obj.partialPrefixCommit;
     }
     if ("summaryModel" in obj && obj.summaryModel !== undefined) {
         if (typeof obj.summaryModel !== "string" || obj.summaryModel.trim().length === 0) ok = false;

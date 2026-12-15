@@ -36,6 +36,10 @@ export interface PendingNudgeLatch {
      *  allowed to use the dedicated emergency reserve above `MAX_LATCHED_NUDGES`
      *  so an already-delivered emergency nudge never disappears on the next turn. */
     emergency?: boolean;
+    /** True when context pressure is in the high-pressure band, granting
+     *  `MAX_HIGH_PRESSURE_BONUS_SLOTS` (+2, up to 10 total) without raising
+     *  the routine `MAX_LATCHED_NUDGES` cap of 8. */
+    highPressure?: boolean;
 }
 
 export interface PendingMediaTailLatch {
@@ -75,10 +79,21 @@ export function compressFoldSignature(state: {
  *  nudges are not latched — existing entries are NEVER evicted mid-history,
  *  because deleting an older latched entry would rewrite an earlier prefix. */
 export const MAX_LATCHED_NUDGES = 8;
+/** Bonus latch slots above `MAX_LATCHED_NUDGES` granted in high-pressure bands
+ *  (up to 10 total) while preserving the routine 8-slot cap. */
+export const MAX_HIGH_PRESSURE_BONUS_SLOTS = 2;
 /** Dedicated reserve slots above `MAX_LATCHED_NUDGES` so true-emergency nudges
  *  that bypass the routine cap still latch and never trigger a next-turn double
  *  prefix-cache invalidation. */
 export const MAX_EMERGENCY_LATCHED_NUDGES = 4;
+
+/** Resolve the effective latch cap for a nudge tier:
+ *  routine = 8, highPressure = 10, emergency = 12 (emergency outranks highPressure). */
+export function effectiveNudgeLatchCap(opts?: { emergency?: boolean; highPressure?: boolean }): number {
+    if (opts?.emergency) return MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES;
+    if (opts?.highPressure) return MAX_LATCHED_NUDGES + MAX_HIGH_PRESSURE_BONUS_SLOTS;
+    return MAX_LATCHED_NUDGES;
+}
 
 /** Upper bound on simultaneously latched deferred tails (retrievals & drop
  *  notes) per session and their combined char budget. When either cap is
@@ -293,15 +308,17 @@ export function hasLatchedNudgeAt(
 }
 
 /** Return true when a Google nudge can still be latched without exceeding
- *  `MAX_LATCHED_NUDGES` (or when `(anchorId, text)` is already latched). */
+ *  its tier cap (`MAX_LATCHED_NUDGES` routine = 8, +`MAX_HIGH_PRESSURE_BONUS_SLOTS`
+ *  = 10 under `highPressure`, +`MAX_EMERGENCY_LATCHED_NUDGES` = 12 under `emergency`)
+ *  or when `(anchorId, text)` is already latched. */
 export function canLatchNudge(
     metadata: Record<string, unknown> | undefined,
     anchorId?: string,
     text?: string,
-    opts?: { emergency?: boolean },
+    opts?: { emergency?: boolean; highPressure?: boolean },
 ): boolean {
     const existing = readEntriesForKey(metadata, LATCHED_NUDGES_KEY);
-    const cap = opts?.emergency ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES : MAX_LATCHED_NUDGES;
+    const cap = effectiveNudgeLatchCap(opts);
     if (existing.length < cap) return true;
     return Boolean(
         anchorId &&
@@ -356,14 +373,19 @@ export function canLatchTail(
 }
 
 /** Commit a delivered nudge into sparse `session.metadata.latchedNudges`.
- *  Idempotent on `(anchorId, text)`; caps at `MAX_LATCHED_NUDGES` without
- *  evicting older entries. Returns `true` iff metadata was mutated. */
+ *  Idempotent on `(anchorId, text)`; caps at the tier cap (routine 8,
+ *  `highPressure` 10, `emergency` 12) without evicting older entries.
+ *  Returns `true` iff metadata was mutated. */
 export function commitLatchedNudge(
     metadata: Record<string, unknown>,
     pending: PendingNudgeLatch,
     nowMs: number = Date.now(),
+    opts?: { emergency?: boolean; highPressure?: boolean },
 ): boolean {
-    const cap = pending.emergency ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES : MAX_LATCHED_NUDGES;
+    const cap = effectiveNudgeLatchCap({
+        emergency: pending.emergency || opts?.emergency,
+        highPressure: pending.highPressure || opts?.highPressure,
+    });
     return commitEntryForKey(metadata, LATCHED_NUDGES_KEY, pending, cap, undefined, nowMs);
 }
 

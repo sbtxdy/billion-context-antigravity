@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
 const { join } = path;
+import { unlinkWithRetrySync } from "../fs-retry.js";
 import {
     resolveArchiveAfterDays,
     fileStorageUnified,
@@ -8,6 +9,7 @@ import {
     fileStorageArchiveAfterDays,
     fileStorageWalJournalSizeLimit,
 } from "../knobs.js";
+import { runVacuumBackupInWorker } from "../storage/backup-worker.js";
 import { recordBackupOutcome } from "../storage/runtime-status.js";
 import { UnifiedShadow, hadIntegrityQuickCheckFailure } from "../storage/shadow.js";
 import {
@@ -48,6 +50,37 @@ export function unifiedGc(
     }
 }
 
+function cleanupBackupArtifacts(target: string): void {
+    for (const p of [target, `${target}-wal`, `${target}-shm`]) {
+        try { unlinkWithRetrySync(p); } catch { /* best-effort cleanup */ }
+    }
+}
+
+function rotateDefaultBackups(backupsDir: string, target: string, keepOpt?: number): number {
+    const keep = Math.max(1, typeof keepOpt === "number" && Number.isFinite(keepOpt) ? Math.floor(keepOpt) : 3);
+    let pruned = 0;
+    try {
+        const targetResolved = path.resolve(target);
+        const snapshots = readdirSync(backupsDir)
+            .filter((f) => /^index-.*\.db$/.test(f))
+            .map((f) => {
+                const full = join(backupsDir, f);
+                let mtimeMs = 0;
+                try { mtimeMs = statSync(full).mtimeMs; } catch { /* skip race */ }
+                return { full, name: f, mtimeMs };
+            })
+            .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+        for (const item of snapshots.slice(keep)) {
+            if (path.resolve(item.full) === targetResolved) continue;
+            try {
+                unlinkWithRetrySync(item.full);
+                pruned++;
+            } catch { /* best-effort rotation */ }
+        }
+    } catch { /* best-effort rotation */ }
+    return pruned;
+}
+
 /** #4175: online consistent snapshot of the unified store (VACUUM INTO,
  *  sqlite only). Default destination lives beside the archive dir so a
  *  backups/ tree grows in one place: sessionsDir/backups/index-<ts>.db.
@@ -67,50 +100,67 @@ export function unifiedBackup(
         const bytes = host.shadow.backupInto(target, { verify: false });
         const verdict = verifySqliteBackupQuickCheck(target);
         if (!verdict.ok) {
-            if (!existedBefore) {
-                try { unlinkSync(target); } catch { /* best-effort cleanup */ }
-                try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
-                try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
-            }
+            if (!existedBefore) cleanupBackupArtifacts(target);
             const error = `backup failed PRAGMA quick_check(1): ${verdict.detail}`;
             host.log("warn", `[persist] unified backup rejected (${target}): ${error}`);
             return { ok: false, error };
         }
         recordBackupOutcome(target, bytes);
-        let pruned = 0;
-        if (defaultTarget) {
-            const keep = Math.max(1, typeof opts.keep === "number" && Number.isFinite(opts.keep) ? Math.floor(opts.keep) : 3);
-            try {
-                const targetResolved = path.resolve(target);
-                const snapshots = readdirSync(backupsDir)
-                    .filter((f) => /^index-.*\.db$/.test(f))
-                    .map((f) => {
-                        const full = join(backupsDir, f);
-                        let mtimeMs = 0;
-                        try { mtimeMs = statSync(full).mtimeMs; } catch { /* skip race */ }
-                        return { full, name: f, mtimeMs };
-                    })
-                    .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
-                for (const item of snapshots.slice(keep)) {
-                    if (path.resolve(item.full) === targetResolved) continue;
-                    try {
-                        unlinkSync(item.full);
-                        pruned++;
-                    } catch { /* best-effort rotation */ }
-                }
-            } catch { /* best-effort rotation */ }
-        }
+        const pruned = defaultTarget ? rotateDefaultBackups(backupsDir, target, opts.keep) : 0;
         host.log("info", `[persist] unified backup written: ${target} (${bytes} bytes${pruned > 0 ? `, rotated ${pruned} old backup(s)` : ""})`);
         return { ok: true, path: target, bytes, pruned };
     } catch (err) {
-        if (!existedBefore && existsSync(target)) {
-            try { unlinkSync(target); } catch { /* best-effort cleanup */ }
-            try { unlinkSync(`${target}-wal`); } catch { /* best-effort cleanup */ }
-            try { unlinkSync(`${target}-shm`); } catch { /* best-effort cleanup */ }
-        }
+        if (!existedBefore && existsSync(target)) cleanupBackupArtifacts(target);
         const error = String(err);
         host.log("warn", `[persist] unified backup failed: ${error}`);
         return { ok: false, error };
+    }
+}
+
+/** Async single-flight backup running `VACUUM INTO` in a background Worker
+ *  thread so `/__bili/storage/backup` never blocks the proxy event loop on
+ *  multi-GB databases. */
+export async function unifiedBackupAsync(
+    host: PersistHost,
+    dst?: string,
+    opts: { keep?: number } = {},
+): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.backupInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup is already in progress — please wait for the active run to finish" };
+    }
+    const backupsDir = join(host.sessionsDir, "backups");
+    const defaultTarget = dst === undefined;
+    const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
+    const existedBefore = existsSync(target);
+    host.backupInProgress = true;
+    try {
+        // Respect explicit own-property shadow.backupInto overrides in unit tests.
+        const customShadowBackup = Object.prototype.hasOwnProperty.call(host.shadow, "backupInto");
+        if (customShadowBackup) {
+            host.shadow.backupInto(target, { verify: false });
+        } else {
+            await runVacuumBackupInWorker(join(host.sessionsDir, "index.db"), target);
+        }
+        const verdict = verifySqliteBackupQuickCheck(target);
+        if (!verdict.ok) {
+            if (!existedBefore) cleanupBackupArtifacts(target);
+            const error = `backup failed PRAGMA quick_check(1): ${verdict.detail}`;
+            host.log("warn", `[persist] unified backup rejected (${target}): ${error}`);
+            return { ok: false, error };
+        }
+        const bytes = statSync(target).size;
+        recordBackupOutcome(target, bytes);
+        const pruned = defaultTarget ? rotateDefaultBackups(backupsDir, target, opts.keep) : 0;
+        host.log("info", `[persist] unified backup written (worker): ${target} (${bytes} bytes${pruned > 0 ? `, rotated ${pruned} old backup(s)` : ""})`);
+        return { ok: true, path: target, bytes, pruned };
+    } catch (err) {
+        if (!existedBefore && existsSync(target)) cleanupBackupArtifacts(target);
+        const error = String(err);
+        host.log("warn", `[persist] unified backup failed: ${error}`);
+        return { ok: false, error };
+    } finally {
+        host.backupInProgress = false;
     }
 }
 
@@ -285,13 +335,22 @@ export async function unifiedCompactAsync(
             };
         }
     }
+    if (host.backupInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup is already in progress — please wait for it to finish before compacting" };
+    }
     host.compactInProgress = true;
     const run = (async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         if (host.compactAbortRequested) {
             return { ok: false, error: "storage compact aborted: shutdown in progress" };
         }
-        const backup = host.unifiedBackup(undefined, { keep: opts.keepBackups });
+        host.backupInProgress = true;
+        let backup: ReturnType<typeof host.unifiedBackup>;
+        try {
+            backup = host.unifiedBackup(undefined, { keep: opts.keepBackups });
+        } finally {
+            host.backupInProgress = false;
+        }
         if (!backup.ok) {
             return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };
         }

@@ -9,6 +9,7 @@ import type {
 import { defaultPrompts } from "./prompts.js";
 import type { Prompts } from "./prompts.js";
 import { orderedRefPair } from "./refs.js";
+import { defaultCountTokens, type TokenCountFn } from "./tokenize.js";
 
 /**
  * Wire protocol of the lane this nudge is rendered for. `undefined` means the
@@ -23,6 +24,14 @@ export interface NudgePromptSections {
   emergencyHeader?: string | null;
   t2Guidance?: string | null;
   t3Guidance?: string | null;
+  /** Override for the `TIER 2` distillation rules block inside T2 nudges:
+   *  `undefined` keeps `prompts.tier2DistillRules`, `null` omits it,
+   *  a string replaces it (e.g. `TIER2_COMPACT_RULES`). */
+  t2Rules?: string | null;
+  /** Override for the `TIER 3` condensation rules block inside T3 nudges:
+   *  `undefined` keeps `prompts.tier3CondenseRules`, `null` omits it,
+   *  a string replaces it (e.g. `TIER3_COMPACT_RULES`). */
+  t3Rules?: string | null;
   /** Override for the `HOW TO COMPRESS` block inside nudges:
    *  `undefined` keeps `prompts.howToCompressRules`, `null` omits it,
    *  a string replaces it (e.g. a 1-line pointer when the full rules are
@@ -69,12 +78,15 @@ function formatBreakdown(bd?: ContextBreakdown): string {
   return `Context breakdown: ${parts.join(" | ")}${growth}`;
 }
 
-function formatTierTargetBlocks(blocks: CompressionBlock[]): string {
+export function formatTierTargetBlocks(
+  blocks: CompressionBlock[],
+  countTokens: TokenCountFn = defaultCountTokens,
+): string {
   if (blocks.length === 0) {
     return "Target blocks: (none — no tier blocks found)";
   }
   const lines = blocks.map((b) => {
-    const summaryTokens = Math.ceil((b.summary ?? "").length / 4);
+    const summaryTokens = countTokens(b.summary ?? "");
     const topic = b.topic ? `  "${b.topic}"` : "";
     return `  ${b.blockId}  ${b.effectiveMessageIds.length} msgs  ${formatK(b.compressedTokens)}→${formatK(summaryTokens)}${topic}`;
   });
@@ -245,9 +257,21 @@ export function formatRanges(
   return formatMergedRanges(mergeRangeEntries(compressible, protectedRanges));
 }
 
-const DEFAULT_T2_GUIDANCE = `Your tier-1 compression summaries have accumulated. Distill them into a single denser tier-2 summary. Use block IDs as boundaries (startId and endId as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-2 block as well — apply HOW TO COMPRESS to those raw messages and the TIER 2 distillation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
+const DEFAULT_T2_GUIDANCE = `Your tier-1 compression summaries have accumulated. Distill them into a single denser tier-2 summary. Use block IDs as boundaries in the header line (e.g. b1–b5). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-2 block as well — apply HOW TO COMPRESS to those raw messages and the TIER 2 distillation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
 
-const DEFAULT_T3_GUIDANCE = `Your tier-2 compression summaries have accumulated. Condense them further into a tier-3 ultra-condensed summary. Use block IDs as boundaries (startId and endId as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-3 block as well — apply HOW TO COMPRESS to those raw messages and the TIER 3 condensation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
+const DEFAULT_T3_GUIDANCE = `Your tier-2 compression summaries have accumulated. Condense them further into a tier-3 ultra-condensed summary. Use block IDs as boundaries in the header line (e.g. b1–b5). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-3 block as well — apply HOW TO COMPRESS to those raw messages and the TIER 3 condensation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
+
+export const TIER2_COMPACT_RULES = `TIER 2 — Distill summaries into durable facts; drop build/test/review process and exact line numbers.
+- Any raw messages between boundary blocks are absorbed: apply HOW TO COMPRESS to raw messages and Distill rules to summaries.
+- KEEP: decisions + rationale ("chose X over Y because Z"), shipped outcomes, lessons ("tried X, failed because Y"), constraints, module/symbol names, [SUPERSEDED]/[OBSOLETE].
+- CARRY VERBATIM: ref-anchored user quotes ("TASK AS OF THIS BLOCK"), still-open "Open objectives:" with refs, and "MEDIA REFS".
+- FORMAT: \`Source: bN+bM (XK→YK tok, Zx). [topic]\`, merge same-topic blocks, 3–5 bullets/block (50–150 tok/block).`;
+
+export const TIER3_COMPACT_RULES = `TIER 3 — Condense distilled summaries into a bare lookup index (drop narrative, process, rationale unless critical constraint).
+- Any raw messages between boundary blocks are absorbed: apply HOW TO COMPRESS to raw messages and Condense rules to summaries.
+- KEEP IN PRIORITY ORDER: 1. shipped outcomes (versions/PRs) · 2. open work + verbatim "Open objectives:" with refs · 3. architectural decisions · 4. critical constraints · 5. verbatim "MEDIA REFS" handles.
+- DROP: multi-sentence context, obsolete/superseded details (note "[N blocks obsolete]"), old lessons.
+- FORMAT: \`Source: bN+bM (XK→YK tok, Zx). [topic]\`, 1–3 one-line facts/block (\`[ID] — [≤8 words]\`, 30–60 tok/block).`;
 
 function tierGuidance(
   tier: 2 | 3,
@@ -256,6 +280,16 @@ function tierGuidance(
   const value = tier === 2 ? sections.t2Guidance : sections.t3Guidance;
   if (value !== undefined) return value;
   return tier === 2 ? DEFAULT_T2_GUIDANCE : DEFAULT_T3_GUIDANCE;
+}
+
+function tierRulesSection(
+  tier: 2 | 3,
+  prompts: Prompts,
+  sections: NudgePromptSections,
+): string | null {
+  const value = tier === 2 ? sections.t2Rules : sections.t3Rules;
+  if (value !== undefined) return value;
+  return tier === 2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules;
 }
 
 function howToCompressSection(
@@ -306,6 +340,7 @@ export function renderNudgeText(
   prompts: Prompts = defaultPrompts,
   sections: NudgePromptSections = {},
   protocol?: NudgeProtocol,
+  countTokens?: TokenCountFn,
 ): RenderedNudge {
   const breakdownStr = formatBreakdown(decision.contextBreakdown);
   const mergedRanges = mergeRangeEntries(
@@ -333,7 +368,7 @@ export function renderNudgeText(
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
     const targets = decision.tierTargetBlocks ?? [];
-    const blockList = formatTierTargetBlocks(targets);
+    const blockList = formatTierTargetBlocks(targets, countTokens);
     const startId = targets[0]?.blockId ?? "b1";
     const endId = targets[targets.length - 1]?.blockId ?? "b5";
     const voice: NudgeVoice = isEmergency ? "emergency" : "gentle";
@@ -341,6 +376,7 @@ export function renderNudgeText(
       ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
       : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
     const guidance = tierGuidance(isT2 ? 2 : 3, sections);
+    const rules = tierRulesSection(isT2 ? 2 : 3, prompts, sections);
     const head = efficiencyNote(prompts, sections);
     return {
       voice,
@@ -354,8 +390,7 @@ export function renderNudgeText(
         blockList,
         `Example: compress({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
         ...(howTo === null ? [] : ["", howTo]),
-        "",
-        isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
+        ...(rules === null ? [] : ["", rules]),
         ...(laneNote === null ? [] : ["", laneNote]),
       ]).join("\n"),
     };

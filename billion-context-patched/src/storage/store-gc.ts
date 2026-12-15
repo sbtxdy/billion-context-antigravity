@@ -1,13 +1,15 @@
 import { statSync } from "node:fs";
 import { log as loggerLog } from "../logger.js";
-import type {
-    GcCandidateRow,
-    GcPlan,
-    GcPlanCandidate,
-    SessionStorageStats,
-    StorageDiskSummary,
-    StoreHost,
-    UnifiedGcCandidate,
+import { putContent, releaseContent } from "./store-cas.js";
+import {
+    sha256Hex,
+    type GcCandidateRow,
+    type GcPlan,
+    type GcPlanCandidate,
+    type SessionStorageStats,
+    type StorageDiskSummary,
+    type StoreHost,
+    type UnifiedGcCandidate,
 } from "./store-types.js";
 import {
     CONTENT_ALGO_DEFLATE,
@@ -23,6 +25,11 @@ import {
  *  commits and checkpoints independently, bounding its WAL growth and
  *  write-lock hold to one batch instead of the whole table. */
 const GC_ZERO_REF_BATCH_SIZE = 2000;
+const RETIRED_TEXT_GC_AGE_MS = 86_400_000;
+const RETIRED_TEXT_GC_MIN_BYTES = 16_384;
+const RETIRED_TEXT_GC_BATCH_SIZE = 500;
+export const RETIRED_TEXT_GC_PLACEHOLDER = "[retired-gc]";
+const RETIRED_TEXT_GC_PLACEHOLDER_HASH = sha256Hex(RETIRED_TEXT_GC_PLACEHOLDER);
 
 const GC_CANDIDATE_SELECT =
     `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
@@ -173,7 +180,17 @@ export function gcPlan(host: StoreHost, archiveAfterDays: number, now: number = 
  *  degrades TRUNCATE→PASSIVE so it never reclaims WAL frames a peer still reads. */
 export function vacuum(host: StoreHost, mode: "full" | "incremental"): void {
     if (mode === "incremental") {
-        host.db.exec("PRAGMA incremental_vacuum");
+        let autoVacuumMode = 0;
+        try {
+            const avRow = host.db.prepare("PRAGMA auto_vacuum").get() as Record<string, unknown> | undefined;
+            autoVacuumMode = Number(avRow ? Object.values(avRow)[0] : 0) || 0;
+        } catch {
+            autoVacuumMode = 0;
+        }
+        // Skip pointless PRAGMA incremental_vacuum when auto_vacuum = 0 (NONE).
+        if (autoVacuumMode !== 0) {
+            host.db.exec("PRAGMA incremental_vacuum");
+        }
         // Converge frames written by an incremental GC sweep without taking a
         // TRUNCATE floor reclaim (#7674); when an explicit journal_size_limit
         // cap is active on a single-writer store, SQLite also reclaims any
@@ -259,10 +276,11 @@ export function gc(
             if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
         }
     }
+    contentRowsDeleted += reclaimRetiredLargeTextMessages(host, now);
     const zero = host.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
     if (zero.n > 0) {
         loggerLog("info", `[#4796] gc: collecting ${zero.n} zero-ref content rows in batches of ${GC_ZERO_REF_BATCH_SIZE}`);
-        contentRowsDeleted += collectZeroRefContent(host, GC_ZERO_REF_BATCH_SIZE);
+        contentRowsDeleted += collectZeroRefContent(host, GC_ZERO_REF_BATCH_SIZE, opts.vacuum === "full");
     }
     if (opts.vacuum === "full") {
         const sizeBefore = dbFileSize(host.state.dbPath);
@@ -303,7 +321,108 @@ export function gc(
  *  in autocommit mode against the latest committed state, and the DELETE
  *  re-filters `refcount <= 0` under its own snapshot — a row that got a
  *  reference back between the two statements is skipped, not deleted. */
-export function collectZeroRefContent(host: StoreHost, batchSize: number): number {
+/** Reclaim oversized (>=16 KiB) text payloads on messages retired >24h ago that
+ *  are no longer referenced by any active block, CCR entry, or media row.
+ *  Preserves PRAGMA foreign_keys = ON by ensuring a tiny placeholder content row
+ *  exists, repointing messages.content_hash to it, and only then releasing the
+ *  old content hash inside the same transaction. */
+function reclaimRetiredLargeTextMessages(host: StoreHost, now: number): number {
+    const cutoff = now - RETIRED_TEXT_GC_AGE_MS;
+    let contentDeleted = 0;
+    let rowsReclaimed = 0;
+    const selectCandidates = host.db.prepare(
+        `SELECT m.session_id, m.seq, m.msg_id, m.content_hash
+         FROM messages m
+         JOIN content c ON c.hash = m.content_hash
+         WHERE m.retired_at IS NOT NULL
+           AND m.retired_at < ?
+           AND c.byte_len >= ?
+           AND m.content_hash != ?
+           AND NOT EXISTS (
+               SELECT 1 FROM message_media mm
+               WHERE mm.session_id = m.session_id AND mm.seq = m.seq
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM blocks b
+               WHERE b.session_id = m.session_id
+                 AND b.active = 1
+                 AND (
+                     b.summary_hash = m.content_hash
+                     OR b.one_hash = m.content_hash
+                     OR (m.seq BETWEEN b.start_seq AND b.end_seq)
+                     OR (m.ref_num IS NOT NULL AND b.start_ref IS NOT NULL AND b.end_ref IS NOT NULL AND m.ref_num BETWEEN b.start_ref AND b.end_ref)
+                 )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM ccr_entries cr
+               WHERE cr.session_id = m.session_id
+                 AND (
+                     cr.content_hash = m.content_hash
+                     OR cr.orig_hash = m.content_hash
+                     OR (m.ref IS NOT NULL AND cr.ccr_key = m.ref)
+                     OR cr.ccr_key = m.msg_id
+                 )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM messages m2
+               WHERE m2.session_id = m.session_id
+                 AND m2.msg_id = m.msg_id
+                 AND m2.content_hash = ?
+           )
+         ORDER BY m.retired_at ASC
+         LIMIT ?`,
+    );
+    const updateMsg = host.db.prepare(
+        `UPDATE messages SET content_hash = ?
+         WHERE session_id = ? AND seq = ? AND content_hash = ?
+           AND retired_at IS NOT NULL AND retired_at < ?`,
+    );
+    const checkContentExists = host.db.prepare("SELECT 1 AS ok FROM content WHERE hash = ?");
+
+    for (;;) {
+        let batch: Array<{ session_id: string; seq: number; msg_id: string; content_hash: string }>;
+        try {
+            batch = selectCandidates.all(
+                cutoff,
+                RETIRED_TEXT_GC_MIN_BYTES,
+                RETIRED_TEXT_GC_PLACEHOLDER_HASH,
+                RETIRED_TEXT_GC_PLACEHOLDER_HASH,
+                RETIRED_TEXT_GC_BATCH_SIZE,
+            ) as Array<{ session_id: string; seq: number; msg_id: string; content_hash: string }>;
+        } catch {
+            break;
+        }
+        if (batch.length === 0) break;
+        let progressed = 0;
+        host.db.transaction(() => {
+            const seenMsgKey = new Set<string>();
+            for (const row of batch) {
+                const msgKey = `${row.session_id}\0${row.msg_id}`;
+                if (seenMsgKey.has(msgKey)) continue;
+                seenMsgKey.add(msgKey);
+                const placeholderHash = putContent(host, RETIRED_TEXT_GC_PLACEHOLDER, RETIRED_TEXT_GC_PLACEHOLDER_HASH);
+                const res = updateMsg.run(placeholderHash, row.session_id, row.seq, row.content_hash, cutoff);
+                if (Number(res.changes ?? 0) > 0) {
+                    releaseContent(host, row.content_hash);
+                    if (!checkContentExists.get(row.content_hash)) {
+                        contentDeleted++;
+                    }
+                    rowsReclaimed++;
+                    progressed++;
+                } else {
+                    releaseContent(host, placeholderHash);
+                }
+            }
+        });
+        if (progressed === 0 || batch.length < RETIRED_TEXT_GC_BATCH_SIZE) break;
+    }
+    if (rowsReclaimed > 0) {
+        loggerLog("info", `[storage] gc: reclaimed ${rowsReclaimed} retired large text message(s) (>24h, >=16 KiB), deleted ${contentDeleted} content row(s)`);
+    }
+    return contentDeleted;
+}
+
+export function collectZeroRefContent(host: StoreHost, batchSize: number, allowTruncate = false): number {
     let deleted = 0;
     let batchNo = 0;
     for (;;) {
@@ -315,15 +434,10 @@ export function collectZeroRefContent(host: StoreHost, batchSize: number): numbe
         const ph = hashes.map(() => "?").join(", ");
         const r = host.db.prepare(`DELETE FROM content WHERE refcount <= 0 AND hash IN (${ph})`).run(...hashes.map((h) => h.hash));
         deleted += Number(r.changes);
-        // Best-effort shrink between batches: committed frames move into
-        // the main db and the WAL file truncates back to the cap
-        // (#3250 discipline). This stays TRUNCATE under #7674: gc is an
-        // explicit operator action (?gc=full / admin), so the reclaim is
-        // a requested shrink, not the implicit engine-internal truncate
-        // the corruption came from. A busy checkpoint loses nothing — the
-        // next batch retries.
+        // Non-full GC paths stay PASSIVE so routine maintenance never triggers
+        // an implicit WAL TRUNCATE floor reclaim (#7674).
         try {
-            const checkpointMode = host.activeForeignWriter() === null ? "TRUNCATE" : "PASSIVE";
+            const checkpointMode = allowTruncate && host.activeForeignWriter() === null ? "TRUNCATE" : "PASSIVE";
             host.db.prepare(`PRAGMA wal_checkpoint(${checkpointMode})`).get();
         } catch { /* best-effort; retried by the next batch */ }
         if (batchNo % 10 === 0 || hashes.length < batchSize) {

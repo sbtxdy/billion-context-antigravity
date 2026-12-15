@@ -1,7 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { unlinkWithRetrySync } from "../fs-retry.js";
 import { log as loggerLog } from "../logger.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
+import { checkBackupDiskSpaceSync } from "./backup-worker.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { recordBackupOutcome, recordIntegrityOutcome, recordSecondProcessOwner } from "./runtime-status.js";
@@ -249,6 +251,13 @@ export function openUnifiedStore(
             db.exec(pragma);
         }
         migrateSchema(db);
+        // Probe-create status+updated_at composite index on upgraded databases
+        // (new databases also get it via STORAGE_DDL_V1_CORE).
+        try {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_status_updated ON sessions(status, updated_at)");
+        } catch {
+            /* best-effort on restricted/corrupt schemas */
+        }
     } catch (err) {
         // The handle we just opened must not leak when the file turns out
         // to be corrupt: the #2771 fallback tells operators to MOVE the
@@ -263,10 +272,10 @@ export function openUnifiedStore(
         // sharedTopology so Windows EBUSY does not block recovery.
         try { db.close(); } catch { /* ignore */ }
         if (wrotePeerLock && peerLockPath !== null) {
-            try { unlinkSync(peerLockPath); } catch { /* best-effort */ }
+            try { unlinkWithRetrySync(peerLockPath); } catch { /* best-effort */ }
         }
         if (wrotePrimaryLock && readLockPid(lockPath).pid === process.pid) {
-            try { unlinkSync(lockPath); } catch { /* best-effort */ }
+            try { unlinkWithRetrySync(lockPath); } catch { /* best-effort */ }
         }
         const detail = sqliteCorruptionDetail(err);
         if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
@@ -360,6 +369,17 @@ export function closeUnifiedStore(host: StoreHost): void {
     // every committable frame into the main db without touching the WAL
     // file: the replay tail is converged, the floor is not reclaimed from
     // under a live successor.
+    // Best-effort query-planner stats refresh before closing a live writable DB.
+    if (host.db.open) {
+        try {
+            const q = host.db.prepare("PRAGMA query_only").get() as Record<string, unknown> | undefined;
+            if (!Number(q ? Object.values(q)[0] : 0)) {
+                host.db.exec("PRAGMA optimize");
+            }
+        } catch {
+            /* best-effort: never fail shutdown on optimize */
+        }
+    }
     try {
         host.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
     } catch (err) {
@@ -398,7 +418,7 @@ export function closeUnifiedStore(host: StoreHost): void {
     }
     if (host.state.peerLockPath !== null) {
         try {
-            unlinkSync(host.state.peerLockPath);
+            unlinkWithRetrySync(host.state.peerLockPath);
         } catch {
             /* best-effort cleanup of own peer lock */
         }
@@ -411,7 +431,7 @@ export function closeUnifiedStore(host: StoreHost): void {
             const parsed = JSON.parse(readFileSync(host.state.lockPath, "utf8")) as { pid?: unknown };
             const pid = typeof parsed.pid === "number" ? parsed.pid : null;
             if (pid === process.pid) {
-                unlinkSync(host.state.lockPath);
+                unlinkWithRetrySync(host.state.lockPath);
             } else {
                 loggerLog("info", `[storage] leaving ${host.state.lockPath} in place on close: it records pid ${pid}, not ours (${process.pid}) — the first live writer owns the file's lifetime (#8167)`);
             }
@@ -448,15 +468,17 @@ export function backupStoreInto(host: StoreHost, dstPath: string, opts: { verify
     if (existsSync(dstPath)) {
         throw new Error(`[storage] backup target already exists: ${dstPath}`);
     }
-    mkdirSync(dirname(dstPath), { recursive: true });
+    const targetDir = dirname(dstPath);
+    mkdirSync(targetDir, { recursive: true });
+    checkBackupDiskSpaceSync(targetDir, host.state.dbPath);
     const quoted = dstPath.replace(/'/g, "''");
     host.db.exec(`VACUUM INTO '${quoted}'`);
     if (opts.verify !== false) {
         const verdict = verifySqliteBackupQuickCheck(dstPath);
         if (!verdict.ok) {
-            try { unlinkSync(dstPath); } catch { /* best-effort cleanup */ }
-            try { unlinkSync(`${dstPath}-wal`); } catch { /* best-effort cleanup */ }
-            try { unlinkSync(`${dstPath}-shm`); } catch { /* best-effort cleanup */ }
+            try { unlinkWithRetrySync(dstPath); } catch { /* best-effort cleanup */ }
+            try { unlinkWithRetrySync(`${dstPath}-wal`); } catch { /* best-effort cleanup */ }
+            try { unlinkWithRetrySync(`${dstPath}-shm`); } catch { /* best-effort cleanup */ }
             throw new Error(`[storage] backup failed PRAGMA quick_check(1): ${verdict.detail}`);
         }
     }

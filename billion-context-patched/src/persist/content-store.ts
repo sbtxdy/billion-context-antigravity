@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import type { MessageContentStore } from "acp-kernel";
+import { renameWithRetrySync } from "../fs-retry.js";
 import { contentStorePinned } from "../knobs.js";
 import { VERSION } from "../version.js";
 import {
@@ -151,7 +152,7 @@ export function saveContentStore(host: PersistHost, session: Session): boolean {
         mkdirSync(path.dirname(abs), { recursive: true });
         const text = JSON.stringify(session.contentStore);
         durableWriteFile(tmp, text, 0o600);
-        renameSync(tmp, abs);
+        renameWithRetrySync(tmp, abs);
         session.contentStoreDirty = false;
         return true;
     } catch (err) {

@@ -33,6 +33,8 @@ export function defaultConfig(
       minCompressRange: 5000,
       maxSummaryLength: 20000,
       minSummaryLength: 50,
+      cjkWeightedGates: false,
+      partialPrefixCommit: false,
     },
     protectedTools: [],
     protectedLatestTools: [],

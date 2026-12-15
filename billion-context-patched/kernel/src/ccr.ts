@@ -29,6 +29,7 @@ import {
   sliceStoredText,
   type CcrPreviewTier,
 } from "./ccr-preview.js";
+import { normalizeBareToolName } from "./ccr-preview-patterns.js";
 import { join } from "node:path";
 
 function isGooglePureTextFrPart(sub: unknown): sub is { text: string } {
@@ -160,32 +161,19 @@ export const STORED_PLACEHOLDER_MARKER = "[acp-stored";
 export const RETRIEVED_ID_PREFIX = "acp_retrieved_";
 
 const KIND_LABELS: Record<string, string> = {
-  bash: "shell output",
-  shell: "shell output",
-  exec: "shell output",
-  execute_command: "shell output",
-  run_command: "shell output",
-  run: "shell output",
-  terminal: "shell output",
-  read: "file read",
-  read_file: "file read",
-  view_file: "file read",
-  cat: "file read",
-  open: "file read",
-  grep: "search output",
-  rg: "search output",
-  search: "search output",
-  glob: "search output",
-  find: "search output",
-  webfetch: "web fetch",
-  web_fetch: "web fetch",
-  fetch: "web fetch",
-  curl: "web fetch",
+  bash: "shell output", shell: "shell output", exec: "shell output", exec_batch: "shell output",
+  execute_command: "shell output", run_command: "shell output", run: "shell output", terminal: "shell output",
+  read: "file read", read_file: "file read", read_slices: "file read", quick_outline: "file read",
+  view_file: "file read", cat: "file read", open: "file read", get_file: "file read",
+  grep: "search results", grep_search: "search results", rg: "search results", search: "search results",
+  glob: "search results", find: "search results", find_by_name: "search results", batch_search: "search results",
+  webfetch: "web fetch", web_fetch: "web fetch", fetch: "web fetch", curl: "web fetch",
 };
 
 export function classifyKind(toolName?: string): string {
   if (!toolName) return "tool result";
-  return KIND_LABELS[toolName.toLowerCase()] ?? "tool result";
+  const lower = toolName.toLowerCase();
+  return KIND_LABELS[lower] ?? KIND_LABELS[normalizeBareToolName(toolName).toLowerCase()] ?? "tool result";
 }
 
 function groupThousands(value: number): string {

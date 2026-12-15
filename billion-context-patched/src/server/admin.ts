@@ -2,7 +2,7 @@ import http from "node:http";
 import fs from "node:fs";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
-import { captureRestartConfigValues, loadConfigFile, loadOptions, parseCompressSettings, type ProxyOptions } from "../config.js";
+import { captureRestartConfigValues, configFileEpoch, loadConfigFile, loadOptions, parseCompressSettings, type ProxyOptions } from "../config.js";
 import { resetRoutingDiagCaches } from "./routing.js";
 import { resolveBillingPrice } from "../billing.js";
 import { gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
@@ -249,6 +249,7 @@ interface ConfigReloadState {
     lastConfigReloadedAt: number | null;
     configRestartRequired: boolean;
     bootRestartSnapshot: Record<string, string>;
+    loadedConfigEpoch: string | null;
 }
 
 const configReloadStateByOpts = new WeakMap<ProxyOptions, ConfigReloadState>();
@@ -268,6 +269,7 @@ function getConfigReloadState(opts: ProxyOptions, bootSnapshot?: Record<string, 
             lastConfigReloadedAt: null,
             configRestartRequired: false,
             bootRestartSnapshot: bootSnapshot ?? captureRestartConfigSnapshot(),
+            loadedConfigEpoch: configFileEpoch(),
         };
         configReloadStateByOpts.set(opts, state);
     }
@@ -316,6 +318,7 @@ function applyHotReloadedOptions(
     for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
     Object.assign(opts.namedProviders, fresh.namedProviders ?? {});
     state.lastConfigReloadedAt = Date.now();
+    state.loadedConfigEpoch = configFileEpoch();
     state.configRestartRequired = restartSnapshotsDiffer(state.bootRestartSnapshot, restartSnapshot);
     return { routeNames: Object.keys(opts.routes) };
 }
@@ -483,7 +486,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
         const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, lastConfigReloadedAt: reloadState.lastConfigReloadedAt, configRestartRequired: reloadState.configRestartRequired, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, lastConfigReloadedAt: reloadState.lastConfigReloadedAt, configRestartRequired: reloadState.configRestartRequired, configEpoch: reloadState.loadedConfigEpoch, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     if (req.method === "GET" && req.url === "/__bili/dashboard-health") {
@@ -806,7 +809,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             const keep = keepParsed.value;
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            const result = store.unifiedBackup(dst, keep !== undefined ? { keep } : undefined);
+            const result = await store.unifiedBackupAsync(dst, keep !== undefined ? { keep } : undefined);
             if (result.ok) invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}${keep !== undefined ? ` keep=${keep}` : ""}`);
             writeAdminJson(res, result.ok ? 200 : 409, result);
@@ -929,6 +932,7 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
         routes: routeNames,
         lastConfigReloadedAt: reloadState.lastConfigReloadedAt,
         configRestartRequired: reloadState.configRestartRequired,
+        configEpoch: reloadState.loadedConfigEpoch,
     }));
 }
 

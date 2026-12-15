@@ -43,8 +43,26 @@ export function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefin
     return view;
 }
 
+let skipBoundedSnapshotDepth = 0;
+
+/** Scoped pure-sqlite optimization: skip envelope-only `boundedFoldedSnapshot`
+ *  while preserving `buildRecordForSave` lazy hydration, `currentContextObservation`,
+ *  `publicSnapshotStoredRefs`, and `biliVersion`/`storageMode` metadata. */
+export function withSkippedBoundedSnapshot<T>(fn: () => T): T {
+    skipBoundedSnapshotDepth++;
+    try {
+        return fn();
+    } finally {
+        skipBoundedSnapshotDepth--;
+    }
+}
+
 export function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full"): PersistedSession {
-    const snapshot = boundedFoldedSnapshot(session);
+    const snapshot = skipBoundedSnapshotDepth > 0
+        ? (session.lastMessagesFolded === true && Array.isArray(session.lastMessages) && session.lastMessages.length > 0 && persistTailTokens() > 0
+            ? session.lastMessages
+            : undefined)
+        : boundedFoldedSnapshot(session);
     const observation = currentContextObservation(session);
     if (session.pluginSnapshot && session.contentStore) {
         const previous = session.metadata.publicSnapshotStoredRefs;

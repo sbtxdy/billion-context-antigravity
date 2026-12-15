@@ -17,49 +17,14 @@ import {
     type SearchDoc,
     type SearchResult,
 } from "acp-kernel";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve as resolvePath } from "node:path";
-import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { ccrEnabled, contentStoreOf, retrieveToolName } from "./ccr-store.js";
 import { safePrefix } from "./text-safe.js";
-import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
+import { decompressInlineCharLimit, spillDecompressBody, toFilePointer } from "./decompress-export.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { describeRestorable, parseImageRef, type IndexedImage } from "./image-restore.js";
-
-/** Bounded retention for large-decompress temp files. Each decompress with
- *  body > 10000 writes one file under tmpdir(); the reaper unlinks oldest past
- *  BILI_DECOMPRESS_TMP_CAP (default 50) and beforeExit cleans all. */
-type TrackedTempFile = { path: string; mtimeMs: number };
-const trackedTempFiles: TrackedTempFile[] = [];
-
-function getDecompressTmpCap(): number {
-    return knobDecompressTmpCap();
-}
-
-function reapTempFiles(): void {
-    const cap = getDecompressTmpCap();
-    while (trackedTempFiles.length > cap) {
-        trackedTempFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
-        const oldest = trackedTempFiles.shift();
-        if (!oldest) break;
-        try {
-            unlinkSync(oldest.path);
-        } catch {}
-    }
-}
-
-process.on("beforeExit", () => {
-    for (const f of trackedTempFiles) {
-        try {
-            unlinkSync(f.path);
-        } catch {}
-    }
-    trackedTempFiles.length = 0;
-});
 
 /** Shared ctx shape used by both the chat and responses compress loops. */
 export type ProxyToolCtx = {
@@ -72,78 +37,6 @@ export type ProxyToolCtx = {
     session: Session;
     log: (msg: string) => void;
 };
-
-/** #2204: classify a toFile target BEFORE touching the filesystem. Plain paths
- *  (POSIX, Windows drive letters `C:\x`/`c:/x`, UNC) go through path.resolve as
- *  before. A `scheme://` form whose scheme has ≥2 characters is a URI, not a
- *  path — single-letter "schemes" are drive letters, never URIs (`C://x` stays
- *  a path): `file://` resolves via fileURLToPath, every other scheme (host
- *  virtual files, e.g. OMP's `local://`) is refused up front. bili has no
- *  resolver for it and must not mkdir a directory named after its scheme. */
-function resolveToFileTarget(target: string): { resolved?: string; refusal?: string } {
-    const uri = target.match(/^([a-zA-Z][a-zA-Z0-9+.\-]*):\/\//);
-    if (uri && uri[1]!.length >= 2) {
-        const scheme = uri[1]!.toLowerCase();
-        if (scheme === "file") {
-            try {
-                return { resolved: fileURLToPath(new URL(target)) };
-            } catch (e) {
-                return { refusal: `malformed file:// URI "${target}" (${String(e)})` };
-            }
-        }
-        return { refusal: `unsupported virtual URI scheme "${scheme}" in toFile "${target}" — bili writes to the local filesystem only; pass an actual filesystem path (absolute, or relative to the proxy cwd) or a file:// URI` };
-    }
-    return { resolved: resolvePath(target) };
-}
-
-/** #2204: shared failure receipt for export paths. Starts with "[decompress
- *  FAILED:" so the wire loop's repeat-failure guard (loop/core.ts) and the
- *  plugin-mode success-header detection (plugin.ts) both read it as a failure;
- *  labels the preview as NOT a completed export, keeps the OS reason, and gives
- *  a recoverable retry. */
-function exportFailureReceipt(path: string, err: unknown, body: string): ProxyToolResult {
-    const preview = safePrefix(body, 4000);
-    const scope = preview.length < body.length ? `partial content follows (${preview.length} of ${body.length} chars)` : "full content follows";
-    return toolFail(
-        `[decompress FAILED: could not write export to ${path}: ${String(err)}]\n` +
-        `The export did NOT complete — ${scope}. Retry with a writable filesystem path, or omit toFile to restore inline.\n` +
-        preview,
-    );
-}
-
-/** #1691: honor the documented `toFile` argument. A non-empty string writes the
- *  restore to the caller's path regardless of body size (never inflates context;
- *  relative paths resolve against the proxy cwd). An explicit destination is an
- *  intentional artifact, so it is deliberately NOT pushed into trackedTempFiles —
- *  the reaper/beforeExit cleanup must never remove a file asked for by name.
- *  Returns null when toFile was omitted so the caller uses its default; otherwise
- *  a status-carrying result (#2204) — success pointer on write, toolFail receipt
- *  when the target is refused or the write fails. Never a bare string, so no
- *  caller can re-wrap a failure as toolOk. */
-function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string): ProxyToolResult | null {
-    const raw = args.toFile;
-    if (raw === undefined || raw === null) return null;
-    if (typeof raw !== "string") {
-        ctx.log(`[acp-decompress] toFile must be a string (got ${typeof raw}) — using default output`);
-        return null;
-    }
-    const target = raw.trim();
-    if (target === "") return null;
-    const t = resolveToFileTarget(target);
-    if (t.refusal !== undefined) {
-        ctx.log(`[acp-decompress] toFile refused before any file operation: ${t.refusal}`);
-        return toolFail(`[decompress FAILED: ${t.refusal}]`);
-    }
-    const resolved = t.resolved!;
-    try {
-        mkdirSync(dirname(resolved), { recursive: true });
-        writeFileSync(resolved, body, { encoding: "utf8", mode: 0o600 });
-        return toolOk(`${header}\nContent (${body.length} chars) written to: ${resolved}\nUse the read tool to access it.`);
-    } catch (e) {
-        ctx.log(`[acp-decompress] toFile write failed: ${resolved} — ${String(e)}`);
-        return exportFailureReceipt(resolved, e, body);
-    }
-}
 
 /** Resolve a decompress request to a result string, honoring the `full` flag
  *  and the cross-round original-content cache on the session.
@@ -245,20 +138,10 @@ export function resolveDecompress(
     }
 
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
-    const toFileOut = toFilePointer(args, ctx, header, body);
+    const toFileOut = toFilePointer(args, ctx.log, header, body);
     if (toFileOut !== null) return toFileOut;
-    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
-    if (outPath) {
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
+    if (body.length > decompressInlineCharLimit(ctx.session)) {
+        return spillDecompressBody({ blockId, header, body });
     }
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
     // whole-block restore hands the block's re-summarization material back to
@@ -485,28 +368,17 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     const header = `[Block ${block.blockId} content — ${startEff}–${endEff}${redirectLabel} — ${parts.length} item(s)]`;
     let injText: string;
     const body = parts.join("\n\n");
-    const toFileOut = toFilePointer(args, ctx, header, body);
+    const toFileOut = toFilePointer(args, ctx.log, header, body);
     if (toFileOut !== null) {
         // #2204: a refused or unwritable export is a hard failure — return the
         // receipt directly. Nothing reached the channel, so no injection is
         // queued and no restore is counted; the block stays untouched.
         if (toFileOut.outcome === "failure") return toFileOut;
         injText = toFileOut.text;
-    } else if (body.length > 10000) {
-        const safeBlockId = block.blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-        // [#1207 review F4] Span in the filename; each spill owns its path even when sessions
-        // reuse block and span ids in the same millisecond (#6191). 0600: folded conversation
-        // content is not world-readable on multi-user hosts.
-        const outPath = join(tmpdir(), `acp-decompress-${safeBlockId}-${startRaw}-${endRaw}-${randomUUID()}.txt`);
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            injText = `${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`;
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
+    } else if (body.length > decompressInlineCharLimit(ctx.session)) {
+        const spilled = spillDecompressBody({ blockId: block.blockId, spanTag: `${startRaw}-${endRaw}`, header, body });
+        if (spilled.outcome === "failure") return spilled;
+        injText = spilled.text;
     } else {
         injText = `${header}\n${body}`;
     }

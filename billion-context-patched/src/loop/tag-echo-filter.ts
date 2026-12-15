@@ -278,6 +278,58 @@ const TOOL_TYPED_OPEN = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*?)?" + TOOL_TYPE
 const TOOL_TYPED_PAIR = new RegExp(TOOL_TYPED_OPEN.source + "[\\s\\S]*?\x3c\\/" + NAME + ">");
 const CLOSE_HEAD = "\x3c/";
 const CLOSE_NAME_ANCHORED = new RegExp("^" + NAME);
+// Pre-compiled global/probe variants hoisted out of hot loops (reset lastIndex before exec loops).
+const PAIRED_G = new RegExp(PAIRED.source, "g");
+const SELF_CLOSE_G = new RegExp(SELF_CLOSE.source, "g");
+const LONE_OPEN_G = new RegExp(LONE_OPEN.source, "g");
+const MANGLED_OPEN_G = new RegExp(MANGLED_OPEN.source, "g");
+const LONE_CLOSE_G = new RegExp(LONE_CLOSE.source, "g");
+const ORPHAN_REF_CLOSE_G = new RegExp(ORPHAN_REF_CLOSE.source, "g");
+const DEAD_REF_CLOSE_PROBE = new RegExp(DEAD_REF_CLOSE.source);
+// CommonMark fenced code block state (mirrors adapter-google.ts TurnBleedFence):
+// examples discussing [Compressed conversation section], 📦 [ACP], or <acp ...>
+// inside ``` / ~~~ fences must pass through verbatim without swallowing the block or tail.
+interface FenceState { inFence: boolean; char: string; len: number; }
+const FENCE_EMPTY: FenceState = { inFence: false, char: "", len: 0 };
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_PREFIX_RE = /^ {0,3}[`~]{0,2}$/;
+const stripCr = (s: string): string => (s.endsWith("\r") ? s.slice(0, -1) : s);
+function fenceStep(line: string, st: FenceState): FenceState | null {
+    const m = FENCE_LINE_RE.exec(line);
+    if (m === null) return null;
+    const run = m[1], ch = run[0], rest = line.slice(m[0].length);
+    if (st.inFence) return ch === st.char && run.length >= st.len && rest.trim() === "" ? FENCE_EMPTY : null;
+    return ch === "`" && rest.includes("`") ? null : { inFence: true, char: ch, len: run.length };
+}
+function couldBeFencePrefix(s: string, inFence: boolean): boolean {
+    const m = FENCE_LINE_RE.exec(s);
+    if (m !== null) {
+        const rest = s.slice(m[0].length);
+        return !(m[1][0] === "`" && rest.includes("`")) && (!inFence || rest.trim() === "");
+    }
+    return FENCE_PREFIX_RE.test(s);
+}
+function splitMarkdownFenceSegments(text: string): Array<{ text: string; fenced: boolean }> {
+    const out: Array<{ text: string; fenced: boolean }> = [];
+    let st: FenceState = FENCE_EMPTY, cur = "", pos = 0;
+    while (pos < text.length) {
+        const nl = text.indexOf("\n", pos), end = nl < 0 ? text.length : nl + 1;
+        const lineWithNl = text.slice(pos, end), line = stripCr(nl < 0 ? lineWithNl : lineWithNl.slice(0, -1));
+        const next = fenceStep(line, st);
+        if (!st.inFence && next !== null) {
+            if (cur.length > 0) { out.push({ text: cur, fenced: false }); cur = ""; }
+            cur = lineWithNl; st = next;
+        } else if (st.inFence && next !== null) {
+            out.push({ text: cur + lineWithNl, fenced: true }); cur = ""; st = next;
+        } else cur += lineWithNl;
+        pos = end;
+    }
+    if (cur.length > 0) out.push({ text: cur, fenced: st.inFence });
+    return out;
+}
+function hasFenceMarker(text: string): boolean {
+    return text.includes("```") || text.includes("~~~");
+}
 const HOLD_LIMIT = 128;
 // Hold cap for a definite unterminated opening tail — far beyond any real tag
 // opening; beyond this the tail is dropped instead of held or passed through.
@@ -341,24 +393,19 @@ function degenCloseAfterRef(s: string): { start: number; end: number } | null {
  *  orphans — a close inside any pair protects the refs run it terminates
  *  (#1720 prose-wearing pairs keep their content). */
 function orphanCloseSpans(s: string): { start: number; end: number }[] {
-    const events: { idx: number; open: boolean }[] = [];
-    const reO = new RegExp(LONE_OPEN.source, "g");
-    const reC = new RegExp(LONE_CLOSE.source, "g");
+    const events: { idx: number; end: number; open: boolean }[] = [];
+    LONE_OPEN_G.lastIndex = 0;
+    LONE_CLOSE_G.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = reO.exec(s)) !== null) events.push({ idx: m.index, open: true });
-    while ((m = reC.exec(s)) !== null) events.push({ idx: m.index, open: false });
+    while ((m = LONE_OPEN_G.exec(s)) !== null) events.push({ idx: m.index, end: m.index + m[0].length, open: true });
+    while ((m = LONE_CLOSE_G.exec(s)) !== null) events.push({ idx: m.index, end: m.index + m[0].length, open: false });
     events.sort((a, b) => a.idx - b.idx);
     const spans: { start: number; end: number }[] = [];
     let depth = 0;
     for (const ev of events) {
-        if (ev.open) {
-            depth++;
-        } else if (depth === 0) {
-            const cm = new RegExp(LONE_CLOSE.source).exec(s.slice(ev.idx));
-            if (cm) spans.push({ start: ev.idx, end: ev.idx + cm[0].length });
-        } else {
-            depth--;
-        }
+        if (ev.open) depth++;
+        else if (depth === 0) spans.push({ start: ev.idx, end: ev.end });
+        else depth--;
     }
     return spans;
 }
@@ -438,7 +485,8 @@ const MARKER_HEAD_PREFIX = /^[^\x00-\x7F](?:[ \t])?(?:\[ACP\]|\[ACP|\[AC|\[A|\[)
 export const MARKER_LINE = /^\p{So}(?:[ \t])?\[ACP\][^\n]*\n?/gmu;
 
 export function stripMarkerLines(text: string): string {
-    return text.replace(MARKER_LINE, "");
+    if (!hasFenceMarker(text)) return text.replace(MARKER_LINE, "");
+    return splitMarkdownFenceSegments(text).map((s) => (s.fenced ? s.text : s.text.replace(MARKER_LINE, ""))).join("");
 }
 
 // #4106: input-side attestation for the DEAD_REF_CLOSE gate. Evidence produced
@@ -463,16 +511,7 @@ function laterChannelAttested(text: string): boolean {
  *  carries the input-side evidence computed once on the ORIGINAL text
  *  (#4106); `out !== text` adds this pass's own earlier-channel removals as
  *  evidence. */
-function stripPass(text: string, dropToolCallEmission: boolean, requestText: string | undefined, attested: boolean): string {
-    // A whole-field tool-call emission first: the field IS the call, so the
-    // span goes whole (see toolCallEmissionSpan). Gated by the caller; the
-    // m00885 echo check keeps a span the user asked to be emitted verbatim.
-    if (dropToolCallEmission) {
-        const span = toolCallEmissionSpan(text);
-        if (span !== null && !emissionEchoesRequest(text.slice(span.start, span.end), requestText)) {
-            text = text.slice(span.end);
-        }
-    }
+function stripPass(text: string, attested: boolean): string {
     // A wrapped-turn imitation first, whole: it swallows the model's turn, and
     // leaving its payload behind hands the client the orphan markup that makes
     // the turn unusable. Each pass removes at least the head, so this ends.
@@ -500,7 +539,7 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         out = out.slice(0, open.index);
         break;
     }
-    out = out.replace(new RegExp(PAIRED.source, "g"), "");
+    out = out.replace(PAIRED_G, "");
     // #2023: a refs run sitting directly against an UNMATCHED close is residue
     // (its open was consumed elsewhere or never came) and goes with the close.
     // A close inside any pair — even a prose-wearing one — belongs to that
@@ -517,12 +556,12 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         }
     }
     out = out
-        .replace(new RegExp(PAIRED.source, "g"), "")
+        .replace(PAIRED_G, "")
         .replace(DEGEN_PAIR, "")
-        .replace(new RegExp(SELF_CLOSE.source, "g"), "")
-        .replace(new RegExp(LONE_OPEN.source, "g"), "")
-        .replace(new RegExp(MANGLED_OPEN.source, "g"), "")
-        .replace(new RegExp(LONE_CLOSE.source, "g"), "")
+        .replace(SELF_CLOSE_G, "")
+        .replace(LONE_OPEN_G, "")
+        .replace(MANGLED_OPEN_G, "")
+        .replace(LONE_CLOSE_G, "");
     // #2862: dead ref-close units (ref + unterminated close head, mid-text or
     // at EOF). Position matters twice: BEFORE the truncate passes — TRUNC_CLOSE
     // eats the \x3c/name tail first and would leave the bare ref behind (the
@@ -538,12 +577,12 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
     // and stays content-preserved (#1760); such sightings remain observable via
     // the residue audits.
     if (attested || out !== text) {
-        out = out.replace(new RegExp(DEAD_REF_CLOSE.source, "g"), "");
+        out = out.replace(DEAD_REF_CLOSE, "");
     }
     out = out
-        .replace(new RegExp(TRUNC_OPEN.source), "")
-        .replace(new RegExp(TRUNC_CLOSE.source), "")
-        .replace(new RegExp(TRUNC_REF_CLOSE.source), "")
+        .replace(TRUNC_OPEN, "")
+        .replace(TRUNC_CLOSE, "")
+        .replace(TRUNC_REF_CLOSE, "")
         .replace(MARKER_LINE, "");
     return stripBiliArtifacts(out);
 }
@@ -563,10 +602,27 @@ const STRIP_PASS_CAP = 8;
  *  residue; a repeated call may peel further (the CPU bound outranks
  *  completeness there, see the STRIP_PASS_CAP note above). */
 export function stripAcpTags(text: string, dropToolCallEmission = false, requestText?: string): string {
-    const attested = laterChannelAttested(text);
     let out = text;
+    const attested = hasFenceMarker(out)
+        ? splitMarkdownFenceSegments(out).some((s) => !s.fenced && laterChannelAttested(s.text))
+        : laterChannelAttested(out);
     for (let i = 0; i < STRIP_PASS_CAP; i++) {
-        const next = stripPass(out, dropToolCallEmission, requestText, attested);
+        let cur = out;
+        if (dropToolCallEmission) {
+            const span = toolCallEmissionSpan(cur);
+            if (span !== null && !emissionEchoesRequest(cur.slice(span.start, span.end), requestText)) cur = cur.slice(span.end);
+        }
+        let next = "";
+        if (!hasFenceMarker(cur)) {
+            next = stripPass(cur, attested);
+        } else {
+            for (const seg of splitMarkdownFenceSegments(cur)) {
+                if (seg.fenced) { next += seg.text; continue; }
+                const cut = headBlockCut(seg.text);
+                next += stripPass(seg.text, attested);
+                if (cut >= 0) break;
+            }
+        }
         if (next === out) return out;
         out = next;
     }
@@ -667,6 +723,7 @@ const TC_OPEN_AT_START = /^\x3c(?:antml:)?(?:function_calls|function|parameter|p
 const TC_PARAM_REF = /\x3c(?:antml:)?parameter(?:\s*=\s*["']?ref["']?|\s+name\s*=\s*["']ref["'])?[^<>]*\x3e\s*m\d{4,}\s*\x3c\/(?:antml:)?parameter/i;
 const TC_PARAM_SUMMARY = /\x3c(?:antml:)?parameter(?:\s*=\s*["']?summary["']?|\s+name\s*=\s*["']summary["'])?[^<>]*\x3e/i;
 const TC_CLOSE = /\x3c\/(?:antml:)?(?:function_calls|function|parameter|parameters|invoke|tool_calls|tool_call)\b[^<>]*\x3e/i;
+const TC_CLOSE_G = new RegExp(TC_CLOSE.source, "gi");
 const TC_ORPHAN_HEAD = /^\s*\x3c\/(?:antml:)?(?:function_calls|function|parameter|parameters|invoke|tool_calls|tool_call)\b/;
 const TC_TAG_STRIP = /\x3c\/?(?:antml:)?(?:function_calls|function|parameter|parameters|invoke|tool_calls|tool_call)\b[^<>]*\x3e/gi;
 // Raw-wire whitespace: inside a JSON body, the gap between the markup and
@@ -688,7 +745,9 @@ export function toolCallEmissionSpan(text: string): { start: number; end: number
     if (t.length === 0 || !TC_OPEN_AT_START.test(t)) return null;
     if (!TC_PARAM_REF.test(t) || !TC_PARAM_SUMMARY.test(t)) return null;
     let end = -1;
-    for (const m of t.matchAll(new RegExp(TC_CLOSE.source, "gi"))) end = m.index + m[0].length;
+    TC_CLOSE_G.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = TC_CLOSE_G.exec(t)) !== null) end = m.index + m[0].length;
     if (end === -1) return null;
     return { start: lead, end: lead + end };
 }
@@ -808,7 +867,49 @@ const HEAD_PREFIX_TAIL = new RegExp("(?:^|\n)(" + [...new Set([
     ...prefixAlts(FORGED_SUMMARY_HEADER, 1),
 ])].join("|") + ")$");
 
-
+function withFenceBypass(inner: TagEchoFilter, isBlocked?: () => boolean): TagEchoFilter {
+    let fence: FenceState = FENCE_EMPTY, lineBuf = "", atLineStart = true, inputChars = 0, outputChars = 0;
+    return {
+        push(delta: string): string {
+            inputChars += delta.length;
+            let i = 0, out = "";
+            while (i < delta.length) {
+                const nl = delta.indexOf("\n", i), end = nl < 0 ? delta.length : nl + 1, slice = delta.slice(i, end);
+                i = end;
+                if (fence.inFence) {
+                    out += slice;
+                    if (nl >= 0) {
+                        if (atLineStart) fence = fenceStep(stripCr(lineBuf + slice.slice(0, -1)), fence) ?? fence;
+                        lineBuf = ""; atLineStart = true;
+                    } else if (atLineStart && !couldBeFencePrefix(lineBuf += slice, true)) { lineBuf = ""; atLineStart = false; }
+                } else if (!atLineStart || isBlocked?.()) {
+                    out += inner.push(lineBuf + slice);
+                    lineBuf = ""; atLineStart = nl >= 0;
+                } else if (nl >= 0) {
+                    const full = lineBuf + slice; lineBuf = ""; atLineStart = true;
+                    const next = fenceStep(stripCr(full.slice(0, -1)), fence);
+                    if (next !== null) { out += inner.flush() + full; fence = next; } else out += inner.push(full);
+                } else if (!couldBeFencePrefix(lineBuf += slice, false)) {
+                    out += inner.push(lineBuf); lineBuf = ""; atLineStart = false;
+                }
+            }
+            outputChars += out.length;
+            return out;
+        },
+        flush(): string {
+            let out = "";
+            if (fence.inFence) { lineBuf = ""; fence = FENCE_EMPTY; }
+            else if (lineBuf.length > 0) {
+                const buf = lineBuf; lineBuf = "";
+                out = !isBlocked?.() && fenceStep(stripCr(buf), fence) !== null ? inner.flush() + buf : inner.push(buf) + inner.flush();
+            } else out = inner.flush();
+            atLineStart = true; outputChars += out.length; return out;
+        },
+        dropped: () => inner.dropped(),
+        pending: () => (!fence.inFence && lineBuf.length > 0) || inner.pending(),
+        stats: () => ({ inputChars, outputChars, dropped: inner.dropped(), dropCount: inner.stats().dropCount }),
+    };
+}
 
 function tailHoldLen(s: string): number {
     const h = HEAD_PREFIX_TAIL.exec(s);
@@ -816,23 +917,13 @@ function tailHoldLen(s: string): number {
 }
 
 export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
-    let buf = "";
-    let swallowing = false;
-    let droppedAny = false;
-    let notified = false;
-    let inputChars = 0;
-    let outputChars = 0;
-    let dropCount = 0;
+    let buf = "", swallowing = false, droppedAny = false, notified = false, dropCount = 0;
     const drop = (snippet: string) => {
         droppedAny = true;
         dropCount++;
-        if (onDrop && !notified) {
-            notified = true;
-            onDrop(snippet);
-        }
+        if (onDrop && !notified) { notified = true; onDrop(snippet); }
     };
     const process = (input: string): string => {
-        inputChars += input.length;
         if (swallowing) return "";
         buf += input;
         let out = "";
@@ -845,18 +936,12 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
         }
         if (!swallowing && buf.length > 0) {
             const hold = tailHoldLen(buf);
-            if (hold > 0) {
-                out += buf.slice(0, buf.length - hold);
-                buf = buf.slice(buf.length - hold);
-            } else {
-                out += buf;
-                buf = "";
-            }
+            if (hold > 0) { out += buf.slice(0, buf.length - hold); buf = buf.slice(buf.length - hold); }
+            else { out += buf; buf = ""; }
         }
-        outputChars += out.length;
         return out;
     };
-    return {
+    return withFenceBypass({
         push: process,
         flush(): string {
             let out = "";
@@ -868,13 +953,12 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
                 out = buf;
                 buf = "";
             }
-            outputChars += out.length;
             return out;
         },
         dropped: () => droppedAny,
         pending: () => buf.length > 0 || swallowing,
-        stats: () => ({ inputChars, outputChars, dropped: droppedAny, dropCount }),
-    };
+        stats: () => ({ inputChars: 0, outputChars: 0, dropped: droppedAny, dropCount }),
+    }, () => swallowing);
 }
 
 export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boolean) => void, onResidueWarn?: (snippet: string) => void, absorbInstructed?: boolean, requestText?: string, onDropVerdict?: (leavesInterior: boolean) => void): TagEchoFilter {
@@ -915,8 +999,6 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     let swallowBareOpen = false;
     let droppedAny = false;
     let notified = false;
-    let inputChars = 0;
-    let outputChars = 0;
     let dropCount = 0;
     // #2405(c) review: count LOGICAL ARTIFACTS, not state-machine drop calls.
     // A pair split across pushes drops its opening and its completion as two
@@ -977,23 +1059,21 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
      *  or \x3e (#644) is not this unit. */
     const stripDeadRefCloses = (s: string, attested = false): string => {
         if ((!attested && !droppedAny) || !s.includes("\x3c/")) return s;
-        const re = new RegExp(DEAD_REF_CLOSE.source, "g");
+        DEAD_REF_CLOSE.lastIndex = 0;
         let out = "";
         let last = 0;
+        const droppedSpans: string[] = [];
         let mm: RegExpExecArray | null;
-        while ((mm = re.exec(s)) !== null) {
+        while ((mm = DEAD_REF_CLOSE.exec(s)) !== null) {
             if (mm.index === 0 && lastEmitted !== "" && /[\w>]/.test(lastEmitted)) continue;
             out += s.slice(last, mm.index);
             last = mm.index + mm[0].length;
-            drop(mm[0]);
+            droppedSpans.push(mm[0]);
         }
+        for (const sp of droppedSpans) drop(sp);
         return out + s.slice(last);
     };
-    const deadUnitIn = (s: string): boolean => {
-        if (!s.includes("\x3c/")) return false;
-        const re = new RegExp(DEAD_REF_CLOSE.source, "g");
-        return re.exec(s) !== null;
-    };
+    const deadUnitIn = (s: string): boolean => s.includes("\x3c/") && DEAD_REF_CLOSE_PROBE.test(s);
     /** Character immediately before the refs run of an orphan-unit match —
      *  within the buffer, or the last emitted char when the run sits at the
      *  buffer head (chunk boundary). */
@@ -1175,9 +1255,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // suffices.
             let r = ORPHAN_REF_CLOSE.exec(buf);
             if (r !== null && /[\w>]/.test(charBeforeRun(r, buf))) {
-                const rescan = new RegExp(ORPHAN_REF_CLOSE.source, "g");
-                rescan.lastIndex = r.index + 1;
-                r = rescan.exec(buf);
+                ORPHAN_REF_CLOSE_G.lastIndex = r.index + 1;
+                r = ORPHAN_REF_CLOSE_G.exec(buf);
             }
             // A mangled open (<name=...>) is a complete self-contained tag:
             // drop it in place, no swallow (a following close dies via
@@ -1278,8 +1357,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     // (an echo is already attested in this response). A still-
                     // held settle resolves to prose here too (#4164) and
                     // precedes this buffer in input order.
-                    const rel = stripDeadRefCloses(buf);
-                    const resolved = rel;
+                    const resolved = stripDeadRefCloses(buf);
                     if (onResidueWarn && containsEchoResidue(resolved)) onResidueWarn(resolved);
                     out += resolved;
                 }
@@ -1354,9 +1432,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         }
         return out;
     };
-    return {
+    const cutTruncTail = (s: string, swallowDrop: boolean): string | null => {
+        const hit = TRUNC_OPEN.exec(s) ?? TRUNC_CLOSE.exec(s);
+        if (!hit) return null;
+        (swallowDrop ? dropSwallowSpan : drop)(hit[0], true);
+        return s.slice(0, hit.index);
+    };
+    return withFenceBypass({
         push(delta: string): string {
-            inputChars += delta.length;
             if (tcHold !== "off") {
                 held += delta;
                 const t = held.trimStart();
@@ -1374,15 +1457,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // the next delta (#2267 review fix, mirrors normal-push/flush paths).
                 const chunk = held;
                 held = "";
-                const r = process(chunk);
-                outputChars += r.length;
-                return r;
+                return process(chunk);
             }
             const chunk = held + delta;
             held = "";
             const r = process(chunk);
             if (r.length > 0) lastEmitted = r[r.length - 1];
-            outputChars += r.length;
             return r;
         },
         flush(): string {
@@ -1442,84 +1522,55 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // over-budget-or-EOF tail is content unless it is refs-only —
                 // an imitated marker list (#2023), not a citation; only a
                 // truncated open/close tail is dead markup.
-                const t = new RegExp(TRUNC_OPEN.source).exec(rest);
-                if (t) {
-                    dropSwallowSpan(t[0], true);
-                    result = rest.slice(0, t.index);
+                const cut = cutTruncTail(rest, true);
+                if (cut !== null) {
+                    result = cut;
+                } else if (REFS_ONLY.test(rest)) {
+                    dropSwallowSpan(rest, true);
+                    result = "";
                 } else {
-                    const tc = new RegExp(TRUNC_CLOSE.source).exec(rest);
-                    if (tc) {
-                        dropSwallowSpan(tc[0], true);
-                        result = rest.slice(0, tc.index);
-                    } else if (REFS_ONLY.test(rest)) {
-                        dropSwallowSpan(rest, true);
-                        result = "";
-                    } else {
-                        // Payload accumulated under the session may carry
-                        // COMPLETE structures the main loop never saw (they
-                        // arrived in later pushes while the session held) —
-                        // whole-text strips them, verbatim release leaked
-                        // them raw (#4107 family, sixth shape). Re-run the
-                        // main loop over the payload and drain whatever it
-                        // defers at true EOF with the same verdicts.
-                        let r = "";
-                        let payload = rest;
-                        let prev = "";
-                        for (let guard = 0; ; guard++) {
-                            const emitted = process(payload);
-                            if (emitted.length > 0) lastEmitted = emitted[emitted.length - 1];
-                            r += emitted;
-                            payload = preHeld + swallowed + held;
-                            preHeld = "";
-                            swallowed = "";
-                            held = "";
-                            swallowUntilClose = false;
-                            if (payload === "") break;
-                            const t2 = new RegExp(TRUNC_OPEN.source).exec(payload);
-                            if (t2 !== null) {
-                                dropSwallowSpan(t2[0], true);
-                                r += payload.slice(0, t2.index);
-                                break;
-                            }
-                            const tc2 = new RegExp(TRUNC_CLOSE.source).exec(payload);
-                            if (tc2 !== null) {
-                                dropSwallowSpan(tc2[0], true);
-                                r += payload.slice(0, tc2.index);
-                                break;
-                            }
-                            // Refs-only drop applies to the WHOLE payload only
-                            // (an imitated marker list, #2023) — once prose
-                            // ahead of a refs tail was emitted, the tail is a
-                            // prose-cited ref and must be released (#1760).
-                            if (r === "" && REFS_ONLY.test(payload)) {
-                                dropSwallowSpan(payload, true);
-                                break;
-                            }
-                            if (payload === prev || guard >= 64) {
-                                // No progress possible (pure partial tail) or
-                                // pathological nesting — release what remains.
-                                r += payload;
-                                break;
-                            }
-                            prev = payload;
+                    // Payload accumulated under the session may carry
+                    // COMPLETE structures the main loop never saw (they
+                    // arrived in later pushes while the session held) —
+                    // whole-text strips them, verbatim release leaked
+                    // them raw (#4107 family, sixth shape). Re-run the
+                    // main loop over the payload and drain whatever it
+                    // defers at true EOF with the same verdicts.
+                    let r = "";
+                    let payload = rest;
+                    let prev = "";
+                    for (let guard = 0; ; guard++) {
+                        const emitted = process(payload);
+                        if (emitted.length > 0) lastEmitted = emitted[emitted.length - 1];
+                        r += emitted;
+                        payload = preHeld + swallowed + held;
+                        preHeld = "";
+                        swallowed = "";
+                        held = "";
+                        swallowUntilClose = false;
+                        if (payload === "") break;
+                        const cut2 = cutTruncTail(payload, true);
+                        if (cut2 !== null) { r += cut2; break; }
+                        // Refs-only drop applies to the WHOLE payload only
+                        // (an imitated marker list, #2023) — once prose
+                        // ahead of a refs tail was emitted, the tail is a
+                        // prose-cited ref and must be released (#1760).
+                        if (r === "" && REFS_ONLY.test(payload)) {
+                            dropSwallowSpan(payload, true);
+                            break;
                         }
-                        result = r;
+                        if (payload === prev || guard >= 64) {
+                            // No progress possible (pure partial tail) or
+                            // pathological nesting — release what remains.
+                            r += payload;
+                            break;
+                        }
+                        prev = payload;
                     }
+                    result = r;
                 }
             } else {
-                const t = new RegExp(TRUNC_OPEN.source).exec(rest);
-                if (t) {
-                    drop(t[0], true);
-                    result = rest.slice(0, t.index);
-                } else {
-                    const tc = new RegExp(TRUNC_CLOSE.source).exec(rest);
-                    if (tc) {
-                        drop(tc[0], true);
-                        result = rest.slice(0, tc.index);
-                    } else {
-                        result = rest;
-                    }
-                }
+                result = cutTruncTail(rest, false) ?? rest;
             }
             // #2348 v4: same hard-cut tail as the whole-text TRUNC_REF_CLOSE
             // pass, applied to whatever survives the branch above so both
@@ -1536,19 +1587,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             result = preOut + result;
             if (result.length > 0) lastEmitted = result[result.length - 1];
             if (result.length > 0 && onResidueWarn && containsEchoResidue(result)) onResidueWarn(result);
-            outputChars += result.length;
             return result;
         },
-        dropped(): boolean {
-            return droppedAny;
-        },
-        pending(): boolean {
-            return held.length > 0 || preHeld.length > 0 || swallowUntilClose;
-        },
-        stats(): TagEchoFilterStats {
-            return { inputChars, outputChars, dropped: droppedAny, dropCount };
-        },
-    };
+        dropped: () => droppedAny,
+        pending: () => held.length > 0 || preHeld.length > 0 || swallowUntilClose,
+        stats: () => ({ inputChars: 0, outputChars: 0, dropped: droppedAny, dropCount }),
+    }, () => tcHold === "committed" || (swallowUntilClose && !swallowReleases));
 }
 
 // #717 streaming counterpart of stripMarkerLines. Same contract as
@@ -1557,27 +1601,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
 // flush resolves at block/stream end. A swallowed marker line is dropped
 // whole (its \n included) so surrounding lines rejoin cleanly.
 export function createMarkerLineFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
-    let buf = "";
-    let atLineStart = true;
-    let swallowing = false;
-    let droppedAny = false;
-    let notified = false;
-    let inputChars = 0;
-    let outputChars = 0;
-    let dropCount = 0;
-
+    let buf = "", atLineStart = true, swallowing = false, droppedAny = false, notified = false, dropCount = 0;
     const noteDrop = (snippet: string) => {
         droppedAny = true;
         dropCount++;
-        if (!notified) {
-            notified = true;
-            onDrop?.(snippet);
-        }
+        if (!notified) { notified = true; onDrop?.(snippet); }
     };
-
     const process = (chunk: string): string => {
         buf += chunk;
-        inputChars += chunk.length;
         let out = "";
         while (buf.length > 0) {
             if (swallowing) {
@@ -1590,10 +1621,7 @@ export function createMarkerLineFilter(onDrop?: (snippet: string) => void): TagE
                 continue;
             }
             if (atLineStart) {
-                if (MARKER_HEAD.test(buf)) {
-                    swallowing = true;
-                    continue;
-                }
+                if (MARKER_HEAD.test(buf)) { swallowing = true; continue; }
                 if (MARKER_HEAD_PREFIX.test(buf)) return out;
                 out += buf[0];
                 buf = buf.slice(1);
@@ -1601,44 +1629,27 @@ export function createMarkerLineFilter(onDrop?: (snippet: string) => void): TagE
                 continue;
             }
             const nl = buf.indexOf("\n");
-            if (nl >= 0) {
-                out += buf.slice(0, nl + 1);
-                buf = buf.slice(nl + 1);
-                atLineStart = true;
-            } else {
-                out += buf;
-                buf = "";
-            }
+            if (nl >= 0) { out += buf.slice(0, nl + 1); buf = buf.slice(nl + 1); atLineStart = true; }
+            else { out += buf; buf = ""; }
         }
-        outputChars += out.length;
         return out;
     };
-
-    return {
-        push(delta: string): string {
-            return process(delta);
-        },
+    return withFenceBypass({
+        push: process,
         flush(): string {
             let out = "";
             if (buf.length > 0) {
-                if (swallowing || MARKER_HEAD.test(buf)) {
-                    noteDrop(buf);
-                    buf = "";
-                } else {
-                    // Undecidable prefix or plain tail: content preservation.
-                    out = buf;
-                    buf = "";
-                }
+                if (swallowing || MARKER_HEAD.test(buf)) { noteDrop(buf); buf = ""; }
+                else { out = buf; buf = ""; }
             }
             swallowing = false;
             atLineStart = true;
-            outputChars += out.length;
             return out;
         },
         dropped: () => droppedAny,
         pending: () => buf.length > 0,
-        stats: () => ({ inputChars, outputChars, dropped: droppedAny, dropCount }),
-    };
+        stats: () => ({ inputChars: 0, outputChars: 0, dropped: droppedAny, dropCount }),
+    }, () => swallowing);
 }
 
 /** Run two streaming filters in sequence (input flows a→b), so the

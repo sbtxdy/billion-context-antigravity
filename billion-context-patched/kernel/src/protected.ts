@@ -144,10 +144,9 @@ export function collectAgedCompressCallIds(
  *  Note: this only affects the recent-zone computation. Such messages remain
  *  fully visible and compressible like any ordinary message. */
 export const NEVER_PRESERVE_RECENT_TOOLS = [
-  "decompress",
-  "search_context",
-  "read",
-  "bash",
+  "decompress", "search_context", "read", "bash", "read_file", "view_file",
+  "run_command", "exec", "exec_batch", "acp_retrieve", "grep_search", "find_by_name",
+  "mcp_agyrs_agyrs_read_slices", "mcp_agyrs_agyrs_exec", "mcp_agyrs_agyrs_batch_search",
 ] as const;
 
 /** True for tool-call / tool-result messages whose toolName matches one of

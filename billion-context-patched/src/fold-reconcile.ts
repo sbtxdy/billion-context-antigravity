@@ -1924,32 +1924,12 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     const expected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
     let expectedSize = Object.keys(expected).length;
 
-    // Clean-resend fast path. The steady state of a long session is
-    // "the client resends its history verbatim and appends its newest turn".
-    // The claim ladder below still walks the whole wire on every such pass
-    // (positional align + resync runs + content passes + continuity set
-    // builds) and cost 3.2 s of a 7.5 s local turn at 78k resent messages,
-    // while nothing CAN drift: no covered id left the wire, the order window
-    // is an exact contiguous run ending just before the appended tail, and
-    // there is no expected-rebase memo. Take a delta-only path that rolls the
-    // backbone forward and returns.
-    //
-    // The backbone (`oldOrder`) is the LAST MAX_ORDER ids of the previous
-    // wire, so the alignment is tail-anchored: the previous pass's last id
-    // must reappear exactly k messages before the new end (k = appended
-    // count, <= FAST_RESEND_MAX_DELTA), and the whole window must then line
-    // up 1:1. A mid-history deletion or a client-side compaction breaks the
-    // run and falls through to the ladder.
-    //
-    // Two memories gate it, both written only by a full pass:
-    //   METADATA_CLEAN_PASS  — that pass ended with zero claims, zero reaps, and no active zombie streak
-    //   METADATA_ABSENT_COVERED — its sorted covered-but-off-wire id set
-    // A long session legitimately covers a few ids the client never resends
-    // (retired one-shot carriers); requiring every covered id on the wire
-    // (the first version of this path) can therefore never hold. Comparing
-    // the absent SET is the correct test: if it changed, something moved and
-    // the ladder decides.
-    if (mode === "repair" && expectedSize === 0 && oldOrder.length > 0
+    // Clean-resend fast path: verbatim history resend + appended tail (skipping
+    // entries retired in `expected`, with no pending offload pairing). Tail-anchored
+    // against `oldOrder` (k <= FAST_RESEND_MAX_DELTA); mid-history edits fall through
+    // to the ladder. Gated by METADATA_CLEAN_PASS and METADATA_ABSENT_COVERED (both
+    // written only by a full pass, excluding `expected`).
+    if (mode === "repair" && session.metadata[METADATA_OFFLOAD_PENDING] === undefined && oldOrder.length > 0
             && positions !== undefined && positions.ids.length === positions.canon.length
             && positions.ids.length === oldOrder.length
             && msgs.length > oldOrder.length) {
@@ -1963,15 +1943,20 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (wireIds[wireIds.length - 1 - k] === lastId) { appended = k; break; }
         }
         let clean = appended >= 0 && appended < oldOrder.length && wireIds.length - appended >= oldOrder.length;
+        const swappedExpected: Array<{ idx: number; id: string }> = [];
         if (clean) {
             const base = wireIds.length - appended - oldOrder.length;
             for (let i = 0; i < oldOrder.length; i++) {
-                if (wireIds[base + i] !== oldOrder[i]) { clean = false; break; }
+                if (wireIds[base + i] !== oldOrder[i]) {
+                    if (expected[oldOrder[i]] !== undefined) swappedExpected.push({ idx: i, id: wireIds[base + i]! });
+                    else { clean = false; break; }
+                }
             }
         }
         if (clean) {
             const absent: string[] = [];
             for (const id of covered) {
+                if (expected[id] !== undefined) continue;
                 const present = wireById.get(id);
                 if (!present) {
                     absent.push(String(id));
@@ -2008,7 +1993,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                     for (const block of blocks) {
                         const bid = block.blockId;
                         if (bid === undefined || bid === "") continue;
-                        const ids = (block.effectiveMessageIds ?? []).filter((id) => !isResponsesTurnSeparatorId(id));
+                        const ids = (block.effectiveMessageIds ?? []).filter((id) => !isResponsesTurnSeparatorId(id) && expected[id] === undefined);
                         if (ids.length === 0) continue;
                         expectedCovCount++;
                         const rec = covMap[bid];
@@ -2024,7 +2009,13 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         if (clean) {
             let nextIds = oldOrder.slice();
             let nextCanon = positions.canon.slice();
-            for (let i = wireIds.length - appended; i < wireIds.length; i++) {
+            for (const sw of swappedExpected) {
+                const m = wireById.get(sw.id);
+                if (m === undefined) { clean = false; break; }
+                nextIds[sw.idx] = sw.id;
+                nextCanon[sw.idx] = positionalFingerprint(m);
+            }
+            for (let i = wireIds.length - appended; clean && i < wireIds.length; i++) {
                 const m = wireById.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }
                 nextIds.push(wireIds[i]);
@@ -2045,7 +2036,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                     session.metadata[METADATA_ANCHORS] = anchors;
                 }
                 if (((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) !== 0) resetFoldDriftState(session);
-                return { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
+                return { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: expectedSize };
             }
         }
     }
@@ -2610,7 +2601,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         const onWire = new Set<string>();
         for (const m of msgs) if (m.id !== undefined) onWire.add(m.id);
         const absent: string[] = [];
-        for (const id of covered) if (!onWire.has(id)) absent.push(String(id));
+        for (const id of covered) if (!onWire.has(id) && expected[id] === undefined) absent.push(String(id));
         absent.sort();
         const priorRaw = session.metadata[METADATA_ABSENT_COVERED] as unknown;
         const prior = Array.isArray(priorRaw) ? priorRaw as string[] : [];

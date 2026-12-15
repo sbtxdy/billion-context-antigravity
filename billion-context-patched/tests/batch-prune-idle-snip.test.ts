@@ -410,6 +410,8 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
         "send_message",
         "ask_question",
         "mcp_win-explorer_explorer_ask_card",
+        "mcp_win-explorer_explorer_show_files_inline",
+        "notify_user",
     ];
     assert.deepEqual(merged.protectedLatestTools, expectedProtectedLatestTools);
     assert.equal(merged.batchPrune?.idleColdMinutes, 10);

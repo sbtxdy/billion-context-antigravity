@@ -46,6 +46,7 @@ import { rmrf } from "./tmp-rm.ts";
 const REPO_ROOT = path.resolve(process.cwd(), "..");
 const LAUNCH_PS1 = path.join(REPO_ROOT, "launch-antigravity.ps1");
 const STOP_PS1 = path.join(REPO_ROOT, "stop-bili-proxy.ps1");
+const COMMON_PS1 = path.join(REPO_ROOT, "billion-context-patched", "scripts", "bili-launcher-common.ps1");
 
 function makeBaseOpts(port: number): ProxyOptions {
     return {
@@ -483,9 +484,11 @@ test("R3-4 & R3-8: pwsh health/shutdown bypass HTTP_PROXY via -NoProxy and stop 
             "pwsh",
             `
 $tokens = $null; $errs = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
-$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-ProxyHealthy','Get-ProxyHealth') }, $true)
-foreach ($f in $fns) { Invoke-Expression $f.Extent.Text }
+foreach ($src in @(${psQuote(COMMON_PS1)}, ${psQuote(LAUNCH_PS1)})) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$tokens, [ref]$errs)
+    $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Invoke-DirectLoopbackRequest','Test-ProxyHealthy','Get-ProxyHealth') }, $true)
+    foreach ($f in $fns) { Invoke-Expression $f.Extent.Text }
+}
 $HealthUrl = "http://127.0.0.1:${port}/__bili/health"
 $ok = Test-ProxyHealthy
 $info = Get-ProxyHealth
@@ -499,6 +502,8 @@ $info = Get-ProxyHealth
         assert.equal(parsedLaunch.infoOk, true, "pwsh Get-ProxyHealth must bypass dead HTTP_PROXY");
 
         // 2. stop-bili-proxy.ps1 reaches /__bili/shutdown under dead HTTP_PROXY
+        fs.mkdirSync(path.join(tmpDir, "billion-context-patched", "scripts"), { recursive: true });
+        fs.copyFileSync(COMMON_PS1, path.join(tmpDir, "billion-context-patched", "scripts", "bili-launcher-common.ps1"));
         fs.copyFileSync(STOP_PS1, path.join(tmpDir, "stop-bili-proxy.ps1"));
         fs.writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99801\n", "utf8");
         const stopProxyBypass = await runPsAsync(

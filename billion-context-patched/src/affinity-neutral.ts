@@ -240,10 +240,29 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
             const texts: string[] = [];
             const calls: string[] = [];
             const toolBodies: string[] = [];
+            let hasImagePart = false;
             for (const part of m.parts) {
                 if (!part || typeof part !== "object") continue;
-                const p = part as { text?: unknown; functionCall?: unknown; functionResponse?: unknown };
+                const p = part as {
+                    thought?: unknown;
+                    text?: unknown;
+                    functionCall?: unknown;
+                    functionResponse?: unknown;
+                    inlineData?: unknown;
+                    inline_data?: unknown;
+                    fileData?: unknown;
+                    file_data?: unknown;
+                };
+                if (p.thought === true) continue;
                 if (typeof p.text === "string" && p.text !== USER_IMAGE_PLACEHOLDER) texts.push(p.text);
+                if (
+                    p.inlineData !== undefined ||
+                    p.inline_data !== undefined ||
+                    p.fileData !== undefined ||
+                    p.file_data !== undefined
+                ) {
+                    hasImagePart = true;
+                }
                 if (p.functionCall && typeof p.functionCall === "object") {
                     const fc = p.functionCall as { name?: unknown; args?: unknown };
                     calls.push(`${String(fc.name ?? "")}\u0000${canon(fc.args ?? {})}`);
@@ -260,11 +279,17 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
                     } else toolBodies.push(canon(resp ?? p.functionResponse));
                 }
             }
+            const hasNonEmptyText = texts.some((t) => t.length > 0);
+            if (!hasNonEmptyText && calls.length === 0 && toolBodies.length === 0 && hasImagePart) {
+                texts.length = 0;
+                texts.push("[image]");
+            }
             // model turns MERGE into the pending assistant run — gemini splits
             // commentary and the function call across contents[] items while
             // openai splits them across messages; both must reduce to the same
             // single run or cross-wire replays fork (#2791).
             if (role === "assistant") {
+                if (texts.length === 0 && calls.length === 0) continue;
                 asst = asst ?? { kind: "assistant", text: "", calls: [] };
                 const joined = texts.join("");
                 asst.text = (asst.text ?? "") + joined;

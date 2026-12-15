@@ -200,7 +200,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
           rawGoogleParts: [part],
           ...signatureField(
             "googleThoughtSignature",
-            part.thoughtSignature,
+            googleThoughtSignatureOf(part),
           ),
         };
         msgs.push(lastTextCore);
@@ -312,7 +312,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
         toolCallId,
         text,
         rawGoogleParts: [part],
-        ...signatureField("googleThoughtSignature", part.thoughtSignature),
+        ...signatureField("googleThoughtSignature", googleThoughtSignatureOf(part)),
       });
     }
     for (let k = before; k < msgs.length; k++) {
@@ -356,7 +356,7 @@ export function normalizeGoogleUserPartOrder(
   const movable = (p: GooglePart) =>
     typeof p.text === "string" &&
     p.thought !== true &&
-    typeof p.thoughtSignature !== "string";
+    googleThoughtSignatureOf(p) === undefined;
   let reorder = false;
   for (let i = firstFr; i < parts.length; i++) {
     if (movable(parts[i]!)) {
@@ -403,7 +403,7 @@ export function signLeadingFunctionCall(
 const SIGNING_GEMINI_MODEL = /gemini-(?:[3-9]|\d{2,})/i;
 
 function hasSignature(p: GooglePart): boolean {
-  return typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0;
+  return (googleThoughtSignatureOf(p)?.length ?? 0) > 0;
 }
 
 function carriesGoogleSignature(m: BiliMessage): boolean {

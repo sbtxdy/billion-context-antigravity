@@ -229,6 +229,18 @@ function compactCompressText(text: string | undefined): string | null {
   return changed ? prefix + out : null;
 }
 
+function hasMsgSignature(message: CoreMessage): boolean {
+  const m = message as CoreMessage & {
+    googleThoughtSignature?: string;
+    thinkingSignature?: string;
+  };
+  return (
+    (typeof m.googleThoughtSignature === "string" &&
+      m.googleThoughtSignature.length > 0) ||
+    (typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0)
+  );
+}
+
 // #8122: a compress call fronting its parallel tool-call group may carry the
 // turn's thought signature (Gemini 3+ attaches it ONLY to the first
 // functionCall part). Hiding it when an unsigned sibling survives orphans the
@@ -241,16 +253,7 @@ function isSignatureAnchorAt(
   // Not the first of its consecutive tool-call group: an earlier call already
   // fronts the group, so hiding this one cannot orphan the leading signature.
   if (i > 0 && messages[i - 1]!.contentType === "tool-call") return false;
-  const m = messages[i]! as CoreMessage & {
-    googleThoughtSignature?: string;
-    thinkingSignature?: string;
-  };
-  const signed =
-    (typeof m.googleThoughtSignature === "string" &&
-      m.googleThoughtSignature.length > 0) ||
-    (typeof m.thinkingSignature === "string" &&
-      m.thinkingSignature.length > 0);
-  if (!signed) return false;
+  if (!hasMsgSignature(messages[i]!)) return false;
   // A sibling tool-call follows: with none, the group is empty after the hide
   // and there is nothing to orphan (a standalone compress exchange still hides).
   return (
@@ -356,6 +359,7 @@ interface HideConsumedAnalysis {
   activeRangeKeys: Set<string>;
   newlySweptCallIds: string[];
   staleLineFormCallIds: Set<string>;
+  staleResultOnlyCallIds: Set<string>;
   staleBlockIdsByCall: Map<string, string>;
 }
 
@@ -590,6 +594,7 @@ function analyzeHideConsumed(
     }
   }
   const staleLineFormCallIds = new Set<string>();
+  const staleResultOnlyCallIds = new Set<string>();
   const staleBlockIdsByCall = new Map<string, string>();
   if (newestLineFormSuccess >= 0) {
     for (let i = 0; i < newestLineFormSuccess; i++) {
@@ -598,23 +603,6 @@ function analyzeHideConsumed(
       if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
         continue;
       if (!isSuccessfulLineForm(i, message)) continue;
-      // #8122/#8153: never rewrite the args of a SIGNED call (KDD#10).
-      // Gemini verifies the turn's thought signature on the first
-      // functionCall part; whether it also binds the argument bytes is
-      // unknown, so the conservative rule is to leave signed calls full
-      // (same posture as #8124's anchor-keep: signed calls are not the
-      // place to burn cache bytes).
-      const signed = message as CoreMessage & {
-        googleThoughtSignature?: string;
-        thinkingSignature?: string;
-      };
-      if (
-        (typeof signed.googleThoughtSignature === "string" &&
-          signed.googleThoughtSignature.length > 0) ||
-        (typeof signed.thinkingSignature === "string" &&
-          signed.thinkingSignature.length > 0)
-      )
-        continue;
       const callId = message.toolCallId!;
       const blocks = claimedBlocks(i, callId);
       // #8082: stub only when this call is the SOLE claimant of every block it
@@ -626,8 +614,14 @@ function analyzeHideConsumed(
         return s !== undefined && s.size === 1 && s.has(callId);
       });
       if (!unique) continue;
-      staleLineFormCallIds.add(callId);
       staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
+      // #8122/#8153: never rewrite args of a SIGNED functionCall (KDD#10), but
+      // independently retire its unsigned functionResponse receipt to staleResultStub.
+      if (hasMsgSignature(message)) {
+        staleResultOnlyCallIds.add(callId);
+      } else {
+        staleLineFormCallIds.add(callId);
+      }
     }
   }
 
@@ -641,6 +635,7 @@ function analyzeHideConsumed(
     activeRangeKeys,
     newlySweptCallIds,
     staleLineFormCallIds,
+    staleResultOnlyCallIds,
     staleBlockIdsByCall,
   };
 }
@@ -672,6 +667,7 @@ export function hideConsumedCompressCalls(
     activeRangeKeys,
     newlySweptCallIds,
     staleLineFormCallIds,
+    staleResultOnlyCallIds,
     staleBlockIdsByCall,
   } = analyzeHideConsumed(state, messages, isCompressTool);
 
@@ -731,7 +727,9 @@ export function hideConsumedCompressCalls(
     if (
       message.contentType === "tool-result" &&
       message.toolCallId &&
-      staleLineFormCallIds.has(message.toolCallId)
+      (staleLineFormCallIds.has(message.toolCallId) ||
+        staleResultOnlyCallIds.has(message.toolCallId)) &&
+      !hasMsgSignature(message)
     ) {
       result.push({
         ...message,

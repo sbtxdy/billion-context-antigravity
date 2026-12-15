@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { PersistedEnvelope } from "acp-kernel/persist";
+import { renameWithRetrySync } from "../fs-retry.js";
 import type { Session } from "../session.js";
 import {
     CORRUPT_SIBLING_CAP,
@@ -29,7 +30,7 @@ function quarantineCorruptState(host: PersistHost, file: string, id: string, cau
     const causeText = errText(cause);
     const quarantinePath = `${file}.corrupt-${Date.now()}`;
     try {
-        renameSync(file, quarantinePath);
+        renameWithRetrySync(file, quarantinePath);
         const pruned = pruneCorruptSiblings(file, quarantinePath);
         const capNote = pruned.removed > 0 ? `; removed ${pruned.removed} older forensic cop${pruned.removed === 1 ? "y" : "ies"} (cap ${CORRUPT_SIBLING_CAP})` : "";
         host.log("warn", `[persist] quarantined undecodable session state ${path.basename(file)} → ${path.basename(quarantinePath)}; starting ${id} fresh (${causeText})${capNote}`);
@@ -94,7 +95,7 @@ export function withPreoomSnapshot<T>(
     try {
         if (existsSync(file)) {
             snapshotPath = `${file}.corrupt-preoom-${Date.now()}`;
-            renameSync(file, snapshotPath);
+            renameWithRetrySync(file, snapshotPath);
             const pruned = pruneCorruptSiblings(file, snapshotPath);
             const capNote = pruned.removed > 0 ? `; removed ${pruned.removed} older forensic cop${pruned.removed === 1 ? "y" : "ies"} (cap ${CORRUPT_SIBLING_CAP})` : "";
             host.log("warn", `[persist] preserved pre-OOM session state ${path.basename(file)} → ${path.basename(snapshotPath)} before overwriting it with fresh state (the old envelope was healthy but unreadable under memory pressure)${capNote}`);
@@ -106,7 +107,7 @@ export function withPreoomSnapshot<T>(
     if (!snapshotPath) return write();
     const restore = (): void => {
         try {
-            if (existsSync(snapshotPath) && !existsSync(file)) renameSync(snapshotPath, file);
+            if (existsSync(snapshotPath) && !existsSync(file)) renameWithRetrySync(snapshotPath, file);
         } catch { /* best effort: the forensic copy stays put */ }
     };
     try {

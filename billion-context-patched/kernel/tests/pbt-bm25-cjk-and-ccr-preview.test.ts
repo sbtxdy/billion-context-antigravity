@@ -137,19 +137,22 @@ test("PBT: detectErrorToolResult is invariant to JSON error key order and catche
   }
 });
 
-test("PBT: defaultCountTokens charCodeAt loop matches legacy CJK regex formula bit-for-bit", () => {
+test("PBT: defaultCountTokens charCodeAt loop matches calibrated CJK + symbol formula bit-for-bit", () => {
   const SEED = 0x51a9c3d7;
   const rng = mulberry32(SEED);
   const pool = [
     "", "abc", "1234", "  \n\t", "{}", '":,',
-    "中", "文", "测", "试", "あ", "カ", "한", "글",
+    "中", "文", "测", "试", "，", "。", "（", "）", "あ", "カ", "한", "글",
     "🚀", "📦", "CacheLedger", "src/batch-prune.ts",
   ];
-  const legacyCountTokens = (text: string): number => {
+  const referenceCountTokens = (text: string): number => {
     if (!text) return 0;
-    const cjk = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+    const cjk = text.match(/[\u3000-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/g);
     const cjkCount = cjk?.length ?? 0;
-    return cjkCount + Math.ceil((text.length - cjkCount) / 4);
+    const syms = text.match(/[!"&'()*+,/:;<=>?[\]\\{|}]/g);
+    const symbolCount = syms?.length ?? 0;
+    const other = text.length - cjkCount;
+    return cjkCount + Math.ceil(Math.max(other * 2, other + symbolCount * 4) / 8);
   };
 
   assert.equal(defaultCountTokens(""), 0);
@@ -162,7 +165,7 @@ test("PBT: defaultCountTokens charCodeAt loop matches legacy CJK regex formula b
     const sample = parts.join("");
     assert.equal(
       defaultCountTokens(sample),
-      legacyCountTokens(sample),
+      referenceCountTokens(sample),
       `seed=${SEED} case=${c}: mismatch for length ${sample.length}`,
     );
   }

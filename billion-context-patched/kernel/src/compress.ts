@@ -5,6 +5,12 @@ import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { effectiveTextLength } from "./cjk-length.js";
+import {
+  evaluateBatchLengthPolicy,
+  validateSummaryLength,
+  type BatchLengthCandidate,
+} from "./compress-batch-policy.js";
 import { validateConfig } from "./config.js";
 import {
   BoundaryNotFoundError,
@@ -395,9 +401,13 @@ function applyRefolds(input: {
    *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
    *  per-range min here too; EMPTY + MAX stay enforced. */
   minFloorCovered?: boolean;
+  sourceEffectiveChars?: number;
+  countTokens?: (text: string) => number;
 }): void {
   validateSummaryLength(input.spec, input.config.compress, {
     skipMin: input.minFloorCovered === true,
+    sourceEffectiveChars: input.sourceEffectiveChars,
+    countTokens: input.countTokens,
   });
   const targets = new Set(input.blockIds);
   input.state.blocks = input.state.blocks.map((block) => {
@@ -632,6 +642,18 @@ export function createCore(ports: Ports = {}): CompressionCore {
       if (entry.end > acceptedMaxIndex) acceptedMaxIndex = entry.end;
     }
 
+    const effectiveMsgById = new Map<string, CoreMessage>();
+    for (const m of effectiveMessages) effectiveMsgById.set(m.id, m);
+    const cjkWeighted = input.config.compress.cjkWeightedGates;
+    const effectiveCharsOfMessageIds = (ids: readonly string[]): number => {
+      let sum = 0;
+      for (const id of ids) {
+        const msg = effectiveMsgById.get(id);
+        sum += effectiveTextLength(msg?.text ?? "", cjkWeighted, countTokens);
+      }
+      return sum;
+    };
+
     if (input.config.compress.minCompressRange > 0 && input.ranges.length > 0) {
       let totalRangeChars = 0;
       let hasBlockBoundaryRange = false;
@@ -643,10 +665,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
           continue;
         }
         countedRanges++;
-        for (const id of resolution.resolved.messageIds) {
-          const msg = effectiveMessages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
-        }
+        totalRangeChars += effectiveCharsOfMessageIds(
+          resolution.resolved.messageIds,
+        );
       }
       if (
         !allRefold &&
@@ -788,86 +809,73 @@ export function createCore(ports: Ports = {}): CompressionCore {
       }
     }
 
-    // #3003: all-or-nothing summary-LENGTH pre-check. Length-class failures are
-    // pure functions of (spec.summary, spec.summaryMaxChars, cfg) — no state and
-    // no cross-range coverage — so they can be screened BEFORE any block commits.
-    // Screening them here turns the common PARTIAL outcome (one oversized summary
-    // rejects while sibling ranges land and open a seam) into a clean 0-commit
-    // reject: nothing lands, so the model's single retry pays ONE seam instead of
-    // two. Content-class failures (protected-zone / turn-integrity / no-new-
-    // messages) DO depend on state + cross-range coverage and stay per-range below.
-    // Scope is EXACTLY the fold-candidate set that mutates state in the loop —
-    // never every requested range, else a consumed range whose summary happens to
-    // be long would wrongly kill a batch whose real candidates all validate.
-    // #5894: the FLOOR judges the BATCH, not each paragraph. A multi-candidate
-    // batch passes when its COMBINED summaries reach minSummaryLength — one
-    // trivial span may honestly earn a few words without atomically killing its
-    // siblings (#3003's own advice was "drop the offending range(s)", which then
-    // failed ALONE against the same floor and spun). A single folding candidate
-    // keeps guarding its own summary; EMPTY and MAX stay per-range in both shapes.
+    // #3003 / #5894 / batch grace & partial-prefix policy (compress-batch-policy.ts).
     let batchFloorByTotal = false;
+    const candidateSourceChars = new Map<
+      ApplyCompressionInput["ranges"][number],
+      number
+    >();
     {
-      const foldCandidates: ApplyCompressionInput["ranges"][number][] = [];
-      for (const spec of input.ranges) {
+      const candidates: BatchLengthCandidate<
+        ApplyCompressionInput["ranges"][number]
+      >[] = [];
+      for (let i = 0; i < input.ranges.length; i++) {
+        const spec = input.ranges[i]!;
         if (skipSpecs.has(spec)) continue;
         const resolution = classifications.get(spec);
         if (resolution === undefined) continue;
         const foldsFresh = resolution.status === "ok";
-        const foldsRefold =
-          resolution.status === "consumed" &&
-          refoldDecisions.get(spec)?.kind === "refold";
+        const refoldDec =
+          resolution.status === "consumed" ? refoldDecisions.get(spec) : undefined;
+        const foldsRefold = refoldDec?.kind === "refold";
         if (!foldsFresh && !foldsRefold) continue;
-        foldCandidates.push(spec);
-      }
-      const lengthFailures: string[] = [];
-      // #6730: track the DIRECTION of each length failure so the remediation
-      // text below points the same way the validation failed (grow for
-      // too-short/empty, shrink for too-long) instead of one generic "shorten
-      // to fit its cap" that is backwards for the too-short case.
-      const failureKinds = new Set<SummaryLengthKind>();
-      const minLen = input.config.compress.minSummaryLength;
-      if (foldCandidates.length === 1) {
-        const solo = foldCandidates[0]!;
-        try {
-          validateSummaryLength(solo, input.config.compress);
-        } catch (error) {
-          if (isSummaryLengthError(error)) failureKinds.add(error.kind);
-          lengthFailures.push(
-            rangeError(
-              solo,
-              error instanceof Error ? error.message : String(error),
-            ),
+        let sourceChars = 0;
+        let orderKey = i;
+        if (resolution.status === "ok") {
+          orderKey = resolution.resolved.startIndex;
+          sourceChars = effectiveCharsOfMessageIds(
+            resolution.resolved.messageIds,
           );
-        }
-      } else {
-        for (const spec of foldCandidates) {
-          try {
-            validateSummaryLength(spec, input.config.compress, { skipMin: true });
-          } catch (error) {
-            if (isSummaryLengthError(error)) failureKinds.add(error.kind);
-            lengthFailures.push(
-              rangeError(
-                spec,
-                error instanceof Error ? error.message : String(error),
-              ),
+          if (resolution.resolved.boundaryKind === "block") {
+            for (const bid of resolution.resolved.nestedBlockIds) {
+              const blk = blockById(state, bid);
+              if (blk) {
+                sourceChars += effectiveTextLength(
+                  blk.summary,
+                  cjkWeighted,
+                  countTokens,
+                );
+              }
+            }
+          }
+        } else if (refoldDec?.kind === "refold") {
+          for (const blk of refoldDec.blocks) {
+            sourceChars += Math.max(
+              effectiveCharsOfMessageIds(blk.effectiveMessageIds),
+              effectiveTextLength(blk.summary, cjkWeighted, countTokens),
             );
           }
         }
-        if (minLen > 0 && foldCandidates.length > 1) {
-          const total = foldCandidates.reduce(
-            (sum, spec) => sum + (spec.summary?.trim() ?? "").length,
-            0,
-          );
-          if (total < minLen) {
-            failureKinds.add("tooShort");
-            lengthFailures.push(
-              `Batch summary too short (${total} chars across ${foldCandidates.length} ranges, min ${minLen}). The combined summaries must capture the compressed content's key information.`,
-            );
-          }
-        }
+        candidateSourceChars.set(spec, sourceChars);
+        candidates.push({
+          spec,
+          orderKey,
+          sourceEffectiveChars: sourceChars,
+          exemptFromMinRange:
+            foldsRefold ||
+            (resolution.status === "ok" &&
+              resolution.resolved.boundaryKind === "block"),
+        });
       }
-      batchFloorByTotal = foldCandidates.length > 1;
-      if (lengthFailures.length > 0) {
+      const policy = evaluateBatchLengthPolicy({
+        candidates,
+        totalRequestedRanges: input.ranges.length,
+        cfg: input.config.compress,
+        countTokens,
+        classificationErrors,
+        rangeError,
+      });
+      if (policy.kind === "reject") {
         // Rejected batches carry their dead-ref tombstone side effect (#2362):
         // the clone differs from input.state only in deadRefs before this point,
         // so returning it is safe (same contract as the minCompressRange gate).
@@ -876,13 +884,15 @@ export function createCore(ports: Ports = {}): CompressionCore {
           result: {
             blocksCreated: 0,
             tokensCompressed: 0,
-            errors: [
-              `Batch rejected before folding any range — ${lengthFailures.length} of ${input.ranges.length} requested range(s) failed summary-length validation: ${lengthFailures.join(" | ")}. Nothing was folded, so no prefix was rewritten. ${lengthRemediation(failureKinds)}`,
-              ...classificationErrors,
-            ],
+            errors: policy.errors,
             warnings: [],
           },
         };
+      }
+      batchFloorByTotal = policy.batchFloorByTotal;
+      if (policy.kind === "partial-prefix") {
+        for (const skipped of policy.skippedSpecs) skipSpecs.add(skipped);
+        errors.push(...policy.errors);
       }
     }
 
@@ -933,6 +943,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
               config: input.config,
               blockIds: decision.blocks.map((block) => block.blockId),
               minFloorCovered: batchFloorByTotal,
+              sourceEffectiveChars: candidateSourceChars.get(spec),
+              countTokens,
             });
             for (const block of decision.blocks) {
               sameBatchBlockIds.add(block.blockId);
@@ -992,6 +1004,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
           preExistingCoverage,
           sameBatchBlockIds,
           minFloorCovered: batchFloorByTotal,
+          sourceEffectiveChars: candidateSourceChars.get(spec),
         });
         if (outcome.createdBlockId) {
           sameBatchBlockIds.add(outcome.createdBlockId);
@@ -1822,6 +1835,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     const mergedUnits = mergeRangesToThreshold(
       contextRanges.compressible,
       ctx.config.compress.minCompressRange,
+      ctx.config.compress.cjkWeightedGates,
     );
     const recommendedRanges = screenRecommendedUnits(
       mergedUnits,
@@ -1848,8 +1862,12 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     if (mergedUnits.length > 0 && recommendedRanges.length === 0) {
       const segMsgs = contextRanges.compressible.reduce((s, r) => s + r.count, 0);
       const minChars = ctx.config.compress.minCompressRange;
+      const cjkWeighted = ctx.config.compress.cjkWeightedGates;
       const subGate = contextRanges.compressible.filter(
-        (r) => (r.chars ?? r.tokens * 4) < minChars,
+        (r) =>
+          (cjkWeighted === true
+            ? Math.max(r.chars ?? 0, r.tokens * 4)
+            : (r.chars ?? r.tokens * 4)) < minChars,
       ).length;
       warnScreenDrop(
         warn,
@@ -2211,6 +2229,8 @@ interface SingleRangeInput {
    *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
    *  per-range min; EMPTY + MAX stay enforced. */
   minFloorCovered?: boolean;
+  /** Effective char length of the range's source content (for 10% / 1.25x grace). */
+  sourceEffectiveChars?: number;
 }
 
 interface SingleRangeOutcome {
@@ -2336,6 +2356,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
         config: input.config,
         blockIds: decision.blocks.map((block) => block.blockId),
         minFloorCovered: input.minFloorCovered,
+        sourceEffectiveChars: input.sourceEffectiveChars,
+        countTokens: input.countTokens,
       });
       return {
         tokens: 0,
@@ -2557,90 +2579,14 @@ function validateCompressionRange(input: SingleRangeInput): void {
   const cfg = input.config.compress;
   validateSummaryLength(input.spec, cfg, {
     skipMin: input.minFloorCovered === true,
+    sourceEffectiveChars: input.sourceEffectiveChars,
+    countTokens: input.countTokens,
   });
 
   // #4521: the empty-range case (no direct messages, no consumed blocks)
   // moved to the caller as an idempotent NO-OP outcome — see applySingleRange.
   // Throwing here rejected whole batches for ranges that were legal but had
   // nothing left to fold.
-}
-
-// #6730: the three direction-distinct summary-length failures. The batch
-// rejection message must advise in the SAME direction as the failure that
-// fired — a "too short" summary must be told to GROW, never "shorten to fit
-// its cap". The old single generic string said "shorten or split ... to fit
-// its cap" for EVERY length failure, so a too-short summary got advice that
-// made it shorter, and the model retried into a guaranteed-fail loop (full
-// context re-read each time) until the circuit breaker fired.
-type SummaryLengthKind = "empty" | "tooShort" | "tooLong";
-
-// Plain-Error factory plus a type guard instead of a class declaration —
-// preserves the exact error shape and messages without class syntax.
-type SummaryLengthError = Error & { kind: SummaryLengthKind };
-
-function summaryLengthError(kind: SummaryLengthKind, message: string): SummaryLengthError {
-  const error = new Error(message) as SummaryLengthError;
-  error.name = "SummaryLengthError";
-  error.kind = kind;
-  return error;
-}
-
-function isSummaryLengthError(error: unknown): error is SummaryLengthError {
-  if (!(error instanceof Error) || error.name !== "SummaryLengthError") return false;
-  const kind = (error as SummaryLengthError).kind;
-  return kind === "empty" || kind === "tooShort" || kind === "tooLong";
-}
-
-/** Build the batch-rejection remediation text from the set of failure
- *  directions actually present. Each direction gets advice pointing the SAME
- *  way its validation failed; the "drop the range" exit is always offered. */
-function lengthRemediation(kinds: Set<SummaryLengthKind>): string {
-  const parts: string[] = [];
-  if (kinds.has("tooShort") || kinds.has("empty")) {
-    parts.push(
-      "expand each too-short/empty summary until it reaches its minimum — write out the key information the range actually contains (do NOT shorten it)",
-    );
-  }
-  if (kinds.has("tooLong")) {
-    parts.push("shorten or split each too-long summary to fit its cap");
-  }
-  return `Fix it and resend the whole batch: ${parts.join("; and ")}; or drop the offending range(s) and resend only the rest that validate.`;
-}
-
-function validateSummaryLength(
-  spec: { summary: string; summaryMaxChars?: number },
-  cfg: Config["compress"],
-  opts: { skipMin?: boolean } = {},
-): void {
-  const summary = spec.summary?.trim() ?? "";
-
-  if (summary.length === 0) {
-    throw summaryLengthError(
-      "empty",
-      "Summary is empty — provide a meaningful summary of the compressed range.",
-    );
-  }
-
-  // #5894: skipMin — the caller judged the FLOOR at batch level (multi-candidate
-  // total); EMPTY + MAX below stay enforced, only the per-range min is waived.
-  if (
-    !opts.skipMin &&
-    cfg.minSummaryLength > 0 &&
-    summary.length < cfg.minSummaryLength
-  ) {
-    throw summaryLengthError(
-      "tooShort",
-      `Summary too short (${summary.length} chars, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`,
-    );
-  }
-
-  const effectiveMax = spec.summaryMaxChars ?? cfg.maxSummaryLength;
-  if (effectiveMax > 0 && summary.length > effectiveMax) {
-    throw summaryLengthError(
-      "tooLong",
-      `Summary too long (${summary.length} chars, max ${effectiveMax}). Strip noise — keep critical paths, decisions, errors, and code references — or split this large range into smaller logical sub-ranges, each with its own concise summary, batched in one compress call (don't lose critical info just to fit).`,
-    );
-  }
 }
 
 interface NudgeInput {
@@ -2697,6 +2643,7 @@ function pendingByTier(
   recommendation: Recommendation | undefined,
   countTokens: (t: string) => number,
   minCompressRange: number,
+  cjkWeightedGates?: boolean,
 ): Record<number, { pending: number; targetBlocks: CompressionBlock[] }> {
   const out: Record<
     number,
@@ -2705,7 +2652,12 @@ function pendingByTier(
   const merged = recommendation?.recommendedRanges ?? [];
   const effective =
     minCompressRange > 0
-      ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
+      ? merged.filter(
+          (r) =>
+            (cjkWeightedGates === true
+              ? Math.max(r.chars ?? 0, r.tokens * 4)
+              : (r.chars ?? r.tokens * 4)) >= minCompressRange,
+        )
       : merged;
   out[1] = {
     pending: effective.reduce((s, r) => s + r.tokens, 0),
@@ -2832,6 +2784,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     rec,
     countTokens,
     config.compress.minCompressRange,
+    config.compress.cjkWeightedGates,
   );
 
   // Tier arbitration. Emergency (usage >= emergencyThresholdPct) ignores tier

@@ -18,6 +18,7 @@ import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
 import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
 import { getTtlStatus, type TtlStatusView } from "../ttl-calibration.js";
+import { isAntigravityReadTool } from "../antigravity-tools.js";
 import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
@@ -1724,8 +1725,6 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     };
 }
 
-const FILE_READ_TOOL_RE = /^(?:read_file|view_file|view_file_outline|view_code_item|cat|head|tail|file_read)$/i;
-
 function computeContextComposition(
     session: Session,
     sysPromptTokens: number,
@@ -1762,7 +1761,7 @@ function computeContextComposition(
         } else if (m.role === "user") {
             counts.user += textTok;
         } else if (m.role === "tool" || ct === "tool-result") {
-            if (FILE_READ_TOOL_RE.test(m.toolName ?? "")) counts.fileRead += textTok;
+            if (isAntigravityReadTool(m.toolName)) counts.fileRead += textTok;
             else counts.toolOutput += textTok;
         } else if (m.role === "assistant") {
             counts.assistant += textTok;

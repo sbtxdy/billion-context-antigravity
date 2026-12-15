@@ -41,6 +41,15 @@ const PLACEHOLDER_SECRETS = new Set([
     "admin",
     "123456",
     "12345678",
+    "undefined",
+    "null",
+    "true",
+    "false",
+    "none",
+    "empty",
+    "redacted",
+    "n/a",
+    "na",
 ]);
 
 function tailHint(secret: string): string {
@@ -56,6 +65,7 @@ function isPlaceholderValue(value: string): boolean {
     const trimmed = value.trim();
     if (trimmed.length === 0) return true;
     if (trimmed.startsWith("[REDACTED:")) return true;
+    if (trimmed.startsWith("<masked")) return true;
     if (trimmed.startsWith("<") && trimmed.endsWith(">")) return true;
     if (trimmed.startsWith("${") && trimmed.endsWith("}")) return true;
     if (trimmed.startsWith("$") && /^[A-Z0-9_]+$/.test(trimmed.slice(1))) return true;
@@ -66,18 +76,21 @@ function isPlaceholderValue(value: string): boolean {
     return false;
 }
 
-/** Replace PEM private key blocks using linear indexOf scanning (immune to ReDoS). */
-function redactPemPrivateKeys(input: string): { text: string; count: number } {
+/** Replace PEM and PGP private key blocks using linear indexOf scanning (immune to ReDoS). */
+function redactPemPrivateKeys(input: string): { text: string; count: number; kinds: string[] } {
     const BEGIN_PREFIX = "-----BEGIN ";
-    const BEGIN_SUFFIX = "PRIVATE KEY-----";
     const END_PREFIX = "-----END ";
-    const END_SUFFIX = "PRIVATE KEY-----";
+    const PEM_SUFFIX = "PRIVATE KEY-----";
+    const PGP_SUFFIX = "PGP PRIVATE KEY BLOCK-----";
 
-    if (!input.includes(BEGIN_SUFFIX)) return { text: input, count: 0 };
+    if (!input.includes(PEM_SUFFIX) && !input.includes(PGP_SUFFIX)) {
+        return { text: input, count: 0, kinds: [] };
+    }
 
     let cursor = 0;
     let count = 0;
     let out = "";
+    const kinds = new Set<string>();
 
     while (cursor < input.length) {
         const beginIdx = input.indexOf(BEGIN_PREFIX, cursor);
@@ -85,7 +98,9 @@ function redactPemPrivateKeys(input: string): { text: string; count: number } {
         const headerEnd = input.indexOf("-----", beginIdx + BEGIN_PREFIX.length);
         if (headerEnd === -1) break;
         const header = input.slice(beginIdx, headerEnd + 5);
-        if (!header.endsWith(BEGIN_SUFFIX) || header.length > 64 || header.includes("\n")) {
+        const isPgp = header === `${BEGIN_PREFIX}${PGP_SUFFIX}`;
+        const isPem = !isPgp && header.endsWith(PEM_SUFFIX);
+        if ((!isPgp && !isPem) || header.length > 64 || header.includes("\n")) {
             out += input.slice(cursor, beginIdx + BEGIN_PREFIX.length);
             cursor = beginIdx + BEGIN_PREFIX.length;
             continue;
@@ -105,21 +120,26 @@ function redactPemPrivateKeys(input: string): { text: string; count: number } {
             continue;
         }
         const footer = input.slice(endMarkerIdx, footerEnd + 5);
-        if (!footer.endsWith(END_SUFFIX) || footer.length > 64 || footer.includes("\n")) {
+        const footerMatches = isPgp
+            ? footer === `${END_PREFIX}${PGP_SUFFIX}`
+            : footer.endsWith(PEM_SUFFIX);
+        if (!footerMatches || footer.length > 64 || footer.includes("\n")) {
             out += input.slice(cursor, endSearchStart);
             cursor = endSearchStart;
             continue;
         }
 
+        const kind = isPgp ? "private_key_pgp" : "private_key_pem";
         out += input.slice(cursor, beginIdx);
-        out += "[REDACTED:private_key_pem]";
+        out += `[REDACTED:${kind}]`;
         cursor = footerEnd + 5;
         count++;
+        kinds.add(kind);
     }
 
-    if (count === 0) return { text: input, count: 0 };
+    if (count === 0) return { text: input, count: 0, kinds: [] };
     out += input.slice(cursor);
-    return { text: out, count };
+    return { text: out, count, kinds: [...kinds] };
 }
 
 const SECRET_RULES: readonly SecretRule[] = [
@@ -147,6 +167,12 @@ const SECRET_RULES: readonly SecretRule[] = [
         re: /(?<![A-Za-z0-9._-])ya29\.[0-9A-Za-z._-]{20,}/g,
         format: (match) => tokenTag("google_oauth_token", match),
     },
+    // Google OAuth2 refresh tokens (1//0...)
+    {
+        kind: "google_refresh_token",
+        re: /(?<![A-Za-z0-9_/-])1\/\/0[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("google_refresh_token", match),
+    },
     // Explicit Google API key header/kv pairs (e.g. x-goog-api-key: <secret>)
     {
         kind: "google_api_key",
@@ -167,6 +193,42 @@ const SECRET_RULES: readonly SecretRule[] = [
         kind: "gitlab_token",
         re: /\bglpat-[A-Za-z0-9_-]{20,}\b/g,
         format: (match) => tokenTag("gitlab_token", match),
+    },
+    // npm access tokens
+    {
+        kind: "npm_token",
+        re: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("npm_token", match),
+    },
+    // PyPI API tokens
+    {
+        kind: "pypi_token",
+        re: /(?<![A-Za-z0-9_-])pypi-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("pypi_token", match),
+    },
+    // Docker personal access tokens
+    {
+        kind: "docker_pat",
+        re: /(?<![A-Za-z0-9_-])dckr_pat_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("docker_pat", match),
+    },
+    // Hugging Face tokens
+    {
+        kind: "huggingface_token",
+        re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("huggingface_token", match),
+    },
+    // Groq API keys
+    {
+        kind: "groq_key",
+        re: /(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("groq_key", match),
+    },
+    // OpenRouter API keys
+    {
+        kind: "openrouter_key",
+        re: /(?<![A-Za-z0-9_-])sk-or-v1-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("openrouter_key", match),
     },
     // AWS access key IDs (AKIA / ASIA + 16 uppercase alnum)
     {
@@ -192,6 +254,12 @@ const SECRET_RULES: readonly SecretRule[] = [
         re: /\b(Bearer[ \t]+)(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gi,
         format: (_match, prefix, jwt) => `${prefix}${tokenTag("bearer_jwt", jwt)}`,
     },
+    // Standalone JWT tokens (both header and payload base64url JSON objects starting with eyJ)
+    {
+        kind: "jwt",
+        re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
+        format: (match) => tokenTag("jwt", match),
+    },
     // High-confidence opaque Bearer tokens (non-JWT, >=20 chars with digits/entropy)
     {
         kind: "bearer_token",
@@ -200,6 +268,30 @@ const SECRET_RULES: readonly SecretRule[] = [
             if (isPlaceholderValue(tok)) return null;
             if (/^eyJ/i.test(tok) || !/\d/.test(tok)) return null;
             return `${prefix}${tokenTag("bearer_token", tok)}`;
+        },
+    },
+    // PowerShell $env:* secret assignments (keep variable name, mask value only)
+    {
+        kind: "powershell_env_secret",
+        re: /(\$env:[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)(['"]?)([^\s'"]{8,})\2/gi,
+        format: (_match, prefix, quote, rawVal) => {
+            let value = rawVal;
+            let trailing = "";
+            if (!quote && value.endsWith(";")) {
+                value = value.slice(0, -1);
+                trailing = ";";
+            }
+            if (value.length < 8 || isPlaceholderValue(value) || /^\$env:[A-Za-z0-9_]+$/i.test(value)) return null;
+            return `${prefix}${quote}${tokenTag("powershell_env_secret", value)}${quote}${trailing}`;
+        },
+    },
+    // .npmrc authToken entries (//registry/:_authToken=...)
+    {
+        kind: "npmrc_auth_token",
+        re: /(:_authToken=)(["']?)([^\s"']+)\2/g,
+        format: (_match, prefix, quote, value) => {
+            if (isPlaceholderValue(value)) return null;
+            return `${prefix}${quote}${tokenTag("npmrc_auth_token", value)}${quote}`;
         },
     },
     // Database / proxy / HTTP URL inline credentials (scheme://user:PASS@host)
@@ -213,6 +305,17 @@ const SECRET_RULES: readonly SecretRule[] = [
             if (isPlaceholderValue(pass)) return null;
             if (/^https?:\/\//i.test(head) && /^\d{1,5}[,;)]/.test(pass)) return null;
             return `${head}[REDACTED:url_password]${at}`;
+        },
+    },
+    // ODBC connection string passwords (Password=... / Pwd=...)
+    {
+        kind: "odbc_password",
+        re: /(\b(?:Password|Pwd)[ \t]*=[ \t]*)(?![=>])([^;\s"']+)/gi,
+        format: (_match, prefix, value) => {
+            if (isPlaceholderValue(value)) return null;
+            if (/^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(value)) return null;
+            if (/^(?:process\.env|os\.environ|env|config|opts|options|req|ctx|this)\./i.test(value)) return null;
+            return `${prefix}${tokenTag("odbc_password", value)}`;
         },
     },
 ];
@@ -234,7 +337,7 @@ export function redactSecretsInText(input: string): SecretRedactResult {
     if (pem.count > 0) {
         current = pem.text;
         totalCount += pem.count;
-        kindsSet.add("private_key_pem");
+        for (const k of pem.kinds) kindsSet.add(k);
     }
 
     for (const rule of SECRET_RULES) {

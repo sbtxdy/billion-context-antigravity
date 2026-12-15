@@ -468,6 +468,7 @@ function stableEqual(
   sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
   sanctionedAbsorbedResultIds?: ReadonlySet<string>,
 ): boolean {
+  if (a === b) return true;
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
@@ -1163,7 +1164,7 @@ export function maybeJudgeContinuity(
   protocol: string | undefined,
   sessionId?: string,
   _slots?: readonly unknown[],
-  _bodyArr?: readonly unknown[],
+  bodyArr?: readonly unknown[],
   prevSeparatorProvenance?: ReadonlySet<number>,
   sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
   sanctionedRewrittenIds?: ReadonlySet<string>,
@@ -1171,7 +1172,7 @@ export function maybeJudgeContinuity(
 ): ReadonlySet<number> | undefined {
   if (!armed() || !prev) return undefined;
   try {
-    const exitCores0 = parseExitCores(body, protocol);
+    const exitCores0 = parseExitCores(body, protocol, protocol === "google" && Array.isArray(bodyArr) ? { contents: bodyArr } : undefined);
     if (!exitCores0) return undefined;
     const exitCores = fault ? fault([...exitCores0]) : exitCores0;
     const entry = parseExitCores(prev, protocol);

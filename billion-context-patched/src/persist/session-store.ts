@@ -91,6 +91,7 @@ import {
     unifiedArchiveBlock,
     unifiedArchiveSession,
     unifiedBackup,
+    unifiedBackupAsync,
     unifiedCompact,
     unifiedCompactAsync,
     unifiedGc,
@@ -239,6 +240,7 @@ export class SessionStore {
     private readonly committedMetaFp = new Map<string, string>();
     private readonly capWarnAt = new Map<string, number>();
     private readonly debounceMs: number;
+    private backupInProgress = false;
     private compactInProgress = false;
     private compactAbortRequested = false;
     private compactPromise: Promise<unknown> | null = null;
@@ -317,6 +319,8 @@ export class SessionStore {
             set tmpSeq(v) { self.tmpSeq = v; },
             get residentFieldsForBuild() { return self.residentFieldsForBuild; },
             set residentFieldsForBuild(v) { self.residentFieldsForBuild = v; },
+            get backupInProgress() { return self.backupInProgress; },
+            set backupInProgress(v) { self.backupInProgress = v; },
             get compactInProgress() { return self.compactInProgress; },
             set compactInProgress(v) { self.compactInProgress = v; },
             get compactAbortRequested() { return self.compactAbortRequested; },
@@ -469,6 +473,7 @@ export class SessionStore {
     // Unified maintenance & backup / compact
     unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void } = {}): { archived: number; contentRowsDeleted: number } | null { return unifiedGc(this.host, opts); }
     unifiedBackup(dst?: string, opts: { keep?: number } = {}): { ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string } { return unifiedBackup(this.host, dst, opts); }
+    async unifiedBackupAsync(dst?: string, opts: { keep?: number } = {}): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> { return unifiedBackupAsync(this.host, dst, opts); }
     unifiedGcPlan(archiveAfterDays?: number, now?: number): GcPlan | null { return unifiedGcPlan(this.host, archiveAfterDays, now); }
     unifiedListGcCandidates(cutoffMs: number): UnifiedGcCandidate[] { return unifiedListGcCandidates(this.host, cutoffMs); }
     unifiedGetGcCandidate(sessionId: string): UnifiedGcCandidate | null { return unifiedGetGcCandidate(this.host, sessionId); }

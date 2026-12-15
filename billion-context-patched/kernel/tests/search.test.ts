@@ -407,12 +407,26 @@ test("bm25-cjk: anti-garbage gate returns 0 on unrelated CJK/Latin docs", () => 
   );
   assert.equal(
     searchBlocks(
-      blockDocs(stateWithBlocks(makeBlock({ blockId: "b3", summary: "文件已经存在" }))),
+      blockDocs(stateWithBlocks(makeBlock({ blockId: "b3", summary: "文件已经存盘" }))),
       "不存在",
       { algorithm: "bm25-cjk" },
     ).length,
     0,
   );
+  // 3-char CJK (2 bigrams) relaxes minHits to 1 and ranks 2-bigram exact match above 1-bigram match
+  const threeCharHits = searchBlocks(
+    blockDocs(
+      stateWithBlocks(
+        makeBlock({ blockId: "b3-one", summary: "文件已经存在" }),
+        makeBlock({ blockId: "b3-two", summary: "文件不存在" }),
+      ),
+    ),
+    "不存在",
+    { algorithm: "bm25-cjk" },
+  );
+  assert.equal(threeCharHits.length, 2);
+  assert.equal(threeCharHits[0]!.ref, "b3-two");
+  assert.ok(threeCharHits[0]!.score > threeCharHits[1]!.score);
 });
 
 test("bm25-cjk: concise rare-term doc outranks noisy verbose doc and works for N=1", () => {

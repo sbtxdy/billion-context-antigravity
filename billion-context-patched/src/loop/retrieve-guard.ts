@@ -1,9 +1,16 @@
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 
-const IN_TURN_PER_REF_RETRIEVE_LIMIT = 3;
+export const IN_TURN_PER_REF_RETRIEVE_LIMIT = 5;
 const IN_TURN_MAX_RETRIEVE_HITS = 8;
 const IN_TURN_MAX_RETRIEVE_ROUNDS = 4;
 const IN_TURN_MAX_SEARCH_HITS = 8;
+export const IN_TURN_MAX_INLINE_RETRIEVE_TOKENS = 32_000;
+
+function resolveInlineTokenCap(maxInlineTokens?: number): number {
+    return typeof maxInlineTokens === "number" && Number.isFinite(maxInlineTokens) && maxInlineTokens > 0
+        ? Math.floor(maxInlineTokens)
+        : IN_TURN_MAX_INLINE_RETRIEVE_TOKENS;
+}
 
 interface TurnRetrieveBudgetState {
     deliveredKeys: Set<string>;
@@ -64,9 +71,11 @@ export function evaluateInTurnRetrieveOrSearchGate(input: {
     retrieveEntryHash?: string;
     loopContextLimit: number;
     currentLoopTokens: number;
+    maxInlineTokens?: number;
     log: (msg: string) => void;
 }): ProxyToolResult | undefined {
     const { state, roundState, round, toolName, isRetrieveCall, isSearchCall, rawRetrieveRef } = input;
+    const inlineTokenCap = resolveInlineTokenCap(input.maxInlineTokens);
     const projectedLoopTokens = input.currentLoopTokens + roundState.retrievedInlineTokens;
     if (
         isRetrieveCall &&
@@ -123,6 +132,14 @@ export function evaluateInTurnRetrieveOrSearchGate(input: {
         input.log(`[acp-loop] round ${round}: paused ${toolName} (in-turn retrieve round limit ${IN_TURN_MAX_RETRIEVE_ROUNDS})`);
         return toolOk(
             `[${toolName} PAUSED: reached ${state.rounds} in-turn retrieval round(s) (budget ${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds / ${IN_TURN_MAX_RETRIEVE_HITS} hits). Stop serial paging and produce your response or host tool call now using the retrieved content above; batch multiple ${toolName} calls in one turn when needed.]`,
+        );
+    }
+    if (isRetrieveCall && state.inlineTokens >= inlineTokenCap) {
+        input.log(
+            `[acp-loop] round ${round}: paused ${toolName} (in-turn inline token budget ~${state.inlineTokens}/${inlineTokenCap} tok)`,
+        );
+        return toolOk(
+            `[${toolName} PAUSED: reached ~${state.inlineTokens}/${inlineTokenCap} inline retrieval tokens in this turn. Stop paging raw archived content inline — answer using the retrieved slices above, call compress on consumed spans, or read exported files directly with your file tool.]`,
         );
     }
     if (isSearchCall && state.searchHits >= IN_TURN_MAX_SEARCH_HITS) {
@@ -188,17 +205,27 @@ export function finishRetrieveRound(
     roundState: RoundRetrieveTracking,
     proxyResults: Array<{ name: string; result: string }>,
     realCalls: number,
+    maxInlineTokens?: number,
 ): void {
     if (!roundState.executedRetrieve) return;
     state.rounds += 1;
     if (realCalls !== 0 || roundState.lastDeliveredRetrieveIdx < 0) return;
-    if (state.hits < IN_TURN_MAX_RETRIEVE_HITS && state.rounds < IN_TURN_MAX_RETRIEVE_ROUNDS) return;
+    const inlineTokenCap = resolveInlineTokenCap(maxInlineTokens);
+    if (
+        state.hits < IN_TURN_MAX_RETRIEVE_HITS &&
+        state.rounds < IN_TURN_MAX_RETRIEVE_ROUNDS &&
+        state.inlineTokens < inlineTokenCap
+    ) {
+        return;
+    }
     const entry = proxyResults[roundState.lastDeliveredRetrieveIdx];
     if (!entry || entry.result.includes("BUDGET WARNING:")) return;
     const why =
         state.hits >= IN_TURN_MAX_RETRIEVE_HITS
             ? `${state.hits}/${IN_TURN_MAX_RETRIEVE_HITS} hits`
-            : `${state.rounds}/${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds`;
+            : state.rounds >= IN_TURN_MAX_RETRIEVE_ROUNDS
+                ? `${state.rounds}/${IN_TURN_MAX_RETRIEVE_ROUNDS} rounds`
+                : `~${state.inlineTokens}/${inlineTokenCap} inline tok`;
     entry.result = `${entry.result}\n\n[${entry.name} BUDGET REACHED (${why} this turn): do NOT call ${entry.name} again in this turn — further calls will be paused and waste an extra round. Produce your response or host tool call now using the content above.]`;
 }
 

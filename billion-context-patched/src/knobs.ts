@@ -423,7 +423,7 @@ export function foldFastResendDelta(): number {
 
 /** Default longest-edge target of the egress rescale pass (single source of
  *  truth; BILI_IMAGE_RESCALE_MAX_DIM overrides). */
-const IMAGE_RESCALE_DEFAULT_MAX_DIM = 1600;
+const IMAGE_RESCALE_DEFAULT_MAX_DIM = 1536;
 
 /** BILI_IMAGE_RESCALE > imageRescale > true. The egress image-rescale pass is
  *  ON by default (owner decision, #3400): big images are sent downscaled and

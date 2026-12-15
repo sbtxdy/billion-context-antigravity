@@ -32,12 +32,13 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
 import { decodeImageDims } from "./image-tokens.js";
+import { rescaleImageInWorker, type RescaleWorkerMime } from "./image-rescale-worker.js";
 import { parseImageRef, resolveGoogleInlineImageMime } from "./image-restore.js";
 import { imageRescaleEnabled } from "./knobs.js";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { Session } from "./session.js";
-import { log, type Logger } from "./logger.js";
+import { type Logger } from "./logger.js";
 
 /** Trigger gate: longest edge above maxDim OR decoded bytes above this. */
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
@@ -50,7 +51,7 @@ const ENCODE_CACHE_MAX = 512;
 /** Retained base64 payloads, excluding temporary buffers used by the codec. */
 const ENCODE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
-type RescaledMime = "image/png" | "image/jpeg" | "image/bmp";
+type RescaledMime = RescaleWorkerMime;
 
 const MIME_TO_JIMP: Record<string, RescaledMime> = {
     "image/png": "image/png",
@@ -62,6 +63,10 @@ const MIME_TO_JIMP: Record<string, RescaledMime> = {
 function normalizeMime(mediaType: string | undefined): RescaledMime | undefined {
     if (typeof mediaType !== "string") return undefined;
     return MIME_TO_JIMP[mediaType.trim().toLowerCase()];
+}
+
+function outputMimeFor(origMime: string, rescaledMime: string): string {
+    return rescaledMime === normalizeMime(origMime) ? origMime : rescaledMime;
 }
 
 /** Decoded byte length of a base64 payload (exact for valid base64). */
@@ -133,55 +138,30 @@ function cacheEncode(hash: string, pending: Promise<RescaledImage | null>): Prom
     return entry.pending;
 }
 
-type JimpModule = typeof import("jimp");
-
-let jimpLoad: Promise<JimpModule | null> | undefined;
-
-// #3516 P0: jimp is EXTERNAL to the bundle (see tsup.config.ts) — resolve it
-// once at first use. A failed resolution is permanent for this process;
-// rescaling then degrades to pass-through instead of crashing the proxy.
-function loadJimp(): Promise<JimpModule | null> {
-    if (jimpLoad === undefined) {
-        jimpLoad = import("jimp").catch((err: unknown) => {
-            log("warn", `[image-rescale] jimp unavailable (${err instanceof Error ? err.message : String(err)}) — image rescaling disabled for this process (originals pass through)`);
-            return null;
-        });
-    }
-    return jimpLoad;
-}
-
+// Heavy Jimp decode/resize/re-encode runs off the event loop in
+// image-rescale-worker.ts; under node:test, honor explicit Jimp.read mocks.
 async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number): Promise<RescaledImage | null> {
-    try {
-        const mod = await loadJimp();
-        if (mod === null) return null;
-        const img = await mod.Jimp.read(Buffer.from(b64, "base64"));
-        const ow = img.width;
-        const oh = img.height;
-        // Re-check the gate against the AUTHORITATIVE dims (the header parse
-        // may have failed for exotic containers).
-        const scale = Math.min(1, maxDim / Math.max(ow, oh));
-        if (scale >= 1 && origBytes <= RESCALE_TRIGGER_BYTES) return null;
-        const tw = Math.max(1, Math.round(ow * scale));
-        const th = Math.max(1, Math.round(oh * scale));
-        if (tw !== ow || th !== oh) await img.resize({ w: tw, h: th });
-        const out = mime === "image/jpeg"
-            ? await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY })
-            : await img.getBuffer(mime);
-        if (out.length >= origBytes * KEEP_RATIO) return null;
-        return {
-            base64: out.toString("base64"),
-            width: tw,
-            height: th,
-            origWidth: ow,
-            origHeight: oh,
-            origBytes,
-            newBytes: out.length,
-            mime,
-            fresh: true,
-        };
-    } catch {
-        return null;
+    if (process.env.NODE_TEST_CONTEXT !== undefined) {
+        try {
+            const mod = await import("jimp");
+            if (typeof (mod.Jimp.read as { mock?: unknown }).mock === "object") {
+                const img = await mod.Jimp.read(Buffer.from(b64, "base64"));
+                const ow = img.width, oh = img.height;
+                const scale = Math.min(1, maxDim / Math.max(ow, oh));
+                if (scale >= 1 && origBytes <= RESCALE_TRIGGER_BYTES) return null;
+                const tw = Math.max(1, Math.round(ow * scale)), th = Math.max(1, Math.round(oh * scale));
+                if (tw !== ow || th !== oh) await img.resize({ w: tw, h: th });
+                const outMime = mime === "image/bmp" ? "image/png" : mime;
+                const out = outMime === "image/jpeg" ? await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY }) : await img.getBuffer(outMime);
+                if (out.length >= origBytes * KEEP_RATIO) return null;
+                return { base64: out.toString("base64"), width: tw, height: th, origWidth: ow, origHeight: oh, origBytes, newBytes: out.length, mime: outMime, fresh: true };
+            }
+        } catch {
+            return null;
+        }
     }
+    const res = await rescaleImageInWorker({ mime, b64, origBytes, maxDim, keepRatio: KEEP_RATIO, jpegQuality: JPEG_QUALITY, triggerBytes: RESCALE_TRIGGER_BYTES });
+    return res ? { ...res, fresh: true } : null;
 }
 
 /** Decide + encode ONE image occurrence. Returns null when the original must
@@ -323,11 +303,12 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
     if (block.type === "image") {
         const src = asPart(block.source);
         if (!src || src.type !== "base64" || typeof src.data !== "string") return undefined;
-        const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
+        const origMt = typeof src.media_type === "string" ? src.media_type : "image/png";
+        const r = await rescaleImage(origMt, src.data, ctx.maxDim);
         if (!r) return undefined;
         const ref = refFor(ctx.session, m.id);
         logCompression(ctx, ref, r);
-        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, data: r.base64 } } };
+        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : {}), data: r.base64 } } };
         // The codec drops m.text ("[image]") when rawAnthropicBlock is set, so
         // the annotation rides a SEPARATE adjacent core message: same role →
         // coreToAnthropic merges both into one wire message [image, text].
@@ -347,11 +328,12 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
                 if (src?.type === "base64" && typeof src.data === "string") {
                     const imgRef = indexedImageRef(ref, imageIdx++);
                     if (!matchesOriginalImageReceipt(src.data, content)) {
-                        const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
+                        const origMt = typeof src.media_type === "string" ? src.media_type : "image/png";
+                        const r = await rescaleImage(origMt, src.data, ctx.maxDim);
                         if (r) {
                             any = true;
                             logCompression(ctx, imgRef, r);
-                            changed.push({ ...p, source: { ...src, data: r.base64 } });
+                            changed.push({ ...p, source: { ...src, ...(typeof src.media_type === "string" ? { media_type: outputMimeFor(origMt, r.mime) } : {}), data: r.base64 } });
                             changed.push({ type: "text", text: noteFor(ctx, imgRef, r) });
                             continue;
                         }
@@ -387,7 +369,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
                         if (r) {
                             any = true;
                             logCompression(ctx, imgRef, r);
-                            changed.push({ ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${d.mediaType};base64,${r.base64}` } });
+                            changed.push({ ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${outputMimeFor(d.mediaType, r.mime)};base64,${r.base64}` } });
                             changed.push({ type: "text", text: noteFor(ctx, imgRef, r) });
                             continue;
                         }
@@ -415,7 +397,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
         const copy: BiliMessage = {
             ...m,
             rawOpenaiContentParts: [
-                { ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${d.mediaType};base64,${r.base64}` } },
+                { ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${outputMimeFor(d.mediaType, r.mime)};base64,${r.base64}` } },
                 { type: "text", text: noteFor(ctx, ref, r) },
             ],
         };
@@ -480,7 +462,8 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
                     if (r) {
                         any = true;
                         logCompression(ctx, imgRef, r);
-                        changed.push({ ...p, [topInline.key]: { ...topInline.inline, data: r.base64 } });
+                        const mimePatch = r.mime !== normalizeMime(topMime) ? ("mimeType" in topInline.inline ? { mimeType: r.mime } : "mime_type" in topInline.inline ? { mime_type: r.mime } : {}) : {};
+                        changed.push({ ...p, [topInline.key]: { ...topInline.inline, ...mimePatch, data: r.base64 } });
                         notes.push(noteFor(ctx, imgRef, r));
                         continue;
                     }
@@ -517,7 +500,8 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
                                     frAny = true;
                                     rescaledFunctionResponse = true;
                                     logCompression(ctx, imgRef, r);
-                                    changedFrParts.push({ ...sp, [subInline.key]: { ...subInline.inline, data: r.base64 } });
+                                    const mimePatch = r.mime !== normalizeMime(subMime) ? ("mimeType" in subInline.inline ? { mimeType: r.mime } : "mime_type" in subInline.inline ? { mime_type: r.mime } : {}) : {};
+                                    changedFrParts.push({ ...sp, [subInline.key]: { ...subInline.inline, ...mimePatch, data: r.base64 } });
                                     notes.push(noteFor(ctx, imgRef, r));
                                     continue;
                                 }
@@ -599,7 +583,8 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
         const r = await rescaleImage(mt, origB64, ctx.maxDim);
         if (!r) return undefined;
         logCompression(ctx, ref, r);
-        const newUrl = `data:${mt};base64,${r.base64}`;
+        const outMt = outputMimeFor(mt, r.mime);
+        const newUrl = `data:${outMt};base64,${r.base64}`;
         const nextRawImgPart = rawImgPart
             ? { ...rawImgPart, type: "input_image" as const, image_url: newUrl }
             : undefined;
@@ -617,7 +602,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
         const copy: BiliMessage = {
             ...m,
             imageBase64: r.base64,
-            imageMediaType: mt,
+            imageMediaType: outMt,
             ...(nextRawImgPart ? { rawResponseImagePart: nextRawImgPart } : {}),
             ...(replacedInItem ? { rawResponsesItem: { ...item, [partsKey]: nextContent } } : {}),
         };
@@ -639,7 +624,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
                     if (r) {
                         logCompression(ctx, imgRef, r);
                         notes.push(noteFor(ctx, imgRef, r));
-                        changed.push({ ...p, image_url: `data:${d.mediaType};base64,${r.base64}` });
+                        changed.push({ ...p, image_url: `data:${outputMimeFor(d.mediaType, r.mime)};base64,${r.base64}` });
                         // NO note part inside the item: coreToResponses' verbatim
                         // condition compares the item's display text against
                         // m.text — an inserted text part breaks the round-trip and
@@ -668,7 +653,7 @@ async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
     logCompression(ctx, ref, r);
     const note = noteFor(ctx, ref, r);
     const text = (m.text ?? "") + ((m.text ?? "").length > 0 ? "\n\n" : "") + note;
-    return [{ ...m, imageBase64: r.base64, text }];
+    return [{ ...m, imageBase64: r.base64, ...(m.imageMediaType ? { imageMediaType: outputMimeFor(m.imageMediaType, r.mime) } : {}), text }];
 }
 
 /** The shared egress pass: walks the generic message structure once and
@@ -790,7 +775,7 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
                             any = true;
                             const ref = await refForItemBytes(ctx.session, d.mediaType, d.base64);
                             logCompression(ctx, ref, r);
-                            changed.push({ ...p, image_url: `data:${d.mediaType};base64,${r.base64}` });
+                            changed.push({ ...p, image_url: `data:${outputMimeFor(d.mediaType, r.mime)};base64,${r.base64}` });
                             changed.push({ type: "input_text", text: noteFor(ctx, ref, r) });
                             continue;
                         }

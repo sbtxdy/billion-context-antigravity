@@ -25,7 +25,17 @@
 // adapters decide where to emit them (log line, debug event, tool text).
 
 import { clampPrefix } from "./truncate.js";
+import {
+  deriveTopicFromSummary,
+  hasLineEntryHeader,
+  parseLineEntry,
+  splitLineEntries,
+  stripJsonWrapperResidue,
+  type EntryOutcome,
+} from "./parse-compress-line-helpers.js";
 import type { CompressRangeSpec } from "./types.js";
+
+export { deriveTopicFromSummary };
 
 export type CompressParseKind =
   | "ok"
@@ -304,7 +314,7 @@ function isHeaderlessLineEntry(e: unknown): boolean {
   if (typeof e !== "string") return false;
   const nl = e.indexOf("\n");
   const head = (nl === -1 ? e : e.slice(0, nl)).trim();
-  return !REF_PAIR_IN_LINE.test(head) && !SINGLE_REF_IN_LINE.test(head);
+  return !hasLineEntryHeader(head);
 }
 
 // Stringified-single-entry recovery: the whole `content` STRING is one
@@ -444,8 +454,7 @@ function coalesceLineEntries(entries: unknown[]): unknown[] {
     if (typeof e === "string") {
       const nl = e.indexOf("\n");
       const head = (nl === -1 ? e : e.slice(0, nl)).trim();
-      const hasRef =
-        REF_PAIR_IN_LINE.test(head) || SINGLE_REF_IN_LINE.test(head);
+      const hasRef = hasLineEntryHeader(head);
       if (!hasRef && headerOnlyIdx >= 0) {
         out[headerOnlyIdx] = `${out[headerOnlyIdx] as string}\n${e}`;
         continue;
@@ -477,184 +486,6 @@ function validateEntries(
     }
   }
   return { ranges, invalid, reasons };
-}
-
-type EntryOutcome = { range: CompressRangeSpec } | { reason: string };
-
-// Line-form entries (non-strict-tool providers): each entry is ONE string —
-// first line "m00150–m00220 optional topic", remaining lines the markdown
-// summary verbatim. No object shell, no per-range JSON escaping; the only
-// hard requirement is refs at the START of the first line. Both patterns are
-// anchored (^): summaries cite mNNNNN/bN refs routinely, so an unanchored
-// scan would let a citation inside a headerless entry supply fake bounds.
-const REF_PAIR_IN_LINE =
-  /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/i;
-// #5555 audit: ".." joins the accepted separators alongside "..." — pre-fix only the
-// three-dot form parsed while an error message advertised two dots (and a
-// two-dot header was silently swallowed by splitLineEntries instead).
-const SINGLE_REF_IN_LINE = /^([mb]\d{1,7})\b/i;
-// An unrecognized divider between two refs (punctuation run + a ref right
-// after) — the pair regex missed a separator variant. Folding as a single
-// ref would silently compress ONE message of a many-message range.
-const UNRECOGNIZED_REF_SEP_RE =
-  /^\s*[^\p{L}\p{N}\s]{1,3}\s*[mb]\d{1,7}\b/iu;
-
-function normalizeLineRef(raw: string): string {
-  const lower = raw.toLowerCase();
-  const digits = lower.slice(1);
-  return lower[0]! === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
-}
-
-function parseLineEntry(
-  entry: string,
-  callId: string | undefined,
-): EntryOutcome {
-  const nl = entry.indexOf("\n");
-  const head = (nl === -1 ? entry : entry.slice(0, nl)).trim();
-  const summary = (nl === -1 ? "" : entry.slice(nl + 1)).trim();
-  const pair = REF_PAIR_IN_LINE.exec(head);
-  let startRef: string;
-  let endRef: string;
-  let afterRefs: number;
-  if (pair !== null) {
-    startRef = normalizeLineRef(pair[1]!);
-    endRef = normalizeLineRef(pair[2]!);
-    afterRefs = pair.index + pair[0].length;
-  } else {
-    const single = SINGLE_REF_IN_LINE.exec(head);
-    if (single === null)
-      return { reason: "line entry: no mNNNNN/bN refs in header" };
-    // A second ref behind an unrecognized separator means this was meant to
-    // be a PAIR — accept it as a single ref and the fold would silently
-    // cover ONE message of a many-message range. Reject with a precise
-    // reason so the caller restates the range with a known separator.
-    const rest = head.slice(single.index + single[0].length);
-    if (UNRECOGNIZED_REF_SEP_RE.test(rest))
-      return {
-        reason: "line entry: refs separator not recognized — refusing to narrow a ref pair to its first ref (use -, –, —, …, ~, .., or to)",
-      };
-    startRef = normalizeLineRef(single[1]!);
-    endRef = startRef;
-    afterRefs = single.index + single[0].length;
-  }
-  if (summary.length === 0)
-    // #4521: name the two most common shapes behind this parse error — a
-    // stray note line about an already-folded range, and a block rewrite
-    // written as refs — so the model fixes the entry instead of resending it
-    // verbatim (each resend was a full failed round-trip).
-    return { reason: "line entry: missing summary after the refs header line (every entry needs refs THEN its summary text on the same or the next line; a note about an already-folded range does not belong in the batch — drop it; to rewrite an existing block use a bN..bM block-id header entry)" };
-  const explicitTopic = head.slice(afterRefs).trim();
-  const range: CompressRangeSpec = {
-    startRef,
-    endRef,
-    summary,
-    topic:
-      explicitTopic.length > 0
-        ? explicitTopic
-        : deriveTopicFromSummary(summary),
-  };
-  if (callId !== undefined) range.compressCallId = callId;
-  return { range };
-}
-
-/** Display/retrieval label for line-form entries without an explicit topic:
- *  the summary's first markdown heading, else its first non-empty line,
- *  truncated. The topic is metadata (panels, T2 source headers, search) —
- *  never load-bearing for correctness. */
-export function deriveTopicFromSummary(summary: string): string | undefined {
-  const heading = /^#{1,6}\s+(.+)$/m.exec(summary);
-  const source =
-    heading !== null
-      ? heading[1]!
-      : (summary.split("\n").find((l) => l.trim().length > 0) ?? "");
-  const text = source.trim().replace(/^[\u2022\-*]\s+/, "");
-  if (text.length === 0) return undefined;
-  return text.length > 60 ? clampPrefix(text, 60).trimEnd() : text;
-}
-
-const LINE_ENTRY_REFS_RE =
-  /[mb]\d{1,7}\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*[mb]\d{1,7}\b/iy;
-const WHITESPACE_RE = /\s/;
-
-function skipWhitespace(s: string, i: number): number {
-  while (i < s.length && WHITESPACE_RE.test(s[i]!)) i++;
-  return i;
-}
-
-function isQuote(ch: string | undefined): boolean {
-  return ch === '"' || ch === "'";
-}
-
-function refsHeaderAt(s: string, i: number): boolean {
-  LINE_ENTRY_REFS_RE.lastIndex = i;
-  return LINE_ENTRY_REFS_RE.test(s);
-}
-
-// Deterministic form of `\s*(?:["']\s*,\s*)?["']?\s*<refs>` at `i`, which
-// sits just past the leading whitespace run.
-function startsLineEntry(s: string, i: number): boolean {
-  if (!isQuote(s[i])) return refsHeaderAt(s, i);
-  const afterQuote = skipWhitespace(s, i + 1);
-  if (s[afterQuote] !== ",") return refsHeaderAt(s, afterQuote);
-  const afterComma = skipWhitespace(s, afterQuote + 1);
-  if (!isQuote(s[afterComma])) return refsHeaderAt(s, afterComma);
-  return refsHeaderAt(s, skipWhitespace(s, afterComma + 1));
-}
-
-/** Split a bare string content (not a JSON array) into line-form entries: a
- *  line that starts a ref pair begins a new entry. The split tolerates
- *  stringified-element residue (the previous element's closing quote, the
- *  separating comma, the next element's opening quote) before the next refs
- *  header — batch payloads that lost their JSON escaping still split on their
- *  headers. Fallback path only — arrays of strings are the primary line-form
- *  transport.
- *
- *  Security: the content is model-written. A regex lookahead with adjacent
- *  `\s*` runs backtracks cubically over a long whitespace run, so the header
- *  test is a linear scan. Every newline in one whitespace run reaches the same
- *  next non-space character, so the test runs once per run. */
-function splitLineEntries(content: string): unknown[] {
-  const chunks: string[] = [];
-  let chunkStart = 0;
-  let nl = content.indexOf("\n");
-  while (nl !== -1) {
-    const runEnd = skipWhitespace(content, nl + 1);
-    if (startsLineEntry(content, runEnd)) {
-      for (let p = nl; p < runEnd; p++) {
-        if (content[p] !== "\n") continue;
-        chunks.push(content.slice(chunkStart, p));
-        chunkStart = p + 1;
-      }
-    }
-    nl = content.indexOf("\n", runEnd);
-  }
-  chunks.push(content.slice(chunkStart));
-  const parts = chunks
-    .map((p) =>
-      p
-        .trim()
-        .replace(/^(?:["']\s*,?\s*)+/, "")
-        .replace(/["']\s*$/, ""),
-    )
-    .filter((p) => p.length > 0);
-  return parts.length > 0 ? parts : [content.trim()];
-}
-
-// Remove the leftover shell of a stringified-but-unescaped array/element:
-// leading [ and a quote, trailing ] and a quote. Salvage-context only — it
-// runs after JSON.parse has already failed, so these chars are residue, not
-// content. Anything deeper and the line form stops being the right tool.
-function stripJsonWrapperResidue(s: string): string {
-  let t = s.trim();
-  if (t.startsWith("[")) t = t.replace(/^\[+\s*/, "");
-  t = t.replace(/^"/, "");
-  if (t.endsWith("]")) {
-    let end = t.length;
-    while (end > 0 && t[end - 1] === "]") end--;
-    t = t.slice(0, end).trimEnd();
-  }
-  t = t.replace(/"$/, "");
-  return t.trim();
 }
 
 function validateEntry(

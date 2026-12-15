@@ -182,6 +182,20 @@ function publishHomeRoots(): string[] {
 
 const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:[/\\]/;
 
+// Generic Windows 8.3 short username directories (e.g. C:\Users\ADMINI~1,
+// C:\Users\8F1A~1 for CJK accounts, JSON-escaped backslashes, forward slashes,
+// file:///C%3A/..., Git Bash /c/Users/..., and WSL /mnt/c/Users/...).
+const WINDOWS_SHORT_USER_PATH_RE = new RegExp(
+    "(?:(?<=file:///|file://<private-host>/)|(?<![/\\w.\\-]))" +
+        "(?:" +
+            "[a-zA-Z]:(?:\\\\\\\\Users\\\\\\\\|\\\\Users\\\\)" +
+            "|(?:[a-zA-Z](?::|%3[aA])|/(?:mnt/)?[a-zA-Z])/Users/" +
+        ")" +
+        "[A-Za-z0-9_-]+~\\d+" +
+        "(?=[/\\\\\"'\\s]|$)",
+    "gi",
+);
+
 function encodePathSegmentsForFileUrl(forwardRoot: string): string {
     return forwardRoot
         .split("/")
@@ -193,6 +207,34 @@ function addJsonEscapedVariants(target: Set<string>, variant: string): void {
     if (!variant) return;
     target.add(variant);
     target.add(JSON.stringify(variant).slice(1, -1));
+}
+
+function addWindowsDrivePathVariants(target: Set<string>, forwardRoot: string): void {
+    const drive = forwardRoot[0];
+    const restFwd = forwardRoot.slice(2);
+    const encodedFwd = encodePathSegmentsForFileUrl(forwardRoot);
+    const restEncoded = encodedFwd.slice(2);
+    addJsonEscapedVariants(target, forwardRoot.replace(/\//g, "\\"));
+    addJsonEscapedVariants(target, forwardRoot);
+    addJsonEscapedVariants(target, encodedFwd);
+    // VS Code / Chromium percent-encoded drive colon (file:///c%3A/... or C%3a/...)
+    addJsonEscapedVariants(target, `${drive}%3A${restFwd}`);
+    addJsonEscapedVariants(target, `${drive}%3A${restEncoded}`);
+    // Git Bash (/c/Users/...) and WSL (/mnt/c/Users/...) drive mounts
+    addJsonEscapedVariants(target, `/${drive}${restFwd}`);
+    addJsonEscapedVariants(target, `/${drive}${restEncoded}`);
+    addJsonEscapedVariants(target, `/mnt/${drive}${restFwd}`);
+    addJsonEscapedVariants(target, `/mnt/${drive}${restEncoded}`);
+}
+
+function windowsShortNameRoot(forwardRoot: string): string | null {
+    const slash = forwardRoot.lastIndexOf("/");
+    if (slash < 2) return null;
+    const parent = forwardRoot.slice(0, slash);
+    const leaf = forwardRoot.slice(slash + 1);
+    const asciiPrefix = leaf.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 6).toUpperCase();
+    if (!asciiPrefix) return null;
+    return `${parent}/${asciiPrefix}~1`;
 }
 
 let cachedHomeMaskKey: string | null = null;
@@ -211,12 +253,10 @@ function compiledHomeMaskRegexes(): { winRe: RegExp | null; posixRe: RegExp | nu
     const posixVariantSet = new Set<string>();
     for (const root of publishHomeRoots()) {
         if (WINDOWS_DRIVE_ROOT_RE.test(root)) {
-            const back = root.replace(/\//g, "\\");
             const fwd = root.replace(/\\/g, "/");
-            const encodedFwd = encodePathSegmentsForFileUrl(fwd);
-            addJsonEscapedVariants(winVariantSet, back);
-            addJsonEscapedVariants(winVariantSet, fwd);
-            addJsonEscapedVariants(winVariantSet, encodedFwd);
+            addWindowsDrivePathVariants(winVariantSet, fwd);
+            const sfnRoot = windowsShortNameRoot(fwd);
+            if (sfnRoot) addWindowsDrivePathVariants(winVariantSet, sfnRoot);
         } else {
             addJsonEscapedVariants(posixVariantSet, root);
             if (root.includes("\\")) {
@@ -252,6 +292,7 @@ export function maskPathsForPublish(text: string): string {
     const { winRe, posixRe } = compiledHomeMaskRegexes();
     let out = text;
     if (winRe) out = out.replace(winRe, "~");
+    out = out.replace(WINDOWS_SHORT_USER_PATH_RE, "~");
     if (posixRe) out = out.replace(posixRe, "~");
     return out;
 }
@@ -457,11 +498,34 @@ export function maskIpsForPublish(text: string): string {
  * conservative: high-signal credential shapes only, no hits on prose or
  * usage-count labels ("prompt_tokens=", plural "tokens:" never match).
  */
+const NON_SECRET_LOG_PLACEHOLDERS = new Set([
+    "undefined",
+    "null",
+    "true",
+    "false",
+    "none",
+    "empty",
+    "redacted",
+    "placeholder",
+]);
+
+/** Distinguish HTTP Basic Base64 credentials from plain English prose like
+ *  "Basic authentication required" or "Basic auth-flow". */
+function isLikelyBasicCredential(tok: string): boolean {
+    if (/^[a-z]+$/.test(tok) || /^[A-Z][a-z]+$/.test(tok) || /^[A-Z]+$/.test(tok)) return false;
+    if (/^[a-z]+(?:-[a-z]+)+$/.test(tok)) return false;
+    return /[0-9+/=_]/.test(tok) || (/[a-z]/.test(tok) && /[A-Z]/.test(tok));
+}
+
 export function redactSecretsInText(text: string): string {
     if (!text) return text;
     const masked = text
-        .replace(/\b(bearer|basic)\s+([A-Za-z0-9._~+\/=-]{8,})/gi, (_m, scheme: string, tok: string) => `${scheme} <masked ${tok.length} chars>`)
-        .replace(/(?<![A-Za-z0-9])(?:sk|xai)-[A-Za-z0-9_-]{8,}/g, "<masked key>")
+        .replace(/\b(bearer|basic)\s+([A-Za-z0-9._~+\/=-]{8,})/gi, (m, scheme: string, tok: string) => {
+            if (scheme.toLowerCase() === "basic" && !isLikelyBasicCredential(tok)) return m;
+            return `${scheme} <masked ${tok.length} chars>`;
+        })
+        .replace(/(?<![A-Za-z0-9])(?:sk|xai)-[A-Za-z0-9_-]{8,}/g, (m) =>
+            /^xai-grok-/i.test(m) ? m : "<masked key>")
         // Groq (gsk_…) and Hugging Face (hf_…) keys, both on PUBLIC_HOST_SUFFIXES.
         .replace(/(?<![A-Za-z0-9])(?:gsk|hf)_[A-Za-z0-9]{20,}/g, "<masked key>")
         .replace(/(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{20,}/g, "<masked key>")
@@ -469,6 +533,12 @@ export function redactSecretsInText(text: string): string {
         .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, "<masked jwt>")
         // The optional quote after the name covers JSON/dict keys ("api_key": "…"), the shape
         // upstream error bodies and config dumps use; without it only key=value / key: value matched.
-        .replace(/(\b(?:api[_-]?key|access[_-]?token|auth(?:orization)?|secret|passwd|password|token)\b["']?\s*[:=]\s*)(["']?)([A-Za-z0-9._~+\/=-]{8,})\2/gi, (_m, pre: string, q: string, val: string) => `${pre}${q}<masked ${val.length} chars>${q}`);
+        .replace(
+            /(\b(?:api[_-]?key|access[_-]?token|auth(?:orization)?|secret|passwd|password|token)\b["']?\s*[:=]\s*)(["']?)([A-Za-z0-9._~+\/=-]{8,})\2/gi,
+            (m, pre: string, q: string, val: string) => {
+                if (NON_SECRET_LOG_PLACEHOLDERS.has(val.toLowerCase())) return m;
+                return `${pre}${q}<masked ${val.length} chars>${q}`;
+            },
+        );
     return redactCredentialPatterns(masked).text;
 }

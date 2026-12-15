@@ -608,7 +608,7 @@ test("cache-ledger suppresses false mid-history seam when ephemeral loop end mer
     assert.equal(getCacheLedger(sNeg).seamEvents?.[0]?.msgIndex, preLen - 1);
 });
 
-test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap (8 hits / 4 rounds), and penultimate BUDGET WARNING on all proxy tools", async () => {
+test("runCompressLoop enforces exported-ref skip, per-ref cap (5), per-turn cap (8 hits / 4 rounds), and penultimate BUDGET WARNING on all proxy tools", async () => {
     const core = createCore();
     const limit = 500_000; // keep context well below 90% (~65%) so new guards (not pressure gate) trigger
     const cfg = defaultConfig(limit);
@@ -616,7 +616,7 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
     globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
 
     try {
-        // Part A: exported-ref short-circuit + per-ref limit (3) on small ref
+        // Part A: exported-ref short-circuit + per-ref limit (5) on small ref
         {
             const s = createSession("loop-export-and-per-ref");
             storeEffectiveCcr(s, { enabled: true, retrieveInlineTokens: 100 });
@@ -644,30 +644,32 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             adoptContentStore(s, cs);
 
             const rounds: ParsedStreamEvent[][] = [
-                // Round 1: m00001 triggers export (>= 100 tok); m00002 slice 1
+                // Round 1: m00001 triggers export (>= 100 tok); m00002 slices 1 & 2
                 [
                     { kind: "usage", inputTokens: 320_000, cachedTokens: 300_000, outputTokens: 20 },
                     { kind: "tool_call", callId: "e1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001" }) },
                     { kind: "tool_call", callId: "s1", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 1, lineEnd: 2 }) },
-                    { kind: "done", finishReason: "tool_calls" },
-                ],
-                // Round 2: m00001 slice skipped because exported in Round 1; m00002 slice 2
-                [
-                    { kind: "usage", inputTokens: 322_000, cachedTokens: 320_000, outputTokens: 20 },
-                    { kind: "tool_call", callId: "e2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001", lineStart: 1, lineEnd: 5 }) },
                     { kind: "tool_call", callId: "s2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 3, lineEnd: 4 }) },
                     { kind: "done", finishReason: "tool_calls" },
                 ],
-                // Round 3: m00002 slice 3 (hits per-ref limit = 3)
+                // Round 2: m00001 slice skipped because exported in Round 1; m00002 slices 3 & 4
                 [
-                    { kind: "usage", inputTokens: 323_000, cachedTokens: 322_000, outputTokens: 20 },
+                    { kind: "usage", inputTokens: 322_000, cachedTokens: 320_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "e2", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00001", lineStart: 1, lineEnd: 5 }) },
                     { kind: "tool_call", callId: "s3", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 5, lineEnd: 6 }) },
+                    { kind: "tool_call", callId: "s4", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 7, lineEnd: 8 }) },
                     { kind: "done", finishReason: "tool_calls" },
                 ],
-                // Round 4: m00002 slice 4 -> must be PAUSED by per-ref cap
+                // Round 3: m00002 slice 5 (hits per-ref limit = 5)
+                [
+                    { kind: "usage", inputTokens: 323_000, cachedTokens: 322_000, outputTokens: 20 },
+                    { kind: "tool_call", callId: "s5", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 9, lineEnd: 10 }) },
+                    { kind: "done", finishReason: "tool_calls" },
+                ],
+                // Round 4: m00002 slice 6 -> must be PAUSED by per-ref cap (5x)
                 [
                     { kind: "usage", inputTokens: 324_000, cachedTokens: 323_000, outputTokens: 20 },
-                    { kind: "tool_call", callId: "s4", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 7, lineEnd: 8 }) },
+                    { kind: "tool_call", callId: "s6", name: "acp_retrieve", arguments: JSON.stringify({ ref: "m00002", lineStart: 11, lineEnd: 12 }) },
                     { kind: "done", finishReason: "tool_calls" },
                 ],
                 // Round 5: stop
@@ -700,9 +702,12 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             const r3Msgs = builtRequests[1]!.msgs;
             const e2Res = r3Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "e2");
             assert.ok(e2Res && (e2Res.text ?? "").includes("acp_retrieve skipped: #m00001 was already exported in full"), "exported ref must skip re-retrieval in same turn");
+            const r4Msgs = builtRequests[2]!.msgs;
+            const s5Res = r4Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "s5");
+            assert.ok(s5Res && !(s5Res.text ?? "").includes("PAUSED"), "5th distinct slice must succeed under relaxed per-ref limit 5");
             const r5Msgs = builtRequests[3]!.msgs;
-            const s4Res = r5Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "s4");
-            assert.ok(s4Res && (s4Res.text ?? "").includes("acp_retrieve PAUSED for #m00002: already retrieved 3× in this turn"), "4th distinct slice must be paused by per-ref cap");
+            const s6Res = r5Msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "s6");
+            assert.ok(s6Res && (s6Res.text ?? "").includes("acp_retrieve PAUSED for #m00002: already retrieved 5× in this turn"), "6th distinct slice must be paused by per-ref cap (5×)");
             assert.ok(logs.some((l) => l.includes("skipped acp_retrieve for #m00001")));
             assert.ok(logs.some((l) => l.includes("paused acp_retrieve for #m00002")));
         }
@@ -896,7 +901,7 @@ test("runCompressLoop enforces exported-ref skip, per-ref cap (3), per-turn cap 
             for (let r = 1; r <= MAX_LOOP_ROUNDS - 2; r++) {
                 rounds.push([
                     { kind: "usage", inputTokens: 320_000 + r * 100, cachedTokens: 319_000, outputTokens: 20 },
-                    { kind: "tool_call", callId: `st_${r}`, name: "acp_status", arguments: "{}" },
+                    { kind: "tool_call", callId: `st_${r}`, name: "acp_status", arguments: JSON.stringify({ limit: r }) },
                     { kind: "done", finishReason: "tool_calls" },
                 ]);
             }

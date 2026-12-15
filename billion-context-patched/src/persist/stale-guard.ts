@@ -11,7 +11,7 @@ import {
     type PersistedSession,
     type PersistHost,
 } from "./types.js";
-import { buildSession, viewToRecord } from "./record.js";
+import { buildSession, viewToRecord, withSkippedBoundedSnapshot } from "./record.js";
 
 /** #3049: stat the envelope the way loadEnvelope would resolve it — the
  *  kernel-discovered source file first, then the canonical live paths.
@@ -179,7 +179,7 @@ function staleDiskResolution(host: PersistHost, incoming: PersistedSession): { p
  *  (#2803: the budget is a RAM proxy, not a disk one). */
 export function estimateDecodedBytes(host: PersistHost, session: Session): number {
     try {
-        return JSON.stringify(guardedBuild(host, session)()).length;
+        return JSON.stringify(guardedBuild(host, session, { keepSnapshot: true })()).length;
     } catch {
         return Number.MAX_SAFE_INTEGER;
     }
@@ -277,7 +277,7 @@ export function convergeToDisk(host: PersistHost, session: Session, disk: Persis
 export function guardedBuild(
     host: PersistHost,
     session: Session,
-    opts?: { requireShadowSuccess?: boolean },
+    opts?: { requireShadowSuccess?: boolean; keepSnapshot?: boolean },
 ): () => PersistedSession {
     // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
     // the kernel write chain may invoke the builder on a later tick than
@@ -291,7 +291,10 @@ export function guardedBuild(
     // the JSON envelope, and the stamp must say legacy for that copy.
     const stamp = host.liveStorageStamp;
     return () => {
-        const record = host.buildRecordForSave(session, stamp);
+        const skipSnapshot = host.writerOffActive() && opts?.keepSnapshot !== true;
+        const record = skipSnapshot
+            ? withSkippedBoundedSnapshot(() => host.buildRecordForSave(session, stamp))
+            : host.buildRecordForSave(session, stamp);
         const stale = staleDiskResolution(host, record);
         if (stale === null) {
             // #3301: external-converter import payload rides exactly ONE
@@ -390,7 +393,9 @@ export function ingestRowsNow(host: PersistHost, session: Session, opts?: { armS
     const armSkip = opts?.armSkip !== false;
     try {
         const stamp = host.liveStorageStamp;
-        const record = host.buildRecordForSave(session, stamp);
+        const record = host.writerOffActive()
+            ? withSkippedBoundedSnapshot(() => host.buildRecordForSave(session, stamp))
+            : host.buildRecordForSave(session, stamp);
         const stale = staleDiskResolution(host, record);
         if (stale !== null) {
             const disk = stale.payload;

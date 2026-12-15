@@ -74,9 +74,16 @@ const PUBLIC_DNS_CACHE_TTL_MS = 60_000;
 const MAX_PUBLIC_DNS_CACHE_ENTRIES = 128;
 const publicDnsCache = new Map<string, { ips: string[]; expiresAt: number }>();
 
-/** Clear the in-process tunnel DNS cache (test isolation). */
+// Short-lived negative cache for failed DNS lookups: prevents back-to-back
+// requests during an outage from each blocking across full retry timeouts.
+const NEGATIVE_DNS_CACHE_TTL_MS = 4_000;
+const MAX_NEGATIVE_DNS_CACHE_ENTRIES = 128;
+const negativeDnsCache = new Map<string, { message: string; expiresAt: number }>();
+
+/** Clear the in-process tunnel DNS caches (positive + negative, test isolation). */
 export function _resetTunnelDnsCacheForTest(): void {
     publicDnsCache.clear();
+    negativeDnsCache.clear();
 }
 
 export const BILI_TUNNEL_HEADER = "x-bili-tunnel";
@@ -260,15 +267,16 @@ interface TunnelCheckContext {
     /**
      * #5222: after the main-pool resolver exhausts RESOLVE_MAX_ATTEMPTS, run ONE
      * throwaway worker-thread lookup (fresh libuv pool) to separate a
-     * process-local resolver wedge from a machine-wide DNS outage. Default on;
-     * set false to keep the legacy fail-fast-unresolvable behavior (tests, or
-     * embedded hosts where spawning workers is undesirable).
+     * process-local resolver wedge from a machine-wide DNS outage. Default on
+     * POSIX/WSL, default off on win32 (explicit true still enables it).
      */
     workerFallback?: boolean;
     /** #5222: test seam for the worker stage (defaults to workerResolveHost). */
     workerProbe?: WorkerProbe;
     /** Override positive forward-DNS cache TTL in ms (0 disables cache). */
     dnsCacheTtlMs?: number;
+    /** Override negative DNS failure cache TTL in ms (0 disables negative cache). */
+    negativeDnsCacheTtlMs?: number;
 }
 
 type TunnelVerdict = { ok: true } | { ok: false; code: "self" | "linkLocal" | "privateRemote" | "unresolvable" | "invalid"; message: string };
@@ -305,12 +313,23 @@ export async function checkTunnelDestination(origin: string, ctx: TunnelCheckCon
             ctx.dnsCacheTtlMs !== undefined
                 ? ctx.dnsCacheTtlMs
                 : (ctx.resolveHost === undefined && ctx.clientLoopback ? PUBLIC_DNS_CACHE_TTL_MS : 0);
+        const negCacheTtlMs =
+            ctx.negativeDnsCacheTtlMs !== undefined
+                ? ctx.negativeDnsCacheTtlMs
+                : (ctx.dnsCacheTtlMs === 0 ? 0 : ctx.resolveHost === undefined ? NEGATIVE_DNS_CACHE_TTL_MS : 0);
         const nowMs = Date.now();
         const cached = cacheTtlMs > 0 && ctx.clientLoopback ? publicDnsCache.get(host) : undefined;
         if (cached && cached.expiresAt > nowMs) {
             ips = cached.ips;
         } else {
             if (cached) publicDnsCache.delete(host);
+            if (negCacheTtlMs > 0) {
+                const negCached = negativeDnsCache.get(host);
+                if (negCached && negCached.expiresAt > nowMs) {
+                    return { ok: false, code: "unresolvable", message: negCached.message };
+                }
+                if (negCached) negativeDnsCache.delete(host);
+            }
             // #1686: bounded retry — a transiently unreachable DNS server must not
             // masquerade as a dead name. Only throws are retried; an empty answer
             // is definitive (the resolver said so).
@@ -344,13 +363,14 @@ export async function checkTunnelDestination(origin: string, ctx: TunnelCheckCon
                 getResolverWedgeState();
             }
             let workerStageRan = false;
+            const useWorkerFallback = ctx.workerFallback ?? (process.platform !== "win32");
             // #5222: the main pool gave up — one fresh-pool probe before denying. A
             // long-lived process can wedge its own resolver state permanently
             // (WSL2/TUN switches observed in the wild); the worker succeeds exactly
             // when the MACHINE can still resolve, which is what admission needs. Its
             // answer flows through the SAME classification below — the fallback
             // admits nothing it would not admit from the main pool.
-            if (resolved === undefined && ctx.workerFallback !== false) {
+            if (resolved === undefined && useWorkerFallback) {
                 workerStageRan = true;
                 try {
                     resolved = await (ctx.workerProbe ?? workerResolveHost)(host);
@@ -361,14 +381,23 @@ export async function checkTunnelDestination(origin: string, ctx: TunnelCheckCon
                     // main pool's own measurement.
                 }
             }
-            if (resolved === undefined) return {
-                ok: false,
-                code: "unresolvable",
+            if (resolved === undefined) {
                 // #5224: a long-lived process can hold stale OS-resolver state after a
                 // WSL/VPN change (glibc caches resolv.conf; libuv getaddrinfo ages out),
                 // so every admission fails until restart even though a fresh process resolves.
-                message: `cannot resolve tunnel destination ${host}${lastErrCode ? ` (${lastErrCode})` : ""}: local name resolution failed${workerStageRan ? " and a fresh resolver thread also failed" : ""} — the local resolver may be unreachable or taken over by another DNS service (VPN/MagicDNS); route egress through an upstream proxy to have the destination resolved remotely, or restart the bili proxy process (a long-lived process can hold a stale system-resolver state after a WSL/VPN network change; a fresh process re-reads it)`,
-            };
+                const message = `cannot resolve tunnel destination ${host}${lastErrCode ? ` (${lastErrCode})` : ""}: local name resolution failed${workerStageRan ? " and a fresh resolver thread also failed" : ""} — the local resolver may be unreachable or taken over by another DNS service (VPN/MagicDNS); route egress through an upstream proxy to have the destination resolved remotely, or restart the bili proxy process (a long-lived process can hold a stale system-resolver state after a WSL/VPN network change; a fresh process re-reads it)`;
+                if (negCacheTtlMs > 0) {
+                    negativeDnsCache.delete(host);
+                    negativeDnsCache.set(host, { message, expiresAt: Date.now() + negCacheTtlMs });
+                    while (negativeDnsCache.size > MAX_NEGATIVE_DNS_CACHE_ENTRIES) {
+                        const oldest = negativeDnsCache.keys().next().value;
+                        if (oldest === undefined) break;
+                        negativeDnsCache.delete(oldest);
+                    }
+                }
+                return { ok: false, code: "unresolvable", message };
+            }
+            negativeDnsCache.delete(host);
             ips = resolved;
             if (ips.length === 0) return { ok: false, code: "unresolvable", message: `no addresses for tunnel destination ${host}` };
             // #2143: mDNS names (.local / single-label) answer with an unreachable

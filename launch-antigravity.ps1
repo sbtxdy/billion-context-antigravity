@@ -6,7 +6,8 @@
     [switch]$ForceRestart,
     [int]$IdleWaitTimeoutSec = 60,
     [switch]$Gui,
-    [int]$Port = 8787
+    [int]$Port = 8787,
+    [string]$AntigravityExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,7 +34,7 @@ function Get-LauncherMutexName {
 function Enter-LauncherMutex {
     param(
         [int]$TargetPort,
-        [int]$WaitMs = 0
+        [int]$WaitMs = 500
     )
     $mutexName = Get-LauncherMutexName -TargetPort $TargetPort
     try {
@@ -82,60 +83,14 @@ function Fail-Exit {
     exit 1
 }
 
-function Resolve-BiliConfigEndpoint {
-    param(
-        [string]$Path,
-        [int]$DefaultPort = 8787
-    )
-    $bindHost = '127.0.0.1'
-    $urlHost = '127.0.0.1'
-    $resolvedPort = $DefaultPort
-    if (-not $Path -or -not (Test-Path $Path)) {
-        return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
-    }
-    try {
-        $q = [string][char]34
-        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-        $noComments = [regex]::Replace(
-            $raw,
-            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
-            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-        )
-        $clean = [regex]::Replace(
-            $noComments,
-            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
-            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-        )
-        $cfg = ConvertFrom-Json $clean
-        if ($null -ne $cfg) {
-            if ($cfg.PSObject.Properties['host'] -and $null -ne $cfg.host) {
-                $h = ([string]$cfg.host).Trim().ToLowerInvariant()
-                if ($h -in @('127.0.0.1', 'localhost')) {
-                    $bindHost = $h
-                    $urlHost = $h
-                } elseif ($h -eq '::1') {
-                    $bindHost = '::1'
-                    $urlHost = '[::1]'
-                }
-            }
-            if ($cfg.PSObject.Properties['port'] -and $null -ne $cfg.port) {
-                $parsedPort = 0
-                if ([int]::TryParse(
-                        ([string]$cfg.port).Trim(),
-                        [System.Globalization.NumberStyles]::None,
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        [ref]$parsedPort
-                    ) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
-                    $resolvedPort = $parsedPort
-                }
-            }
-        }
-    } catch {}
-    return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
+$LauncherDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoDir      = Join-Path $LauncherDir 'billion-context-patched'
+$CommonScript = Join-Path $RepoDir 'scripts\bili-launcher-common.ps1'
+if (-not (Test-Path -LiteralPath $CommonScript -PathType Leaf)) {
+    Fail-Exit "未找到公共启动器脚本: $CommonScript"
 }
+. $CommonScript
 
-$LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoDir     = Join-Path $LauncherDir 'billion-context-patched'
 $EntryJs     = Join-Path $RepoDir 'dist\index.js'
 $ConfigFile  = Join-Path $LauncherDir 'bili-antigravity.json'
 $PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
@@ -154,38 +109,142 @@ $StatusUrl       = "http://${UrlHost}:$Port/__bili/status"
 $ConfigReloadUrl = "http://${UrlHost}:$Port/__bili/config/reload"
 $DashboardUrl    = "http://${UrlHost}:$Port/__bili/"
 $CloudCodeUrl    = "http://${UrlHost}:$Port/bili/https://daily-cloudcode-pa.googleapis.com"
-$AntigravityExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
 
-function Invoke-DirectLoopbackRequest {
-    param([hashtable]$Options)
-    $request = [System.Net.HttpWebRequest]::Create([uri]$Options.Uri)
-    $request.Proxy = $null
-    $request.AllowAutoRedirect = $false
-    $request.KeepAlive = $false
-    $request.ServicePoint.Expect100Continue = $false
-    $request.Timeout = 1000 * $Options.TimeoutSec
-    $request.ReadWriteTimeout = $request.Timeout
-    if ($Options.Method) { $request.Method = $Options.Method }
-    if ($Options.ContentType) { $request.ContentType = $Options.ContentType }
-    if ($Options.ContainsKey('Body')) {
-        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Options.Body)
-        $request.ContentLength = $bytes.Length
-        $stream = $request.GetRequestStream()
-        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
-    }
-    try { $response = $request.GetResponse() } catch [System.Net.WebException] {
-        $response = $_.Exception.Response
-        if ($null -eq $response) { throw }
-    }
-    try {
-        $respStream = $response.GetResponseStream()
-        $content = ''
-        if ($null -ne $respStream -and $respStream.CanRead) {
-            $reader = [IO.StreamReader]::new($respStream, [Text.Encoding]::UTF8)
-            try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+function Get-AntigravityExeFromUninstallEntry {
+    param(
+        [string]$DisplayName = '',
+        [string]$InstallLocation = '',
+        [string]$DisplayIcon = '',
+        [string]$UninstallString = ''
+    )
+    $isMatch = ($DisplayName -and $DisplayName -match '(?i)antigravity') -or
+               ($InstallLocation -and $InstallLocation -match '(?i)antigravity') -or
+               ($DisplayIcon -and $DisplayIcon -match '(?i)antigravity')
+    if (-not $isMatch) { return $null }
+
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($DisplayIcon)) {
+        $iconRaw = $DisplayIcon.Trim()
+        if ($iconRaw -match '^"([^"]+)"') {
+            $iconRaw = $Matches[1]
+        } else {
+            $commaIdx = $iconRaw.LastIndexOf(',')
+            if ($commaIdx -gt 0) { $iconRaw = $iconRaw.Substring(0, $commaIdx) }
         }
-        return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $content }
-    } finally { $response.Dispose() }
+        $iconRaw = $iconRaw.Trim().Trim('"')
+        if ($iconRaw -and $iconRaw -match '(?i)Antigravity\.exe$') {
+            $candidates.Add($iconRaw)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InstallLocation)) {
+        $loc = $InstallLocation.Trim().Trim('"')
+        if ($loc) {
+            $candidates.Add((Join-Path $loc 'Antigravity.exe'))
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($UninstallString)) {
+        $uninst = $UninstallString.Trim()
+        if ($uninst -match '^"([^"]+)"') {
+            $uDir = Split-Path -Parent $Matches[1]
+            if ($uDir) { $candidates.Add((Join-Path $uDir 'Antigravity.exe')) }
+        }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            return $c
+        }
+    }
+    return $null
+}
+
+function Resolve-AntigravityExePath {
+    param(
+        [string]$ExplicitPath = ''
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $trimmed = $ExplicitPath.Trim().Trim('"')
+        if (Test-Path -LiteralPath $trimmed -PathType Leaf) {
+            return $trimmed
+        }
+        return $null
+    }
+
+    try {
+        foreach ($p in @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)) {
+            $pPath = ''
+            try {
+                if ($p.PSObject.Properties['Path'] -and $p.Path) { $pPath = [string]$p.Path }
+            } catch {}
+            if ($pPath -and (Test-Path -LiteralPath $pPath -PathType Leaf)) {
+                return $pPath
+            }
+        }
+    } catch {}
+
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $localCandidate = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
+        if (Test-Path -LiteralPath $localCandidate -PathType Leaf) {
+            return $localCandidate
+        }
+    }
+
+    foreach ($pfRoot in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ([string]::IsNullOrWhiteSpace($pfRoot)) { continue }
+        $pfCandidate = Join-Path $pfRoot 'Antigravity\Antigravity.exe'
+        if (Test-Path -LiteralPath $pfCandidate -PathType Leaf) {
+            return $pfCandidate
+        }
+    }
+
+    try {
+        $hkcuEntries = @(Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue)
+        foreach ($entry in $hkcuEntries) {
+            $found = Get-AntigravityExeFromUninstallEntry `
+                -DisplayName ([string]$entry.DisplayName) `
+                -InstallLocation ([string]$entry.InstallLocation) `
+                -DisplayIcon ([string]$entry.DisplayIcon) `
+                -UninstallString ([string]$entry.UninstallString)
+            if ($found) { return $found }
+        }
+    } catch {}
+
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,
+            [Microsoft.Win32.RegistryView]::Default
+        )
+        try {
+            foreach ($subPath in @(
+                'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+                'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+            )) {
+                $uninstKey = $baseKey.OpenSubKey($subPath, $false)
+                if ($null -eq $uninstKey) { continue }
+                try {
+                    foreach ($childName in @($uninstKey.GetSubKeyNames())) {
+                        $childKey = $uninstKey.OpenSubKey($childName, $false)
+                        if ($null -eq $childKey) { continue }
+                        try {
+                            $found = Get-AntigravityExeFromUninstallEntry `
+                                -DisplayName ([string]$childKey.GetValue('DisplayName', '')) `
+                                -InstallLocation ([string]$childKey.GetValue('InstallLocation', '')) `
+                                -DisplayIcon ([string]$childKey.GetValue('DisplayIcon', '')) `
+                                -UninstallString ([string]$childKey.GetValue('UninstallString', ''))
+                            if ($found) { return $found }
+                        } finally {
+                            $childKey.Dispose()
+                        }
+                    }
+                } finally {
+                    $uninstKey.Dispose()
+                }
+            }
+        } finally {
+            $baseKey.Dispose()
+        }
+    } catch {}
+
+    return $null
 }
 
 function Test-ProxyHealthy {
@@ -254,34 +313,104 @@ function Get-ProxyStatus {
     return $null
 }
 
+function Show-GuiWaitNotice {
+    param(
+        [object]$State,
+        [string]$Message
+    )
+    try {
+        if ($null -eq $State) {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+            Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+            $form = New-Object System.Windows.Forms.Form
+            $form.Text = 'Antigravity (压缩代理)'
+            $form.Width = 420
+            $form.Height = 115
+            $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+            $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+            $form.ControlBox = $false
+            $form.ShowInTaskbar = $false
+            $form.TopMost = $true
+
+            $label = New-Object System.Windows.Forms.Label
+            $label.Dock = [System.Windows.Forms.DockStyle]::Fill
+            $label.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+            $label.Padding = New-Object System.Windows.Forms.Padding(12)
+            $label.Text = $Message
+            $form.Controls.Add($label)
+            $form.Show()
+            $form.Refresh()
+            [System.Windows.Forms.Application]::DoEvents()
+            return [PSCustomObject]@{ Form = $form; Label = $label }
+        }
+        if ($null -ne $State.Label) {
+            $State.Label.Text = $Message
+        }
+        if ($null -ne $State.Form -and -not $State.Form.IsDisposed) {
+            $State.Form.Refresh()
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        return $State
+    } catch {
+        return $State
+    }
+}
+
+function Close-GuiWaitNotice {
+    param([object]$State)
+    if ($null -eq $State) { return }
+    try {
+        if ($State.PSObject.Properties['Form'] -and $null -ne $State.Form -and -not $State.Form.IsDisposed) {
+            $State.Form.Close()
+            $State.Form.Dispose()
+        }
+    } catch {}
+}
+
 function Wait-ProxyIdle {
     param(
         [int]$TimeoutSec = 60,
-        [int]$PollIntervalMs = 500
+        [int]$PollIntervalMs = 500,
+        [int]$GuiNoticeDelayMs = 2000
     )
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $timeoutMs = [Math]::Max(0, $TimeoutSec) * 1000
     $lastInFlight = $null
-    do {
-        $status = Get-ProxyStatus
-        if ($status -is [PSCustomObject] -or $status -is [System.Collections.IDictionary]) {
-            $hasCount = if ($status -is [System.Collections.IDictionary]) { $status.Contains('inFlight') } else { $null -ne $status.PSObject.Properties['inFlight'] }
-            if (-not $hasCount) {
-                return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = $watch.ElapsedMilliseconds }
-            }
-            $count = 0
-            if ([int]::TryParse([string]$status.inFlight, [ref]$count) -and $count -ge 0) {
-                $lastInFlight = $count
-                if ($count -eq 0) {
-                    return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = $watch.ElapsedMilliseconds }
+    $guiNoticeState = $null
+    $hasShowNotice = ($null -ne (Get-Command Show-GuiWaitNotice -ErrorAction SilentlyContinue))
+    $hasCloseNotice = ($null -ne (Get-Command Close-GuiWaitNotice -ErrorAction SilentlyContinue))
+    try {
+        do {
+            $status = Get-ProxyStatus
+            if ($status -is [PSCustomObject] -or $status -is [System.Collections.IDictionary]) {
+                $hasCount = if ($status -is [System.Collections.IDictionary]) { $status.Contains('inFlight') } else { $null -ne $status.PSObject.Properties['inFlight'] }
+                if (-not $hasCount) {
+                    return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = $watch.ElapsedMilliseconds }
+                }
+                $count = 0
+                if ([int]::TryParse([string]$status.inFlight, [ref]$count) -and $count -ge 0) {
+                    $lastInFlight = $count
+                    if ($count -eq 0) {
+                        return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = $watch.ElapsedMilliseconds }
+                    }
                 }
             }
+            if ($Gui -and $hasShowNotice -and $watch.ElapsedMilliseconds -ge $GuiNoticeDelayMs) {
+                $elapsedSec = [Math]::Max(1, [int][Math]::Floor($watch.ElapsedMilliseconds / 1000))
+                $inFlightText = if ($null -ne $lastInFlight) { "当前仍有 $lastInFlight 个在途请求" } else { "正在确认代理空闲状态" }
+                $noticeMsg = "正在等待本地压缩代理排空（${inFlightText}，已等待 ${elapsedSec}s）...`n请稍候，会话完成后将自动继续。"
+                $guiNoticeState = Show-GuiWaitNotice -State $guiNoticeState -Message $noticeMsg
+            }
+            $remaining = $timeoutMs - $watch.ElapsedMilliseconds
+            if ($remaining -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min([long]$PollIntervalMs, $remaining))
+        } while ($watch.ElapsedMilliseconds -lt $timeoutMs)
+        return [PSCustomObject]@{ Idle = $false; InFlight = $lastInFlight; Unknown = ($null -eq $lastInFlight); WaitedMs = $watch.ElapsedMilliseconds }
+    } finally {
+        if ($hasCloseNotice) {
+            Close-GuiWaitNotice -State $guiNoticeState
         }
-        $remaining = $timeoutMs - $watch.ElapsedMilliseconds
-        if ($remaining -le 0) { break }
-        Start-Sleep -Milliseconds ([Math]::Min([long]$PollIntervalMs, $remaining))
-    } while ($watch.ElapsedMilliseconds -lt $timeoutMs)
-    return [PSCustomObject]@{ Idle = $false; InFlight = $lastInFlight; Unknown = ($null -eq $lastInFlight); WaitedMs = $watch.ElapsedMilliseconds }
+    }
 }
 
 function Invoke-ProxyConfigReload {
@@ -373,114 +502,6 @@ function Test-IsBiliNodeProcess {
     }
 }
 
-function Test-IsMockedNetTcpCommand {
-    $fn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
-    return ($null -ne $fn -and [string]::IsNullOrEmpty($fn.ModuleName))
-}
-
-function Get-FastLoopbackListenAddresses {
-    param([int]$ListenPort)
-    $found = [System.Collections.Generic.List[string]]::new()
-    try {
-        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        $hasV4 = $false
-        $hasV6 = $false
-        foreach ($ep in $endpoints) {
-            if ($ep.Port -ne $ListenPort) { continue }
-            $ip = $ep.Address
-            if ($ip.Equals([System.Net.IPAddress]::Loopback)) {
-                $hasV4 = $true
-            } elseif ($ip.Equals([System.Net.IPAddress]::IPv6Loopback)) {
-                $hasV6 = $true
-            }
-        }
-        if ($hasV4) { $found.Add('127.0.0.1') }
-        if ($hasV6) { $found.Add('::1') }
-        return $found.ToArray()
-    } catch {
-        return @('127.0.0.1', '::1')
-    }
-}
-
-function Get-NetstatLoopbackListeners {
-    param([string[]]$Protocols = @('tcp', 'tcpv6'))
-    $rows = [System.Collections.Generic.List[object]]::new()
-    $allOk = $true
-    foreach ($proto in @($Protocols)) {
-        try {
-            $lines = @(& netstat.exe -ano -p $proto 2>$null)
-            if ($LASTEXITCODE -ne 0) {
-                $allOk = $false
-                continue
-            }
-            foreach ($line in $lines) {
-                if (-not $line) { continue }
-                if ($proto -eq 'tcp') {
-                    $m = [regex]::Match($line, '^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
-                    if ($m.Success) {
-                        $rows.Add([PSCustomObject]@{
-                            LocalAddress  = '127.0.0.1'
-                            LocalPort     = [int]$m.Groups[1].Value
-                            OwningProcess = [int]$m.Groups[2].Value
-                        })
-                    }
-                } else {
-                    $m = [regex]::Match($line, '^\s*TCP\s+\[::1\]:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
-                    if ($m.Success) {
-                        $rows.Add([PSCustomObject]@{
-                            LocalAddress  = '::1'
-                            LocalPort     = [int]$m.Groups[1].Value
-                            OwningProcess = [int]$m.Groups[2].Value
-                        })
-                    }
-                }
-            }
-        } catch {
-            $allOk = $false
-        }
-    }
-    return [PSCustomObject]@{ Ok = $allOk; Rows = $rows.ToArray() }
-}
-
-function Get-LoopbackPortListeners {
-    param([int]$ListenPort)
-    $results = [System.Collections.Generic.List[object]]::new()
-    if (Test-IsMockedNetTcpCommand) {
-        foreach ($addr in @('127.0.0.1', '::1')) {
-            try {
-                $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-                foreach ($c in $conns) {
-                    if ($null -ne $c) { $results.Add($c) }
-                }
-            } catch {}
-        }
-        return $results.ToArray()
-    }
-    $activeAddrs = @(Get-FastLoopbackListenAddresses -ListenPort $ListenPort)
-    if ($activeAddrs.Count -eq 0) {
-        return @()
-    }
-    $protos = [System.Collections.Generic.List[string]]::new()
-    if ($activeAddrs -contains '127.0.0.1') { $protos.Add('tcp') }
-    if ($activeAddrs -contains '::1') { $protos.Add('tcpv6') }
-    $snap = Get-NetstatLoopbackListeners -Protocols $protos.ToArray()
-    if ($snap.Ok) {
-        $matched = @($snap.Rows | Where-Object { $_.LocalPort -eq $ListenPort })
-        if ($matched.Count -gt 0) {
-            return $matched
-        }
-    }
-    foreach ($addr in $activeAddrs) {
-        try {
-            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-            foreach ($c in $conns) {
-                if ($null -ne $c) { $results.Add($c) }
-            }
-        } catch {}
-    }
-    return $results.ToArray()
-}
-
 function Get-PortListenerNodeProcess {
     $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
     $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
@@ -547,6 +568,7 @@ function Get-ProxyStaleReasons {
         }
         $restartReq = $false
         $reloadedUtc = $null
+        $healthEpoch = $null
         if ($null -ne $Health) {
             $rawRestart = if ($Health -is [System.Collections.IDictionary]) {
                 $Health['configRestartRequired']
@@ -557,6 +579,19 @@ function Get-ProxyStaleReasons {
             }
             if ($rawRestart -eq $true) {
                 $restartReq = $true
+            }
+            $rawEpoch = if ($Health -is [System.Collections.IDictionary]) {
+                $Health['configEpoch']
+            } elseif ($Health.PSObject.Properties['configEpoch']) {
+                $Health.configEpoch
+            } else {
+                $null
+            }
+            if ($null -ne $rawEpoch) {
+                $trimmedEpoch = ([string]$rawEpoch).Trim().ToLowerInvariant()
+                if ($trimmedEpoch.Length -gt 0) {
+                    $healthEpoch = $trimmedEpoch
+                }
             }
             $rawReloaded = if ($Health -is [System.Collections.IDictionary]) {
                 $Health['lastConfigReloadedAt']
@@ -575,11 +610,28 @@ function Get-ProxyStaleReasons {
         if ($restartReq) {
             $reasons.Add('bili-antigravity.json (需重启生效)')
         } elseif (Test-Path $ConfigFile) {
-            $cfgWriteUtc = (Get-Item $ConfigFile).LastWriteTimeUtc
-            if ($cfgWriteUtc -gt $startUtc) {
-                $coveredByHotReload = ($null -ne $reloadedUtc) -and ($reloadedUtc.AddSeconds(2) -ge $cfgWriteUtc)
-                if (-not $coveredByHotReload) {
+            if ($null -ne $healthEpoch) {
+                $rawCfg = [System.IO.File]::ReadAllText($ConfigFile, [System.Text.Encoding]::UTF8)
+                if ($rawCfg.Length -gt 0 -and $rawCfg[0] -eq [char]0xFEFF) {
+                    $rawCfg = $rawCfg.Substring(1)
+                }
+                $cfgBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($rawCfg)
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $diskEpoch = [System.BitConverter]::ToString($sha.ComputeHash($cfgBytes)).Replace('-', '').ToLowerInvariant()
+                } finally {
+                    $sha.Dispose()
+                }
+                if ($diskEpoch -ne $healthEpoch) {
                     $reasons.Add('bili-antigravity.json')
+                }
+            } else {
+                $cfgWriteUtc = (Get-Item $ConfigFile).LastWriteTimeUtc
+                if ($cfgWriteUtc -gt $startUtc) {
+                    $coveredByHotReload = ($null -ne $reloadedUtc) -and ($reloadedUtc.AddSeconds(2) -ge $cfgWriteUtc)
+                    if (-not $coveredByHotReload) {
+                        $reasons.Add('bili-antigravity.json')
+                    }
                 }
             }
         }
@@ -784,10 +836,39 @@ public static class BiliJobProbe {
         $flags = [BiliJobProbe]::QueryJobFlags()
         if ($flags -eq -2) { return $false }
         if ($flags -eq -1) { return $true }
-        return (($flags -band 0x1000) -eq 0)
+        return ((($flags -band 0x2000) -ne 0) -or (($flags -band 0x1000) -eq 0))
     } catch {
         return $false
     }
+}
+
+function Get-ParentProcessName {
+    try {
+        $cur = Get-Process -Id $PID -ErrorAction SilentlyContinue
+        if ($cur -and $cur.PSObject.Properties['Parent'] -and $null -ne $cur.Parent -and $cur.Parent.ProcessName) {
+            return [string]$cur.Parent.ProcessName
+        }
+    } catch {}
+    try {
+        $cimSelf = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cimSelf -and $cimSelf.ParentProcessId) {
+            $ppid = [int]$cimSelf.ParentProcessId
+            if ($ppid -gt 0) {
+                $parentProc = Get-Process -Id $ppid -ErrorAction SilentlyContinue
+                if ($parentProc -and $parentProc.ProcessName) {
+                    return [string]$parentProc.ProcessName
+                }
+            }
+        }
+    } catch {}
+    return ''
+}
+
+function Test-SkipJobProbeForDesktopGui {
+    if (-not $Gui) { return $false }
+    if (-not [string]::IsNullOrEmpty($env:BILI_FORCE_DETACHED_LAUNCH)) { return $false }
+    $parentName = (Get-ParentProcessName).Trim().ToLowerInvariant()
+    return ($parentName -in @('wscript', 'explorer', 'startmenuexperiencehost', 'searchhost', 'shellexperiencehost'))
 }
 
 function Start-DetachedNodeProxy {
@@ -972,7 +1053,11 @@ function Start-BiliProxy {
     try {
         $env:ACP_AUTO_UPDATE = '0'
         $env:BILI_AUTO_UPDATE = '0'
-        if (Test-ShouldLaunchDetached) {
+        $shouldDetach = $false
+        if (-not (Test-SkipJobProbeForDesktopGui)) {
+            $shouldDetach = Test-ShouldLaunchDetached
+        }
+        if ($shouldDetach) {
             $detached = Start-DetachedNodeProxy `
                 -NodeExe $nodeExe `
                 -NodeArgs $nodeArgs `
@@ -1100,8 +1185,13 @@ if (-not (Test-Path $EntryJs)) {
     Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build。"
 }
 
-if (-not $ProxyOnly -and -not (Test-Path $AntigravityExe)) {
-    Fail-Exit "未找到 Antigravity.exe: $AntigravityExe"
+if (-not $ProxyOnly) {
+    $resolvedAgyExe = Resolve-AntigravityExePath -ExplicitPath $AntigravityExe
+    if (-not $resolvedAgyExe) {
+        $hintPath = if (-not [string]::IsNullOrWhiteSpace($AntigravityExe)) { $AntigravityExe } else { Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe' }
+        Fail-Exit "未找到 Antigravity.exe: $hintPath（可用 -AntigravityExe <路径> 手动指定）"
+    }
+    $AntigravityExe = $resolvedAgyExe
 }
 
 # 1. Confirm Antigravity restart BEFORE touching any running proxy
@@ -1156,18 +1246,30 @@ if (-not $ProxyOnly -and $agyRunning) {
     $userApprovedAgyRestart = $true
     Write-Host "[INFO] 正在退出已有 Antigravity 进程..." -ForegroundColor Cyan
     $runningAgy | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
-    Start-Sleep -Seconds 2
-    Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($c = 0; $c -lt 20; $c++) {
+        $leftSoft = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue) + @(Get-AntigravityLanguageServerProcesses)
+        if ($leftSoft.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $stillAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+    if ($stillAgy.Count -gt 0) {
+        $stillAgy | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
     foreach ($lsProc in @(Get-AntigravityLanguageServerProcesses)) {
         Stop-Process -Id $lsProc.Id -Force -ErrorAction SilentlyContinue
     }
 
-    for ($w = 0; $w -lt 10; $w++) {
+    for ($w = 0; $w -lt 50; $w++) {
         $left = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue) + @(Get-AntigravityLanguageServerProcesses)
         if ($left.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 100
     }
-    $agyRunning = ((@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count + @(Get-AntigravityLanguageServerProcesses).Count) -gt 0)
+    $leftAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+    $leftLs = @(Get-AntigravityLanguageServerProcesses)
+    $agyRunning = (($leftAgy.Count + $leftLs.Count) -gt 0)
+    if ($agyRunning) {
+        Fail-Exit "已有 Antigravity 进程未能彻底退出 (Antigravity=$($leftAgy.Count), language_server=$($leftLs.Count))，已中止启动以避免复用旧进程。请手动结束残留进程后重试。"
+    }
 }
 
 # 2. Start, reuse, hot-reload, or cleanly restart patched bili proxy (staleness check + anti-split-brain)
@@ -1268,6 +1370,21 @@ $agyPsi.Environment['CLOUD_CODE_URL'] = $CloudCodeUrl
 $agyProc = [System.Diagnostics.Process]::Start($agyPsi)
 if (-not $agyProc) {
     Fail-Exit "启动 Antigravity 失败。"
+}
+if ($env:BILI_SKIP_QUICK_EXIT_CHECK -ne '1') {
+    try { $null = $agyProc.Handle } catch {}
+    $exitedQuickly = $false
+    try { $exitedQuickly = $agyProc.WaitForExit(1000) } catch {}
+    if ($exitedQuickly) {
+        $agyExitCode = 0
+        try { $agyExitCode = [int]$agyProc.ExitCode } catch {}
+        if ($agyExitCode -ne 0) {
+            $aliveAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+            if ($aliveAgy.Count -eq 0) {
+                Fail-Exit "Antigravity 启动后立即异常退出 (ExitCode=$agyExitCode)，请检查安装目录或手动运行诊断: $AntigravityExe"
+            }
+        }
+    }
 }
 
 Write-Host ""

@@ -8,13 +8,17 @@ import {
 import type { BiliMessage } from "acp-kernel/wire";
 import {
     CWD_ARG_KEYS,
-    READ_FILE_TOOL_BASENAMES,
     extractPathArg,
     firstNonEmptyStringField,
     pairToolCallsAndResults,
     resolveEffectiveCwd,
-    toolBasename,
 } from "./batch-prune.js";
+import {
+    extractAntigravityMutationPaths,
+    isAntigravityMutationTool,
+    isAntigravityReadTool,
+} from "./antigravity-tools.js";
+import { normalizeFilePath, pathCompareKey } from "./path-normalize.js";
 import { maskPathsForPublish } from "./log-mask.js";
 
 /** Marker prefix identifying cross-fold reread soft advisories inside latched tails. */
@@ -39,22 +43,6 @@ export interface CrossFoldRereadTarget {
     blockId: string;
     displayPath: string;
 }
-
-const FILE_MUTATION_TOOL_BASENAMES = new Set([
-    "edit_file",
-    "write_file",
-    "apply_edits",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "write_to_file",
-    "multi_edit",
-    "edit",
-    "write",
-    "patch_file",
-    "delete_file",
-    "move_file",
-    "rename_file",
-]);
 
 /** Compact numeric telemetry persisted under `session.metadata.crossFoldRereads`.
  *  Stores no raw file paths (privacy + <180B footprint). */
@@ -162,49 +150,6 @@ function fingerprintBody(normBody: string): string {
     return createHash("sha256").update(normBody, "utf8").digest("hex").slice(0, 16);
 }
 
-function isFileMutationTool(toolName: string): boolean {
-    const base = toolBasename(toolName);
-    if (FILE_MUTATION_TOOL_BASENAMES.has(base)) return true;
-    return (
-        base.endsWith("_apply_edits") ||
-        base.endsWith("_edit_file") ||
-        base.endsWith("_write_file")
-    );
-}
-
-function extractRenameTarget(obj: Record<string, unknown>): string | undefined {
-    if (typeof obj.rename_to === "string" && obj.rename_to.trim().length > 0) return obj.rename_to;
-    if (typeof obj.renameTo === "string" && obj.renameTo.trim().length > 0) return obj.renameTo;
-    return undefined;
-}
-
-/** Extract all normalized target paths touched by an edit/write tool call
- *  (supports both single-path tools, rename_file/move_file, and multi-file `apply_edits` arrays). */
-function extractMutationPaths(args: Record<string, unknown>): string[] {
-    const out: string[] = [];
-    const baseCwd = firstNonEmptyStringField(args, CWD_ARG_KEYS) ?? "";
-    const resolveTarget = (pathInfo: { rawPath: string; normPath: string }): string =>
-        baseCwd ? resolveEffectiveCwd(baseCwd, pathInfo.rawPath) : pathInfo.normPath;
-    const pushRename = (obj: Record<string, unknown>): void => {
-        const renameRaw = extractRenameTarget(obj);
-        if (!renameRaw) return;
-        const dest = extractPathArg({ path: renameRaw });
-        if (dest) out.push(resolveTarget(dest));
-    };
-    const direct = extractPathArg(args);
-    if (direct) out.push(resolveTarget(direct));
-    pushRename(args);
-    if (Array.isArray(args.edits)) {
-        for (const item of args.edits) {
-            if (!isPlainRecord(item)) continue;
-            const p = extractPathArg(item);
-            if (p) out.push(resolveTarget(p));
-            pushRename(item);
-        }
-    }
-    return out;
-}
-
 /** Short privacy-safe display label (last 2 path segments, home paths masked). */
 function shortDisplayPath(normPath: string): string {
     const masked = maskPathsForPublish(normPath).replace(/\\/g, "/");
@@ -270,6 +215,7 @@ interface CrossFoldHit {
     hitKey: string;
     resultMessageId: string;
     callMessageIndex: number;
+    pathKey: string;
     normPath: string;
     displayPath: string;
     blockId: string;
@@ -308,19 +254,21 @@ function scanCrossFoldHits(params: {
         trailingAssistantRunStart -= 1;
     }
 
-    // Map normPath -> Map<contentFp, blockId> for folded reads not invalidated by later edits.
+    // Map pathCompareKey(normPath) -> Map<contentFp, blockId> for folded reads not invalidated by later edits.
     const foldedByPath = new Map<string, Map<string, string>>();
     const hits: CrossFoldHit[] = [];
+    const resolveWithCwd = (raw: string, baseCwd: string): string =>
+        baseCwd ? resolveEffectiveCwd(baseCwd, raw) : normalizeFilePath(raw);
 
     for (const call of calls) {
-        if (isFileMutationTool(call.toolName)) {
-            for (const mutatedPath of extractMutationPaths(call.args)) {
-                foldedByPath.delete(mutatedPath);
+        if (isAntigravityMutationTool(call.toolName)) {
+            for (const mutatedPath of extractAntigravityMutationPaths(call.args, resolveWithCwd)) {
+                foldedByPath.delete(pathCompareKey(mutatedPath));
             }
             continue;
         }
 
-        if (!READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) continue;
+        if (!isAntigravityReadTool(call.toolName)) continue;
         const result = resultByCall.get(call);
         if (!result || result.isError) continue;
         if (
@@ -334,7 +282,8 @@ function scanCrossFoldHits(params: {
         const pathInfo = extractPathArg(call.args);
         if (!pathInfo) continue;
         const callCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
-        const normPath = callCwd ? resolveEffectiveCwd(callCwd, pathInfo.rawPath) : pathInfo.normPath;
+        const normPath = callCwd ? resolveEffectiveCwd(callCwd, pathInfo.rawPath) : normalizeFilePath(pathInfo.rawPath);
+        const pathKey = pathCompareKey(normPath);
 
         const normBody = normalizeReadResultBody(result.text);
         if (normBody.length < MIN_REREAD_BODY_CHARS) continue;
@@ -344,10 +293,10 @@ function scanCrossFoldHits(params: {
             blockByMsgId.get(call.messageId) ?? blockByMsgId.get(result.message.id);
 
         if (coveringBlockId !== undefined) {
-            let fps = foldedByPath.get(normPath);
+            let fps = foldedByPath.get(pathKey);
             if (!fps) {
                 fps = new Map<string, string>();
-                foldedByPath.set(normPath, fps);
+                foldedByPath.set(pathKey, fps);
             }
             // Prefer the most recent active block covering this exact content.
             fps.set(fp, coveringBlockId);
@@ -356,11 +305,11 @@ function scanCrossFoldHits(params: {
 
         if (params.prunedMessageIds?.has(result.message.id)) continue;
 
-        const matchedBlockId = foldedByPath.get(normPath)?.get(fp);
+        const matchedBlockId = foldedByPath.get(pathKey)?.get(fp);
         if (matchedBlockId === undefined) continue;
 
         const hitKey = createHash("sha256")
-            .update(`${call.messageId}\0${call.subIndex}\0${normPath}\0${fp}`, "utf8")
+            .update(`${call.messageId}\0${call.subIndex}\0${pathKey}\0${fp}`, "utf8")
             .digest("hex")
             .slice(0, 12);
 
@@ -368,6 +317,7 @@ function scanCrossFoldHits(params: {
             hitKey,
             resultMessageId: result.message.id,
             callMessageIndex: call.messageIndex,
+            pathKey,
             normPath,
             displayPath: shortDisplayPath(normPath),
             blockId: matchedBlockId,
@@ -464,6 +414,7 @@ export function analyzeCrossFoldRereads(params: {
     const prevCountedSet = new Set(prevCountedKeys);
 
     const distinctPathSet = new Set<string>();
+    const distinctPaths: string[] = [];
     const sampleDisplayPaths: string[] = [];
     const blockIdSet = new Set<string>();
     const liveHitKeys: string[] = [];
@@ -479,8 +430,9 @@ export function analyzeCrossFoldRereads(params: {
         liveEstTokens += hit.estTokens;
         liveHitKeys.push(hit.hitKey);
         blockIdSet.add(hit.blockId);
-        if (!distinctPathSet.has(hit.normPath)) {
-            distinctPathSet.add(hit.normPath);
+        if (!distinctPathSet.has(hit.pathKey)) {
+            distinctPathSet.add(hit.pathKey);
+            distinctPaths.push(hit.normPath);
             if (sampleDisplayPaths.length < 4) {
                 sampleDisplayPaths.push(hit.displayPath);
             }
@@ -553,7 +505,7 @@ export function analyzeCrossFoldRereads(params: {
 
     return {
         liveHitCount,
-        distinctPaths: Array.from(distinctPathSet),
+        distinctPaths,
         sampleDisplayPaths,
         blockIds,
         liveEstTokens,

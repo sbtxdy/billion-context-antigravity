@@ -28,6 +28,8 @@ import {
 import { posix as posixPath } from "node:path";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
+import { normalizeFilePath, pathCompareKey } from "./path-normalize.js";
+import { ANTIGRAVITY_READ_TOOLS, extractAntigravityMutationPaths, isAntigravityMutationTool, isAntigravityShellTool, normalizeAntigravityToolName } from "./antigravity-tools.js";
 import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
 import { computeSnipSawtoothPlan, decaySnipSawtoothStreak, evaluateBatchCommitGate, selectProfitablePruneSuffix, type BatchCommitGateReason } from "./batch-prune-policy.js";
 export { evaluateBatchCommitGate };
@@ -289,7 +291,7 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
 
 type PlainRecord = Record<string, unknown>;
 
-export const READ_FILE_TOOL_BASENAMES = new Set(["read_file", "view_file", "read", "cat", "open", "get_file"]);
+export const READ_FILE_TOOL_BASENAMES: ReadonlySet<string> = ANTIGRAVITY_READ_TOOLS;
 
 const PATH_ARG_KEYS = [
     "path",
@@ -315,16 +317,6 @@ const DEDUP_READ_MIN_CHARS = 600;
 const DEDUP_COMMAND_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
 const MAX_COMMITTED_ENTRIES = 500;
-
-const SHELL_COMMAND_TOOL_BASENAMES = new Set([
-    "run_command",
-    "exec",
-    "bash",
-    "shell",
-    "execute_command",
-    "run_shell_command",
-    "terminal",
-]);
 
 const FULL_WRITE_TOOL_BASENAMES = new Set(["write_file", "write_to_file", "write"]);
 const CONTENT_ARG_KEYS = ["Content", "content", "CodeContent", "codeContent"] as const;
@@ -614,10 +606,7 @@ function isSyntheticAcpMessage(m: BiliMessage): boolean {
 }
 
 export function toolBasename(toolName: string): string {
-    const trimmed = toolName.trim().toLowerCase();
-    if (!trimmed) return "";
-    const parts = trimmed.split(/(?::|\/|\.|__)+/).filter(Boolean);
-    return parts.length > 0 ? parts[parts.length - 1]! : trimmed;
+    return normalizeAntigravityToolName(toolName);
 }
 
 function readMessageText(m: BiliMessage): string {
@@ -963,20 +952,6 @@ export function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
     return { calls, resultByCall };
 }
 
-function normalizeFilePath(rawPath: string): string {
-    let p = rawPath.trim().replace(/\\/g, "/");
-    if (p.startsWith("//")) {
-        p = "//" + p.slice(2).replace(/\/+/g, "/");
-    } else {
-        p = p.replace(/\/+/g, "/");
-    }
-    if (p.startsWith("./")) p = p.slice(2);
-    if (/^[A-Z]:\//.test(p)) {
-        p = p[0]!.toLowerCase() + p.slice(1);
-    }
-    return p;
-}
-
 export function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
     for (const key of PATH_ARG_KEYS) {
         const val = args[key];
@@ -1204,9 +1179,7 @@ function buildDedupCommandStub(
 }
 
 function isShellCommandTool(toolName: string): boolean {
-    const base = toolBasename(toolName);
-    if (SHELL_COMMAND_TOOL_BASENAMES.has(base)) return true;
-    return base === "mcp_agyrs_agyrs_exec" || base === "agyrs_exec" || base.endsWith("_run_command") || base.endsWith("_execute_command");
+    return isAntigravityShellTool(toolName);
 }
 
 function isFullWriteTool(toolName: string): boolean {
@@ -1868,16 +1841,27 @@ function scanBatchPruneCandidates(
     // Strategy 1: dedup-read (newer subsuming read OR newer non-error full-file overwrite)
     if (cfg.dedupReads) {
         interface ReadOccurrence {
-            normPath: string;
+            pathKey: string;
             displayPath: string;
             range: LineRange;
             result: ToolResultInfo;
+            isOutlineOnly: boolean;
         }
         const readsByPath = new Map<string, ReadOccurrence[]>();
         const latestFullWriteIdxByPath = new Map<string, number>();
+        const mutationIndicesByPath = new Map<string, number[]>();
+        const recordMutation = (normPath: string, idx: number): void => {
+            const key = pathCompareKey(normPath);
+            const list = mutationIndicesByPath.get(key);
+            if (list) list.push(idx);
+            else mutationIndicesByPath.set(key, [idx]);
+        };
+        const resolveWithCwd = (raw: string, baseCwd: string): string =>
+            baseCwd ? resolveEffectiveCwd(baseCwd, raw) : normalizeFilePath(raw);
 
         for (const call of calls) {
-            if (READ_FILE_TOOL_BASENAMES.has(toolBasename(call.toolName))) {
+            const base = toolBasename(call.toolName);
+            if (READ_FILE_TOOL_BASENAMES.has(base)) {
                 const result = resultByCall.get(call);
                 if (!result || result.isError) continue;
                 // A previously pruned stub, absorbed summary, or CCR stored placeholder carries no verbatim file content and must not supersede or be pruned as a duplicate read.
@@ -1890,16 +1874,33 @@ function scanBatchPruneCandidates(
                 const pathInfo = extractPathArg(call.args);
                 if (!pathInfo) continue;
                 const range = extractLineRange(call.args);
-                const list = readsByPath.get(pathInfo.normPath);
+                const pathKey = pathCompareKey(pathInfo.normPath);
+                const list = readsByPath.get(pathKey);
                 const occ: ReadOccurrence = {
-                    normPath: pathInfo.normPath,
+                    pathKey,
                     displayPath: pathInfo.normPath,
                     range,
                     result,
+                    isOutlineOnly: base === "view_file_outline" || base === "view_code_item",
                 };
                 if (list) list.push(occ);
-                else readsByPath.set(pathInfo.normPath, [occ]);
+                else readsByPath.set(pathKey, [occ]);
                 continue;
+            }
+
+            if (isAntigravityMutationTool(call.toolName)) {
+                const isDryRun = call.args.dry_run === true || call.args.dryRun === true;
+                const writeRes = resultByCall.get(call);
+                const applyNoEffect =
+                    isApplyEditsTool(call.toolName) &&
+                    writeRes !== undefined &&
+                    /\[effects:\s*(?:rolled_back|none|failed)\]/i.test(writeRes.text);
+                if (!isDryRun && !applyNoEffect) {
+                    const mutIdx = writeRes?.messageIndex ?? call.messageIndex;
+                    for (const mp of extractAntigravityMutationPaths(call.args, resolveWithCwd)) {
+                        recordMutation(mp, mutIdx);
+                    }
+                }
             }
 
             if (isFullWriteTool(call.toolName)) {
@@ -1910,9 +1911,10 @@ function scanBatchPruneCandidates(
                 if (!pathInfo) continue;
                 const writeRes = resultByCall.get(call);
                 if (!writeRes || writeRes.isError) continue;
-                const prev = latestFullWriteIdxByPath.get(pathInfo.normPath) ?? -1;
+                const key = pathCompareKey(pathInfo.normPath);
+                const prev = latestFullWriteIdxByPath.get(key) ?? -1;
                 if (writeRes.messageIndex > prev) {
-                    latestFullWriteIdxByPath.set(pathInfo.normPath, writeRes.messageIndex);
+                    latestFullWriteIdxByPath.set(key, writeRes.messageIndex);
                 }
                 continue;
             }
@@ -1935,16 +1937,30 @@ function scanBatchPruneCandidates(
                     const pathInfo = extractPathArg(item);
                     if (!pathInfo) continue;
                     const normPath = baseCwd ? resolveEffectiveCwd(baseCwd, pathInfo.rawPath) : pathInfo.normPath;
-                    const prev = latestFullWriteIdxByPath.get(normPath) ?? -1;
+                    const key = pathCompareKey(normPath);
+                    const prev = latestFullWriteIdxByPath.get(key) ?? -1;
                     if (writeRes.messageIndex > prev) {
-                        latestFullWriteIdxByPath.set(normPath, writeRes.messageIndex);
+                        latestFullWriteIdxByPath.set(key, writeRes.messageIndex);
                     }
                 }
             }
         }
 
-        for (const list of readsByPath.values()) {
+        for (const indices of mutationIndicesByPath.values()) {
+            if (indices.length > 1) indices.sort((a, b) => a - b);
+        }
+        const hasMutationBetween = (indices: readonly number[] | undefined, afterIdx: number, beforeIdx: number): boolean => {
+            if (!indices || indices.length === 0) return false;
+            for (const idx of indices) {
+                if (idx > afterIdx && idx < beforeIdx) return true;
+                if (idx >= beforeIdx) break;
+            }
+            return false;
+        };
+
+        for (const [pathKey, list] of readsByPath.entries()) {
             list.sort((a, b) => a.result.messageIndex - b.result.messageIndex);
+            const mutIndices = mutationIndicesByPath.get(pathKey);
             for (let i = 0; i < list.length; i++) {
                 const older = list[i]!;
                 const msg = older.result.message;
@@ -1955,13 +1971,18 @@ function scanBatchPruneCandidates(
 
                 let supersededBy: "read" | "overwrite" | null = null;
                 for (let j = i + 1; j < list.length; j++) {
-                    if (rangeSubsumes(list[j]!.range, older.range, list[j]!.result.text)) {
+                    const later = list[j]!;
+                    if (hasMutationBetween(mutIndices, older.result.messageIndex, later.result.messageIndex)) {
+                        break;
+                    }
+                    if (!older.isOutlineOnly && later.isOutlineOnly) continue;
+                    if (rangeSubsumes(later.range, older.range, later.result.text)) {
                         supersededBy = "read";
                         break;
                     }
                 }
                 if (!supersededBy) {
-                    const writeIdx = latestFullWriteIdxByPath.get(older.normPath);
+                    const writeIdx = latestFullWriteIdxByPath.get(older.pathKey);
                     if (writeIdx !== undefined && writeIdx > older.result.messageIndex) {
                         supersededBy = "overwrite";
                     }

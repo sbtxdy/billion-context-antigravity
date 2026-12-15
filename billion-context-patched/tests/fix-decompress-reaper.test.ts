@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { resolveDecompress } from "../src/decompress-shared.ts";
+import { decompressExportDir } from "../src/decompress-export.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { getSession } from "../src/session.ts";
@@ -33,44 +34,64 @@ function buildLargeBlock(tag: string, bodySize: number) {
     applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: `Compressed range for ${tag}: initial setup and baseline testing.` }] }), ctx as never);
     const blockId = [...session.state.blocks].slice(-1)[0]?.blockId;
     assert.ok(blockId, "block created");
-    const big = "x".repeat(bodySize);
+    const big = `${tag}:` + "x".repeat(bodySize);
     session.blockContents.set(blockId!, { one: { text: big, count: 1 }, full: { text: big, count: 1 } });
     return { ctx, blockId: blockId! };
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-test("resolveDecompress reaper: caps tracked temp files, unlinks oldest", async () => {
+test("resolveDecompress reaper: caps tracked export files under stateDir/retrieve/decompress, unlinks oldest", async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reap-"));
-    const prevTmpdir = process.env.TMPDIR;
+    const prevXdg = process.env.XDG_STATE_HOME;
     const prevCap = process.env.BILI_DECOMPRESS_TMP_CAP;
-    process.env.TMPDIR = scratch;
+    process.env.XDG_STATE_HOME = scratch;
     process.env.BILI_DECOMPRESS_TMP_CAP = "3";
     try {
+        const exportDir = decompressExportDir();
         const written: string[] = [];
         for (let i = 0; i < 5; i++) {
             const { ctx, blockId } = buildLargeBlock(`r${i}`, 11000);
             const out = resolveDecompress({ blockId }, ctx).text;
             const m = out.match(/written to: (.+)$/m);
-            assert.ok(m, `iteration ${i} should spill to temp file`);
+            assert.ok(m, `iteration ${i} should spill to export file`);
+            assert.equal(path.dirname(m![1]), exportDir, "spills must land in <stateDir>/retrieve/decompress/");
             written.push(m![1]);
             await sleep(2);
         }
-        const remaining = fs.readdirSync(scratch).filter((f) => f.startsWith("acp-decompress-"));
+        const remaining = fs.readdirSync(exportDir).filter((f) => f.startsWith("acp-decompress-"));
         assert.ok(remaining.length <= 3, `reaper should keep <= cap(3) files, got ${remaining.length}`);
-        assert.ok(!fs.existsSync(written[0]), "oldest temp file should be reaped");
-        assert.ok(!fs.existsSync(written[1]), "2nd oldest temp file should be reaped");
+        assert.ok(!fs.existsSync(written[0]), "oldest export file should be reaped");
+        assert.ok(!fs.existsSync(written[1]), "2nd oldest export file should be reaped");
         assert.ok(fs.existsSync(written[2]), "3rd file should survive");
         assert.ok(fs.existsSync(written[3]), "4th file should survive");
         assert.ok(fs.existsSync(written[4]), "5th file should survive");
     } finally {
-        if (prevTmpdir === undefined) delete process.env.TMPDIR;
-        else process.env.TMPDIR = prevTmpdir;
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
         if (prevCap === undefined) delete process.env.BILI_DECOMPRESS_TMP_CAP;
         else process.env.BILI_DECOMPRESS_TMP_CAP = prevCap;
-        try {
-            for (const f of fs.readdirSync(scratch)) fs.unlinkSync(path.join(scratch, f));
-            fs.rmdirSync(scratch);
-        } catch {}
+        fs.rmSync(scratch, { recursive: true, force: true });
+    }
+});
+
+test("resolveDecompress SHA-256 deduplication reuses existing export file for identical content", () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dedup-"));
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = scratch;
+    try {
+        const { ctx, blockId } = buildLargeBlock("dedup", 11000);
+        const first = resolveDecompress({ blockId }, ctx).text.match(/written to: (.+)$/m)?.[1];
+        assert.ok(first, "first spill creates export file");
+        const mtimeBefore = fs.statSync(first).mtimeMs;
+        const second = resolveDecompress({ blockId }, ctx).text.match(/written to: (.+)$/m)?.[1];
+        assert.equal(second, first, "identical content reuses exact SHA-256 export path");
+        assert.equal(fs.statSync(first).mtimeMs, mtimeBefore, "reused export does not rewrite unchanged bytes");
+        const files = fs.readdirSync(decompressExportDir()).filter((f) => f.startsWith("acp-decompress-"));
+        assert.equal(files.length, 1, "deduplicated spill leaves a single file on disk");
+    } finally {
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
+        fs.rmSync(scratch, { recursive: true, force: true });
     }
 });

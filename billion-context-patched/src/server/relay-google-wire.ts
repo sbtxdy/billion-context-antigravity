@@ -8,8 +8,8 @@ import { createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { emitStreamError } from "../stream-error.js";
 import { armV1ContinuationReplayExpiry, ownedV1ContinuationReplay } from "../session.js";
 import { createSseFramer, finalizeSseLineEndings, normalizeSseLineEndings } from "../sse-util.js";
-import { wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
-import { commitLatchedMediaTail, commitLatchedNudge, commitLatchedTail, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_EMERGENCY_LATCHED_NUDGES, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_NUDGES, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, readLatchedMediaTails, readLatchedNudges, readLatchedTails } from "../nudge-latch.js";
+import { readThoughtSignature, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { commitLatchedMediaTail, commitLatchedNudge, commitLatchedTail, effectiveNudgeLatchCap, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, MAX_LATCHED_MEDIA_TAIL_BYTES, MAX_LATCHED_MEDIA_TAILS, MAX_LATCHED_TAIL_CHARS, MAX_LATCHED_TAILS, pruneCoveredLatchedMediaTails, pruneCoveredLatchedNudges, pruneCoveredLatchedTails, readLatchedMediaTails, readLatchedNudges, readLatchedTails } from "../nudge-latch.js";
 import { commitCrossFoldRereadAdvisory, REREAD_GUARD_PREFIX } from "../cross-fold-reread.js";
 import { awaitDrain } from "./stream-io.js";
 import { type Prepared } from "./prepared.js";
@@ -114,12 +114,10 @@ export function settleGoogleTurn(
             )
         ) {
             const cur = readLatchedNudges(prepared.session.metadata);
-            const cap = prepared.pendingNudgeLatch.emergency
-                ? MAX_LATCHED_NUDGES + MAX_EMERGENCY_LATCHED_NUDGES
-                : MAX_LATCHED_NUDGES;
+            const cap = effectiveNudgeLatchCap(prepared.pendingNudgeLatch);
             loggerLog(
                 "warn",
-                `[${prepared.session.id}] [nudge-latch] nudge latch cap reached (${cur.length}/${cap}; emergency=${Boolean(prepared.pendingNudgeLatch.emergency)}; anchor=${prepared.pendingNudgeLatch.anchorId}) — unlatched nudge may diverge on next turn`,
+                `[${prepared.session.id}] [nudge-latch] nudge latch cap reached (${cur.length}/${cap}; emergency=${Boolean(prepared.pendingNudgeLatch.emergency)}; highPressure=${Boolean(prepared.pendingNudgeLatch.highPressure)}; anchor=${prepared.pendingNudgeLatch.anchorId}) — unlatched nudge may diverge on next turn`,
             );
         }
     }
@@ -197,8 +195,7 @@ function stripGoogleResponseObj(
     const wrapped = Boolean(
         obj.response &&
         typeof obj.response === "object" &&
-        !Array.isArray(obj.response) &&
-        Array.isArray((obj.response as Record<string, unknown>).candidates),
+        !Array.isArray(obj.response),
     );
     const inner = wrapped ? (obj.response as Record<string, unknown>) : obj;
     const candidates = inner.candidates;
@@ -216,7 +213,7 @@ function stripGoogleResponseObj(
         for (const part of parts) {
             if (!part || typeof part !== "object") continue;
             const p = part as Record<string, unknown>;
-            if (p.thought === true || p.thoughtSignature !== undefined || typeof p.text !== "string") continue;
+            if (p.thought === true || readThoughtSignature(p) !== undefined || typeof p.text !== "string") continue;
             const next = filterText(p.text);
             lastMutableTextPart = p;
             if (next !== p.text) {
@@ -285,7 +282,7 @@ export async function pipeGoogleWithTagStrip(
     res: http.ServerResponse,
     isStream: boolean,
     logFn: (msg: string) => void,
-    opts?: { clientAborted?: () => boolean; streamErrorShape?: ProxyOptions["streamErrorShape"] },
+    opts?: { clientAborted?: () => boolean; streamErrorShape?: ProxyOptions["streamErrorShape"]; v1Wrapped?: boolean },
 ): Promise<GoogleStripOutcome> {
     if (!isStream) {
         let raw: Buffer;
@@ -332,7 +329,7 @@ export async function pipeGoogleWithTagStrip(
     const filter = createTagEchoFilter(() => { droppedCount++; });
     const reader = body.getReader();
     const decoder = new StringDecoder("utf8");
-    let sawWrapped = false;
+    let sawWrapped = opts?.v1Wrapped === true;
     let sawDone = false;
     let sawValidFinish = false;
     let sawMaxTokens = false;
@@ -345,7 +342,7 @@ export async function pipeGoogleWithTagStrip(
     const writeTextFrame = async (rem: string) => {
         if (!rem) return;
         const inner = { candidates: [{ content: { role: "model", parts: [{ text: rem }] }, index: 0 }] };
-        await writeOut(`data: ${JSON.stringify(sawWrapped ? { response: inner } : inner)}\n\n`);
+        await writeOut(`data: ${JSON.stringify(sawWrapped ? { response: inner, traceId: "", metadata: {} } : inner)}\n\n`);
     };
     const flushTail = async () => {
         const rem = filter.flush();

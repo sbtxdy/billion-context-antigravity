@@ -169,7 +169,7 @@ test("settleImageLearning scales textSide by calibrated text multiplier before a
         noteForwardedImageFacts(sCal, { nImages: 1, textSide: 10_000, host, fp: "pixels:0" });
         settleUsageReport(sCal, { total: 17_000, reportedCached: 0, output: 10, protocol: "google", upstream: origin, model });
     });
-    const learnedCal = (sCal.metadata.learnedImageCosts as Record<string, { cost: number }>)[host];
+    const learnedCal = (sCal.metadata.learnedImageCosts as Record<string, { cost: number }>)[`${host}::gemini-4`];
     assert.equal(learnedCal?.cost, 2_000);
 
     const sUncal = createSession("img-learn-uncalibrated");
@@ -178,7 +178,7 @@ test("settleImageLearning scales textSide by calibrated text multiplier before a
         noteForwardedImageFacts(sUncal, { nImages: 1, textSide: 10_000, host, fp: "pixels:0" });
         settleUsageReport(sUncal, { total: 17_000, reportedCached: 0, output: 10, protocol: "google", upstream: origin, model });
     });
-    const learnedUncal = (sUncal.metadata.learnedImageCosts as Record<string, { cost: number }>)[host];
+    const learnedUncal = (sUncal.metadata.learnedImageCosts as Record<string, { cost: number }>)[`${host}::gemini-4`];
     assert.equal(learnedUncal?.cost, 7_000);
 
     const sMismatch = createSession("img-learn-mismatch");
@@ -191,7 +191,7 @@ test("settleImageLearning scales textSide by calibrated text multiplier before a
         noteForwardedImageFacts(sMismatch, { nImages: 1, textSide: 10_000, host, fp: "pixels:0" });
         settleUsageReport(sMismatch, { total: 17_000, reportedCached: 0, output: 10, protocol: "google", upstream: origin, model });
     });
-    const learnedMismatch = (sMismatch.metadata.learnedImageCosts as Record<string, { cost: number }>)[host];
+    const learnedMismatch = (sMismatch.metadata.learnedImageCosts as Record<string, { cost: number }>)[`${host}::gemini-4`];
     assert.equal(learnedMismatch?.cost, 7_000);
 });
 

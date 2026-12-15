@@ -160,10 +160,10 @@ function buildCjkPiece(
       bigrams.push(bg);
     }
   }
-  const minHits = Math.min(
-    bigrams.length,
-    Math.max(2, Math.ceil(bigrams.length * 0.4)),
-  );
+  const minHits =
+    bigrams.length <= 2
+      ? 1
+      : Math.min(bigrams.length, Math.max(2, Math.ceil(bigrams.length * 0.4)));
   addTerm(run, 1.5);
   for (const bg of bigrams) addTerm(bg, 0.7);
   return { kind: "cjk-run", full: run, bigrams, minHits };
@@ -204,6 +204,10 @@ function buildLatinPiece(
   return { kind: "exact", term: full };
 }
 
+function normalizeSlashes(text: string): string {
+  return text.replace(/\\+/g, "/");
+}
+
 function parseQuery(query: string): {
   groups: QueryGroup[];
   terms: WeightedTerm[];
@@ -224,7 +228,8 @@ function parseQuery(query: string): {
     }
   };
 
-  for (const raw of rawTokens) {
+  for (const rawInput of rawTokens) {
+    const raw = normalizeSlashes(rawInput);
     const rawLower = raw.toLowerCase();
     const pieces: Array<{
       kind: "cjk" | "latin";
@@ -289,36 +294,95 @@ function parseQuery(query: string): {
       continue;
     }
 
-    // Multi-piece token split by punctuation or CJK/Latin boundary (e.g. Windows paths, "f(x)", "第1章"):
-    // drop 1-char ASCII pieces so drive letters ("d", "c") or single digits cannot match all docs via OR.
-    const kept = pieces.filter(
-      (p) => !(p.kind === "latin" && p.text.length < 2),
-    );
+    const hasCjk = pieces.some((p) => p.kind === "cjk");
+    const hasLatin = pieces.some((p) => p.kind === "latin");
+
+    // Unspaced CJK+Latin or punctuation-joined CJK tokens (e.g. "缓存TTL",
+    // "C语言教程", "C++开发", "A/B测试", "缓存，击穿"): emit independent groups
+    // instead of forcing a full-AND composite, while keeping short ASCII spans
+    // intact as exact/boundary terms and preserving exact-match behavior for
+    // tiny all-1-char tokens like "第1章".
+    if (hasCjk) {
+      const substantial = pieces.filter((p) =>
+        p.kind === "cjk"
+          ? Array.from(p.text).length >= 2
+          : p.text.length >= 2,
+      );
+      const shortLatinSpans: string[] = [];
+      if (hasLatin) {
+        // Extract contiguous non-CJK runs containing short ASCII (e.g. "c++", "a/b", "c#")
+        // so short Latin identifiers adjacent to CJK are preserved without matching bare 1-char letters.
+        const cjkRanges = pieces.filter((p) => p.kind === "cjk");
+        let segStart = 0;
+        const collectNonCjk = (segEnd: number) => {
+          const seg = rawLower.slice(segStart, segEnd).replace(/^[\s,，。；;：:()（）【】[\]]+|[\s,，。；;：:()（）【】[\]]+$/g, "");
+          if (seg.length >= 2 && /[a-z0-9]/.test(seg) && !substantial.some((p) => p.kind === "latin" && p.text.toLowerCase() === seg)) {
+            shortLatinSpans.push(seg);
+          }
+        };
+        for (const c of cjkRanges) {
+          if (c.start > segStart) collectNonCjk(c.start);
+          segStart = c.end;
+        }
+        if (segStart < rawLower.length) collectNonCjk(rawLower.length);
+      }
+
+      if (substantial.length === 0 && shortLatinSpans.length === 0) {
+        groups.push({ kind: "exact", term: rawLower });
+        addTerm(rawLower, 1.0);
+        continue;
+      }
+
+      addTerm(rawLower, 1.5);
+      const nonStopSub = substantial.filter(
+        (p) => !STOPWORDS.has(p.text.toLowerCase()),
+      );
+      const emitPieces = nonStopSub.length > 0 ? nonStopSub : substantial;
+      for (const p of emitPieces) {
+        groups.push(
+          p.kind === "cjk"
+            ? buildCjkPiece(p.text, addTerm)
+            : buildLatinPiece(p.text, addTerm),
+        );
+      }
+      for (const span of shortLatinSpans) {
+        groups.push({ kind: "exact", term: span });
+        addTerm(span, 1.2);
+      }
+      // Preserve 1-char ASCII directly adjoining a CJK piece (e.g. "C语言" -> "c语", "3层缓存" -> "3层")
+      // as a weighted anchor term so exact CJK+short-ASCII matches outrank CJK-only docs.
+      for (let i = 0; i < pieces.length; i++) {
+        const cur = pieces[i]!;
+        if (cur.kind !== "latin" || cur.text.length !== 1) continue;
+        const next = pieces[i + 1];
+        if (next && next.kind === "cjk" && next.start === cur.end) {
+          const firstCjk = Array.from(next.text)[0];
+          if (firstCjk) addTerm(cur.text.toLowerCase() + firstCjk, 1.2);
+        }
+        const prev = pieces[i - 1];
+        if (prev && prev.kind === "cjk" && prev.end === cur.start) {
+          const prevChars = Array.from(prev.text);
+          const lastCjk = prevChars[prevChars.length - 1];
+          if (lastCjk) addTerm(lastCjk + cur.text.toLowerCase(), 1.2);
+        }
+      }
+      continue;
+    }
+
+    // Multi-piece Latin token split by punctuation (e.g. Windows/POSIX paths, "f(x)"):
+    // drop 1-char ASCII pieces so drive letters ("d", "c") or single letters cannot match all docs via OR.
+    const kept = pieces.filter((p) => p.text.length >= 2);
     if (kept.length === 0) {
       groups.push({ kind: "exact", term: rawLower });
       addTerm(rawLower, 1.0);
       continue;
     }
     if (kept.length === 1) {
-      const single = kept[0]!;
-      if (single.kind === "cjk" && Array.from(single.text).length < 2) {
-        groups.push({ kind: "exact", term: rawLower });
-        addTerm(rawLower, 1.0);
-      } else {
-        groups.push(
-          single.kind === "cjk"
-            ? buildCjkPiece(single.text, addTerm)
-            : buildLatinPiece(single.text, addTerm),
-        );
-      }
+      groups.push(buildLatinPiece(kept[0]!.text, addTerm));
       continue;
     }
 
-    const items = kept.map((p) =>
-      p.kind === "cjk"
-        ? buildCjkPiece(p.text, addTerm)
-        : buildLatinPiece(p.text, addTerm),
-    );
+    const items = kept.map((p) => buildLatinPiece(p.text, addTerm));
     addTerm(rawLower, 1.5);
     groups.push({
       kind: "composite",
@@ -335,48 +399,49 @@ function parseQuery(query: string): {
   return { groups, terms };
 }
 
-function docMatchesGroup(docLower: string, group: QueryGroup): boolean {
+function groupHitRatio(docLower: string, group: QueryGroup): number {
   if (group.kind === "exact") {
-    return docLower.includes(group.term);
+    return docLower.includes(group.term) ? 1 : 0;
   }
   if (group.kind === "latin-stem") {
-    return docLower.includes(group.full) || docLower.includes(group.stem);
+    return docLower.includes(group.full) || docLower.includes(group.stem) ? 1 : 0;
   }
   if (docLower.includes(group.full)) {
-    return true;
+    return 1;
   }
   if (group.kind === "composite") {
     let hits = 0;
     for (const sub of group.items) {
-      if (docMatchesGroup(docLower, sub)) hits++;
-      if (hits >= group.minHits) return true;
+      if (groupHitRatio(docLower, sub) > 0) hits++;
     }
-    return false;
+    return hits >= group.minHits ? hits / group.items.length : 0;
   }
   if (group.kind === "latin-compound") {
     let hits = 0;
     for (let i = 0; i < group.parts.length; i++) {
       const part = group.parts[i]!;
       const stem = group.stems[i];
-      if (docLower.includes(part) || (stem !== undefined && docLower.includes(stem))) {
+      if (
+        docLower.includes(part) ||
+        (stem !== undefined && docLower.includes(stem))
+      ) {
         hits++;
       }
-      if (hits >= group.minHits) return true;
     }
-    return false;
+    return hits >= group.minHits ? hits / group.parts.length : 0;
   }
   let hits = 0;
   for (const bg of group.bigrams) {
     if (docLower.includes(bg)) hits++;
-    if (hits >= group.minHits) return true;
   }
-  return false;
+  return hits >= group.minHits ? hits / group.bigrams.length : 0;
 }
 
 /**
  * BM25 + CJK bigram lexical scorer.
- * Handles unsegmented CJK phrases and compound identifiers while enforcing a
- * per-group coherence gate so unrelated documents strictly score 0.
+ * Handles unsegmented CJK phrases, CJK+Latin mixed terms, Windows/POSIX paths,
+ * and compound identifiers while enforcing a per-group coherence gate so
+ * unrelated documents strictly score 0.
  */
 export const bm25CjkAlgorithm: SearchAlgorithm = {
   name: "bm25-cjk",
@@ -390,11 +455,20 @@ export const bm25CjkAlgorithm: SearchAlgorithm = {
     }
 
     const n = docs.length;
-    const lowered = docs.map((d) => d.text.toLowerCase());
-    const qualified = lowered.map((txt) =>
-      groups.some((g) => docMatchesGroup(txt, g)),
-    );
-    if (!qualified.some(Boolean)) {
+    const lowered = docs.map((d) => normalizeSlashes(d.text.toLowerCase()));
+    const coverageRatios = lowered.map((txt) => {
+      let sum = 0;
+      let any = false;
+      for (const g of groups) {
+        const r = groupHitRatio(txt, g);
+        if (r > 0) {
+          any = true;
+          sum += r;
+        }
+      }
+      return any ? sum / groups.length : 0;
+    });
+    if (!coverageRatios.some((r) => r > 0)) {
       return docs.map((d) => ({ ref: d.ref, score: 0 }));
     }
 
@@ -419,7 +493,8 @@ export const bm25CjkAlgorithm: SearchAlgorithm = {
     }
 
     return docs.map((doc, dIdx) => {
-      if (!qualified[dIdx]) return { ref: doc.ref, score: 0 };
+      const cov = coverageRatios[dIdx]!;
+      if (cov <= 0) return { ref: doc.ref, score: 0 };
       const dl = lengths[dIdx]!;
       const norm = 1 - BM25_B + BM25_B * (dl / avgdl);
       let score = 0;
@@ -432,7 +507,7 @@ export const bm25CjkAlgorithm: SearchAlgorithm = {
         const bm25 = (idf * tf * (BM25_K1 + 1)) / denom;
         score += bm25 * terms[tIdx]!.weight;
       }
-      return { ref: doc.ref, score };
+      return { ref: doc.ref, score: score * (0.25 + 0.75 * cov) };
     });
   },
 };

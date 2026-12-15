@@ -97,13 +97,32 @@ const STRUCTURED_FORMAT_TYPES: ReadonlySet<string> = new Set(["json_schema", "js
 export function isStructuredOutputCall(parsed: unknown): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
+    const reqObj =
+        p.request !== null && typeof p.request === "object" && !Array.isArray(p.request)
+            ? (p.request as Record<string, unknown>)
+            : undefined;
     if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (reqObj && Array.isArray(reqObj.tools) && reqObj.tools.length > 0) return false;
     const text = p.text;
     const format = p.response_format
         ?? (text !== null && typeof text === "object" ? (text as { format?: unknown }).format : undefined);
-    if (format === null || typeof format !== "object") return false;
-    const type = (format as { type?: unknown }).type;
-    return typeof type === "string" && STRUCTURED_FORMAT_TYPES.has(type);
+    if (format !== null && typeof format === "object") {
+        const type = (format as { type?: unknown }).type;
+        if (typeof type === "string" && STRUCTURED_FORMAT_TYPES.has(type)) return true;
+    }
+    // Google v1beta (`generationConfig`) and v1internal (`request.generationConfig`)
+    // structured JSON output requests (supporting camelCase & snake_case keys).
+    const genCfg =
+        p.generationConfig ??
+        p.generation_config ??
+        reqObj?.generationConfig ??
+        reqObj?.generation_config;
+    if (genCfg !== null && typeof genCfg === "object" && !Array.isArray(genCfg)) {
+        const cfg = genCfg as { responseMimeType?: unknown; response_mime_type?: unknown };
+        const mime = cfg.responseMimeType ?? cfg.response_mime_type;
+        if (typeof mime === "string" && mime.trim().toLowerCase() === "application/json") return true;
+    }
+    return false;
 }
 
 /** #6636: structural identification of a tool-less audio-output utility

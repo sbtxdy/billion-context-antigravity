@@ -376,14 +376,134 @@ function hasFunctionResponse(entry: Record<string, unknown>): boolean {
     );
 }
 
+/** Unified reader for camelCase `thoughtSignature` and snake_case `thought_signature`. */
+export function readThoughtSignature(part: unknown): string | undefined {
+    if (!part || typeof part !== "object") return undefined;
+    const p = part as Record<string, unknown>;
+    if (typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0) return p.thoughtSignature;
+    if (typeof p.thought_signature === "string" && p.thought_signature.length > 0) return p.thought_signature;
+    return undefined;
+}
+
 function contentHasThoughtSignature(entry: Record<string, unknown>): boolean {
     const parts = entry.parts;
-    if (!Array.isArray(parts)) return false;
-    return parts.some((p) => {
-        if (!p || typeof p !== "object") return false;
-        const sig = (p as Record<string, unknown>).thoughtSignature;
-        return typeof sig === "string" && sig.length > 0;
-    });
+    return Array.isArray(parts) && parts.some((p) => readThoughtSignature(p) !== undefined);
+}
+
+const SYSTEM_MESSAGE_PREAMBLE_RE = /^The following is a <SYSTEM_MESSAGE>[^\n]*\n?/i;
+const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi;
+
+function isPureSessionStartSystemMessage(entry: Record<string, unknown>): boolean {
+    const parts = entry.parts;
+    if (!Array.isArray(parts) || parts.length === 0) return false;
+    const texts: string[] = [];
+    for (const part of parts) {
+        if (typeof part === "string") {
+            if (part.trim().length > 0) texts.push(part);
+            continue;
+        }
+        if (!part || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (
+            p.inlineData !== undefined || p.inline_data !== undefined ||
+            p.fileData !== undefined || p.file_data !== undefined ||
+            p.functionCall !== undefined || p.function_call !== undefined ||
+            p.functionResponse !== undefined || p.function_response !== undefined
+        ) {
+            return false;
+        }
+        if (typeof p.text === "string" && p.text.trim().length > 0) texts.push(p.text);
+    }
+    if (texts.length === 0) return false;
+    const joined = texts.join("\n").trim();
+    if (!/<SYSTEM_MESSAGE>/i.test(joined) || !/<\/SYSTEM_MESSAGE>/i.test(joined)) return false;
+    const stripped = joined.replace(SYSTEM_MESSAGE_PREAMBLE_RE, "").replace(SYSTEM_MESSAGE_BLOCK_RE, "").trim();
+    return stripped.length === 0;
+}
+
+const HEAD_TRUNCATE_MARKER = "[...truncated...]\n";
+
+function headTruncateTextToBudget(text: string, maxTokens: number): string | null {
+    const markerTok = defaultCountTokens(HEAD_TRUNCATE_MARKER);
+    if (maxTokens <= markerTok + 1) return null;
+    if (defaultCountTokens(text) <= maxTokens) return text;
+    let lo = 0;
+    let hi = text.length;
+    let best = "";
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        let start = text.length - mid;
+        // Avoid splitting a UTF-16 surrogate pair at the head cut.
+        if (start > 0 && start < text.length) {
+            const code = text.charCodeAt(start);
+            if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+        }
+        const candidate = HEAD_TRUNCATE_MARKER + text.slice(start);
+        if (defaultCountTokens(candidate) <= maxTokens) {
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best.length > HEAD_TRUNCATE_MARKER.length ? best : null;
+}
+
+function headTruncateContentEntry(
+    entry: Record<string, unknown>,
+    entryBudget: number,
+    billing: V1BillingOpts,
+): Record<string, unknown> | null {
+    if (entryBudget <= 0 || hasFunctionResponse(entry)) return null;
+    const parts = entry.parts;
+    if (!Array.isArray(parts) || parts.length === 0) return null;
+    const roleTokens = typeof entry.role === "string" ? defaultCountTokens(entry.role) : 0;
+    const mutableTextIndexes: number[] = [];
+    let fixedTokens = roleTokens;
+    for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        const isMutableText =
+            p !== null &&
+            typeof p === "object" &&
+            typeof (p as Record<string, unknown>).text === "string" &&
+            ((p as Record<string, unknown>).text as string).length > 0 &&
+            (p as Record<string, unknown>).thought !== true &&
+            readThoughtSignature(p) === undefined &&
+            Object.keys(p as Record<string, unknown>).every((k) => k === "text");
+        if (isMutableText) mutableTextIndexes.push(i);
+        else fixedTokens += v1PartTokens(p, true, billing);
+    }
+    if (mutableTextIndexes.length === 0) return null;
+    let remaining = entryBudget - fixedTokens;
+    if (remaining <= defaultCountTokens(HEAD_TRUNCATE_MARKER) + 1) return null;
+    const nextParts: unknown[] = parts.slice();
+    const dropIndexes = new Set<number>();
+    let keptAnyText = false;
+    for (let k = mutableTextIndexes.length - 1; k >= 0; k--) {
+        const idx = mutableTextIndexes[k]!;
+        const p = parts[idx] as Record<string, unknown>;
+        const text = p.text as string;
+        const t = defaultCountTokens(text);
+        if (t <= remaining) {
+            remaining -= t;
+            keptAnyText = true;
+            continue;
+        }
+        if (!keptAnyText) {
+            const cut = headTruncateTextToBudget(text, remaining);
+            if (cut !== null) {
+                nextParts[idx] = { ...p, text: cut };
+                remaining = 0;
+                keptAnyText = true;
+                continue;
+            }
+        }
+        dropIndexes.add(idx);
+    }
+    if (!keptAnyText) return null;
+    const filteredParts = dropIndexes.size > 0 ? nextParts.filter((_, idx) => !dropIndexes.has(idx)) : nextParts;
+    const out: Record<string, unknown> = { ...entry, parts: filteredParts };
+    return v1ContentTokens(out, billing) <= entryBudget ? out : null;
 }
 
 export function truncateV1ContentsForBudget(
@@ -403,14 +523,19 @@ export function truncateV1ContentsForBudget(
     const all = contents as Array<Record<string, unknown>>;
     const total = all.reduce((s, c) => s + v1ContentTokens(c, billing), 0);
     if (total <= budget) return { contents: all, truncated: false, fits: true };
-    // First non-functionResponse user instruction = the anchor (the original task to preserve).
+    // First non-functionResponse user instruction = the anchor (skipping pure SessionStart <SYSTEM_MESSAGE> injections).
     let anchorIdx = -1;
+    let fallbackAnchorIdx = -1;
     for (let i = 0; i < all.length; i++) {
         if ((all[i] as { role?: unknown }).role === "user" && !hasFunctionResponse(all[i])) {
-            anchorIdx = i;
-            break;
+            if (fallbackAnchorIdx === -1) fallbackAnchorIdx = i;
+            if (!isPureSessionStartSystemMessage(all[i])) {
+                anchorIdx = i;
+                break;
+            }
         }
     }
+    if (anchorIdx === -1) anchorIdx = fallbackAnchorIdx;
     const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
     const anchorTokens = anchor ? v1ContentTokens(anchor, billing) : 0;
     if (anchor && anchorTokens > budget) {
@@ -428,6 +553,33 @@ export function truncateV1ContentsForBudget(
         if (tailTokens + t > tailBudget) break;
         tail.unshift(all[i]);
         tailTokens += t;
+    }
+    // If the newest message alone exceeded tailBudget, head-truncate its text to keep the high-signal tail.
+    if (tail.length === 0 && start < all.length && tailBudget > 0) {
+        const lastIdx = all.length - 1;
+        const lastEntry = all[lastIdx]!;
+        const collidesWithAnchor = anchor !== undefined && (lastEntry as { role?: unknown }).role === anchor.role;
+        if (!collidesWithAnchor) {
+            const cutLast = headTruncateContentEntry(lastEntry, tailBudget, billing);
+            if (cutLast !== null) tail.push(cutLast);
+        } else if (lastIdx - 1 >= start) {
+            const bridge = all[lastIdx - 1]!;
+            if (!hasFunctionResponse(bridge) && (bridge as { role?: unknown }).role !== anchor.role) {
+                const bridgeTok = v1ContentTokens(bridge, billing);
+                if (bridgeTok < tailBudget) {
+                    const cutLast = headTruncateContentEntry(lastEntry, tailBudget - bridgeTok, billing);
+                    if (cutLast !== null) tail.push(bridge, cutLast);
+                }
+                if (tail.length === 0) {
+                    const bridgeCap = Math.floor(tailBudget * 0.25);
+                    const cutBridge = headTruncateContentEntry(bridge, bridgeCap, billing);
+                    if (cutBridge !== null) {
+                        const cutLast = headTruncateContentEntry(lastEntry, tailBudget - v1ContentTokens(cutBridge, billing), billing);
+                        if (cutLast !== null) tail.push(cutBridge, cutLast);
+                    }
+                }
+            }
+        }
     }
     // Splice-safe at the join: never leave an orphaned functionResponse whose
     // matching functionCall was trimmed away, and never leave two consecutive

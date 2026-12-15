@@ -9,6 +9,7 @@ import { sessionsDir } from "./paths.js";
 import { dropSessionForGc, peekSession } from "./session.js";
 import { collectStaleOrphanAffinities, forgetAffinitySessions } from "./affinity-persist.js";
 import { stateDir } from "./paths.js";
+import { sweepDecompressExports } from "./decompress-export.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
 import { shouldSkipGcForBackgroundIntegrity, type GcIntegrityGateOptions } from "./storage/integrity-check.js";
@@ -259,6 +260,8 @@ interface GcResult {
     textDirsRemoved: number;
     /** AC-R2-1: legacy flat retrieve/*.txt files removed by stale-mtime sweep */
     legacyRetrieveFilesRemoved: number;
+    /** Decompress export files removed from `<stateDir>/retrieve/decompress/` */
+    decompressFilesRemoved: number;
     /** Pure-SQLite expired never-compressed sessions removed. */
     unifiedRemoved: number;
     /** Orphan zero-ref CAS rows swept during unified maintenance. */
@@ -291,7 +294,7 @@ export function registerGcMutationListener(listener: () => void): () => void {
 }
 
 function emptyGcResult(): GcResult {
-    return { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, textDirsRemoved: 0, legacyRetrieveFilesRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
+    return { removed: 0, kept: 0, unreadable: 0, bytesFreed: 0, companionsRemoved: 0, imgDirsRemoved: 0, textDirsRemoved: 0, legacyRetrieveFilesRemoved: 0, decompressFilesRemoved: 0, unifiedRemoved: 0, zeroRefDeleted: 0 };
 }
 
 interface GcRunOptions {
@@ -301,6 +304,7 @@ interface GcRunOptions {
     imgRoot?: string;
     textRoot?: string;
     legacyRetrieveRoot?: string;
+    decompressRoot?: string;
     forceEnabled?: boolean;
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
@@ -326,7 +330,8 @@ export async function gcSessionFiles(opts?: GcRunOptions & GcIntegrityGateOption
                 res.companionsRemoved > 0 ||
                 res.imgDirsRemoved > 0 ||
                 res.textDirsRemoved > 0 ||
-                res.legacyRetrieveFilesRemoved > 0
+                res.legacyRetrieveFilesRemoved > 0 ||
+                res.decompressFilesRemoved > 0
             )
         ) {
             for (const listener of gcMutationListeners) {
@@ -374,8 +379,14 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     const textRoot = opts?.textRoot ?? path.join(stateDir(), "retrieve", "text");
     const legacyRetrieveRoot = opts?.legacyRetrieveRoot ?? path.join(stateDir(), "retrieve");
     let files: string[] = [];
+    const pureSqlite = store.isUnifiedAuthoritative() && typeof store.isWriterOff === "function" && store.isWriterOff();
     try {
-        files = await walkSessionFiles(dir);
+        let shouldWalk = !pureSqlite;
+        if (pureSqlite) {
+            const top = await readdir(dir, { withFileTypes: true });
+            shouldWalk = top.some((e) => (e.isDirectory() ? !e.name.startsWith(".") && e.name !== "backups" && e.name !== "archive" : e.name.endsWith(".json")));
+        }
+        if (shouldWalk) files = await walkSessionFiles(dir);
     } catch {
         // Legacy directory may be absent in pure-SQLite deployments; continue to unified sweep below.
     }
@@ -720,18 +731,9 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
         for (const e of await readdir(textRoot, { withFileTypes: true })) {
             if (!e.isDirectory()) continue;
             const full = path.join(textRoot, e.name);
-            let tst;
-            try {
-                tst = await stat(full);
-            } catch {
-                continue;
-            }
-            if (!tst.isDirectory() || now - tst.mtimeMs < cfg.maxAgeMs) continue;
-            try {
-                await rm(full, { recursive: true, force: true });
-            } catch {
-                continue;
-            }
+            const tst = await stat(full).catch(() => null);
+            if (!tst || !tst.isDirectory() || now - tst.mtimeMs < cfg.maxAgeMs) continue;
+            try { await rm(full, { recursive: true, force: true }); } catch { continue; }
             loggerLog("info", `[gc] removed stale text export dir ${path.relative(stateDir(), full)}`);
             result.textDirsRemoved++;
         }
@@ -742,23 +744,17 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
         for (const e of await readdir(legacyRetrieveRoot, { withFileTypes: true })) {
             if (!e.isFile() || !e.name.endsWith(".txt")) continue;
             const full = path.join(legacyRetrieveRoot, e.name);
-            let fst;
-            try {
-                fst = await stat(full);
-            } catch {
-                continue;
-            }
-            if (!fst.isFile() || now - fst.mtimeMs < cfg.maxAgeMs) continue;
-            try {
-                await rm(full, { force: true });
-            } catch {
-                continue;
-            }
+            const fst = await stat(full).catch(() => null);
+            if (!fst || !fst.isFile() || now - fst.mtimeMs < cfg.maxAgeMs) continue;
+            try { await rm(full, { force: true }); } catch { continue; }
             loggerLog("info", `[gc] removed stale legacy retrieve export ${path.relative(stateDir(), full)} (${fst.size} B)`);
             result.legacyRetrieveFilesRemoved++;
             result.bytesFreed += fst.size;
         }
     } catch { /* no legacy retrieve dir yet — nothing to sweep */ }
+    const decSwept = await sweepDecompressExports({ dir: opts?.decompressRoot, now, ttlMs: cfg.maxAgeMs });
+    result.decompressFilesRemoved += decSwept.removed;
+    result.bytesFreed += decSwept.bytesFreed;
     // Pure-SQLite safe sweep: runs ONLY when SQLite is authoritative (full/sqlite mode,
     // never shadow-only) and skips any session backed by a legacy .json file on disk so
     // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
@@ -826,10 +822,10 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     if (deletedSessionIds.size > 0) {
         forgetAffinitySessions(deletedSessionIds);
     }
-    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.zeroRefDeleted > 0) {
+    if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.decompressFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.decompressFilesRemoved > 0 ? ` + ${result.decompressFilesRemoved} decompress export file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }

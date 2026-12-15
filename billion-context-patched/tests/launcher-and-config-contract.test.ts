@@ -14,6 +14,7 @@ const REPO_ROOT = path.resolve(PATCHED_DIR, "..");
 
 const LAUNCH_PS1 = path.join(REPO_ROOT, "launch-antigravity.ps1");
 const STOP_PS1 = path.join(REPO_ROOT, "stop-bili-proxy.ps1");
+const COMMON_PS1 = path.join(PATCHED_DIR, "scripts", "bili-launcher-common.ps1");
 const LAUNCH_CMD = path.join(REPO_ROOT, "launch-antigravity.cmd");
 const STOP_CMD = path.join(REPO_ROOT, "stop-bili-proxy.cmd");
 const SILENT_VBS = path.join(REPO_ROOT, "launch-antigravity-silent.vbs");
@@ -91,7 +92,7 @@ function runPsInlineAsync(
 }
 
 test("root Windows launcher entry scripts and isolation invariants hold", () => {
-    for (const file of [LAUNCH_PS1, STOP_PS1, LAUNCH_CMD, STOP_CMD, SILENT_VBS, DASHBOARD_CMD, CONFIG_JSON]) {
+    for (const file of [LAUNCH_PS1, STOP_PS1, COMMON_PS1, LAUNCH_CMD, STOP_CMD, SILENT_VBS, DASHBOARD_CMD, CONFIG_JSON]) {
         assert.ok(existsSync(file), `Expected root launcher file to exist: ${path.basename(file)}`);
     }
 
@@ -100,12 +101,16 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
     assert.match(launchCmd, /where pwsh/i);
     assert.match(launchCmd, /launch-antigravity\.ps1/);
     assert.match(launchCmd, /%\*/);
+    assert.match(launchCmd, /cmdcmdline/i);
+    assert.match(launchCmd, /exit \/b %EXIT_CODE%/i);
 
     const stopCmd = readFileSync(STOP_CMD, "utf8");
     assert.match(stopCmd, /chcp 65001/i);
     assert.match(stopCmd, /where pwsh/i);
     assert.match(stopCmd, /stop-bili-proxy\.ps1/);
     assert.match(stopCmd, /%\*/);
+    assert.match(stopCmd, /cmdcmdline/i);
+    assert.match(stopCmd, /exit \/b %EXIT_CODE%/i);
 
     const silentVbs = readFileSync(SILENT_VBS, "utf8");
     assert.match(silentVbs, /pwsh\.exe/i);
@@ -113,17 +118,23 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
     assert.match(silentVbs, /-WindowStyle Hidden/i);
     assert.match(silentVbs, /-Gui/);
     assert.match(silentVbs, /launch-antigravity\.ps1/);
+    assert.match(silentVbs, /fso\.FileExists/i);
+    assert.match(silentVbs, /bili-launcher-silent\.log/i);
+    assert.match(silentVbs, /\bMsgBox\b/i);
+    assert.doesNotMatch(silentVbs, /cmd\s+\/c\s+where\s+pwsh/i);
 
     const dashCmd = readFileSync(DASHBOARD_CMD, "utf8");
     assert.match(dashCmd, /http:\/\/127\.0\.0\.1:8787\/__bili\//);
 
     const launchPs1 = readFileSync(LAUNCH_PS1, "utf8");
     const stopPs1 = readFileSync(STOP_PS1, "utf8");
+    const commonPs1 = readFileSync(COMMON_PS1, "utf8");
 
     // Process-scoped isolation: never mutate Windows user/machine environment or bind 0.0.0.0
     for (const [name, content] of [
         ["launch-antigravity.ps1", launchPs1],
         ["stop-bili-proxy.ps1", stopPs1],
+        ["bili-launcher-common.ps1", commonPs1],
         ["launch-antigravity.cmd", launchCmd],
         ["stop-bili-proxy.cmd", stopCmd],
         ["launch-antigravity-silent.vbs", silentVbs],
@@ -134,17 +145,18 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
         assert.doesNotMatch(content, /0\.0\.0\.0/, `${name} must stay loopback-only`);
     }
 
+    assert.match(launchPs1, /bili-launcher-common\.ps1/);
     assert.match(launchPs1, /\$agyPsi\.Environment\['CLOUD_CODE_URL'\]\s*=\s*\$CloudCodeUrl/);
     assert.match(launchPs1, /--no-auto-update/);
     assert.match(launchPs1, /\$env:ACP_AUTO_UPDATE\s*=\s*'0'/);
     assert.match(launchPs1, /\$env:BILI_AUTO_UPDATE\s*=\s*'0'/);
     assert.match(launchPs1, /-RedirectStandardError\s+\$startupErrFile/);
-    assert.match(launchPs1, /GetActiveTcpListeners\(\)/);
     assert.match(launchPs1, /Enter-LauncherMutex/);
     assert.match(launchPs1, /Exit-LauncherMutex/);
     assert.match(launchPs1, /AbandonedMutexException/);
+    assert.match(stopPs1, /bili-launcher-common\.ps1/);
     assert.match(stopPs1, /\/__bili\/shutdown/);
-    assert.match(stopPs1, /GetActiveTcpListeners\(\)/);
+    assert.match(commonPs1, /GetActiveTcpListeners\(\)/);
 });
 
 test("bili-antigravity.json enforces loopback, redaction, error exemption, safe snip watermarks, and parses via runtime loader", () => {
@@ -287,7 +299,7 @@ test("PowerShell scripts parse cleanly with zero syntax errors across available 
 
     for (const exe of shells) {
         const script = `
-$files = @(${psQuote(LAUNCH_PS1)}, ${psQuote(STOP_PS1)})
+$files = @(${psQuote(LAUNCH_PS1)}, ${psQuote(STOP_PS1)}, ${psQuote(COMMON_PS1)})
 foreach ($f in $files) {
     $tokens = $null
     $errs = $null

@@ -46,28 +46,75 @@ export function upstreamCaIdentity(now = Date.now()): string {
     return lastIdentity;
 }
 
-/** Merged CA list (Node's effective trust + NODE_EXTRA_CA_CERTS + network.caFile) for bili's
- *  own fetch, or undefined when no caFile is configured — in which case the
- *  dispatcher must NOT set connect.ca and Node's default trust applies unchanged.
- *  The merge (not replace) matters: an explicit undici connect.ca REPLACES the
- *  default store, so we fold in everything Node would already have trusted. */
+function mergeUniqueCerts(...lists: ReadonlyArray<readonly string[]>): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const list of lists) {
+        for (const cert of list) {
+            if (cert && !seen.has(cert)) {
+                seen.add(cert);
+                out.push(cert);
+            }
+        }
+    }
+    return out;
+}
+
+function readDefaultCaCerts(): string[] {
+    if (typeof tls.getCACertificates === "function") {
+        try {
+            return [...tls.getCACertificates("default")];
+        } catch {
+            // Older/restricted runtimes fall back to bundled roots.
+        }
+    }
+    return [...tls.rootCertificates];
+}
+
+function readSystemCaCerts(): string[] {
+    if (typeof tls.getCACertificates !== "function") return [];
+    try {
+        return [...tls.getCACertificates("system")];
+    } catch {
+        return [];
+    }
+}
+
+/** Merged CA list (Node's effective trust + OS system roots + NODE_EXTRA_CA_CERTS +
+ *  network.caFile) for bili's own fetch. When no caFile is configured, Windows
+ *  (and Node 22.15+ runtimes exposing `tls.getCACertificates("system")`) still
+ *  auto-merges system roots with `"default"` so enterprise/proxy CAs in the OS
+ *  store work without manual caFile wiring; older Node versions degrade cleanly
+ *  to undefined (Node's built-in trust unchanged). */
 export function upstreamExtraCa(): string[] | undefined {
     const identity = upstreamCaIdentity();
-    if (identity === "none") return undefined;
     if (cacheKey === identity) return cacheValue;
-    // Node 22.15+ exposes the effective store, including opted-in system CAs
-    // and programmatic defaults. rootCertificates contains only bundled roots.
-    const merged: string[] = typeof tls.getCACertificates === "function"
-        ? [...tls.getCACertificates("default")]
-        : [...tls.rootCertificates];
+    if (identity === "none") {
+        let merged: string[] | undefined;
+        if (process.platform === "win32" || typeof tls.getCACertificates === "function") {
+            const systemCerts = readSystemCaCerts();
+            if (systemCerts.length > 0) {
+                const defaultCerts = readDefaultCaCerts();
+                const nodeExtra = process.env["NODE_EXTRA_CA_CERTS"];
+                const extraCerts = nodeExtra ? readPem(nodeExtra) : [];
+                merged = mergeUniqueCerts(defaultCerts, systemCerts, extraCerts);
+            }
+        }
+        cacheKey = identity;
+        cacheValue = merged;
+        return merged;
+    }
+    const defaultCerts = readDefaultCaCerts();
+    const systemCerts = readSystemCaCerts();
     const nodeExtra = process.env["NODE_EXTRA_CA_CERTS"];
     // Node treats NODE_EXTRA_CA_CERTS as ONE file path — no list separator on any
     // platform (verified against Node 22: the whole value is loaded as a single
     // file, multi-cert files carry several PEM blocks). Mirror that exactly so
     // the merge trusts precisely what Node would already have trusted.
-    if (nodeExtra) merged.push(...readPem(nodeExtra));
+    const extraCerts = nodeExtra ? readPem(nodeExtra) : [];
     const caFile = upstreamCaFile();
-    if (caFile) merged.push(...readPem(caFile));
+    const fileCerts = caFile ? readPem(caFile) : [];
+    const merged = mergeUniqueCerts(defaultCerts, systemCerts, extraCerts, fileCerts);
     cacheKey = identity;
     cacheValue = merged;
     loggerLog("info", `[upstream-ca] upstream TLS trust extended with ${caFile} (${merged.length} certs total)`);

@@ -12,14 +12,8 @@
  * Called by the `recommend` pipeline node. No side effects, no state mutation.
  */
 
-import type {
-  CompressibleRange,
-  Config,
-  ContextRanges,
-  CoreMessage,
-  ProtectedRange,
-} from "./types.js";
-import type { CompressionState } from "./types.js";
+import type { CompressibleRange, CompressionState, Config, ContextRanges, CoreMessage, ProtectedRange } from "./types.js";
+import { effectiveTextLength } from "./cjk-length.js";
 import { isToolMessage } from "./message-kind.js";
 import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
@@ -41,14 +35,13 @@ import {
   projectUnit,
   collectCoverage,
   buildProjectionShared,
+  type UnitProjection,
 } from "./unit-projection.js";
 import { BoundaryNotFoundError } from "./boundaries.js";
-import type { UnitProjection } from "./unit-projection.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Default token estimate (chars/4) used when the caller doesn't inject a
- *  countTokens — preserves the historical behavior for backwards compat. */
+/** Default token estimate (chars/4) when caller omits countTokens. */
 function estimateTextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
@@ -445,7 +438,7 @@ export function buildCompressibleRanges(
       gapBefore: skipSinceCompressible,
       gapHard: hardGapSinceCompressible,
       tokens: countMessageTokens(msg, countTokens),
-      chars: (msg.text ?? "").length,
+      chars: effectiveTextLength(msg.text ?? "", config.compress.cjkWeightedGates, countTokens === estimateTextTokens ? undefined : countTokens),
       isTool: isToolMessage(msg),
       isUser: msg.role === "user",
       index: msgIndex,
@@ -590,12 +583,12 @@ export function buildCompressibleRanges(
   };
 }
 
-function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
+function mergeBatch(batch: CompressibleRange[], cjkWeighted?: boolean): CompressibleRange {
   const first = batch[0]!;
   const last = batch[batch.length - 1]!;
   const count = batch.reduce((s, r) => s + r.count, 0);
   const tokens = batch.reduce((s, r) => s + r.tokens, 0);
-  const chars = batch.reduce((s, r) => s + rangeChars(r), 0);
+  const chars = batch.reduce((s, r) => s + rangeChars(r, cjkWeighted), 0);
   const toolPct = Math.round(
     batch.reduce((s, r) => s + r.toolPct * r.count, 0) / count,
   );
@@ -630,8 +623,8 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
 /** Effective size of a range in characters — the unit the apply-side
  *  minCompressRange gate uses. Falls back to the historical tokens*4
  *  estimate only for hand-built ranges that predate the `chars` field. */
-function rangeChars(r: CompressibleRange): number {
-  return r.chars ?? r.tokens * 4;
+function rangeChars(r: CompressibleRange, cjkWeighted?: boolean): number {
+  return cjkWeighted === true ? Math.max(r.chars ?? 0, r.tokens * 4) : (r.chars ?? r.tokens * 4);
 }
 
 /** Merge adjacent ranges into batches that clear `minChars` of REAL text —
@@ -663,6 +656,7 @@ function rangeChars(r: CompressibleRange): number {
 export function mergeRangesToThreshold(
   ranges: CompressibleRange[],
   minChars: number,
+  cjkWeighted?: boolean,
 ): CompressibleRange[] {
   if (minChars <= 0 || ranges.length === 0) return ranges;
   const result: CompressibleRange[] = [];
@@ -676,7 +670,7 @@ export function mergeRangesToThreshold(
   // bridges it and apply carves/withdraws the interior (see the header doc).
   const closeBatch = () => {
     if (batch.length > 0) {
-      if (batchChars >= minChars) result.push(mergeBatch(batch));
+      if (batchChars >= minChars) result.push(mergeBatch(batch, cjkWeighted));
       batch = [];
       batchChars = 0;
     }
@@ -704,7 +698,7 @@ export function mergeRangesToThreshold(
       closeBatch();
     }
     batch.push(r);
-    batchChars += rangeChars(r);
+    batchChars += rangeChars(r, cjkWeighted);
     if (batchChars >= minChars) closeBatch();
   }
   if (batch.length > 0 && result.length > 0) {
@@ -716,9 +710,9 @@ export function mergeRangesToThreshold(
         batch[0]!.startIndex <= prev.endIndex + 1 ||
         batch[0]!.bridgeableGapBefore === true);
     if (contiguous) {
-      result[result.length - 1] = mergeBatch([prev, ...batch]);
+      result[result.length - 1] = mergeBatch([prev, ...batch], cjkWeighted);
     } else if (batchChars >= minChars) {
-      result.push(mergeBatch(batch));
+      result.push(mergeBatch(batch, cjkWeighted));
     }
   }
   return result;

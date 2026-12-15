@@ -534,6 +534,10 @@ export type CompressSettings = {
     compactPrompt?: boolean;
     /** Opt-in: on a single-round in-loop compress with safe window headroom, keep the warm pre-fold prefix on Round 2 and materialize the fold once on the next client turn (eliminates Google implicit-cache double cold writes). */
     deferInLoopFoldRefresh?: boolean;
+    /** Opt-in: weight CJK characters in kernel minCompressRange / minSummaryLength / maxSummaryLength gates. */
+    cjkWeightedGates?: boolean;
+    /** Opt-in: commit valid leading prefix ranges when a later range in a multi-range compress call fails. */
+    partialPrefixCommit?: boolean;
     /** Live-zone deterministic tool-output cleaning with prefix-cache-safe replay freeze. */
     ingestClean?: Partial<IngestCleanConfig>;
     /** Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs, recoverable old images) gated by fold piggyback or CADOC breakeven. */

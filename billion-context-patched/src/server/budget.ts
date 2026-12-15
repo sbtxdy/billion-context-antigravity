@@ -123,20 +123,14 @@ export function resolveEmergencyEscalationPct(maxContextLimitPct?: number): numb
     return EMERGENCY_NUDGE_ESCALATION_PCT;
 }
 
-/** #2391: a budget view only; never forward this projection. OpenAI tool search
- * defers individual function schemas, while namespace descriptions stay visible.
- * https://developers.openai.com/api/docs/guides/tools-tool-search */
+/** #2391: budget-only view; OpenAI tool_search defers function schemas while namespaces stay visible. */
 export function modelVisibleTools(tools: unknown): unknown {
     if (!Array.isArray(tools) || !tools.some((t) => t?.type === "tool_search")) return tools ?? [];
     const project = (tool: unknown): unknown => {
         if (!tool || typeof tool !== "object") return tool;
         const item = tool as Record<string, unknown>;
-        if (item.type === "namespace" && Array.isArray(item.tools)) {
-            return { ...item, tools: item.tools.map(project) };
-        }
-        if (item.type === "function" && typeof item.name === "string"
-            && item.parameters && typeof item.parameters === "object"
-            && !Array.isArray(item.parameters) && item.defer_loading === true) {
+        if (item.type === "namespace" && Array.isArray(item.tools)) return { ...item, tools: item.tools.map(project) };
+        if (item.type === "function" && typeof item.name === "string" && item.parameters && typeof item.parameters === "object" && !Array.isArray(item.parameters) && item.defer_loading === true) {
             return { type: item.type, name: item.name, defer_loading: true };
         }
         return tool;
@@ -156,13 +150,19 @@ export function countLoadedToolTokens(body: Record<string, unknown>): number {
     return tokens;
 }
 
-/** chars/4 measure of the per-request overhead that lives OUTSIDE the kernel's
- *  fold space: the outbound system prompt (client text plus bili-injected parts)
- *  and the tool schemas. The kernel's contextBreakdown classifies messages only,
- *  so this is what the status panel's SysPrompt row must add back (#532). Same
- *  counting method as estimateInputTokens below. */
+const toolsTokenCache = new WeakMap<object, number>();
+const rawToolsTokenCache = new WeakMap<object, number>();
+function countToolsTokens(tools: unknown, visible = true): number {
+    const cache = visible ? toolsTokenCache : rawToolsTokenCache;
+    const hit = Array.isArray(tools) ? cache.get(tools) : undefined;
+    if (hit !== undefined) return hit;
+    const tok = defaultCountTokens(JSON.stringify(visible ? modelVisibleTools(tools) : (tools ?? [])));
+    if (Array.isArray(tools)) cache.set(tools, tok);
+    return tok;
+}
+/** chars/4 measure of per-request system + tools overhead outside the kernel's fold space (#532). */
 export function countSystemAndToolsTokens(systemText: string | undefined, tools: unknown): number {
-    return defaultCountTokens(systemText ?? "") + defaultCountTokens(JSON.stringify(modelVisibleTools(tools)));
+    return defaultCountTokens(systemText ?? "") + countToolsTokens(tools);
 }
 
 /** Conservative outbound-input estimate: the larger of the upstream-reported
@@ -345,7 +345,7 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
         if (hoisted) sysText = sysText ? `${sysText}\n${hoisted}` : hoisted;
     }
     return defaultCountTokens(sysText)
-        + defaultCountTokens(JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []))
+        + countToolsTokens(parsed.tools, protocol === "responses")
         + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
 }
 

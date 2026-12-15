@@ -50,7 +50,9 @@ interface RunawayGuard {
     feedGapOnly(chunkText: string): void;
     /** Feed decoded model TEXT (assistant text/thinking deltas ONLY — never tool-call
      *  arguments): stateful single-codepoint run tracking across calls (#3260). */
-    feedText(text: string): RunawayVerdict;
+    feedText(text: string, isThought?: boolean): RunawayVerdict;
+    /** True when the markup scanner holds an unfinished angle-bracket tail across chunks. */
+    hasPendingMarkup(): boolean;
 }
 
 // Scale thresholds sit far above any legitimate single-message maximum.
@@ -76,16 +78,27 @@ const TOOL_XML_GAP_AVG_BYTES = 64;
 // EFFECTIVE threshold resolves per guard at creation; the exported constant is the
 // documented default (kept stable for the tests that pin default behavior).
 export const TEXT_RUN_THRESHOLD = DEFAULT_TEXT_RUN_THRESHOLD;
-// #5036: Gemini models legitimately emit long runs of blank lines (e.g. >200
-// consecutive `\n` in formatted tables/padding/thinking) that tripped the
-// 200-char symbol-loop threshold. Give newline codepoints (`\n` / `\r`) a
-// higher effective ceiling while keeping every other codepoint (including
-// space " ", "\t", "=", "-", emoji) strictly on `baseThreshold`.
+// #5036 + Wave 2: Gemini models legitimately emit long runs of blank lines,
+// whitespace padding, or ASCII rule separators (` `, `\t`, `-`, `=`, `_`), and
+// long reasoning chains (`part.thought === true`). Give newlines, whitespace/
+// separator runs (>= 1500), and Google thought parts (>= 2000) higher ceilings
+// while keeping general characters strictly on `baseThreshold`.
 const NEWLINE_RUN_MULTIPLIER = 5;
 const NEWLINE_RUN_FLOOR = 1000;
+const RELAXED_RUN_CHARS: ReadonlySet<string> = new Set([" ", "\t", "-", "=", "_"]);
+const RELAXED_RUN_MULTIPLIER = 7.5;
+const RELAXED_RUN_FLOOR = 1500;
+const THOUGHT_RUN_MULTIPLIER = 10;
+const THOUGHT_RUN_FLOOR = 2000;
 
-function effectiveTextRunThreshold(cp: string, baseThreshold: number): number {
+function effectiveTextRunThreshold(cp: string, baseThreshold: number, isThought = false): number {
     if (baseThreshold <= 0) return 0;
+    if (isThought) {
+        return Math.max(Math.ceil(baseThreshold * THOUGHT_RUN_MULTIPLIER), THOUGHT_RUN_FLOOR);
+    }
+    if (RELAXED_RUN_CHARS.has(cp)) {
+        return Math.max(Math.ceil(baseThreshold * RELAXED_RUN_MULTIPLIER), RELAXED_RUN_FLOOR);
+    }
     if (cp === "\n" || cp === "\r") {
         return Math.max(baseThreshold * NEWLINE_RUN_MULTIPLIER, NEWLINE_RUN_FLOOR);
     }
@@ -143,6 +156,78 @@ const EXCLUDED_BRANCHES: ReadonlySet<string> = new Set([
     "instructions", "metadata", "usage", "usageMetadata", "logprobs", "annotations",
     "error", "id", "url", "args", "functionCall", "parameters",
 ]);
+const STRUCTURED_WIRE_KEYS: ReadonlySet<string> = new Set([
+    "candidates", "response", "choices", "delta", "type", "content", "message",
+    "output", "text", "tool_calls", "functionCall", "usageMetadata", "usage",
+    "id", "object", "model", "modelVersion", "promptFeedback", "traceId", "error",
+]);
+const SSE_FIELD_PREFIXES = ["data:", "event:", "id:", "retry:"];
+
+function isStructuredWireObj(obj: unknown): boolean {
+    if (Array.isArray(obj)) return obj.some(isStructuredWireObj);
+    if (typeof obj !== "object" || obj === null) return false;
+    for (const k of Object.keys(obj as Record<string, unknown>)) {
+        if (STRUCTURED_WIRE_KEYS.has(k)) return true;
+    }
+    return false;
+}
+
+function classifyStructuredStart(buf: string): "pending" | "candidate" | "raw" {
+    let i = 0;
+    const n = buf.length;
+    while (i < n) {
+        while (i < n && (buf[i] === " " || buf[i] === "\t" || buf[i] === "\r" || buf[i] === "\n")) i++;
+        if (i >= n) return "pending";
+        const ch = buf[i];
+        if (ch === "{" || ch === "[") return "candidate";
+        if (ch === ":") {
+            const nl = buf.indexOf("\n", i);
+            if (nl < 0) return "pending";
+            i = nl + 1;
+            continue;
+        }
+        const rest = buf.slice(i);
+        if (rest.startsWith("data:")) {
+            let j = 5;
+            while (j < rest.length && (rest[j] === " " || rest[j] === "\t")) j++;
+            if (j >= rest.length) return "pending";
+            if (rest[j] === "{" || rest[j] === "[") return "candidate";
+            if (rest[j] === "\r" || rest[j] === "\n") {
+                const nl = rest.indexOf("\n", j);
+                if (nl < 0) return "pending";
+                i += nl + 1;
+                continue;
+            }
+            return "raw";
+        }
+        if (rest.startsWith("event:") || rest.startsWith("id:") || rest.startsWith("retry:")) {
+            const nl = rest.indexOf("\n");
+            if (nl < 0) return "pending";
+            i += nl + 1;
+            continue;
+        }
+        if (SSE_FIELD_PREFIXES.some((p) => p.startsWith(rest))) return "pending";
+        return "raw";
+    }
+    return "pending";
+}
+
+function firstNonEmptyLineIsJson(buf: string): boolean {
+    for (const lineRaw of buf.split("\n")) {
+        const line = lineRaw.endsWith("\r") ? lineRaw.slice(0, -1).trim() : lineRaw.trim();
+        if (line.length === 0) continue;
+        if ((line.charAt(0) !== "{" && line.charAt(0) !== "[") || (line.at(-1) !== "}" && line.at(-1) !== "]")) {
+            return false;
+        }
+        try {
+            const parsed = JSON.parse(line);
+            return typeof parsed === "object" && parsed !== null;
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
 
 export function createRunawayGuard(): RunawayGuard {
     // #3406: resolve the text-run threshold ONCE per guard — a stream keeps the
@@ -164,9 +249,12 @@ export function createRunawayGuard(): RunawayGuard {
     let monoRun = 0;
     let maxMonoRun = 0;
     let tripped = false;
-    // #3260 text-run lane state.
+    // #3260 text-run lane state (separate tracker for Google `thought: true` parts so
+    // reasoning chains use their own relaxed threshold without contaminating visible runs).
     let lastCp: string | null = null;
     let textRun = 0;
+    let thoughtLastCp: string | null = null;
+    let thoughtTextRun = 0;
     let maxTextRun = 0;
     let textRunChar: string | undefined;
 
@@ -219,10 +307,12 @@ export function createRunawayGuard(): RunawayGuard {
             if (end > lastEnd) lastEnd = end;
         }
 
-        // Retain only the unconsumed tail (past the last full match) so nothing already
-        // counted is re-scanned next chunk, yet a partial head still completes across the
-        // boundary. Pure-prose chunks (no "<") skip feed() upstream, leaving pending intact.
+        // Retain only from the last unconsumed "<" onward so nothing already counted is
+        // re-scanned next chunk, yet any partial tag head completes across boundaries
+        // while ordinary trailing prose leaves pending empty.
         pending = scan.slice(lastEnd);
+        const lastLt = pending.lastIndexOf("\x3c");
+        pending = lastLt >= 0 ? pending.slice(lastLt) : "";
         if (pending.length > TAIL_CAP) pending = pending.slice(-TAIL_CAP);
 
         const zeroFraction = acpTags > 0 ? zeroTokens / acpTags : 0;
@@ -241,9 +331,26 @@ export function createRunawayGuard(): RunawayGuard {
 
     // #3260: stateful single-codepoint run over decoded model text. `for..of` iterates by
     // CODE POINT, so an astral character (emoji) counts as one unit, not two surrogates.
-    const feedText = (text: string): RunawayVerdict => {
+    const feedText = (text: string, isThought = false): RunawayVerdict => {
         if (tripped) return { tripped: true, reason: undefined, detail: detail() };
         if (text.length === 0 || textRunThreshold <= 0) return { tripped: false };
+        if (isThought) {
+            for (const cp of text) {
+                if (cp === thoughtLastCp) {
+                    thoughtTextRun += 1;
+                } else {
+                    thoughtLastCp = cp;
+                    thoughtTextRun = 1;
+                }
+                if (thoughtTextRun >= effectiveTextRunThreshold(cp, textRunThreshold, true)) {
+                    if (thoughtTextRun > maxTextRun) maxTextRun = thoughtTextRun;
+                    textRunChar = cp;
+                    tripped = true;
+                    return { tripped: true, reason: "text-run", detail: detail() };
+                }
+            }
+            return { tripped: false, detail: detail() };
+        }
         for (const cp of text) {
             if (cp === lastCp) {
                 textRun += 1;
@@ -255,7 +362,7 @@ export function createRunawayGuard(): RunawayGuard {
                 lastCp = cp;
                 textRun = 1;
             }
-            if (textRun >= effectiveTextRunThreshold(cp, textRunThreshold)) {
+            if (textRun >= effectiveTextRunThreshold(cp, textRunThreshold, false)) {
                 maxTextRun = textRun;
                 textRunChar = cp;
                 tripped = true;
@@ -269,7 +376,9 @@ export function createRunawayGuard(): RunawayGuard {
         toolGapBytes += chunkText.length;
     };
 
-    return { feed, feedGapOnly, feedText };
+    const hasPendingMarkup = (): boolean => pending.length > 0;
+
+    return { feed, feedGapOnly, feedText, hasPendingMarkup };
 }
 
 /** Tee a raw response stream through a runaway guard. Bytes are forwarded BYTE-EXACT;
@@ -284,33 +393,58 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
     const decoder = new TextDecoder();
     let settled = false;
 
-    // #3260 text-run lane state.
+    // #3260 text-run + structured markup lane state.
+    let streamMode: "pending" | "structured" | "raw" = "pending";
     let frameBuf = ""; // unprocessed tail: complete frames + at most one partial frame
     let ndjson = false;
     let walkTripped = false;
     let tripVerdict: RunawayVerdict | null = null;
 
+    const feedMarkupText = (text: string): boolean => {
+        if (text.length === 0) return false;
+        if (text.includes("\x3c") || guard.hasPendingMarkup()) {
+            const v = guard.feed(text);
+            if (v.tripped) {
+                walkTripped = true;
+                tripVerdict = v;
+                return true;
+            }
+        } else {
+            guard.feedGapOnly(text);
+        }
+        return false;
+    };
+
     // Walk parsed text leaves outside excluded branches without consuming the call stack.
-    const collectText = (root: unknown): void => {
-        const pending: Array<{ node: unknown; key: string }> = [{ node: root, key: "" }];
+    // On structured JSON/SSE frames, ACP_OPEN_RE / TOOL_XML_RE run ONLY on extracted
+    // model text leaves here — never on raw wire bytes — so tool arguments such as
+    // `functionCall.args` writing XML/test fixtures can never false-trip (#1039).
+    const collectText = (root: unknown, scanMarkup: boolean): void => {
+        const pending: Array<{ node: unknown; key: string; inThought: boolean }> = [{ node: root, key: "", inThought: false }];
         while (pending.length > 0 && !walkTripped) {
-            const { node, key } = pending.pop()!;
+            const { node, key, inThought } = pending.pop()!;
             if (EXCLUDED_BRANCHES.has(key)) continue;
             if (typeof node === "string") {
                 if (TEXT_LEAF_KEYS.has(key)) {
-                    const v = guard.feedText(node);
+                    const v = guard.feedText(node, inThought);
                     if (v.tripped) {
                         walkTripped = true;
                         tripVerdict = v;
+                        break;
+                    }
+                    if (scanMarkup && feedMarkupText(node)) {
+                        break;
                     }
                 }
             } else if (Array.isArray(node)) {
-                for (let i = node.length - 1; i >= 0; i--) pending.push({ node: node[i], key });
+                for (let i = node.length - 1; i >= 0; i--) pending.push({ node: node[i], key, inThought });
             } else if (typeof node === "object" && node !== null) {
-                const entries = Object.entries(node as Record<string, unknown>);
+                const rec = node as Record<string, unknown>;
+                const nextThought = inThought || rec.thought === true;
+                const entries = Object.entries(rec);
                 for (let i = entries.length - 1; i >= 0; i--) {
                     const [childKey, child] = entries[i];
-                    pending.push({ node: child, key: childKey });
+                    pending.push({ node: child, key: childKey, inThought: nextThought });
                 }
             }
         }
@@ -318,6 +452,8 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
 
     const processParsed = (obj: unknown): void => {
         if (typeof obj !== "object" || obj === null) return;
+        const structured = isStructuredWireObj(obj);
+        if (structured) streamMode = "structured";
         const t = (obj as Record<string, unknown>)["type"];
         if (typeof t === "string") {
             if (SNAPSHOT_TYPE_RE.test(t)) return; // cumulative snapshot: deltas already counted it
@@ -325,7 +461,7 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
         }
         walkTripped = false;
         tripVerdict = null;
-        collectText(obj);
+        collectText(obj, structured || streamMode === "structured");
     };
 
     const processSseFrame = (frame: string): void => {
@@ -341,23 +477,27 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
         try {
             obj = JSON.parse(data);
         } catch {
-            return; // comment/event/id-only frame or non-JSON payload — nothing to count
+            // Non-JSON payload before any structured frame was observed: fall back to raw scan.
+            if (streamMode === "pending") {
+                streamMode = "raw";
+                feedMarkupText(frame);
+            }
+            return;
         }
         processParsed(obj);
     };
 
     const pumpFrames = (): void => {
         // NDJSON fallback: some OpenAI-compatible servers separate events with bare
-        // newlines and never emit a blank line. Engages only once the buffer is large
-        // enough that standard SSE framing is clearly absent (a real SSE body separates
-        // every frame long before NDJSON_FALLBACK_MIN) and its first non-blank content
-        // is a JSON token ({ / [): a single oversized SSE event split across chunks
-        // also reaches this size with no blank line yet, but opens with an SSE field
-        // ("data: …"), so the token gate keeps it in SSE mode until the real separator
-        // arrives. Once engaged the mode is sticky for the rest of the stream (re-arming
-        // per chunk would forget it on small chunks), and the unfinished last line stays
-        // in frameBuf for the chunk that completes it.
-        if (ndjson || (frameBuf.length >= NDJSON_FALLBACK_MIN && /^\s*[{\[]/.test(frameBuf) && frameBuf.includes("\n") && !HAS_FRAME_SEP_RE.test(frameBuf))) {
+        // newlines and never emit a blank line. Engages once the first complete line
+        // parses as JSON or the buffer reaches NDJSON_FALLBACK_MIN with no blank line.
+        if (
+            ndjson ||
+            (/^\s*[{\[]/.test(frameBuf) &&
+                frameBuf.includes("\n") &&
+                !HAS_FRAME_SEP_RE.test(frameBuf) &&
+                (frameBuf.length >= NDJSON_FALLBACK_MIN || firstNonEmptyLineIsJson(frameBuf)))
+        ) {
             ndjson = true;
             const lines = frameBuf.split("\n");
             frameBuf = lines.pop() ?? "";
@@ -382,7 +522,9 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
         }
         FRAME_SEP_RE.lastIndex = 0;
         let m: RegExpExecArray | null;
+        let matchedSse = false;
         while ((m = FRAME_SEP_RE.exec(frameBuf)) !== null) {
+            matchedSse = true;
             const frame = frameBuf.slice(0, m.index);
             frameBuf = frameBuf.slice(m.index + m[0].length);
             // Re-anchor the shared global regex: the buffer shrank under it, so without
@@ -394,6 +536,22 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
             if (frameBuf.length > FRAME_BUF_CAP) {
                 frameBuf = "";
                 return;
+            }
+        }
+        // Single-shot non-SSE JSON response arriving without a trailing newline.
+        if (!matchedSse && !frameBuf.includes("\n")) {
+            const trimmed = frameBuf.trim();
+            if (
+                (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+                (trimmed.startsWith("[") && trimmed.endsWith("]"))
+            ) {
+                try {
+                    const obj: unknown = JSON.parse(trimmed);
+                    frameBuf = "";
+                    processParsed(obj);
+                } catch {
+                    // Partial JSON chunk ending in } / ]; wait for subsequent chunks.
+                }
             }
         }
     };
@@ -415,30 +573,37 @@ export function wrapStreamWithRunawayGuard<T extends Uint8Array>(
                 return;
             }
             const value = r.value;
-            // Cheap pre-gate: a chunk with no angle bracket cannot start a marker, so it
-            // needs no regex pass (pending stays intact for a later completing chunk) —
-            // but its bytes still count toward the tool-xml gap average (#2451 review:
-            // skipping them would under-count gaps on prose/fragment-alternating turns
-            // and bias the corroborator toward false trips).
             const text = decoder.decode(value, { stream: true });
             if (text.length > 0) {
-                if (text.includes("\x3c")) {
-                    const v = guard.feed(text);
-                    if (v.tripped) {
-                        tripVerdict = v;
+                if (streamMode === "raw") {
+                    walkTripped = false;
+                    tripVerdict = null;
+                    if (feedMarkupText(text)) {
                         trip(controller);
                         return;
                     }
                 } else {
-                    guard.feedGapOnly(text);
-                }
-                // #3260 text-run lane: assemble frames and feed decoded text leaves to
-                // the run tracker (see header for why every frame is parsed).
-                frameBuf += text;
-                pumpFrames();
-                if (walkTripped) {
-                    trip(controller);
-                    return;
+                    frameBuf += text;
+                    if (streamMode === "pending" && classifyStructuredStart(frameBuf) === "raw") {
+                        streamMode = "raw";
+                        const rawChunk = frameBuf;
+                        frameBuf = "";
+                        walkTripped = false;
+                        tripVerdict = null;
+                        if (feedMarkupText(rawChunk)) {
+                            trip(controller);
+                            return;
+                        }
+                        controller.enqueue(value);
+                        return;
+                    }
+                    // #3260 text-run + structured markup lanes: assemble frames and inspect
+                    // decoded model text leaves only (skipping functionCall.args / tool inputs).
+                    pumpFrames();
+                    if (walkTripped) {
+                        trip(controller);
+                        return;
+                    }
                 }
             }
             controller.enqueue(value);

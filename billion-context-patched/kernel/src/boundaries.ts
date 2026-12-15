@@ -119,12 +119,20 @@ export function resolveBoundaries(
   const indexByMessageId =
     input.indexByMessageId ?? buildIndexByMessageId(input.messages);
 
+  const orderedMsgSpan =
+    start.kind === "message" &&
+    end.kind === "message" &&
+    start.numericId <= end.numericId;
+  const startBound = orderedMsgSpan ? end.numericId : undefined;
+  const endBound = orderedMsgSpan ? start.numericId : undefined;
+
   let snappedBoundaries: string[] = [];
   const startAnchor = resolveAnchorIndex(
     start,
     input.state,
     indexByMessageId,
     "start",
+    startBound,
   );
   if (startAnchor.snapped) snappedBoundaries.push(startAnchor.snapped);
   const endAnchor = resolveAnchorIndex(
@@ -132,6 +140,7 @@ export function resolveBoundaries(
     input.state,
     indexByMessageId,
     "end",
+    endBound,
   );
   if (endAnchor.snapped) snappedBoundaries.push(endAnchor.snapped);
   let startIndex = startAnchor.index;
@@ -207,6 +216,7 @@ function resolveAnchorIndex(
   state: CompressionState,
   indexByMessageId: Map<string, number>,
   endpoint: "start" | "end",
+  boundRef?: number,
 ): AnchorResolution {
   const label = endpoint === "start" ? "startId" : "endId";
   if (boundary.kind === "message") {
@@ -217,17 +227,15 @@ function resolveAnchorIndex(
     if (!rawId) {
       // #3302: a dead-ref tombstone means this number WAS allocated here and its
       // message was later pruned or removed (host-side tombstones, e.g. the
-      // native-compaction archive prune) — anchor to the nearest visible
-      // neighbor instead of mislabeling the gap "typo or wrong session" and
-      // sending the model probing upward for a valid number. Kernel-minted dead
-      // refs (#2362) keep their byRef entry and resolve through the branches
-      // below, so only host-pruned refs reach this path.
+      // native-compaction archive prune) — anchor inward to the nearest visible
+      // neighbor instead of mislabeling the gap "typo or wrong session".
       if (state.deadRefs?.includes(paddedRef)) {
         const neighbor = snapToNeighborVisible(
           state,
           indexByMessageId,
           boundary.numericId,
           endpoint,
+          boundRef,
         );
         if (neighbor !== null) {
           return {
@@ -248,20 +256,15 @@ function resolveAnchorIndex(
       // hole (pruned or skipped) and must not be read as cross-session.
       const highest = highestUsedIndex(state.messageRefs);
       if (boundary.numericId > highest) {
-        // #4521: an endId above the highest allocated ref is the model aiming
-        // at "the newest tail" without knowing where it ends — the single most
-        // common compress failure on long sessions (it cannot see refs minted
-        // after the last banner). START anchors keep the hard refusal (a
-        // cross-generation start ref is a real targeting error), but the END
-        // anchor clamps down to the highest visible message: the range still
-        // folds everything the model meant ("up to now"), and the snapped note
-        // teaches the correct ceiling for next time.
+        // #4521: an endId above the highest allocated ref clamps inward to the
+        // highest visible message at or above startBound.
         if (endpoint === "end") {
           const neighbor = snapToNeighborVisible(
             state,
             indexByMessageId,
             boundary.numericId,
             endpoint,
+            boundRef,
           );
           if (neighbor !== null) {
             return {
@@ -300,6 +303,7 @@ function resolveAnchorIndex(
         indexByMessageId,
         boundary.numericId,
         endpoint,
+        boundRef,
       );
       if (neighbor !== null) {
         const dir =
@@ -316,6 +320,36 @@ function resolveAnchorIndex(
         endpoint,
         `${label}="${boundary.raw}" is a hidden orphan compress call with no adjacent visible message to anchor to — run acp_status for current refs.`,
       );
+    }
+    if (state.deadRefs?.includes(paddedRef)) {
+      const neighbor = snapToNeighborVisible(
+        state,
+        indexByMessageId,
+        boundary.numericId,
+        endpoint,
+        boundRef,
+      );
+      if (neighbor !== null) {
+        return {
+          index: neighbor.index,
+          snapped: `${label}="${boundary.raw}" no longer backs any visible message (its content was pruned or removed by the client) — anchored to the nearest visible message instead, so the range folds slightly less than requested.`,
+        };
+      }
+    }
+    if (boundRef !== undefined && isCoveredByActiveBlock(state, rawId)) {
+      const neighbor = snapToNeighborVisible(
+        state,
+        indexByMessageId,
+        boundary.numericId,
+        endpoint,
+        boundRef,
+      );
+      if (neighbor !== null) {
+        return {
+          index: neighbor.index,
+          snapped: `${label}="${boundary.raw}" is already covered by an active block — snapped inward to ${neighbor.ref} so only the remaining visible span folds.`,
+        };
+      }
     }
     throw new BoundaryNotFoundError(
       "consumed",
@@ -421,17 +455,28 @@ function inheritedContentIds(
   return ids;
 }
 
+function isCoveredByActiveBlock(
+  state: CompressionState,
+  rawId: string,
+): boolean {
+  for (const block of state.blocks) {
+    if (block.active && block.effectiveMessageIds.includes(rawId)) return true;
+  }
+  return false;
+}
+
 // Ref numbers are assigned in session order and never recycled, so the visible
 // list is an order-preserving subsequence: nearest-by-ref-number ==
 // nearest-by-position. Synthetic summary/retrieved messages carry no ref and
-// protected ones hold BLOCKED_REF, so both are skipped here. Returns the
-// anchor's stored ref text as well: the phantom-frontier clamp needs it to
-// record the effective endpoint instead of the phantom request.
+// protected ones hold BLOCKED_REF, so both are skipped here. When `boundRef`
+// is provided, snapping stays strictly inward within the requested span so
+// dual-endpoint snaps can never cross over and fold unrelated messages.
 function snapToNeighborVisible(
   state: CompressionState,
   indexByMessageId: Map<string, number>,
   refNumber: number,
   endpoint: "start" | "end",
+  boundRef?: number,
 ): { index: number; ref: string } | null {
   let best: { index: number; ref: string } | null = null;
   let bestRef: number | null = null;
@@ -440,7 +485,10 @@ function snapToNeighborVisible(
     if (!refText || refText === BLOCKED_REF) continue;
     const ref = refToIndex(refText);
     if (ref === null) continue;
-    const inFrontier = endpoint === "start" ? ref > refNumber : ref < refNumber;
+    const inFrontier =
+      endpoint === "start"
+        ? ref > refNumber && (boundRef === undefined || ref <= boundRef)
+        : ref < refNumber && (boundRef === undefined || ref >= boundRef);
     if (!inFrontier) continue;
     const better =
       bestRef === null || (endpoint === "start" ? ref < bestRef : ref > bestRef);

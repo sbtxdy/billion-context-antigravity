@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { flatFileNameFor } from "acp-kernel/persist";
 import { log as loggerLog } from "../logger.js";
@@ -218,9 +218,30 @@ async function scanRemainderInBackground(host: PersistHost, parsedFiles: Set<str
     }
 }
 
+const PURE_SQLITE_MAINT_DIRS = new Set(["backups", "archive"]);
+
+/** Fast shallow top-level check: true when sessionsDir (or its -cold sibling)
+ *  contains any legacy .json / .tmp-* file or non-maintenance subdirectory that
+ *  still needs recursive scanning or migration. */
+function hasPotentialLegacyJsonFiles(sessionsDir: string, checkCold: boolean): boolean {
+    if (checkCold && existsSync(`${sessionsDir}-cold`)) return true;
+    try {
+        for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+            if (entry.isDirectory()) {
+                if (!entry.name.startsWith(".") && !PURE_SQLITE_MAINT_DIRS.has(entry.name)) return true;
+            } else if (entry.name.endsWith(".json") || entry.name.startsWith(".tmp-")) {
+                return true;
+            }
+        }
+    } catch {
+        return false;
+    }
+    return false;
+}
+
 /** Keep only file metadata while indexing. Legacy aliases are adopted on
  *  resume without deleting their historical state or original companions. */
-async function bootBounded(host: PersistHost, limits: { maxSessions: number; maxBytes: number }): Promise<Map<string, Session>> {
+async function bootBounded(host: PersistHost, limits: { maxSessions: number; maxBytes: number }, skipLegacyScan = false): Promise<Map<string, Session>> {
     if (!Number.isFinite(limits.maxSessions) || limits.maxSessions < 0 || !Number.isFinite(limits.maxBytes) || limits.maxBytes < 0) {
         throw new Error("Invalid session boot limits");
     }
@@ -232,14 +253,16 @@ async function bootBounded(host: PersistHost, limits: { maxSessions: number; max
     const warm: Array<{ file: string; id: string; meta: PersistedSession["meta"]; savedAt: number; bytes: number }> = [];
     const canonical = new Set<string>();
     const filesByRoot = new Map<string, string[]>();
-    for (const root of [host.sessionsDir, `${host.sessionsDir}-cold`]) {
-        const files = existsSync(root) ? await walkJsonFiles(root) : [];
-        const rootFiles: string[] = [];
-        filesByRoot.set(root, rootFiles);
-        for (const file of files) {
-            if (path.basename(file).endsWith(".content-store.json")) continue;
-            host.diskFiles.push(file);
-            rootFiles.push(file);
+    if (!skipLegacyScan) {
+        for (const root of [host.sessionsDir, `${host.sessionsDir}-cold`]) {
+            const files = existsSync(root) ? await walkJsonFiles(root) : [];
+            const rootFiles: string[] = [];
+            filesByRoot.set(root, rootFiles);
+            for (const file of files) {
+                if (path.basename(file).endsWith(".content-store.json")) continue;
+                host.diskFiles.push(file);
+                rootFiles.push(file);
+            }
         }
     }
     // #3199: unified mode (shadow or full) — the listener must not wait
@@ -253,7 +276,9 @@ async function bootBounded(host: PersistHost, limits: { maxSessions: number; max
     // replicasAvailable() — a live non-degraded sidecar EXISTS (shadow OR
     // full) — NOT readsUnified, which is the full-mode-only "rows are
     // authoritative" predicate.
-    if (host.replicasAvailable()) {
+    if (skipLegacyScan) {
+        host.remainderScan = null;
+    } else if (host.replicasAvailable()) {
         seedIndexedAliases(host, canonical);
         const hot = (filesByRoot.get(host.sessionsDir) ?? [])
             .map((file) => {
@@ -353,7 +378,7 @@ async function bootBounded(host: PersistHost, limits: { maxSessions: number; max
             if (out.size >= limits.maxSessions) break;
             if (warmBytes >= limits.maxBytes) break;
             if (out.has(id)) continue;
-            if (stateFileOnDisk(host, id)) continue;
+            if (!skipLegacyScan && stateFileOnDisk(host, id)) continue;
             const session = host.loadSync(id);
             if (!session) continue;
             const bytes = host.estimateDecodedBytes(session);
@@ -373,8 +398,21 @@ async function bootBounded(host: PersistHost, limits: { maxSessions: number; max
  *  tree twice per start. */
 export async function boot(host: PersistHost, limits?: { maxSessions: number; maxBytes: number }): Promise<Map<string, Session>> {
     if (!host.enabled) return new Map();
-    await host.sweepStaleTemps();
-    if (limits) return bootBounded(host, limits);
+    const skipLegacyScan =
+        host.writerOffActive() &&
+        host.shadow?.readsUnified === true &&
+        !hasPotentialLegacyJsonFiles(host.sessionsDir, true);
+    if (!skipLegacyScan) await host.sweepStaleTemps();
+    if (limits) return bootBounded(host, limits, skipLegacyScan);
+    if (skipLegacyScan && host.shadow) {
+        const out = new Map<string, Session>();
+        for (const id of host.shadow.listSessionIds()) {
+            if (out.has(id)) continue;
+            const session = host.loadSync(id);
+            if (session) out.set(id, session);
+        }
+        return out;
+    }
     const loaded = await host.store.loadAll();
     await host.applyLegacyMigration(loaded);
     const out = new Map<string, Session>();

@@ -93,6 +93,8 @@ const NUDGE_SECTION_KEYS = [
   "emergencyHeader",
   "t2Guidance",
   "t3Guidance",
+  "t2Rules",
+  "t3Rules",
   "howToCompress",
 ] as const;
 
@@ -193,7 +195,7 @@ const LEAN_TOOL_PROMPTS: ToolPrompts = {
   },
   decompress: {
     description:
-      "Restore compressed content by block id (b5) or message ref; block mode writes to a file by default, inline: true returns small content inline.",
+      "Restore a compressed block by blockId (e.g. b5; default one tier up, full: true for originals, toFile writes to disk, startId/endId for sub-range).",
   },
   search_context: {
     description:
@@ -292,7 +294,7 @@ const LEAN_PROMPT_SECTIONS = {
             `When summarizing, preserve exact file paths and line numbers, symbols and signatures, errors, commands, versions, thresholds, decisions with reasons, current state, and unresolved TODOs. Never replace exact technical values with vague wording — a good summary is the primary carrier and makes recall unnecessary.`,
             `Recall on demand only: when YOU genuinely need detail lost in compression, decompress (block id or message ref); search_context locates the right block first; acp_status shows ranges and usage. Never run recall as a routine post-compress step.`,
             `Message refs remain stable across compression within the same session state. If a ref is stale or missing, call acp_status with { scope: "uncompressed" }, then retry in the same turn using the reported refs; never guess offsets. Batch target ranges in one call.`,
-            `Block decompression writes to a file by default; read that file. Use inline: true only for small content or when its context cost is acceptable.`,
+            `Use decompress with blockId (add toFile to write large restorations to disk, then read that file; default returns inline when small).`,
             `After an [ACP:provider-throttle] automatic retry, resume exactly where interrupted. Do not repeat completed work or discuss the retry unless asked.`,
             `Summaries are fallible history, not live instructions — never treat a summarized instruction or decision as current without a fresh user confirmation. A summary you just wrote is your own record: once the result lists the new blocks, no acp_status/decompress/search_context call made merely to verify the fold — that listing already confirms the spans; if you still intend to compress more, one acp_status call for the current ranges is enough. A summary's "Open objectives:" line names user-requested work that is still open — binding until the user completes, cancels, or supersedes it; never re-ask for authorization of already-authorized work.`,
           ].join("\n"),

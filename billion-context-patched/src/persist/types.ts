@@ -266,6 +266,7 @@ export interface PersistHost {
         id: string;
         fields: { metadata?: Record<string, unknown>; blockContents?: Record<string, BlockContent> } | null;
     } | undefined;
+    backupInProgress: boolean;
     compactInProgress: boolean;
     compactAbortRequested: boolean;
     compactPromise: Promise<unknown> | null;

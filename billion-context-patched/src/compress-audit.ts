@@ -156,16 +156,20 @@ interface Ymd {
 
 function parseReferenceDate(ref: Date | string | number): Ymd | null {
     if (typeof ref === "string") {
-        const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ref.trim());
-        if (m) {
-            const year = Number(m[1]);
-            const month = Number(m[2]);
-            const day = Number(m[3]);
-            if (year >= 1970 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-                return { year, month, day };
+        const trimmed = ref.trim();
+        const hasExplicitTz = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+        if (!hasExplicitTz) {
+            const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+            if (m) {
+                const year = Number(m[1]);
+                const month = Number(m[2]);
+                const day = Number(m[3]);
+                if (year >= 1970 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+                    return { year, month, day };
+                }
             }
         }
-        const parsed = new Date(ref);
+        const parsed = new Date(trimmed);
         if (!Number.isFinite(parsed.getTime())) return null;
         return { year: parsed.getFullYear(), month: parsed.getMonth() + 1, day: parsed.getDate() };
     }
@@ -263,15 +267,15 @@ interface TextSegment {
     isCode: boolean;
 }
 
-const BARE_URL_RE =
-    /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]，。；：！？（）【】《》、\u201c\u201d\u2018\u2019「」『』]+/gi;
+const PROTECTED_PROSE_SPAN_RE =
+    /\b(?:https?|ftp|file):\/\/[^\s"'<>|)`\]，。；：！？（）【】《》、\u201c\u201d\u2018\u2019「」『』]+|\u201c[^\u201d\r\n]*\u201d|\u2018[^\u2019\r\n]*\u2019|「[^」\r\n]*」|『[^』\r\n]*』|"(?:\\.|[^"\\\r\n])*"/gi;
 
 function pushProseWithUrls(prose: string, out: TextSegment[]): void {
     if (prose.length === 0) return;
-    BARE_URL_RE.lastIndex = 0;
+    PROTECTED_PROSE_SPAN_RE.lastIndex = 0;
     let cursor = 0;
     let match: RegExpExecArray | null;
-    while ((match = BARE_URL_RE.exec(prose)) !== null) {
+    while ((match = PROTECTED_PROSE_SPAN_RE.exec(prose)) !== null) {
         if (match.index > cursor) {
             out.push({ text: prose.slice(cursor, match.index), isCode: false });
         }
@@ -458,7 +462,17 @@ const ZH_DATE_COMPOUND_GUARDS: Readonly<Record<string, { before?: RegExp; after?
     后天: { before: /[最之以然随背身幕落延滞推往事今先]/, after: /[数性地空台堂门端]/ },
     明天: { before: /[说表声证澄查注标指写列载光透文鲜精聪高开英黎清]/, after: /[数]/ },
     今天: { before: /[古至迄]/, after: /[数]/ },
+    明日: { before: /[光透文鲜精聪高开英黎清复]/ },
+    今日: { before: /[古至迄]/ },
+    昨日: { before: /[往忆]/ },
 };
+
+const ZH_PROPER_NOUN_DATE_RE =
+    /^(?:明日(?:方舟|之后|边缘|世界|之星|黄花|帝国|香|歌|报|复明日)|今日(?:头条|说法|看点|话题|要闻|热点|快讯|精选|份|之星|报|事)|昨日(?:重现|青空|黄花|世界|星辰|之日|报))/;
+const TTL_POLICY_BEFORE_RE =
+    /(?:闲置|空闲|静默|超过|满|保留|留存|缓存|过期|超时|有效期|自动|定期|每隔?|未活跃|无活动|ttl|maxage|retention|idle|inactive|older\s+than|expir\w*|evict\w*|clean\w*|purge\w*|delete\w*|every|within)\s*[:：=]?\s*$/i;
+const TTL_POLICY_AFTER_RE =
+    /^\s*(?:自动|会被?|将)?(?:清理|删除|淘汰|清除|过期|失效|回收|归档|释放|销毁|移除|截断|驱逐|later\b|ttl\b|retention\b|expir\w*|evict\w*|clean\w*|purge\w*|delet\w*|remov\w*|archiv\w*|gc\b)/i;
 
 const ZH_DAYS_AGO_AFTER_GUARD = /[后内夕]/;
 const ZH_DAYS_LATER_AFTER_GUARD = /[续期半]/;
@@ -677,6 +691,31 @@ export function groundRelativeDates(
             ) => {
                 const beforeChar = offset > 0 ? full.slice(offset - 1, offset) : "";
                 const afterChar = full.slice(offset + match.length, offset + match.length + 1);
+                if (
+                    /^[a-z]/i.test(match) &&
+                    (beforeChar === "-" || afterChar === "-" || beforeChar === "_" || afterChar === "_")
+                ) {
+                    return match;
+                }
+                if (
+                    (match === "明日" || match === "今日" || match === "昨日") &&
+                    (ZH_PROPER_NOUN_DATE_RE.test(full.slice(offset, offset + match.length + 4)) ||
+                        (beforeChar === "《" && full.slice(offset, offset + 10).includes("》")))
+                ) {
+                    return match;
+                }
+                if (
+                    zhDaysAgo !== undefined ||
+                    zhDaysLater !== undefined ||
+                    enDaysAgo !== undefined ||
+                    enDaysLater !== undefined
+                ) {
+                    const prevCtx = full.slice(Math.max(0, offset - 20), offset);
+                    const nextCtx = full.slice(offset + match.length, offset + match.length + 20);
+                    if (TTL_POLICY_BEFORE_RE.test(prevCtx) || TTL_POLICY_AFTER_RE.test(nextCtx)) {
+                        return match;
+                    }
+                }
                 if (
                     isFalsePositiveZhDateMatch(
                         match,

@@ -274,13 +274,22 @@ function finalizeCompactStorage(
             const row = host.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
             freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
         } catch { /* ignore */ }
+        let autoVacuumMode = 0;
+        if (requestedVacuum === "incremental") {
+            try {
+                const avRow = host.db.prepare("PRAGMA auto_vacuum").get() as Record<string, unknown> | undefined;
+                autoVacuumMode = Number(avRow ? Object.values(avRow)[0] : 0) || 0;
+            } catch {
+                autoVacuumMode = 0;
+            }
+        }
         if (
             contentCompressed > 0 ||
             blocksCompressed > 0 ||
             zeroRefDeleted > 0 ||
             egDebugDeleted > 0 ||
             egressUsageDeleted > 0 ||
-            (requestedVacuum === "full" ? freelistCount > 0 : freelistCount >= 256)
+            (requestedVacuum === "full" ? freelistCount > 0 : autoVacuumMode !== 0 && freelistCount >= 256)
         ) {
             host.vacuum(requestedVacuum);
             vacuumed = requestedVacuum;

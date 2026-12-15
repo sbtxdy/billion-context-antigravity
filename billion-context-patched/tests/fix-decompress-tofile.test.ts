@@ -14,6 +14,7 @@ import { getSession } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
+import { decompressExportDir } from "../src/decompress-export.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 process.env.BILI_PERSIST = "0";
@@ -86,19 +87,20 @@ test("#1691 whole-block toFile: a large restore targets the caller path, not os.
 });
 
 test("#1691 default unchanged: no toFile leaves a small restore inline (no file)", () => {
-    const prevTmp = process.env.TMPDIR;
+    const prevXdg = process.env.XDG_STATE_HOME;
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tofile-none-"));
-    process.env.TMPDIR = scratch;
+    process.env.XDG_STATE_HOME = scratch;
     try {
         const { ctx, blockId } = foldBlock("n", 4);
         const out = resolveDecompress({ blockId }, ctx).text;
         assert.doesNotMatch(out, /written to:/, "small body inlines, no file");
         assert.match(out, /Historical detail 0\./, "inline body present");
-        const files = fs.readdirSync(scratch).filter((f) => f.startsWith("acp-decompress-"));
-        assert.equal(files.length, 0, "no temp file created for an inline restore");
+        const exportDir = decompressExportDir();
+        const files = fs.existsSync(exportDir) ? fs.readdirSync(exportDir).filter((f) => f.startsWith("acp-decompress-")) : [];
+        assert.equal(files.length, 0, "no export file created for an inline restore");
     } finally {
-        if (prevTmp === undefined) delete process.env.TMPDIR;
-        else process.env.TMPDIR = prevTmp;
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
         rmrf(scratch);
     }
 });
@@ -177,11 +179,10 @@ test("#1691 range toFile: writes the span to the caller path and queues only a l
     }
 });
 
-test("automatic whole-block spills keep different views written in one millisecond", (t) => {
+test("automatic whole-block spills keep different views written in one millisecond under stateDir/retrieve/decompress", (t) => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tofile-unique-"));
-    const tempKey = process.platform === "win32" ? "TEMP" : "TMPDIR";
-    const previousTmp = process.env[tempKey];
-    process.env[tempKey] = scratch;
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = scratch;
     try {
         const { ctx, session, blockId } = foldBlock("unique-views", 8);
         const one = "one-level view\n".repeat(1_000);
@@ -193,21 +194,22 @@ test("automatic whole-block spills keep different views written in one milliseco
         const second = resolveDecompress({ blockId, full: true }, ctx).text.match(/written to: (.+)$/m)?.[1];
         assert.ok(first);
         assert.ok(second);
-        assert.notEqual(first, second, "each export owns its file even when the clock has not advanced");
+        assert.equal(path.dirname(first), decompressExportDir());
+        assert.equal(path.dirname(second), decompressExportDir());
+        assert.notEqual(first, second, "distinct content hashes produce distinct export paths in the same millisecond");
         assert.equal(fs.readFileSync(first, "utf8"), one);
         assert.equal(fs.readFileSync(second, "utf8"), full);
     } finally {
-        if (previousTmp === undefined) delete process.env[tempKey];
-        else process.env[tempKey] = previousTmp;
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
         rmrf(scratch);
     }
 });
 
-test("automatic range spills do not register the same path twice in one millisecond", (t) => {
+test("automatic range spills deduplicate identical content via SHA-256 without duplicate files", (t) => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tofile-range-unique-"));
-    const tempKey = process.platform === "win32" ? "TEMP" : "TMPDIR";
-    const previousTmp = process.env[tempKey];
-    process.env[tempKey] = scratch;
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = scratch;
     try {
         const f = foldCcr();
         const ctx = { core: f.core, config: f.config, messages: f.msgs, session: f.session, log: () => {} };
@@ -216,12 +218,78 @@ test("automatic range spills do not register the same path twice in one millisec
         for (let i = 0; i < 2; i++) {
             assert.equal(resolveDecompress({ blockId: f.blockId, startId: "m00001", endId: "m00007" }, ctx).outcome, "success");
         }
-        const files = fs.readdirSync(scratch).filter((name) => name.startsWith("acp-decompress-"));
-        assert.equal(files.length, 2, "each retention entry refers to a distinct file");
-        for (const file of files) assert.match(fs.readFileSync(path.join(scratch, file), "utf8"), /Historical detail 0\./);
+        const exportDir = decompressExportDir();
+        const files = fs.readdirSync(exportDir).filter((name) => name.startsWith("acp-decompress-"));
+        assert.equal(files.length, 1, "identical range content deduplicates to one SHA-256-addressed export file");
+        assert.match(fs.readFileSync(path.join(exportDir, files[0]!), "utf8"), /Historical detail 0\./);
     } finally {
-        if (previousTmp === undefined) delete process.env[tempKey];
-        else process.env[tempKey] = previousTmp;
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
+        rmrf(scratch);
+    }
+});
+
+test("toFile safety guards: refuse .git/ paths and refuse overwriting existing non-empty source files", () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tofile-guard-"));
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = scratch;
+    try {
+        const { ctx, blockId } = foldBlock("guard", 4);
+
+        const gitTarget = path.join(scratch, "repo", ".git", "hooks", "pre-commit");
+        const gitRes = resolveDecompress({ blockId, toFile: gitTarget }, ctx);
+        assert.equal(gitRes.outcome, "failure", ".git target must be refused");
+        assert.match(gitRes.text, /\.git/);
+        assert.equal(fs.existsSync(gitTarget), false, "refused .git target must never be created");
+
+        const existingSrc = path.join(scratch, "src", "app.ts");
+        fs.mkdirSync(path.dirname(existingSrc), { recursive: true });
+        fs.writeFileSync(existingSrc, "export const original = 42;\n", "utf8");
+        const srcRes = resolveDecompress({ blockId, toFile: existingSrc }, ctx);
+        assert.equal(srcRes.outcome, "failure", "existing non-empty source file must not be overwritten");
+        assert.match(srcRes.text, /refusing to overwrite existing non-empty file/);
+        assert.equal(fs.readFileSync(existingSrc, "utf8"), "export const original = 42;\n", "source file stays untouched");
+
+        const emptyTarget = path.join(scratch, "empty.txt");
+        fs.writeFileSync(emptyTarget, "", "utf8");
+        assert.equal(resolveDecompress({ blockId, toFile: emptyTarget }, ctx).outcome, "success", "empty existing file may be populated");
+
+        const managedTarget = path.join(decompressExportDir(), "custom-restore.txt");
+        fs.mkdirSync(path.dirname(managedTarget), { recursive: true });
+        fs.writeFileSync(managedTarget, "previous export", "utf8");
+        assert.equal(resolveDecompress({ blockId, toFile: managedTarget }, ctx).outcome, "success", "existing file inside <stateDir>/retrieve/decompress/ may be overwritten");
+    } finally {
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
+        rmrf(scratch);
+    }
+});
+
+test("decompress inline threshold aligns with session retrieveInlineTokens and enforces >=10,000-char floor", () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bili-tofile-limit-"));
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = scratch;
+    try {
+        const { ctx, session, blockId } = foldBlock("limit", 4);
+        const body12k = "a".repeat(12_000);
+        session.blockContents.set(blockId, { one: { text: body12k, count: 1 }, full: { text: body12k, count: 1 } });
+
+        // Higher retrieveInlineTokens (4000 * 4 = 16,000 chars) keeps 12K inline.
+        storeEffectiveCcr(session, { enabled: true, retrieveInlineTokens: 4000 });
+        const inlineOut = resolveDecompress({ blockId }, ctx).text;
+        assert.doesNotMatch(inlineOut, /written to:/, "12K body stays inline when retrieveInlineTokens allows 16K chars");
+
+        // Lower retrieveInlineTokens (500 * 4 = 2000) clamps to 10,000 floor: 8K stays inline, 12K spills.
+        storeEffectiveCcr(session, { enabled: true, retrieveInlineTokens: 500 });
+        const body8k = "b".repeat(8_000);
+        session.blockContents.set(blockId, { one: { text: body8k, count: 1 }, full: { text: body8k, count: 1 } });
+        assert.doesNotMatch(resolveDecompress({ blockId }, ctx).text, /written to:/, "8K small block stays inline under 10K floor");
+
+        session.blockContents.set(blockId, { one: { text: body12k, count: 1 }, full: { text: body12k, count: 1 } });
+        assert.match(resolveDecompress({ blockId }, ctx).text, /written to:/, "12K body spills when clamped threshold is 10K");
+    } finally {
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
         rmrf(scratch);
     }
 });

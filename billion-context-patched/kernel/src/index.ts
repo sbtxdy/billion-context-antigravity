@@ -55,7 +55,15 @@ export {
   countMessageTokens,
 } from "./tokenize.js";
 export type { TokenCountFn } from "./tokenize.js";
-export { renderNudgeText, formatRanges, ONE_CALL_HINT } from "./nudge-text.js";
+export { effectiveTextLength } from "./cjk-length.js";
+export {
+  renderNudgeText,
+  formatRanges,
+  formatTierTargetBlocks,
+  ONE_CALL_HINT,
+  TIER2_COMPACT_RULES,
+  TIER3_COMPACT_RULES,
+} from "./nudge-text.js";
 export type {
   NudgeVoice,
   RenderedNudge,

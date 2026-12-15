@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { closeSync, existsSync, fchmodSync, fsyncSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, fsyncSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { renameWithRetrySync, unlinkWithRetrySync } from "../fs-retry.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase } from "./driver.js";
 import type { GcCandidateRow, UnifiedGcCandidate } from "./store-types.js";
@@ -27,10 +28,10 @@ export function rewriteArchiveLog(file: string, text: string): void {
         fsyncSync(fd);
         closeSync(fd);
         fd = undefined;
-        renameSync(tmp, target);
+        renameWithRetrySync(tmp, target);
     } finally {
         if (fd !== undefined) closeSync(fd);
-        try { unlinkSync(tmp); } catch { /* rename already consumed the temporary file */ }
+        try { unlinkWithRetrySync(tmp); } catch { /* rename already consumed the temporary file */ }
     }
 }
 
@@ -244,7 +245,7 @@ export function findLiveForeignWriterPid(dbPath: string, excludePid: number = pr
             if (res.pid !== excludePid) return res.pid;
         } else {
             try {
-                unlinkSync(peerPath);
+                unlinkWithRetrySync(peerPath);
             } catch {
                 /* best-effort cleanup of stale peer lock */
             }

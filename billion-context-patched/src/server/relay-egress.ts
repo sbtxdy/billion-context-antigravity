@@ -18,7 +18,7 @@ import { markDirty, restoreNudgeStamps, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS
 import { emitStreamError } from "../stream-error.js";
 import { stripV1ContinuationTokens, wrapV1Internal } from "../v1internal.js";
 import { rollbackBreakerRescued } from "../stream.js";
-import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
+import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { proxyDispatcher } from "../upstream-proxy.js";
 import { applyEstimateCalibration, currentCalibrationFactor, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin } from "../util.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
@@ -129,7 +129,18 @@ export function createNudgeBookingTracker(): NudgeBookingTracker {
 export interface V1EgressHelpers {
     v1Wrap: (body: string | Buffer, parsed?: Record<string, unknown> | null) => string | Buffer;
     finalizeEgress: (variant: string | Buffer) => string | Buffer;
-    wireTransform?: (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[], replayOriginal?: boolean) => Record<string, unknown>;
+    wireTransform?: (
+        b: Record<string, unknown>,
+        loopCoreMessages?: CoreMessage[],
+        replayOriginal?: boolean,
+        serializedOut?: { wireBodyStr?: string; innerBodyStr?: string },
+    ) => Record<string, unknown>;
+}
+
+function spliceV1EnvelopeJson(innerJson: string, meta: Record<string, unknown>): string {
+    const cleanMeta = "request" in meta ? (({ request: _r, ...rest }) => rest)(meta) : meta;
+    const metaJson = scrubLoneSurrogateEscapesOnJson(JSON.stringify(cleanMeta));
+    return metaJson === "{}" ? `{"request":${innerJson}}` : `${metaJson.slice(0, -1)},"request":${innerJson}}`;
 }
 
 interface CreateV1EgressHelpersInput {
@@ -222,23 +233,51 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
     const v1Wrap = (body: string | Buffer, parsed?: Record<string, unknown> | null): string | Buffer => {
         if (!v1Active || v1Meta === undefined || typeof body !== "string" || parsed === null) return body;
         try {
-            const inner = parsed ?? JSON.parse(body) as Record<string, unknown>;
+            const inner = parsed ?? (JSON.parse(body) as Record<string, unknown>);
+            if (!inner || typeof inner !== "object" || Array.isArray(inner)) return body;
             noteV1EgressInner(body);
-            return JSON.stringify(wrapV1Internal(inner, v1Meta));
+            const trimmed = body.trim();
+            const scrubbed = scrubLoneSurrogateEscapesOnJson(trimmed);
+            const innerJson = scrubbed !== trimmed || scrubbed.includes("\\ufffd")
+                ? scrubLoneSurrogateEscapesOnJson(JSON.stringify(inner))
+                : scrubbed;
+            return spliceV1EnvelopeJson(innerJson, v1Meta);
         } catch {
             return body;
         }
     };
     const finalizeEgress = (variant: string | Buffer): string | Buffer => v1Wrap(variant);
     const wireTransform = v1Active && v1Meta !== undefined
-        ? (b: Record<string, unknown>, loopCoreMessages?: CoreMessage[], replayOriginal = false): Record<string, unknown> => {
+        ? (
+            b: Record<string, unknown>,
+            loopCoreMessages?: CoreMessage[],
+            replayOriginal = false,
+            serializedOut?: { wireBodyStr?: string; innerBodyStr?: string },
+        ): Record<string, unknown> => {
             if (getPrepared()?.continuationReplay) {
-                if (replayOriginal) return wrapV1Internal(b, v1Meta);
+                if (replayOriginal) {
+                    if (serializedOut) {
+                        const innerJson = scrubLoneSurrogateEscapesOnJson(JSON.stringify(b));
+                        serializedOut.innerBodyStr = innerJson;
+                        serializedOut.wireBodyStr = spliceV1EnvelopeJson(innerJson, v1Meta);
+                    }
+                    return wrapV1Internal(b, v1Meta);
+                }
                 const stripped = stripV1ContinuationTokens(b, v1Meta);
-                noteV1EgressInner(JSON.stringify(stripped.inner), loopCoreMessages);
+                const innerJson = scrubLoneSurrogateEscapesOnJson(JSON.stringify(stripped.inner));
+                noteV1EgressInner(innerJson, loopCoreMessages);
+                if (serializedOut) {
+                    serializedOut.innerBodyStr = innerJson;
+                    serializedOut.wireBodyStr = spliceV1EnvelopeJson(innerJson, stripped.meta);
+                }
                 return wrapV1Internal(stripped.inner, stripped.meta);
             }
-            noteV1EgressInner(JSON.stringify(b), loopCoreMessages);
+            const innerJson = scrubLoneSurrogateEscapesOnJson(JSON.stringify(b));
+            noteV1EgressInner(innerJson, loopCoreMessages);
+            if (serializedOut) {
+                serializedOut.innerBodyStr = innerJson;
+                serializedOut.wireBodyStr = spliceV1EnvelopeJson(innerJson, v1Meta);
+            }
             return wrapV1Internal(b, v1Meta);
         }
         : undefined;

@@ -1599,26 +1599,6 @@ export function splitSessionWarnings(sessions: Session[], now: number = Date.now
     return out;
 }
 
-// #1086: does THIS instance hold processed compression state for the given
-// conversation? Memory first, then the persisted record (covers the
-// auto-update restart: memory is gone, disk state survives). A bili instance
-// only ever creates a session record when it PROCESSED the request, so
-// "record exists" ⇒ "the ACP artifacts this client re-sends are ours" — the
-// exemption the chain-detection content fallback needs before passing a
-// request through verbatim. Read-only: never mutates the session map.
-function hasProcessedState(id: string, meta?: { protocol?: string }): boolean {
-    const mem = sessions.get(id);
-    if (mem) return processedEvidence(mem);
-    const store = getStore();
-    if (!store.enabled) return false;
-    const reloaded = store.loadSync(id, meta);
-    return reloaded !== null && processedEvidence(reloaded);
-}
-
-function processedEvidence(s: Session): boolean {
-    return s.stats.requests > 0 || s.state.nextBlockId > 1 || s.blockContents.size > 0;
-}
-
 /** #1082 GC: remove a session from the in-memory map so its debounced writer
  *  cannot resurrect the file GC just deleted. Caller must have verified the
  *  session is idle (no in-flight requests, no pending save, lastSeen not newer
@@ -2316,10 +2296,7 @@ export function recordV1CheckpointWitness(
     sessionId: string,
     opts?: { model?: string; now?: number; meta?: { protocol?: Session["meta"]["protocol"]; upstreamOrigin?: string } },
 ): boolean {
-    let session = peekSession(sessionId);
-    if (!session && hasProcessedState(sessionId, opts?.meta)) {
-        session = getSession(sessionId, opts?.meta);
-    }
+    const session = peekSession(sessionId);
     if (!session) return false;
     let knownRefsAtCheckpoint = 0;
     for (const rawId of Object.keys(session.state.messageRefs.byRaw)) {

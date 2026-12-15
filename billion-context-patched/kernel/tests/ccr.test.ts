@@ -244,7 +244,7 @@ test("classifyKind maps common tools and defaults to 'tool result'", () => {
   assert.equal(classifyKind("bash"), "shell output");
   assert.equal(classifyKind("Bash"), "shell output");
   assert.equal(classifyKind("read"), "file read");
-  assert.equal(classifyKind("grep"), "search output");
+  assert.equal(classifyKind("grep"), "search results");
   assert.equal(classifyKind("webfetch"), "web fetch");
   assert.equal(classifyKind("some_unknown_tool"), "tool result");
   assert.equal(classifyKind(undefined), "tool result");

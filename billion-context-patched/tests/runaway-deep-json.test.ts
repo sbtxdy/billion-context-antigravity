@@ -26,35 +26,35 @@ test("deep non-runaway JSON is forwarded without exhausting the call stack", asy
 });
 
 test("deep model text still triggers the text-run guard", async () => {
-    const result = await inspect(nested(JSON.stringify({ content: "=".repeat(200) })));
+    const result = await inspect(nested(JSON.stringify({ content: "a".repeat(200) })));
     assert.equal(result.verdicts.length, 1);
     assert.equal(result.verdicts[0].reason, "text-run");
     assert.equal(result.output, "");
 });
 
 test("deep tool-argument objects are skipped without traversing their text leaves", async () => {
-    const result = await inspect(`{"tool_calls":[${nested(JSON.stringify({ content: "=".repeat(200) }))}]}`);
+    const result = await inspect(`{"tool_calls":[${nested(JSON.stringify({ content: "a".repeat(200) }))}]}`);
     assert.deepEqual(result.verdicts, []);
     assert.equal(result.output, result.input);
 });
 
 test("iterative traversal visits every text leaf in mixed arrays and objects", async () => {
     const result = await inspect(JSON.stringify({
-        choices: [{ delta: { content: ["=".repeat(100), { text: "reset" }, "=".repeat(100)] } }],
-        text: "=".repeat(100),
+        choices: [{ delta: { content: ["a".repeat(100), { text: "reset" }, "a".repeat(100)] } }],
+        text: "a".repeat(100),
     }));
     assert.equal(result.verdicts.length, 1);
     assert.equal(result.verdicts[0].reason, "text-run");
 });
 
 test("leaf feed follows wire order: separated runs stay below the threshold", async () => {
-    const result = await inspect(JSON.stringify({ content: "=".repeat(150), delta: `x${"=".repeat(150)}` }));
+    const result = await inspect(JSON.stringify({ content: "a".repeat(150), delta: `x${"a".repeat(150)}` }));
     assert.deepEqual(result.verdicts, []);
     assert.equal(result.output, result.input);
 });
 
 test("leaf feed follows wire order: contiguous runs reach the threshold", async () => {
-    const result = await inspect(JSON.stringify({ content: "=".repeat(150), delta: `${"=".repeat(150)}x` }));
+    const result = await inspect(JSON.stringify({ content: "a".repeat(150), delta: `${"a".repeat(150)}x` }));
     assert.equal(result.verdicts.length, 1);
     assert.equal(result.verdicts[0].reason, "text-run");
 });

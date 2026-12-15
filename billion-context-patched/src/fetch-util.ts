@@ -110,6 +110,11 @@ export function autoSelectFamilyAttemptTimeoutMs(): number {
 const directDispatchers = new Map<string, Agent>();
 let directCaIdentity: string | undefined;
 
+// Keep direct keep-alive sockets below Clash/Mihomo TUN's ~60s idle NAT recycle
+// window so resumed turns do not hit half-open ECONNRESET sockets on Windows.
+const DIRECT_KEEPALIVE_TIMEOUT_MS = 30_000;
+const DIRECT_KEEPALIVE_MAX_TIMEOUT_MS = 45_000;
+
 function directDispatcher(timeoutMs: number): Agent {
     // #3776: key on the CA identity too so a configured/rotated network.caFile
     // rotates the cached Agent (and its connect.ca) instead of reusing a stale trust set.
@@ -127,6 +132,8 @@ function directDispatcher(timeoutMs: number): Agent {
         agent = new Agent({
             headersTimeout: timeoutMs,
             bodyTimeout: timeoutMs,
+            keepAliveTimeout: DIRECT_KEEPALIVE_TIMEOUT_MS,
+            keepAliveMaxTimeout: DIRECT_KEEPALIVE_MAX_TIMEOUT_MS,
             connect: { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) },
         });
         directDispatchers.set(key, agent);

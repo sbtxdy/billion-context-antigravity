@@ -7,86 +7,14 @@
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-function Invoke-DirectLoopbackRequest {
-    param([hashtable]$Options)
-    $request = [System.Net.HttpWebRequest]::Create([uri]$Options.Uri)
-    $request.Proxy = $null
-    $request.AllowAutoRedirect = $false
-    $request.Timeout = 1000 * $Options.TimeoutSec
-    $request.ReadWriteTimeout = $request.Timeout
-    if ($Options.Method) { $request.Method = $Options.Method }
-    if ($Options.ContentType) { $request.ContentType = $Options.ContentType }
-    if ($Options.ContainsKey('Body')) {
-        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Options.Body)
-        $request.ContentLength = $bytes.Length
-        $stream = $request.GetRequestStream()
-        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
-    }
-    try { $response = $request.GetResponse() } catch [System.Net.WebException] {
-        $response = $_.Exception.Response
-        if ($null -eq $response) { throw }
-    }
-    try {
-        $reader = [IO.StreamReader]::new($response.GetResponseStream())
-        try {
-            return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $reader.ReadToEnd() }
-        } finally { $reader.Dispose() }
-    } finally { $response.Dispose() }
+$LauncherDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$CommonScript = Join-Path $LauncherDir 'billion-context-patched\scripts\bili-launcher-common.ps1'
+if (-not (Test-Path -LiteralPath $CommonScript -PathType Leaf)) {
+    Write-Host "[ERROR] 未找到公共启动器脚本: $CommonScript" -ForegroundColor Red
+    exit 1
 }
+. $CommonScript
 
-function Resolve-BiliConfigEndpoint {
-    param(
-        [string]$Path,
-        [int]$DefaultPort = 8787
-    )
-    $bindHost = '127.0.0.1'
-    $urlHost = '127.0.0.1'
-    $resolvedPort = $DefaultPort
-    if (-not $Path -or -not (Test-Path $Path)) {
-        return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
-    }
-    try {
-        $q = [string][char]34
-        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-        $noComments = [regex]::Replace(
-            $raw,
-            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
-            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-        )
-        $clean = [regex]::Replace(
-            $noComments,
-            $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
-            { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-        )
-        $cfg = ConvertFrom-Json $clean
-        if ($null -ne $cfg) {
-            if ($cfg.PSObject.Properties['host'] -and $null -ne $cfg.host) {
-                $h = ([string]$cfg.host).Trim().ToLowerInvariant()
-                if ($h -in @('127.0.0.1', 'localhost')) {
-                    $bindHost = $h
-                    $urlHost = $h
-                } elseif ($h -eq '::1') {
-                    $bindHost = '::1'
-                    $urlHost = '[::1]'
-                }
-            }
-            if ($cfg.PSObject.Properties['port'] -and $null -ne $cfg.port) {
-                $parsedPort = 0
-                if ([int]::TryParse(
-                        ([string]$cfg.port).Trim(),
-                        [System.Globalization.NumberStyles]::None,
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        [ref]$parsedPort
-                    ) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
-                    $resolvedPort = $parsedPort
-                }
-            }
-        }
-    } catch {}
-    return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
-}
-
-$LauncherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigFile  = Join-Path $LauncherDir 'bili-antigravity.json'
 $PidFile     = Join-Path $LauncherDir 'bili-proxy.pid'
 
@@ -102,119 +30,17 @@ function Test-IsBiliCommandLine {
     return ($CommandLine -and ($CommandLine -like '*billion-context*' -or $CommandLine -like '*bili*'))
 }
 
-function Test-IsMockedNetTcpCommand {
-    $fn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
-    return ($null -ne $fn -and [string]::IsNullOrEmpty($fn.ModuleName))
-}
-
-function Get-FastLoopbackListenAddresses {
-    param([int]$ListenPort)
-    $found = [System.Collections.Generic.List[string]]::new()
-    try {
-        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        $hasV4 = $false
-        $hasV6 = $false
-        foreach ($ep in $endpoints) {
-            if ($ep.Port -ne $ListenPort) { continue }
-            $ip = $ep.Address
-            if ($ip.Equals([System.Net.IPAddress]::Loopback)) {
-                $hasV4 = $true
-            } elseif ($ip.Equals([System.Net.IPAddress]::IPv6Loopback)) {
-                $hasV6 = $true
-            }
-        }
-        if ($hasV4) { $found.Add('127.0.0.1') }
-        if ($hasV6) { $found.Add('::1') }
-        return $found.ToArray()
-    } catch {
-        return @('127.0.0.1', '::1')
-    }
-}
-
-function Get-NetstatLoopbackListeners {
-    param([string[]]$Protocols = @('tcp', 'tcpv6'))
-    $rows = [System.Collections.Generic.List[object]]::new()
-    $allOk = $true
-    foreach ($proto in @($Protocols)) {
-        try {
-            $lines = @(& netstat.exe -ano -p $proto 2>$null)
-            if ($LASTEXITCODE -ne 0) {
-                $allOk = $false
-                continue
-            }
-            foreach ($line in $lines) {
-                if (-not $line) { continue }
-                if ($proto -eq 'tcp') {
-                    $m = [regex]::Match($line, '^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
-                    if ($m.Success) {
-                        $rows.Add([PSCustomObject]@{
-                            LocalAddress  = '127.0.0.1'
-                            LocalPort     = [int]$m.Groups[1].Value
-                            OwningProcess = [int]$m.Groups[2].Value
-                        })
-                    }
-                } else {
-                    $m = [regex]::Match($line, '^\s*TCP\s+\[::1\]:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
-                    if ($m.Success) {
-                        $rows.Add([PSCustomObject]@{
-                            LocalAddress  = '::1'
-                            LocalPort     = [int]$m.Groups[1].Value
-                            OwningProcess = [int]$m.Groups[2].Value
-                        })
-                    }
-                }
-            }
-        } catch {
-            $allOk = $false
-        }
-    }
-    return [PSCustomObject]@{ Ok = $allOk; Rows = $rows.ToArray() }
-}
-
-function Get-LoopbackPortListeners {
-    param([int]$ListenPort)
-    $results = [System.Collections.Generic.List[object]]::new()
-    if (Test-IsMockedNetTcpCommand) {
-        foreach ($addr in @('127.0.0.1', '::1')) {
-            try {
-                $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-                foreach ($c in $conns) {
-                    if ($null -ne $c) { $results.Add($c) }
-                }
-            } catch {}
-        }
-        return $results.ToArray()
-    }
-    $activeAddrs = @(Get-FastLoopbackListenAddresses -ListenPort $ListenPort)
-    if ($activeAddrs.Count -eq 0) {
-        return @()
-    }
-    $protos = [System.Collections.Generic.List[string]]::new()
-    if ($activeAddrs -contains '127.0.0.1') { $protos.Add('tcp') }
-    if ($activeAddrs -contains '::1') { $protos.Add('tcpv6') }
-    $snap = Get-NetstatLoopbackListeners -Protocols $protos.ToArray()
-    if ($snap.Ok) {
-        $matched = @($snap.Rows | Where-Object { $_.LocalPort -eq $ListenPort })
-        if ($matched.Count -gt 0) {
-            return $matched
-        }
-    }
-    foreach ($addr in $activeAddrs) {
-        try {
-            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-            foreach ($c in $conns) {
-                if ($null -ne $c) { $results.Add($c) }
-            }
-        } catch {}
-    }
-    return $results.ToArray()
-}
-
 function Get-BiliProxyPids {
     $pidSet = [System.Collections.Generic.HashSet[int]]::new()
 
     # Build a node.exe CIM table first so all three discovery branches verify CommandLine
     # and never force-kill an unrelated node.exe process on stale PID reuse.
+    $cimFn = Get-Item -Path 'Function:\Get-CimInstance' -ErrorAction SilentlyContinue
+    $isCimMocked = ($null -ne $cimFn -and [string]::IsNullOrEmpty($cimFn.ModuleName))
+    $normalizedLauncherDir = ''
+    try {
+        $normalizedLauncherDir = [System.IO.Path]::GetFullPath($LauncherDir).TrimEnd('\', '/').ToLowerInvariant()
+    } catch {}
     $nodeCimByPid = @{}
     try {
         $nodeCimProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
@@ -223,8 +49,17 @@ function Get-BiliProxyPids {
             if ($procId -gt 0) {
                 $nodeCimByPid[$procId] = $p
                 # 2. node.exe processes whose command line matches *billion-context-patched*dist*index.js*
+                #    When running unmocked, scope strictly to this launcher directory so a sandbox/secondary copy
+                #    can never shut down or kill a live proxy running from another workspace (e.g. port 8787).
                 if ($p.CommandLine -and $p.CommandLine -like '*billion-context-patched*dist*index.js*') {
-                    $null = $pidSet.Add($procId)
+                    $belongsToThisDir = $true
+                    if (-not $isCimMocked -and $normalizedLauncherDir) {
+                        $normCmd = ([string]$p.CommandLine).Replace('/', '\').ToLowerInvariant()
+                        $belongsToThisDir = $normCmd.Contains("$normalizedLauncherDir\billion-context-patched")
+                    }
+                    if ($belongsToThisDir) {
+                        $null = $pidSet.Add($procId)
+                    }
                 }
             }
         }
@@ -299,24 +134,6 @@ function Get-BiliProxyPids {
     return $result.ToArray()
 }
 
-function Test-PortListening {
-    param([int]$ListenPort)
-    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
-    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-FastLoopbackListenAddresses -ErrorAction SilentlyContinue))
-    if ($useFastNet) {
-        return (@(Get-FastLoopbackListenAddresses -ListenPort $ListenPort).Count -gt 0)
-    }
-    foreach ($addr in @('127.0.0.1', '::1')) {
-        try {
-            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
-            if ($conns.Count -gt 0) {
-                return $true
-            }
-        } catch {}
-    }
-    return $false
-}
-
 function Get-UnverifiedListenerNodePids {
     param([int[]]$Ports)
     $unverified = [System.Collections.Generic.HashSet[int]]::new()
@@ -376,15 +193,6 @@ function Get-UnverifiedListenerNodePids {
     $out = [System.Collections.Generic.List[int]]::new()
     foreach ($id in $unverified) { $out.Add($id) }
     return $out.ToArray()
-}
-
-function ConvertTo-LoopbackUrlHost {
-    param([string]$Address)
-    if (-not $Address) { return $null }
-    $h = $Address.Trim().Trim('[', ']').ToLowerInvariant()
-    if ($h -in @('127.0.0.1', 'localhost')) { return $h }
-    if ($h -eq '::1') { return '[::1]' }
-    return $null
 }
 
 function Test-AnyPortListening {
@@ -588,24 +396,71 @@ foreach ($ep in $shutdownCandidates) {
 
 # 2. Wait up to $GracefulTimeoutMs (default 25s, covering server 10s drain window + first extension) using wall-clock timing
 if ($shutdownRequested -or $initialPids.Count -gt 0) {
-    $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($true) {
-        $remaining = @(Get-BiliProxyPids)
-        $portBusy = Test-AnyPortListening -Ports $watchPortArr
-        if ($remaining.Count -eq 0 -and -not $portBusy) {
-            break
-        }
-        $leftMs = $GracefulTimeoutMs - [int]$drainWatch.ElapsedMilliseconds
-        if ($leftMs -le 0) {
-            break
-        }
-        if ($leftMs -lt 300) {
-            Start-Sleep -Milliseconds $leftMs
-        } else {
-            Start-Sleep -Milliseconds 300
+    $trackedProcs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+    if (-not (Test-IsMockedNetTcpCommand)) {
+        foreach ($procId in $initialPids) {
+            if ($procId -le 0) { continue }
+            try {
+                $pObj = [System.Diagnostics.Process]::GetProcessById($procId)
+                if ($null -ne $pObj) {
+                    try { $null = $pObj.Handle } catch {}
+                    $trackedProcs.Add($pObj)
+                }
+            } catch {}
         }
     }
-    $drainWatch.Stop()
+
+    $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($true) {
+            if ($trackedProcs.Count -gt 0) {
+                $anyTrackedAlive = $false
+                foreach ($tp in $trackedProcs) {
+                    try {
+                        if (-not $tp.HasExited) {
+                            $anyTrackedAlive = $true
+                            $leftMs = $GracefulTimeoutMs - [int]$drainWatch.ElapsedMilliseconds
+                            if ($leftMs -le 0) { break }
+                            $waitChunk = if ($leftMs -lt 300) { $leftMs } else { 300 }
+                            $null = $tp.WaitForExit($waitChunk)
+                        }
+                    } catch {}
+                }
+                if ($anyTrackedAlive) {
+                    $stillTracked = $false
+                    foreach ($tp in $trackedProcs) {
+                        try {
+                            if (-not $tp.HasExited) { $stillTracked = $true; break }
+                        } catch {}
+                    }
+                    if ($stillTracked) {
+                        if (($GracefulTimeoutMs - [int]$drainWatch.ElapsedMilliseconds) -le 0) { break }
+                        continue
+                    }
+                }
+            }
+
+            $remaining = @(Get-BiliProxyPids)
+            $portBusy = Test-AnyPortListening -Ports $watchPortArr
+            if ($remaining.Count -eq 0 -and -not $portBusy) {
+                break
+            }
+            $leftMs = $GracefulTimeoutMs - [int]$drainWatch.ElapsedMilliseconds
+            if ($leftMs -le 0) {
+                break
+            }
+            if ($leftMs -lt 300) {
+                Start-Sleep -Milliseconds $leftMs
+            } else {
+                Start-Sleep -Milliseconds 300
+            }
+        }
+    } finally {
+        $drainWatch.Stop()
+        foreach ($tp in $trackedProcs) {
+            try { $tp.Dispose() } catch {}
+        }
+    }
 }
 
 # 3. Force-stop any lingering target PIDs, then poll up to 2s to confirm exit and port release

@@ -155,9 +155,19 @@ export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
         "PRAGMA foreign_keys = ON",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA cache_size = -65536",
     ];
+    // Deliberately omit PRAGMA mmap_size on Windows: mmap on WAL databases
+    // complicates file-handle release during backup/repair/unlink and risks
+    // EBUSY/access-violation edge cases on truncated files.
     if (walJournalSizeLimitBytes > 0) {
         pragmas.push(`PRAGMA journal_size_limit = ${walJournalSizeLimitBytes}`);
+    } else {
+        // Only raise wal_autocheckpoint when no explicit journal_size_limit cap
+        // is configured; positive journal_size_limit retains SQLite's 1000-page
+        // default so WAL autocheckpoint truncation remains responsive (#3250).
+        pragmas.push("PRAGMA wal_autocheckpoint = 4000");
     }
     return pragmas;
 }
@@ -198,6 +208,7 @@ export const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     orphans_json        TEXT,
     r3_latched_at       INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_status_updated ON sessions(status, updated_at);
 
 -- Per-session arbitrary state (#3069 v4): the escape hatch for host /
 -- plugin / UI state that must survive restarts but is NOT kernel session

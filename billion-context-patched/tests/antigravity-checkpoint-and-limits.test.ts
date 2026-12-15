@@ -100,6 +100,8 @@ test("P0 config: bili-antigravity.json calibrates Gemini 4 to 512000, keeps Clau
         "send_message",
         "ask_question",
         "mcp_win-explorer_explorer_ask_card",
+        "mcp_win-explorer_explorer_show_files_inline",
+        "notify_user",
     ]);
 
     const models = ag.models ?? {};
@@ -542,6 +544,8 @@ test("P2 protectedLatestTools: bili-antigravity.json protects latest update_step
         "send_message",
         "ask_question",
         "mcp_win-explorer_explorer_ask_card",
+        "mcp_win-explorer_explorer_show_files_inline",
+        "notify_user",
     ]);
 
     const cfg = { ...resolved, preserveRecentMessages: 0, preserveRecentTokens: 0 };

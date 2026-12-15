@@ -5,6 +5,7 @@ import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMar
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
+import { readThoughtSignature } from "../v1internal.js";
 
 import type {
     CompressLoopAdapter,
@@ -126,11 +127,7 @@ function filterRealCallChunk(
             call += 1;
             if (real) {
                 anyReal = true;
-                if (
-                    promoteSig &&
-                    callIdx === promoteSig.callIndex &&
-                    (typeof part.thoughtSignature !== "string" || part.thoughtSignature.length === 0)
-                ) {
+                if (promoteSig && callIdx === promoteSig.callIndex && readThoughtSignature(part) === undefined) {
                     outParts.push({ ...part, thoughtSignature: promoteSig.signature });
                     sigPromoted = true;
                 } else {
@@ -532,9 +529,8 @@ export function createGoogleAdapter(
             // — the absorb section exists on this request's wire iff absorbName
             // was resolved for it).
             const absorbArmedLocal = absorbName !== undefined;
-            // m00885: the shipped request text lets the filter keep an
-            // emission-shaped span the user asked to be output verbatim.
-            const requestText = JSON.stringify(requestBody);
+            // m00885: serialize requestBody only when absorb emission protection is armed.
+            const requestText = absorbArmedLocal ? JSON.stringify(requestBody) : undefined;
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -660,20 +656,20 @@ export function createGoogleAdapter(
                 if (!Array.isArray(ps)) return [];
                 return ps.filter((p): p is GooglePart => !!p && typeof p === "object" && p.functionCall === undefined
                     && (typeof p.text !== "string" || p.text.length > 0 || p.thought === true
-                        || (typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0)));
+                        || readThoughtSignature(p) !== undefined));
             };
-            // #3158: parts whose only payload is a thoughtSignature — no text,
-            // no functionCall. They model no structured event and were silently
-            // dropped from the client's stream; the loop also records them so a
-            // proxy-tool rebuild carries them back on the re-request.
-            const standaloneSigParts = (obj: Record<string, unknown>): Array<GooglePart & { thoughtSignature: string }> => {
+            const standaloneSigParts = (obj: Record<string, unknown>): string[] => {
                 const cands = obj.candidates as Array<Record<string, unknown>> | undefined;
                 const ps = (cands?.[0]?.content as { parts?: GooglePart[] } | undefined)?.parts;
                 if (!Array.isArray(ps)) return [];
-                return ps.filter((p): p is GooglePart & { thoughtSignature: string } => !!p && typeof p === "object" && p.functionCall === undefined
-                    && p.thought !== true
-                    && (typeof p.text !== "string" || p.text.length === 0)
-                    && typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0);
+                const out: string[] = [];
+                for (const p of ps) {
+                    if (!p || typeof p !== "object" || p.functionCall !== undefined || p.thought === true) continue;
+                    if (typeof p.text === "string" && p.text.length > 0) continue;
+                    const sig = readThoughtSignature(p);
+                    if (sig !== undefined) out.push(sig);
+                }
+                return out;
             };
             // Decide proxy-vs-real from the buffered calls and emit events: real
             // calls → raw part replay (verbatim parts, original signatures/ids)
@@ -698,8 +694,8 @@ export function createGoogleAdapter(
                     for (const { parsed } of rawCallChunks) {
                         const parts = nonCallPartsOf(parsed);
                         if (parts.length > 0) yield { kind: "meta", chunk: sseFrame(cloneChunk(parsed, { parts, dropFinishReason: true })) } as ParsedStreamEvent;
-                        for (const sp of standaloneSigParts(parsed)) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                        for (const sig of standaloneSigParts(parsed)) {
+                            yield { kind: "standalone_signature", signature: sig } as ParsedStreamEvent;
                         }
                     }
                     return;
@@ -754,8 +750,8 @@ export function createGoogleAdapter(
                     // #3158: every classification above keeps this chunk's
                     // standalone signature parts on the wire; record them once
                     // so a proxy-tool rebuild carries them back too.
-                    for (const sp of standaloneSigParts(parsed)) {
-                        yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                    for (const sig of standaloneSigParts(parsed)) {
+                        yield { kind: "standalone_signature", signature: sig } as ParsedStreamEvent;
                     }
                 }
                 for (const [idx, tc] of pending) {
@@ -886,13 +882,13 @@ export function createGoogleAdapter(
                             id: typeof fc.id === "string" ? fc.id : "",
                             name: typeof fc.name === "string" ? fc.name : "",
                             args: typeof fc.args === "string" ? fc.args : JSON.stringify(fc.args ?? {}),
-                            signature: typeof part.thoughtSignature === "string" ? part.thoughtSignature : "",
+                            signature: readThoughtSignature(part) ?? "",
                         });
                         continue;
                     }
                     if (part.thought === true) {
                         sawReasoning = true;
-                        const sig = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0 ? part.thoughtSignature : undefined;
+                        const sig = readThoughtSignature(part);
                         if (typeof part.text === "string" && part.text.length > 0) {
                             // #1960: thought parts replay VERBATIM — never filtered
                             // (thoughtSignature is verified byte-for-byte; see the
@@ -932,7 +928,7 @@ export function createGoogleAdapter(
                     }
                     // A signature may belong to ordinary text, without thought:true.
                     // Preserve its bytes and part boundary on both replay paths.
-                    const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
+                    const signed = readThoughtSignature(part) !== undefined;
                     let clean: string;
                     if (signed) {
                         // #1960: signature-bound text is forwarded verbatim —
@@ -984,8 +980,8 @@ export function createGoogleAdapter(
                     const sigParts = standaloneSigParts(parsed);
                     if (sigParts.length > 0) {
                         sawStandaloneSignature = true;
-                        for (const sp of sigParts) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
+                        for (const sig of sigParts) {
+                            yield { kind: "standalone_signature", signature: sig } as ParsedStreamEvent;
                         }
                     }
                 }
@@ -1015,7 +1011,7 @@ export function createGoogleAdapter(
                             let mergedIdx = -1;
                             for (let pi = searchEnd - 1; pi >= 0; pi--) {
                                 const part = partsCopy[pi]!;
-                                const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
+                                const signed = readThoughtSignature(part) !== undefined;
                                 if (!signed && part.thought !== true && typeof part.text === "string" && part.functionCall === undefined) {
                                     mergedIdx = pi;
                                     break;

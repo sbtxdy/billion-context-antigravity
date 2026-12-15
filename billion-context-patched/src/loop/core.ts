@@ -39,6 +39,7 @@ import { log as loggerLog } from "../logger.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, normalizeUpstreamOrigin, promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE, TAG_ECHO_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
+import { readThoughtSignature } from "../v1internal.js";
 import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
 import { buildVisibilityMarker } from "./visibility-marker.js";
 export { buildVisibilityMarker };
@@ -318,7 +319,12 @@ export interface RequestOptions {
      *  Applied to every outgoing body this loop re-sends — truncation retry,
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
      *  compat the initial forward() applied. Returns the body to serialize. */
-    wireTransform?: (body: Record<string, unknown>, coreMessages?: CoreMessage[], replayOriginal?: boolean) => Record<string, unknown>;
+    wireTransform?: (
+        body: Record<string, unknown>,
+        coreMessages?: CoreMessage[],
+        replayOriginal?: boolean,
+        serializedOut?: { wireBodyStr?: string; innerBodyStr?: string },
+    ) => Record<string, unknown>;
     /** #3280: ingress counterpart of wireTransform — applied to every
      *  loop-originated response stream at the single adoption point
      *  (adoptUpstream) so round-2+ consumers parse the STANDARD wire shape
@@ -703,18 +709,17 @@ export async function* runCompressLoop(
         // next usage settle can pair it with the previous one (LCP on miss).
         // #2131: also hand over the exact message count — bodies above the
         // forensics cap are stored clipped and parse to zero messages.
-        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body, sentCoreMessages, replayOriginal) : body;
+        const serializedOut: { wireBodyStr?: string; innerBodyStr?: string } = {};
+        const wireObj = requestOptions.wireTransform
+            ? requestOptions.wireTransform(body, sentCoreMessages, replayOriginal, serializedOut)
+            : body;
         const requestModel = requestOptions.model ?? (typeof wireObj.model === "string" ? wireObj.model : undefined);
         // #816 family: a lone surrogate anywhere in the body (model-authored
         // text, pre-#816 persisted state) serializes as an unpaired \uXXXX
         // escape and strict upstreams reject the WHOLE body (non-retryable
-        // 400). Scrub once at the single loop send chokepoint; the same string
-        // then feeds resign and forensics so all three views agree (this also
-        // de-duplicates the previous double JSON.stringify of the same body).
-        // The stringify output cannot carry a real lone-half code unit
-        // (well-formed JSON.stringify escapes each half), so the escape-only
-        // JSON variant skips the dead character-level scan.
-        const wireBodyStr = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
+        // 400). Reuse pre-serialized envelope JSON from wireTransform when
+        // available so Round 2+ never double-stringifies the same body.
+        const wireBodyStr = serializedOut.wireBodyStr ?? scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
         requestOptions.resign?.(requestOptions.headers, wireBodyStr);
         // v1internal wraps the standard Google payload under `{ project, ..., request: { contents, ... } }`.
         // Round 1 records the UNWRAPPED inner Google payload in noteForwardedBody / invariant-judge /
@@ -733,10 +738,10 @@ export async function* runCompressLoop(
                 ? (wireObj.request as Record<string, unknown>)
                 : null;
         const forensicsObj: Record<string, unknown> = v1InnerObj ?? wireObj;
-        const forensicsBodyStr: string =
-            v1InnerObj !== null
-                ? scrubLoneSurrogateEscapesOnJson(JSON.stringify(v1InnerObj))
-                : wireBodyStr;
+        let cachedForensicsBodyStr: string | undefined =
+            v1InnerObj !== null ? serializedOut.innerBodyStr : wireBodyStr;
+        const getForensicsBodyStr = (): string =>
+            (cachedForensicsBodyStr ??= scrubLoneSurrogateEscapesOnJson(JSON.stringify(forensicsObj)));
         // #2131 follow-up: the message array lives under `messages` (chat),
         // `input` (Responses) or `contents` (Google) depending on wire shape.
         const wireArr = [forensicsObj.messages, forensicsObj.input, forensicsObj.contents].find((v): v is unknown[] => Array.isArray(v));
@@ -753,6 +758,7 @@ export async function* runCompressLoop(
         const prevSentFull = prevSent?.full ?? null;
         // #3803: generation-parameter fingerprint from the full wire object (never the capped head) —
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
+        const forensicsBodyStr = getForensicsBodyStr();
         noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
         const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
         const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore));
@@ -763,7 +769,7 @@ export async function* runCompressLoop(
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,
-                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, forensicsBodyStr),
+                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, forensicsObj),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
                 });
@@ -1764,7 +1770,7 @@ export async function* runCompressLoop(
                             contentType: "text",
                             text: part.text,
                             ...(part.rawGooglePart ? {
-                                googleThoughtSignature: part.rawGooglePart.thoughtSignature,
+                                googleThoughtSignature: readThoughtSignature(part.rawGooglePart),
                                 rawGoogleParts: [part.rawGooglePart],
                             } : {}),
                         });
@@ -2006,9 +2012,48 @@ export async function* runCompressLoop(
                         const nextMessages: CoreMessage[] = [];
                         let restoredCount = 0;
                         let hi = 0;
+                        const curRoundTcPrefix = `acp_loop_r${frameRound}_asst_tc_`;
+                        // When hideConsumedCompressCalls hides a leading signed compress call in a
+                        // parallel Google turn (e.g. [compress(sig), search_context]), promote that
+                        // dropped signature (or roundProxySignature) onto the first surviving call.
+                        let pendingRunSig: string | undefined;
+                        let runHasSurvivingTc = false;
+                        const pushKept = (kept: CoreMessage): void => {
+                            let msg = kept;
+                            if (ctx.protocol === "google" && msg.contentType === "tool-call") {
+                                if (!runHasSurvivingTc && pendingRunSig) {
+                                    const bm = msg as BiliMessage;
+                                    const hasSig = (typeof bm.googleThoughtSignature === "string" && bm.googleThoughtSignature.length > 0)
+                                        || (Array.isArray(bm.rawGoogleParts) && bm.rawGoogleParts.some((p) => readThoughtSignature(p) !== undefined));
+                                    if (!hasSig) {
+                                        let nextRaw = bm.rawGoogleParts;
+                                        if (Array.isArray(nextRaw) && nextRaw.length > 0) {
+                                            const fcIdx = nextRaw.findIndex((p) => p && typeof p === "object" && (p as Record<string, unknown>).functionCall !== undefined);
+                                            if (fcIdx >= 0) {
+                                                nextRaw = nextRaw.slice();
+                                                nextRaw[fcIdx] = { ...(nextRaw[fcIdx] as GooglePart), thoughtSignature: pendingRunSig };
+                                            }
+                                        }
+                                        const promoted: BiliMessage = {
+                                            ...bm,
+                                            googleThoughtSignature: pendingRunSig,
+                                            ...(nextRaw ? { rawGoogleParts: nextRaw } : {}),
+                                        };
+                                        msg = promoted;
+                                    }
+                                    pendingRunSig = undefined;
+                                }
+                                runHasSurvivingTc = true;
+                            }
+                            nextMessages.push(msg);
+                        };
                         for (const orig of coreMessages) {
+                            if (orig.role !== "assistant") {
+                                pendingRunSig = undefined;
+                                runHasSurvivingTc = false;
+                            }
                             if (hi < hidden.messages.length && hidden.messages[hi]!.id === orig.id) {
-                                nextMessages.push(hidden.messages[hi++]!);
+                                pushKept(hidden.messages[hi++]!);
                             } else if (
                                 orig.contentType === "tool-call" &&
                                 !orig.toolCallId &&
@@ -2016,8 +2061,17 @@ export async function* runCompressLoop(
                                 orig.id.startsWith("acp_loop_") &&
                                 survivingIds.has(orig.id.replace("_asst_tc_", "_tool_"))
                             ) {
-                                nextMessages.push(orig);
+                                pushKept(orig);
                                 restoredCount++;
+                            } else if (ctx.protocol === "google" && orig.contentType === "tool-call" && !runHasSurvivingTc && !pendingRunSig) {
+                                const bm = orig as BiliMessage;
+                                const rawSig = Array.isArray(bm.rawGoogleParts)
+                                    ? bm.rawGoogleParts.map((p) => readThoughtSignature(p)).find((s): s is string => s !== undefined)
+                                    : undefined;
+                                const droppedSig = (typeof bm.googleThoughtSignature === "string" && bm.googleThoughtSignature.length > 0 ? bm.googleThoughtSignature : undefined)
+                                    ?? rawSig
+                                    ?? (typeof orig.id === "string" && orig.id.startsWith(curRoundTcPrefix) ? roundProxySignature : undefined);
+                                if (droppedSig) pendingRunSig = droppedSig;
                             }
                         }
                         const effectiveHidden = Math.max(0, hidden.hidden - restoredCount);

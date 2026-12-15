@@ -2,6 +2,7 @@ import type { CheckpointRow, SessionSummaryRow, StoreHost, WebSummaryRow } from 
 import { decodeContentBytes, likeEscape, serializeExtValue, validateExtKey } from "./store-codec.js";
 import { collectZeroRefIn, putContent, releaseContent } from "./store-cas.js";
 import { getBlocks, getMessages, getRefs, getSessionRow } from "./store-reads.js";
+import { RETIRED_TEXT_GC_PLACEHOLDER } from "./store-gc.js";
 
 /** Freezes one session record as a checkpoint row + CAS blob. The row
  *  owns exactly one refcount on the blob; identical consecutive states
@@ -245,6 +246,12 @@ export function verifyProjections(host: StoreHost, sessionId: string): { ok: tru
     }
     for (const m of messages) {
         checks++;
+        if (m.content === RETIRED_TEXT_GC_PLACEHOLDER) {
+            if (m.retiredAt === null) {
+                return fail(`messages[${m.seq}].retired_at`, "retired-gc placeholder on non-retired row");
+            }
+            continue;
+        }
         const parsed = JSON.parse(m.content) as { id?: string; role?: string; contentType?: string };
         if (parsed.id !== m.msgId) return fail(`messages[${m.seq}].msg_id`, `${m.msgId} vs ${String(parsed.id)}`);
         if (parsed.role !== m.role) return fail(`messages[${m.seq}].role`, `${m.role} vs ${String(parsed.role)}`);

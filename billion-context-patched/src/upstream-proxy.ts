@@ -231,21 +231,35 @@ export function matchesNoProxy(target: URL, noProxy: string | undefined, options
     return false;
 }
 
-function parseWindowsProxyServer(value: string): Pick<WindowsSystemProxy, "http" | "https"> {
+export function parseWindowsProxyServer(value: string): Pick<WindowsSystemProxy, "http" | "https"> {
     const trimmed = value.trim();
     if (!trimmed) return {};
     if (!trimmed.includes("=")) {
         const normalized = parseHttpProxy(trimmed)?.url;
-        return normalized ? { http: normalized, https: normalized } : {};
+        if (normalized) return { http: normalized, https: normalized };
+        const scheme = unsupportedProxyScheme(trimmed);
+        if (scheme) warnUnsupportedScheme("windows-system", trimmed, scheme);
+        return {};
     }
     const result: Pick<WindowsSystemProxy, "http" | "https"> = {};
+    let unsupportedSocks: { scheme: string; value: string } | undefined;
     for (const item of trimmed.split(";")) {
         const [scheme, address] = item.split("=", 2).map((part) => part?.trim());
         const normalizedScheme = scheme?.toLowerCase();
         if ((normalizedScheme === "http" || normalizedScheme === "https") && address) {
             const normalized = parseHttpProxy(address)?.url;
             if (normalized) result[normalizedScheme] = normalized;
+            else if (!unsupportedSocks) {
+                const badScheme = unsupportedProxyScheme(address);
+                if (badScheme) unsupportedSocks = { scheme: badScheme, value: address };
+            }
+        } else if (normalizedScheme && /^socks(?:[45]h?)?$/.test(normalizedScheme) && address && !unsupportedSocks) {
+            const full = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(address) ? address : `${normalizedScheme}://${address}`;
+            unsupportedSocks = { scheme: unsupportedProxyScheme(full) ?? normalizedScheme, value: full };
         }
+    }
+    if (!result.http && !result.https && unsupportedSocks) {
+        warnUnsupportedScheme("windows-system", unsupportedSocks.value, unsupportedSocks.scheme);
     }
     return result;
 }
@@ -255,7 +269,7 @@ function registryValue(output: string, name: string): string | undefined {
     return output.match(new RegExp(`^\\s*${escaped}\\s+REG_\\w+\\s+(.+)$`, "mi"))?.[1]?.trim();
 }
 
-function parseWindowsRegistryOutput(output: string): WindowsSystemProxy {
+export function parseWindowsRegistryOutput(output: string): WindowsSystemProxy {
     const enabledRaw = registryValue(output, "ProxyEnable");
     const enabled = enabledRaw === "0x1" || enabledRaw === "1";
     const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
@@ -411,8 +425,8 @@ export function resolveProxy(
  *  Keep-Alive hints up to its 600s max, so a reused-just-recycled socket is
  *  the classic "first request after idle dies with ECONNRESET" pattern.
  *  Capping our reuse window BELOW the common recycle cadence trades a few
- *  reconnects for that failure mode. Default 55s; env-tunable; 0 = uncapped
- *  (undici defaults). Read per call so tests tune it live. */
+ *  reconnects for that failure mode. Default 55s; env-tunable; 0 = one-shot
+ *  (1ms keep-alive cap). Read per call so tests tune it live. */
 export { PROXY_KEEPALIVE_MAX_MS } from "./knobs/network.js";
 
 export function proxyKeepAliveMaxMs(): number {
@@ -462,12 +476,15 @@ export function proxyDispatcher(proxyUrl: string | undefined, timeoutMs?: number
     const key = `${proxyUrl}\u0000${t}\u0000${ka}\u0000${caIdentity}`;
     let agent = dispatcherCache.get(key);
     if (!agent) {
+        // Explicit ka === 0 requests one-shot connections (1ms minimum undici cap)
+        // rather than omitting the fields and falling back to undici's 600s pool default.
+        const effectiveKa = ka === 0 ? 1 : ka;
         const withTimeouts = (options: object): object => {
             const capped: Record<string, unknown> = { ...options, headersTimeout: t, bodyTimeout: t };
-            if (ka > 0) {
-                capped.keepAliveTimeout = Math.min(typeof capped.keepAliveTimeout === "number" ? capped.keepAliveTimeout : ka, ka);
-                capped.keepAliveMaxTimeout = ka;
-            }
+            capped.keepAliveTimeout = ka === 0
+                ? 1
+                : Math.min(typeof capped.keepAliveTimeout === "number" ? capped.keepAliveTimeout : effectiveKa, effectiveKa);
+            capped.keepAliveMaxTimeout = effectiveKa;
             return capped;
         };
         const base = {
@@ -486,9 +503,7 @@ export function proxyDispatcher(proxyUrl: string | undefined, timeoutMs?: number
         const ca = upstreamExtraCa();
         const proxyTls = { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) };
         const withTls = { ...base, proxyTls, ...(ca ? { requestTls: { ca } } : {}) };
-        agent = ka > 0
-            ? new ProxyAgent({ ...withTls, keepAliveTimeout: ka, keepAliveMaxTimeout: ka })
-            : new ProxyAgent(withTls);
+        agent = new ProxyAgent({ ...withTls, keepAliveTimeout: effectiveKa, keepAliveMaxTimeout: effectiveKa });
         dispatcherCache.set(key, agent);
     }
     return agent;

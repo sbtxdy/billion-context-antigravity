@@ -837,16 +837,19 @@ export function credentialFingerprint(headers: Record<string, string> | undefine
  *  effort-bearing field is present (unknown never flags). */
 export function generationParamFp(body: Record<string, unknown> | null | undefined): string | undefined {
     if (!body || typeof body !== "object") return undefined;
+    const req = body.request && typeof body.request === "object" && !Array.isArray(body.request)
+        ? (body.request as Record<string, unknown>)
+        : body;
     const parts: Record<string, unknown> = {};
-    if (body.thinking !== undefined && body.thinking !== null) parts.thinking = body.thinking;
-    if (body.output_config !== undefined && body.output_config !== null) parts.output_config = body.output_config;
-    if (typeof body.reasoning_effort === "string" && body.reasoning_effort !== "") parts.reasoning_effort = body.reasoning_effort;
-    const r = body.reasoning;
+    if (req.thinking !== undefined && req.thinking !== null) parts.thinking = req.thinking;
+    if (req.output_config !== undefined && req.output_config !== null) parts.output_config = req.output_config;
+    if (typeof req.reasoning_effort === "string" && req.reasoning_effort !== "") parts.reasoning_effort = req.reasoning_effort;
+    const r = req.reasoning;
     if (r !== null && typeof r === "object") {
         const re = (r as Record<string, unknown>).effort;
         if (typeof re === "string" && re !== "") parts["reasoning.effort"] = re;
     }
-    const gc = body.generationConfig;
+    const gc = req.generationConfig;
     if (gc !== null && typeof gc === "object") {
         const tc = (gc as Record<string, unknown>).thinkingConfig;
         if (tc !== undefined && tc !== null) parts.thinkingConfig = tc;
@@ -1103,6 +1106,25 @@ export function noteCalibrationPair(session: Session, pair: { estimate: number; 
     if (capture?.session === session) { capture.calibration = pair; return; }
 }
 
+function normalizeImageModelFamily(model?: string): string | undefined {
+    if (typeof model !== "string") return undefined;
+    const trimmed = model.trim();
+    if (!trimmed) return undefined;
+    const base = (trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed).toLowerCase();
+    const g = /^gemini-(\d+(?:\.\d+)?|pro|flash|ultra)\b/.exec(base);
+    if (g) return `gemini-${g[1]}`;
+    const c = /^claude-(?:[a-z]+-)?(\d+(?:\.\d+)?)\b/.exec(base);
+    if (c) return `claude-${c[1]}`;
+    const o = /^gpt-(\d+(?:\.\d+)?o?)\b/.exec(base);
+    if (o) return `gpt-${o[1]}`;
+    return (base.replace(/(?:-(?:interleaved-thinking|thinking|reasoning|extended|tiered|fast|xhigh|high|medium|low|preview|latest|\d{8}))+$/i, "") || base).slice(0, 48);
+}
+
+function learnedImageCostKey(host: string, model?: string): string {
+    const family = normalizeImageModelFamily(model);
+    return family ? `${host}::${family}` : host;
+}
+
 function settleImageLearning(session: Session, billedTotal: number, upstream?: string, model?: string): void {
     const capture = captures.getStore();
     const facts = capture?.session === session ? capture.imageFacts : imageFactsLastSent.get(session);
@@ -1119,28 +1141,18 @@ function settleImageLearning(session: Session, billedTotal: number, upstream?: s
     const per = observed / facts.nImages;
     if (!(per >= 1 && per <= LEARNED_PER_IMAGE_MAX)) return; // out-of-band sample
     const store = (session.metadata.learnedImageCosts ?? {}) as Record<string, LearnedImageCostEntry>;
-    const prev = store[facts.host];
-    // #4153 Detail-1: the read side already ignores an entry whose fingerprint no longer
-    // matches (falls back to the prior), but the write side used to EMA straight off the
-    // stale base anyway — so a poisoned value captured under the old fingerprint kept being
-    // blended in forever, and setting a cap to mitigate only changed the read behavior and
-    // never diluted the stored value. A reconfigured route (billing/cap fp changed) starts
-    // fresh instead of inheriting the old base.
+    const key = learnedImageCostKey(facts.host, model);
+    const prev = store[key];
+    // #4153 Detail-1: reset base when billing/cap fingerprint changed instead of EMA-ing off stale value.
     const fresh = !prev || typeof prev.cost !== "number" || prev.fp !== facts.fp;
     const cost = fresh ? per : prev.cost * (1 - LEARNED_IMAGE_COST_ALPHA) + per * LEARNED_IMAGE_COST_ALPHA;
-    store[facts.host] = { cost, seen: fresh ? 1 : (prev.seen ?? 0) + 1, ts: Date.now(), fp: facts.fp };
+    store[key] = { cost, seen: fresh ? 1 : (prev.seen ?? 0) + 1, ts: Date.now(), fp: facts.fp };
     session.metadata.learnedImageCosts = store;
     markDirty(session);
 }
 
-/** Consume side of L1: the learned reserve for THIS payload — learned per-image
- *  cost x current image count, or undefined when no fresh matching evidence
- *  exists (caller then falls back to the prior-based estimate).
- *
- *  `prior` is the caller's PRIOR-based estimate for this same payload (pixels/bytes).
- *  When present it becomes the trust anchor (#4153): the learned per-image cost is
- *  additionally clamped to LEARNED_VARIANCE_BAND × (prior/nImages) so a poisoned sample
- *  can never push the reserve past a sane multiple of bili's own independent estimate. */
+/** Consume side of L1: learned reserve (`perImage x nImages`) keyed by `${host}::${modelFamily}`
+ *  with legacy bare `host` fallback, bounded by LEARNED_VARIANCE_BAND × prior (#4153). */
 export function learnedImageReserve(
     session: Session,
     host: string,
@@ -1148,16 +1160,22 @@ export function learnedImageReserve(
     fp: string,
     cap: number,
     prior?: number,
+    model?: string,
 ): number | undefined {
     if (nImages <= 0) return undefined;
-    const entry = (session.metadata.learnedImageCosts as Record<string, LearnedImageCostEntry> | undefined)?.[host];
-    if (!entry || typeof entry.cost !== "number" || entry.seen < 1) return undefined;
-    if (Date.now() - entry.ts > LEARNED_IMAGE_COST_TTL_MS) return undefined;
-    if (entry.fp !== fp) return undefined; // billing/cap reconfigured since learning
+    const store = session.metadata.learnedImageCosts as Record<string, LearnedImageCostEntry> | undefined;
+    if (!store) return undefined;
+    const effectiveModel = (typeof model === "string" && model.trim() !== "")
+        ? model
+        : (typeof session.metadata?.lastModel === "string" && session.metadata.lastModel.trim() !== "" ? session.metadata.lastModel : undefined);
+    const famKey = learnedImageCostKey(host, effectiveModel);
+    const now = Date.now();
+    const isFresh = (e: LearnedImageCostEntry | undefined): e is LearnedImageCostEntry =>
+        !!e && typeof e.cost === "number" && e.seen >= 1 && now - e.ts <= LEARNED_IMAGE_COST_TTL_MS && e.fp === fp;
+    const entry = isFresh(store[famKey]) ? store[famKey] : (famKey !== host && isFresh(store[host]) ? store[host] : undefined);
+    if (!entry) return undefined;
     let per = cap > 0 ? Math.min(entry.cost, cap) : entry.cost;
     if (typeof prior === "number" && prior > 0) {
-        // Trust the learned value only within the encoder-variance band around the payload's
-        // own prior; beyond it the residual has absorbed non-image mass (#4153) → clamp.
         per = Math.min(per, (LEARNED_VARIANCE_BAND * prior) / nImages);
     } else {
         per = Math.min(per, LEARNED_PER_IMAGE_MAX);
@@ -1419,13 +1437,12 @@ function detectSeam(session: Session, led: CacheLedger): void {
     };
     let f: ReturnType<typeof seamLcp> | undefined;
     if (cur !== undefined && prev !== undefined) {
-        f = seamLcp(prev.head, cur.head);
-        // #2131: a body stored at full length is readable; one clipped at
-        // SEAM_BODY_CAP parses to zero messages, so parse-derived arms below
-        // only decide pairs where that side is under the cap. #2868: capped
-        // means CLIPPED (bytes > cap) — an exactly-at-cap body is fully stored.
+        // #2131/#2868: check cap BEFORE seamLcp so >512 KiB truncated buffers skip wasted JSON.parse throws.
         const prevCapped = prev.bytes > SEAM_BODY_CAP;
         const curCapped = cur.bytes > SEAM_BODY_CAP;
+        f = !prevCapped && !curCapped
+            ? seamLcp(prev.head, cur.head)
+            : { lcpBytes: byteLcp(prev.head, cur.head), msgIndex: null, prevMsgs: 0, curMsgs: 0 };
         const hasFpPair =
             prev.msgFps !== undefined &&
             cur.msgFps !== undefined &&

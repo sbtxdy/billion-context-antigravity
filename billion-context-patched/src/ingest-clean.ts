@@ -2,6 +2,14 @@ import { createHash } from "node:crypto";
 import { ABSORBED_SUMMARY_PREFIX, isStoredPlaceholderText } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { redactSecretsInText } from "./secret-redact.js";
+import {
+    ANTIGRAVITY_INGEST_EXCLUDE_TOOLS,
+    IngestCleanLruCache,
+    buildRawQuickKey,
+    isStep3GainWorthwhile,
+    isToolExcludedFromIngestClean,
+    shouldSkipStep3Cleaning,
+} from "./ingest-clean-cache.js";
 
 export interface IngestCleanConfig {
     enabled: boolean;
@@ -23,24 +31,7 @@ const DEFAULT_INGEST_CLEAN_CONFIG: Readonly<Required<IngestCleanConfig>> = Objec
     repeatLineThreshold: 4,
     minSavedChars: 128,
     minSavedRatio: 0.05,
-    excludeTools: [
-        "read_file",
-        "view_file",
-        "read",
-        "cat",
-        "open",
-        "get_file",
-        "edit_file",
-        "write_file",
-        "multi_edit",
-        "apply_edits",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "write_to_file",
-        "grep_search",
-        "find_by_name",
-        "batch_search",
-    ],
+    excludeTools: [...ANTIGRAVITY_INGEST_EXCLUDE_TOOLS],
     maxLedgerEntries: 4000,
     redactSecrets: false,
 });
@@ -166,46 +157,23 @@ function finiteIntAtLeast(v: unknown, min: number, fallback: number): number {
 }
 
 function resolveIngestCleanConfig(raw?: Partial<IngestCleanConfig>): Required<IngestCleanConfig> {
-    if (!raw || typeof raw !== "object") {
-        return {
-            ...DEFAULT_INGEST_CLEAN_CONFIG,
-            excludeTools: [...DEFAULT_INGEST_CLEAN_CONFIG.excludeTools],
-        };
-    }
+    const d = DEFAULT_INGEST_CLEAN_CONFIG;
+    if (!raw || typeof raw !== "object") return { ...d, excludeTools: [...d.excludeTools] };
     const excludeTools = Array.isArray(raw.excludeTools)
         ? raw.excludeTools.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-        : [...DEFAULT_INGEST_CLEAN_CONFIG.excludeTools];
+        : [...d.excludeTools];
     const ratioRaw = raw.minSavedRatio;
-    const minSavedRatio =
-        typeof ratioRaw === "number" && Number.isFinite(ratioRaw)
-            ? Math.min(1, Math.max(0, ratioRaw))
-            : DEFAULT_INGEST_CLEAN_CONFIG.minSavedRatio;
-
+    const minSavedRatio = typeof ratioRaw === "number" && Number.isFinite(ratioRaw) ? Math.min(1, Math.max(0, ratioRaw)) : d.minSavedRatio;
     return {
-        enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_INGEST_CLEAN_CONFIG.enabled,
-        minChars: finiteIntAtLeast(raw.minChars, 0, DEFAULT_INGEST_CLEAN_CONFIG.minChars),
-        maxConsecutiveBlankLines: finiteIntAtLeast(
-            raw.maxConsecutiveBlankLines,
-            0,
-            DEFAULT_INGEST_CLEAN_CONFIG.maxConsecutiveBlankLines,
-        ),
-        repeatLineThreshold: finiteIntAtLeast(
-            raw.repeatLineThreshold,
-            2,
-            DEFAULT_INGEST_CLEAN_CONFIG.repeatLineThreshold,
-        ),
-        minSavedChars: finiteIntAtLeast(raw.minSavedChars, 0, DEFAULT_INGEST_CLEAN_CONFIG.minSavedChars),
+        enabled: typeof raw.enabled === "boolean" ? raw.enabled : d.enabled,
+        minChars: finiteIntAtLeast(raw.minChars, 0, d.minChars),
+        maxConsecutiveBlankLines: finiteIntAtLeast(raw.maxConsecutiveBlankLines, 0, d.maxConsecutiveBlankLines),
+        repeatLineThreshold: finiteIntAtLeast(raw.repeatLineThreshold, 2, d.repeatLineThreshold),
+        minSavedChars: finiteIntAtLeast(raw.minSavedChars, 0, d.minSavedChars),
         minSavedRatio,
         excludeTools,
-        maxLedgerEntries: finiteIntAtLeast(
-            raw.maxLedgerEntries,
-            1,
-            DEFAULT_INGEST_CLEAN_CONFIG.maxLedgerEntries,
-        ),
-        redactSecrets:
-            typeof raw.redactSecrets === "boolean"
-                ? raw.redactSecrets
-                : DEFAULT_INGEST_CLEAN_CONFIG.redactSecrets,
+        maxLedgerEntries: finiteIntAtLeast(raw.maxLedgerEntries, 1, d.maxLedgerEntries),
+        redactSecrets: typeof raw.redactSecrets === "boolean" ? raw.redactSecrets : d.redactSecrets,
     };
 }
 
@@ -246,53 +214,31 @@ export function normalizeIngestCleanLedger(raw?: unknown): IngestCleanLedger {
     return redactedIds.length > 0 ? { cleanedById, seenIds, redactedIds } : { cleanedById, seenIds };
 }
 
-function extractToolBasename(toolName: string): string {
-    const trimmed = toolName.trim().toLowerCase();
-    if (!trimmed) return "";
-    const parts = trimmed.split(/(?::|\/|\.|__)+/).filter(Boolean);
-    return parts.length > 0 ? parts[parts.length - 1]! : trimmed;
-}
+type RecipeReplayCacheEntry =
+    | { kind: "already-cleaned" }
+    | { kind: "plain"; text: string }
+    | { kind: "google-fr"; patch: GoogleResponsePatch };
 
-function isToolExcludedFromIngestClean(
-    toolName: string | undefined,
-    excludeTools: readonly string[],
-): boolean {
-    if (!toolName || excludeTools.length === 0) return false;
-    const full = toolName.trim().toLowerCase();
-    if (!full) return false;
-    const base = extractToolBasename(full);
-    for (const rawPat of excludeTools) {
-        const pat = rawPat.trim().toLowerCase();
-        if (!pat) continue;
-        if (pat.endsWith("*")) {
-            const prefix = pat.slice(0, -1);
-            if (prefix.length === 0 || full.startsWith(prefix) || base.startsWith(prefix)) return true;
-            continue;
-        }
-        if (full === pat || base === pat) return true;
-        if (
-            pat.endsWith(":") ||
-            pat.endsWith("/") ||
-            pat.endsWith(".") ||
-            pat.endsWith("_") ||
-            pat.endsWith("-")
-        ) {
-            if (full.startsWith(pat) || base.startsWith(pat)) return true;
-            continue;
-        }
-        if (
-            full.startsWith(`${pat}:`) ||
-            full.startsWith(`${pat}/`) ||
-            full.startsWith(`${pat}.`) ||
-            full.startsWith(`${pat}__`)
-        ) {
-            return true;
-        }
-        if (/^[a-z0-9][a-z0-9_-]*$/.test(pat) && (full.endsWith(`_${pat}`) || base.endsWith(`_${pat}`))) {
-            return true;
-        }
-    }
-    return false;
+const textCleanLru = new IngestCleanLruCache<CleanTextResult>((v) => ({ ...v }), 1024, 32 * 1024 * 1024, (v) => v.text.length + 64);
+const recipeReplayLru = new IngestCleanLruCache<RecipeReplayCacheEntry>(
+    (e) => (e.kind === "google-fr" ? structuredClone(e) : { ...e }),
+    1024,
+    32 * 1024 * 1024,
+    (e, rawLen) => (e.kind === "plain" ? e.text.length + 64 : e.kind === "already-cleaned" ? 64 : Math.max(256, rawLen)),
+);
+
+function warmRecipeReplayCache(
+    rawMsg: BiliMessage,
+    cleanedMsg: BiliMessage,
+    mode: "google-fr" | "plain",
+    recipeJson: string,
+    entry: RecipeReplayCacheEntry,
+    rawQuick?: { key: string; len: number },
+): void {
+    const rq = rawQuick ?? quickTargetKey(rawMsg, mode);
+    const cq = quickTargetKey(cleanedMsg, mode);
+    recipeReplayLru.set(rq.key, recipeJson, entry, rq.len);
+    recipeReplayLru.set(cq.key, recipeJson, { kind: "already-cleaned" }, cq.len);
 }
 
 /** Deterministic, lossless-semantics cleaner + optional credential redactor for tool outputs. */
@@ -307,6 +253,14 @@ function cleanToolOutputText(
     }
 
     const runNoiseClean = opts?.noiseClean !== false && text.length >= resolved.minChars;
+    if (!runNoiseClean && !resolved.redactSecrets) {
+        return { text, changed: false, savedChars: 0, redactedCount: 0 };
+    }
+    const recipeKey = `${runNoiseClean ? 1 : 0}:${resolved.redactSecrets ? 1 : 0}:${resolved.minChars}:${resolved.maxConsecutiveBlankLines}:${resolved.repeatLineThreshold}:${resolved.minSavedChars}:${resolved.minSavedRatio}`;
+    const rawKey = buildRawQuickKey(text);
+    const cached = textCleanLru.get(rawKey, recipeKey);
+    if (cached !== undefined) return cached;
+
     let working = text;
     let noiseChanged = false;
 
@@ -314,8 +268,8 @@ function cleanToolOutputText(
         // 1. Strip ANSI CSI, OSC, charset and single-char ESC control sequences.
         let s = text.replace(ANSI_ESCAPE_RE, "");
 
-        // 2. Normalize CRLF and fold residual CR progress-bar overwrite frames.
-        s = s.replace(/\r\n/g, "\n");
+        // 2. Normalize CRLF (incl. pwsh multi-CR \r\r\n) and fold residual CR progress-bar overwrite frames.
+        s = s.replace(/\r+\n/g, "\n");
         const rawLines = s.split("\n");
         const crFoldedLines: string[] = new Array(rawLines.length);
         for (let i = 0; i < rawLines.length; i++) {
@@ -335,41 +289,56 @@ function cleanToolOutputText(
             crFoldedLines[i] = chosen;
         }
 
-        // 3. Fold consecutive identical non-blank lines (>= repeatLineThreshold).
-        const dedupedLines: string[] = [];
-        for (let i = 0; i < crFoldedLines.length; ) {
-            const line = crFoldedLines[i]!;
-            if (line.trim().length === 0) {
-                dedupedLines.push(line);
-                i++;
-                continue;
+        // 3. Fold consecutive identical non-blank lines (>= repeatLineThreshold), skipping git diff & valid JSON.
+        const skipStep3 = shouldSkipStep3Cleaning(text) || (s.trim() !== text.trim() && shouldSkipStep3Cleaning(s));
+        let dedupedLines: string[] = crFoldedLines;
+        if (!skipStep3) {
+            const candidate: string[] = [];
+            let step3Folded = false;
+            let preLen = 0;
+            let postLen = 0;
+            for (let i = 0; i < crFoldedLines.length; ) {
+                const line = crFoldedLines[i]!;
+                if (line.trim().length === 0) {
+                    candidate.push(line);
+                    preLen += line.length + 1;
+                    postLen += line.length + 1;
+                    i++;
+                    continue;
+                }
+                let j = i + 1;
+                while (j < crFoldedLines.length && crFoldedLines[j] === line) j++;
+                const count = j - i;
+                preLen += (line.length + 1) * count;
+                if (count >= resolved.repeatLineThreshold) {
+                    const marker = `... [repeated ${count - 1} more times]`;
+                    candidate.push(line, marker);
+                    postLen += line.length + 1 + marker.length + 1;
+                    step3Folded = true;
+                } else {
+                    for (let k = 0; k < count; k++) candidate.push(line);
+                    postLen += (line.length + 1) * count;
+                }
+                i = j;
             }
-            let j = i + 1;
-            while (j < crFoldedLines.length && crFoldedLines[j] === line) {
-                j++;
+            if (step3Folded && isStep3GainWorthwhile(Math.max(0, preLen - 1), Math.max(0, postLen - 1))) {
+                dedupedLines = candidate;
             }
-            const count = j - i;
-            if (count >= resolved.repeatLineThreshold) {
-                dedupedLines.push(line);
-                dedupedLines.push(`... [repeated ${count - 1} more times]`);
-            } else {
-                for (let k = 0; k < count; k++) dedupedLines.push(line);
-            }
-            i = j;
         }
 
-        // 4. Compress excessive consecutive blank lines.
-        const finalLines: string[] = [];
-        let blankRun = 0;
-        for (const line of dedupedLines) {
-            if (line.trim().length === 0) {
-                blankRun++;
-                if (blankRun <= resolved.maxConsecutiveBlankLines) {
+        // 4. Compress excessive consecutive blank lines (skipped for diff/JSON to preserve structure).
+        let finalLines: string[] = dedupedLines;
+        if (!skipStep3) {
+            finalLines = [];
+            let blankRun = 0;
+            for (const line of dedupedLines) {
+                if (line.trim().length === 0) {
+                    blankRun++;
+                    if (blankRun <= resolved.maxConsecutiveBlankLines) finalLines.push(line);
+                } else {
+                    blankRun = 0;
                     finalLines.push(line);
                 }
-            } else {
-                blankRun = 0;
-                finalLines.push(line);
             }
         }
 
@@ -397,16 +366,11 @@ function cleanToolOutputText(
         }
     }
 
-    if (!noiseChanged && redactedCount === 0) {
-        return { text, changed: false, savedChars: 0, redactedCount: 0 };
-    }
-
-    return {
-        text: working,
-        changed: true,
-        savedChars: Math.max(0, text.length - working.length),
-        redactedCount,
-    };
+    const result: CleanTextResult = !noiseChanged && redactedCount === 0
+        ? { text, changed: false, savedChars: 0, redactedCount: 0 }
+        : { text: working, changed: true, savedChars: Math.max(0, text.length - working.length), redactedCount };
+    textCleanLru.set(rawKey, recipeKey, result, text.length);
+    return { ...result };
 }
 
 function isSyntheticAcpMessage(m: BiliMessage): boolean {
@@ -571,10 +535,9 @@ function parseRecleanRecipe(stored: string): IngestCleanRecleanRecipeV1 | undefi
     }
 }
 
-function fingerprintCleanTarget(m: BiliMessage, mode: "google-fr" | "plain"): string {
-    const h = createHash("sha256");
-    h.update(mode);
-    h.update("\0");
+function visitCleanTarget(m: BiliMessage, mode: "google-fr" | "plain", write: (s: string) => void): void {
+    write(mode);
+    write("\0");
     if (mode === "google-fr" && Array.isArray(m.rawGoogleParts)) {
         for (let idx = 0; idx < m.rawGoogleParts.length; idx++) {
             const raw = m.rawGoogleParts[idx];
@@ -584,58 +547,66 @@ function fingerprintCleanTarget(m: BiliMessage, mode: "google-fr" | "plain"): st
                 const visited = new Set<object>();
                 const walkHash = (node: unknown, depth: number): void => {
                     if (typeof node === "string") {
-                        h.update("s:");
-                        h.update(String(node.length));
-                        h.update(":");
-                        h.update(node);
-                        h.update("\0");
+                        write(`s:${node.length}:`);
+                        write(node);
+                        write("\0");
                         return;
                     }
-                    if (depth >= MAX_JSON_WALK_DEPTH || node === null || typeof node !== "object") return;
-                    if (visited.has(node)) return;
+                    if (depth >= MAX_JSON_WALK_DEPTH || node === null || typeof node !== "object" || visited.has(node)) return;
                     visited.add(node);
                     try {
                         if (Array.isArray(node)) {
-                            h.update(`[${node.length}:`);
+                            write(`[${node.length}:`);
                             for (let i = 0; i < node.length; i++) walkHash(node[i], depth + 1);
-                            h.update("]");
+                            write("]");
                         } else if (isPlainRecord(node)) {
                             const keys = orderedRecordKeys(node, depth === 0);
-                            h.update("{");
+                            write("{");
                             for (const key of keys) {
                                 if (SKIPPED_MEDIA_AND_SIG_KEYS.has(key)) continue;
-                                h.update(key);
-                                h.update("=");
+                                write(`${key}=`);
                                 walkHash(node[key], depth + 1);
                             }
-                            h.update("}");
+                            write("}");
                         }
                     } finally {
                         visited.delete(node);
                     }
                 };
-                h.update(`p${idx}.r:`);
+                write(`p${idx}.r:`);
                 walkHash(fr.response, 0);
             }
             if (Array.isArray(fr.parts)) {
                 for (let subIdx = 0; subIdx < fr.parts.length; subIdx++) {
                     const sub = fr.parts[subIdx];
                     if (!isPlainRecord(sub) || isGoogleMediaFrPart(sub) || typeof sub.text !== "string") continue;
-                    h.update(`p${idx}.f${subIdx}:`);
-                    h.update(String(sub.text.length));
-                    h.update(":");
-                    h.update(sub.text);
-                    h.update("\0");
+                    write(`p${idx}.f${subIdx}:${sub.text.length}:`);
+                    write(sub.text);
+                    write("\0");
                 }
             }
         }
     }
     const baseText = splitTrailingAbsorbPrompt(readMessageText(m)).base;
-    h.update("t:");
-    h.update(String(baseText.length));
-    h.update(":");
-    h.update(baseText);
+    write(`t:${baseText.length}:`);
+    write(baseText);
+}
+
+function fingerprintCleanTarget(m: BiliMessage, mode: "google-fr" | "plain"): string {
+    const h = createHash("sha256");
+    visitCleanTarget(m, mode, (s) => { h.update(s); });
     return h.digest("hex").slice(0, 32);
+}
+
+function quickTargetKey(m: BiliMessage, mode: "google-fr" | "plain"): { key: string; shortHash: string; len: number } {
+    const h = createHash("sha256");
+    let len = 0;
+    visitCleanTarget(m, mode, (s) => {
+        h.update(s);
+        len += s.length;
+    });
+    const hex = h.digest("hex");
+    return { key: `${len}:${hex}`, shortHash: hex.slice(0, 32), len };
 }
 
 function encodeRecleanRecipe(
@@ -873,7 +844,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
     m: T,
     cfg: Required<IngestCleanConfig>,
     noiseClean: boolean,
-): { message: T; storedValue: string; savedChars: number; redactedCount: number } | undefined {
+): { message: T; patch: GoogleResponsePatch; storedValue: string; savedChars: number; redactedCount: number } | undefined {
     if (!Array.isArray(m.rawGoogleParts)) return undefined;
     const partPatchesV1: Record<string, Record<string, string>> = {};
     const partPatchesV2: Record<string, GooglePartPatchV2> = {};
@@ -1043,6 +1014,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
           };
     return {
         message: withUpdatedText(m, absorbTail ? `${nextText}${absorbTail}` : nextText, { rawGoogleParts: nextParts }),
+        patch,
         storedValue: JSON.stringify(patch),
         savedChars: totalSaved,
         redactedCount: totalRedacted,
@@ -1167,15 +1139,19 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
     for (let i = 0; i < messages.length; i++) {
         const m = messages[i]!;
         const id = m.id;
+        const isEligibleTool = m.role === "tool" && !isSyntheticAcpMessage(m);
+        const markSeen = (): void => {
+            if (isEligibleTool && typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
+                seenSet.add(id);
+                nextLedger.seenIds.push(id);
+            }
+        };
 
         // 0a. Messages already covered by an active compression block are replaced
         // by summaries downstream and never emitted on the wire — skip replaying or
         // caching heavy cleaned payloads for them.
         if (coveredIds !== undefined && typeof id === "string" && id.length > 0 && coveredIds.has(id)) {
-            if (!seenSet.has(id)) {
-                seenSet.add(id);
-                nextLedger.seenIds.push(id);
-            }
+            markSeen();
             out[i] = m;
             continue;
         }
@@ -1187,10 +1163,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             typeof m.text === "string" &&
             (isStoredPlaceholderText(m.text) || m.text.startsWith(ABSORBED_SUMMARY_PREFIX))
         ) {
-            if (typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
-                seenSet.add(id);
-                nextLedger.seenIds.push(id);
-            }
+            markSeen();
             out[i] = m;
             continue;
         }
@@ -1204,11 +1177,26 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                     recipe.__acpIngestCleanRecleanV1 === "google-fr" && hasGoogleFunctionResponse(m)
                         ? "google-fr"
                         : "plain";
+                const rawQuick = quickTargetKey(m, targetMode);
+                const cachedReplay = recipeReplayLru.get(rawQuick.key, stored);
+                if (cachedReplay !== undefined) {
+                    if (cachedReplay.kind === "already-cleaned") {
+                        out[i] = m;
+                    } else if (cachedReplay.kind === "google-fr") {
+                        out[i] = applyGooglePatchToMessage(m, cachedReplay.patch);
+                    } else {
+                        const { tail: absorbTail } = splitTrailingAbsorbPrompt(readMessageText(m));
+                        out[i] = applyPlainStringToMessage(m, absorbTail ? `${cachedReplay.text}${absorbTail}` : cachedReplay.text);
+                    }
+                    replayedCount++;
+                    continue;
+                }
                 if (
                     recipe.cleanedHash !== undefined &&
                     targetMode === recipe.__acpIngestCleanRecleanV1 &&
-                    fingerprintCleanTarget(m, targetMode) === recipe.cleanedHash
+                    rawQuick.shortHash === recipe.cleanedHash
                 ) {
+                    recipeReplayLru.set(rawQuick.key, stored, { kind: "already-cleaned" }, rawQuick.len);
                     out[i] = m;
                     replayedCount++;
                     continue;
@@ -1216,15 +1204,26 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                 const recipeCfg = recipeToConfig(recipe, cfg.maxLedgerEntries);
                 if (targetMode === "google-fr") {
                     const replayed = cleanGoogleToolMessage(m, recipeCfg, recipe.noiseClean);
-                    out[i] = replayed ? replayed.message : m;
+                    if (replayed) {
+                        warmRecipeReplayCache(m, replayed.message, "google-fr", stored, { kind: "google-fr", patch: replayed.patch }, rawQuick);
+                        out[i] = replayed.message;
+                    } else {
+                        recipeReplayLru.set(rawQuick.key, stored, { kind: "already-cleaned" }, rawQuick.len);
+                        out[i] = m;
+                    }
                 } else {
                     const rawText = readMessageText(m);
                     if (typeof rawText === "string") {
                         const { base: baseText, tail: absorbTail } = splitTrailingAbsorbPrompt(rawText);
                         const res = cleanToolOutputText(baseText, recipeCfg, { noiseClean: recipe.noiseClean });
-                        out[i] = res.changed
-                            ? applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text)
-                            : m;
+                        if (res.changed) {
+                            const updatedMsg = applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text);
+                            warmRecipeReplayCache(m, updatedMsg, "plain", stored, { kind: "plain", text: res.text }, rawQuick);
+                            out[i] = updatedMsg;
+                        } else {
+                            recipeReplayLru.set(rawQuick.key, stored, { kind: "already-cleaned" }, rawQuick.len);
+                            out[i] = m;
+                        }
                     } else {
                         out[i] = m;
                     }
@@ -1255,28 +1254,20 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             cfg.redactSecrets &&
             typeof id === "string" &&
             redactedSet.has(id) &&
-            m.role === "tool" &&
-            !isSyntheticAcpMessage(m);
+            isEligibleTool;
         if (wasSentRaw && !needsDecompressReRedact) {
-            if (!seenSet.has(id)) {
-                seenSet.add(id);
-                nextLedger.seenIds.push(id);
-            }
+            markSeen();
             if (m.role === "tool") skippedAlreadySentCount++;
             out[i] = m;
             continue;
         }
 
-        // 3. Brand-new live-zone message (or decompressed re-redaction): record as seen.
-        if (typeof id === "string" && id.length > 0 && !seenSet.has(id)) {
-            seenSet.add(id);
-            nextLedger.seenIds.push(id);
-        }
-
-        if (m.role !== "tool" || isSyntheticAcpMessage(m)) {
+        // 3. Only register & evaluate actual eligible tool messages (never non-tool or synthetic ACP messages).
+        if (!isEligibleTool) {
             out[i] = m;
             continue;
         }
+        markSeen();
 
         const toolName = effectiveToolName(m);
         const noiseClean = !needsDecompressReRedact && !isToolExcludedFromIngestClean(toolName, cfg.excludeTools);
@@ -1290,16 +1281,13 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
             if (cleaned) {
                 if (typeof id === "string" && id.length > 0) {
                     const hadRedaction = cleaned.redactedCount > 0;
-                    nextLedger.cleanedById[id] =
-                        cleaned.storedValue.length > MAX_INLINE_CLEANED_ENTRY_CHARS
-                            ? encodeRecleanRecipe(
-                                  "google-fr",
-                                  cfg,
-                                  noiseClean,
-                                  hadRedaction,
-                                  fingerprintCleanTarget(cleaned.message, "google-fr"),
-                              )
-                            : cleaned.storedValue;
+                    if (cleaned.storedValue.length > MAX_INLINE_CLEANED_ENTRY_CHARS) {
+                        const recipeJson = encodeRecleanRecipe("google-fr", cfg, noiseClean, hadRedaction, fingerprintCleanTarget(cleaned.message, "google-fr"));
+                        nextLedger.cleanedById[id] = recipeJson;
+                        warmRecipeReplayCache(m, cleaned.message, "google-fr", recipeJson, { kind: "google-fr", patch: cleaned.patch });
+                    } else {
+                        nextLedger.cleanedById[id] = cleaned.storedValue;
+                    }
                     if (hadRedaction) markRedacted(id);
                 }
                 out[i] = cleaned.message;
@@ -1320,16 +1308,13 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                 const updatedMsg = applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text);
                 if (typeof id === "string" && id.length > 0) {
                     const hadRedaction = (res.redactedCount ?? 0) > 0;
-                    nextLedger.cleanedById[id] =
-                        res.text.length > MAX_INLINE_CLEANED_ENTRY_CHARS
-                            ? encodeRecleanRecipe(
-                                  "plain",
-                                  cfg,
-                                  noiseClean,
-                                  hadRedaction,
-                                  fingerprintCleanTarget(updatedMsg, "plain"),
-                              )
-                            : res.text;
+                    if (res.text.length > MAX_INLINE_CLEANED_ENTRY_CHARS) {
+                        const recipeJson = encodeRecleanRecipe("plain", cfg, noiseClean, hadRedaction, fingerprintCleanTarget(updatedMsg, "plain"));
+                        nextLedger.cleanedById[id] = recipeJson;
+                        warmRecipeReplayCache(m, updatedMsg, "plain", recipeJson, { kind: "plain", text: res.text });
+                    } else {
+                        nextLedger.cleanedById[id] = res.text;
+                    }
                     if (hadRedaction) markRedacted(id);
                 }
                 out[i] = updatedMsg;

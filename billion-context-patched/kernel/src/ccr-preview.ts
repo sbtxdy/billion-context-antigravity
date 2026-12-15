@@ -7,6 +7,28 @@
  * Prompt Cache prefixes remain stable across turns and replays.
  */
 
+import {
+  BENIGN_ZERO_LOG_RE,
+  BODY_ERROR_LINE_RE,
+  CODE_SYMBOL_LINE_RE,
+  DIAGNOSTIC_ERROR_LOG_LINE_RE,
+  DIFF_GIT_HEADER_RE,
+  DIFF_NOISE_FILE_RE,
+  FILE_READ_TOOL_RE,
+  HIGH_SIGNAL_LOG_LINE_RE,
+  LARGE_JSON_EDGE_ERROR_FIELD_RE,
+  LARGE_JSON_EDGE_ERROR_RE,
+  LARGE_JSON_OK_TRUE_RE,
+  LEADING_ERROR_RE,
+  LINE_NUMBER_PREFIX_RE,
+  NON_ERROR_BODY_TOOL_RE,
+  NONZERO_EXIT_RE,
+  normalizeBareToolName,
+  patternHasLiteralUppercase,
+  READ_ONLY_SEARCH_TOOL_RE,
+  unquoteDiffPath,
+} from "./ccr-preview-patterns.js";
+
 export type CcrPreviewTier = "json" | "diff" | "code" | "log" | "prose";
 
 export interface ErrorDetectionResult {
@@ -59,33 +81,6 @@ export const DEFAULT_SLICE_MAX_LINES = 200;
 export const HARD_SLICE_MAX_LINES = 500;
 const MAX_PATTERN_LENGTH = 256;
 
-const FILE_READ_TOOL_RE =
-  /^(?:read|read_file|read_slices|quick_outline|view_file|view_file_outline|view_code_item|cat|head|tail|open_file)$/i;
-
-const READ_ONLY_SEARCH_TOOL_RE =
-  /^(?:batch_search|grep|grep_search|find_by_name|find_files|list_dir|glob|ripgrep|rg|search_files|ast_grep|ls|bm_read|bm_search|bm_find|bm_list|bm_context|mcp_qmd_(?:query|get|multi_get)|qmd_(?:query|get|multi_get))$/i;
-
-const NON_ERROR_BODY_TOOL_RE =
-  /^(?:enter_plan_mode|exit_plan_mode|update_steps|update_focus|ask_question|notify_user)$/i;
-
-const LEADING_ERROR_RE =
-  /^(?:Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError|FAIL|FAILED|FATAL|PANIC|Exception|Traceback \(most recent call last\)|error\[E\d+\]|npm ERR!|ERR!|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ECONNREFUSED|ETIMEDOUT|Command failed|exit status [1-9]\d*|Exit code:?\s*[1-9]\d*)(?:\b|:|\s)/i;
-
-const NONZERO_EXIT_RE =
-  /(?:^|\n)\s*(?:(?:command|process)\s+exited\s+with\s+(?:non-zero\s+status|code)|exit(?:ed with)?\s+(?:code|status)|return\s*code)\s*[:=]?\s*[1-9]\d*\b/i;
-
-const BODY_ERROR_LINE_RE =
-  /(?:^|\n)(?:\s*(?:FAIL\s+|✖\s+|not ok \d+\b|error\[E\d+\]:|test result: FAILED\.|thread '[^']+' panicked at |Traceback \(most recent call last\):|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|UnhandledPromiseRejection|AssertionError\b|npm ERR!)|[^\n]*(?:\berror TS\d+:|:\s*error\[E\d+\]:|\b[1-9]\d*\s+failed\b|ℹ\s+fail\s+[1-9]\d*\b))/;
-
-const HIGH_SIGNAL_LOG_LINE_RE =
-  /(?:\b(?:ERROR|WARN(?:ING)?|FAIL(?:ED)?|FATAL|PANIC|PASS(?:ED)?|SUMMARY|TOTAL|TESTS?|PASSED|SKIPPED|EXIT(?:ED)?\s+(?:CODE|STATUS))\b|error(?:\[E\d+\]|\s+TS\d+):|^\s*(?:not ok \d+|ok \d+|✓|✔|✗|✖|--- (?:FAIL|PASS):))/i;
-
-const BENIGN_ZERO_LOG_RE =
-  /\b(?:0|zero|no)\s+(?:failed|failures?|errors?)\b|\b(?:fail(?:ed)?|errors?)\s*[:=]\s*0\b|ℹ\s+fail\s+0\b|\berror[-_ ]?free\b/i;
-
-const DIAGNOSTIC_ERROR_LOG_LINE_RE =
-  /(?:^\s*(?:FAIL\s+|✖\s+|✗\s+|not ok \d+\b|--- FAIL:\s+|FAIL\t|FAILED\s+\S|FATAL[:\s]|PANIC[:\s]|Traceback \(most recent call last\):|AssertionError\b|TypeError:|ReferenceError:|SyntaxError:|RangeError:|npm ERR!|error\[E\d+\]:)|(?:\b(?:ERROR|FATAL|PANIC)\b|error\s+TS\d+:|(?:exited\s+with\s+(?:non-zero\s+status|code)|exit\s+(?:code|status)\s*[:=]?\s*)[1-9]\d*\b|\b[1-9]\d*\s+(?:failed|errors?)\b|ℹ\s+fail\s+[1-9]\d*\b))/i;
-
 const BENIGN_ZERO_GLOBAL_RE = new RegExp(BENIGN_ZERO_LOG_RE.source, "gi");
 
 function isTier1DiagnosticLine(line: string): boolean {
@@ -96,16 +91,6 @@ function isTier1DiagnosticLine(line: string): boolean {
   }
   return true;
 }
-
-const CODE_SYMBOL_LINE_RE =
-  /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+\w+|class\s+\w+|interface\s+\w+|type\s+\w+\s*=|enum\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\(|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+\w+|(?:async\s+)?def\s+\w+|func\s+(?:\([^)]+\)\s*)?\w+|module\.exports\b)/;
-
-const LINE_NUMBER_PREFIX_RE = /^\s*\d+[:|\t]/;
-const LARGE_JSON_EDGE_ERROR_RE =
-  /(?<!\\)"(?:isError|is_error)"\s*:\s*true\b|(?<!\\)"ok"\s*:\s*false\b|(?<!\\)"(?:exitCode|exit_code)"\s*:\s*-?[1-9]\d*\b/;
-const LARGE_JSON_OK_TRUE_RE = /(?<!\\)"ok"\s*:\s*true\b/;
-const LARGE_JSON_EDGE_ERROR_FIELD_RE =
-  /(?<!\\)"error"\s*:\s*(?:\{|"(?:[ \t]|\\[tnr])*(?:[^"\\\s]|\\[^tnr]))/;
 
 /** UTF-16 surrogate-safe string slice: never splits a high/low surrogate pair. */
 function safeSlice(text: string, maxUnits: number): string {
@@ -198,15 +183,6 @@ export function countLinesFast(text: string): number {
     idx = text.indexOf("\n", idx + 1);
   }
   return lines;
-}
-
-function normalizeBareToolName(toolName: string): string {
-  const tail = toolName.split(/[./:]/).pop() ?? toolName;
-  const dunder = tail.lastIndexOf("__");
-  const afterDunder = dunder >= 0 ? tail.slice(dunder + 2) : tail;
-  return afterDunder
-    .replace(/^mcp_(?:agyrs_agyrs_|agyrs_|basic[-_]memory_)/i, "")
-    .replace(/^agyrs_/i, "");
 }
 
 function isFileReadTool(toolName?: string, kind?: string): boolean {
@@ -860,9 +836,6 @@ function splitBoundedLines(text: string): {
   };
 }
 
-const DIFF_NOISE_FILE_RE =
-  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap)$/i;
-
 function tryBuildDiffPreview(
   lines: string[],
   maxLines: number,
@@ -884,7 +857,7 @@ function tryBuildDiffPreview(
   let removed = 0;
 
   const recordFile = (rawPath: string) => {
-    const clean = rawPath.replace(/^[ab]\//, "").trim();
+    const clean = unquoteDiffPath(rawPath);
     if (!clean || clean === "/dev/null") return;
     currentIsNoise = DIFF_NOISE_FILE_RE.test(clean);
     if (currentIsNoise) {
@@ -901,17 +874,19 @@ function tryBuildDiffPreview(
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
       hasDiffGit = true;
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (m && m[2]) recordFile(m[2]);
+      const m = DIFF_GIT_HEADER_RE.exec(line);
+      if (m) {
+        const bPath = m[3] ? m[3].replace(/\\(["\\])/g, "$1") : m[4];
+        if (bPath) recordFile(bPath);
+      }
     } else if (line.startsWith("--- ")) {
       hasMinusHeader = true;
-      lastMinusPath = line.slice(4).replace(/^a\//, "").trim();
+      lastMinusPath = unquoteDiffPath(line.slice(4));
     } else if (line.startsWith("+++ ")) {
       hasPlusHeader = true;
-      const rawPlus = line.slice(4).trim();
-      const plusClean = rawPlus.replace(/^b\//, "");
+      const plusClean = unquoteDiffPath(line.slice(4));
       if (!hasDiffGit) {
-        recordFile(plusClean === "/dev/null" ? lastMinusPath : rawPlus);
+        recordFile(plusClean === "/dev/null" ? lastMinusPath : plusClean);
       } else if (plusClean && plusClean !== "/dev/null") {
         currentIsNoise = DIFF_NOISE_FILE_RE.test(plusClean);
       }
@@ -1019,7 +994,7 @@ function buildCodePreview(
 }
 
 function looksLikeLog(lines: string[], kind?: string): boolean {
-  if (kind === "shell output" || kind === "search results") return true;
+  if (kind === "shell output" || kind === "search results" || kind === "search output") return true;
   let hits = 0;
   const sample = lines.slice(0, 60);
   for (const l of sample) {
@@ -1390,7 +1365,10 @@ export function sliceStoredText(
           "unsafe regex pattern (nested quantifiers or backreferences are not allowed)",
       };
     }
-    const flags = /[A-Z]/.test(options.pattern) ? "" : "i";
+    const hasUnicodeProp = /\\[pP]\{/.test(options.pattern);
+    const flags =
+      (patternHasLiteralUppercase(options.pattern) ? "" : "i") +
+      (hasUnicodeProp ? "u" : "");
     let re: RegExp;
     try {
       re = new RegExp(options.pattern, flags);

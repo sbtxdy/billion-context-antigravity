@@ -1,4 +1,4 @@
-import { ANCHORED_SUMMARY_RULE, DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, LEAN_HOW_TO_COMPRESS, SELF_COMPACT_RUBRIC_RULE, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type PackSurface, type Prompts, type ToolPrompts } from "acp-kernel";
+import { ANCHORED_SUMMARY_RULE, DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, LEAN_HOW_TO_COMPRESS, SELF_COMPACT_RUBRIC_RULE, TIER2_COMPACT_RULES, TIER3_COMPACT_RULES, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type NudgePromptSections, type PackSurface, type Prompts, type ToolPrompts } from "acp-kernel";
 import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
 import { configDir } from "./paths.js";
@@ -117,6 +117,8 @@ export function mergeCompress(
         selfCompactRubric: pick("selfCompactRubric"),
         compactPrompt: pick("compactPrompt"),
         deferInLoopFoldRefresh: pick("deferInLoopFoldRefresh"),
+        cjkWeightedGates: pick("cjkWeightedGates"),
+        partialPrefixCommit: pick("partialPrefixCommit"),
         ingestClean: ingestCleanLevels.length > 0 ? Object.assign({}, ...ingestCleanLevels) : undefined,
         batchPrune: batchPruneLevels.length > 0 ? Object.assign({}, ...batchPruneLevels) : undefined,
         compressAudit: compressAuditLevels.length > 0 ? Object.assign({}, ...compressAuditLevels) : undefined,
@@ -211,6 +213,21 @@ const COMPACT_MEDIA_REFS_BULLET =
 
 const COMPACT_AUDITED_CLEAN_BULLET =
     "- Audited clean files: for reviewed files with no issues, keep a compact \"Audited clean: path1, path2\" list so you do not re-read them after folding.";
+
+/** Compact default nudge sections for Google lanes where the full standing
+ *  compress system prompt is already injected in `systemInstruction` (avoids
+ *  re-embedding ~7.6KB of duplicate philosophy/HOW TO COMPRESS + bloated T2/T3
+ *  rules across latched nudges). Explicit `surface.nudgeSections` still win. */
+export const GOOGLE_SLIM_NUDGE_DEFAULTS: Readonly<NudgePromptSections> = Object.freeze({
+    efficiencyNote:
+        "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.",
+    emergencyHeader:
+        "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.",
+    howToCompress:
+        "Follow the Compression Philosophy & HOW TO COMPRESS rules in the system prompt.",
+    t2Rules: TIER2_COMPACT_RULES,
+    t3Rules: TIER3_COMPACT_RULES,
+});
 
 const COMPACT_TOOL_PROMPTS: ToolPrompts = {
     compress: {
@@ -558,6 +575,8 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             // resolved kernel config (panel PUT and file edits were both inert).
             maxSummaryLength: s.maxSummaryLength ?? base.compress.maxSummaryLength,
             minSummaryLength: s.minSummaryLength ?? base.compress.minSummaryLength,
+            ...(s.cjkWeightedGates !== undefined ? { cjkWeightedGates: s.cjkWeightedGates } : {}),
+            ...(s.partialPrefixCommit !== undefined ? { partialPrefixCommit: s.partialPrefixCommit } : {}),
         },
         protectedLatestTools: s.protectedLatestTools ?? base.protectedLatestTools,
         protectedTools: s.protectedTools ?? base.protectedTools,

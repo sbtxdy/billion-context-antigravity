@@ -59,10 +59,12 @@
  * copy of itself) would silently discard newer sessions — the honest
  * rollback move stays a deliberate manual rename.
  */
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
+import { renameWithRetrySync, unlinkWithRetrySync } from "./fs-retry.js";
 import { sessionsDir } from "./paths.js";
+import { checkBackupDiskSpaceSync } from "./storage/backup-worker.js";
 import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
@@ -73,26 +75,18 @@ interface CmdResult {
     text: string;
 }
 
-function fail(text: string): CmdResult {
-    return { code: 1, text: `${text}\n` };
-}
+function fail(text: string): CmdResult { return { code: 1, text: `${text}\n` }; }
 
 function fmtBytes(n: number): string {
     if (n < 1024) return `${n} B`;
     const units = ["KiB", "MiB", "GiB"];
     let v = n / 1024;
     let i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-        v /= 1024;
-        i++;
-    }
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
     return `${v.toFixed(1)} ${units[i]}`;
 }
 
-function utcStamp(): string {
-    // 20261121-110530 (UTC) — sortable, filesystem-safe.
-    return new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-}
+function utcStamp(): string { return new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15); }
 
 // --- read-only opens (same idiom as the integrity-check worker) -----------
 // Specifiers through constants: this file is bundled VERBATIM into dist,
@@ -196,7 +190,7 @@ function reserveBackupPath(dir: string, stamp: string): { pending: string; publi
         // Another writer may already have published this slot. Check while
         // holding its reservation so concurrent backups cannot replace it.
         if (!existsSync(published)) return { pending, published };
-        unlinkSync(pending);
+        unlinkWithRetrySync(pending);
     }
 }
 
@@ -212,6 +206,7 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
     let outPath: string;
     let size: number;
     try {
+        checkBackupDiskSpaceSync(outDir, dbPath);
         const slot = reserveBackupPath(outDir, utcStamp());
         pending = slot.pending;
         outPath = slot.published;
@@ -229,14 +224,12 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
         const verdict = quickCheckVerdict(pending);
         if (!verdict.ok) return fail(`backup FAILED its own quick_check (${verdict.detail}) — the source db was not touched`);
         size = statSync(pending).size;
-        renameSync(pending, outPath);
+        renameWithRetrySync(pending, outPath);
         pending = undefined; // the name can now be reserved by another writer
     } catch (err) {
         return fail(`backup failed while snapshotting ${dbPath}: ${String((err as Error)?.message ?? err)}`);
     } finally {
-        if (pending) {
-            try { unlinkSync(pending); } catch { /* an interrupted staging file is outside retention */ }
-        }
+        if (pending) { try { unlinkWithRetrySync(pending); } catch { /* staging outside retention */ } }
     }
 
     // Retention: newest `keep` snapshots survive, oldest pruned.
@@ -251,12 +244,7 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
         })
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const { path: p } of snapshots.slice(keep)) {
-        try {
-            unlinkSync(p);
-            pruned.push(p);
-        } catch {
-            /* report-only */
-        }
+        try { unlinkWithRetrySync(p); pruned.push(p); } catch { /* report-only */ }
     }
     const data = {
         ok: true,
@@ -298,11 +286,47 @@ function quarantineEntries(dbPath: string, ts: string): QuarantineEntry[] {
     ];
     for (const [from, to] of pairs) {
         if (existsSync(from)) {
-            renameSync(from, to);
+            renameWithRetrySync(from, to);
             moved.push({ from, to });
         }
     }
     return moved;
+}
+
+/** Retain at most `maxKeep` (default 1) newest `index.db.corrupt-*` quarantine
+ *  sets alongside dbPath, deleting older `.corrupt-*` files and their `-wal`,
+ *  `-shm`, and `.chk` companions. */
+export function pruneCorruptDbSiblings(dbPath: string, keepBase?: string, maxKeep = 1): string[] {
+    const dir = dirname(dbPath);
+    const prefix = `${basename(dbPath)}.corrupt-`;
+    const keepKey = keepBase ? basename(keepBase).slice(prefix.length) : undefined;
+    const cap = Math.max(0, Math.floor(maxKeep));
+    const groups = new Map<string, { files: string[]; newestMtimeMs: number }>();
+    let entries: string[];
+    try { entries = readdirSync(dir); } catch { return []; }
+    for (const name of entries) {
+        if (!name.startsWith(prefix)) continue;
+        const key = name.slice(prefix.length).replace(/(?:-wal|-shm|\.chk)$/, "");
+        if (!key) continue;
+        const full = join(dir, name);
+        const mtimeMs = statSync(full, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+        const g = groups.get(key) ?? { files: [], newestMtimeMs: 0 };
+        g.files.push(full);
+        if (mtimeMs > g.newestMtimeMs) g.newestMtimeMs = mtimeMs;
+        groups.set(key, g);
+    }
+    const ordered = [...groups.entries()].sort(([ka, ga], [kb, gb]) => {
+        if (ka === keepKey) return -1;
+        if (kb === keepKey) return 1;
+        return (gb.newestMtimeMs - ga.newestMtimeMs) || kb.localeCompare(ka);
+    });
+    const removed: string[] = [];
+    for (const [, g] of ordered.slice(cap)) {
+        for (const f of g.files) {
+            try { unlinkWithRetrySync(f); removed.push(f); } catch { /* best-effort */ }
+        }
+    }
+    return removed;
 }
 
 function restoreQuarantinedEntries(entries: QuarantineEntry[]): string[] {
@@ -312,7 +336,7 @@ function restoreQuarantinedEntries(entries: QuarantineEntry[]): string[] {
         try {
             if (existsSync(to)) {
                 if (existsSync(from)) rmSync(from, { force: true });
-                renameSync(to, from);
+                renameWithRetrySync(to, from);
             }
         } catch (err) {
             failures.push(`${to} -> ${from}: ${String((err as Error)?.message ?? err)}`);
@@ -386,14 +410,8 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
     let staging: string | null = null;
     let pending: string | null = null;
     const discard = (): void => {
-        if (pending !== null) {
-            try { unlinkSync(pending); } catch { /* best effort */ }
-            pending = null;
-        }
-        if (staging !== null) {
-            try { rmSync(staging, { recursive: true, force: true }); } catch { /* best effort */ }
-            staging = null;
-        }
+        if (pending !== null) { try { unlinkWithRetrySync(pending); } catch { /* best effort */ } pending = null; }
+        if (staging !== null) { try { rmSync(staging, { recursive: true, force: true }); } catch { /* best effort */ } staging = null; }
     };
 
     if (hasWal) {
@@ -436,7 +454,7 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
     let sessionsVerified: number | null;
     try {
         if (hasWal) {
-            renameSync(pending!, dbPath); // same directory as index.db: atomic
+            renameWithRetrySync(pending!, dbPath); // same directory as index.db: atomic
             pending = null;
             sessionsVerified = countSessions(dbPath);
         } else {
@@ -453,6 +471,7 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
         throw new Error(`${msg} (quarantine rollback failed: ${rbFailures.join("; ")}; quarantined=${moved.join(", ")}${pending ? `; pending=${pending}` : ""})`);
     }
     discard(); // staging is surplus once the swap is done
+    pruneCorruptDbSiblings(dbPath, `${dbPath}.corrupt-${ts}`);
     const after = quickCheckVerdict(dbPath);
     if (!after.ok) {
         // A verified source that fails after restore is a filesystem problem,
@@ -848,11 +867,7 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
             .map((r) => String(r.name ?? ""))
             .filter(Boolean);
     } catch {
-        try {
-            src.close();
-        } catch {
-            /* ignore */
-        }
+        try { src.close(); } catch { /* ignore */ }
         return fail("cannot enumerate the corrupt database's tables (sqlite_master unreadable) — no salvage possible; restore from a backup if one exists");
     }
     const ordered = tableDependencyOrder(src, tables);
@@ -875,33 +890,17 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
             migrateSchema(fresh);
             reports = ordered.map((t) => salvageTable(src, fresh, t));
         } finally {
-            try {
-                fresh.close();
-            } catch {
-                /* ignore */
-            }
+            try { fresh.close(); } catch { /* ignore */ }
         }
     } catch (err) {
-        try {
-            src.close();
-        } catch {
-            /* ignore */
-        }
-        try {
-            unlinkSync(tmpPath);
-        } catch {
-            /* ignore */
-        }
+        try { src.close(); } catch { /* ignore */ }
+        try { unlinkWithRetrySync(tmpPath); } catch { /* ignore */ }
         return fail(`salvage aborted mid-run: ${String((err as Error)?.message ?? err)} — the corrupt file is untouched, no swap happened`);
     }
     src.close();
     const verdict = quickCheckVerdict(tmpPath);
     if (!verdict.ok) {
-        try {
-            unlinkSync(tmpPath);
-        } catch {
-            /* ignore */
-        }
+        try { unlinkWithRetrySync(tmpPath); } catch { /* ignore */ }
         return fail(`the salvaged database FAILED its own quick_check (${verdict.detail}) — swap aborted, the corrupt file is untouched`);
     }
     const lost = reports.reduce((a, r) => a + r.rowsLost, 0);
@@ -920,20 +919,17 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
     const movedEntries = quarantineEntries(dbPath, ts);
     const moved = movedEntries.map((e) => e.to);
     try {
-        renameSync(tmpPath, dbPath);
+        renameWithRetrySync(tmpPath, dbPath);
     } catch (err) {
         const rbFailures = restoreQuarantinedEntries(movedEntries);
         if (rbFailures.length === 0) {
-            try {
-                unlinkSync(tmpPath);
-            } catch {
-                /* ignore */
-            }
+            try { unlinkWithRetrySync(tmpPath); } catch { /* ignore */ }
             throw err;
         }
         const msg = String((err as Error)?.message ?? err);
         throw new Error(`${msg} (quarantine rollback failed: ${rbFailures.join("; ")}; quarantined=${moved.join(", ")}; tmp=${tmpPath})`);
     }
+    pruneCorruptDbSiblings(dbPath, `${dbPath}.corrupt-${ts}`);
     const data = {
         ok: complete,
         mode: "salvage",
