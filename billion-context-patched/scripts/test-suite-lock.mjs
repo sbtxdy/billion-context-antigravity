@@ -44,7 +44,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -236,14 +236,26 @@ export function listTestFiles(root = ROOT) {
     return out;
 }
 
+/** Resolve node --test concurrency: explicit BILI_TEST_CONCURRENCY wins; on
+ *  Windows default to min(8, max(2, cores-1)) to prevent process-spawn thrash
+ *  from tripping 15s readiness watchdogs. */
+export function resolveTestConcurrency(env = process.env) {
+    const raw = String(env.BILI_TEST_CONCURRENCY ?? "").trim();
+    if (/^\d+$/.test(raw) && Number(raw) >= 1) return Number(raw);
+    const cores = Math.max(1, availableParallelism());
+    if (process.platform === "win32") return Math.max(2, Math.min(8, cores - 1));
+    return Math.max(1, cores - 1);
+}
+
 /** The exact invocation the `test` script runs (exported: the regression test
  *  pins that both preload hooks stay wired). */
-export function realSuiteArgs() {
+export function realSuiteArgs(env = process.env) {
     return [
         "--import", "./tests/preload-storage-baseline.mjs",
         "--import", "./tests/preload-test-env.mjs",
         "--import", "tsx",
         "--test",
+        `--test-concurrency=${resolveTestConcurrency(env)}`,
         ...listTestFiles(),
     ];
 }

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
+import { forgetSessionState } from "./lifecycle.js";
 import * as path from "node:path";
 import { flatFileNameFor, type PersistedEnvelope } from "acp-kernel/persist";
 import { log as loggerLog } from "../logger.js";
@@ -219,6 +220,7 @@ export function unifiedRemoveOnly(host: PersistHost, id: string): boolean {
     if (!had) return false;
     host.durabilityArms.delete(id);
     host.liveShadow().remove(id);
+    forgetSessionState(host, id);
     return true;
 }
 
@@ -248,5 +250,6 @@ export async function removeSession(host: PersistHost, id: string): Promise<{ en
     const files = await findSessionFiles(host, id, meta);
     if (unifiedAvailable) host.liveShadow().remove(id);
     await removeSessionFiles(host, id, meta);
+    forgetSessionState(host, id);
     return { envelopeFound: files.length > 0 || envelope !== null, unifiedHadRows };
 }

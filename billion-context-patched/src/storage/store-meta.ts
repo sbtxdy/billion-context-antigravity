@@ -446,9 +446,11 @@ export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
         nextBlockId: number;
         blocks: number;
     }>;
+    const WEB_SUMMARY_CACHE_MAX = 1024;
     const seenIds = new Set<string>();
     const dirtyIds: string[] = [];
     const sigById = new Map<string, string>();
+    const rowById = new Map<string, WebSummaryRow>();
     for (const h of headers) {
         seenIds.add(h.sessionId);
         const sig = `${h.updatedAt}|${h.status}|${h.nextBlockId}|${h.blocks}|${h.title ?? ""}|${h.hostTitle ?? ""}|${h.label ?? ""}|${h.protocol ?? ""}|${h.origin ?? ""}`;
@@ -456,6 +458,11 @@ export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
         const cached = host.state.webSummaryCache.get(h.sessionId);
         if (!cached || cached.sig !== sig) {
             dirtyIds.push(h.sessionId);
+        } else {
+            // LRU touch: re-insert so hot entries stay at the MRU tail.
+            host.state.webSummaryCache.delete(h.sessionId);
+            host.state.webSummaryCache.set(h.sessionId, cached);
+            rowById.set(h.sessionId, cached.row);
         }
     }
     for (const cachedId of host.state.webSummaryCache.keys()) {
@@ -553,14 +560,22 @@ export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
                 activeCompressedTokens: r.activeCompressed ?? 0,
                 egressRecords: 0,
             };
+            rowById.set(r.sessionId, row);
             const sig = sigById.get(r.sessionId);
-            if (sig !== undefined) host.state.webSummaryCache.set(r.sessionId, { sig, row });
+            if (sig !== undefined) {
+                host.state.webSummaryCache.delete(r.sessionId);
+                host.state.webSummaryCache.set(r.sessionId, { sig, row });
+                if (host.state.webSummaryCache.size > WEB_SUMMARY_CACHE_MAX) {
+                    const oldestKey = host.state.webSummaryCache.keys().next().value;
+                    if (oldestKey !== undefined) host.state.webSummaryCache.delete(oldestKey);
+                }
+            }
         }
     }
     const out: WebSummaryRow[] = [];
     for (const h of headers) {
-        const entry = host.state.webSummaryCache.get(h.sessionId);
-        if (entry) out.push(entry.row);
+        const row = rowById.get(h.sessionId);
+        if (row) out.push(row);
     }
     return out;
 }

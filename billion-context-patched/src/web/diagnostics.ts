@@ -48,7 +48,7 @@ import { configFile, defaultLogFile } from "../paths.js";
 import { listSessions } from "../session.js";
 import { safePrefix, safeSuffix } from "../text-safe.js";
 import { storageDiagnosticsLines } from "../storage/runtime-status.js";
-import { BUILD_COMMIT, PACKAGE_NAME, VERSION } from "../version.js";
+import { getBuildCommit, PACKAGE_NAME, VERSION } from "../version.js";
 
 const GITHUB_NEW_ISSUE_URL = "https://github.com/ranxianglei/billion-context/issues/new";
 const STORAGE_LOG_TAIL_LINES = 12;
@@ -76,7 +76,7 @@ function baseLines(): string[] {
     return [
         `=== ${PACKAGE_NAME} diagnostics ===`,
         `generated: ${new Date().toISOString()}`,
-        `bili version: ${VERSION} (commit ${BUILD_COMMIT})`,
+        `bili version: ${VERSION} (commit ${getBuildCommit()})`,
         `node: ${process.version}`,
         `platform: ${process.platform} ${process.arch}`,
         `os: ${os.type()} ${os.release()}`,
@@ -165,6 +165,9 @@ const CONFLICT_LOG_PATTERNS = [
     "codex local auto-compaction detected",
     "codex compact intercepted",
     "codex compact forge failed",
+    "v1internal",
+    "thoughtSignature",
+    "HTTP 429",
 ];
 
 function conflictLogTail(lines: string[]): string[] {

@@ -590,7 +590,7 @@ test("#4608: the collapsible tree shows roots until a branch is opened; chips co
     assert.equal(api.renderCollapSvg([], {}, "").html, "", "an empty forest renders nothing");
 });
 
-test("#4608: buildTreePane wires the two drawings beside the pre-rendered panels", () => {
+test("#4608: buildTreePane wires the two drawings beside lazy #bd-panels container", () => {
     const api = loadPaneApi();
     const fam: PaneBlock[] = [
         { blockId: "r1", tier: 1, active: true, topic: "root topic" },
@@ -600,7 +600,8 @@ test("#4608: buildTreePane wires the two drawings beside the pre-rendered panels
     assert.ok(pane.includes('id="tree-graph"') && !pane.includes('id="tree-graph" hidden'), "the tree reading shows by default");
     assert.ok(pane.includes('id="tree-list" hidden'), "the classic list starts under the tree");
     assert.ok(pane.includes('class="block-item block-node tier-1"'), "the classic list keeps the master-folded rows");
-    assert.equal((pane.match(/class="bd-panel"/g) || []).length, 2, "one pre-rendered panel per block");
+    assert.ok(pane.includes('<div id="bd-panels"></div>'), "side panels render lazily on click instead of pre-rendering all blocks");
+    assert.equal((pane.match(/class="bd-panel"/g) || []).length, 0, "zero pre-rendered side panels on initial paint");
     assert.ok(pane.includes('data-mode="tree"') && pane.includes('data-mode="list"'), "mode switch offers both readings");
     assert.ok(!pane.includes("flame-stage"), "no flame leftovers in the pane");
     assert.ok(pane.includes('id="tm-expand-all"'), "expand/collapse controls ship with the tree mode");

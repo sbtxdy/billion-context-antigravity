@@ -17,7 +17,7 @@ import {
 } from "acp-kernel";
 import { coreToGoogle, GOOGLE_SIGNATURE_BYPASS, googleToCore, type BiliMessage, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
 import { resolveRequestConfig } from "../src/compress-settings.ts";
-import { parseCompressSettings, type ProviderRoutes, type ProxyOptions } from "../src/config.ts";
+import { parseCompressSettings, parseRouteEntry, resolveModelEntryOnRoute, type ModelEntry, type ProviderRoutes, type ProxyOptions } from "../src/config.ts";
 import {
     runCompressLoop,
     type CompressLoopAdapter,
@@ -104,16 +104,38 @@ test("P0 config: bili-antigravity.json calibrates Gemini 4 to 512000, keeps Clau
         "notify_user",
     ]);
 
-    const models = ag.models ?? {};
-    const geminiKeys = Object.keys(models).filter((m) => m.startsWith("gemini-"));
-    const claudeKeys = Object.keys(models).filter((m) => m.startsWith("claude-"));
-    assert.ok(geminiKeys.length >= 20, "Gemini 4 models present");
-    assert.ok(claudeKeys.length >= 7, "Claude 840K models present");
-    for (const m of geminiKeys) {
-        assert.equal(models[m]?.context, 512_000, `${m} must use decimal 512000 ceiling`);
+    const parsedAg = parseRouteEntry(ag);
+    assert.ok(parsedAg, "Antigravity route entry parses");
+    const geminiSamples = [
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon",
+        "gemini-pro-orchestrator-neon",
+        "gemini-4-carbon-xhigh",
+        "gemini-4-argon-high",
+        "gemini-4-helix-xhigh",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-tiered-high",
+        "gemini-4-hydrogen-sonar",
+    ];
+    const claudeSamples = [
+        "claude-opus-5-5-high",
+        "claude-opus-5-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+    ];
+    for (const m of geminiSamples) {
+        const entry: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAg, m).entry;
+        assert.equal(entry?.context, 512_000, `${m} must resolve to decimal 512000 ceiling`);
     }
-    for (const m of claudeKeys) {
-        assert.equal(models[m]?.context, 840_000, `${m} must remain 840000`);
+    assert.equal(resolveModelEntryOnRoute(parsedAg, "gemini-4-hydrogen").entry?.compress?.nudgeMinUsage, "60%");
+    assert.equal(resolveModelEntryOnRoute(parsedAg, "gemini-4-hydrogen-xhigh").entry?.compress?.nudgeMinUsage, "60%");
+    for (const m of claudeSamples) {
+        const entry: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAg, m).entry;
+        assert.equal(entry?.context, 840_000, `${m} must resolve to 840000`);
     }
 });
 

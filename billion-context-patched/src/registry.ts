@@ -50,6 +50,9 @@ const ANTIGRAVITY_BUILTIN_COST_FALLBACKS: CostsShape = {
     "google/gemini-4-helix": { input: 1.25, output: 10.0, cache_read: 0.0625 },
     "anthropic/claude-opus-5-5": { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 },
     "anthropic/claude-sonnet-5-5": { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 },
+    "anthropic/claude-haiku-5-5": { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 },
+    "anthropic/claude-opus-4-6": { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+    "anthropic/claude-sonnet-4-6": { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
     "anthropic/claude-fable-5-2": { input: 10.0, output: 50.0, cache_read: 0.5, cache_write: 12.5 },
 };
 const FAILED_FETCH_BACKOFF_MS = 10 * 60 * 1000;

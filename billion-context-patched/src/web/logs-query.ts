@@ -41,6 +41,8 @@ interface LogQueryOptions {
     winSec: number;
     /** Max physical lines returned (the NEWEST part of the selection). */
     n: number;
+    /** Optional minimum severity filter ("warn" matches [warn]+[error]; "error" matches [error]). */
+    level?: "warn" | "error";
 }
 
 interface LogQueryResult {
@@ -141,6 +143,14 @@ class ContextSelector {
     }
 }
 
+const LOG_ERROR_RE = /\[error\]|^\S+\s+error\b/i;
+const LOG_WARN_OR_ERROR_RE = /\[(?:warn|error)\]|^\S+\s+(?:warn|error)\b/i;
+
+function matchesLogLevel(line: string, level: "warn" | "error" | undefined): boolean {
+    if (!level) return true;
+    return level === "error" ? LOG_ERROR_RE.test(line) : LOG_WARN_OR_ERROR_RE.test(line);
+}
+
 /** Query the retained log set. `files` is the generation list, oldest first —
  *  the same order the previous materialized array held. */
 export async function queryLogFiles(
@@ -151,7 +161,13 @@ export async function queryLogFiles(
 ): Promise<LogQueryResult> {
     const n = Math.max(1, Math.floor(opts.n));
     const qLower = q.toLowerCase();
-    const hitOf = (line: string): boolean => qLower.length > 0 && line.toLowerCase().includes(qLower);
+    const level = opts.level;
+    const hasFilter = qLower.length > 0 || level !== undefined;
+    const hitOf = (line: string): boolean => {
+        if (!hasFilter) return false;
+        if (level !== undefined && !matchesLogLevel(line, level)) return false;
+        return qLower.length === 0 || line.toLowerCase().includes(qLower);
+    };
     if (readOpts.onError) {
         const onError = readOpts.onError;
         let failedFiles: Set<string> | undefined;
@@ -166,7 +182,7 @@ export async function queryLogFiles(
         };
     }
 
-    if (!qLower) {
+    if (!hasFilter) {
         // Raw tail: no filter, no isMatch, no cap-related survivors beyond n.
         const tail = new Tail(n);
         let total = 0;

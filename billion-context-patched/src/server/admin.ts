@@ -20,7 +20,9 @@ import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress, normalizeUpstreamOrigin } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
-import { VERSION, BUILD_COMMIT } from "../version.js";
+import { VERSION, getBuildCommit } from "../version.js";
+import { setMaskHostsEnabled } from "../log-mask.js";
+import { setSimhashAdoptionEnabled } from "../prefix-affinity.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { invalidateSessionWebCache, listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
@@ -295,22 +297,20 @@ function applyHotReloadedOptions(
             `[passthrough] ${fresh.passthrough ? `compression turned OFF via ${source} — forwarding verbatim` : `compression re-enabled via ${source}`}`,
         );
     }
-    opts.debug = fresh.debug;
-    opts.passthrough = fresh.passthrough;
-    opts.passthroughSource = fresh.passthroughSource;
-    opts.proxy = fresh.proxy;
-    opts.proxyMode = fresh.proxyMode;
-    opts.proxySource = fresh.proxySource;
-    opts.proxyFallback = fresh.proxyFallback;
-    opts.auxProxyFallback = fresh.auxProxyFallback;
-    opts.compress = fresh.compress;
-    opts.compat = fresh.compat;
-    opts.streamErrorShape = fresh.streamErrorShape;
-    opts.degenerateTurn = fresh.degenerateTurn;
-    opts.dumpSse = fresh.dumpSse;
-    opts.promptCache = fresh.promptCache;
-    opts.imageBilling = fresh.imageBilling;
-    opts.imageTokenCap = fresh.imageTokenCap;
+    opts.debug = fresh.debug; opts.log = fresh.log;
+    opts.maskHosts = fresh.maskHosts; setMaskHostsEnabled(fresh.maskHosts ?? true);
+    opts.modelContextLimit = fresh.modelContextLimit;
+    Object.assign(opts.kernelConfig, fresh.kernelConfig);
+    opts.subagentSplit = fresh.subagentSplit; opts.personaSplit = fresh.personaSplit;
+    opts.forkAdoption = fresh.forkAdoption; opts.resumeInheritance = fresh.resumeInheritance;
+    opts.affinitySimhash = fresh.affinitySimhash; setSimhashAdoptionEnabled(fresh.affinitySimhash ?? true);
+    opts.passthrough = fresh.passthrough; opts.passthroughSource = fresh.passthroughSource;
+    opts.proxy = fresh.proxy; opts.proxyMode = fresh.proxyMode; opts.proxySource = fresh.proxySource;
+    opts.proxyFallback = fresh.proxyFallback; opts.auxProxyFallback = fresh.auxProxyFallback;
+    opts.compress = fresh.compress; opts.compat = fresh.compat;
+    opts.streamErrorShape = fresh.streamErrorShape; opts.degenerateTurn = fresh.degenerateTurn;
+    opts.dumpSse = fresh.dumpSse; opts.promptCache = fresh.promptCache;
+    opts.imageBilling = fresh.imageBilling; opts.imageTokenCap = fresh.imageTokenCap;
     resetProxyCache(); resetRoutingDiagCaches();
     for (const k of Object.keys(opts.routes)) delete opts.routes[k];
     Object.assign(opts.routes, fresh.routes);
@@ -415,8 +415,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/stats") return sendStats(res);
     if (req.method === "GET" && req.url?.startsWith("/__bili/cache-report")) return sendCacheReport(res, req.url);
     if (req.method === "GET" && req.url?.startsWith("/__bili/session-report")) return sendSessionReport(res, req.url);
-    if (req.method === "GET" && req.url === "/__bili/status") return sendStatus(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined);
-    if (req.method === "GET" && req.url === "/__bili/overview") return sendOverview(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined);
+    if (req.method === "GET" && req.url === "/__bili/status") return sendStatus(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined, ctx.bootConfigSnapshot);
+    if (req.method === "GET" && req.url === "/__bili/overview") return sendOverview(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined, ctx.bootConfigSnapshot);
     // #5146: per-host upstream health (alerts + open circuits) for DSH's frame-level
     // banner — loopback-gated like every other /__bili/* route above. The DSH
     // renderer polls this CROSS-ORIGIN from its own web port, so echo the
@@ -434,7 +434,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && (req.url === "/__bili/sessions" || req.url?.startsWith("/__bili/sessions?"))) return sendWebSessions(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/logs")) return sendWebLogs(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/diagnostics")) return await sendDiagnostics(res, req.url);
-    if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/detail")) return sendWebSessionDetail(res, req.url);
+    const detailPathname = req.url ? req.url.split("?", 1)[0] : "";
+    if (req.method === "GET" && detailPathname.startsWith("/__bili/sessions/") && detailPathname.endsWith("/detail")) return sendWebSessionDetail(res, req.url!);
     // #4173: compact fold-edge feed for the live tree thumbnail (5s client poll).
     if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/tree")) return sendWebSessionTree(res, req.url);
     // #3917: one block's original text for the 压缩结构 tree — lazy per click, so
@@ -486,7 +487,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
         const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, lastConfigReloadedAt: reloadState.lastConfigReloadedAt, configRestartRequired: reloadState.configRestartRequired, configEpoch: reloadState.loadedConfigEpoch, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: getBuildCommit(), instanceId, pid: process.pid, startedAt: instanceStartedAt, lastConfigReloadedAt: reloadState.lastConfigReloadedAt, configRestartRequired: reloadState.configRestartRequired, configEpoch: reloadState.loadedConfigEpoch, auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     if (req.method === "GET" && req.url === "/__bili/dashboard-health") {
@@ -526,7 +527,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify({
             ok: true,
             version: VERSION,
-            commit: BUILD_COMMIT,
+            commit: getBuildCommit(),
             pid: process.pid,
             startedAt: instanceStartedAt,
             lastConfigReloadedAt: reloadState.lastConfigReloadedAt,
@@ -906,7 +907,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/memory") return await sendMemoryReport(res);
     if (isAdminPath) {
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT } }));
+        res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: getBuildCommit() } }));
         return;
     }
 }
@@ -1024,11 +1025,13 @@ async function handleSplitBrainAck(req: http.IncomingMessage, res: http.ServerRe
 async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     let peakRssBytes: number | null = null;
     try {
-        const status = fs.readFileSync("/proc/self/status", "utf8");
-        const m = status.match(/VmHWM:\s+(\d+) kB/);
+        const m = fs.readFileSync("/proc/self/status", "utf8").match(/VmHWM:\s+(\d+) kB/);
         if (m) peakRssBytes = Number(m[1]) * 1024;
     } catch {
-        // non-linux: peak stays null
+        try {
+            const maxRss = process.resourceUsage().maxRSS;
+            if (typeof maxRss === "number" && Number.isFinite(maxRss) && maxRss > 0) peakRssBytes = maxRss * 1024;
+        } catch { /* unavailable */ }
     }
     const mu = process.memoryUsage();
     const report = memoryReport();
@@ -1094,7 +1097,7 @@ function sendStats(res: http.ServerResponse): void {
     res.end(JSON.stringify({ sessions, unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
-async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHost?: string): Promise<void> {
+async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string, bootSnapshot?: Record<string, string>): Promise<void> {
     res.writeHead(200, { "content-type": "application/json" });
     const splitWarnings = splitSessionWarnings(listSessions());
     for (const w of splitWarnings) {
@@ -1103,10 +1106,10 @@ async function sendStatus(res: http.ServerResponse, _opts: ProxyOptions, laneHos
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire() }, null, 2));
+    res.end(JSON.stringify({ version: VERSION, commit: getBuildCommit(), origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource }, alerts: getUpstreamAlerts(), storage: storageStatusWire(), configRestartRequired: getConfigReloadState(opts, bootSnapshot).configRestartRequired }, null, 2));
 }
 
-async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
+async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string, bootSnapshot?: Record<string, string>): Promise<void> {
     let overview;
     try {
         overview = await buildOverview();
@@ -1121,13 +1124,14 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         overview,
         version: VERSION,
         origin: laneHost ?? null,
-        commit: BUILD_COMMIT,
+        commit: getBuildCommit(),
         resolverWedge: getResolverWedgeState(),
         inFlight: totalInFlight(),
         conflicts: summarizeConflicts(listSessions()),
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),
         storage: storageStatusWire(),
+        configRestartRequired: getConfigReloadState(opts, bootSnapshot).configRestartRequired,
     }, null, 2));
 }
 
@@ -1200,6 +1204,8 @@ async function sendWebSessions(res: http.ServerResponse, req: http.IncomingMessa
 async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage): Promise<void> {
     const u = new URL(req.url ?? "/__bili/logs", "http://localhost");
     const q = (u.searchParams.get("q") ?? "").trim();
+    const rawLevel = (u.searchParams.get("level") ?? "").trim().toLowerCase();
+    const level: "warn" | "error" | undefined = rawLevel === "warn" || rawLevel === "error" ? rawLevel : undefined;
     const fullDownload = u.searchParams.get("raw") === "1" && u.searchParams.get("all") === "1";
     let n = Number(u.searchParams.get("lines") ?? "500");
     if (!Number.isFinite(n) || n <= 0) n = 500;
@@ -1258,7 +1264,7 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
         }
         return;
     }
-    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n }, { onError: onReadError });
+    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n, level }, { onError: onReadError });
     if (u.searchParams.get("raw") === "1") {
         res.writeHead(200, {
             "content-type": "text/plain; charset=utf-8",
@@ -1289,15 +1295,18 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
 }
 
 async function sendWebSessionDetail(res: http.ServerResponse, url: string): Promise<void> {
+    const u = new URL(url, "http://localhost");
+    const pathname = u.pathname;
     const prefix = "/__bili/sessions/";
     const suffix = "/detail";
     let id = "";
     try {
-        id = decodeURIComponent(url.slice(prefix.length, -suffix.length));
+        id = decodeURIComponent(pathname.slice(prefix.length, -suffix.length));
     } catch {
         // malformed percent-encoding → treat as unknown session (404 below)
     }
-    const detail = await buildSessionDetail(id);
+    const includeHandoffHtml = u.searchParams.get("includeHandoff") === "1";
+    const detail = await buildSessionDetail(id, { includeHandoffHtml });
     if (!detail) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: `unknown session: ${id}` }));

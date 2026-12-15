@@ -1,4 +1,6 @@
+import path from "node:path";
 import { defaultConfig } from "acp-kernel";
+import { configFile } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
@@ -266,7 +268,11 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env, fileConfig = l
         advisoryUrl: env.BILI_ADVISORY_URL || fileConfig.advisoryUrl || undefined,
         releaseNotesUrl: env.BILI_RELEASE_NOTES_URL || fileConfig.releaseNotesUrl || undefined,
         remoteAnnouncementsUrl: env.BILI_ANNOUNCEMENTS_URL || fileConfig.remoteAnnouncementsUrl || undefined,
-        logFile: env.ACP_LOG_FILE !== undefined ? (env.ACP_LOG_FILE || undefined) : fileConfig.logFile,
+        logFile: env.ACP_LOG_FILE !== undefined
+            ? (env.ACP_LOG_FILE || undefined)
+            : (typeof fileConfig.logFile === "string" && fileConfig.logFile.trim()
+                ? path.resolve(path.dirname(configFile()), fileConfig.logFile.trim())
+                : undefined),
         mitm: {
             enabled: (env.BILI_MITM ?? (fileConfig.mitm?.enabled === false ? "0" : "1")) !== "0",
             domains: dedupeDomains([

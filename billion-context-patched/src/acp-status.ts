@@ -16,7 +16,7 @@ import { preCompactionArchiveOf, statusInputBaseline } from "./session.js";
 import { liveCompressionRanges, type AcpStatusCtx } from "./live-ranges.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
-import { VERSION, BUILD_COMMIT } from "./version.js";
+import { VERSION, getBuildCommit } from "./version.js";
 import { storageStatusLabel } from "./persist.js";
 import { storageStatusWire } from "./storage/runtime-status.js";
 import { toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -119,7 +119,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         originalMessages: ctx.compressMessages ?? ctx.messages,
         meta: {
             pack: ctx.session.meta.activePack ?? "default",
-            host: `billion-context ${VERSION} (${BUILD_COMMIT})`,
+            host: `billion-context ${VERSION} (${getBuildCommit()})`,
         },
     });
     if (wantProtectedMass) {

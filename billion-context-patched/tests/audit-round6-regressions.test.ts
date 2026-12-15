@@ -33,6 +33,8 @@ import { applyCompressSettings, mergeCompress } from "../src/compress-settings.t
 import { parseCompressInput } from "../src/compress-tool.ts";
 import {
     captureRestartConfigValues,
+    parseRouteEntry,
+    resolveModelEntryOnRoute,
     diffRestartRequiredKeys,
     loadOptions,
     parseCompressSettings,
@@ -1140,24 +1142,27 @@ test("R6-5: SessionStore saveWritesInFlight ref-counts overlapping writes and dr
 // ---------------------------------------------------------------------------
 
 test("R6-6: RESTART_REQUIRED_CONFIG_KEYS + diffRestartRequiredKeys + POST /reload + dashboard quick-message-ts stay symmetric", async () => {
-    assert.equal(RESTART_REQUIRED_CONFIG_KEYS.length, 15);
-    assert.ok(RESTART_REQUIRED_CONFIG_KEYS.includes("modelContextLimit"));
+    assert.equal(RESTART_REQUIRED_CONFIG_KEYS.length, 7);
+    assert.ok(RESTART_REQUIRED_CONFIG_KEYS.includes("port"));
+    assert.ok(RESTART_REQUIRED_CONFIG_KEYS.includes("logFile"));
+    assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes("modelContextLimit" as never));
     assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes("streamErrorShape" as never));
     assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes("degenerateTurn" as never));
 
     const snap = captureRestartConfigValues(
-        { modelContextLimit: 512_000, compress: { messageTimestamps: false } },
+        { port: 8787, modelContextLimit: 512_000, compress: { messageTimestamps: false } },
         {},
     );
-    assert.equal(snap["modelContextLimit"], "512000");
+    assert.equal(snap["port"], "8787");
+    assert.equal(snap["modelContextLimit"], undefined);
     assert.equal(snap["compress.messageTimestamps"], "false");
 
     const diff = diffRestartRequiredKeys(
-        { modelContextLimit: 512_000, compat: { streamErrorShape: "error", degenerateTurn: "reject" }, dumpSse: undefined, compress: { messageTimestamps: false } },
-        { modelContextLimit: 256_000, compat: { streamErrorShape: "completion", degenerateTurn: "passthrough" }, dumpSse: "/tmp/sse", compress: { messageTimestamps: true } },
+        { port: 8787, modelContextLimit: 512_000, compat: { streamErrorShape: "error", degenerateTurn: "reject" }, dumpSse: undefined, compress: { messageTimestamps: false } },
+        { port: 8788, modelContextLimit: 256_000, compat: { streamErrorShape: "completion", degenerateTurn: "passthrough" }, dumpSse: "/tmp/sse", compress: { messageTimestamps: true } },
         {},
     );
-    assert.deepEqual(diff.sort(), ["compress.messageTimestamps", "modelContextLimit"]);
+    assert.deepEqual(diff.sort(), ["compress.messageTimestamps", "port"]);
 
     // Live POST /__bili/config/reload hot-reloads compat.* & dumpSse without flagging restartRequired
     const dir = mkdtempSync(path.join(tmpdir(), "bili-r6-6-reload-"));
@@ -1521,12 +1526,13 @@ test("R6-8: config and registry strip -sonar, -Nk, [1m]/[200k] suffixes and bili
     }
 
     const rootCfg = JSON.parse(readFileSync(path.join(REPO_ROOT, "bili-antigravity.json"), "utf8")) as {
-        providers?: Record<string, { models?: Record<string, { context?: number; output?: number }> }>;
+        providers?: Record<string, unknown>;
     };
-    const agModels = rootCfg.providers?.["https://daily-cloudcode-pa.googleapis.com"]?.models ?? {};
-    assert.ok((agModels["claude-sonnet-5-5"]?.context ?? 0) >= 840_000);
-    assert.equal(agModels["claude-haiku-5-5"]?.context, 840_000);
-    assert.equal(agModels["claude-haiku-5-5"]?.output, 64_000);
-    assert.equal(agModels["claude-fable-5-2"]?.context, 840_000);
-    assert.equal(agModels["claude-fable-5-2"]?.output, 128_000);
+    const agRoute = parseRouteEntry(rootCfg.providers?.["https://daily-cloudcode-pa.googleapis.com"]);
+    assert.ok(agRoute, "Antigravity route must parse");
+    assert.ok((resolveModelEntryOnRoute(agRoute, "claude-sonnet-5-5").entry?.context ?? 0) >= 840_000);
+    assert.equal(resolveModelEntryOnRoute(agRoute, "claude-haiku-5-5").entry?.context, 840_000);
+    assert.equal(resolveModelEntryOnRoute(agRoute, "claude-haiku-5-5").entry?.output, 64_000);
+    assert.equal(resolveModelEntryOnRoute(agRoute, "claude-fable-5-2").entry?.context, 840_000);
+    assert.equal(resolveModelEntryOnRoute(agRoute, "claude-fable-5-2").entry?.output, 128_000);
 });

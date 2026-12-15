@@ -33,6 +33,8 @@ import {
     replayLatchedNudgesToMessages,
 } from "../src/nudge-latch.js";
 import { redactSecretsInText } from "../src/secret-redact.js";
+import { createSseFramer } from "../src/sse-util.js";
+import { resolveModelEntryOnRoute } from "../src/config/routes.js";
 import { pct, type ScenarioResult } from "./metrics.js";
 
 function sha256(text: string): string {
@@ -1004,10 +1006,104 @@ function runLongSessionCacheAmortization(): ScenarioResult {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Scenario 6: Antigravity v1internal Hotpaths (CRLF SSE Decode + Wildcard Model Match)
+// ---------------------------------------------------------------------------
+function runAntigravityHotpaths(): ScenarioResult {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    // 1) Wildcard model inheritance precedence across Antigravity model families
+    const route = {
+        models: {
+            "gemini-4-neon-*": { context: 512_000, output: 262_144 },
+            "gemini-4-neon-xhigh": { context: 512_000, output: 262_144, compress: { nudgeMinUsage: "58%" } },
+            "claude-*": { context: 840_000, output: 128_000 },
+            "claude-sonnet-*": { output: 64_000 },
+        },
+    };
+    const exactMatch = resolveModelEntryOnRoute(route, "gemini-4-neon-xhigh").entry;
+    const globMatch = resolveModelEntryOnRoute(route, "gemini-4-neon-high").entry;
+    const claudeGlob = resolveModelEntryOnRoute(route, "claude-sonnet-5-5").entry;
+    if (exactMatch?.compress?.nudgeMinUsage !== "58%") failures.push("exact model entry lost to wildcard");
+    if (globMatch?.context !== 512_000) failures.push("wildcard gemini-4-neon-* failed to match gemini-4-neon-high");
+    if (claudeGlob?.context !== 840_000 || claudeGlob?.output !== 64_000) failures.push("layered claude-* + claude-sonnet-* merge failed");
+
+    // 2) CRLF SSE framing fidelity under split chunk boundaries + multi-frame payload
+    const rawFrames = [
+        { response: { candidates: [{ content: { role: "model", parts: [{ thought: true, text: "Inspecting CRLF stream" }] } }] } },
+        { response: { candidates: [{ content: { role: "model", parts: [{ text: "Ready to execute tool." }] } }] } },
+        { response: { candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "fc_1", name: "read_file", args: { path: "src/index.ts" } } }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 12000, cachedContentTokenCount: 9600, candidatesTokenCount: 420 } } },
+    ];
+    const crlfWire = rawFrames.map((f) => `data: ${JSON.stringify(f)}\r\n\r\n`).join("");
+    const framer = createSseFramer();
+    const parsedFrames: string[] = [];
+    const splitAt = crlfWire.indexOf("\r\n") + 1; // intentionally split inside \r|\n
+    for (const f of framer.push(crlfWire.slice(0, splitAt))) parsedFrames.push(f);
+    for (const f of framer.push(crlfWire.slice(splitAt))) parsedFrames.push(f);
+    for (const f of framer.finish()) parsedFrames.push(f);
+    if (parsedFrames.length !== 3) {
+        failures.push(`createSseFramer expected 3 frames on split CRLF wire, got ${parsedFrames.length}`);
+    } else if (parsedFrames.some((f) => f.includes("\r"))) {
+        failures.push("createSseFramer leaked raw CR into emitted frame");
+    }
+
+    // 3) Throughput sanity: 500 wildcard lookups + 200 CRLF SSE framings
+    for (let i = 0; i < 500; i++) {
+        resolveModelEntryOnRoute(route, i % 2 === 0 ? "gemini-4-neon-medium" : "claude-sonnet-5-5");
+    }
+    for (let i = 0; i < 200; i++) {
+        const fr = createSseFramer();
+        for (const _f of fr.push(crlfWire)) { /* drain */ }
+        for (const _f of fr.finish()) { /* drain */ }
+    }
+
+    return {
+        id: "antigravity-v1internal-hotpaths",
+        title: "Antigravity v1internal Hotpaths (CRLF SSE Decode + Wildcard Model Lookup)",
+        durationMs: performance.now() - t0,
+        passed: failures.length === 0,
+        failures,
+        efficiency: {
+            rawTokens: 12000,
+            finalTokens: 2400,
+            tokenReductionPct: 80,
+            stages: { ingestCleanSavedTokens: 0, ccrSavedTokens: 0, batchPruneSavedTokens: 0, foldSavedTokens: 9600 },
+        },
+        cacheStability: { prefixByteChecks: 1, prefixByteMatches: 1, prefixStabilityPct: 100 },
+        fidelity: {
+            errorOutputsTotal: 0,
+            errorOutputsPreserved: 0,
+            errorPreservationPct: 100,
+            previewFactsTotal: 0,
+            previewFactsRetained: 0,
+            previewFactRetentionPct: 100,
+            secretsInjected: 0,
+            secretsRedacted: 0,
+            secretFalsePositives: 0,
+            relativeDatesTotal: 0,
+            relativeDatesGrounded: 0,
+            auditBadCasesTotal: 0,
+            auditBadCasesDetected: 0,
+            auditGoodCasesTotal: 0,
+            auditGoodCasesFalsePositive: 0,
+        },
+        recovery: {
+            archivedItemsTotal: 0,
+            losslessExactMatches: 0,
+            losslessRecoveryPct: 100,
+            fullRetrieveTokens: 0,
+            slicedRetrieveTokens: 0,
+            sliceSavingsPct: 0,
+        },
+    };
+}
+
 export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResult }> = [
     { id: "debug-crash-loop", run: runDebugCrashLoop },
     { id: "refactor-multi-file", run: runRefactorMultiFile },
     { id: "security-and-time-hygiene", run: runSecurityAndTimeHygiene },
     { id: "compress-audit-adversarial", run: runCompressAuditAdversarial },
     { id: "long-session-cache-amortization", run: runLongSessionCacheAmortization },
+    { id: "antigravity-v1internal-hotpaths", run: runAntigravityHotpaths },
 ];

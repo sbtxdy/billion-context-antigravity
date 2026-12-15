@@ -823,6 +823,9 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     }
     if (deletedSessionIds.size > 0) {
         forgetAffinitySessions(deletedSessionIds);
+        for (const id of deletedSessionIds) {
+            store.forgetSessionState(id);
+        }
     }
     if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.decompressFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";

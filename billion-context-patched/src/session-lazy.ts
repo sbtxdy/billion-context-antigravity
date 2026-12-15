@@ -270,16 +270,35 @@ export function lazyContentStore(
 }
 
 const residentWeights = new WeakMap<Session, { revision: number; bytes: number }>();
+const lastMessagesWeights = new WeakMap<readonly unknown[], { len: number; first: unknown; last: unknown; bytes: number }>();
 
 /** Drop cached resident byte weight for a session (called on releaseInFlight). */
 export function clearResidentWeight(session: Session): void {
     residentWeights.delete(session);
 }
 
+/** Cached byte estimate for a session's lastMessages array — avoids walking
+ *  every message subtree on metadata-only releaseInFlight cycles when the
+ *  array reference and boundary items did not change. */
+export function measureLastMessages(msgs: readonly unknown[] | undefined): number {
+    if (!msgs) return 0;
+    const len = msgs.length;
+    const first = len > 0 ? msgs[0] : undefined;
+    const last = len > 0 ? msgs[len - 1] : undefined;
+    const cached = lastMessagesWeights.get(msgs);
+    if (cached && cached.len === len && cached.first === first && cached.last === last) {
+        return cached.bytes;
+    }
+    const bytes = deepSizeOf(msgs);
+    lastMessagesWeights.set(msgs, { len, first, last, bytes });
+    return bytes;
+}
+
 /** Estimate retained objects without serializing a second giant copy. Include
  * originals and last-message caches; counting files alone misses both. */
-export function deepSizeOf(value: unknown): number {
+export function deepSizeOf(value: unknown, skipRef?: object): number {
     const seen = new WeakSet<object>();
+    if (skipRef) seen.add(skipRef);
     const size = (v: unknown): number => {
         if (typeof v === "string") return 32 + v.length * 2;
         if (!v || typeof v !== "object") return 8;
@@ -310,7 +329,10 @@ export function sessionWeight(session: Session): number {
     const revision = session.revisionEpoch ?? 0;
     const cached = residentWeights.get(session);
     if (cached?.revision === revision) return cached.bytes;
-    const bytes = deepSizeOf(session);
+    const lm = session.lastMessages;
+    const bytes = lm
+        ? deepSizeOf(session, lm) + measureLastMessages(lm)
+        : deepSizeOf(session);
     residentWeights.set(session, { revision, bytes });
     return bytes;
 }

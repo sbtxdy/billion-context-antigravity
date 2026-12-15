@@ -79,14 +79,16 @@ export async function* readLogFileLines(
             for (;;) {
                 const nl = text.indexOf("\n", start);
                 if (nl === -1) break;
-                const line = rest + text.slice(start, nl);
+                const rawLine = rest + text.slice(start, nl);
+                const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
                 rest = "";
                 if (!(skipEmpty && line.length === 0)) yield line;
                 start = nl + 1;
             }
             if (start < text.length) rest += text.slice(start);
         }
-        const last = rest + decoder.end();
+        const rawLast = rest + decoder.end();
+        const last = rawLast.endsWith("\r") ? rawLast.slice(0, -1) : rawLast;
         if (last.length > 0) yield last;
     } catch (error) {
         // Only a failure to OPEN the file is a per-file condition the caller

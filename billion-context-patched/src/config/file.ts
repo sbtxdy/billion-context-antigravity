@@ -19,17 +19,9 @@ export const RESTART_REQUIRED_CONFIG_KEYS = [
     "port",
     "upstream",
     "logFile",
-    "log",
     "sessionHeader",
     "mitm",
     "storage",
-    "subagentSplit",
-    "personaSplit",
-    "forkAdoption",
-    "affinitySimhash",
-    "resumeInheritance",
-    "maskHosts",
-    "modelContextLimit",
 ] as const;
 
 export function captureRestartConfigValues(

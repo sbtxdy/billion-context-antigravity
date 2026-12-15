@@ -224,6 +224,7 @@ function matchCanonicalModelKey(
 ): { status: "hit"; name: string } | { status: "ambiguous" } | { status: "miss" } {
     let hit: string | undefined;
     for (const name of Object.keys(models)) {
+        if (name.includes("*")) continue;
         if (canonicalModelKey(name) === targetCanon) {
             if (hit === undefined) hit = name;
             else return { status: "ambiguous" };
@@ -232,25 +233,159 @@ function matchCanonicalModelKey(
     return hit !== undefined ? { status: "hit", name: hit } : { status: "miss" };
 }
 
+function wildcardPatternToRegex(patternCanon: string): RegExp {
+    const escaped = patternCanon.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`);
+}
+
+function wildcardSpecificity(patternCanon: string): number {
+    let literal = 0;
+    for (let i = 0; i < patternCanon.length; i++) {
+        if (patternCanon.charCodeAt(i) !== 42) literal++;
+    }
+    return literal;
+}
+
+function mergeCompressOverlay(
+    base: ModelEntry["compress"],
+    over: ModelEntry["compress"],
+): ModelEntry["compress"] {
+    if (!base) return over;
+    if (!over) return base;
+    return {
+        ...base,
+        ...over,
+        ...(base.batchPrune || over.batchPrune
+            ? { batchPrune: { ...(base.batchPrune ?? {}), ...(over.batchPrune ?? {}) } }
+            : {}),
+        ...(base.ccr || over.ccr
+            ? { ccr: { ...(base.ccr ?? {}), ...(over.ccr ?? {}) } }
+            : {}),
+        ...(base.tierNudgeTokens || over.tierNudgeTokens
+            ? { tierNudgeTokens: { ...(base.tierNudgeTokens ?? {}), ...(over.tierNudgeTokens ?? {}) } }
+            : {}),
+        ...(base.priceProfile || over.priceProfile
+            ? { priceProfile: { ...(base.priceProfile ?? {}), ...(over.priceProfile ?? {}) } }
+            : {}),
+        ...(base.ingestClean || over.ingestClean
+            ? { ingestClean: { ...(base.ingestClean ?? {}), ...(over.ingestClean ?? {}) } }
+            : {}),
+        ...(base.compressAudit || over.compressAudit
+            ? { compressAudit: { ...(base.compressAudit ?? {}), ...(over.compressAudit ?? {}) } }
+            : {}),
+        ...(base.absorb || over.absorb
+            ? { absorb: { ...(base.absorb ?? {}), ...(over.absorb ?? {}) } }
+            : {}),
+        ...(base.prompts || over.prompts
+            ? { prompts: { ...(base.prompts ?? {}), ...(over.prompts ?? {}) } }
+            : {}),
+        ...(base.blockOps || over.blockOps
+            ? { blockOps: { ...(base.blockOps ?? {}), ...(over.blockOps ?? {}) } }
+            : {}),
+        ...(base.search || over.search
+            ? { search: { ...(base.search ?? {}), ...(over.search ?? {}) } }
+            : {}),
+        ...((over.minCompressRangeChars ?? over.minCompressRange ?? base.minCompressRangeChars ?? base.minCompressRange) !== undefined
+            ? { minCompressRangeChars: over.minCompressRangeChars ?? over.minCompressRange ?? base.minCompressRangeChars ?? base.minCompressRange }
+            : {}),
+    };
+}
+
+function mergeModelEntry(base: ModelEntry, over: ModelEntry): ModelEntry {
+    const merged: ModelEntry = { ...base, ...over };
+    if (base.compress !== undefined || over.compress !== undefined) {
+        merged.compress = mergeCompressOverlay(base.compress, over.compress);
+    }
+    return merged;
+}
+
+function matchWildcardEntries(
+    models: Record<string, ModelEntry>,
+    targetCanon: string,
+): { status: "hit"; entries: Array<{ name: string; entry: ModelEntry }>; topName: string } | { status: "ambiguous" } | { status: "miss" } {
+    const matches: Array<{ name: string; entry: ModelEntry; specificity: number }> = [];
+    for (const [name, entry] of Object.entries(models)) {
+        if (!name.includes("*")) continue;
+        const patCanon = canonicalModelKey(name);
+        if (patCanon.length === 0) continue;
+        if (wildcardPatternToRegex(patCanon).test(targetCanon)) {
+            matches.push({ name, entry, specificity: wildcardSpecificity(patCanon) });
+        }
+    }
+    if (matches.length === 0) return { status: "miss" };
+    matches.sort((a, b) => a.specificity - b.specificity);
+    // Refuse equal-specificity ties between distinct wildcard patterns (same
+    // safety posture as matchCanonicalModelKey).
+    for (let i = 1; i < matches.length; i++) {
+        if (matches[i].specificity === matches[i - 1].specificity) {
+            return { status: "ambiguous" };
+        }
+    }
+    return {
+        status: "hit",
+        entries: matches.map(({ name, entry }) => ({ name, entry })),
+        topName: matches[matches.length - 1].name,
+    };
+}
+
+function applyWildcardAncestors(
+    models: Record<string, ModelEntry>,
+    targetCanon: string,
+    directEntry: ModelEntry,
+): ModelEntry {
+    const wild = matchWildcardEntries(models, targetCanon);
+    if (wild.status !== "hit") return directEntry;
+    let merged = wild.entries[0].entry;
+    for (let i = 1; i < wild.entries.length; i++) {
+        merged = mergeModelEntry(merged, wild.entries[i].entry);
+    }
+    return mergeModelEntry(merged, directEntry);
+}
+
 function resolveModelEntryOnModels(
     models: Record<string, ModelEntry> | undefined,
     model: string | undefined,
 ): ResolvedModelEntry {
     if (!model || !models) return {};
-    const exact = models[model];
-    if (exact !== undefined) return { entry: exact };
     const canon = canonicalModelKey(model);
+    const exact = models[model];
+    if (exact !== undefined && !model.includes("*")) {
+        return { entry: canon.length > 0 ? applyWildcardAncestors(models, canon, exact) : exact };
+    }
     if (canon.length === 0) return {};
     const direct = matchCanonicalModelKey(models, canon);
-    if (direct.status === "hit") return { entry: models[direct.name], declaredName: direct.name, viaNormalization: true };
+    if (direct.status === "hit") {
+        return {
+            entry: applyWildcardAncestors(models, canon, models[direct.name]),
+            declaredName: direct.name,
+            viaNormalization: true,
+        };
+    }
     if (direct.status === "ambiguous") return {};
     // Guarded variant-suffix fallback: iteratively peel known inference/tier
     // suffixes (-thinking, -tiered, -xhigh, -high, -medium, -low, -\d+k, etc.)
     // without crossing major versions or distinct model lines. Ambiguity refuses.
     for (const candidate of stripModelVariantSuffixes(canon)) {
         const res = matchCanonicalModelKey(models, candidate);
-        if (res.status === "hit") return { entry: models[res.name], declaredName: res.name, viaNormalization: true };
+        if (res.status === "hit") {
+            return {
+                entry: applyWildcardAncestors(models, canon, models[res.name]),
+                declaredName: res.name,
+                viaNormalization: true,
+            };
+        }
         if (res.status === "ambiguous") return {};
+    }
+    // Layered wildcard/prefix inheritance (e.g. "claude-*" -> "claude-sonnet-*",
+    // "gemini-4-*" -> "gemini-4-hydrogen*"): merge matching patterns from least
+    // specific to most specific so family defaults are declared once.
+    const wild = matchWildcardEntries(models, canon);
+    if (wild.status === "hit") {
+        let merged = wild.entries[0].entry;
+        for (let i = 1; i < wild.entries.length; i++) {
+            merged = mergeModelEntry(merged, wild.entries[i].entry);
+        }
+        return { entry: merged, declaredName: wild.topName, viaNormalization: true };
     }
     return {};
 }

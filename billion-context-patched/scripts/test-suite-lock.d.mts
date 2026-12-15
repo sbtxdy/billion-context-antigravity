@@ -24,7 +24,8 @@ export function acquireLock(
 export function releaseLock(lockPath: string, myPid: number): Promise<void>;
 export function releaseLockSync(lockPath: string, myPid: number): void;
 export function listTestFiles(root?: string): string[];
-export function realSuiteArgs(): string[];
+export function resolveTestConcurrency(env?: NodeJS.ProcessEnv): number;
+export function realSuiteArgs(env?: NodeJS.ProcessEnv): string[];
 export function resolveProductionSessionsDir(env?: NodeJS.ProcessEnv): string;
 export function leakGuardEnabled(env?: NodeJS.ProcessEnv): boolean;
 export function snapshotSessionsTree(dir: string): Map<string, [number, number]> | null;

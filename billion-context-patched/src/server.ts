@@ -1341,11 +1341,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // writes so a graceful exit loses nothing recorded this run.
             // #5757: the await is deadline-bounded — a wedged volume must not
             // hold the exit hostage (see src/exit-deadline.ts).
-            await withExitDeadline("unified-store flushes (affinity, safety-monitor & ttl-calibration)", (async () => {
-                await flushPrefixAffinity();
-                await flushSafetyMonitor();
-                await flushTtlCalibration();
-            })());
+            await withExitDeadline("unified-store flushes (affinity, safety-monitor & ttl-calibration)", Promise.all([
+                flushPrefixAffinity(),
+                flushSafetyMonitor(),
+                flushTtlCalibration(),
+            ]));
             await drainLoggerOnExit();
             closeSessionStorage();
             servedWriter?.dispose();
@@ -1370,14 +1370,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (shuttingDown) return;
         shuttingDown = true;
         log("info", `${sig} received — flushing sessions…`);
-        // Immediately flush dirty sessions and auxiliary SQLite tables on
-        // shutdown entry so even an external stop-timeout kill keeps state warm.
-        preFlushPromise = withExitDeadline("shutdown pre-flush", (async () => {
-            await flushAllSessions({ closeStorage: false });
-            await flushPrefixAffinity();
-            await flushSafetyMonitor();
-            await flushTtlCalibration();
-        })()).catch((err) => {
+        // Immediately flush dirty sessions and auxiliary SQLite tables in
+        // parallel on shutdown entry so even an external stop-timeout kill
+        // keeps state warm without burning serial deadline budget.
+        preFlushPromise = withExitDeadline("shutdown pre-flush", Promise.all([
+            flushAllSessions({ closeStorage: false }),
+            flushPrefixAffinity(),
+            flushSafetyMonitor(),
+            flushTtlCalibration(),
+        ]).then(() => undefined)).catch((err) => {
             log("warn", `shutdown pre-flush failed: ${String(err)}`);
         });
         // Signal any in-flight online storage compaction to abort at its next

@@ -86,9 +86,14 @@ function resolveBuildCommit(): string {
     return (cachedCommit = "unknown");
 }
 
-export const BUILD_COMMIT = resolveBuildCommit();
+/** Lazily resolve the build commit so importing version.ts never spawns
+ *  synchronous git subprocesses when no build-info.json is present (e.g. tsx
+ *  test runs). Cached after first call. */
+export function getBuildCommit(): string {
+    return resolveBuildCommit();
+}
 
 /** "0.1.187 (8f9faf9e)" — the human-facing form for banners and panels. */
 export function versionWithCommit(): string {
-    return `${VERSION} (${BUILD_COMMIT})`;
+    return `${VERSION} (${getBuildCommit()})`;
 }

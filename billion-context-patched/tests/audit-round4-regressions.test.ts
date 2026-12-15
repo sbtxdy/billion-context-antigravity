@@ -209,16 +209,16 @@ test("AC-R4-1a: upstream 503 transient error rolls back pre-send estimate so ret
     }
 });
 
-test("AC-R4-1b: v1internal defaults to zero output headroom (no 25% shrink) and bili-antigravity.json pins outputHeadroomMaxPct=0", async () => {
-    // 1. Verify repository preset explicitly pins outputHeadroomMaxPct: 0.
+test("AC-R4-1b: v1internal defaults to zero output headroom (no 25% shrink) and bili-antigravity.json relies on that default", async () => {
+    // 1. Verify repository preset omits redundant outputHeadroomMaxPct (v1internal skips 25% shrink by default).
     const presetRaw = readFileSync(path.join(REPO_ROOT, "bili-antigravity.json"), "utf8");
     const preset = JSON.parse(presetRaw) as {
         providers?: Record<string, { compress?: { outputHeadroomMaxPct?: number } }>;
     };
     assert.equal(
         preset.providers?.["https://daily-cloudcode-pa.googleapis.com"]?.compress?.outputHeadroomMaxPct,
-        0,
-        "bili-antigravity.json must explicitly pin outputHeadroomMaxPct=0",
+        undefined,
+        "bili-antigravity.json should omit redundant outputHeadroomMaxPct and rely on v1internal zero-headroom default",
     );
 
     // 2. Live v1internal request WITHOUT explicit outputHeadroomMaxPct must keep full 1,048,576 window

@@ -10,7 +10,7 @@ import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
 import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
-import { VERSION, BUILD_COMMIT } from "./version.js";
+import { VERSION, getBuildCommit } from "./version.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy (Antigravity)
 
@@ -315,7 +315,7 @@ export async function main(): Promise<void> {
         return;
     }
     if (command === "version") {
-        process.stdout.write(`${VERSION} (${BUILD_COMMIT})\n`);
+        process.stdout.write(`${VERSION} (${getBuildCommit()})\n`);
         return;
     }
     if (command === "acp-cache") {

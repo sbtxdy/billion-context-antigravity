@@ -266,8 +266,9 @@ withSessionsDir("buildSessionDetail returns blocks, ledger and rendered handoff"
     assert.equal(d.blockDetails[0].compressedTokens, 1234);
     assert.equal(d.blockDetails[0].active, true);
     assert.ok(Array.isArray(d.ledger?.lines), "cache report lines array present");
-    assert.equal(typeof d.handoffHtml, "string");
-    assert.ok(d.handoffHtml.includes("Sum &lt;text&gt;"), "handoff markdown is HTML-escaped");
+    assert.equal(d.handoffHtml, "", "default detail omits server-rendered handoffHtml");
+    const dHtml = await buildSessionDetail("det-1", { includeHandoffHtml: true });
+    assert.ok(dHtml && dHtml.handoffHtml.includes("Sum &lt;text&gt;"), "handoff markdown is HTML-escaped when requested");
     assert.equal(await buildSessionDetail("nope"), null);
 });
 

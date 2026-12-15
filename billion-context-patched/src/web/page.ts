@@ -12,8 +12,9 @@ function escapeHtml(value: string): string {
 export function renderPage(origin: string, version: string, embed = false, theme?: "light" | "dark"): string {
     const o = escapeHtml(origin);
     return `<!doctype html><html lang="zh-CN"${theme ? ` data-theme="${theme}"` : ""}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/x-icon" href="/favicon.ico"><title>billion-context</title><style>${WEB_STYLES}</style></head><body${embed ? ' class="embed"' : ""}>
-<header class="topbar"><div class="brand"><span class="logo">∞</span>billion-context<span class="ver">v${version}</span></div><nav class="nav"><a href="#/overview" data-nav="overview" class="active" data-i18n="nav.overview">${zh("nav.overview")}</a><a href="#/sessions" data-nav="sessions" data-i18n="nav.sessions">${zh("nav.sessions")}</a><a href="#/config" data-nav="config" data-i18n="nav.config">${zh("nav.config")}</a><a href="#/connect" data-nav="connect" data-i18n="nav.connect">${zh("nav.connect")}</a><a href="#/logs" data-nav="logs" data-i18n="nav.logs">${zh("nav.logs")}</a></nav><div class="actions"><a class="fork-link" href="https://github.com/ranxianglei/billion-context" target="_blank" rel="noopener" data-i18n="fork.label">${zh("fork.label")}</a></div></header>
+<header class="topbar"><div class="brand"><span class="logo">∞</span>billion-context<span class="ver">v${version}</span></div><nav class="nav"><a href="#/overview" data-nav="overview" class="active" data-i18n="nav.overview">${zh("nav.overview")}</a><a href="#/sessions" data-nav="sessions" data-i18n="nav.sessions">${zh("nav.sessions")}</a><a href="#/config" data-nav="config" data-i18n="nav.config">${zh("nav.config")}</a><a href="#/connect" data-nav="connect" data-i18n="nav.connect">${zh("nav.connect")}</a><a href="#/logs" data-nav="logs" data-i18n="nav.logs">${zh("nav.logs")}</a></nav><div class="actions"><button id="theme-toggle" class="btn sm" type="button" data-i18n-title="theme.toggle_tip" title="${zh("theme.toggle_tip")}">🌓</button><a class="fork-link" href="https://github.com/ranxianglei/billion-context" target="_blank" rel="noopener" data-i18n="fork.label">${zh("fork.label")}</a></div></header>
 <div id="passthrough-banner" class="banner warn" hidden></div>
+<div id="restart-required-banner" class="banner warn" hidden></div>
 <div id="storage-degraded-banner" class="banner warn" hidden></div>
 <div id="storage-second-process-banner" class="banner warn" hidden></div>
 <div id="split-brain-banner" class="banner err" hidden></div>
@@ -38,7 +39,7 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <div class="dim small" style="margin-top:8px" data-i18n="common.price_est_note">${zh("common.price_est_note")}</div>
 <div style="margin-top:16px">
 <div class="card"><div class="card-h"><span data-i18n="ov.by_protocol">${zh("ov.by_protocol")}</span></div><div class="card-b flush"><div class="twrap tproc"><table class="data"><thead><tr><th data-i18n="common.protocol">${zh("common.protocol")}</th><th class="num" data-i18n="common.sessions">${zh("common.sessions")}</th><th class="num" data-i18n="ses.th_reqs">${zh("ses.th_reqs")}</th><th class="num" data-i18n="ov.input_tokens">${zh("ov.input_tokens")}</th><th class="num" data-i18n="ov.cached_tokens">${zh("ov.cached_tokens")}</th><th class="num" data-i18n="ses.th_hit">${zh("ses.th_hit")}</th><th class="num" data-i18n="ses.th_saved">${zh("ses.th_saved")}</th><th class="num" data-i18n="ses.th_folds">${zh("ses.th_folds")}</th></tr></thead><tbody id="protocol-body"></tbody></table></div></div></div>
-<div class="card" style="margin-top:16px"><div class="card-h"><span data-i18n="ov.ag_health">${zh("ov.ag_health")}</span><div style="display:flex;gap:8px;align-items:center"><button id="ag-backup-btn" class="btn sm" data-i18n="ov.ag_backup_btn">${zh("ov.ag_backup_btn")}</button><button id="ag-compact-btn" class="btn sm" data-i18n="ov.ag_compact_btn">${zh("ov.ag_compact_btn")}</button><button id="ag-gc-btn" class="btn sm" data-i18n="ov.ag_gc_btn">${zh("ov.ag_gc_btn")}</button></div></div><div class="card-b"><dl class="kv">
+<div class="card" style="margin-top:16px"><div class="card-h"><span data-i18n="ov.ag_health">${zh("ov.ag_health")}</span><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button id="ag-diag-copy-btn" class="btn sm" data-i18n="ov.ag_diag_copy">${zh("ov.ag_diag_copy")}</button><button id="ag-backup-btn" class="btn sm" data-i18n="ov.ag_backup_btn">${zh("ov.ag_backup_btn")}</button><button id="ag-compact-btn" class="btn sm" data-i18n="ov.ag_compact_btn">${zh("ov.ag_compact_btn")}</button><button id="ag-gc-btn" class="btn sm" data-i18n="ov.ag_gc_btn">${zh("ov.ag_gc_btn")}</button></div></div><div class="card-b"><dl class="kv">
 <div class="k" data-i18n="ov.ag_storage">${zh("ov.ag_storage")}</div><div class="v mono" id="ag-health-storage">—</div>
 <div class="k" data-i18n="ov.ag_switches">${zh("ov.ag_switches")}</div><div class="v ag-sw-list" id="ag-health-switches">—</div>
 <div class="k" data-i18n="ov.ag_pricing">${zh("ov.ag_pricing")}</div><div class="v" id="ag-health-pricing">—</div>
@@ -68,7 +69,7 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <section id="session-detail-view" hidden></section>
 </section>
 <section id="page-config" class="page" hidden>
-<div class="page-head"><div><h1 data-i18n="cfg.title">${zh("cfg.title")}</h1><div class="sub" data-i18n="cfg.sub">${zh("cfg.sub")}</div></div></div>
+<div class="page-head"><div><h1 data-i18n="cfg.title">${zh("cfg.title")}</h1><div class="sub" data-i18n="cfg.sub">${zh("cfg.sub")}</div></div><div><button id="reload-config-disk" class="btn sm" data-i18n="cfg.reload_disk">${zh("cfg.reload_disk")}</button></div></div>
 <div id="cfg-parse-error" class="banner err" hidden></div>
 <div class="card" id="card-quick"><div class="card-h"><span data-i18n="cfg.quick">${zh("cfg.quick")}</span></div><div class="card-b">
 <p class="dim small" style="margin:0 0 12px" data-i18n="cfg.quick_desc">${zh("cfg.quick_desc")}</p>
@@ -115,9 +116,12 @@ export function renderPage(origin: string, version: string, embed = false, theme
 <div class="card"><div class="card-b">
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
 <input id="log-search" type="search" class="search" placeholder="${zh("logs.filter_ph")}" data-i18n-ph="logs.filter_ph">
+<select id="log-level" style="border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:13px;background:var(--bg-muted)"><option value="" data-i18n="logs.level_all">${zh("logs.level_all")}</option><option value="warn" data-i18n="logs.level_warn">${zh("logs.level_warn")}</option><option value="error" data-i18n="logs.level_error">${zh("logs.level_error")}</option></select>
 <select id="log-lines" style="border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:13px;background:var(--bg-muted)"><option value="200">200</option><option value="500" selected>500</option><option value="1000">1000</option><option value="2000">2000</option></select>
 <label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--text-muted);cursor:pointer"><input type="checkbox" id="log-ctx" checked style="accent-color:#4a9eff"><span data-i18n="logs.ctx">${zh("logs.ctx")}</span></label>
 <label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--text-muted);cursor:pointer"><input type="checkbox" id="log-win" style="accent-color:#4a9eff"><span data-i18n="logs.win">${zh("logs.win")}</span></label>
+<label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--text-muted);cursor:pointer"><input type="checkbox" id="log-pause" style="accent-color:#4a9eff"><span data-i18n="logs.pause">${zh("logs.pause")}</span></label>
+<label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--text-muted);cursor:pointer"><input type="checkbox" id="log-follow" checked style="accent-color:#4a9eff"><span data-i18n="logs.follow">${zh("logs.follow")}</span></label>
 <span id="log-count" class="dim small"></span>
 <button id="log-dl" class="btn sm" data-i18n="logs.dl">${zh("logs.dl")}</button>
 <button id="log-dl-all" class="btn sm" data-i18n="logs.dl_all">${zh("logs.dl_all")}</button>

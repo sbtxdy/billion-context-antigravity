@@ -126,3 +126,24 @@ export function cancelPendingSave(host: PersistHost, id: string): void {
         host.drainFlushWaiters(id, false);
     }
 }
+
+/** Purge long-lived per-session tracking containers on deletion, GC, or
+ *  safe LRU eviction so multi-day runs do not leak unbounded Maps/Sets. */
+export function forgetSessionState(host: PersistHost, id: string): void {
+    const src = host.sourceFiles.get(id);
+    host.staleWarnAt.delete(id);
+    host.ownCommit.delete(id);
+    host.sourceFiles.delete(id);
+    host.preoomPending.delete(id);
+    if (src) host.preoomPending.delete(src);
+    host.forkBaseCut.delete(id);
+    host.durableRevision.delete(id);
+    host.committedMetaFp.delete(id);
+    host.capWarnAt.delete(id);
+    host.lastSaveLanded.delete(id);
+    host.durabilityArms.delete(id);
+    host.legacyAliases.delete(id);
+    for (const [label, alias] of host.legacyAliases) {
+        if (alias.id === id) host.legacyAliases.delete(label);
+    }
+}

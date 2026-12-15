@@ -13,7 +13,7 @@ import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 import { clearSessionRetrieveLoopState } from "./ccr-store.js";
 import { sessions, peekSession } from "./session-table.js";
-import { clearResidentWeight, deepSizeOf, sessionWeight, type BlockContent } from "./session-lazy.js";
+import { clearResidentWeight, deepSizeOf, measureLastMessages, sessionWeight, type BlockContent } from "./session-lazy.js";
 export { peekSession } from "./session-table.js";
 export type { BlockView, BlockContent } from "./session-lazy.js";
 export { blockContentSnapshot, LazyBlockContents, isDroppedMetadata, lazyMetadata, isDroppedContentStore, lazyContentStore, sessionWeight } from "./session-lazy.js";
@@ -1248,7 +1248,7 @@ export interface ResidentFieldBreakdown {
 
 export function residentBreakdown(session: Session): ResidentFieldBreakdown {
     const total = sessionWeight(session);
-    const lastMessages = session.lastMessages ? deepSizeOf(session.lastMessages) : 0;
+    const lastMessages = measureLastMessages(session.lastMessages);
     const pluginSnapshot = session.pluginSnapshot ? deepSizeOf(session.pluginSnapshot) : 0;
     const blockContents = deepSizeOf(session.blockContents);
     const contentStore = session.contentStore ? deepSizeOf(session.contentStore) : 0;
@@ -2454,12 +2454,16 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
-    stampEvictedWeight(oldestId, sessionWeight(s));
+    const evictedBytes = sessionWeight(s);
+    stampEvictedWeight(oldestId, evictedBytes);
+    if (!getStore().hasPending(oldestId)) {
+        getStore().forgetSessionState(oldestId);
+    }
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
     // view self-heals only on the next model request). Log it so operators can
     // correlate ctx=0 receipts with the exact moment a session left memory.
-    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${sessionWeight(s)} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
+    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${evictedBytes} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
     return true;
 }
 

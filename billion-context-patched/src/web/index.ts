@@ -1,5 +1,5 @@
 import { renderPage } from "./page.js";
-import { VERSION, BUILD_COMMIT } from "../version.js";
+import { VERSION, getBuildCommit } from "../version.js";
 
 export {
     handleConfigGet,
@@ -21,5 +21,5 @@ export function renderUI(origin: string, opts?: { embed?: boolean; theme?: "ligh
     // #2559: opts.theme pins the palette for hosts whose app-level theme is
     // invisible to the framed document's prefers-color-scheme.
     const theme = opts?.theme === "light" || opts?.theme === "dark" ? opts.theme : undefined;
-    return renderPage(origin, `${VERSION} (${BUILD_COMMIT})`, opts?.embed === true, theme);
+    return renderPage(origin, `${VERSION} (${getBuildCommit()})`, opts?.embed === true, theme);
 }

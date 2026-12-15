@@ -407,9 +407,8 @@ export const WEB_CLIENT = `(function () {
             if (res && res.restartRequired) {
                 const keys = Array.isArray(res.restartKeys) && res.restartKeys.length > 0 ? "（" + res.restartKeys.join("、") + "）" : "";
                 toast("配置已保存，修改项" + keys + "需重启代理后生效", "ok");
-            } else {
-                toast(t("cfg.saved"), "ok");
-            }
+                renderRestartBanner(true, res.restartKeys);
+            } else { toast(t("cfg.saved"), "ok"); renderRestartBanner(false); }
             loadConfig();
             return true;
         } catch (e) {
@@ -545,8 +544,13 @@ export const WEB_CLIENT = `(function () {
             });
         });
     }
+    function curTheme() { const el = document.documentElement; return (el && typeof el.getAttribute === "function" && el.getAttribute("data-theme")) || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); }
+    function applyThemeBtnIcon() { const btn = $("theme-toggle"); if (btn) btn.textContent = curTheme() === "dark" ? "☀️" : "🌙"; }
     function hydrate() {
-        document.documentElement.lang = locale;
+        const de = document.documentElement;
+        if (de) de.lang = locale;
+        if (de && typeof de.getAttribute === "function" && !de.getAttribute("data-theme") && typeof de.setAttribute === "function") { try { const s = localStorage.getItem("bili-theme"); if (s === "light" || s === "dark") de.setAttribute("data-theme", s); } catch (e) {} }
+        applyThemeBtnIcon();
         document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
         document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-ph"))); });
         document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.setAttribute("title", t(el.getAttribute("data-i18n-title"))); });
@@ -651,8 +655,6 @@ export const WEB_CLIENT = `(function () {
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
-+ (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + (s.keepalive.cadenceMs >= 60_000 ? Math.round(s.keepalive.cadenceMs / 60_000) + "min" : Math.round(s.keepalive.cadenceMs / 1000) + "s") + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
-            // #5796: long-running session — host-side history only grows, per-step cost climbs; badge points at the actionable exit.
             + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
             + '<span class="row-id">' + escapeHtml(s.id) + "</span></a>";
     }
@@ -917,7 +919,7 @@ export const WEB_CLIENT = `(function () {
             if (!recent.length) rb.innerHTML = '<tr><td colspan="13" class="dim">' + t("common.empty") + "</td></tr>";
             recent.forEach((s) => rb.appendChild(sessionRow(s, false)));
             renderBanners(d);
-            void loadDashboardHealth();
+            if (!silent) void loadDashboardHealth();
             return true;
         } catch (e) {
             lastErrMsg = friendlyMsg(e);
@@ -925,7 +927,18 @@ export const WEB_CLIENT = `(function () {
             return false;
         }
     }
+    let lastRestartKeys = [];
+    function renderRestartBanner(required, keys) {
+        const rb = $("restart-required-banner"); if (!rb) return;
+        if (required) {
+            if (Array.isArray(keys) && keys.length > 0) lastRestartKeys = keys;
+            rb.hidden = false; rb.classList.add("show");
+            const ks = lastRestartKeys.length > 0 ? ' <span class="mono">(' + escapeHtml(lastRestartKeys.join(", ")) + ")</span>" : "";
+            rb.innerHTML = "<strong>" + escapeHtml(t("sys.restart_required")) + "</strong>" + ks + " · " + escapeHtml(t("sys.restart_required_hint"));
+        } else { lastRestartKeys = []; rb.hidden = true; rb.classList.remove("show"); rb.innerHTML = ""; }
+    }
     function renderBanners(d) {
+        if (typeof d.configRestartRequired === "boolean") renderRestartBanner(d.configRestartRequired);
         const sb = $("storage-degraded-banner");
         if (sb) {
             const sg = d.storage;
@@ -1085,37 +1098,10 @@ export const WEB_CLIENT = `(function () {
         if (wb) {
             const w = d.resolverWedge;
             if (w && w.tripped) {
-                wb.hidden = false;
-                wb.classList.add("show");
-                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + t("wedge.hint");
-            } else {
-                wb.hidden = true;
-                wb.classList.remove("show");
-                wb.innerHTML = "";
-            }
+                wb.hidden = false; wb.classList.add("show");
+                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + escapeHtml((w.hosts || []).join(", ")) + '</span>' + t("wedge.desc") + t("wedge.hint");
+            } else { wb.hidden = true; wb.classList.remove("show"); wb.innerHTML = ""; }
         }
-        // #2645: the key-hostile upstream pairs learned by A/B this process
-        // (in-memory only — a restart re-probes and clears them).
-        const kb = $("pck-banner");
-        if (kb) {
-            const pcks = Array.isArray(d.pckSuppressions) ? d.pckSuppressions : [];
-            if (pcks.length > 0) {
-                kb.hidden = false;
-                kb.classList.add("show");
-                const items = pcks.slice(0, 3).map((p) => [
-                    (p.model ? '<span class="mono">' + escapeHtml(p.model) + "</span>: " : "") + '<span class="mono">' + escapeHtml(p.origin) + "</span>",
-                    p.sessions && p.sessions.length > 0 ? t("pck.sessions", { ids: escapeHtml(p.sessions.join(", ")) }) : null,
-                ].filter(Boolean).join(" ")).join(" · ");
-                kb.innerHTML = "<strong>" + t("pck.on") + '</strong> <span class="mono">' + items + "</span> " + t("pck.hint");
-            } else {
-                kb.hidden = true;
-                kb.classList.remove("show");
-                kb.innerHTML = "";
-            }
-        }
-        // #2861: host-side metering plugin notice
-        // #1682: global upstream-connection alert banner — visible on every view,
-        // one row per active alert (no stacking), dismiss per alert instance.
         latestAlerts = Array.isArray(d.alerts) ? d.alerts : [];
         renderAlertBanner();
     }
@@ -1317,23 +1303,39 @@ export const WEB_CLIENT = `(function () {
         ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => { const el = $(id); if (el) el.value = ""; });
         return refreshSessions(false, 1);
     }
+    const expandedParents = new Set();
     function renderSessionTable() {
         const rows = sessionsCache;
-        $("ses-count").textContent = hasActiveFilters()
-            ? t("ses.filtered_count", { shown: sesTotal, total: sesUnfilteredTotal })
-            : t("ses.count", { count: sesTotal });
+        $("ses-count").textContent = hasActiveFilters() ? t("ses.filtered_count", { shown: sesTotal, total: sesUnfilteredTotal }) : t("ses.count", { count: sesTotal });
         const heEl = $("ses-empty-hint");
-        if (heEl) {
-            if (hiddenEmptyN > 0) { heEl.hidden = false; heEl.textContent = t("ses.empty_hidden", { n: hiddenEmptyN }); }
-            else { heEl.hidden = true; heEl.textContent = ""; }
-        }
+        if (heEl) { if (hiddenEmptyN > 0) { heEl.hidden = false; heEl.textContent = t("ses.empty_hidden", { n: hiddenEmptyN }); } else { heEl.hidden = true; heEl.textContent = ""; } }
         const tb = $("sessions-body");
         tb.innerHTML = "";
-        if (!rows.length) {
-            tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>";
-            return;
-        }
-        rows.forEach((s) => tb.appendChild(sessionRow(s, false)));
+        if (!rows.length) { tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>"; return; }
+        if (filterValue("ses-kind") === "child") { rows.forEach((s) => tb.appendChild(sessionRow(s, false))); return; }
+        const byId = new Map(rows.map((s) => [s.id, s])), kidsByParent = new Map(), topRows = [], seen = new Set();
+        rows.forEach((s) => {
+            if (s.parentSessionId && s.parentSessionId !== s.id && byId.has(s.parentSessionId)) { const l = kidsByParent.get(s.parentSessionId) || []; l.push(s); kidsByParent.set(s.parentSessionId, l); }
+            else topRows.push(s);
+        });
+        const collectDesc = (rootId) => {
+            const out = [], q = [...(kidsByParent.get(rootId) || [])];
+            while (q.length) { const cur = q.shift(); if (seen.has(cur.id)) continue; seen.add(cur.id); out.push(cur); const sub = kidsByParent.get(cur.id); if (sub) q.push(...sub); }
+            return out;
+        };
+        const appendParent = (s) => {
+            if (seen.has(s.id)) return; seen.add(s.id);
+            const tr = sessionRow(s, false), kids = collectDesc(s.id);
+            if (kids.length > 0) {
+                const open = expandedParents.has(s.id), btn = document.createElement("button");
+                btn.type = "button"; btn.className = "child-toggle"; btn.textContent = (open ? "▾ " : "▸ ") + t("ses.children_toggle", { n: kids.length });
+                btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); open ? expandedParents.delete(s.id) : expandedParents.add(s.id); renderSessionTable(); });
+                if (tr.firstElementChild) tr.firstElementChild.appendChild(btn);
+            }
+            tb.appendChild(tr);
+            if (kids.length > 0 && expandedParents.has(s.id)) kids.forEach((c) => { const ctr = sessionRow(c, false); ctr.classList.add("child-row"); tb.appendChild(ctr); });
+        };
+        topRows.forEach(appendParent); rows.forEach(appendParent);
     }
 
     function mini(parts, label, value, good, sub, info) {
@@ -2688,9 +2690,7 @@ export const WEB_CLIENT = `(function () {
         parts.push("</div></div>");
         parts.push('</div><aside class="fd-side"><div class="card bd-card"><div class="card-h"><span>' + t("det.block_detail_title") + '</span></div><div class="card-b">');
         parts.push('<div class="dim small" id="bd-empty">' + t("det.block_side_hint") + "</div>");
-        parts.push('<div id="bd-panels">');
-        blocks.forEach(function (b) { parts.push(sidePanelHtml(b, idxOf[b.blockId])); });
-        parts.push("</div></div></div></aside></div>");
+        parts.push('<div id="bd-panels"></div></div></div></aside></div>');
         parts.push("</div></div>");
         return parts.join("");
     }
@@ -2722,7 +2722,6 @@ export const WEB_CLIENT = `(function () {
         if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
         // #2740: session-level notice — auto-mode verdicts here are bili-local, not model judgments.
         if (d.autoModeForge) kv(parts, t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt), true);
-if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
         kv(parts, t("common.upstream"), hostOf(d.upstreamOrigin) || null, true);
         kv(parts, t("det.version"), d.biliVersion || null, true);
         // #2671: absent stamp = no db copy (legacy/blocked/pre-feature) — render
@@ -2978,8 +2977,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.seam_events_tip")) + '"><b>' + t("det.seam_events", { n: seam.events.length }) + "</b></summary>"
                 + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + evHead + "</thead><tbody>");
             seam.events.forEach((ev) => {
-                const cli = ev.client ? ' · <span style="color:#0969da">' + t("det.attr_client") + " @" + ev.client.idx + " (" + ev.client.role + "/" + ev.client.cls + ", " + fmtB(ev.client.len || 0) + ")</span>" : "";
-                parts.push('<tr><td class="num">' + ev.seq + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + fmtB(ev.lcpBytes || 0) + " @ " + t("det.seam_msg", { i: ev.msgIndex != null ? ev.msgIndex : "?", prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" }) + cli + "</td></tr>");
+                const cli = ev.client ? ' · <span style="color:#0969da">' + t("det.attr_client") + " @" + escapeHtml(ev.client.idx) + " (" + escapeHtml(ev.client.role) + "/" + escapeHtml(ev.client.cls) + ", " + fmtB(ev.client.len || 0) + ")</span>" : "";
+                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + fmtB(ev.lcpBytes || 0) + " @ " + escapeHtml(t("det.seam_msg", { i: ev.msgIndex != null ? ev.msgIndex : "?", prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" })) + cli + "</td></tr>");
             });
             parts.push("</tbody></table></div></details>");
         }
@@ -2991,7 +2990,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.key_events_tip")) + '"><b>' + t("det.key_events", { n: keySw.count }) + "</b></summary>"
                 + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + kHead + "</thead><tbody>");
             keySw.events.forEach((ev) => {
-                parts.push('<tr><td class="num">' + ev.seq + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + (ev.from || "?") + " → " + (ev.to || "?") + "</td></tr>");
+                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
             parts.push("</tbody></table></div></details>");
         }
@@ -3003,7 +3002,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.prompt_events_tip")) + '"><b>' + t("det.prompt_events", { n: promptSw.count }) + "</b></summary>"
                 + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + pHead + "</thead><tbody>");
             promptSw.events.forEach((ev) => {
-                parts.push('<tr><td class="num">' + ev.seq + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + (ev.from || "?") + " → " + (ev.to || "?") + "</td></tr>");
+                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
             parts.push("</tbody></table></div></details>");
         }
@@ -3014,7 +3013,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.proj_events_tip")) + '"><b>' + t("det.proj_events", { n: projSw.count }) + "</b></summary>"
                 + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + jHead + "</thead><tbody>");
             projSw.events.forEach((ev) => {
-                parts.push('<tr><td class="num">' + ev.seq + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + (ev.from || "?") + " → " + (ev.to || "?") + "</td></tr>");
+                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
             parts.push("</tbody></table></div></details>");
         }
@@ -3178,7 +3177,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             bindHandoffActions(d);
             bindBlocksActions(d);
             bindBlockContentActions(d);
-            bindTreeModeActions();
+            bindTreeModeActions(d);
             bindDetTabs();
             bindCacheReportActions(d);
             bindSessionReportActions(d);
@@ -3367,13 +3366,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 4000);
         });
-        // Per-block copy buttons live inside <summary>, so stop propagation/toggle.
-        document.querySelectorAll(".blk-copy").forEach((btn) => {
-            const bi = Number(btn.getAttribute("data-bi") || 0);
-            const b = d.blockDetails[bi];
-            if (!b) return;
-            btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); copyText(buildBlockMd(b), btn); });
-        });
+        bindBlockCopyActions(d, document);
+    }
+    function bindBlockCopyActions(d, scope) {
+        (scope || document).querySelectorAll(".blk-copy").forEach((btn) => { const b = d.blockDetails[Number(btn.getAttribute("data-bi") || 0)]; if (b) btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); copyText(buildBlockMd(b), btn); }); });
     }
     // #3917: pane switcher for the detail page — the last-used pane survives a
     // reload so a user who lives on the tree does not re-click every visit.
@@ -3419,8 +3415,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.textContent = clamped ? t("det.tree_sum_more") : t("det.tree_sum_less");
         });
     }
-    function bindBlockContentActions(d) {
-        document.querySelectorAll(".blk-content-btn").forEach((btn) => {
+    function bindBlockContentActions(d, root) {
+        const scope = root || document;
+        scope.querySelectorAll(".blk-content-btn").forEach((btn) => {
             btn.addEventListener("click", async (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -3457,7 +3454,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             });
         });
         // #3917: message leaves — first click fetches that one message's text.
-        document.querySelectorAll(".msg-row").forEach((btn) => {
+        scope.querySelectorAll(".msg-row").forEach((btn) => {
             btn.addEventListener("click", async (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -3485,7 +3482,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // #4173 review: classic list rows start collapsed — measure each
         // row's clamp once on first expand (panels get the same treatment
         // on selection).
-        document.querySelectorAll("#tree-list .block-node").forEach((row) => {
+        if (!root) document.querySelectorAll("#tree-list .block-node").forEach((row) => {
             row.addEventListener("toggle", () => { if (row.open) fixSumClamp(row); });
         });
     }
@@ -3498,11 +3495,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     let treeViewState = null;
     let treeViewRender = null;
     let treeTipRedraw = null;
-    function bindTreeModeActions() {
+    function bindTreeModeActions(detailObj) {
         const graphView = $("tree-graph");
         const listView = $("tree-list");
         if (!graphView || !listView) return;
         const blocks = window.__biliDetailBlocks || [];
+        const blockIdxById = {};
+        blocks.forEach(function (b, i) { blockIdxById[b.blockId] = { b: b, idx: i }; });
         const btns = Array.prototype.slice.call(document.querySelectorAll(".tree-mode"));
         const expBtn = $("tm-expand-all");
         const colBtn = $("tm-collapse-all");
@@ -3610,20 +3609,20 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         treeViewRender = renderTree;
         function select(bid) {
             st.selected = bid;
-            document.querySelectorAll("#tree-graph [data-bid]").forEach(function (el) {
-                el.classList.toggle("fsel", el.getAttribute("data-bid") === bid);
-            });
+            document.querySelectorAll("#tree-graph [data-bid]").forEach(function (el) { el.classList.toggle("fsel", el.getAttribute("data-bid") === bid); });
+            const panelsHost = $("bd-panels");
             let found = null;
-            document.querySelectorAll("#bd-panels .bd-panel").forEach(function (pn) {
-                const on = pn.getAttribute("data-bid") === bid;
-                pn.hidden = !on;
-                if (on) found = pn;
-            });
-            const empty = $("bd-empty");
-            if (empty) {
-                empty.style.display = found ? "none" : "";
-                if (!found) empty.textContent = bid ? t("det.block_side_live") : t("det.block_side_hint");
+            if (panelsHost) {
+                panelsHost.querySelectorAll(".bd-panel").forEach(function (pn) { const on = pn.getAttribute("data-bid") === bid; pn.hidden = !on; if (on) found = pn; });
+                if (!found && bid && blockIdxById[bid]) {
+                    const rec = blockIdxById[bid], wrap = document.createElement("div");
+                    wrap.innerHTML = sidePanelHtml(rec.b, rec.idx);
+                    const pn = wrap.firstElementChild;
+                    if (pn) { pn.hidden = false; panelsHost.appendChild(pn); if (detailObj) { bindBlockContentActions(detailObj, pn); bindBlockCopyActions(detailObj, pn); } found = pn; }
+                }
             }
+            const empty = $("bd-empty");
+            if (empty) { empty.style.display = found ? "none" : ""; if (!found) empty.textContent = bid ? t("det.block_side_live") : t("det.block_side_hint"); }
             if (found) fixSumClamp(found);
         }
         function hitEl(e) {
@@ -4539,18 +4538,22 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     }
 
     function applyLogFilter(hq) {
-        const m = hq.match(/^(?:[?&])?q=([\\s\\S]*)$/);
-        const q = m ? decodeURIComponent(m[1]) : "";
-        const el = $("log-search");
-        if (el && el.value !== q) el.value = q;
+        let q = "", lvl = "";
+        try {
+            const sp = new URLSearchParams(String(hq || "").replace(/^[?&]/, ""));
+            q = sp.get("q") || "";
+            const rawLvl = (sp.get("level") || "").toLowerCase();
+            if (rawLvl === "warn" || rawLvl === "error") lvl = rawLvl;
+        } catch (e) { const m = hq.match(/^(?:[?&])?q=([\\s\\S]*)$/); q = m ? decodeURIComponent(m[1]) : ""; }
+        const el = $("log-search"); if (el && el.value !== q) el.value = q;
+        const lv = $("log-level"); if (lv && lv.value !== lvl) lv.value = lvl;
     }
     function logViewExtras() {
-        // Context expansion vs time window (window wins — it implies context).
-        const winChk = $("log-win");
-        const ctxChk = $("log-ctx");
-        if (winChk && winChk.checked) return "&win=120";
-        if (ctxChk && ctxChk.checked) return "&ctx=3";
-        return "";
+        const parts = [], lv = $("log-level"), winChk = $("log-win"), ctxChk = $("log-ctx");
+        if (lv && lv.value) parts.push("level=" + encodeURIComponent(lv.value));
+        if (winChk && winChk.checked) parts.push("win=120");
+        else if (ctxChk && ctxChk.checked) parts.push("ctx=3");
+        return parts.length ? "&" + parts.join("&") : "";
     }
     let logRequest = 0;
     async function loadLogs() {
@@ -4577,9 +4580,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             } else if (Array.isArray(d.isMatch)) {
                 // Filtered view: highlight hits, dim context/time-window rows.
                 bodyEl.innerHTML = rows.map(function (l, i) { return '<div class="' + (d.isMatch[i] ? "lm-hit" : "lm-ctx") + '">' + escapeHtml(l) + "</div>"; }).join("");
-            } else {
-                bodyEl.textContent = rows.join("\\n");
-            }
+            } else { bodyEl.textContent = rows.join("\\n"); }
+            const followChk = $("log-follow");
+            if (followChk && followChk.checked) bodyEl.scrollTop = bodyEl.scrollHeight;
             return true;
         } catch (e) {
             if (request !== logRequest) return true;
@@ -4623,6 +4626,34 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") chartZooms.forEach((z) => { if (z.range) z.setRange(null); }); });
 
     function initStaticHandlers() {
+        const themeBtn = $("theme-toggle");
+        if (themeBtn) themeBtn.addEventListener("click", () => {
+            const next = curTheme() === "dark" ? "light" : "dark";
+            document.documentElement.setAttribute("data-theme", next);
+            try { localStorage.setItem("bili-theme", next); } catch (e) {}
+            applyThemeBtnIcon();
+        });
+        const agDiagCopyBtn = $("ag-diag-copy-btn");
+        if (agDiagCopyBtn) agDiagCopyBtn.addEventListener("click", async () => {
+            busy(agDiagCopyBtn, true);
+            try {
+                const r = await json(API_ROOT + "/diagnostics");
+                const txt = (r && typeof r.blob === "string") ? r.blob : JSON.stringify(r, null, 2);
+                if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+                else { const ta = document.createElement("textarea"); ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+                toast(t("ov.ag_diag_copied"), "ok"); flashCopied(agDiagCopyBtn);
+            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(agDiagCopyBtn, false); }
+        });
+        const reloadDiskBtn = $("reload-config-disk");
+        if (reloadDiskBtn) reloadDiskBtn.addEventListener("click", async () => {
+            busy(reloadDiskBtn, true);
+            try {
+                const r = await json(API_ROOT + "/config/reload", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+                const needRestart = Boolean(r && r.configRestartRequired);
+                renderRestartBanner(needRestart);
+                toast(t(needRestart ? "cfg.reloaded_restart" : "cfg.reloaded"), "ok"); loadConfig();
+            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(reloadDiskBtn, false); }
+        });
         const agBackupBtn = $("ag-backup-btn");
         if (agBackupBtn) agBackupBtn.addEventListener("click", async () => {
             busy(agBackupBtn, true);
@@ -4697,6 +4728,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (lsearch) lsearch.addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLogs, 400); });
         const llines = $("log-lines");
         if (llines) llines.addEventListener("change", loadLogs);
+        const llevel = $("log-level");
+        if (llevel) llevel.addEventListener("change", loadLogs);
+        const lpause = $("log-pause");
+        if (lpause) lpause.addEventListener("change", () => { if (!lpause.checked) loadLogs(); });
+        const lfollow = $("log-follow");
+        if (lfollow) lfollow.addEventListener("change", () => { const b = $("log-body"); if (lfollow.checked && b) b.scrollTop = b.scrollHeight; });
         for (const id of ["log-ctx", "log-win"]) {
             const control = $(id);
             if (control) control.addEventListener("change", loadLogs);
@@ -4990,18 +5027,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     // #1937: failures back off exponentially (5s → 10s → … cap 60s) with a
     // persistent error strip instead of silent toast-spam retries, and a slow
     // wedged response can never stack onto an in-flight poll.
+    async function loadStatusBanners() {
+        try { const d = await json(API_ROOT + "/status"); renderBanners(d); return true; }
+        catch (e) { lastErrMsg = friendlyMsg(e); return false; }
+    }
     setInterval(async () => {
-        if (document.hidden) return;
-        if (pollBusy) return;
+        if (document.hidden || pollBusy) return;
         if (pollFailures > 0 && Date.now() < nextPollAt) return;
         pollBusy = true;
         try {
-            // #1682: keep the global alert banner fresh on every view — silent, so a
-            // restarting server cannot spam toasts from background views.
-            let ok = current === "overview" ? await loadOverview() : await loadOverview(true);
+            let ok = current === "overview" ? await loadOverview() : await loadStatusBanners();
             // A paged-down or searched list must not be clobbered by the background refresh.
             if (current === "sessions" && $("session-detail-view").hidden && sesPage === 1 && !hasActiveFilters()) ok = (await refreshSessions(false, 1)) && ok;
-            else if (current === "logs") ok = (await loadLogs()) && ok;
+            else if (current === "logs") { if (!($("log-pause") && $("log-pause").checked)) ok = (await loadLogs()) && ok; }
             // #4173: session DETAIL view → keep the in-pane tree panorama live.
             else if (current === "sessions") ok = (await refreshTreeMap()) && ok;
             if (ok) { pollFailures = 0; nextPollAt = 0; hideDataError(); }

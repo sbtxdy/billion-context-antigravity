@@ -669,4 +669,8 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
 .block-node .body { padding: 0 16px 10px 70px; }
 .block-node .blk-content-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 0 16px 8px 70px; }
 .block-node .blk-content { margin: 0 16px 12px 70px; }
+tr.child-row td:first-child { padding-left: 28px; position: relative; }
+tr.child-row td:first-child::before { content: "↳"; position: absolute; left: 12px; color: var(--text-faint); }
+.child-toggle { margin-left: 6px; padding: 1px 6px; font-size: 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-muted); color: var(--text-muted); cursor: pointer; vertical-align: middle; }
+.child-toggle:hover { border-color: var(--accent); color: var(--accent); }
 `;

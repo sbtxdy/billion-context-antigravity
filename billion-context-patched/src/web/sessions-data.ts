@@ -179,8 +179,6 @@ interface WebSessionSummary {
     /** #2202: Σ (S−σ)×requestsAfter over coverage-lost folds — the part of
      *  grossSaved that is frozen rather than accruing. */
     coverageLostFrozenTokens?: number;
-    /** #3376: idle prompt-cache keepalive snapshot state — live sessions only
-     *  (the snapshot lives in memory and dies with the process). */
 }
 
 interface WebOverview {
@@ -650,9 +648,11 @@ export function _resetDiskCacheForTest(): void {
     decodeCount = 0;
     detailDecodes = 0;
     detailInFlight.clear();
+    mergedInFlight = null;
 }
 
 export function invalidateSessionWebCache(sessionId?: string): void {
+    mergedInFlight = null;
     if (sessionId !== undefined) {
         contentCache.delete(sessionId);
         byId?.delete(sessionId);
@@ -1089,34 +1089,25 @@ function isEmptyStub(s: WebSessionSummary): boolean {
 
 let lastHiddenEmpty = 0;
 export function hiddenEmptyCount(): number { return lastHiddenEmpty; }
-
+let mergedInFlight: Promise<WebSessionSummary[]> | null = null;
 async function mergedSummaries(): Promise<WebSessionSummary[]> {
-    const out = new Map<string, WebSessionSummary>();
-    // #2960 R2.2 / #3199: full mode serves the disk side from the unified index
-    // alone (one SQL — no walk, no decode; sessions whose JSON file vanished
-    // stay listed). Shadow RECONCILES the rows against the tree inside
-    // refreshIndex (fresh rows adopted without decode; stale/unrecorded files
-    // decoded; ghost rows dropped because only files produce entries). Legacy
-    // keeps the plain bounded file walk.
-    let fromRows = false;
-    if (getStore().webSummaryBaseline() === "authoritative") {
-        const rows = getStore().unifiedWebSummaries();
-        if (rows !== null) {
-            for (const r of rows) out.set(r.sessionId, summaryFromRow(r));
-            fromRows = true;
+    if (mergedInFlight) return mergedInFlight;
+    const done = (async (): Promise<WebSessionSummary[]> => {
+        const out = new Map<string, WebSessionSummary>();
+        let fromRows = false;
+        if (getStore().webSummaryBaseline() === "authoritative") {
+            const rows = getStore().unifiedWebSummaries();
+            if (rows !== null) { for (const r of rows) out.set(r.sessionId, summaryFromRow(r)); fromRows = true; }
         }
-    }
-    if (!fromRows) {
-        const files = await ensureIndex();
-        // The index already chooses each id's freshest savedAt, then mtime.
-        // Replaying every file here would let directory order pick a stale twin.
-        for (const abs of byId?.values() ?? []) {
-            const summary = files.get(abs)?.summary;
-            if (summary) out.set(summary.id, summary);
+        if (!fromRows) {
+            const files = await ensureIndex();
+            for (const abs of byId?.values() ?? []) { const summary = files.get(abs)?.summary; if (summary) out.set(summary.id, summary); }
         }
-    }
-    for (const s of listSessions()) out.set(s.id, summaryOf(s, true));
-    return [...out.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+        for (const s of listSessions()) out.set(s.id, summaryOf(s, true));
+        return [...out.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+    })().finally(() => { if (mergedInFlight === done) mergedInFlight = null; });
+    mergedInFlight = done;
+    return done;
 }
 
 export async function buildSessionList(): Promise<WebSessionSummary[]> {
@@ -1168,6 +1159,8 @@ export async function buildSessionPage(query: SessionPageQuery): Promise<Session
             const hit =
                 (s.title ?? "").toLowerCase().includes(q) ||
                 (s.label ?? "").toLowerCase().includes(q) ||
+                (s.model ?? "").toLowerCase().includes(q) ||
+                (s.firstBlockHint ?? "").toLowerCase().includes(q) ||
                 s.id.toLowerCase().includes(q);
             if (!hit) return false;
         }
@@ -1401,16 +1394,18 @@ export async function loadSessionById(id: string): Promise<{ session: Session; l
  *  cache ledger (trajectory-chart source) + rendered handoff document.
  *  Returns null when the id is unknown (→ 404). Concurrent requests for the
  *  same id share one decode. */
-export function buildSessionDetail(id: string): Promise<WebSessionDetail | null> {
-    const existing = detailInFlight.get(id);
+export function buildSessionDetail(id: string, opts?: { includeHandoffHtml?: boolean }): Promise<WebSessionDetail | null> {
+    const includeHtml = opts?.includeHandoffHtml === true;
+    const inflightKey = includeHtml ? `${id}\0html` : id;
+    const existing = detailInFlight.get(inflightKey);
     if (existing) return existing;
     const run = (async (): Promise<WebSessionDetail | null> => {
         const found = await loadSessionById(id);
         if (!found) return null;
-        return renderDetail(found.session, found.live);
+        return renderDetail(found.session, found.live, includeHtml);
     })();
-    const done = run.finally(() => detailInFlight.delete(id));
-    detailInFlight.set(id, done);
+    const done = run.finally(() => detailInFlight.delete(inflightKey));
+    detailInFlight.set(inflightKey, done);
     return done;
 }
 
@@ -1459,7 +1454,7 @@ export async function buildSessionTree(id: string): Promise<{ blocks: WebSession
     return { blocks };
 }
 
-function renderDetail(session: Session, live: boolean): WebSessionDetail {
+function renderDetail(session: Session, live: boolean, includeHandoffHtml = false): WebSessionDetail {
     // renderHandoff reads lastMessages (a bounded snapshot) — safe for disk
     // sessions; the v2 fallback path renders header + block summaries.
     let handoffMd = "";
@@ -1684,7 +1679,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
             : {}),
         ledger: buildSessionCacheReport(session),
         handoffMd,
-        handoffHtml: markdownToHtml(handoffMd),
+        handoffHtml: includeHandoffHtml ? markdownToHtml(handoffMd) : "",
         handoffTruncated,
         ...(conflicts.length > 0 ? { conflicts } : {}),
         ...(conflictClient ? { conflictClient } : {}),

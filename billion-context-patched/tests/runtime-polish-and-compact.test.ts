@@ -2187,18 +2187,19 @@ test("AC-R2-6: pure SQLite + ingestClean folded session stays on deltaIngests ac
     }
 });
 
-test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts and dashboard putCfg displays restart toast", async () => {
-    // Part A: verify single source of truth list and PUT /__bili/config response for newly unified keys
-    assert.equal(RESTART_REQUIRED_CONFIG_KEYS.length, 15);
-    for (const k of ["forkAdoption", "maskHosts", "subagentSplit", "personaSplit", "affinitySimhash", "resumeInheritance", "modelContextLimit"] as const) {
+test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS hot-reloads pure in-memory keys and flags listener/file-handle keys", async () => {
+    // Part A: verify single source of truth list — listener/handle keys require restart; pure in-memory keys hot-reload
+    assert.equal(RESTART_REQUIRED_CONFIG_KEYS.length, 7);
+    for (const k of ["host", "port", "upstream", "logFile", "sessionHeader", "mitm", "storage"] as const) {
         assert.ok(RESTART_REQUIRED_CONFIG_KEYS.includes(k), `RESTART_REQUIRED_CONFIG_KEYS must include ${k}`);
     }
-    assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes("streamErrorShape" as never));
-    assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes("degenerateTurn" as never));
+    for (const hotKey of ["forkAdoption", "maskHosts", "subagentSplit", "personaSplit", "affinitySimhash", "resumeInheritance", "modelContextLimit", "log", "streamErrorShape", "degenerateTurn"] as const) {
+        assert.ok(!RESTART_REQUIRED_CONFIG_KEYS.includes(hotKey as never), `${hotKey} must hot-reload without restart`);
+    }
 
     const dir = mkdtempSync(path.join(tmpdir(), "bili-ac-r2-6-restart-keys-"));
     const cfgPath = path.join(dir, "config.json");
-    writeFileSync(cfgPath, JSON.stringify({ forkAdoption: true, maskHosts: false, debug: false }, null, 2), "utf8");
+    writeFileSync(cfgPath, JSON.stringify({ forkAdoption: true, maskHosts: false, debug: false, modelContextLimit: 512000 }, null, 2), "utf8");
     const prevCfg = process.env.BILI_CONFIG_FILE;
     const prevMsgTs = process.env.BILI_MESSAGE_TIMESTAMPS;
     let proxy: http.Server | null = null;
@@ -2217,7 +2218,7 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
         await once(proxy, "listening");
         const port = (proxy.address() as { port: number }).port;
 
-        // compat.streamErrorShape / compat.degenerateTurn / dumpSse hot-reload cleanly without flagging restart
+        // compat.*, dumpSse, and pure in-memory keys (forkAdoption, maskHosts, modelContextLimit, subagentSplit) hot-reload cleanly without flagging restart
         const hotPutRes = await rawHttpRequest({
             port,
             method: "PUT",
@@ -2225,8 +2226,10 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
             hostHeader: `127.0.0.1:${port}`,
             body: JSON.stringify({
                 file: JSON.stringify({
-                    forkAdoption: true,
-                    maskHosts: false,
+                    forkAdoption: false,
+                    maskHosts: true,
+                    subagentSplit: false,
+                    modelContextLimit: 256000,
                     debug: false,
                     compat: { streamErrorShape: "completion", degenerateTurn: "passthrough" },
                     dumpSse: path.join(dir, "sse-dump"),
@@ -2235,10 +2238,15 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
         });
         assert.equal(hotPutRes.status, 200);
         const hotPutJson = JSON.parse(hotPutRes.body) as { ok: boolean; restartRequired?: boolean };
-        assert.equal(hotPutJson.restartRequired, undefined, "compat.* and dumpSse must hot-reload without restart");
+        assert.equal(hotPutJson.restartRequired, undefined, "pure in-memory keys must hot-reload without restart");
         assert.equal(liveOpts.streamErrorShape, "completion");
         assert.equal(liveOpts.degenerateTurn, "passthrough");
         assert.equal(liveOpts.dumpSse, path.join(dir, "sse-dump"));
+        assert.equal(liveOpts.forkAdoption, false);
+        assert.equal(liveOpts.maskHosts, true);
+        assert.equal(liveOpts.subagentSplit, false);
+        assert.equal(liveOpts.modelContextLimit, 256000);
+        assert.equal(liveOpts.kernelConfig.modelContextLimit, 256000);
 
         const putRes = await rawHttpRequest({
             port,
@@ -2250,7 +2258,8 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
                     forkAdoption: false,
                     maskHosts: true,
                     debug: false,
-                    modelContextLimit: 256000,
+                    port: 9999,
+                    logFile: path.join(dir, "other.log"),
                     compress: { messageTimestamps: false },
                 }, null, 2),
             }),
@@ -2258,10 +2267,9 @@ test("AC-R2-6: unified RESTART_REQUIRED_CONFIG_KEYS flags forkAdoption/maskHosts
         assert.equal(putRes.status, 200, `PUT /__bili/config failed: ${putRes.body}`);
         const putJson = JSON.parse(putRes.body) as { ok: boolean; restartRequired?: boolean; restartKeys?: string[] };
         assert.equal(putJson.ok, true);
-        assert.equal(putJson.restartRequired, true, "modifying forkAdoption/maskHosts/modelContextLimit/compress.messageTimestamps must return restartRequired: true");
-        assert.ok(putJson.restartKeys?.includes("forkAdoption"), `restartKeys should include forkAdoption: ${JSON.stringify(putJson)}`);
-        assert.ok(putJson.restartKeys?.includes("maskHosts"), `restartKeys should include maskHosts: ${JSON.stringify(putJson)}`);
-        assert.ok(putJson.restartKeys?.includes("modelContextLimit"), `restartKeys should include modelContextLimit: ${JSON.stringify(putJson)}`);
+        assert.equal(putJson.restartRequired, true, "modifying port/logFile/compress.messageTimestamps must return restartRequired: true");
+        assert.ok(putJson.restartKeys?.includes("port"), `restartKeys should include port: ${JSON.stringify(putJson)}`);
+        assert.ok(putJson.restartKeys?.includes("logFile"), `restartKeys should include logFile: ${JSON.stringify(putJson)}`);
         assert.ok(putJson.restartKeys?.includes("compress.messageTimestamps"), `restartKeys should include compress.messageTimestamps: ${JSON.stringify(putJson)}`);
 
         let hRes = await rawHttpRequest({ port, method: "GET", path: "/__bili/health", hostHeader: `127.0.0.1:${port}` });

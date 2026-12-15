@@ -175,6 +175,7 @@ import {
     closeQuietlyAsync,
     closeStorage,
     flushAll,
+    forgetSessionState,
     hasPending,
     writerOffActive,
 } from "./lifecycle.js";
@@ -511,5 +512,6 @@ export class SessionStore {
     async closeQuietlyAsync(): Promise<void> { return closeQuietlyAsync(this.host); }
     hasPending(id: string): boolean { return hasPending(this.host, id); }
     cancelPendingSave(id: string): void { cancelPendingSave(this.host, id); }
+    forgetSessionState(id: string): void { forgetSessionState(this.host, id); }
     cancelAll(): void { cancelAll(this.host); }
 }

@@ -3,7 +3,7 @@
   "port": 8787,
   "autoUpdate": false,
   "log": true,
-  "logFile": "../bili.log",
+  "logFile": "./bili.log",
   "compress": {
     "maxContextLimit": "75%",
     "emergencyThresholdPercent": "95%",
@@ -110,7 +110,6 @@
         "modelContextLimit": 512000,
         "maxContextLimit": "78%",
         "emergencyThresholdPercent": "92%",
-        "outputHeadroomMaxPct": 0,
         "nudgeMinUsage": "54%",
         "nudgeIgnoredBackoff": 2,
         "nudgeGrowthTokens": 110000,
@@ -126,30 +125,10 @@
         }
       },
       "models": {
-        "gemini-4-neon-xhigh": { "context": 512000, "output": 262144 },
-        "gemini-4-neon-high": { "context": 512000, "output": 262144 },
-        "gemini-4-neon-medium": { "context": 512000, "output": 262144 },
-        "gemini-4-neon-low": { "context": 512000, "output": 262144 },
-        "gemini-4-neon": { "context": 512000, "output": 262144 },
+        "gemini-4-*": { "context": 512000, "output": 262144 },
         "gemini-pro-orchestrator-neon": { "context": 512000, "output": 262144 },
-        "gemini-4-carbon-xhigh": { "context": 512000, "output": 262144 },
-        "gemini-4-carbon-high": { "context": 512000, "output": 262144 },
-        "gemini-4-carbon": { "context": 512000, "output": 262144 },
-        "gemini-4-argon-xhigh": { "context": 512000, "output": 262144 },
-        "gemini-4-argon-high": { "context": 512000, "output": 262144 },
-        "gemini-4-argon": { "context": 512000, "output": 262144 },
-        "gemini-4-helix-xhigh": { "context": 512000, "output": 262144 },
-        "gemini-4-helix-high": { "context": 512000, "output": 262144 },
-        "gemini-4-helix": { "context": 512000, "output": 262144 },
-        "gemini-4-hydrogen-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-medium": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-low": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-tiered-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-tiered-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "gemini-4-hydrogen-sonar": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
-        "claude-opus-5-5-high": {
+        "gemini-4-hydrogen*": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "claude-*": {
           "context": 840000,
           "output": 128000,
           "compress": {
@@ -166,108 +145,8 @@
             }
           }
         },
-        "claude-opus-5-5": {
-          "context": 840000,
-          "output": 128000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        },
-        "claude-opus-4-6": {
-          "context": 840000,
-          "output": 128000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        },
-        "claude-sonnet-4-6": {
-          "context": 840000,
-          "output": 64000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        },
-        "claude-sonnet-5-5": {
-          "context": 840000,
-          "output": 64000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        },
-        "claude-haiku-5-5": {
-          "context": 840000,
-          "output": 64000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        },
-        "claude-fable-5-2": {
-          "context": 840000,
-          "output": 128000,
-          "compress": {
-            "modelContextLimit": 840000,
-            "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "90%",
-            "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 130000,
-            "tierNudgeTokens": { "t1": 180000 },
-            "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
-            "batchPrune": {
-              "snipTriggerRatio": 0.86,
-              "snipTargetRatio": 0.76
-            }
-          }
-        }
+        "claude-sonnet-*": { "output": 64000 },
+        "claude-haiku-*": { "output": 64000 }
       }
     }
   }

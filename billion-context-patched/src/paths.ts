@@ -105,7 +105,7 @@ export function sessionsDirRelocated(): boolean {
     return sessionsDirFromConfigFile() !== undefined;
 }
 
-let sessionsDirFileCache: { raw: string | undefined; dir: string | undefined } | undefined;
+let sessionsDirFileCache: { file: string; raw: string | undefined; dir: string | undefined } | undefined;
 
 function sessionsDirFromConfigFile(): string | undefined {
     const file = configFile();
@@ -118,11 +118,11 @@ function sessionsDirFromConfigFile(): string | undefined {
             // otherwise run on defaults — same posture as loadConfigFile.
             loggerLog("warn", `[paths] sessions.dir lookup: could not read config ${file}: ${String(e)}`);
         }
-        sessionsDirFileCache = { raw: undefined, dir: undefined };
+        sessionsDirFileCache = { file, raw: undefined, dir: undefined };
         return undefined;
     }
     const cached = sessionsDirFileCache;
-    if (cached && cached.raw === raw) return cached.dir;
+    if (cached && cached.file === file && cached.raw === raw) return cached.dir;
     let dir: string | undefined;
     let value: unknown;
     try {
@@ -136,7 +136,7 @@ function sessionsDirFromConfigFile(): string | undefined {
     }
     const entry = (value as { sessions?: { dir?: unknown } } | null)?.sessions?.dir;
     if (typeof entry === "string" && entry.trim().length > 0) {
-        const resolved = path.resolve(entry.trim());
+        const resolved = path.resolve(path.dirname(file), entry.trim());
         if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
             // Refuse LOUDLY instead of falling back to the XDG default: the
             // whole point of this key is moving storage off a full drive — a
@@ -148,7 +148,7 @@ function sessionsDirFromConfigFile(): string | undefined {
     } else if (entry !== undefined && entry !== null) {
         loggerLog("warn", `[paths] ignoring sessions.dir: expected a non-empty directory path string, got ${JSON.stringify(entry)}`);
     }
-    sessionsDirFileCache = { raw, dir };
+    sessionsDirFileCache = { file, raw, dir };
     return dir;
 }
 

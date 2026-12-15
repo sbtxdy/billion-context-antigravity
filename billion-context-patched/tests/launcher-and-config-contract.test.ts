@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadOptions, parseCompressSettings } from "../src/config.ts";
+import { loadOptions, parseCompressSettings, parseRouteEntry, resolveModelEntryOnRoute, type ModelEntry } from "../src/config.ts";
 import { parseBiliConfig } from "../src/config/file.ts";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -168,7 +168,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     assert.equal(typeof raw.port, "number");
     assert.ok((raw.port as number) >= 1024 && (raw.port as number) <= 65535);
     assert.equal(raw.autoUpdate, false);
-    assert.equal(raw.logFile, "../bili.log");
+    assert.equal(raw.logFile, "./bili.log");
 
     const compress = asRecord(raw.compress);
     assert.ok(compress, "top-level compress block must exist");
@@ -208,7 +208,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     const agyCompress = asRecord(agyProvider.compress);
     assert.ok(agyCompress && parseCompressSettings(agyCompress), "provider compress block must pass parseCompressSettings");
     assert.equal(agyCompress.modelContextLimit, 512_000);
-    assert.equal(agyCompress.outputHeadroomMaxPct, 0);
+    assert.equal(agyCompress.outputHeadroomMaxPct, undefined);
     assert.ok(Number(agyCompress.nudgeIgnoredBackoff) >= 1);
 
     const maxPct = Number.parseFloat(String(agyCompress.maxContextLimit ?? ""));
@@ -228,51 +228,58 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     assert.ok(snipTarget > 0 && snipTarget < snipTrigger, "snipTargetRatio must be below snipTriggerRatio");
     assert.ok(snipTrigger * 100 < emergencyPct, "lossless snip must trigger before hard emergency threshold");
 
+    const parsedAgy = parseRouteEntry(agyProvider);
+    assert.ok(parsedAgy, "Antigravity provider route must parse");
     const models = asRecord(agyProvider.models) ?? {};
-    let geminiModelCount = 0;
-    let claudeModelCount = 0;
     for (const [mName, mVal] of Object.entries(models)) {
         const mCfg = asRecord(mVal);
         assert.ok(mCfg, `${mName} entry must be an object`);
         if (mCfg.compress !== undefined) {
             assert.ok(parseCompressSettings(mCfg.compress), `${mName}.compress must pass parseCompressSettings`);
         }
-        if (mName.startsWith("gemini-4-")) {
-            geminiModelCount++;
-            assert.equal(mCfg.context, 512_000, `${mName} must enforce 512k context`);
-        } else if (mName.startsWith("claude-")) {
-            claudeModelCount++;
-            const mCompress = asRecord(mCfg.compress);
-            assert.equal(mCfg.context, 840_000, `${mName} must enforce 840k context`);
-            assert.equal(mCompress?.modelContextLimit, 840_000, `${mName} compress.modelContextLimit must enforce 840k`);
-            const cNudgeMin = Number.parseFloat(String(mCompress?.nudgeMinUsage ?? ""));
-            const cMaxPct = Number.parseFloat(String(mCompress?.maxContextLimit ?? ""));
-            const cEmergency = Number.parseFloat(String(mCompress?.emergencyThresholdPercent ?? ""));
-            const cBatchPrune = asRecord(mCompress?.batchPrune);
-            const cSnipTrig = Number(cBatchPrune?.snipTriggerRatio);
-            const cSnipTgt = Number(cBatchPrune?.snipTargetRatio);
-            assert.ok(
-                Number.isFinite(cNudgeMin) && cNudgeMin < cMaxPct && cMaxPct < cEmergency,
-                `${mName} nudgeMinUsage < maxContextLimit < emergencyThresholdPercent`,
-            );
-            assert.ok(
-                cSnipTgt > 0 && cSnipTgt < cSnipTrig && cSnipTrig * 100 < cEmergency,
-                `${mName} snip watermarks must precede emergency`,
-            );
+    }
+    for (const mName of ["gemini-4-neon-xhigh", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh", "gemini-pro-orchestrator-neon"]) {
+        const resolved: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAgy, mName).entry;
+        assert.equal(resolved?.context, 512_000, `${mName} must enforce 512k context`);
+        assert.equal(resolved?.output, 262_144, `${mName} must enforce 262144 output`);
+    }
+    assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-4-hydrogen").entry?.compress?.nudgeMinUsage, "60%");
+    assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-4-hydrogen-xhigh").entry?.compress?.nudgeMinUsage, "60%");
+    for (const [mName, expectedOut] of [
+        ["claude-opus-5-5-high", 128_000],
+        ["claude-opus-4-6", 128_000],
+        ["claude-sonnet-4-6", 64_000],
+        ["claude-sonnet-5-5", 64_000],
+        ["claude-haiku-5-5", 64_000],
+        ["claude-fable-5-2", 128_000],
+    ] as const) {
+        const resolved: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAgy, mName).entry;
+        const mCompress: ModelEntry["compress"] = resolved?.compress;
+        assert.equal(resolved?.context, 840_000, `${mName} must enforce 840k context`);
+        assert.equal(resolved?.output, expectedOut, `${mName} must enforce ${expectedOut} output`);
+        assert.equal(mCompress?.modelContextLimit, 840_000, `${mName} compress.modelContextLimit must enforce 840k`);
+        const cNudgeMin = Number.parseFloat(String(mCompress?.nudgeMinUsage ?? ""));
+        const cMaxPct = Number.parseFloat(String(mCompress?.maxContextLimit ?? ""));
+        const cEmergency = Number.parseFloat(String(mCompress?.emergencyThresholdPercent ?? ""));
+        const cBatchPrune = mCompress?.batchPrune;
+        const cSnipTrig = Number(cBatchPrune?.snipTriggerRatio);
+        const cSnipTgt = Number(cBatchPrune?.snipTargetRatio);
+        assert.ok(
+            Number.isFinite(cNudgeMin) && cNudgeMin < cMaxPct && cMaxPct < cEmergency,
+            `${mName} nudgeMinUsage < maxContextLimit < emergencyThresholdPercent`,
+        );
+        assert.ok(
+            cSnipTgt > 0 && cSnipTgt < cSnipTrig && cSnipTrig * 100 < cEmergency,
+            `${mName} snip watermarks must precede emergency`,
+        );
+    }
+    for (const reqModel of ["gemini-pro-orchestrator-neon", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen-sonar"]) {
+        const entry: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAgy, reqModel).entry;
+        assert.equal(entry?.context, 512_000, `${reqModel} must resolve 512k context`);
+        assert.equal(entry?.output, 262_144, `${reqModel} must resolve 256k output`);
+        if (reqModel.startsWith("gemini-4-hydrogen")) {
+            assert.equal(entry?.compress?.nudgeMinUsage, "60%", `${reqModel} must pin nudgeMinUsage="60%" to leave enough buffer before the 78% maxContextLimit and 92% hard cliff`);
         }
-    }
-    assert.ok(geminiModelCount > 0, "expected >=1 gemini-4-* model in bili-antigravity.json");
-    assert.ok(claudeModelCount > 0, "expected >=1 claude-* model in bili-antigravity.json");
-    for (const reqModel of ["gemini-pro-orchestrator-neon", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"]) {
-        const entry = asRecord(models[reqModel]);
-        assert.equal(entry?.context, 512_000, `${reqModel} must declare 512k context`);
-        assert.equal(entry?.output, 262_144, `${reqModel} must declare 256k output`);
-    }
-    const hydrogenModels = Object.keys(models).filter((m) => m.startsWith("gemini-4-hydrogen"));
-    assert.ok(hydrogenModels.includes("gemini-4-hydrogen-tiered-xhigh"), "tiered hydrogen variant must be declared");
-    for (const hm of hydrogenModels) {
-        const hCompress = asRecord(asRecord(models[hm])?.compress);
-        assert.equal(hCompress?.nudgeMinUsage, "60%", `${hm} must pin nudgeMinUsage="60%" to leave enough buffer before the 78% maxContextLimit and 92% hard cliff`);
     }
 
     const prevCfg = process.env.BILI_CONFIG_FILE;
@@ -282,6 +289,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
         assert.equal(opts.host, "127.0.0.1");
         assert.equal(opts.port, raw.port);
         assert.equal(opts.autoUpdate, false);
+        assert.equal(opts.logFile, path.join(REPO_ROOT, "bili.log"), "relative logFile must resolve against bili-antigravity.json directory");
         assert.ok(opts.routes["https://daily-cloudcode-pa.googleapis.com"], "Antigravity route must resolve via loadOptions");
     } finally {
         if (prevCfg === undefined) delete process.env.BILI_CONFIG_FILE;

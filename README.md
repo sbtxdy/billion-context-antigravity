@@ -139,7 +139,7 @@ cd ..
 
 默认配置、模型清单与全部压缩/清理阈值统一以仓库根目录 [`bili-antigravity.json`](./bili-antigravity.json) 为唯一真源（避免文档与配置双源漂移）：
 
-- `host` / `port` / `logFile`：仅绑定本机回环；因代理工作目录为 `billion-context-patched/`，相对路径 `"../bili.log"` 会写入仓库根目录下的 `bili.log`。
+- `host` / `port` / `logFile`：仅绑定本机回环；相对路径 `"./bili.log"` 按 `bili-antigravity.json` 所在目录解析，写入仓库根目录下的 `bili.log`。
 - `compress`：集中控制 CCR、入站清洗与脱敏、压缩审计、Batch Prune / 无损 Snip 与 `absorb`（默认关闭，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
 - `sessions.gc`：开启双阈值自动安全清理，严格守护在途与常驻活会话；在线清理仅归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」仅清理超期未压缩会话，严格保留已压缩会话。
 - `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道 Gemini 4 与 Vertex Claude 双线定标、TTL 校准冷缓存归档及 `priceProfile` 缓存读写定价，可直接按需修改 [`bili-antigravity.json`](./bili-antigravity.json) 并通过 `launch-antigravity.ps1` `-ProxyOnly -ReloadConfig` 热重载。

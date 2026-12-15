@@ -12,7 +12,7 @@ import { setBillingOverrides, resolveBillingPrice } from "../src/billing.ts";
 import { buildSessionCacheReport, getCacheLedger, handleAcpCache, noteForwardedBody, settleUsageReport } from "../src/cache-ledger.ts";
 import { warnCacheCollapse } from "../src/cache-warn.ts";
 import { setLogCapture } from "../src/logger.ts";
-import type { ProxyOptions } from "../src/config.ts";
+import { parseRouteEntry, resolveModelEntryOnRoute, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _resetForTest, _setForTest, peekRegistryCostRow, peekRegistryPriceProfile } from "../src/registry.ts";
 import { _resetSafetyMonitorForTest, flushSafetyMonitor, getSafetyMonitorSummary, hydrateSafetyMonitor, recordSafetyMonitorCall, recordSafetyMonitorStatus } from "../src/safety-monitor.ts";
@@ -152,14 +152,16 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
         _resetForTest();
         assert.equal(peekRegistryCostRow("gemini-4-neon-xhigh", "daily-cloudcode-pa.googleapis.com"), undefined);
 
-        // 5. bili-antigravity.json priceProfile.r=0.05 & codename models
+        // 5. bili-antigravity.json priceProfile.r=0.05 & codename models (via wildcard inheritance)
         const cfg = JSON.parse(readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
             providers: Record<string, { compress?: { priceProfile?: { r?: number } }; models?: Record<string, unknown> }>;
         };
         const ag = cfg.providers["https://daily-cloudcode-pa.googleapis.com"]!;
         assert.equal(ag.compress?.priceProfile?.r, 0.05, "Gemini 4 default cache read factor is 0.05");
+        const parsedAg = parseRouteEntry(ag);
+        assert.ok(parsedAg, "Antigravity route entry parses");
         for (const m of ["gemini-4-neon-xhigh", "gemini-4-carbon-xhigh", "gemini-4-argon-xhigh", "gemini-4-helix-xhigh", "gemini-4-hydrogen-xhigh"]) {
-            assert.ok(ag.models?.[m], `bili-antigravity.json lists ${m}`);
+            assert.ok(resolveModelEntryOnRoute(parsedAg, m).entry, `bili-antigravity.json resolves ${m}`);
         }
 
         // 6. Gemini 4 <2050 delta with <=2050 tail-block repay skips false providerSideMisses while preserving ledger closure

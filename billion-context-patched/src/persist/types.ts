@@ -335,6 +335,7 @@ export interface PersistHost {
     endSaveWrite(id: string): number;
     drainFlushWaiters(sessionId: string, ok: boolean): void;
     writerOffActive(): boolean;
+    forgetSessionState?(id: string): void;
 }
 
 /** Extract a short host label from an upstream origin URL, safe for a

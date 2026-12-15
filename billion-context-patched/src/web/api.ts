@@ -2,6 +2,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { applyEdits as applyJsoncEdits, modify as modifyJsonc } from "jsonc-parser";
 import { configFile } from "../paths.js";
 import {
     diffRestartRequiredKeys,
@@ -78,14 +79,15 @@ export function readUpstreamSettings(): { mode: UpstreamProxyMode; proxy?: strin
     };
 }
 
-function atomicWriteConfig(config: ConfigShape): void {
+function atomicWriteRawConfig(rawText: string): void {
     const filePath = configFile();
     mkdirSync(dirname(filePath), { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+    const normalized = rawText.endsWith("\n") ? rawText : rawText + "\n";
     let descriptor: number | undefined;
     try {
         descriptor = openSync(tempPath, "wx", 0o600);
-        writeFileSync(descriptor, JSON.stringify(config, null, 2) + "\n", "utf8");
+        writeFileSync(descriptor, normalized, "utf8");
         fsyncSync(descriptor);
         closeSync(descriptor);
         descriptor = undefined;
@@ -95,6 +97,19 @@ function atomicWriteConfig(config: ConfigShape): void {
         try { unlinkSync(tempPath); } catch { }
         throw error;
     }
+}
+
+function patchJsoncText(
+    rawText: string,
+    ops: ReadonlyArray<{ path: (string | number)[]; value: unknown }>,
+): string {
+    let text = rawText.trim().length > 0 ? rawText : "{}\n";
+    const formattingOptions = { tabSize: 2, insertSpaces: true, eol: "\n" };
+    for (const op of ops) {
+        const edits = modifyJsonc(text, op.path, op.value, { formattingOptions });
+        text = applyJsoncEdits(text, edits);
+    }
+    return text;
 }
 
 export async function handleConfigGet(res: ServerResponse): Promise<void> {
@@ -141,13 +156,13 @@ export async function handleConfigPut(
     const hasFile = Object.prototype.hasOwnProperty.call(body, "file");
     if (!hasProviders && !hasProxy && !hasMode && !hasCompress && !hasPassthrough && !hasDsh && !hasBilling && !hasFile) return sendError(res, 400, "expected providers, upstream proxy, compress, billing, passthrough, or the full config file");
     const commitConfigWithRollback = (
-        next: ConfigShape,
-        prev: ConfigShape,
+        nextRaw: string,
+        prevRaw: string | undefined,
         hadConfigFile: boolean,
         restartRequired: boolean,
     ): boolean => {
         try {
-            atomicWriteConfig(next);
+            atomicWriteRawConfig(nextRaw);
         } catch (error) {
             sendError(res, 500, `failed to write config: ${String(error)}`);
             return false;
@@ -157,7 +172,7 @@ export async function handleConfigPut(
             return true;
         } catch (error) {
             try {
-                if (hadConfigFile) atomicWriteConfig(prev);
+                if (hadConfigFile && prevRaw !== undefined) atomicWriteRawConfig(prevRaw);
                 else unlinkSync(configFile());
             } catch { /* best-effort rollback */ }
             const msg = error instanceof Error ? error.message : String(error);
@@ -240,10 +255,11 @@ export async function handleConfigPut(
         // leftover dsh keys verbatim (the load path warns once that they are
         // ignored), so there is nothing to validate or reconcile here.
         const hadConfigFile = existsSync(configFile());
+        const prevRaw = hadConfigFile ? readFileSync(configFile(), "utf8").replace(/^\uFEFF/, "") : undefined;
         const prev = readConfig();
         const restartKeys = diffRestartRequiredKeys(prev, next);
         const restartRequired = restartKeys.length > 0;
-        if (!commitConfigWithRollback(next, prev, hadConfigFile, restartRequired)) return;
+        if (!commitConfigWithRollback(body.file.replace(/^\uFEFF/, ""), prevRaw, hadConfigFile, restartRequired)) return;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true, restartKeys } : {}) }, null, 2));
         return;
@@ -339,29 +355,38 @@ export async function handleConfigPut(
     }
 
     const hadConfigFile = existsSync(configFile());
+    const prevRaw = hadConfigFile ? readFileSync(configFile(), "utf8").replace(/^\uFEFF/, "") : undefined;
     const prev = readConfig();
     const config = structuredClone(prev);
-    if (hasProviders) config.providers = rawProviders;
-    if (hasProxy) {
-        if (proxy) config.upstreamProxy = proxy;
-        else delete config.upstreamProxy;
+    const patchOps: Array<{ path: (string | number)[]; value: unknown }> = [];
+    if (hasProviders) {
+        config.providers = rawProviders;
+        patchOps.push({ path: ["providers"], value: rawProviders });
     }
-    if (hasMode && mode) config.upstreamProxyMode = mode;
+    if (hasProxy) {
+        if (proxy) { config.upstreamProxy = proxy; patchOps.push({ path: ["upstreamProxy"], value: proxy }); }
+        else { delete config.upstreamProxy; patchOps.push({ path: ["upstreamProxy"], value: undefined }); }
+    }
+    if (hasMode && mode) {
+        config.upstreamProxyMode = mode;
+        patchOps.push({ path: ["upstreamProxyMode"], value: mode });
+    }
     if (hasCompress) {
-        if (compress && Object.keys(compress).length > 0) config.compress = compress;
-        else delete config.compress;
+        if (compress && Object.keys(compress).length > 0) { config.compress = compress; patchOps.push({ path: ["compress"], value: compress }); }
+        else { delete config.compress; patchOps.push({ path: ["compress"], value: undefined }); }
     }
     if (hasPassthrough) {
-        if (body.passthrough === true) config.passthrough = true;
-        else delete config.passthrough;
+        if (body.passthrough === true) { config.passthrough = true; patchOps.push({ path: ["passthrough"], value: true }); }
+        else { delete config.passthrough; patchOps.push({ path: ["passthrough"], value: undefined }); }
     }
     if (hasBilling) {
-        if (billing && Object.keys(billing.prices).length > 0) config.billing = billing;
-        else delete config.billing;
+        if (billing && Object.keys(billing.prices).length > 0) { config.billing = billing; patchOps.push({ path: ["billing"], value: billing }); }
+        else { delete config.billing; patchOps.push({ path: ["billing"], value: undefined }); }
     }
     const restartKeys = diffRestartRequiredKeys(prev, config);
     const restartRequired = restartKeys.length > 0;
-    if (!commitConfigWithRollback(config, prev, hadConfigFile, restartRequired)) return;
+    const nextRaw = prevRaw !== undefined ? patchJsoncText(prevRaw, patchOps) : JSON.stringify(config, null, 2) + "\n";
+    if (!commitConfigWithRollback(nextRaw, prevRaw, hadConfigFile, restartRequired)) return;
     const changed: string[] = [];
     if (hasProviders) changed.push(`${Object.keys(rawProviders ?? {}).length} routes`);
     if (hasProxy || hasMode) changed.push("network");

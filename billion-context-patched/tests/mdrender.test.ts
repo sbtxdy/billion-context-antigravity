@@ -126,7 +126,7 @@ test("links: http(s) and relative survive, javascript: does not", () => {
     assert.ok(html.includes('href="/x"'));
 });
 
-test("images: only http(s) or /__bili/blog-assets/ render, rest drop silently", () => {
+test("images: only http(s) render, rest drop silently", () => {
     const ok = md.render("![a](https://example.com/i.png)");
     assert.ok(ok.includes('<img class="md-img" src="https://example.com/i.png"'));
     const bad = md.render("![a](data:text/html,<script>alert(1)</script>)");

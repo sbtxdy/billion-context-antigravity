@@ -64,7 +64,7 @@ export function makeMdRender(): MdRenderApi {
             const url = s.slice(urlStart, urlEnd);
             parts.push(s.slice(copied, start));
             if (image) {
-                parts.push(/^(?:https?:\/\/|\/__bili\/blog-assets\/)/i.test(url) ? `<img class="md-img" src="${url}" alt="${label}" />` : "");
+                parts.push(/^https?:\/\//i.test(url) ? `<img class="md-img" src="${url}" alt="${label}" />` : "");
             } else {
                 parts.push(/^(https?:\/\/|\/)/i.test(url) ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>` : label);
             }
@@ -79,10 +79,8 @@ export function makeMdRender(): MdRenderApi {
         out = out.replace(/`([^`]+)`/g, (_m, code: string) =>
             `<code>${code.replace(/[*[\]]/g, (c) => `&#${c.charCodeAt(0)};`)}</code>`);
         // ![alt](url) — must run before the link rule so the image syntax is
-        // consumed whole. Only published image sources survive: http(s), or the
-        // panel's own bundled-asset route (/__bili/blog-assets/*, served by
-        // upstream web/blogfeed.ts; the blog feed is removed here). Quotes are already escaped by escape, so attribute
-        // injection is impossible.
+        // consumed whole. Only http(s) image sources survive; quotes are
+        // already escaped by escape, so attribute injection is impossible.
         out = inlineLinks(out, true);
         out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");

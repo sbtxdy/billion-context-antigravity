@@ -6,7 +6,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { VERSION, BUILD_COMMIT, versionWithCommit, PACKAGE_NAME, gitFallbackExecOptions } from "../src/version.js";
+import { VERSION, getBuildCommit, versionWithCommit, PACKAGE_NAME, gitFallbackExecOptions } from "../src/version.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distEntry = path.join(root, "dist", "index.js");
@@ -19,11 +19,11 @@ test("BUILD_COMMIT resolves to a short hash (dev checkout) or explicit unknown",
     // In this repo's test environment the source tree IS a git checkout, so the
     // dev path must produce a real short hash. CI tarball builds exercise the
     // dist/build-info.json path instead.
-    assert.match(BUILD_COMMIT, /^([0-9a-f]{7,12})(-dirty)?$|^unknown$/);
+    assert.match(getBuildCommit(), /^([0-9a-f]{7,12})(-dirty)?$|^unknown$/);
 });
 
 test("versionWithCommit renders the banner form", () => {
-    assert.equal(versionWithCommit(), `${VERSION} (${BUILD_COMMIT})`);
+    assert.equal(versionWithCommit(), `${VERSION} (${getBuildCommit()})`);
     assert.match(versionWithCommit(), /^\d+\.\d+\.\d+ \(/);
 });
 
