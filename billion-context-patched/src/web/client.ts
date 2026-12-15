@@ -1,5 +1,6 @@
 import { MESSAGES } from "./i18n.js";
 import { makeMdRender } from "./mdrender.js";
+import { WEB_CLIENT_WAVE48_HELPER } from "./client-wave48.js";
 
 // #3572 (client half): the server accepts JSONC config files (comments +
 // trailing commas) since the parseBiliConfig fix, but the web editor still
@@ -429,6 +430,7 @@ export const WEB_CLIENT = `(function () {
         if (abs >= 1e3) return (n / 1e3).toFixed(1) + "K";
         return String(n);
     }
+    const wave48 = (${WEB_CLIENT_WAVE48_HELPER})({ escapeHtml, fmtW, t });
     function fmtB(n) {
         if (n === null || n === undefined || isNaN(n)) return t("common.none");
         n = Number(n);
@@ -655,7 +657,7 @@ export const WEB_CLIENT = `(function () {
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
-            + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
+            + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "") + wave48.projectTagHtml(s)
             + '<span class="row-id">' + escapeHtml(s.id) + "</span></a>";
     }
     // SAVED column prefers ledger-derived net savings; pre-tagging sessions fall back
@@ -727,7 +729,7 @@ export const WEB_CLIENT = `(function () {
             const clientCell = clientHint
                 ? '<span class="mono small clip w-client" title="' + escapeHtml(clientHint) + '">' + escapeHtml(clientHint) + "</span>" + laneChip
                 : '<span class="dim">' + t("common.none") + "</span>" + laneChip;
-            tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
+            tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + wave48.listHeadroomHtml(s) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
         }
         let navTimer = null;
         tr.addEventListener("click", (ev) => {
@@ -1312,6 +1314,7 @@ export const WEB_CLIENT = `(function () {
         const tb = $("sessions-body");
         tb.innerHTML = "";
         if (!rows.length) { tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>"; return; }
+        if (wave48.isGrouped()) { wave48.renderGrouped(tb, rows, filterValue("ses-kind") === "child", sessionRow, expandedParents, renderSessionTable); return; }
         if (filterValue("ses-kind") === "child") { rows.forEach((s) => tb.appendChild(sessionRow(s, false))); return; }
         const byId = new Map(rows.map((s) => [s.id, s])), kidsByParent = new Map(), topRows = [], seen = new Set();
         rows.forEach((s) => {
@@ -2700,7 +2703,7 @@ export const WEB_CLIENT = `(function () {
         // array (originally declared further down, inside the tree pane).
         const blocks = d.blockDetails || [];
         parts.push('<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>");
-        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
+        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>" + wave48.detailHeadroomHtml(d));
         parts.push('<div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
         // #3917: the detail page splits into panes — overview (identity, usage,
         // cache economics), the compression tree, and the handoff document. The
@@ -2716,7 +2719,7 @@ export const WEB_CLIENT = `(function () {
         parts.push('<div class="k">' + t("common.title") + '</div><div class="v" title="' + escapeHtml(d.title || "") + '">' + (d.title ? escapeHtml(d.title) + ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : '<span class="faint">' + t("common.none") + "</span>") + "</div>");
         if (d.label && d.label !== d.id) kv(parts, t("common.label"), d.label);
         kv(parts, t("common.protocol"), d.protocol || null, true);
-        kv(parts, t("det.client_hint"), d.clientHint || null, true);
+        kv(parts, t("det.client_hint"), d.clientHint || null, true); if (d.projectName) kv(parts, t("det.project"), d.projectName, true);
         // #4571: engine lane — in-process (inline) vs standalone proxy process.
         kv(parts, t("det.engine_lane"), d.engineLane === "inline" ? t("det.engine_lane_inline") : d.engineLane === "server" ? t("det.engine_lane_server") : null, true);
         if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
@@ -4718,7 +4721,7 @@ export const WEB_CLIENT = `(function () {
             if (el) el.addEventListener("change", () => refreshSessions(false, 1));
         });
         const reset = $("ses-reset-filters");
-        if (reset) reset.addEventListener("click", resetSessionFilters);
+        if (reset) reset.addEventListener("click", resetSessionFilters); wave48.bindGroupToggle($("ses-group-project"), renderSessionTable);
         const prev = $("ses-prev");
         if (prev) prev.addEventListener("click", () => goToSessionPage(sesPage - 1));
         const next = $("ses-next");

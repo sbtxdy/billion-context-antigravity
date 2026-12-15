@@ -14,6 +14,7 @@ import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing
 type LivePrice = NonNullable<ReturnType<typeof resolveBillingPrice>>;
 import { METADATA_FOLD_COVERAGE } from "../fold-reconcile.js";
 import { markdownToHtml } from "./markdown.js";
+import { computeNativeHeadroom, extractRedactedProjectName, type NativeHeadroom } from "./session-headroom-project.js";
 import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
 import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
@@ -94,6 +95,7 @@ interface WebSessionSummary {
     /** #4571: which engine served this session — "inline" (pi in-process) or
      *  "server" (standalone proxy process). Absent on pre-stamp sessions. */
     engineLane?: "inline" | "server";
+    nativeHeadroom?: NativeHeadroom; projectName?: string;
     /** Number of compression events recorded in the per-request cache ledger (folds). */
     foldCount?: number;
     /** Non-cached token attribution from ledger samples (acp-kernel decomposeSample):
@@ -1015,6 +1017,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // set-once title may be pure boilerplate. displaySessionTitle falls back
     // to the first block topic for display; a real host-provided title wins.
     const displayTitle = displaySessionTitle(s.meta.hostTitle, s.meta.title, firstBlockHint);
+    const projectName = extractRedactedProjectName({ metadata: metaRec, hostTitle: s.meta.hostTitle, title: s.meta.title, label: s.meta.label && s.meta.label !== s.id ? s.meta.label : undefined, firstBlockHint });
     return {
         id: s.id,
         ...(best ? { contextBest: best } : {}),
@@ -1075,6 +1078,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
+        nativeHeadroom: computeNativeHeadroom({ currentTokens: best?.tokens ?? s.stats.contextTokens, model: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined, contextWindow: typeof s.metadata.effectiveContextLimit === "number" ? s.metadata.effectiveContextLimit : undefined }), ...(projectName ? { projectName } : {}),
     };
 }
 
@@ -1161,7 +1165,7 @@ export async function buildSessionPage(query: SessionPageQuery): Promise<Session
                 (s.label ?? "").toLowerCase().includes(q) ||
                 (s.model ?? "").toLowerCase().includes(q) ||
                 (s.firstBlockHint ?? "").toLowerCase().includes(q) ||
-                s.id.toLowerCase().includes(q);
+                (s.projectName ?? "").toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
             if (!hit) return false;
         }
         if (protocol && (s.protocol ?? "unknown").toLowerCase() !== protocol) return false;

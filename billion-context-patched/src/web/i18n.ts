@@ -613,11 +613,57 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "cfg.q_session_gc": "自动清理过期旧会话（sessions.gc）——按 maxAgeDays 清理未压缩会话；配置了 maxAgeDaysWithBlocks 时同步清理超期不活跃的已压缩会话",
         "cfg.q_session_gc_hint": "每天与启动时自动清理超期会话与孤立记录（归还库内复用页；物理缩容需停机离线 VACUUM）",
         "cfg.q_session_gc_days": "保留天数（sessions.gc.maxAgeDays）",
+        "det.headroom_title": "Antigravity 原生强压缩余量",
+        "det.headroom_tier_512k": "Gemini 4 · 512K 悬崖",
+        "det.headroom_tier_840k": "Claude · 840K 悬崖",
+        "det.headroom_ok": "安全",
+        "det.headroom_warn": "预警",
+        "det.headroom_critical": "临近强压缩",
+        "det.headroom_summary": "当前 {cur} / {cliff}（{pct}%）· 剩余 {rem}",
+        "det.headroom_over": "已超出原生悬崖 {over}（当前 {cur} / {cliff}，{pct}%）",
+        "det.headroom_hint_ok": "距离 Antigravity 原生 checkpoint 强压缩尚有充足余量",
+        "det.headroom_hint_warn": "已接近原生硬压缩阈值（≥75%），建议优先走代理 compress 折叠旧上下文",
+        "det.headroom_hint_critical": "高危（≥90%）：随时可能触发 Antigravity 原生硬压缩，请立即执行 compress 或开启新会话",
+        "det.project": "所属工程",
+        "ses.headroom_badge": "余量 {rem}",
+        "ses.headroom_over_badge": "超限 +{over}",
+        "ses.headroom_tip": "原生强压缩悬崖 {cliff}（{tier}）：已用 {cur}（{pct}%），剩余 {rem}",
+        "ses.group_by_project": "按工程分组",
+        "ses.group_by_project_tip": "按脱敏后的工程目录短名折叠分组会话（隐藏盘符、用户名与完整本机路径）",
+        "ses.project_uncategorized": "未分组",
+        "ses.project_group_count": "{n} 个会话",
+        "ses.project_group_max_headroom": "最高水位 {pct}%",
+        "ses.project_tag_tip": "脱敏工程短名：{name}",
     },
 };
 
-export function translate(_locale: Locale, key: string, vars?: Record<string, string | number>): string {
-    let text = MESSAGES["zh-CN"][key] ?? key;
+const EN_MESSAGES: Record<string, string> = {
+    "det.headroom_title": "Antigravity Native Compaction Headroom",
+    "det.headroom_tier_512k": "Gemini 4 · 512K Cliff",
+    "det.headroom_tier_840k": "Claude · 840K Cliff",
+    "det.headroom_ok": "Safe",
+    "det.headroom_warn": "Warning",
+    "det.headroom_critical": "Critical",
+    "det.headroom_summary": "{cur} / {cliff} ({pct}%) · {rem} remaining",
+    "det.headroom_over": "Exceeded native cliff by {over} ({cur} / {cliff}, {pct}%)",
+    "det.headroom_hint_ok": "Comfortable headroom before Antigravity native hard compaction",
+    "det.headroom_hint_warn": "Approaching native hard-compaction threshold (>=75%); fold older context via proxy compress",
+    "det.headroom_hint_critical": "Critical (>=90%): imminent Antigravity native hard compaction; run compress now or start a new session",
+    "det.project": "Project",
+    "ses.headroom_badge": "{rem} left",
+    "ses.headroom_over_badge": "+{over} over",
+    "ses.headroom_tip": "Native compaction cliff {cliff} ({tier}): {cur} used ({pct}%), {rem} remaining",
+    "ses.group_by_project": "Group by Project",
+    "ses.group_by_project_tip": "Group sessions by redacted project directory short name (drive letters, usernames, and full paths stripped)",
+    "ses.project_uncategorized": "Uncategorized",
+    "ses.project_group_count": "{n} sessions",
+    "ses.project_group_max_headroom": "Peak {pct}%",
+    "ses.project_tag_tip": "Redacted project name: {name}",
+};
+
+export function translate(locale: Locale | "en" | "en-US", key: string, vars?: Record<string, string | number>): string {
+    const isEn = typeof locale === "string" && locale.toLowerCase().startsWith("en");
+    let text = (isEn ? EN_MESSAGES[key] : undefined) ?? MESSAGES["zh-CN"][key] ?? key;
     if (vars) {
         for (const [name, value] of Object.entries(vars)) {
             text = text.split(`{${name}}`).join(String(value));
