@@ -2198,7 +2198,7 @@ test("prepareGoogle coordinates snipYieldGranted with self-heal and skips stale 
     assert.ok((prepStillHigh.sanctionedTailTexts?.length ?? 0) > 0);
 });
 
-test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and suppresses stale pre-snip nudge on first hardCliff relief even with excludeTools", async () => {
+test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and keeps compress nudge when hardCliff emergency-snip archives excludeTools", async () => {
     const modelLimit = 512_000;
     const { opts, kernelConfig } = makeGoogleTestOpts("http://127.0.0.1:19999", modelLimit, {
         maxContextLimit: "78%",
@@ -2285,10 +2285,10 @@ test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and suppres
     assert.ok(jumpLogs2.some((l) => l.includes("gate=emergency-snip")), "Turn 2 without fold must fire emergency-snip");
     assert.ok(((sJump.metadata.batchPrune as { commits?: number } | undefined)?.commits ?? 0) >= 1);
 
-    // 2. HardCliff (>= 92%) first snip archiving excludeTools (read_file) drops usage < 78%:
-    //    suppresses the stale pre-snip nudge on first relief (sawtooth streak < 2, 8b239ea)
-    //    while logging softExcluded= so repeated sawtooth snips can still escalate to compress.
-    const sExcl = createSession("hardcliff-snip-exclude-tools-suppresses-first-relief");
+    // 2. HardCliff (>= 92%) snip archiving excludeTools (read_file) drops usage < 78%:
+    //    must keep the compress nudge so the model folds cleanly instead of triggering
+    //    an acp_retrieve storm on the archived code-reading results.
+    const sExcl = createSession("hardcliff-snip-exclude-tools-keeps-nudge");
     sExcl.metadata.lastModel = "gemini-4-hydrogen-tiered-xhigh";
     storeEffectiveCcr(sExcl, { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] });
     settleUsageReport(sExcl, { total: 475_000, reportedCached: 460_000, protocol: "google", upstream: "http://127.0.0.1:19999" });
@@ -2313,7 +2313,40 @@ test("prepareGoogle yields once across 88%-92% jump (8e7139dd repro) and suppres
         "http://127.0.0.1:19999",
         fakeReq(),
     );
-    assert.equal(pExcl.nudgeOutcome, "gated", "stale pre-snip nudge must be suppressed when first hardCliff relief drops usage < maxContextLimitPct");
-    assert.equal(pExcl.pendingNudgeLatch, undefined, "suppressed pre-snip nudge must not latch");
-    assert.ok(exclLogs.some((l) => l.includes("skipping stale pre-snip nudge") && l.includes("softExcluded=")));
+    assert.equal(pExcl.nudgeOutcome, "injected", "compress nudge must NOT be suppressed when emergency-snip archived excludeTools");
+    assert.ok((pExcl.sanctionedTailTexts?.length ?? 0) > 0);
+    assert.ok(exclLogs.some((l) => l.includes("keeping compress nudge so the model folds cleanly")));
+    assert.equal(exclLogs.some((l) => l.includes("skipping stale pre-snip nudge")), false);
+
+    // 3. Deferred proxy tool result (e.g. compress receipt) logs under [acp] rather than [ccr] deferred retrieval.
+    const sDeferred = createSession("deferred-proxy-log-distinction");
+    sDeferred.pendingRetrievals.push({
+        ref: "acp_deferred_compress_1",
+        tokens: 20,
+        chars: 80,
+        queuedAt: Date.now(),
+        ccr: false,
+        deferredProxy: true,
+        injection: { id: "acp_deferred_compress_1", role: "user", contentType: "text", toolName: "compress", text: "[bili · compress result]\n[Compressed m00001–m00004]" },
+    });
+    const deferredLogs: string[] = [];
+    await prepareGoogle(
+        { contents: [{ role: "user", parts: [{ text: "continue" }] }] },
+        opts,
+        core,
+        kernelConfig,
+        prompts,
+        surface,
+        (_lvl, msg) => deferredLogs.push(msg),
+        sDeferred,
+        false,
+        modelLimit,
+        "gemini-4-hydrogen-tiered-xhigh",
+        true,
+        false,
+        "http://127.0.0.1:19999",
+        fakeReq(),
+    );
+    assert.ok(deferredLogs.some((l) => l.includes("[acp] attached 1 deferred proxy tool result(s) to trailing user turn")));
+    assert.equal(deferredLogs.some((l) => l.includes("deferred retrieval(s)")), false);
 });

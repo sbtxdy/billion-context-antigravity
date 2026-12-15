@@ -1040,16 +1040,12 @@ export async function prepareGoogle(
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
             if (bpRes.gateReason === "awaiting-compress") snipYieldedThisTurn = true;
-            if (
-                bpRes.snipCommittedCount > 0 &&
-                bpRes.committedSavingsTokens > 0 &&
-                config.modelContextLimit > 0
-            ) {
+            if (bpRes.snipCommittedCount > 0 && bpRes.committedSavingsTokens > 0 && config.modelContextLimit > 0) {
                 const postSnipSaved = Math.round(bpRes.committedSavingsTokens * archiveSavingsScale);
                 const postSnipUnreplayed = snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale);
                 const postSnipUsageRatio = Math.max(0, snipCurrentTokens - postSnipUnreplayed - postSnipSaved) / config.modelContextLimit;
                 const isSawtoothStreak = (bpRes.snipSawtoothStreak ?? 0) >= 2;
-                if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct && !isSawtoothStreak) {
+                if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct && !isSawtoothStreak && bpRes.snipSoftExcludedCount === 0) {
                     const gateSnap = snapshotPressureNudgeGate(session);
                     if (gateSnap.existed) {
                         clearPressureNudgeGate(session);
@@ -1057,9 +1053,10 @@ export async function prepareGoogle(
                     }
                     if (willInjectNudge) {
                         nudgeSuppressedBySameTurnSnip = true;
-                        const softTag = bpRes.snipSoftExcludedCount > 0 ? `, softExcluded=${bpRes.snipSoftExcludedCount}` : "";
-                        log("info", `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%${softTag}) — skipping stale pre-snip nudge`);
+                        log("info", `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%) — skipping stale pre-snip nudge`);
                     }
+                } else if (willInjectNudge && bpRes.snipSoftExcludedCount > 0) {
+                    log("info", `[${sessionId}] [batch-prune] emergency-snip archived ${bpRes.snipSoftExcludedCount} excludeTools item(s) (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge so the model folds cleanly instead of re-fetching`);
                 } else if (willInjectNudge && isSawtoothStreak) {
                     log("info", `[${sessionId}] [batch-prune] emergency-snip sawtooth streak=${bpRes.snipSawtoothStreak} (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge to break repeated snipping`);
                 }
@@ -1365,7 +1362,11 @@ export async function prepareGoogle(
                     }
                 }
                 flushBufferedTexts();
-                log("info", `[${sessionId}] [ccr] attached ${pending.length} deferred retrieval(s) to trailing user turn`);
+                const proxyCount = pending.filter((p) => p.deferredProxy === true).length;
+                const retCount = pending.length - proxyCount;
+                const tag = retCount > 0 ? "ccr" : "acp";
+                const desc = retCount > 0 && proxyCount > 0 ? `${retCount} deferred retrieval(s) + ${proxyCount} deferred proxy tool result(s)` : proxyCount > 0 ? `${proxyCount} deferred proxy tool result(s)` : `${retCount} deferred retrieval(s)`;
+                log("info", `[${sessionId}] [${tag}] attached ${desc} to trailing user turn`);
             }
             const dropNotes = snapshotRetrievalNotes(session);
             const rawRenderedNotes = renderRetrievalNotes(dropNotes);

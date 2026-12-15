@@ -347,3 +347,77 @@ test("seam detector: capped pair reports msgIndex null (unknown position), never
     assert.match(text, /divergence ≥.*at message\[\?\] of 148→151/, "report renders the unknown-position token, not message[0]");
     assert.equal(buildSessionCacheReport(s).seam.events[0]?.msgIndex, null, "UI data carries null, rendered as '?' by the client guard");
 });
+
+test("seam detector: same-length resend with trailing params/notes divergence attributes provider-side (Google & v1internal)", () => {
+    // Direct Google native wire: contents identical, only trailing generationConfig/labels changed.
+    const s1 = makeSession();
+    const g1 = {
+        contents: [
+            { role: "user", parts: [{ text: "a".repeat(2000) }] },
+            { role: "model", parts: [{ text: "b".repeat(2000) }] },
+        ],
+        systemInstruction: { parts: [{ text: "stable-sys" }] },
+        tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+        generationConfig: { temperature: 0, maxOutputTokens: 4096 },
+    };
+    const g2 = {
+        ...g1,
+        generationConfig: { temperature: 0, maxOutputTokens: 8192 },
+        labels: { turn: "retry-1" },
+    };
+    noteForwardedBody(s1, JSON.stringify(g1), 2, undefined, undefined, g1);
+    settle(s1, T0, 100_000, 99_000);
+    noteForwardedBody(s1, JSON.stringify(g2), 2, undefined, undefined, g2);
+    settle(s1, T0 + 1000, 100_000, 0);
+    const led1 = getCacheLedger(s1);
+    assert.equal(led1.agg.seamSuspects, 0, "trailing params-only divergence on same message count must not cry seam");
+    assert.equal(led1.agg.providerSideMisses, 1, "same-length trailing-params miss must book provider-side");
+
+    // v1internal wrapped wire (`request.contents` at depth 2): same guarantee.
+    const s2 = makeSession();
+    const v1 = { project: "p", model: "gemini-4-neon-xhigh", request: g1 };
+    const v2 = { project: "p", model: "gemini-4-neon-xhigh", request: g2 };
+    noteForwardedBody(s2, JSON.stringify(v1), 2, undefined, undefined, v1);
+    settle(s2, T0, 100_000, 99_000);
+    noteForwardedBody(s2, JSON.stringify(v2), 2, undefined, undefined, v2);
+    settle(s2, T0 + 1000, 100_000, 0);
+    const led2 = getCacheLedger(s2);
+    assert.equal(led2.agg.seamSuspects, 0, "v1internal wrapped trailing params-only divergence must not cry seam");
+    assert.equal(led2.agg.providerSideMisses, 1);
+});
+
+test("seam detector: same-length resend changing systemInstruction/tools after contents or header before messages stays a seam-suspect", () => {
+    // 1. systemInstruction changed AFTER contents (with and without send-time fingerprints)
+    for (const passParsed of [true, false]) {
+        const s = makeSession();
+        const b1 = {
+            contents: [{ role: "user", parts: [{ text: "a".repeat(2000) }] }],
+            systemInstruction: { parts: [{ text: "sys-v1" }] },
+            generationConfig: { temperature: 0 },
+        };
+        const b2 = {
+            contents: [{ role: "user", parts: [{ text: "a".repeat(2000) }] }],
+            systemInstruction: { parts: [{ text: "sys-v2" }] },
+            generationConfig: { temperature: 0 },
+        };
+        noteForwardedBody(s, JSON.stringify(b1), 1, undefined, undefined, passParsed ? b1 : undefined);
+        settle(s, T0, 100_000, 99_000);
+        noteForwardedBody(s, JSON.stringify(b2), 1, undefined, undefined, passParsed ? b2 : undefined);
+        settle(s, T0 + 1000, 100_000, 0);
+        const led = getCacheLedger(s);
+        assert.equal(led.agg.seamSuspects, 1, `post-contents systemInstruction change must stay seam-suspect (parsed=${passParsed})`);
+        assert.equal(led.agg.providerSideMisses, 0);
+    }
+
+    // 2. Top-level field changed BEFORE messages array (lcpBytes < arrClose)
+    const sHead = makeSession();
+    const h1 = JSON.stringify({ model: "m-1", messages: [{ role: "user", content: "a".repeat(2000) }] });
+    const h2 = JSON.stringify({ model: "m-2", messages: [{ role: "user", content: "a".repeat(2000) }] });
+    noteForwardedBody(sHead, h1);
+    settle(sHead, T0, 100_000, 99_000);
+    noteForwardedBody(sHead, h2);
+    settle(sHead, T0 + 1000, 100_000, 0);
+    const ledHead = getCacheLedger(sHead);
+    assert.equal(ledHead.agg.seamSuspects, 1, "pre-messages header change must stay seam-suspect");
+    assert.equal(ledHead.agg.providerSideMisses, 0);
+});

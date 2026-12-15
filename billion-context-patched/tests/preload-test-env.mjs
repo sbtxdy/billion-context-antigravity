@@ -16,11 +16,20 @@
 // suite must not depend on the host layout either way. HOME is untouched —
 // bili's path resolution only consults homedir() as the XDG fallback, and
 // spawned tools (npm/git) need the real HOME.
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const root = mkdtempSync(path.join(tmpdir(), "bili-test-"));
+// Windows never auto-sweeps %TEMP%; clean up the per-file hermetic root on exit
+// (best-effort so an external AV/SQLite handle race never alters the test exit code).
+process.on("exit", () => {
+    try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 15 });
+    } catch {
+        // best-effort teardown
+    }
+});
 process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
 // DELETE rather than pin BILI_CONFIG_FILE (#4599): configFile() (src/paths.ts)
 // consults that env BEFORE the XDG default, so ANY pinned value shadows every

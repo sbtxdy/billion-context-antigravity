@@ -26,6 +26,9 @@ import { rmrf } from "./tmp-rm.ts";
 // default; the envelope round-trip builds its own throwaway SessionStore.
 process.env.BILI_PERSIST = "0";
 const PERSIST_TMP = mkdtempSync(path.join(tmpdir(), "bili-ccr-persist-"));
+process.on("exit", () => {
+    try { rmSync(PERSIST_TMP, { recursive: true, force: true, maxRetries: 3, retryDelay: 15 }); } catch { /* best-effort */ }
+});
 
 const BIG_TEXT = "line of build output ".repeat(700);
 

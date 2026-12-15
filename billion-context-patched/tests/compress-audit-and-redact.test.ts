@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 process.env.BILI_PERSIST = "0";
-process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "bili-audit-redact-"));
+const AUDIT_STATE_TMP = mkdtempSync(join(tmpdir(), "bili-audit-redact-"));
+process.env.XDG_STATE_HOME = AUDIT_STATE_TMP;
+process.on("exit", () => {
+    try { rmSync(AUDIT_STATE_TMP, { recursive: true, force: true, maxRetries: 3, retryDelay: 15 }); } catch { /* best-effort */ }
+});
 
 import { createCore, defaultConfig, retrieveByRef, applyRetrieve, type Config, type CoreMessage } from "acp-kernel";
 import { googleToCore, type BiliMessage } from "acp-kernel/wire";

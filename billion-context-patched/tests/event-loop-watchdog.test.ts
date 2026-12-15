@@ -72,7 +72,8 @@ test("wedged main loop trips the watchdog: warn + fatal forensic lines land in t
         // sub-second test thresholds render as ms (production values render as s)
         assert.match(content, /\[event-loop-watchdog\] main event loop silent for \d+(?:ms|s) \(soft threshold 60ms\)/);
         assert.match(content, /\[event-loop-watchdog\] FATAL: main event loop silent for \d+(?:ms|s) \(hard threshold 150ms\)/);
-        assert.match(content, /\[v=0\.0\.0-test\]/);
+        assert.match(content, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3} \[warn\] \[v=0\.0\.0-test\] /m);
+        assert.match(content, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3} \[error\] \[v=0\.0\.0-test\] /m);
         // report mode latches: exactly ONE fatal line per wedge episode
         assert.equal((content.match(/FATAL/g) ?? []).length, 1);
     } finally {

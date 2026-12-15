@@ -1259,17 +1259,19 @@ function isMidInsertionAppend(prev: Buffer, cur: Buffer, lcp: number): boolean {
 // where the escaped char after '\' is always ASCII.
 function messagesArrayCloseOffset(body: Buffer): number | null {
     const n = body.length;
-    let depth = 0; // object/array nesting depth
-    let inStr = false;
-    let want = -1; // depth at which the tracked array closes (-1 = not tracking)
-    let keyAt = -1; // opening-quote offset of a candidate top-level key
-    let i = 0;
+    const colonThen = (from: number, open: number): boolean => {
+        let j = from;
+        while (j < n && body[j] <= 32) j++;
+        if (body[j] !== 58) return false; // ':'
+        j++;
+        while (j < n && body[j] <= 32) j++;
+        return body[j] === open;
+    };
+    let depth = 0, inStr = false, want = -1, requestObjDepth = -1, keyAt = -1, i = 0;
     while (i < n) {
         const c = body[i];
         if (inStr) {
             if (c === 92) {
-                // Backslash run: JSON parity — an odd-length run escapes the
-                // single byte after it, an even run is pure content.
                 let j = i;
                 while (j < n && body[j] === 92) j++;
                 i = (j - i) % 2 === 1 ? j + 1 : j;
@@ -1278,38 +1280,23 @@ function messagesArrayCloseOffset(body: Buffer): number | null {
             if (c === 34) {
                 inStr = false;
                 if (keyAt >= 0) {
-                    // +1/-1 strip the surrounding quotes from the captured range.
                     const key = body.subarray(keyAt + 1, i).toString("utf8");
                     keyAt = -1;
-                    // A top-level string VALUE is also seen at depth 1 — the
-                    // following-colon check below is what separates keys from it.
-                    if (depth === 1 && (key === "messages" || key === "input" || key === "contents")) {
-                        let j = i + 1;
-                        while (j < n && body[j] <= 32) j++;
-                        if (body[j] === 58) { // ':'
-                            j++;
-                            while (j < n && body[j] <= 32) j++;
-                            if (body[j] === 91) want = depth + 1; // '['
-                        }
-                    }
+                    const atEnvelopeDepth = depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth);
+                    if (depth === 1 && key === "request" && colonThen(i + 1, 123)) requestObjDepth = depth + 1;
+                    else if (atEnvelopeDepth && (key === "messages" || key === "input" || key === "contents") && colonThen(i + 1, 91)) want = depth + 1;
                 }
-                i++;
-                continue;
             }
-            // Advance once per byte. Separate delimiter searches would each
-            // rescan the whole remaining body when a delimiter is absent.
             i++;
             continue;
         }
-        if (c === 34) { inStr = true; keyAt = depth === 1 ? i : -1; i++; continue; }
+        if (c === 34) { inStr = true; keyAt = (depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth)) ? i : -1; i++; continue; }
         if (c === 123 || c === 91) { depth++; i++; continue; }
         if (c === 125 || c === 93) {
             if (want !== -1 && c === 93 && depth === want) return i;
+            if (requestObjDepth !== -1 && c === 125 && depth === requestObjDepth) requestObjDepth = -1;
             depth--;
-            i++;
-            continue;
         }
-        // Whitespace, commas, colons and literals need no separate search.
         i++;
     }
     return null;
@@ -1547,9 +1534,22 @@ function detectSeam(session: Session, led: CacheLedger): void {
             // uncapped: one truncated at SEAM_BODY_CAP parses to zero messages and
             // would fake the msgIndex == prevMsgs == 0 signature; prevMsgs > 0 keeps
             // an empty prior list out.
-            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.msgIndex === f.prevMsgs && f.curMsgs > f.prevMsgs) {
-                bookProvider();
-                return;
+            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.msgIndex === f.prevMsgs) {
+                if (f.curMsgs > f.prevMsgs) { bookProvider(); return; }
+                const arrClose = f.curMsgs === f.prevMsgs ? messagesArrayCloseOffset(prev.head) : null;
+                if (arrClose !== null && f.lcpBytes >= arrClose) {
+                    // Same-length resend diverging strictly after the messages/contents array (tail params/notes);
+                    // if send-time fingerprints were absent, verify post-array systemInstruction/tools stayed identical.
+                    let sysChanged = false;
+                    if (!hasFpPair) {
+                        try {
+                            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>).sysToolsFp;
+                            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>).sysToolsFp;
+                            sysChanged = pFp !== undefined && cFp !== undefined && pFp !== cFp;
+                        } catch { sysChanged = true; }
+                    }
+                    if (!sysChanged) { bookProvider(); return; }
+                }
             }
             if (prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4) {
                 // #2131: the WHOLE previous payload survives inside the longer

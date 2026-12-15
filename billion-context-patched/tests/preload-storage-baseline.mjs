@@ -31,11 +31,18 @@ process.env.BILI_STORAGE_UNIFIED ??= "legacy";
 // in scripts/test-suite-lock.mjs): CI containers and tests that pin their own
 // XDG_* win unchanged, and setting the three vars yourself deliberately
 // re-attaches a run to the real machine state.
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const sandboxRoot = mkdtempSync(path.join(tmpdir(), "bili-test-dirs-"));
+process.on("exit", () => {
+    try {
+        rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 15 });
+    } catch {
+        // best-effort teardown on Windows
+    }
+});
 process.env.XDG_DATA_HOME ||= path.join(sandboxRoot, "data");
 process.env.XDG_STATE_HOME ||= path.join(sandboxRoot, "state");
 process.env.XDG_CACHE_HOME ||= path.join(sandboxRoot, "cache");

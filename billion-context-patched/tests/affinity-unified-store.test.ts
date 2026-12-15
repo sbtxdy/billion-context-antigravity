@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +10,11 @@ import path from "node:path";
 // stays untouched for all modes.
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-aff-"));
+after(() => {
+    try { _resetAffinityPersistForTest(); } catch { /* ignore */ }
+    try { getStore().closeQuietly(); } catch { /* ignore */ }
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* best-effort */ }
+});
 process.env.BILI_STORAGE_UNIFIED = "full";
 // KDD #25 hermeticity: this suite exercises the legacy (egress-off) prefix-affinity
 // persistence (file→kv migration + kv RMW). Pin the plane OFF so a host config with

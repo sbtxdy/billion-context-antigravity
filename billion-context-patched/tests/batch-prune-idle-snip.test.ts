@@ -3097,8 +3097,8 @@ test("yieldCliffRatio decouples one-shot compress yield from hardCliffRatio and 
     assert.equal(aboveYield.snipSoftExcludedCount, 2, "must report exact count of snipped excludeTools items");
 });
 
-test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGate even with excludeTools, but keeps nudge on sawtooth streak >= 2 or insufficient relief", async () => {
-    const buildHistory = (readBytes: number): BiliMessage[] => {
+test("emergency-snip suppresses stale pre-snip nudge on first non-excluded relief, but keeps nudge when excludeTools archived, sawtooth streak >= 2, or relief is insufficient", async () => {
+    const buildHistory = (readBytes: number, toolName: string): BiliMessage[] => {
         const msgs: BiliMessage[] = [{ id: "u0", role: "user", contentType: "text", text: "audit files" }];
         for (let i = 0; i < 3; i++) {
             msgs.push(
@@ -3110,8 +3110,8 @@ test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGat
         const perRead = Math.floor(readBytes / count);
         for (let i = 0; i < count; i++) {
             msgs.push(
-                { id: `tc_${i}`, role: "assistant", contentType: "tool-call", toolName: "read_file", toolCallId: `cr_${i}`, text: JSON.stringify({ path: `/src/f${i}.ts` }) },
-                makeGoogleToolResult(`tr_${i}`, `cr_${i}`, "read_file", makeText(`file${i}`, perRead)),
+                { id: `tc_${i}`, role: "assistant", contentType: "tool-call", toolName, toolCallId: `cr_${i}`, text: JSON.stringify({ path: `/src/f${i}.ts` }) },
+                makeGoogleToolResult(`tr_${i}`, `cr_${i}`, toolName, makeText(`file${i}`, perRead)),
             );
         }
         for (let i = 0; i < 4; i++) {
@@ -3127,6 +3127,7 @@ test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGat
         sid: string;
         usageTokens: number;
         readBytes: number;
+        toolName?: string;
         priorLedger?: ReturnType<typeof createBatchPruneLedger>;
     }) => {
         _resetSessionsForTest();
@@ -3168,7 +3169,7 @@ test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGat
             const logs: string[] = [];
             const fakeReq = { headers: {} } as Parameters<typeof prepareGoogle>[14];
             const prep = await prepareGoogle(
-                { contents: coreToGoogle(buildHistory(optsIn.readBytes)) },
+                { contents: coreToGoogle(buildHistory(optsIn.readBytes, optsIn.toolName ?? "run_command")) },
                 opts,
                 core,
                 cfg,
@@ -3191,24 +3192,35 @@ test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGat
         }
     };
 
-    // 1. First emergency-snip archives excludeTools (read_file) and relieves 94% -> ~70% (< 78%):
-    //    must suppress stale pre-snip nudge AND clear stale pressureNudgeGate (with rollback saved).
-    const relieved = await runScenario({ sid: "snip-relieved-soft", usageTokens: 94_000, readBytes: 100_000 });
-    assert.ok(relieved.prep.body.includes("[acp-stored"), "emergency-snip must archive read_file payloads");
-    assert.equal(relieved.prep.nudgeOutcome, "gated", "stale pre-snip nudge must be suppressed when first snip relieves context < maxContextLimitPct");
+    // 1a. First emergency-snip archives ordinary non-excluded tools (run_command) and relieves 94% -> ~70% (< 78%):
+    //     must suppress stale pre-snip nudge AND clear stale pressureNudgeGate (with rollback saved).
+    const relieved = await runScenario({ sid: "snip-relieved-normal", usageTokens: 94_000, readBytes: 100_000, toolName: "run_command" });
+    assert.ok(relieved.prep.body.includes("[acp-stored"), "emergency-snip must archive run_command payloads");
+    assert.equal(relieved.prep.nudgeOutcome, "gated", "stale pre-snip nudge must be suppressed when first non-excluded snip relieves context < maxContextLimitPct");
     assert.equal(relieved.prep.pendingNudgeLatch, undefined, "suppressed pre-snip nudge must not latch");
-    assert.equal(relieved.prep.session.metadata.pressureNudgeGate, undefined, "stale pre-snip pressureNudgeGate must clear so next 78% cycle arms cleanly");
+    assert.equal(relieved.prep.session.metadata.pressureNudgeGate, undefined, "stale pre-snip pressureNudgeGate must clear so next cycle arms cleanly");
     assert.equal(relieved.prep.pressureNudgeGateRollback?.existed, true, "pressureNudgeGate rollback snapshot must be preserved");
     assert.ok(
-        relieved.logs.some((l) => l.includes("skipping stale pre-snip nudge") && l.includes("softExcluded=")),
-        `expected suppression log with softExcluded tag, got:\n${relieved.logs.join("\n")}`,
+        relieved.logs.some((l) => l.includes("skipping stale pre-snip nudge")),
+        `expected suppression log, got:\n${relieved.logs.join("\n")}`,
     );
 
-    // 2. Repeated emergency-snip (sawtooth streak >= 2) keeps compress nudge even when relieved < 78%.
+    // 1b. HardCliff emergency-snip forced to archive excludeTools (read_file, softExcluded > 0):
+    //     must KEEP compress nudge so the model folds cleanly instead of triggering an acp_retrieve storm.
+    const softExcluded = await runScenario({ sid: "snip-relieved-soft-excl", usageTokens: 94_000, readBytes: 100_000, toolName: "read_file" });
+    assert.ok(softExcluded.prep.body.includes("[acp-stored"), "emergency-snip must archive read_file payloads at hard cliff");
+    assert.equal(softExcluded.prep.nudgeOutcome, "injected", "compress nudge must be kept when emergency-snip archived excludeTools items");
+    assert.ok(
+        softExcluded.logs.some((l) => l.includes("excludeTools item(s)") && l.includes("keeping compress nudge")),
+        `expected softExcluded keep log, got:\n${softExcluded.logs.join("\n")}`,
+    );
+
+    // 2. Repeated emergency-snip (sawtooth streak >= 2) keeps compress nudge even when non-excluded relief < 78%.
     const sawtooth = await runScenario({
         sid: "snip-sawtooth-keep",
         usageTokens: 94_000,
         readBytes: 100_000,
+        toolName: "run_command",
         priorLedger: { ...createBatchPruneLedger(), turnCounter: 5, lastSnipTurn: 3, recentSnipStreak: 1 },
     });
     assert.ok(sawtooth.prep.body.includes("[acp-stored"), "sawtooth emergency-snip must still archive");
@@ -3219,7 +3231,7 @@ test("emergency-snip suppresses stale pre-snip nudge and resets pressureNudgeGat
     );
 
     // 3. First emergency-snip with insufficient relief (post-snip still >= 78%) keeps compress nudge.
-    const partial = await runScenario({ sid: "snip-partial-keep", usageTokens: 96_000, readBytes: 24_000 });
+    const partial = await runScenario({ sid: "snip-partial-keep", usageTokens: 96_000, readBytes: 24_000, toolName: "run_command" });
     assert.ok(partial.prep.body.includes("[acp-stored"), "partial emergency-snip must still archive");
     assert.equal(partial.prep.nudgeOutcome, "injected", "when post-snip remains >= maxContextLimitPct, compress nudge must still be injected");
 });

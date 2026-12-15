@@ -255,7 +255,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     assert.ok(hydrogenModels.includes("gemini-4-hydrogen-tiered-xhigh"), "tiered hydrogen variant must be declared");
     for (const hm of hydrogenModels) {
         const hCompress = asRecord(asRecord(models[hm])?.compress);
-        assert.equal(hCompress?.nudgeMinUsage, "78%", `${hm} must pin nudgeMinUsage="78%" to avoid ignored <78% nudges`);
+        assert.equal(hCompress?.nudgeMinUsage, "72%", `${hm} must pin nudgeMinUsage="72%" to leave enough buffer before the 90% hard cliff`);
     }
 
     const prevCfg = process.env.BILI_CONFIG_FILE;
