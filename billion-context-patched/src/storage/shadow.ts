@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import type { StorageMode } from "../knobs.js";
 import { planIngest, type LegacySessionLike } from "./ingest.js";
-import type { UnifiedStore } from "./store.js";
+import type { SqliteMaintenanceOptions, SqliteMaintenanceResult, UnifiedStore } from "./store.js";
 import type {
     CheckpointRow,
     GcPlan,
@@ -364,6 +364,11 @@ export class UnifiedShadow {
     async compactStorageAsync(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean; canFullVacuum?: () => boolean }): Promise<StorageCompactResult | null> {
         if (this.sync === null) return null;
         return await this.sync.compactStorageAsync(opts);
+    }
+
+    async runMaintenanceInWorker(opts: SqliteMaintenanceOptions): Promise<SqliteMaintenanceResult | null> {
+        if (this.sync === null) return null;
+        return await this.sync.runMaintenanceInWorker(opts);
     }
 
     /** #4612: live foreign writer on the unified db (#4175 lock discipline) —

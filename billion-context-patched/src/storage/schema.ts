@@ -3,11 +3,13 @@ import { identityOfStoredContent } from "./identity.js";
 import { log as loggerLog } from "../logger.js";
 import {
     ORPHAN_BLOCKS_DDL,
+    SESSION_COLD_BLOBS_DDL,
     STATE_FIELDS_DDL,
     STORAGE_DDL_V1_CORE,
     STORAGE_DDL_V1_LEGACY,
     STORAGE_SCHEMA_VERSION,
 } from "./schema-ddl.js";
+import { migrateLegacyColdBlobs } from "./cold-blobs.js";
 
 export {
     STORAGE_DDL_V1_FOR_TESTS,
@@ -44,6 +46,10 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state_fields'")
         .get();
     if (!hasStateFields) db.exec(STATE_FIELDS_DDL);
+    const hasColdBlobs = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_cold_blobs'")
+        .get();
+    if (!hasColdBlobs) db.exec(SESSION_COLD_BLOBS_DDL);
     const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "ccr_entries", "conversations", "message_media"].every(
         (name) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined,
     );
@@ -97,6 +103,19 @@ export function migrateSchema(db: {
     // tables were copied at) — probe-first, same discipline as r3_latched_at.
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
+    }
+    // Wave 4.3: idempotently split any legacy unsplit cold metadata blobs out
+    // of sessions.metadata_json into session_cold_blobs (zero write tx when
+    // already migrated; strictly skipped when sessions does not exist yet or
+    // connection is read-only).
+    if (sessionCols.length > 0) {
+        const coldMig = migrateLegacyColdBlobs(db);
+        if (coldMig.migratedSessions > 0) {
+            loggerLog(
+                "info",
+                `[storage] migrated ${coldMig.migratedSessions} legacy session(s) (${coldMig.migratedBlobs} cold blob(s)) into session_cold_blobs`,
+            );
+        }
     }
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;

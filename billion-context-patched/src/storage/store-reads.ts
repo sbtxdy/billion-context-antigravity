@@ -12,7 +12,8 @@ import {
     type StoreHost,
 } from "./store-types.js";
 import { decodeContentBytes, decodeInlineBlockBytes } from "./store-codec.js";
-import { getContent, hydrateMedia } from "./store-cas.js";
+import { getContent, hydrateMedia, syncIngestCachesWithDataVersion } from "./store-cas.js";
+import { mergeColdBlobsIntoMetadataJson, readColdBlobs } from "./cold-blobs.js";
 
 /** #3301: message rows for the given ids — EVERY seq row matching an id
  *  (edits append; callers keep the latest per id) plus, when
@@ -146,10 +147,17 @@ export function getLoadHeader(
     }
 }
 
+export function getColdBlobs(host: StoreHost, sessionId: string): Record<string, string> | null {
+    syncIngestCachesWithDataVersion(host);
+    return readColdBlobs(host, sessionId);
+}
+
 export function getMetadataJson(host: StoreHost, sessionId: string): string | null {
+    syncIngestCachesWithDataVersion(host);
     const row = host.db.prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
         .get(sessionId) as { metadata_json: string } | undefined;
-    return row?.metadata_json ?? null;
+    if (!row) return null;
+    return mergeColdBlobsIntoMetadataJson(row.metadata_json, readColdBlobs(host, sessionId));
 }
 
 /** #4739: one bounded page of block-content CAS bytes for batched view
@@ -189,6 +197,7 @@ export function getBlockContents(
 }
 
 export function getSessionRow(host: StoreHost, sessionId: string): SessionRow | null {
+    syncIngestCachesWithDataVersion(host);
     const row = host.db
         .prepare(
             `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin, status,
@@ -198,6 +207,7 @@ export function getSessionRow(host: StoreHost, sessionId: string): SessionRow | 
         )
         .get(sessionId) as Record<string, unknown> | undefined;
     if (!row) return null;
+    const coldBlobs = readColdBlobs(host, sessionId);
     return {
         sessionId: row.session_id as string,
         parentSessionId: (row.parent_session_id as string | null) ?? null,
@@ -216,7 +226,7 @@ export function getSessionRow(host: StoreHost, sessionId: string): SessionRow | 
         nextRunId: row.next_run_id as number,
         metaJson: row.meta_json as string,
         statsJson: row.stats_json as string,
-        metadataJson: row.metadata_json as string,
+        metadataJson: mergeColdBlobsIntoMetadataJson(row.metadata_json as string, coldBlobs),
         kstateJson: row.kstate_json as string,
         tailJson: row.tail_json as string,
         ccrJson: (row.ccr_json as string | null) ?? null,

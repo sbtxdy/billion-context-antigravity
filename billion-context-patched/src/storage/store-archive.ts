@@ -5,6 +5,7 @@ import { identityOfStoredContent } from "./identity.js";
 import { ARCHIVE_LOG_NAME, BLOCK_ARCHIVE_LOG_NAME, type SessionRow, type StoreHost } from "./store-types.js";
 import { decodeContentBytes, rewriteArchiveLog } from "./store-codec.js";
 import { applyOrphanBlocks, collectZeroRefIn, getContent, putContent, releaseContent } from "./store-cas.js";
+import { applyColdBlobs, deleteColdBlobsForSession, splitMetadataJson } from "./cold-blobs.js";
 import { getSessionRow } from "./store-reads.js";
 
 /** #3841 reap journal: targeted update for the orphan shape (#2695 reap —
@@ -84,6 +85,7 @@ export function deleteSession(host: StoreHost, sessionId: string): void {
         host.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+        deleteColdBlobsForSession(host, sessionId);
         host.state.stateFieldCache.delete(sessionId);
         host.state.refsSyncMemo.delete(sessionId);
         host.state.retiredCountMemo.delete(sessionId);
@@ -227,6 +229,7 @@ export function archiveSession(
         host.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+        deleteColdBlobsForSession(host, sessionId);
         host.state.stateFieldCache.delete(sessionId);
         host.state.refsSyncMemo.delete(sessionId);
         host.state.retiredCountMemo.delete(sessionId);
@@ -234,7 +237,9 @@ export function archiveSession(
         host.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
         host.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
-        host.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
+        // Ensure archived tombstone row keeps only compact hot metadata.
+        const archivedHot = splitMetadataJson(row.metadataJson).hotMetadataJson;
+        host.db.prepare("UPDATE sessions SET status = 'archived', metadata_json = ? WHERE session_id = ?").run(archivedHot, sessionId);
         for (const hash of rel) releaseContent(host, hash);
         // #4796 follow-up: scoped collection (see collectZeroRefIn) —
         // the reported count is what THIS archive collected.
@@ -271,6 +276,7 @@ function clearResidualSessionRowsForRestore(host: StoreHost, sessionId: string):
     host.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
     host.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
     host.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+    deleteColdBlobsForSession(host, sessionId);
     host.state.stateFieldCache.delete(sessionId);
     host.state.refsSyncMemo.delete(sessionId);
     host.state.retiredCountMemo.delete(sessionId);
@@ -410,6 +416,7 @@ export function restoreArchived(
         const insStateField = host.db.prepare("INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) ON CONFLICT(session_id, field) DO NOTHING");
         for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
         const nowMs = Date.now();
+        const restoredMetaSplit = splitMetadataJson(sess.metadataJson ?? "{}");
         const sessRes = host.db
             .prepare(
                 `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin,
@@ -457,7 +464,7 @@ export function restoreArchived(
                 sess.nextRunId ?? 1,
                 sess.metaJson ?? "{}",
                 sess.statsJson ?? "{}",
-                sess.metadataJson ?? "{}",
+                restoredMetaSplit.hotMetadataJson,
                 sess.kstateJson ?? "{}",
                 sess.tailJson ?? "{}",
                 sess.ccrJson ?? null,
@@ -467,6 +474,7 @@ export function restoreArchived(
         if (sessRes.changes < 1) {
             throw new Error(`restore failed to upsert session row for ${sessionId}`);
         }
+        applyColdBlobs(host, sessionId, restoredMetaSplit.coldBlobs, sess.updatedAt ?? nowMs);
         host.db
             .prepare(
                 "INSERT INTO conversations (namespace, conversation_id, session_id, claimed_at) VALUES (?, ?, ?, ?) " +
@@ -494,6 +502,7 @@ export function restoreArchived(
     rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
     host.state.webSummaryCache.delete(sessionId);
     host.state.stateFieldCache.delete(sessionId);
+    host.state.coldBlobCache.delete(sessionId);
     host.state.refsSyncMemo.delete(sessionId);
     host.state.retiredCountMemo.delete(sessionId);
     loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);

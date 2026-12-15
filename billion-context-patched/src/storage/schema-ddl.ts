@@ -462,6 +462,22 @@ CREATE TABLE IF NOT EXISTS state_fields (
 );
 `;
 
+/** Wave 4.3: bulky cold metadata blobs split out of sessions.metadata_json
+ *  (cacheLedger.lines, foldAnchors, foldAnchorOrder, foldPositions,
+ *  ingestClean, handoffReply, handoffResponse, latchedTails, latchedNudges)
+ *  so the hot sessions row stays compact (< 4 KB single SQLite page).
+ *  Probe-first, idempotent, no version bump; ON DELETE CASCADE guarantees
+ *  cleanup when sessions are deleted. */
+export const SESSION_COLD_BLOBS_DDL = `-- Wave 4.3: cold metadata blobs off the hot sessions row.
+CREATE TABLE IF NOT EXISTS session_cold_blobs (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    blob_key   TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, blob_key)
+);
+`;
+
 /** Test-only alias of the fresh-install DDL (unused-export gate: INTERNAL_ONLY
  *  symbols fail CI; this one is consumed by tests/storage-unified.test.ts to
  *  synthesize faithful pre-#2963 v1 databases for the schema-v2 migration

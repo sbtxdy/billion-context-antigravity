@@ -4,6 +4,7 @@ import { unlinkWithRetrySync } from "../fs-retry.js";
 import { log as loggerLog } from "../logger.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
 import { checkBackupDiskSpaceSync } from "./backup-worker.js";
+import { abortMaintenanceWorkersSync } from "./maint-worker.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { recordBackupOutcome, recordIntegrityOutcome, recordSecondProcessOwner } from "./runtime-status.js";
@@ -28,7 +29,7 @@ import type { UnifiedStore } from "./store.js";
 export function openUnifiedStore(
     path: string,
     engine: SqliteEngineName | undefined,
-    opts: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean } | undefined,
+    opts: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean; readOnly?: boolean } | undefined,
     createStore: (
         db: SqliteDatabase,
         engine: SqliteEngineName,
@@ -37,8 +38,22 @@ export function openUnifiedStore(
         peerLockPath: string | null,
         foreignLockHolder: { pid: number } | null,
         dbPath: string,
+        readOnly: boolean,
     ) => UnifiedStore,
 ): UnifiedStore {
+    if (opts?.readOnly === true) {
+        // RED LINE #4: strictly read-only inspection open — zero DDL, zero
+        // migrations, zero lockfile / .chk / WAL / journal writes.
+        const { db, engine: used, source } = openSqliteDatabase(path, engine, { readOnly: true });
+        try {
+            db.exec("PRAGMA busy_timeout = 5000");
+            db.exec("PRAGMA query_only = ON");
+        } catch (err) {
+            try { db.close(); } catch { /* ignore */ }
+            throw err;
+        }
+        return createStore(db, used, source, null, null, null, path, true);
+    }
     mkdirSync(dirname(path), { recursive: true });
     const { db, engine: used, source } = openSqliteDatabase(path, engine);
     // The pre-migration quick_check below runs BEFORE the storagePragmas
@@ -281,7 +296,7 @@ export function openUnifiedStore(
         if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
         throw err;
     }
-    const store = createStore(db, used, source, lockPath, peerLockPath, foreignLockHolder, path);
+    const store = createStore(db, used, source, lockPath, peerLockPath, foreignLockHolder, path, false);
     if (foreignLockHolder !== null) store.noteForeignWriterSeen(foreignLockHolder.pid);
     if (bootVerdictFresh) store.noteIntegrityOk();
     // #3250: converge the frames an unclean exit left behind (SIGKILL /
@@ -348,6 +363,7 @@ export function readSnapshot<T>(host: StoreHost, read: () => T): T {
 }
 
 export function closeUnifiedStore(host: StoreHost): void {
+    abortMaintenanceWorkersSync(host.state.dbPath);
     if (host.state.pendingWalCheckpointTimer !== null) {
         clearTimeout(host.state.pendingWalCheckpointTimer);
         host.state.pendingWalCheckpointTimer = null;
@@ -356,8 +372,16 @@ export function closeUnifiedStore(host: StoreHost): void {
     host.state.webSummaryDataVersion = null;
     host.state.ingestDataVersion = null;
     host.state.stateFieldCache.clear();
+    host.state.coldBlobCache.clear();
+    host.state.hasColdBlobsTable = null;
     host.state.refsSyncMemo.clear();
     host.state.retiredCountMemo.clear();
+    if (host.state.readOnly) {
+        if (host.db.open) {
+            host.db.close();
+        }
+        return;
+    }
     // #3250: converge the WAL before releasing the handle so a clean exit
     // leaves nothing for the next boot's recovery to replay. Same isolation
     // as open(): a checkpoint hiccup logs and never throws — callers treat

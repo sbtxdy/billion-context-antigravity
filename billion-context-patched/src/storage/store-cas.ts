@@ -291,6 +291,8 @@ export function syncIngestCachesWithDataVersion(host: StoreHost): void {
     const dv = dvRow ? Number(Object.values(dvRow)[0]) : null;
     if (dv !== null && Number.isFinite(dv) && dv !== host.state.ingestDataVersion) {
         host.state.stateFieldCache.clear();
+        host.state.coldBlobCache.clear();
+        if (host.state.hasColdBlobsTable === false) host.state.hasColdBlobsTable = null;
         host.state.refsSyncMemo.clear();
         host.state.retiredCountMemo.clear();
         host.state.ingestDataVersion = dv;

@@ -18,6 +18,7 @@ import {
     setRetiredCountMemo,
     syncIngestCachesWithDataVersion,
 } from "./store-cas.js";
+import { applyColdBlobs, mayContainColdMetadata, splitMetadataJson } from "./cold-blobs.js";
 import { getSessionRow } from "./store-reads.js";
 import { insertIngestedMessages, resolveAndRetireMessages } from "./store-ingest-messages.js";
 
@@ -48,6 +49,23 @@ export function ingestSession(
     reanchor?: { trustedTailSeqs: number[] },
 ): boolean {
     const s = input.session;
+    // Wave 4.3: ensure bulky cold metadata blobs NEVER land in sessions.metadata_json
+    // even for direct IngestSessionInput callers (or mutated plan outputs).
+    let hotMetadataJson = s.metadataJson;
+    let resolvedColdBlobs: Record<string, string>;
+    if (input.coldBlobs !== undefined) {
+        if (mayContainColdMetadata(s.metadataJson)) {
+            const extra = splitMetadataJson(s.metadataJson);
+            hotMetadataJson = extra.hotMetadataJson;
+            resolvedColdBlobs = extra.didSplit ? { ...extra.coldBlobs, ...input.coldBlobs } : input.coldBlobs;
+        } else {
+            resolvedColdBlobs = input.coldBlobs;
+        }
+    } else {
+        const split = splitMetadataJson(s.metadataJson);
+        hotMetadataJson = split.hotMetadataJson;
+        resolvedColdBlobs = split.coldBlobs;
+    }
     const runIngest = (): boolean => host.db.transaction((): boolean => {
         syncIngestCachesWithDataVersion(host);
         const resolved = resolveAndRetireMessages(host, input, delta, opts, reanchor);
@@ -126,7 +144,7 @@ export function ingestSession(
                 nextRunId: s.nextRunId,
                 metaJson: s.metaJson,
                 statsJson: s.statsJson,
-                metadataJson: s.metadataJson,
+                metadataJson: hotMetadataJson,
                 kstateJson: s.kstateJson,
                 tailJson: s.tailJson,
                 ccrJson: s.ccrJson,
@@ -141,6 +159,9 @@ export function ingestSession(
         // #6785 step 8: row-backed kstate fields ride the same tx (the
         // column keeps only the bounded fields — see splitKstate).
         applyStateFields(host, s.sessionId, input.stateFields ?? {});
+        // Wave 4.3: bulky cold metadata blobs ride session_cold_blobs in the
+        // same tx; unchanged blobs skip SQLite writes entirely.
+        applyColdBlobs(host, s.sessionId, resolvedColdBlobs, s.updatedAt);
 
         // Identity index (#2960 R2.1): claim (namespace, conversation_id)
         // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -575,6 +596,7 @@ export function ingestSession(
         // skip writing them.
         if (!ok) {
             host.state.stateFieldCache.delete(s.sessionId);
+            host.state.coldBlobCache.delete(s.sessionId);
             host.state.refsSyncMemo.delete(s.sessionId);
             host.state.retiredCountMemo.delete(s.sessionId);
         }

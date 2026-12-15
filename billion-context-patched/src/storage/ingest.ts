@@ -29,6 +29,7 @@ import { refToIndex, type CompressionBlock, type CoreMessage } from "acp-kernel"
 import type { BlockView } from "../session.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store-types.js";
 import { slimCcrEnvelope, splitKstate } from "./slim.js";
+import { splitMetadataObject } from "./cold-blobs.js";
 import { splitMediaContent } from "./identity.js";
 import { completeBlockContents, identityForStore, serializeForStore } from "./ingest-view.js";
 
@@ -609,6 +610,10 @@ function finishPlan(
     // column (order preserved), unbounded record/array fields ride one row
     // each in state_fields (see splitKstate).
     const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
+    // Wave 4.3: hot/cold metadata split — compact hot fields stay inline in
+    // sessions.metadata_json (< 4 KB single page); bulky cold blobs ride one
+    // row each in session_cold_blobs.
+    const { hotMetadataJson, coldBlobs } = splitMetadataObject(session.metadata);
 
     const sessionRow: SessionRow = {
         sessionId: session.id,
@@ -638,7 +643,7 @@ function finishPlan(
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),
         statsJson: JSON.stringify(session.stats),
-        metadataJson: JSON.stringify(session.metadata),
+        metadataJson: hotMetadataJson,
         kstateJson: JSON.stringify(kstateColumn),
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
@@ -647,7 +652,7 @@ function finishPlan(
         ccrJson: session.contentStore ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
     };
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
+    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, coldBlobs, pluginSnapshotSeqs, tailSeqs };
 }
 
 

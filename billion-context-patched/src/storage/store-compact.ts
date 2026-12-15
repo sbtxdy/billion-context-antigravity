@@ -12,6 +12,8 @@ import {
     encodeInlineBlockBytes,
     hasInlineBlockMagic,
 } from "./store-codec.js";
+import { migrateLegacyColdBlobs, sweepOrphanColdBlobs } from "./cold-blobs.js";
+import { runSqliteMaintenanceInWorker } from "./maint-worker.js";
 
 function measureCompactTotalBytes(host: StoreHost): number {
     const dbBytes = Math.max(0, dbFileSize(host.state.dbPath));
@@ -251,6 +253,32 @@ function sweepLegacyTableBatchedSync(host: StoreHost, name: "eg_debug" | "egress
     return deleted;
 }
 
+function shouldRunVacuum(
+    host: StoreHost,
+    requestedVacuum: "full" | "incremental" | "none",
+    workDoneCount: number,
+): boolean {
+    if (requestedVacuum === "none") return false;
+    let freelistCount = 0;
+    try {
+        const row = host.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
+        freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
+    } catch { /* ignore */ }
+    let autoVacuumMode = 0;
+    if (requestedVacuum === "incremental") {
+        try {
+            const avRow = host.db.prepare("PRAGMA auto_vacuum").get() as Record<string, unknown> | undefined;
+            autoVacuumMode = Number(avRow ? Object.values(avRow)[0] : 0) || 0;
+        } catch {
+            autoVacuumMode = 0;
+        }
+    }
+    return (
+        workDoneCount > 0 ||
+        (requestedVacuum === "full" ? freelistCount > 0 : autoVacuumMode !== 0 && freelistCount >= 256)
+    );
+}
+
 function finalizeCompactStorage(
     host: StoreHost,
     requestedVacuum: "full" | "incremental" | "none",
@@ -261,36 +289,27 @@ function finalizeCompactStorage(
     zeroRefDeleted: number,
     egDebugDeleted: number,
     egressUsageDeleted: number,
+    coldBlobsMigrated: number,
+    coldBlobsOrphansDeleted: number,
     bytesBefore: number,
     startedAt: number,
     aborted = false,
+    preVacuumed?: "full" | "incremental" | "none",
 ): StorageCompactResult {
     host.state.webSummaryCache.clear();
+    host.state.coldBlobCache.clear();
     // 4. Reclaim physical pages when compaction or existing free pages warrant it
-    let vacuumed: "full" | "incremental" | "none" = "none";
-    if (!aborted && requestedVacuum !== "none") {
-        let freelistCount = 0;
-        try {
-            const row = host.db.prepare("PRAGMA freelist_count").get() as Record<string, unknown> | undefined;
-            freelistCount = Number(row ? Object.values(row)[0] : 0) || 0;
-        } catch { /* ignore */ }
-        let autoVacuumMode = 0;
-        if (requestedVacuum === "incremental") {
-            try {
-                const avRow = host.db.prepare("PRAGMA auto_vacuum").get() as Record<string, unknown> | undefined;
-                autoVacuumMode = Number(avRow ? Object.values(avRow)[0] : 0) || 0;
-            } catch {
-                autoVacuumMode = 0;
-            }
-        }
-        if (
-            contentCompressed > 0 ||
-            blocksCompressed > 0 ||
-            zeroRefDeleted > 0 ||
-            egDebugDeleted > 0 ||
-            egressUsageDeleted > 0 ||
-            (requestedVacuum === "full" ? freelistCount > 0 : autoVacuumMode !== 0 && freelistCount >= 256)
-        ) {
+    let vacuumed: "full" | "incremental" | "none" = preVacuumed ?? "none";
+    if (preVacuumed === undefined && !aborted && requestedVacuum !== "none") {
+        const workDone =
+            contentCompressed +
+            blocksCompressed +
+            zeroRefDeleted +
+            egDebugDeleted +
+            egressUsageDeleted +
+            coldBlobsMigrated +
+            coldBlobsOrphansDeleted;
+        if (shouldRunVacuum(host, requestedVacuum, workDone)) {
             host.vacuum(requestedVacuum);
             vacuumed = requestedVacuum;
         }
@@ -305,6 +324,8 @@ function finalizeCompactStorage(
         zeroRefDeleted,
         egDebugDeleted,
         egressUsageDeleted,
+        ...(coldBlobsMigrated > 0 ? { coldBlobsMigrated } : {}),
+        ...(coldBlobsOrphansDeleted > 0 ? { coldBlobsOrphansDeleted } : {}),
         vacuumed,
         ...(aborted ? { aborted: true } : {}),
         bytesBefore,
@@ -381,7 +402,24 @@ export function compactStorage(
     const zeroRefDeleted = sweepZeroRefBatchedSync(host, batchSize);
     const egDebugDeleted = sweepLegacyTableBatchedSync(host, "eg_debug", batchSize);
     const egressUsageDeleted = sweepLegacyTableBatchedSync(host, "egress_usage", batchSize);
-    return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
+    const coldMigrated = migrateLegacyColdBlobs(host.db).migratedSessions;
+    const coldOrphansDeleted = sweepOrphanColdBlobs(host);
+    return finalizeCompactStorage(
+        host,
+        requestedVacuum,
+        contentCompressed,
+        contentSavedBytes,
+        blocksCompressed,
+        blocksSavedBytes,
+        zeroRefDeleted,
+        egDebugDeleted,
+        egressUsageDeleted,
+        coldMigrated,
+        coldOrphansDeleted,
+        bytesBefore,
+        startedAt,
+        false,
+    );
 }
 
 /** Event-loop-cooperative async variant of compactStorage for online HTTP
@@ -413,10 +451,27 @@ export async function compactStorageAsync(
     let zeroRefDeleted = 0;
     let egDebugDeleted = 0;
     let egressUsageDeleted = 0;
+    let coldBlobsMigrated = 0;
+    let coldBlobsOrphansDeleted = 0;
 
-    if (isAborted()) {
-        return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-    }
+    const finalizeAborted = () => finalizeCompactStorage(
+        host,
+        requestedVacuum,
+        contentCompressed,
+        contentSavedBytes,
+        blocksCompressed,
+        blocksSavedBytes,
+        zeroRefDeleted,
+        egDebugDeleted,
+        egressUsageDeleted,
+        coldBlobsMigrated,
+        coldBlobsOrphansDeleted,
+        bytesBefore,
+        startedAt,
+        true,
+    );
+
+    if (isAborted()) return finalizeAborted();
 
     const selectContent = host.db.prepare(
         `SELECT hash, algo, bytes FROM content
@@ -428,9 +483,7 @@ export async function compactStorageAsync(
     );
     let contentCursor = "";
     while (true) {
-        if (isAborted()) {
-            return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-        }
+        if (isAborted()) return finalizeAborted();
         const step = compactContentBatch(host, selectContent, updateContent, contentCursor, batchSize);
         if (step.done) break;
         contentCursor = step.nextCursor;
@@ -439,9 +492,7 @@ export async function compactStorageAsync(
         await yieldLoop();
     }
 
-    if (isAborted()) {
-        return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-    }
+    if (isAborted()) return finalizeAborted();
 
     const selectBlocks = host.db.prepare(
         `SELECT b.session_id, b.block_id, b.summary_hash, b.summary_bytes,
@@ -458,9 +509,7 @@ export async function compactStorageAsync(
     let blkSessCursor = "";
     let blkIdCursor = "";
     while (true) {
-        if (isAborted()) {
-            return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-        }
+        if (isAborted()) return finalizeAborted();
         const step = compactBlocksBatch(host, selectBlocks, updateBlock, blkSessCursor, blkIdCursor, batchSize);
         if (step.done) break;
         blkSessCursor = step.nextSessCursor;
@@ -472,9 +521,7 @@ export async function compactStorageAsync(
 
     let zeroCursor: string | null = null;
     while (true) {
-        if (isAborted()) {
-            return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-        }
+        if (isAborted()) return finalizeAborted();
         const step = collectZeroRefContentBatch(host, batchSize, zeroCursor);
         zeroRefDeleted += step.deleted;
         if (step.done) break;
@@ -484,9 +531,7 @@ export async function compactStorageAsync(
 
     if (hasLegacyTable(host, "eg_debug")) {
         while (true) {
-            if (isAborted()) {
-                return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-            }
+            if (isAborted()) return finalizeAborted();
             const step = collectLegacyTableBatch(host, "eg_debug", batchSize);
             egDebugDeleted += step.deleted;
             if (step.done) break;
@@ -496,9 +541,7 @@ export async function compactStorageAsync(
 
     if (hasLegacyTable(host, "egress_usage")) {
         while (true) {
-            if (isAborted()) {
-                return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-            }
+            if (isAborted()) return finalizeAborted();
             const step = collectLegacyTableBatch(host, "egress_usage", batchSize);
             egressUsageDeleted += step.deleted;
             if (step.done) break;
@@ -506,10 +549,64 @@ export async function compactStorageAsync(
         }
     }
 
+    if (isAborted()) return finalizeAborted();
+    coldBlobsMigrated = migrateLegacyColdBlobs(host.db).migratedSessions;
+    coldBlobsOrphansDeleted = sweepOrphanColdBlobs(host);
+
     await yieldLoop();
-    if (isAborted()) {
-        return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
-    }
+    if (isAborted()) return finalizeAborted();
     const effectiveVacuum = requestedVacuum === "full" && opts.canFullVacuum?.() === false ? "none" : requestedVacuum;
-    return finalizeCompactStorage(host, effectiveVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
+    const workDone =
+        contentCompressed +
+        blocksCompressed +
+        zeroRefDeleted +
+        egDebugDeleted +
+        egressUsageDeleted +
+        coldBlobsMigrated +
+        coldBlobsOrphansDeleted;
+
+    let preVacuumed: "full" | "incremental" | "none" = "none";
+    if (effectiveVacuum !== "none" && shouldRunVacuum(host, effectiveVacuum, workDone)) {
+        const dbPath = host.state.dbPath;
+        if (dbPath && dbPath !== ":memory:") {
+            // Wave 4.3: offload blocking VACUUM / incremental_vacuum + PRAGMA optimize
+            // to the low-priority maintenance Worker thread so the main event loop stays free.
+            const workerTask = effectiveVacuum === "full" ? "full_vacuum" : "incremental_vacuum";
+            const allowTruncateCheckpoint = effectiveVacuum === "full" && host.activeForeignWriter() === null;
+            const workerRes = await runSqliteMaintenanceInWorker(dbPath, {
+                tasks: [workerTask, "optimize"],
+                allowTruncateCheckpoint,
+                shouldAbort: isAborted,
+            });
+            if (workerRes.aborted || isAborted()) {
+                return finalizeAborted();
+            }
+            const vacuumStep = workerRes.steps.find((s) => s.task === workerTask);
+            if (!vacuumStep?.ok) {
+                throw new Error(vacuumStep?.error ?? workerRes.error ?? `[storage] worker ${workerTask} failed`);
+            }
+            preVacuumed = effectiveVacuum;
+        } else {
+            host.vacuum(effectiveVacuum);
+            preVacuumed = effectiveVacuum;
+        }
+    }
+
+    return finalizeCompactStorage(
+        host,
+        effectiveVacuum,
+        contentCompressed,
+        contentSavedBytes,
+        blocksCompressed,
+        blocksSavedBytes,
+        zeroRefDeleted,
+        egDebugDeleted,
+        egressUsageDeleted,
+        coldBlobsMigrated,
+        coldBlobsOrphansDeleted,
+        bytesBefore,
+        startedAt,
+        false,
+        preVacuumed,
+    );
 }

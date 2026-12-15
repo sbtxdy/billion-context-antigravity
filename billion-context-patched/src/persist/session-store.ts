@@ -21,6 +21,8 @@ import type {
     MessageRow,
     SessionStorageStats,
     SessionSummaryRow,
+    SqliteMaintenanceOptions,
+    SqliteMaintenanceResult,
     StorageCompactResult,
     StorageDiskSummary,
     UnifiedGcCandidate,
@@ -99,6 +101,7 @@ import {
     unifiedGetGcCandidate,
     unifiedIsArchived,
     unifiedListGcCandidates,
+    unifiedMaintenanceAsync,
     unifiedRestoreArchived,
     unifiedRestoreBlock,
     unifiedSessionStorageStats,
@@ -245,6 +248,8 @@ export class SessionStore {
     private compactInProgress = false;
     private compactAbortRequested = false;
     private compactPromise: Promise<unknown> | null = null;
+    private maintenanceInProgress = false;
+    private maintenancePromise: Promise<unknown> | null = null;
     private readonly host: PersistHost;
 
     constructor(opts?: { dir?: string; debounceMs?: number; enabled?: boolean; log?: Logger; shadow?: UnifiedShadow; backgroundIntegrity?: boolean }) {
@@ -328,6 +333,10 @@ export class SessionStore {
             set compactAbortRequested(v) { self.compactAbortRequested = v; },
             get compactPromise() { return self.compactPromise; },
             set compactPromise(v) { self.compactPromise = v; },
+            get maintenanceInProgress() { return self.maintenanceInProgress; },
+            set maintenanceInProgress(v) { self.maintenanceInProgress = v; },
+            get maintenancePromise() { return self.maintenancePromise; },
+            set maintenancePromise(v) { self.maintenancePromise = v; },
             get staleWarnAt() { return self.staleWarnAt; },
             get ownCommit() { return self.ownCommit; },
             get legacyAliases() { return self.legacyAliases; },
@@ -484,6 +493,7 @@ export class SessionStore {
     async requestCompactAbortAndWait(timeoutMs = 5_000): Promise<void> { return requestCompactAbortAndWait(this.host, timeoutMs); }
     unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): { ok: boolean; backupPath?: string; backupBytes?: number; result?: StorageCompactResult; conflictPid?: number; inProgress?: boolean; error?: string } { return unifiedCompact(this.host, opts); }
     async unifiedCompactAsync(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number; canFullVacuum?: () => boolean } = {}): Promise<{ ok: boolean; backupPath?: string; backupBytes?: number; result?: StorageCompactResult; conflictPid?: number; inProgress?: boolean; error?: string }> { return unifiedCompactAsync(this.host, opts); }
+    async unifiedMaintenanceAsync(opts: Partial<Omit<SqliteMaintenanceOptions, "shouldAbort">> = {}): Promise<{ ok: boolean; aborted?: boolean; inProgress?: boolean; conflictPid?: number; result?: SqliteMaintenanceResult; error?: string }> { return unifiedMaintenanceAsync(this.host, opts); }
     unifiedActiveWriter(): number | null { return unifiedActiveWriter(this.host); }
     unifiedRestoreArchived(sessionId: string, archiveDir?: string): { ok: boolean; reason?: string } | null { return unifiedRestoreArchived(this.host, sessionId, archiveDir); }
     unifiedArchiveSession(sessionId: string, archiveDir?: string): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null { return unifiedArchiveSession(this.host, sessionId, archiveDir); }

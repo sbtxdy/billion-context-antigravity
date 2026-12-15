@@ -270,6 +270,8 @@ export interface PersistHost {
     compactInProgress: boolean;
     compactAbortRequested: boolean;
     compactPromise: Promise<unknown> | null;
+    maintenanceInProgress: boolean;
+    maintenancePromise: Promise<unknown> | null;
 
     readonly staleWarnAt: Map<string, number>;
     readonly ownCommit: Map<string, OwnCommitToken>;

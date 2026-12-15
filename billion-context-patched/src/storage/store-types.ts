@@ -393,6 +393,10 @@ export interface StorageCompactResult {
     egDebugDeleted?: number;
     /** Rows reclaimed from legacy discontinued `egress_usage` table (table schema retained). */
     egressUsageDeleted?: number;
+    /** Wave 4.3: legacy sessions whose cold metadata blobs were migrated during compact. */
+    coldBlobsMigrated?: number;
+    /** Wave 4.3: orphan/archived `session_cold_blobs` rows reclaimed during compact. */
+    coldBlobsOrphansDeleted?: number;
     vacuumed: "full" | "incremental" | "none";
     aborted?: boolean;
     bytesBefore: number;
@@ -424,6 +428,11 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** Wave 4.3: bulky cold metadata blobs split off `sessions.metadata_json`
+     *  (`cacheLedger.lines`, `foldAnchors`, `ingestClean`, …) stored one row
+     *  per key in `session_cold_blobs`. Optional for direct callers — when
+     *  absent, `ingestSession` splits `session.metadataJson` automatically. */
+    coldBlobs?: Record<string, string>;
 }
 
 /** Mutable caches, timers, and open-time metadata owned by a UnifiedStore
@@ -451,6 +460,12 @@ export interface StoreState {
     refsSyncMemo: Map<string, { digest: string; stamp: string }>;
     /** Last state_fields map this process wrote or observed for a session. */
     stateFieldCache: Map<string, Record<string, string>>;
+    /** Wave 4.3: last `session_cold_blobs` map this process wrote or observed per session. */
+    coldBlobCache: Map<string, Record<string, string>>;
+    /** Wave 4.3: cached probe of whether `session_cold_blobs` exists (null = unprobed). */
+    hasColdBlobsTable: boolean | null;
+    /** Strictly read-only handle (RED LINE #4: zero migrations, locks, or WAL writes). */
+    readonly readOnly: boolean;
     /** Retired-row signature (count:max(retired_at)) per session, recorded by the last ingest. */
     retiredCountMemo: Map<string, string>;
     readonly ingestTouchedThisProcess: Set<string>;

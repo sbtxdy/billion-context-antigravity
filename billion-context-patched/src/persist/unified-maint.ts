@@ -10,12 +10,16 @@ import {
     fileStorageWalJournalSizeLimit,
 } from "../knobs.js";
 import { runVacuumBackupInWorker } from "../storage/backup-worker.js";
+import { abortMaintenanceWorkersSync, drainSqliteMaintenanceWorkers } from "../storage/maint-worker.js";
 import { recordBackupOutcome } from "../storage/runtime-status.js";
 import { UnifiedShadow, hadIntegrityQuickCheckFailure } from "../storage/shadow.js";
 import {
     verifySqliteBackupQuickCheck,
     type GcPlan,
     type SessionStorageStats,
+    type SqliteMaintenanceOptions,
+    type SqliteMaintenanceResult,
+    type SqliteMaintenanceTask,
     type StorageCompactResult,
     type StorageDiskSummary,
     type UnifiedGcCandidate,
@@ -164,8 +168,8 @@ export async function unifiedBackupAsync(
     opts: { keep?: number } = {},
 ): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> {
     if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
-    if (host.backupInProgress || host.compactInProgress) {
-        return { ok: false, inProgress: true, error: "storage backup or compact is already in progress — please wait for the active run to finish" };
+    if (host.backupInProgress || host.compactInProgress || host.maintenanceInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup, compact, or maintenance is already in progress — please wait for the active run to finish" };
     }
     host.backupInProgress = true;
     try {
@@ -229,18 +233,22 @@ export function unifiedStorageDiskSummary(host: PersistHost): StorageDiskSummary
     }
 }
 
-/** Signal any in-flight async storage compaction to abort at its next safe
- *  batch boundary and await its completion (bounded by timeoutMs) before
- *  graceful shutdown flushes and closes SQLite handles. */
+/** Signal any in-flight async storage compaction or low-priority SQLite
+ *  maintenance worker to abort cleanly and await completion (bounded by
+ *  timeoutMs) before graceful shutdown flushes and closes SQLite handles. */
 export async function requestCompactAbortAndWait(host: PersistHost, timeoutMs = 5_000): Promise<void> {
     host.compactAbortRequested = true;
-    const inflight = host.compactPromise;
-    if (!inflight) return;
+    const dbPath = join(host.sessionsDir, "index.db");
+    abortMaintenanceWorkersSync(dbPath);
     const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000;
+    const waiters: Promise<unknown>[] = [];
+    if (host.compactPromise) waiters.push(host.compactPromise.then(() => undefined, () => undefined));
+    if (host.maintenancePromise) waiters.push(host.maintenancePromise.then(() => undefined, () => undefined));
+    waiters.push(drainSqliteMaintenanceWorkers({ dbPath, abort: true, timeoutMs: waitMs }));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         await Promise.race([
-            inflight.then(() => undefined, () => undefined),
+            Promise.allSettled(waiters),
             new Promise<void>((resolve) => {
                 timer = setTimeout(resolve, waitMs);
                 timer.unref?.();
@@ -248,6 +256,77 @@ export async function requestCompactAbortAndWait(host: PersistHost, timeoutMs = 
         ]);
     } finally {
         if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
+const DEFAULT_PERIODIC_MAINT_TASKS: readonly SqliteMaintenanceTask[] = [
+    "wal_checkpoint",
+    "incremental_vacuum",
+    "optimize",
+];
+
+/** Wave 4.3: run heavy SQLite maintenance (`incremental_vacuum`, `optimize`,
+ *  `analyze`, `wal_checkpoint`, `quick_check`, `integrity_check`,
+ *  `cold_blob_split`, `full_vacuum`) off the main event loop in a dedicated
+ *  low-priority Worker thread, coordinated with backup/compact locks and
+ *  graceful shutdown drain. */
+export async function unifiedMaintenanceAsync(
+    host: PersistHost,
+    opts: Partial<Omit<SqliteMaintenanceOptions, "shouldAbort">> = {},
+): Promise<{
+    ok: boolean;
+    aborted?: boolean;
+    inProgress?: boolean;
+    conflictPid?: number;
+    result?: SqliteMaintenanceResult;
+    error?: string;
+}> {
+    if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.compactAbortRequested) {
+        return { ok: false, aborted: true, error: "storage maintenance aborted: shutdown in progress" };
+    }
+    if (host.maintenanceInProgress || host.compactInProgress || host.backupInProgress) {
+        return { ok: false, inProgress: true, error: "storage maintenance, backup, or compact is already in progress" };
+    }
+    const tasks = opts.tasks && opts.tasks.length > 0 ? opts.tasks : DEFAULT_PERIODIC_MAINT_TASKS;
+    if (tasks.includes("full_vacuum")) {
+        const writer = host.unifiedActiveWriter();
+        if (writer !== null) {
+            return {
+                ok: false,
+                conflictPid: writer,
+                error: `another process (pid ${writer}) is actively writing index.db — full_vacuum requires exclusive access`,
+            };
+        }
+    }
+    host.maintenanceInProgress = true;
+    const run = (async () => {
+        try {
+            const allowTruncateCheckpoint =
+                opts.allowTruncateCheckpoint ?? (tasks.includes("full_vacuum") && host.unifiedActiveWriter() === null);
+            const result = await host.shadow!.runMaintenanceInWorker({
+                ...opts,
+                tasks,
+                allowTruncateCheckpoint,
+                shouldAbort: () => host.compactAbortRequested,
+            });
+            if (!result) return { ok: false, error: "unified store unavailable mid-call" };
+            return {
+                ok: result.ok,
+                ...(result.aborted ? { aborted: true } : {}),
+                result,
+                ...(result.error ? { error: result.error } : {}),
+            };
+        } catch (err) {
+            return { ok: false, error: String(err) };
+        }
+    })();
+    host.maintenancePromise = run;
+    try {
+        return await run;
+    } finally {
+        host.maintenanceInProgress = false;
+        if (host.maintenancePromise === run) host.maintenancePromise = null;
     }
 }
 
@@ -346,8 +425,8 @@ export async function unifiedCompactAsync(
             };
         }
     }
-    if (host.backupInProgress) {
-        return { ok: false, inProgress: true, error: "storage backup is already in progress — please wait for it to finish before compacting" };
+    if (host.backupInProgress || host.maintenanceInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup or maintenance is already in progress — please wait for it to finish before compacting" };
     }
     host.compactInProgress = true;
     host.backupInProgress = true;

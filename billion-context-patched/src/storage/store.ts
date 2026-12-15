@@ -90,6 +90,7 @@ import {
     getBlocks,
     getCcr,
     getCcrEntries,
+    getColdBlobs,
     getDeadRefs,
     getLoadHeader,
     getMessages,
@@ -128,6 +129,12 @@ import {
     vacuum,
 } from "./store-gc.js";
 import { compactStorage, compactStorageAsync } from "./store-compact.js";
+import {
+    areReadOnlyMaintenanceTasks,
+    runSqliteMaintenanceInWorker,
+    type SqliteMaintenanceOptions,
+    type SqliteMaintenanceResult,
+} from "./maint-worker.js";
 import { cloneSessionRows, ingestSession } from "./store-ingest.js";
 
 export {
@@ -157,6 +164,14 @@ export {
     findLiveForeignWriterPid,
     verifySqliteBackupQuickCheck,
 } from "./store-codec.js";
+export {
+    drainSqliteMaintenanceWorkers,
+    hasMaintenanceWorkerInflight,
+    type SqliteMaintenanceOptions,
+    type SqliteMaintenanceResult,
+    type SqliteMaintenanceStepResult,
+    type SqliteMaintenanceTask,
+} from "./maint-worker.js";
 
 export class UnifiedStore {
     static readonly ARCHIVE_LOG_NAME = ARCHIVE_LOG_NAME;
@@ -176,6 +191,7 @@ export class UnifiedStore {
         peerLockPath: string | null,
         foreignLockHolder: { pid: number } | null,
         dbPath: string,
+        readOnly = false,
     ) {
         this.db = db;
         this.engine = engine;
@@ -198,6 +214,9 @@ export class UnifiedStore {
             releaseDelete: null,
             refsSyncMemo: new Map(),
             stateFieldCache: new Map(),
+            coldBlobCache: new Map(),
+            hasColdBlobsTable: null,
+            readOnly,
             retiredCountMemo: new Map(),
             ingestTouchedThisProcess: new Set(),
         };
@@ -220,14 +239,14 @@ export class UnifiedStore {
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean },
+        opts?: { walJournalSizeLimitBytes?: number; backgroundIntegrity?: boolean; readOnly?: boolean },
     ): UnifiedStore {
         return openUnifiedStore(
             path,
             engine,
             opts,
-            (db, used, source, lockPath, peerLockPath, foreignLockHolder, dbPath) =>
-                new UnifiedStore(db, used, source, lockPath, peerLockPath, foreignLockHolder, dbPath),
+            (db, used, source, lockPath, peerLockPath, foreignLockHolder, dbPath, readOnly) =>
+                new UnifiedStore(db, used, source, lockPath, peerLockPath, foreignLockHolder, dbPath, readOnly),
         );
     }
 
@@ -517,6 +536,29 @@ export class UnifiedStore {
 
     getMetadataJson(sessionId: string): string | null {
         return getMetadataJson(this.host, sessionId);
+    }
+
+    getColdBlobs(sessionId: string): Record<string, string> | null {
+        return getColdBlobs(this.host, sessionId);
+    }
+
+    /** Wave 4.3: offload heavy SQLite maintenance (`incremental_vacuum`,
+     *  `optimize`, `analyze`, `wal_checkpoint`, `quick_check`, `integrity_check`,
+     *  `cold_blob_split`, `full_vacuum`) to a low-priority Worker thread.
+     *  RED LINE #4: refuses writable tasks on a read-only UnifiedStore handle. */
+    runMaintenanceInWorker(opts: SqliteMaintenanceOptions): Promise<SqliteMaintenanceResult> {
+        if (this.host.state.readOnly && !areReadOnlyMaintenanceTasks(opts.tasks)) {
+            return Promise.resolve({
+                ok: false,
+                aborted: false,
+                dbPath: this.host.state.dbPath,
+                steps: [],
+                totalBusyRetries: 0,
+                durationMs: 0,
+                error: "[storage] refused writable maintenance task on read-only UnifiedStore handle (RED LINE #4)",
+            });
+        }
+        return runSqliteMaintenanceInWorker(this.host.state.dbPath, opts);
     }
 
     getOrphansJson(sessionId: string): string | null {
