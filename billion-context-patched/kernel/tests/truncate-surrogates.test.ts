@@ -12,7 +12,6 @@ import {
   type SearchDoc,
 } from "../src/search/index.js";
 import { createInitialState } from "../src/state.js";
-import { topicFallback } from "../src/panel/topic.js";
 import { truncateLargeToolOutputs } from "../src/truncate-tools.js";
 import { buildRestoredContentPreview } from "../src/decompress.js";
 import { defaultConfig } from "../src/config.js";
@@ -182,18 +181,6 @@ test("deriveTopicFromSummary: heading straddling the 60-unit cut stays paired", 
   assert.ok(topic !== undefined);
   assert.ok(topic!.length <= 60);
   assertNoUnpairedSurrogates(topic!);
-});
-
-test("topicFallback: astral char straddling the 30-unit cut stays paired", () => {
-  // units 0-28 'h', 29-30 astral: old slice(0,30) kept D83E alone
-  const out = topicFallback(`h${"h".repeat(28)}${EMOJI}rest of the sentence`);
-  assert.ok(out.endsWith("\u2026"));
-  assert.ok(!out.includes(EMOJI));
-  assertNoUnpairedSurrogates(out);
-});
-
-test("topicFallback: short topics pass through untouched", () => {
-  assert.equal(topicFallback(`ok ${EMOJI}`), `ok ${EMOJI}`);
 });
 
 test("truncateLargeToolOutputs: prefix/suffix cuts straddling pairs stay paired", () => {

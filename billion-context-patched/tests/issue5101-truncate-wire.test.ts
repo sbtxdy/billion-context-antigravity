@@ -6,11 +6,7 @@ import {
   defaultConfig,
   BLOCKED_REF,
 } from "acp-kernel";
-import {
-  coreToResponses,
-  coreToOpenai,
-  coreToAnthropic,
-} from "acp-kernel/wire";
+import { coreToGoogle } from "acp-kernel/wire";
 import type { CoreMessage } from "acp-kernel";
 import { isMcpBiliHardProtected } from "../src/config.js";
 
@@ -63,40 +59,16 @@ test("#5101: hydrated shared latch cannot alter MCP arguments in any outbound co
   });
   assert.equal(turn.state.emergencyTruncateLatch, undefined);
 
-  const responses = coreToResponses(turn.messages);
-  const call = responses.find(
-    (item) => item.type === "function_call" && item.call_id === "call_test",
+  const google = coreToGoogle(turn.messages);
+  const parts = google.flatMap((content) => content.parts ?? []);
+  const googleCall = parts.find(
+    (part) => part.functionCall?.name === toolName,
   );
-  assert.equal(call?.arguments, args);
-  const output = responses.find(
-    (item) =>
-      item.type === "function_call_output" && item.call_id === "call_test",
+  assert.ok(googleCall?.functionCall);
+  assert.deepEqual(googleCall.functionCall.args, JSON.parse(args));
+  const googleOutput = parts.find(
+    (part) => part.functionResponse?.name === toolName,
   );
-  assert.equal(output?.output, '{"ok":true}');
-
-  const chat = coreToOpenai(turn.messages);
-  const chatCall = chat
-    .flatMap((message) => message.tool_calls ?? [])
-    .find((item) => item.id === "call_test");
-  assert.equal(chatCall?.function.arguments, args);
-  assert.equal(
-    chat.find((message) => message.role === "tool")?.content,
-    '{"ok":true}',
-  );
-
-  const anthropic = coreToAnthropic(turn.messages);
-  const blocks = anthropic.flatMap((message) =>
-    typeof message.content === "string" ? [] : message.content,
-  );
-  const anthropicCall = blocks.find(
-    (block) => block.type === "tool_use" && block.id === "call_test",
-  );
-  assert.ok(anthropicCall && "input" in anthropicCall);
-  assert.deepEqual(anthropicCall.input, JSON.parse(args));
-  const anthropicOutput = blocks.find(
-    (block) =>
-      block.type === "tool_result" && block.tool_use_id === "call_test",
-  );
-  assert.ok(anthropicOutput && "content" in anthropicOutput);
-  assert.equal(anthropicOutput.content, '{"ok":true}');
+  assert.ok(googleOutput?.functionResponse);
+  assert.deepEqual(googleOutput.functionResponse.response, { ok: true });
 });

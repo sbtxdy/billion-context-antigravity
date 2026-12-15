@@ -803,7 +803,7 @@ function anthropicSourceArchivable(
 
 /** A mid-conversation anthropic `role:"system"` message whose whole payload
  *  is text (blocks may carry cache_control) — nothing a fold would lose. */
-export function isPlainTextSystemMessage(raw: unknown): boolean {
+function isPlainTextSystemMessage(raw: unknown): boolean {
   const m = asObj(raw);
   if (!m || Object.keys(m).some((k) => k !== "role" && k !== "content"))
     return false;

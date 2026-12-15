@@ -191,7 +191,6 @@ function holderRecord(over: Partial<ProxyInstanceFile> = {}): ProxyInstanceFile 
         host: "127.0.0.1",
         port: 18787,
         passthrough: false,
-        mitmDomains: [],
         modelWindows: {},
         ...over,
     };

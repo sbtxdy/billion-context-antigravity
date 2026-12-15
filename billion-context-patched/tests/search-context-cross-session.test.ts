@@ -4,9 +4,9 @@ import { mkdtempSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-import { ACP_READONLY_TOOLS_RESPONSES, ACP_TOOLS_ANTHROPIC, ACP_TOOLS_OPENAI, ACP_TOOLS_RESPONSES, DECOMPRESS_TOOL_NAME, SEARCH_CONTEXT_TOOL_NAME, createCore, createInitialState, defaultConfig } from "acp-kernel";
-import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
-import { BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES } from "../src/compress-tool.ts";
+import { ACP_TOOLS_GOOGLE, DECOMPRESS_TOOL_NAME, SEARCH_CONTEXT_TOOL_NAME, createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import { BILI_ACP_TOOLS_GOOGLE } from "../src/compress-tool.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession, type Session } from "../src/session.ts";
 import { executeSearchContext, executeSearchContextTarget } from "../src/decompress-shared.ts";
@@ -31,11 +31,11 @@ function makeSession(id: string): Session {
 function compressInto(session: Session) {
     const core = createCore();
     const config = defaultConfig(200000);
-    const body: AnthropicRequestBody = { model: "claude-test", messages: [] };
+    const body: GoogleRequestBody = { contents: [] };
     for (let i = 0; i < 40; i++) {
-        body.messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `auth token flow message ${i} ${"y".repeat(2000)}` });
+        body.contents!.push({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: `auth token flow message ${i} ${"y".repeat(2000)}` }] });
     }
-    const { msgs } = anthropicToCore(body);
+    const { msgs } = googleToCore(body);
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     const res = core.applyCompression({
         ranges: [{ startRef: "m00001", endRef: "m00015", summary: "auth token exchange and refresh design decisions".repeat(3) }],
@@ -61,11 +61,9 @@ function paramsOf(entry: FlatTool): Record<string, unknown> {
     return entry.parameters ?? entry.input_schema ?? entry.function?.parameters ?? {};
 }
 
-test("#841 schema: BILI arrays no longer add conversation_id to search_context (#1685); #1179 range args stay on decompress", () => {
+test("#841 schema: BILI Google array does not add conversation_id to search_context (#1685); #1179 range args stay on decompress", () => {
     const cases: [readonly unknown[], readonly unknown[], "flat" | "openai"][] = [
-        [BILI_ACP_TOOLS_ANTHROPIC, ACP_TOOLS_ANTHROPIC, "flat"],
-        [BILI_ACP_TOOLS_OPENAI, ACP_TOOLS_OPENAI, "openai"],
-        [BILI_ACP_TOOLS_RESPONSES, ACP_TOOLS_RESPONSES, "flat"],
+        [BILI_ACP_TOOLS_GOOGLE, ACP_TOOLS_GOOGLE, "flat"],
     ];
     for (const [bili, kernel, shape] of cases) {
         const entry = searchEntry(bili, shape);
@@ -111,9 +109,6 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
         const kernelRest = kernel.filter((t) => t !== kernelEntry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
         assert.deepEqual(biliRest, kernelRest, "no other tool may change");
     }
-    const ro = searchEntry(BILI_ACP_READONLY_TOOLS_RESPONSES, "flat")!;
-    assert.equal((paramsOf(ro).properties as Record<string, unknown>).conversation_id, undefined, "#1685: readonly array clean too");
-    assert.equal((paramsOf(searchEntry(ACP_READONLY_TOOLS_RESPONSES, "flat")!).properties as Record<string, unknown>).conversation_id, undefined, "kernel readonly constant must not be mutated");
 });
 
 test("#841 omitted or own conversation_id → current-session behavior unchanged", () => {

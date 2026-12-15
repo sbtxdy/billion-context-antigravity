@@ -422,10 +422,15 @@ function maskIpsCore(text: string): string {
         return isLoopbackIp(run) ? m : PRIVATE_HOST;
     });
     // Bare IPv4: validate octets (rejects "10.0.19045.3209"-style version strings)
-    // and skip single-slash product versions (e.g. "Chrome/134.0.0.0") while still
-    // catching authority IPs after "//" (e.g. "http://10.0.0.5").
-    text = text.replace(/(?<!(?<!\/)\/)\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, (m, ip: string) =>
-        isIpv4Literal(ip) && !isLoopbackIp(ip) ? PRIVATE_HOST : m);
+    // and skip product versions (e.g. "Chrome/134.0.0.0") while still catching
+    // authority IPs ("http://10.0.0.5") and path IPs ("GET /10.0.0.5", "<private-host>/10.0.0.5/v1").
+    text = text.replace(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, (m, ip: string, offset: number, full: string) => {
+        if (!isIpv4Literal(ip) || isLoopbackIp(ip)) return m;
+        if (offset > 0 && full[offset - 1] === "/" && /(?:^|[\s(,;"'=])[A-Za-z][A-Za-z0-9_-]*\/$/.test(full.slice(Math.max(0, offset - 40), offset))) {
+            return m;
+        }
+        return PRIVATE_HOST;
+    });
     return text;
 }
 

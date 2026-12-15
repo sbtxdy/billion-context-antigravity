@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore, createInitialState, defaultConfig, type CompressionState } from "acp-kernel";
-import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
 import { executeSearchContext } from "../src/decompress-shared.ts";
@@ -40,11 +40,11 @@ function makeSessionWithBlock(summary?: string): { core: ReturnType<typeof creat
     const session = makeSession();
     const core = createCore();
     const config = defaultConfig(200000);
-    const body: AnthropicRequestBody = { model: "claude-test", messages: [] };
+    const body: GoogleRequestBody = { contents: [] };
     for (let i = 0; i < 40; i++) {
-        body.messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `auth token flow message ${i} ${"y".repeat(2000)}` });
+        body.contents!.push({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: `auth token flow message ${i} ${"y".repeat(2000)}` }] });
     }
-    const { msgs } = anthropicToCore(body);
+    const { msgs } = googleToCore(body);
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     const res = core.applyCompression({
         ranges: [{ startRef: "m00001", endRef: "m00015", summary: summary ?? "auth token exchange and refresh design decisions".repeat(3) }],

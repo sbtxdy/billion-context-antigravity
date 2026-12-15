@@ -10,7 +10,7 @@ import { _resetSessionsForTest, getSession } from "../src/session.js";
 import { renderRetrievalNotes } from "../src/ccr-store.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { anthropicToCore, googleToCore, openaiToCore, responsesToCore, type BiliMessage } from "acp-kernel/wire";
+import { googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { createInitialState } from "acp-kernel";
 import {
     buildIncomingImageIndex,
@@ -40,18 +40,8 @@ const dataUrl = `data:image/png;base64,${PNG}`;
 const RED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWP8z8DwnwEImBigAAAfFwICgH3ifwAAAABJRU5ErkJggg==";
 const BLUE_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4AWNkYPj/nwEImBigAAAdGQICxBbJ1AAAAABJRU5ErkJggg==";
 
-function responseImage(b64: string) {
-    return { type: "input_image", image_url: `data:image/png;base64,${b64}` };
-}
-
-// Each wire converter has a distinct concrete signature; the test drives them
-// uniformly on already-shaped bodies, so they are widened at the single call
-// site below rather than forced into one callable type here.
-const TO_CORE = {
-    anthropic: anthropicToCore,
-    openai: openaiToCore,
-    responses: responsesToCore,
-    google: googleToCore,
+const TO_CORE: Partial<Record<WireProtocol, (b: unknown) => unknown>> = {
+    google: googleToCore as unknown as (b: unknown) => unknown,
 };
 function coreMsgs(r: unknown): Array<{ id?: string }> {
     const m = Array.isArray(r) ? r : (r as { msgs?: unknown }).msgs;
@@ -61,7 +51,8 @@ function coreMsgs(r: unknown): Array<{ id?: string }> {
 // (m00001..), then build the index. excludeImaged leaves imaged messages unref'd to
 // exercise the "unref'd tail messages are skipped" path.
 function buildIndex(proto: WireProtocol, body: unknown, excludeImaged = false, sessionId = "s1") {
-    const conv = TO_CORE[proto] as unknown as (b: unknown) => unknown;
+    const conv = TO_CORE[proto];
+    if (!conv) throw new Error(`unsupported protocol in test: ${proto}`);
     const msgs = coreMsgs(conv(body));
     const state = createInitialState();
     msgs.forEach((m, i) => {
@@ -118,48 +109,25 @@ test("messageImageBytes: multi-image yields every part, not just the first", () 
     assert.equal(two[1].mediaType, "image/gif");
 });
 
-test("buildIncomingImageIndex: indexes carried images by mNNNNN ref (all protocols)", () => {
-    const openai = buildIndex("openai", { model: "gpt", messages: [
-        { role: "user", content: [{ type: "text", text: "hi" }, { type: "image_url", image_url: { url: dataUrl } }] },
-        { role: "assistant", content: "ok" },
-    ] });
-    assert.equal(openai.size, 1, "exactly one imaged message indexed");
-    const [ref, imgs] = [...openai.entries()][0];
+test("buildIncomingImageIndex: indexes carried images by mNNNNN ref (google)", () => {
+    const google = buildIndex("google", { contents: [{ role: "user", parts: [{ text: "see" }, { inlineData: { mimeType: "image/png", data: PNG } }] }] });
+    assert.equal(google.size, 1, "exactly one imaged message indexed");
+    const [ref, imgs] = [...google.entries()][0];
     assert.match(ref, /^m\d+$/);
     assert.ok(existsSync(imgs[0].path), "image spilled to disk at index time");
     assert.deepEqual(readFileSync(imgs[0].path), Buffer.from(PNG, "base64"), "spilled bytes round-trip");
     assert.ok(!("b64" in imgs[0]), "index retains metadata + path only, never base64 (#1995 memory bound)");
-
-    // Anthropic splits a multi-block message into one core msg per block; only the
-    // image block is indexed.
-    const anthro = buildIndex("anthropic", { model: "claude", messages: [
-        { role: "user", content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }] },
-        { role: "assistant", content: [{ type: "text", text: "ok" }] },
-    ] });
-    assert.equal(anthro.size, 1);
-    assert.deepEqual(readFileSync([...anthro.values()][0][0].path), Buffer.from(PNG, "base64"));
-
-    const responses = buildIndex("responses", { model: "gpt", input: [
-        { type: "message", role: "user", content: [{ type: "input_text", text: "see" }, { type: "input_image", image_url: dataUrl }] },
-        { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] },
-    ] });
-    assert.equal(responses.size, 1);
-    assert.deepEqual(readFileSync([...responses.values()][0][0].path), Buffer.from(PNG, "base64"));
-
-    const google = buildIndex("google", { contents: [{ role: "user", parts: [{ text: "see" }, { inlineData: { mimeType: "image/png", data: PNG } }] }] });
-    assert.equal(google.size, 1);
-    assert.deepEqual(readFileSync([...google.values()][0][0].path), Buffer.from(PNG, "base64"));
 });
 
 test("buildIncomingImageIndex: skips unref'd tail messages and image-free bodies", () => {
-    const body = { model: "gpt", messages: [
-        { role: "user", content: [{ type: "image_url", image_url: { url: dataUrl } }] },
-        { role: "assistant", content: "ok" },
+    const body = { contents: [
+        { role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] },
+        { role: "model", parts: [{ text: "ok" }] },
     ] };
     // Leave the imaged message unref'd -> nothing recoverable even though an image is present.
-    assert.equal(buildIndex("openai", body, true).size, 0);
+    assert.equal(buildIndex("google", body, true).size, 0);
     // No images at all -> empty.
-    assert.equal(buildIndex("openai", { model: "gpt", messages: [{ role: "user", content: "plain" }] }).size, 0);
+    assert.equal(buildIndex("google", { contents: [{ role: "user", parts: [{ text: "plain" }] }] }).size, 0);
 });
 
 test("describeRestorable: one line per image, sorted, capped", () => {
@@ -212,16 +180,16 @@ test("writeRestoredImage: a rebase that restarts refs never restores the previou
 
 for (const length of [0, 8]) {
     test(`image index repairs an incomplete ${length}-byte spill when the original is resent`, () => {
-        const body = { model: "gpt", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: dataUrl } }] }] };
+        const body = { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] }] };
         const sessionId = `sess-incomplete-${length}`;
-        const original = buildIndex("openai", body, false, sessionId);
+        const original = buildIndex("google", body, false, sessionId);
         const file = [...original.values()][0][0].path;
         writeFileSync(file, Buffer.from(PNG, "base64").subarray(0, length));
-        const repaired = buildIndex("openai", body, false, sessionId);
+        const repaired = buildIndex("google", body, false, sessionId);
         assert.equal([...repaired.values()][0][0].path, file, "stable refs retain the same spill path");
         assert.deepEqual(readFileSync(file), Buffer.from(PNG, "base64"), "resending the original must recover a partial write");
         const mtime = statSync(file).mtimeMs;
-        buildIndex("openai", body, false, sessionId);
+        buildIndex("google", body, false, sessionId);
         assert.equal(statSync(file).mtimeMs, mtime, "complete files retain the skip-write fast path");
     });
 }
@@ -266,16 +234,16 @@ test("cross-session isolation: same ref number in two sessions never collides", 
 
     // End-to-end through the index builder: identical ref numbering, different
     // sessions -> each index's path resolves to that session's own bytes.
-    const body = { model: "gpt", messages: [
-        { role: "user", content: [{ type: "text", text: "see" }, { type: "image_url", image_url: { url: dataUrl } }] },
-        { role: "assistant", content: "ok" },
+    const body = { contents: [
+        { role: "user", parts: [{ text: "see" }, { inlineData: { mimeType: "image/png", data: PNG } }] },
+        { role: "model", parts: [{ text: "ok" }] },
     ] };
-    const bodyGif = { model: "gpt", messages: [
-        { role: "user", content: [{ type: "text", text: "see" }, { type: "image_url", image_url: { url: `data:image/gif;base64,${GIF}` } }] },
-        { role: "assistant", content: "ok" },
+    const bodyGif = { contents: [
+        { role: "user", parts: [{ text: "see" }, { inlineData: { mimeType: "image/gif", data: GIF } }] },
+        { role: "model", parts: [{ text: "ok" }] },
     ] };
-    const idxA = buildIndex("openai", body, false, "conv-alpha");
-    const idxB = buildIndex("openai", bodyGif, false, "conv-beta");
+    const idxA = buildIndex("google", body, false, "conv-alpha");
+    const idxB = buildIndex("google", bodyGif, false, "conv-beta");
     const a = [...idxA.entries()][0];
     const b = [...idxB.entries()][0];
     assert.equal(a[0], b[0], "both sessions legitimately number the image m00001-style");
@@ -318,24 +286,6 @@ test("messageImageBytes: tool-result-nested images are indexed on every wire tha
     assert.equal(fd.length, 0, "remote fileData carries no bytes to recover");
 });
 
-test("buildIncomingImageIndex: end-to-end nested tool_result recovery (anthropic)", () => {
-    // A user turn with a tool_use, then a tool_result carrying a screenshot.
-    // The strip side drops the nested image on the next turn; the index must
-    // have spilled it under the tool message's ref before that happens.
-    const idx = buildIndex("anthropic", { model: "claude", messages: [
-        { role: "user", content: [{ type: "text", text: "run it" }, { type: "tool_use", id: "t1", name: "screenshot", input: {} }] },
-        { role: "assistant", content: [{ type: "text", text: "running" }] },
-        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [
-            { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } },
-        ] }] },
-    ] });
-    assert.equal(idx.size, 1, "the tool_result message is indexed");
-    const [ref, imgs] = [...idx.entries()][0];
-    assert.match(ref, /^m\d+$/);
-    assert.ok(existsSync(imgs[0].path), "nested image spilled at index time");
-    assert.deepEqual(readFileSync(imgs[0].path), Buffer.from(PNG, "base64"), "nested pixels round-trip");
-});
-
 test("buildIncomingImageIndex: Gemini $ref image notes resolve to their inline pixels", () => {
     const body = { contents: [{ role: "user", parts: [{ functionResponse: {
         name: "screenshot", response: { image_ref: { $ref: "capture.png" } },
@@ -360,60 +310,6 @@ test("buildIncomingImageIndex: a Gemini $ref without inline bytes adds no image"
     assert.deepEqual(messageImageBytes(message), []);
     assert.deepEqual(imagePlaceholdersForSummary(message, "m00001"), []);
     assert.equal(buildIndex("google", body).size, 0);
-});
-
-test("Responses split image refs restore only their own pixels", () => {
-    const index = buildIndex("responses", { model: "gpt", input: [{ type: "message", role: "user", content: [
-        { type: "input_text", text: "Compare these two screenshots." }, responseImage(RED_PNG), responseImage(BLUE_PNG),
-    ] }] }, false, "responses-split-own-image");
-    const entries = [...index.entries()];
-    assert.equal(entries.length, 2);
-    assert.deepEqual(entries.map(([, images]) => images.map(image => readFileSync(image.path).toString("base64"))), [[RED_PNG], [BLUE_PNG]]);
-    const [blueRef, blueImages] = entries[1];
-    const receipt = resolveDecompress({ imageRef: blueRef }, ctxWith(index));
-    assert.equal(receipt.outcome, "success");
-    assert.match(receipt.text, /Restored 1 image\(s\)/);
-    assert.ok(receipt.text.includes(blueImages[0].path));
-    assert.ok(!receipt.text.includes(entries[0][1][0].path), "retrieving the second image must not return its sibling");
-});
-
-test("Responses remote image refs do not borrow a carried sibling image", () => {
-    const body = { model: "gpt", input: [{ type: "message", role: "user", content: [
-        { type: "input_image", image_url: "https://example.invalid/remote.png" }, responseImage(BLUE_PNG),
-    ] }] };
-    const index = buildIndex("responses", body, false, "responses-remote-own-image");
-    assert.deepEqual([...index.keys()], ["m00002"], "the remote-only ref has no carried pixels");
-    assert.deepEqual(readFileSync(index.get("m00002")![0].path), Buffer.from(BLUE_PNG, "base64"));
-    assert.equal(resolveDecompress({ imageRef: "m00001" }, ctxWith(index)).outcome, "failure");
-});
-
-test("Responses repeated identical images remain distinct one-image occurrences", () => {
-    const index = buildIndex("responses", { model: "gpt", input: [{ type: "message", role: "user", content: [responseImage(RED_PNG), responseImage(RED_PNG)] }] }, false, "responses-repeated-own-image");
-    const images = [...index.values()];
-    assert.deepEqual(images.map(value => value.length), [1, 1]);
-    assert.notEqual(images[0][0].path, images[1][0].path);
-    for (const value of images) assert.deepEqual(readFileSync(value[0].path), Buffer.from(RED_PNG, "base64"));
-});
-
-test("Responses image recovery creates one spill per split image, not a carrier cross-product", () => {
-    const content = Array.from({ length: 20 }, (_, i) => responseImage(i % 2 === 0 ? RED_PNG : BLUE_PNG));
-    const index = buildIndex("responses", { model: "gpt", input: [{ type: "message", role: "user", content }] }, false, "responses-twenty-own-images");
-    assert.equal(index.size, 20);
-    const files = [...index.values()].flatMap(images => images.map(image => image.path));
-    assert.equal(files.length, 20);
-    assert.equal(new Set(files).size, 20);
-    assert.equal(files.reduce((total, file) => total + statSync(file).size, 0), 20 * Buffer.byteLength(RED_PNG, "base64"));
-});
-
-test("Responses unsplit carriers keep all images, including tool-result carriers", () => {
-    for (const [label, item] of [
-        ["unknown-part", { type: "message", role: "user", content: [{ type: "input_text", text: "keep opaque carrier" }, { type: "future_part", payload: "opaque" }, responseImage(RED_PNG), responseImage(BLUE_PNG)] }],
-        ["tool-output", { type: "function_call_output", call_id: "tool-images", output: [responseImage(RED_PNG), responseImage(BLUE_PNG)] }],
-    ] as const) {
-        const index = buildIndex("responses", { model: "gpt", input: [item] }, false, `responses-unsplit-${label}`);
-        assert.equal(index.size, 1, label);
-        assert.deepEqual([...index.values()][0].map(image => readFileSync(image.path).toString("base64")), [RED_PNG, BLUE_PNG], label);
-    }
 });
 
 test("AC-C3: deferred original image preserves toolName on attachedTailMessages and renderRetrievalNotes separates synthetic refs", async () => {

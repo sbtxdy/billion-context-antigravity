@@ -1,4 +1,3 @@
-import { noteRequest } from "../attach-heartbeat.js";
 import { currentFetchTransport } from "../fetch-transport.js";
 
 // #903: per-request local-cost line, logged at every point where bili finishes
@@ -70,9 +69,6 @@ export function logRequestCost(
     const outboundField = outbound !== undefined ? `, outbound=${formatBytes(Buffer.byteLength(outbound))}` : "";
     const view = currentFetchTransport() ? ", view=ws-expanded" : "";
     log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${splitField}${view}`);
-    // #5408: this line is THE observation point — a hot-at-attach session that
-    // never produces one is silent compression loss (the incident signature).
-    noteRequest(sessionId);
     if (procMs > SLOW_SESSION_MS_WARN && !SLOW_SESSION_WARNED.has(sessionId)) {
         SLOW_SESSION_WARNED.set(sessionId, procMs);
         while (SLOW_SESSION_WARNED.size > MAX_SLOW_SESSION_WARNED) {

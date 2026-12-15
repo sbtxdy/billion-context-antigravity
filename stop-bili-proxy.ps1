@@ -652,7 +652,10 @@ function Resolve-BiliSessionsDbPath {
         [string]$ConfigPath,
         [string]$LauncherRoot
     )
-    $defaultDb = Join-Path $env:USERPROFILE '.local\share\billion-context\sessions\index.db'
+    # Match src/paths.ts precedence: BILI_SESSIONS_DIR > config.sessions.dir > XDG_DATA_HOME > ~/.local/share
+    if (-not [string]::IsNullOrWhiteSpace($env:BILI_SESSIONS_DIR)) {
+        return (Join-Path $env:BILI_SESSIONS_DIR.Trim() 'index.db')
+    }
     if ($ConfigPath -and (Test-Path $ConfigPath)) {
         try {
             $q = [string][char]34
@@ -688,10 +691,10 @@ function Resolve-BiliSessionsDbPath {
             }
         } catch {}
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:BILI_SESSIONS_DIR)) {
-        return (Join-Path $env:BILI_SESSIONS_DIR.Trim() 'index.db')
+    if (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
+        return (Join-Path $env:XDG_DATA_HOME.Trim() 'billion-context\sessions\index.db')
     }
-    return $defaultDb
+    return (Join-Path $env:USERPROFILE '.local\share\billion-context\sessions\index.db')
 }
 
 function Get-SqliteBundleBytes {

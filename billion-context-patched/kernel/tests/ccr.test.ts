@@ -30,8 +30,7 @@ import {
   type StoredPlaceholderInput,
 } from "../src/ccr.js";
 import { createCore } from "../src/compress.js";
-import { coreToOpenai } from "../src/wire/openai.js";
-import { coreToResponses } from "../src/wire/responses.js";
+import { coreToGoogle } from "../src/wire/google.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
 import { assignRefs, refForRaw } from "../src/refs.js";
@@ -39,10 +38,7 @@ import { isAbsorbCandidate } from "../src/absorb.js";
 import { DEFAULT_ABSORB_CONFIG } from "../src/absorb.js";
 import {
   RETRIEVE_TOOL_NAME,
-  RETRIEVE_TOOL,
-  RETRIEVE_TOOL_OPENAI,
-  RETRIEVE_TOOL_RESPONSES,
-  ACP_TOOLS_OPENAI,
+  ACP_TOOLS_GOOGLE,
   ACP_TOOL_NAMES,
 } from "../src/compress-tools.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -811,18 +807,10 @@ test("retrieved originals ride the wire as tool output, never at system/develope
       "acp_retrieve",
       hit.toolResultText,
     );
-    const openai = coreToOpenai([call, result]);
+    const google = coreToGoogle([call, result]);
     assert.deepEqual(
-      openai.map((m) => m.role),
-      ["assistant", "tool"],
-    );
-    const responses = coreToResponses([call, result]);
-    assert.ok(
-      responses.every(
-        (item) =>
-          !("role" in item) ||
-          (item.role !== "system" && item.role !== "developer"),
-      ),
+      google.map((c) => c.role),
+      ["model", "user"],
     );
   }
 });
@@ -1227,16 +1215,10 @@ test("validateConfig rejects invalid ccr settings", () => {
   assert.ok(validateConfig(bad3).some((e) => e.includes("ccr.maxHeadChars")));
 });
 
-test("RETRIEVE_TOOL schemas exist in all three wire shapes and stay opt-in", () => {
+test("RETRIEVE_TOOL_NAME stays opt-in and out of default Google tools", () => {
   assert.equal(RETRIEVE_TOOL_NAME, "acp_retrieve");
-  assert.equal(RETRIEVE_TOOL.name, "acp_retrieve");
-  assert.deepEqual(RETRIEVE_TOOL.input_schema.required, ["ref"]);
-  assert.equal(RETRIEVE_TOOL_OPENAI.type, "function");
-  assert.equal(RETRIEVE_TOOL_OPENAI.function.name, "acp_retrieve");
-  assert.equal(RETRIEVE_TOOL_RESPONSES.type, "function");
-  assert.equal(RETRIEVE_TOOL_RESPONSES.name, "acp_retrieve");
-  const openaiNames = ACP_TOOLS_OPENAI.map((t) => t.function.name);
-  assert.ok(!openaiNames.includes("acp_retrieve"));
+  const googleNames = ACP_TOOLS_GOOGLE.map((t) => t.name);
+  assert.ok(!googleNames.includes("acp_retrieve"));
   assert.ok(!ACP_TOOL_NAMES.has("acp_retrieve"));
 });
 

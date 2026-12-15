@@ -22,7 +22,7 @@ import {
 import { simhashHex } from "../src/affinity-simhash.ts";
 import { defaultCountTokens } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
-import { responsesToCore, openaiToCore, anthropicToCore, googleToCore } from "acp-kernel/wire";
+import { googleToCore } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { conflictEventsOf } from "../src/conflict-watch.js";
@@ -736,16 +736,16 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
         const originals = ids.map((id, i) => msg(id, "user", `main conversation evidence ${i}`));
         reconcileFoldCoverage(session, originals, makeOpts());
         const before = JSON.stringify({ state: session.state, metadata: session.metadata });
-        // A short Responses input can project to dozens of cores. The wire
-        // shape, rather than projection granularity, decides whether its
+        // A short Google input with many parts can project to dozens of cores.
+        // The wire shape, rather than projection granularity, decides whether its
         // missing history can be treated as evidence of owner deletion.
-        const input = Array.from({ length: 6 }, (_, i) => ({
-            type: "message" as const, role: "user" as const,
-            content: Array.from({ length: 13 }, (_, j) => ({ type: "input_text" as const, text: `utility ${i} part ${j}` })),
+        const contents = Array.from({ length: 6 }, (_, i) => ({
+            role: "user" as const,
+            parts: Array.from({ length: 13 }, (_, j) => ({ text: `utility ${i} part ${j}` })),
         }));
-        const { msgs } = responsesToCore({ input });
+        const { msgs } = googleToCore({ contents });
         assert.ok(msgs.length >= 10, `fixture must defeat the core-count guard, got ${msgs.length}`);
-        const opts = { ...makeOpts(), inboundMessageCount: input.length };
+        const opts = { ...makeOpts(), inboundMessageCount: contents.length };
         const passes = Array.from({ length: 4 }, () => {
             const result = reconcileFoldCoverage(session, msgs, opts);
             return { result, snapshot: JSON.stringify({ state: session.state, metadata: session.metadata }) };
@@ -761,12 +761,8 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
         assert.equal(session.state.blocks[0].blockId, "main-fold");
     });
 
-    test("sibling-wire short multi-part passes never reap main folds (#3844 openai/anthropic/google)", () => {
-        const textParts = (n: number, tag: string) =>
-            Array.from({ length: n }, (_, j) => ({ type: "text" as const, text: `${tag} part ${j} words` }));
+    test("google short multi-part passes never reap main folds (#3844)", () => {
         const wires = [
-            { name: "openai", raw: 3, msgs: openaiToCore({ messages: Array.from({ length: 3 }, (_, i) => ({ role: "user" as const, content: textParts(5, `oai-${i}`) })) }).msgs },
-            { name: "anthropic", raw: 3, msgs: anthropicToCore({ messages: Array.from({ length: 3 }, (_, i) => ({ role: "user" as const, content: textParts(5, `ant-${i}`) })) }).msgs },
             { name: "google", raw: 3, msgs: googleToCore({ contents: Array.from({ length: 3 }, (_, i) => ({ role: "user", parts: Array.from({ length: 5 }, (_, j) => ({ text: `ggl-${i} part ${j} words` })) })) }).msgs },
         ];
         for (const w of wires) {

@@ -5,13 +5,10 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defaultConfig } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
-import type { ProxyOptions } from "../src/config.js";
 import { createSession, type Session } from "../src/session.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE, readGenerationBoundary } from "../src/generation-boundary.js";
-import { PROJECT_ATTRIBUTION_LINE } from "../src/compress-tool.js";
-import { injectSystem } from "../src/server/inject.js";
+import { PROJECT_ATTRIBUTION_LINE, withProjectAttribution } from "../src/compress-tool.js";
 
 const msg = (id: string, text: string): CoreMessage => ({ id, role: "user", contentType: "text", text });
 
@@ -98,39 +95,8 @@ test("#4305: the note is a static string naming the reset and the authority", ()
     assert.ok(GENERATION_BOUNDARY_NOTE.length > 100);
     assert.ok(GENERATION_BOUNDARY_NOTE.includes("m00001"), "names the restart point");
     assert.ok(GENERATION_BOUNDARY_NOTE.includes("acp_status"), "points at the live authority");
-});
-
-const OPTS: ProxyOptions = {
-    port: 0,
-    host: "127.0.0.1",
-    upstream: "http://127.0.0.1",
-    routes: {},
-    modelContextLimit: 400_000,
-    kernelConfig: defaultConfig(400_000),
-    compress: { injectTool: true, injectNudge: false },
-    promptCache: { routing: "auto" },
-    sessionHeader: "x-acp-session",
-    log: false,
-    debug: false,
-    passthrough: false,
-    autoUpdate: false,
-    autoRestartOnUpdate: false,
-    advisoryCheck: false,
-    releaseNotesCheck: false,
-    compat: { roles: {} },
-    streamErrorShape: "protocol",
-    mitm: { enabled: false, domains: [] },
-};
-
-test("#4305: injectSystem appends the note only when the boundary is active", () => {
-    const parsed = { system: "You are a helpful assistant.", messages: [] };
-    const off = injectSystem({ ...parsed }, OPTS, undefined, defaultConfig(400_000), undefined, true, false, false) as string;
-    assert.ok(!off.includes(GENERATION_BOUNDARY_NOTE), "inactive: system block unchanged by this feature");
-    const on = injectSystem({ ...parsed }, OPTS, undefined, defaultConfig(400_000), undefined, true, false, false, true) as string;
-    assert.ok(on.includes(GENERATION_BOUNDARY_NOTE), "active: note rides the ACP standing block");
-    assert.ok(on.startsWith("You are a helpful assistant."), "client system block stays byte-exact (appended, never merged)");
-    // sysParts order contract: client head, standing prompt (attribution outermost), THEN the note.
-    assert.ok(on.indexOf(GENERATION_BOUNDARY_NOTE) > on.indexOf(PROJECT_ATTRIBUTION_LINE), "note sits AFTER the standing prompt, matching every steady prepare* path");
+    const attributed = withProjectAttribution("standing prompt");
+    assert.ok(attributed.endsWith(PROJECT_ATTRIBUTION_LINE), "project attribution line stays outermost on the standing prompt");
 });
 
 test("#4305: in-band system messages (e.g. codemode_catalog with m00150–m00220 example) never trigger", () => {

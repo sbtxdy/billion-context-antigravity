@@ -189,6 +189,12 @@ test("redactForPublish unconditionally masks bare private IPs even when maskHost
         const ipOnly = maskIpsForPublish("connect ETIMEDOUT 192.168.1.50:8443 via 10.0.0.5 Chrome/134.0.0.0 127.0.0.1:8787");
         assert.equal(ipOnly, "connect ETIMEDOUT <private-host>:8443 via <private-host> Chrome/134.0.0.0 127.0.0.1:8787");
         assert.equal(maskIpsForPublish(ipOnly), ipOnly, "maskIpsForPublish must be idempotent");
+
+        // Slash-prefixed path IPs (not product/version tokens) must still be scrubbed
+        const pathIp = redactForPublish("GET /10.0.0.5 https://internal.corp/10.0.0.6/v1 Chrome/134.0.0.0");
+        assert.equal(pathIp.includes("10.0.0.5"), false, `leaked path IP 10.0.0.5: ${pathIp}`);
+        assert.equal(pathIp.includes("10.0.0.6"), false, `leaked URL path IP 10.0.0.6: ${pathIp}`);
+        assert.ok(pathIp.includes("Chrome/134.0.0.0"), `Chrome UA version must remain intact: ${pathIp}`);
     } finally {
         setMaskHostsEnabled(prevMaskHosts);
     }

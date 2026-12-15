@@ -1,5 +1,3 @@
-import type { AnthropicRequestBody } from "acp-kernel/wire";
-
 // #920: stamped per request by the opencode thin plugin for LEGACY
 // opencode-acp sessions (acp state on disk). The proxy (server.ts) forwards
 // such requests verbatim — no session binding, no tool injection, no
@@ -624,34 +622,6 @@ export function systemToUser<T extends { role: string }>(messages: T[], should?:
 }
 
 
-// #1876: rebuild the outbound Anthropic `system` by APPENDING bili's added
-// text (the compress prompt) instead of merging it into one block. The kernel's
-// buildSystem(flattenedText, original) collapses a client's N-block system into
-// a single joined block and relocates the first client cache_control onto it —
-// which breaks downstream gateways that identify Claude Code traffic by system
-// BLOCK SHAPE (sub2api's systemHasBillingAttributionBlock requires some block's
-// text to startsWith the billing-attribution prefix — true pre-merge only when
-// the billing block happened to lead) and shifts byte-prefix/sticky-hash
-// anchors (#1754/#1631). Original blocks therefore ride out byte-exact, in
-// order, with their cache_control in place; the added text becomes ONE fresh
-// trailing text block with no mark (the "---" separator is redundant once the
-// prompt stands alone as its own block). String/absent/empty originals have no
-// block shape to preserve: the legacy flat join (base + "\n\n---\n\n" + added)
-// stays byte-identical. REPLACEMENT semantics (#1085 anchor rollback, where the
-// frozen text is NOT an extension of the current client text) stay on kernel
-// buildSystem — this helper is for appends only.
-export function appendSystemText(
-    added: string,
-    original: AnthropicRequestBody["system"],
-): string | AnthropicRequestBody["system"] {
-    if (Array.isArray(original) && original.length > 0) {
-        return added ? [...original, { type: "text", text: added }] : [...original];
-    }
-    const base = typeof original === "string" ? original : "";
-    if (!added) return base;
-    return base ? `${base}\n\n---\n\n${added}` : added;
-}
-
 /** #4205/#3900: positive evidence that an anthropic-wire route enforces its
  *  input limit INDEPENDENTLY of max_tokens (separate output budget — reserving
  *  headroom there would just shift every band down for no safety gain). Two
@@ -668,7 +638,7 @@ export function appendSystemText(
 const ANTHROPIC_API_HOST = "api.anthropic.com";
 const CLAUDE_MODEL_ID_PREFIX = "claude-";
 
-export function hasSeparateOutputBudgetEvidence(origin: string | undefined, modelId: string | undefined): boolean {
+function hasSeparateOutputBudgetEvidence(origin: string | undefined, modelId: string | undefined): boolean {
     if (origin !== undefined) {
         try {
             if (new URL(origin).hostname.toLowerCase() === ANTHROPIC_API_HOST) return true;

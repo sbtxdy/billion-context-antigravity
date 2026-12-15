@@ -25,13 +25,16 @@ test("#853 peekRegistryOutputLimit: exact, strip, host-aware, unknown", () => {
     assert.equal(peekRegistryOutputLimit("no-such-model"), undefined, "unknown model has no known ceiling");
 });
 
-// The reported model (deepseek-v4-flash, ceiling 384k) must resolve to its
-// real ceiling — present, not missing — so min(32768, 384000) keeps the full
-// default; and a genuinely small model resolves to its cap so the preflight
-// clamp engages. Both from the bundled offline floor.
+// Known Gemini / Claude models in the slimmed single-line snapshot resolve to
+// their real output ceilings (large caps keep the full default; genuinely small
+// models like claude-3-5-sonnet-20241022 resolve to < 32k so the preflight
+// clamp engages). All from the bundled offline floor.
 test("#853 bundledSnapshotOutputLimit: offline floor resolves real ceilings", () => {
-    assert.equal(bundledSnapshotOutputLimit("deepseek-v4-flash", "api.deepseek.com"), 384000);
-    const capped = bundledSnapshotOutputLimit("deepseek-v3", "api.deepseek.com");
+    assert.equal(bundledSnapshotOutputLimit("gemini-4-neon-xhigh", "daily-cloudcode-pa.googleapis.com"), 262_144);
+    assert.equal(bundledSnapshotOutputLimit("gemini-2.5-pro", "generativelanguage.googleapis.com"), 65_536);
+    assert.equal(bundledSnapshotOutputLimit("claude-opus-5-5-high", "daily-cloudcode-pa.googleapis.com"), 128_000);
+    assert.equal(bundledSnapshotOutputLimit("claude-sonnet-4-6", "aiplatform.googleapis.com"), 64_000);
+    const capped = bundledSnapshotOutputLimit("claude-3-5-sonnet-20241022", "aiplatform.googleapis.com");
     assert.ok(typeof capped === "number" && capped > 0 && capped < 32768, `expected a sub-32k ceiling, got ${capped}`);
     assert.equal(bundledSnapshotOutputLimit("no-such-model-anywhere"), undefined);
 });

@@ -12,27 +12,14 @@
  */
 import {
     parseCompressArgs,
-    ABSORB_TOOL,
     ABSORB_TOOL_GOOGLE,
-    ABSORB_TOOL_OPENAI,
-    DECOMPRESS_TOOL,
     DECOMPRESS_TOOL_GOOGLE,
     DECOMPRESS_TOOL_NAME,
-    DECOMPRESS_TOOL_OPENAI,
-    DECOMPRESS_TOOL_RESPONSES,
     RETRIEVE_TOOL_NAME,
-    SEARCH_CONTEXT_TOOL,
     SEARCH_CONTEXT_TOOL_GOOGLE,
-    SEARCH_CONTEXT_TOOL_OPENAI,
-    SEARCH_CONTEXT_TOOL_RESPONSES,
     SEARCH_CONTEXT_TOOL_NAME,
-    ACP_TOOLS_ANTHROPIC,
     ACP_TOOLS_GOOGLE,
-    ACP_TOOLS_OPENAI,
-    ACP_TOOLS_RESPONSES,
-    ACP_READONLY_TOOLS_RESPONSES,
     buildCompressSystemPrompt,
-    buildCompressHybridSystemPrompt,
     defaultPrompts,
     WHEN_NOT_TO_COMPRESS,
     FUNCTION_ACP_TAGS_TIMESTAMPED,
@@ -50,47 +37,18 @@ export {
     COMPRESS_TOOL_NAME,
     DECOMPRESS_TOOL_NAME,
     SEARCH_CONTEXT_TOOL_NAME,
-    ACP_STATUS_TOOL_NAME,
-    ACP_TEXT_OPEN,
-    ACP_TEXT_CLOSE,
-    ACP_STATUS_OPEN,
-    ACP_STATUS_CLOSE,
-    ACP_SEARCH_OPEN,
-    ACP_SEARCH_CLOSE,
-    ACP_DECOMPRESS_OPEN,
-    ACP_DECOMPRESS_CLOSE,
-    COMPRESS_TOOL,
-    COMPRESS_TOOL_OPENAI,
-    COMPRESS_TOOL_RESPONSES,
     COMPRESS_TOOL_GOOGLE,
-    DECOMPRESS_TOOL,
-    DECOMPRESS_TOOL_OPENAI,
-    DECOMPRESS_TOOL_RESPONSES,
     DECOMPRESS_TOOL_GOOGLE,
-    SEARCH_CONTEXT_TOOL,
-    SEARCH_CONTEXT_TOOL_OPENAI,
-    SEARCH_CONTEXT_TOOL_RESPONSES,
     SEARCH_CONTEXT_TOOL_GOOGLE,
-    ACP_STATUS_TOOL,
-    ACP_STATUS_TOOL_OPENAI,
-    ACP_STATUS_TOOL_RESPONSES,
     ACP_STATUS_TOOL_GOOGLE,
-    ACP_TOOLS_OPENAI,
-    ACP_TOOLS_ANTHROPIC,
-    ACP_TOOLS_RESPONSES,
     ACP_TOOLS_GOOGLE,
-    ACP_READONLY_TOOLS_RESPONSES,
     buildCompressSystemPrompt,
-    buildCompressTextSystemPrompt,
-    buildCompressHybridSystemPrompt,
     ABSORB_TOOL_NAME,
-    ABSORB_TOOL,
-    ABSORB_TOOL_OPENAI,
     ABSORB_TOOL_GOOGLE,
     buildAbsorbSystemPrompt,
 } from "acp-kernel";
 export type { ParsedRange, AbsorbConfig } from "acp-kernel";
-export { ACP_TOOL_NAMES as PROXY_TOOL_NAMES, ACP_MUTATING_TOOLS as MUTATING_PROXY_TOOLS, ACP_READONLY_TOOLS as READONLY_PROXY_TOOLS } from "acp-kernel";
+export { ACP_TOOL_NAMES as PROXY_TOOL_NAMES } from "acp-kernel";
 
 // #1881: the ACP-TAGS NEVER-echo prohibition must not disappear with injectTool.
 // renderTags runs independent of injectTool — tags keep being rendered into history,
@@ -100,7 +58,6 @@ export { ACP_TOOL_NAMES as PROXY_TOOL_NAMES, ACP_MUTATING_TOOLS as MUTATING_PROX
 // tools describe compression mechanics that do not exist without the tool.
 const NON_ACP_TAGS_SECTIONS = {
     function: ["tools", "summariesInContext"],
-    hybrid: ["textProtocol", "functionTools"],
 } as const;
 
 /** #2335: resolve one lead block exactly like the kernel's applySectionOverrides
@@ -110,7 +67,7 @@ function effectiveLeadSection(override: SectionOverride | undefined, fallback: s
 }
 
 export function buildAcpTagsOnlyPrompt(
-    family: keyof typeof NON_ACP_TAGS_SECTIONS,
+    family: keyof typeof NON_ACP_TAGS_SECTIONS = "function",
     prompts?: Prompts,
     sections?: CompressPromptSections,
 ): string {
@@ -136,9 +93,7 @@ export function buildAcpTagsOnlyPrompt(
         effectiveLeadSection(overrides.howToCompress, p.howToCompressRules),
     ]) if (eff !== null) lead.push(eff);
     const prefix = lead.length > 0 ? `${lead.join("\n\n")}\n\n` : "";
-    const full = family === "hybrid"
-        ? buildCompressHybridSystemPrompt(p, overrides)
-        : buildCompressSystemPrompt(p, overrides);
+    const full = buildCompressSystemPrompt(p, overrides);
     if (!full.startsWith(prefix)) return "";
     return full.slice(prefix.length);
 }
@@ -150,28 +105,6 @@ export function buildAcpTagsOnlyPrompt(
 // sees is the kernel constant, verbatim. The BILI_ copies stay as the
 // served-shape anchor the wire-contract golden test pins.
 type JsonSchemaObject = { type: string; properties?: Record<string, unknown>; required?: string[] };
-
-export const BILI_SEARCH_CONTEXT_TOOL = {
-    name: SEARCH_CONTEXT_TOOL.name,
-    description: SEARCH_CONTEXT_TOOL.description,
-    input_schema: SEARCH_CONTEXT_TOOL.input_schema as JsonSchemaObject,
-};
-
-export const BILI_SEARCH_CONTEXT_TOOL_OPENAI = {
-    type: "function" as const,
-    function: {
-        name: SEARCH_CONTEXT_TOOL_OPENAI.function.name,
-        description: SEARCH_CONTEXT_TOOL_OPENAI.function.description,
-        parameters: SEARCH_CONTEXT_TOOL_OPENAI.function.parameters as JsonSchemaObject,
-    },
-};
-
-export const BILI_SEARCH_CONTEXT_TOOL_RESPONSES = {
-    type: "function" as const,
-    name: SEARCH_CONTEXT_TOOL_RESPONSES.name,
-    description: SEARCH_CONTEXT_TOOL_RESPONSES.description,
-    parameters: SEARCH_CONTEXT_TOOL_RESPONSES.parameters as JsonSchemaObject,
-};
 
 export const BILI_SEARCH_CONTEXT_TOOL_GOOGLE = {
     name: SEARCH_CONTEXT_TOOL_GOOGLE.name,
@@ -216,25 +149,16 @@ function withImageRestoreParam(schema: JsonSchemaObject): JsonSchemaObject {
     return { ...schema, properties: { ...schema.properties, imageRef: DECOMPRESS_IMAGE_PARAM } };
 }
 
-export const BILI_DECOMPRESS_TOOL = { name: DECOMPRESS_TOOL.name, description: DECOMPRESS_TOOL.description + DECOMPRESS_IMAGE_NOTE, input_schema: withImageRestoreParam(withRangeParams(DECOMPRESS_TOOL.input_schema)) };
-export const BILI_DECOMPRESS_TOOL_OPENAI = { type: "function" as const, function: { name: DECOMPRESS_TOOL_OPENAI.function.name, description: DECOMPRESS_TOOL_OPENAI.function.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(withRangeParams(DECOMPRESS_TOOL_OPENAI.function.parameters)) } };
-export const BILI_DECOMPRESS_TOOL_RESPONSES = { type: "function" as const, name: DECOMPRESS_TOOL_RESPONSES.name, description: DECOMPRESS_TOOL_RESPONSES.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(withRangeParams(DECOMPRESS_TOOL_RESPONSES.parameters)) };
 export const BILI_DECOMPRESS_TOOL_GOOGLE = { name: DECOMPRESS_TOOL_GOOGLE.name, description: DECOMPRESS_TOOL_GOOGLE.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(withRangeParams(DECOMPRESS_TOOL_GOOGLE.parameters)) };
 
-export const BILI_ACP_TOOLS_ANTHROPIC = ACP_TOOLS_ANTHROPIC.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL : t));
-export const BILI_ACP_TOOLS_OPENAI = ACP_TOOLS_OPENAI.map((t) => (t.function.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_OPENAI : t.function.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL_OPENAI : t));
-export const BILI_ACP_TOOLS_RESPONSES = ACP_TOOLS_RESPONSES.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_RESPONSES : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL_RESPONSES : t));
 export const BILI_ACP_TOOLS_GOOGLE = ACP_TOOLS_GOOGLE.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_GOOGLE : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL_GOOGLE : t));
 
 // #1712: no-range variants — identical except decompress lacks startId/endId.
 // Served where range restore cannot be armed so the advertised schema never
 // offers what execution will refuse (see the #1179 note above). Image recovery
 // still applies here (it does not require CCR), so these keep imageRef.
-const BILI_DECOMPRESS_IMG_ANTHROPIC = { name: DECOMPRESS_TOOL.name, description: DECOMPRESS_TOOL.description + DECOMPRESS_IMAGE_NOTE, input_schema: withImageRestoreParam(DECOMPRESS_TOOL.input_schema) };
 const BILI_DECOMPRESS_IMG_GOOGLE = { name: DECOMPRESS_TOOL_GOOGLE.name, description: DECOMPRESS_TOOL_GOOGLE.description + DECOMPRESS_IMAGE_NOTE, parameters: withImageRestoreParam(DECOMPRESS_TOOL_GOOGLE.parameters) };
-export const BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE = ACP_TOOLS_ANTHROPIC.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_ANTHROPIC : t));
 export const BILI_ACP_TOOLS_GOOGLE_NO_RANGE = ACP_TOOLS_GOOGLE.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_GOOGLE : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_IMG_GOOGLE : t));
-export const BILI_ACP_READONLY_TOOLS_RESPONSES = ACP_READONLY_TOOLS_RESPONSES.map((t) => (t.name === SEARCH_CONTEXT_TOOL_NAME ? BILI_SEARCH_CONTEXT_TOOL_RESPONSES : t.name === DECOMPRESS_TOOL_NAME ? BILI_DECOMPRESS_TOOL_RESPONSES : t));
 
 // #3252 (code-mode/PTC harnesses): a code-mode harness (dsh "PTC" preset,
 // Cloudflare-style code mode) collapses every registered tool behind ONE
@@ -360,25 +284,11 @@ export function ptcNoteMode(names: Iterable<string | undefined>): AcpNoteMode {
     return "none";
 }
 
-// The kernel ships no Responses-format absorb const (the four ACP tools have
-// *_RESPONSES variants; absorb is host-registered opt-in). Synthesize it in
-// the same flat shape as SEARCH_CONTEXT_TOOL_RESPONSES.
-export const ABSORB_TOOL_RESPONSES = {
-    type: "function",
-    name: ABSORB_TOOL_OPENAI.function.name,
-    description: ABSORB_TOOL_OPENAI.function.description,
-    parameters: ABSORB_TOOL_OPENAI.function.parameters,
-};
-
-// #1359: absorb wire shapes parameterized by name so registration (manifest +
-// per-request injection) follows the resolved `absorb.toolName` in BOTH lanes —
-// a renamed tool must be advertised, injected, and adjudicated under one name.
-// At the default name this is byte-identical to the static consts above.
+// #1359: absorb wire shape parameterized by name so per-request injection
+// follows the resolved `absorb.toolName` — a renamed tool must be advertised,
+// injected, and adjudicated under one name.
 export function absorbToolsFor(name: string) {
     return {
-        anthropic: { name, description: ABSORB_TOOL.description, input_schema: ABSORB_TOOL.input_schema },
-        openai: { type: "function" as const, function: { name, description: ABSORB_TOOL_OPENAI.function.description, parameters: ABSORB_TOOL_OPENAI.function.parameters } },
-        responses: { type: "function" as const, name, description: ABSORB_TOOL_OPENAI.function.description, parameters: ABSORB_TOOL_OPENAI.function.parameters },
         google: { name, description: ABSORB_TOOL_GOOGLE.description, parameters: ABSORB_TOOL_GOOGLE.parameters },
     };
 }
@@ -425,9 +335,6 @@ export { RETRIEVE_TOOL_NAME };
  *  kernel placeholder hint all agree. */
 export function retrieveToolsFor(name: string) {
     return {
-        anthropic: { name, description: RETRIEVE_TOOL_DESCRIPTION, input_schema: RETRIEVE_PARAM_SCHEMA },
-        openai: { type: "function" as const, function: { name, description: RETRIEVE_TOOL_DESCRIPTION, parameters: RETRIEVE_PARAM_SCHEMA } },
-        responses: { type: "function" as const, name, description: RETRIEVE_TOOL_DESCRIPTION, parameters: RETRIEVE_PARAM_SCHEMA },
         google: { name, description: RETRIEVE_TOOL_DESCRIPTION, parameters: RETRIEVE_PARAM_SCHEMA },
     };
 }

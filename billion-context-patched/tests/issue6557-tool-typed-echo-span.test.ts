@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { stripAcpTags, createTagEchoFilter, stripOpenaiChatText } from "../src/loop/tag-echo-filter.ts";
+import { stripAcpTags, createTagEchoFilter } from "../src/loop/tag-echo-filter.ts";
 
 // #6557: a model-emitted opening whose type names a TOOL lane frames a
 // FABRICATED tool result. The #1720 rule ("prose wearing tags: the tags go,
@@ -89,13 +89,6 @@ test("#6557 guard: a type=\"text\" echo keeps its prose body (#1720 unchanged)",
 
 test("#6557 guard: a text echo whose body is a refs-only run still dies whole (#1720)", () => {
     assert.equal(stripAcpTags(`a ${textOpen}m00120–m00300${close} b`), "a  b");
-});
-
-test("#6557 guard: markup in a tool-call argument stays byte-exact (#1039)", () => {
-    const args = JSON.stringify({ command: `echo '${toolOpen()}${FABRICATED}${close}'` });
-    const payload = { choices: [{ message: { content: "", tool_calls: [{ function: { name: "bash", arguments: args } }] } }] };
-    const out = stripOpenaiChatText(payload) as typeof payload;
-    assert.equal(out.choices[0].message.tool_calls[0].function.arguments, args);
 });
 
 test("#6557 guard: a tool-typed echo inside a fenced code block still goes (no fence exemption elsewhere in the filter)", () => {

@@ -15,7 +15,6 @@ import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewrite
 import { countImagesInParsedBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
-import { coreToAnthropic } from "acp-kernel/wire";
 import {
     parseCompressInput,
     ABSORB_TOOL_NAME,
@@ -450,15 +449,6 @@ export interface CompressLoopAdapter {
     emitCompletion(opts?: EmitCompletionOpts): Buffer;
     emitError(message: string): Buffer;
     extractTextTriggers?(text: string): ExtractedTextTriggers;
-    // #2701 (anthropic Threads only): the id of the LATEST upstream response
-    // observed on the wire — the thread tail a re-request must continue from.
-    // Undefined when the protocol has no server-side thread tail.
-    threadTailId?(): string | undefined;
-    // #2701: every response id observed this turn, in order (round 1's id
-    // first, then one per internal round). The relay persists them so an
-    // inbound continue targeting an id the proxy itself consumed can be
-    // rewritten to the current tail.
-    threadResponseIds?(): string[];
     consumeThinkingTokens?(): number | undefined;
 }
 
@@ -917,26 +907,6 @@ export async function* runCompressLoop(
     //     would live in the thread forever);
     //   - keep every other body byte identical to round 1's (fingerprint).
     // Thread CREATE turns keep the legacy full-rebuild path: a create
-    // re-sends the whole (possibly folded) history, the only channel that
-    // can deliver a fold to the server-side thread.
-    const threadContinue =
-        ctx.protocol === "anthropic" &&
-        typeof requestBody.thread === "object" && requestBody.thread !== null &&
-        (requestBody.thread as { type?: unknown }).type === "continue";
-    const threadDelta: CoreMessage[] = [];
-    let threadAcceptedLen = 0; // delta entries already continued past upstream
-    let threadInFlightLen = 0; // delta entries in the last-sent thread body
-    let threadTailAtSend: string | undefined =
-        threadContinue && typeof (requestBody.thread as { previous_message_id?: unknown }).previous_message_id === "string"
-            ? (requestBody.thread as { previous_message_id: string }).previous_message_id
-            : undefined;
-    const threadCurrentTail = (): string | undefined => adapter.threadTailId?.();
-    const threadUnsent = (): CoreMessage[] => threadDelta.slice(threadAcceptedLen);
-    // Shared builder for every re-request on a threads-continue turn. Returns
-    // undefined while no upstream response id has been observed (nothing to
-    // continue from) — callers fall back to the legacy rebuild for that case
-    // only, which is safe pre-start because the client's target is then
-    // unconsumed.
     // #3400: every loop re-request re-encodes from core messages that may
     // still carry full-size originals (the post-compress refreshFolded view is
     // rebuilt from prepared.originalMessages), so each encode goes through the
@@ -946,33 +916,8 @@ export async function* runCompressLoop(
     // never perturb the upstream prefix cache.
     const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
         applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: forwardImageRescaleLog(ctx), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
-    const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {
-        const tail = threadCurrentTail();
-        if (tail === undefined) return undefined;
-        threadInFlightLen = threadDelta.length;
-        threadTailAtSend = tail;
-        const messages = coreToAnthropic(await rescaleForEncode([...threadUnsent(), ...extra]), undefined);
-        return {
-            ...requestBody,
-            thread: { ...(requestBody.thread as Record<string, unknown>), previous_message_id: tail },
-            messages,
-        };
-    };
-    const buildLoopRequestBody = async (extra: CoreMessage[] = []): Promise<Record<string, unknown>> => {
-        if (threadContinue) {
-            const body = await buildThreadBody(extra);
-            if (body !== undefined) return body;
-        }
-        return adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody);
-    };
-    // The blind truncation retry re-sends roundBody byte-identical — on a
-    // threads turn that re-continues the body's target. Allowed only while
-    // the target is provably unconsumed: no response observed this turn yet,
-    // or the observed tail is still the one the body was sent with.
-    const threadBlindRetrySafe = (): boolean => {
-        const tail = threadCurrentTail();
-        return tail === undefined || tail === threadTailAtSend;
-    };
+    const buildLoopRequestBody = async (extra: CoreMessage[] = []): Promise<Record<string, unknown>> =>
+        adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody);
 
     try {
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
@@ -1177,18 +1122,6 @@ export async function* runCompressLoop(
                 // tee can still own its sibling, so do not await cancellation.
                 void currentUpstream.cancel().catch(() => {});
 
-                // #2701: threads acceptance. This round's response started ⇔
-                // the tail advanced past the id the sent body continued from ⇔
-                // that body (with its in-flight delta slice) was consumed
-                // upstream. Roll the accepted window BEFORE the retry gates
-                // below so they rebuild from an empty unsent window.
-                if (threadContinue) {
-                    const tail = threadCurrentTail();
-                    if (tail !== undefined && tail !== threadTailAtSend) {
-                        threadAcceptedLen = threadInFlightLen;
-                    }
-                }
-
                 if (ctx.debug) {
                     ctx.log(`[acp-loop] round ${round}: forwarded ${fwdBytes} bytes (visible=${forwardedVisible}, framing=${forwardedFraming})`);
                 }
@@ -1254,11 +1187,7 @@ export async function* runCompressLoop(
                     !signal?.aborted &&
                     !streamErrorNoRetry &&
                     !truncationRetried &&
-                    !unsignedThinkingBarsRefetch &&
-                    // #2701: on a threads-continue turn a byte-identical re-send
-                    // re-continues this body's target — legal only while it is
-                    // provably unconsumed (no response started since the send).
-                    (!threadContinue || threadBlindRetrySafe())
+                    !unsignedThinkingBarsRefetch
                 ) {
                     truncationRetried = true;
                     ctx.log(`[acp-loop] round ${round}: upstream truncated with no visible output reaching the client; retrying fetch once`);
@@ -1943,11 +1872,6 @@ export async function* runCompressLoop(
                     };
                     coreMessages.push(toolResultMsg);
                     recordFailureFrame(pr, toolResultMsg);
-                    // #2701: on a threads turn this tool_result is the ONLY
-                    // model-visible record of the proxy execution that must
-                    // ride the server-side thread (the assistant tool_use it
-                    // answers already lives there in r_k).
-                    if (threadContinue) threadDelta.push(toolResultMsg);
                     // #3400: the original image rides an ephemeral user
                     // message right after its ack. toolName marks it so the
                     // egress rescale pass exempts it structurally (the loop
@@ -1972,7 +1896,6 @@ export async function* runCompressLoop(
                 }
                 for (const carrierMsg of imageCarriers) {
                     coreMessages.push(carrierMsg);
-                    if (threadContinue) threadDelta.push(carrierMsg);
                 }
                 if (ctx.visibilityMarkers !== false) {
                     for (let idx = 0; idx < markerResults.length; idx++) {
@@ -2287,11 +2210,11 @@ export async function* runCompressLoop(
             if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
-                const receiptable = !stuck && ctx.visibilityMarkers !== false && !threadContinue;
+                const receiptable = !stuck && ctx.visibilityMarkers !== false;
                 if (!receiptable) {
                     const why = stuck
                         ? "every failing signature already failed in an earlier round"
-                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
+                        : "receipt channel unavailable (visibility markers off)";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
                     if (!signal?.aborted) ctx.onTurnDelivered?.();
@@ -2358,13 +2281,8 @@ export async function* runCompressLoop(
             // never before MAX_LOOP_ROUNDS / !receiptable / abort exits.
             for (const injection of drainPendingRetrievals(ctx.session)) {
                 coreMessages.push(injection);
-                // #2701: retrieval injections carry full retrieved text the
-                // model must see — deliverable on a threads turn via the delta.
-                if (threadContinue) threadDelta.push(injection);
             }
 
-            // #2701: threads-continue turns build the delta-shaped body (see
-            // buildLoopRequestBody); legacy full-rebuild otherwise.
             let newBody = await buildLoopRequestBody();
             if (knobBodyDumpEnabled()) {
                 try {

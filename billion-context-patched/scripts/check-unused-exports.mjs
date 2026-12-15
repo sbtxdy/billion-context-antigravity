@@ -24,7 +24,6 @@ const ENTRY_FILES = new Set([
     "src/index.ts",
     "kernel/src/index.ts",
     "kernel/src/wire/index.ts",
-    "kernel/src/panel/index.ts",
     "kernel/src/persist/index.ts",
 ]);
 

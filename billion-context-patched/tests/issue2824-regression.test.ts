@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { anthropicToCore, googleToCore, openaiToCore, responsesToCore } from "acp-kernel/wire";
+import { googleToCore } from "acp-kernel/wire";
 import { createInitialState } from "acp-kernel";
 import { PrefixAffinityResolver } from "../src/prefix-affinity.ts";
 import { simhashComputeCountForTest } from "../src/affinity-simhash.ts";
@@ -138,18 +138,16 @@ test("#2824: similarity adoption still works beyond the sketch cap (deep restamp
 // ── image-index guard ────────────────────────────────────────────────────────
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-const dataUrl = `data:image/png;base64,${PNG}`;
 
-const TO_CORE = {
-    anthropic: anthropicToCore,
-    openai: openaiToCore,
-    responses: responsesToCore,
-    google: googleToCore,
+const TO_CORE: Partial<Record<WireProtocol, (b: unknown) => unknown>> = {
+    google: googleToCore as unknown as (b: unknown) => unknown,
 };
 
 /** Run the protocol parser and assign deterministic refs (m00001..) like the server does. */
 function refState(proto: WireProtocol, body: unknown) {
-    const conv = (TO_CORE[proto] as (b: unknown) => unknown)(body);
+    const convFn = TO_CORE[proto];
+    if (!convFn) throw new Error(`unsupported protocol in test: ${proto}`);
+    const conv = convFn(body);
     const raw = Array.isArray(conv) ? conv : (conv as { msgs?: unknown }).msgs;
     const msgs = (Array.isArray(raw) ? raw : []) as Array<{ id?: string }>;
     const state = createInitialState();
@@ -161,16 +159,9 @@ function refState(proto: WireProtocol, body: unknown) {
 }
 
 const IMAGE_FIXTURES: Array<{ name: string; proto: WireProtocol; body: unknown }> = [
-    { name: "openai multipart content array", proto: "openai", body: { model: "gpt", messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: dataUrl } }] }] } },
-    { name: "responses input_image", proto: "responses", body: { model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "see" }, { type: "input_image", image_url: dataUrl }] }] } },
-    { name: "anthropic source.base64", proto: "anthropic", body: { model: "claude", max_tokens: 10, messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }] }] } },
-    { name: "anthropic source.url data URL", proto: "anthropic", body: { model: "claude", max_tokens: 10, messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: dataUrl } }] }] } },
-    { name: "anthropic nested tool_result image", proto: "anthropic", body: { model: "claude", max_tokens: 10, messages: [
-        { role: "user", content: [{ type: "text", text: "run it" }, { type: "tool_use", id: "t1", name: "screenshot", input: {} }] },
-        { role: "assistant", content: [{ type: "text", text: "running" }] },
-        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }] }] },
-    ] } },
     { name: "google top-level inlineData", proto: "google", body: { contents: [{ role: "user", parts: [{ text: "see" }, { inlineData: { mimeType: "image/png", data: PNG } }] }] } },
+    { name: "google top-level snake_case inline_data", proto: "google", body: { contents: [{ role: "user", parts: [{ text: "see" }, { inline_data: { mime_type: "image/png", data: PNG } }] }] } },
+    { name: "google nested functionResponse inlineData", proto: "google", body: { contents: [{ role: "user", parts: [{ functionResponse: { name: "shot", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] } }] }] } },
 ];
 
 test("#2824: bodyMightCarryImages flags every indexable image shape (non-vacuously)", () => {
@@ -181,19 +172,14 @@ test("#2824: bodyMightCarryImages flags every indexable image shape (non-vacuous
         assert.ok(idx.size >= 1, `${fx.name}: fixture must actually be indexable (keeps the predicate assertion honest)`);
     }
     // Pretty-printed JSON: the markers are whitespace-tolerant on purpose.
-    const prettyAnthropic = IMAGE_FIXTURES.find((f) => f.name === "anthropic source.base64")!;
-    const prettyOpenai = IMAGE_FIXTURES.find((f) => f.name === "openai multipart content array")!;
-    assert.equal(bodyMightCarryImages(JSON.stringify(prettyAnthropic.body, null, 2), "anthropic"), true, "pretty-printed anthropic base64 still detected");
-    assert.equal(bodyMightCarryImages(JSON.stringify(prettyOpenai.body, null, 2), "openai"), true, "pretty-printed openai data URL still detected");
+    const prettyGoogle = IMAGE_FIXTURES.find((f) => f.name === "google top-level inlineData")!;
+    assert.equal(bodyMightCarryImages(JSON.stringify(prettyGoogle.body, null, 2), "google"), true, "pretty-printed google inlineData still detected");
 });
 
 const NO_IMAGE_BODIES: Array<{ name: string; proto: WireProtocol; body: unknown }> = [
-    { name: "openai text only", proto: "openai", body: { model: "gpt", messages: [{ role: "user", content: "plain text only" }] } },
-    { name: "responses text only", proto: "responses", body: { model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "plain" }] }] } },
-    { name: "anthropic text only", proto: "anthropic", body: { model: "claude", max_tokens: 10, messages: [{ role: "user", content: [{ type: "text", text: "plain" }] }] } },
     { name: "google text only", proto: "google", body: { contents: [{ role: "user", parts: [{ text: "plain" }] }] } },
-    // Remote URLs carry no recoverable bytes — never indexed, must not flag.
-    { name: "openai remote http image_url", proto: "openai", body: { model: "gpt", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://files.example/x.png" } }] }] } },
+    // Remote fileData URIs carry no recoverable bytes — never indexed, must not flag.
+    { name: "google remote fileData", proto: "google", body: { contents: [{ role: "user", parts: [{ fileData: { mimeType: "image/png", fileUri: "https://files.example/x.png" } }] }] } },
 ];
 
 test("#2824: bodyMightCarryImages stays false when the index would be empty", () => {
@@ -211,11 +197,6 @@ test("#2824: guarded path ≡ unconditional build across the corpus", () => {
     // an optimization but must never change the result.
     const EXTRA: Array<{ name: string; proto: WireProtocol; body: unknown }> = [
         { name: "google pdf inlineData (over-approx ok)", proto: "google", body: { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "application/pdf", data: "AAAA" } }] }] } },
-        { name: "google nested functionResponse inlineData", proto: "google", body: { contents: [{ role: "user", parts: [{ functionResponse: { name: "shot", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] } }] }] } },
-        // openai single-object content: the predicate fires (data: marker) but
-        // the kernel never sidecars an image from a non-array content, so both
-        // guarded and unconditional builds return ∅ — guarded ≡ unconditional.
-        { name: "openai single-object image content (∅ both ways)", proto: "openai", body: { model: "gpt", messages: [{ role: "user", content: { type: "image_url", image_url: { url: dataUrl } } }] } },
     ];
     for (const fx of [...IMAGE_FIXTURES, ...NO_IMAGE_BODIES, ...EXTRA]) {
         const text = JSON.stringify(fx.body);
@@ -243,7 +224,7 @@ test("#2824: a converter throw degrades the index fail-open but WARNS, never sil
         const bomb = new Proxy({}, {
             get() { throw new TypeError("wire bomb"); },
         });
-        const idx = buildIncomingImageIndex(bomb, "openai", createInitialState(), "warn-probe");
+        const idx = buildIncomingImageIndex(bomb, "google", createInitialState(), "warn-probe");
         assert.equal(idx.size, 0, "fail-open: empty index, no throw");
         assert.ok(
             warns.some((w) => w.includes("[image-restore] inbound index conversion failed") && w.includes("#2824")),

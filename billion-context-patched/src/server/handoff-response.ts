@@ -1,6 +1,6 @@
 import type { CoreMessage } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
-import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMessageId, googleToCore, openaiToCore, responsesToCore } from "acp-kernel/wire";
+import { canonicalToolArgs, ClusterCounter, deriveCanonicalMessageId, googleToCore } from "acp-kernel/wire";
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
@@ -182,19 +182,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
 export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
     if (!reply) return;
     try {
-        if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
-        let messages: CoreMessage[];
-        if (protocol === "openai") {
-            const message = (json.choices as Array<{ message?: unknown }> | undefined)?.[0]?.message;
-            messages = openaiToCore({ messages: [message] } as Parameters<typeof openaiToCore>[0]).msgs;
-        } else if (protocol === "anthropic") {
-            messages = anthropicToCore({ messages: [json] } as Parameters<typeof anthropicToCore>[0]).msgs;
-        } else if (protocol === "responses") {
-            messages = responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
-        } else if (protocol === "google") {
-            const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
-            messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
-        } else return;
+        if (json.error) { reply.discard(); return; }
+        if (protocol !== "google") return;
+        const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
+        const messages: CoreMessage[] = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         reply.replace(messages.filter((m) => m.role === "assistant"));
     } catch (err) {
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);

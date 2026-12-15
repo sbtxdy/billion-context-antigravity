@@ -1,7 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
-import type { OpenAIRequestBody } from "../src/wire/openai.js";
 import {
   hasMediaPayload,
   hasUnrecoverableMediaPayload,
@@ -16,12 +14,8 @@ import type { Config, CoreMessage } from "../src/types.js";
 const IMG_DATA =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const DATA_URL = `data:image/png;base64,${IMG_DATA}`;
-// DeepSeek Files API attachment ref — an unknown part type on the OpenAI chat wire.
+// DeepSeek Files API attachment ref — an opaque part carrier for media tests.
 const FILE_PART = { type: "file", file_id: "file-api-abc123" };
-
-function bodyOf(messages: OpenAIRequestBody["messages"]): OpenAIRequestBody {
-  return { model: "test", messages };
-}
 
 function textMsg(
   id: string,
@@ -65,187 +59,6 @@ function config(overrides: Partial<Config> = {}): Config {
     ...overrides,
   };
 }
-
-function rebuiltUserContent(
-  msgs: CoreMessage[],
-): Array<Record<string, unknown>> | string {
-  const rebuilt = coreToOpenai(msgs as Parameters<typeof coreToOpenai>[0]);
-  const user = rebuilt.find((m) => m.role === "user")!;
-  return user.content as Array<Record<string, unknown>> | string;
-}
-
-// --- Wire round-trip: unknown parts must survive (billion-context#1205) ---
-
-test("openai: [text, file] round-trips the file part verbatim", () => {
-  const body = bodyOf([
-    {
-      role: "user",
-      content: [{ type: "text", text: "what is in this file?" }, FILE_PART],
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  assert.equal(msgs.length, 1);
-  // #3642 canonical granularity: the text part is its own core carrying the
-  // part's bytes verbatim (no "\n" joining anymore); the opaque file part
-  // rides the preceding text core's plural sidecar so the rebuild keeps the
-  // wire part order. The id derives from the part text.
-  assert.equal(msgs[0]?.text, "what is in this file?");
-  assert.deepEqual(
-    msgs[0]?.rawOpenaiContentParts,
-    [FILE_PART],
-    "opaque part rides the plural sidecar",
-  );
-  assert.equal(
-    msgs[0]?.rawOpenaiContent,
-    undefined,
-    "singular sidecar not used for non-image parts",
-  );
-
-  const content = rebuiltUserContent(msgs);
-  assert.ok(Array.isArray(content));
-  assert.equal((content as Array<Record<string, unknown>>)[0]?.type, "text");
-  assert.deepEqual(
-    (content as Array<Record<string, unknown>>)[1],
-    FILE_PART,
-    "file part re-emitted verbatim",
-  );
-});
-
-test("openai: [file, text, file] keeps every opaque part (#1205)", () => {
-  const fileA = { type: "file", file_id: "file-api-aaa" };
-  const fileB = { type: "file", file_id: "file-api-bbb" };
-  const body = bodyOf([
-    {
-      role: "user",
-      content: [
-        fileA,
-        { type: "text", text: "compare these files" },
-        fileB,
-      ],
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  assert.equal(msgs.length, 1);
-  assert.equal(msgs[0]?.text, "compare these files");
-  // The leading-opaque flush must not clobber the part accumulated AFTER
-  // the text core: both ride the plural sidecar, relative order intact.
-  assert.deepEqual(msgs[0]?.rawOpenaiContentParts, [fileA, fileB]);
-
-  const content = rebuiltUserContent(
-    msgs,
-  ) as Array<Record<string, unknown>>;
-  assert.ok(Array.isArray(content));
-  assert.deepEqual(content, [
-    { type: "text", text: "compare these files" },
-    fileA,
-    fileB,
-  ]);
-});
-
-test("openai: lone [file] part survives with empty text", () => {
-  const body = bodyOf([{ role: "user", content: [FILE_PART] }]);
-  const { msgs } = openaiToCore(body);
-  assert.equal(msgs[0]?.text, "");
-  const content = rebuiltUserContent(msgs);
-  assert.ok(Array.isArray(content));
-  assert.deepEqual(content, [FILE_PART]);
-});
-
-test("openai: [text, file, image] keeps wire order of non-text parts", () => {
-  const body = bodyOf([
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "compare these" },
-        FILE_PART,
-        { type: "image_url", image_url: { url: DATA_URL } },
-      ],
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  const content = rebuiltUserContent(msgs);
-  assert.ok(Array.isArray(content));
-  const types = (content as Array<Record<string, unknown>>).map((p) => p.type);
-  assert.deepEqual(types, ["text", "file", "image_url"]);
-  assert.deepEqual((content as Array<Record<string, unknown>>)[1], FILE_PART);
-});
-
-test("openai: single data-URL image keeps legacy singular sidecar shape", () => {
-  const body = bodyOf([
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "look" },
-        { type: "image_url", image_url: { url: DATA_URL } },
-      ],
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  // #3642: [text, image] splits into a text core + an image core carrying
-  // the canonical "[image]" marker; the singular raw sidecar lives on the
-  // image core. The rebuild merges the run back into ONE message with the
-  // marker never re-rendered as a text part.
-  assert.equal(msgs.length, 2);
-  assert.equal(msgs[0]?.text, "look");
-  assert.equal(msgs[0]?.rawOpenaiContent, undefined);
-  assert.equal(msgs[1]?.text, "[image]");
-  assert.ok(msgs[1]?.rawOpenaiContent, "singular sidecar preserved");
-  assert.equal(
-    msgs[1]?.rawOpenaiContentParts,
-    undefined,
-    "no plural sidecar for a lone image",
-  );
-  assert.equal(msgs[1]?.imageBase64, IMG_DATA);
-  assert.equal(msgs[1]?.imageMediaType, "image/png");
-
-  const content = rebuiltUserContent(msgs);
-  assert.ok(Array.isArray(content));
-  assert.deepEqual((content as Array<Record<string, unknown>>)[1], {
-    type: "image_url",
-    image_url: { url: DATA_URL },
-  });
-});
-
-test("openai: multi-image plural sidecar unchanged", () => {
-  const body = bodyOf([
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "two pics" },
-        { type: "image_url", image_url: { url: DATA_URL } },
-        { type: "image_url", image_url: { url: "https://example.com/x.png" } },
-      ],
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  // #3642: each image is its own core with its singular raw sidecar; the
-  // rebuild merges the [text, image, image] run back into one message.
-  assert.equal(msgs.length, 3);
-  assert.equal(msgs[0]?.text, "two pics");
-  assert.ok(msgs[1]?.rawOpenaiContent);
-  assert.ok(msgs[2]?.rawOpenaiContent);
-  const content = rebuiltUserContent(msgs);
-  assert.ok(Array.isArray(content));
-  assert.deepEqual(
-    (content as Array<Record<string, unknown>>).map((p) => p.type),
-    ["text", "image_url", "image_url"],
-  );
-});
-
-test("openai: plain string and text-only content stay sidecar-free", () => {
-  const strBody = bodyOf([{ role: "user", content: "hello" }]);
-  const { msgs: strMsgs } = openaiToCore(strBody);
-  assert.equal(strMsgs[0]?.rawOpenaiContent, undefined);
-  assert.equal(strMsgs[0]?.rawOpenaiContentParts, undefined);
-  assert.equal(rebuiltUserContent(strMsgs), "hello");
-
-  const arrBody = bodyOf([
-    { role: "user", content: [{ type: "text", text: "just words" }] },
-  ]);
-  const { msgs: arrMsgs } = openaiToCore(arrBody);
-  assert.equal(arrMsgs[0]?.rawOpenaiContentParts, undefined);
-  assert.equal(rebuiltUserContent(arrMsgs), "just words");
-});
 
 // --- Media payload protection against folding (billion-context#1188) ---
 
@@ -1170,36 +983,6 @@ test("applyCompression keeps an unrecoverable media tool_result and its paired c
   assert.ok(
     result.result.warnings.some((w) => w.includes("tool call/result pair")),
     `pair-withdrawal warning present, got: ${JSON.stringify(result.result.warnings)}`,
-  );
-});
-
-test("openai: non-array single-object content never throws (legacy empty-text core)", () => {
-  // #2824 corpus regression: some clients emit a lone content-part object
-  // instead of an array. Pre-#3642 this mapped to stringContent() === ""
-  // with no sidecars; the #3642 per-part rewrite iterated `m.content` and
-  // threw TypeError "m.content is not iterable" — a wire-tolerance break
-  // (buildIncomingImageIndex catches, but every other consumer would not).
-  // Contract: non-array non-string content degrades to the legacy empty-text
-  // core, byte-compatible with the old codec, and coreToOpenai still renders
-  // a round-trippable body.
-  const body = bodyOf([
-    {
-      role: "user",
-      content: {
-        type: "image_url",
-        image_url: { url: DATA_URL },
-      },
-    },
-  ]);
-  const { msgs } = openaiToCore(body);
-  assert.equal(msgs.length, 1, "one core, not a throw");
-  assert.equal(msgs[0]?.contentType, "text");
-  assert.equal(msgs[0]?.text, "", "legacy mapping: stringContent(object) === ''");
-  assert.equal(msgs[0]?.imageBase64, undefined, "no image sidecar from non-array content");
-  const back = coreToOpenai(msgs as Parameters<typeof coreToOpenai>[0]);
-  assert.ok(
-    Array.isArray(back) && back.length >= 1,
-    "round-trip renders",
   );
 });
 

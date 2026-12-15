@@ -51,7 +51,7 @@
 // input; the runtime wrapper records events only and never blocks traffic.
 
 import { ABSORBED_SUMMARY_PREFIX, hasMediaPayload, parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
-import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
+import { googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
 import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
@@ -1076,9 +1076,6 @@ function parseExitCores(body: string | Buffer | undefined, protocol: string | un
   }
   try {
     switch (protocol) {
-      case "openai": return openaiToCore(value as Parameters<typeof openaiToCore>[0]).msgs;
-      case "anthropic": return anthropicToCore(value as Parameters<typeof anthropicToCore>[0]).msgs;
-      case "responses": return responsesToCore(value as Parameters<typeof responsesToCore>[0]).msgs;
       case "google": return googleToCore(value as Parameters<typeof googleToCore>[0]).msgs;
       default: return null;
     }

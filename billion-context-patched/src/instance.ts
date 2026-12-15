@@ -19,7 +19,6 @@ export interface ProxyInstanceFile {
     host: string;
     port: number;
     passthrough: boolean;
-    mitmDomains: string[];
     modelWindows: Record<string, number>;
     modelMaxOutputs?: Record<string, number>;
     launchToken?: string;
@@ -75,7 +74,6 @@ export function readProxyInstanceFile(file?: string): ProxyInstanceFile | { orig
                     host: typeof parsed.host === "string" ? parsed.host : "",
                     port: typeof parsed.port === "number" ? parsed.port : 0,
                     passthrough: Boolean(parsed.passthrough),
-                    mitmDomains: Array.isArray(parsed.mitmDomains) ? parsed.mitmDomains.map(String) : [],
                     modelWindows: windows,
                     modelMaxOutputs: Object.keys(maxOutputs).length > 0 ? maxOutputs : undefined,
                     launchToken: typeof parsed.launchToken === "string" ? parsed.launchToken : undefined,
@@ -168,32 +166,28 @@ export function findSameLanePredecessor(
 export interface InstanceShape {
     host: string;
     passthrough: boolean;
-    mitmDomains: string[];
     modelWindows: Record<string, number>;
     modelMaxOutputs: Record<string, number>;
     sessionsDir?: string;
 }
 
-export function entryShape(e: Pick<RegistryEntry, "host" | "passthrough" | "mitmDomains" | "modelWindows" | "modelMaxOutputs" | "sessionsDir">): InstanceShape {
+export function entryShape(e: Pick<RegistryEntry, "host" | "passthrough" | "modelWindows" | "modelMaxOutputs" | "sessionsDir">): InstanceShape {
     return {
         host: e.host ?? "",
         passthrough: Boolean(e.passthrough),
-        mitmDomains: e.mitmDomains ?? [],
         modelWindows: e.modelWindows ?? {},
         modelMaxOutputs: e.modelMaxOutputs ?? {},
         sessionsDir: e.sessionsDir,
     };
 }
 
-/** #3801: order-sensitive domain comparison (the launcher's want-side
- *  projection compares positionally too) plus exact map equality on the two
- *  per-model tables — the same cells instanceShapeMismatch judges on attach.
+/** #3801: exact map equality on the two per-model tables plus host/passthrough
+ *  — the same cells instanceShapeMismatch judges on attach.
  *  #7878: store identity joins the shape — both sides recording DIFFERENT
  *  sessions directories is a mismatch (drift/coexist), either side unknown
  *  is not (sessionsDirsDiffer's conservative rule). */
 export function sameInstanceShape(a: InstanceShape, b: InstanceShape): boolean {
     if (a.host !== b.host || a.passthrough !== b.passthrough) return false;
-    if (a.mitmDomains.length !== b.mitmDomains.length || !a.mitmDomains.every((d, i) => d === b.mitmDomains[i])) return false;
     const wa = Object.keys(a.modelWindows);
     const wb = Object.keys(b.modelWindows);
     if (wa.length !== wb.length || !wa.every((k) => a.modelWindows[k] === b.modelWindows[k])) return false;
@@ -440,7 +434,6 @@ export interface RegistryEntry {
      *  written by pre-#1232 builds → wildcard lane / never-attachable. */
     host?: string;
     passthrough?: boolean;
-    mitmDomains?: string[];
     modelWindows?: Record<string, number>;
     modelMaxOutputs?: Record<string, number>;
     lane?: string;
@@ -524,7 +517,6 @@ function coerceEntry(value: unknown): RegistryEntry | undefined {
         startedAt: typeof o.startedAt === "number" ? o.startedAt : 0,
         ...(typeof o.host === "string" && o.host !== "" ? { host: o.host } : {}),
         ...(typeof o.passthrough === "boolean" ? { passthrough: o.passthrough } : {}),
-        ...(Array.isArray(o.mitmDomains) ? { mitmDomains: o.mitmDomains.map(String) } : {}),
         ...(Object.keys(windows).length > 0 ? { modelWindows: windows } : {}),
         ...(Object.keys(maxOutputs).length > 0 ? { modelMaxOutputs: maxOutputs } : {}),
         ...(typeof o.lane === "string" && o.lane !== "" ? { lane: o.lane } : {}),

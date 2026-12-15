@@ -361,7 +361,7 @@ export class UnifiedShadow {
         return this.sync.compactStorage(opts);
     }
 
-    async compactStorageAsync(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean }): Promise<StorageCompactResult | null> {
+    async compactStorageAsync(opts?: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean; canFullVacuum?: () => boolean }): Promise<StorageCompactResult | null> {
         if (this.sync === null) return null;
         return await this.sync.compactStorageAsync(opts);
     }

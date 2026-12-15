@@ -33,20 +33,9 @@ import { type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
-    BILI_ACP_TOOLS_ANTHROPIC,
-    BILI_ACP_TOOLS_OPENAI,
-    BILI_ACP_TOOLS_RESPONSES,
     BILI_ACP_TOOLS_GOOGLE,
-    BILI_ACP_READONLY_TOOLS_RESPONSES,
-    BILI_SEARCH_CONTEXT_TOOL,
-    BILI_SEARCH_CONTEXT_TOOL_OPENAI,
-    BILI_SEARCH_CONTEXT_TOOL_RESPONSES,
     BILI_SEARCH_CONTEXT_TOOL_GOOGLE,
-    BILI_DECOMPRESS_TOOL,
-    BILI_DECOMPRESS_TOOL_OPENAI,
-    BILI_DECOMPRESS_TOOL_RESPONSES,
     BILI_DECOMPRESS_TOOL_GOOGLE,
-    ABSORB_TOOL_RESPONSES,
     READ_ORIGINAL_IMAGE_TOOL_NAME,
     retrieveToolsFor,
 } from "../src/compress-tool.ts";
@@ -321,7 +310,7 @@ const COMPRESS_FORM_PROPS = ["content"];
 
 function assertCompressFormsKept(tool: ToolShape | undefined, source: string): void {
     assert.ok(tool, `${source}: compress tool present`);
-    const schema = tool.input_schema as ToolShape | undefined;
+    const schema = (tool.parameters ?? tool.input_schema) as ToolShape | undefined;
     const props = schema?.properties as ToolShape | undefined;
     assert.ok(props, `${source}:compress: properties kept`);
     for (const p of COMPRESS_FORM_PROPS) {
@@ -457,10 +446,9 @@ const KERNEL_INDIVIDUALS: Array<[string, Wire]> = [
     ["DECOMPRESS_TOOL", "anthropic"], ["DECOMPRESS_TOOL_OPENAI", "openai-chat"], ["DECOMPRESS_TOOL_RESPONSES", "responses"], ["DECOMPRESS_TOOL_GOOGLE", "google"],
     ["SEARCH_CONTEXT_TOOL", "anthropic"], ["SEARCH_CONTEXT_TOOL_OPENAI", "openai-chat"], ["SEARCH_CONTEXT_TOOL_RESPONSES", "responses"], ["SEARCH_CONTEXT_TOOL_GOOGLE", "google"],
     ["ACP_STATUS_TOOL", "anthropic"], ["ACP_STATUS_TOOL_OPENAI", "openai-chat"], ["ACP_STATUS_TOOL_RESPONSES", "responses"], ["ACP_STATUS_TOOL_GOOGLE", "google"],
-    ["ACP_CACHE_TOOL", "anthropic"], ["ACP_CACHE_TOOL_OPENAI", "openai-chat"], ["ACP_CACHE_TOOL_RESPONSES", "responses"],
+    ["ACP_CACHE_TOOL", "anthropic"], ["ACP_CACHE_TOOL_OPENAI", "openai-chat"], ["ACP_CACHE_TOOL_RESPONSES", "responses"], ["ACP_CACHE_TOOL_GOOGLE", "google"],
     // opt-in tools the kernel ships individually (host-registered)
     ["ABSORB_TOOL", "anthropic"], ["ABSORB_TOOL_OPENAI", "openai-chat"], ["ABSORB_TOOL_GOOGLE", "google"],
-    ["RETRIEVE_TOOL", "anthropic"], ["RETRIEVE_TOOL_OPENAI", "openai-chat"], ["RETRIEVE_TOOL_RESPONSES", "responses"],
 ];
 
 test("wire-contract A: every kernel-exported tool passes its wire validator", () => {
@@ -485,24 +473,18 @@ test("wire-contract A: every kernel-exported tool passes its wire validator", ()
 // ---------------------------------------------------------------------------
 
 const BILI_ARRAYS: Array<[string, Wire]> = [
-    ["BILI_ACP_TOOLS_ANTHROPIC", "anthropic"],
-    ["BILI_ACP_TOOLS_OPENAI", "openai-chat"],
-    ["BILI_ACP_TOOLS_RESPONSES", "responses"],
     ["BILI_ACP_TOOLS_GOOGLE", "google"],
-    ["BILI_ACP_READONLY_TOOLS_RESPONSES", "responses"],
 ];
 
 const BILI_INDIVIDUALS: Array<[string, Wire]> = [
-    ["BILI_SEARCH_CONTEXT_TOOL", "anthropic"], ["BILI_SEARCH_CONTEXT_TOOL_OPENAI", "openai-chat"], ["BILI_SEARCH_CONTEXT_TOOL_RESPONSES", "responses"], ["BILI_SEARCH_CONTEXT_TOOL_GOOGLE", "google"],
-    ["BILI_DECOMPRESS_TOOL", "anthropic"], ["BILI_DECOMPRESS_TOOL_OPENAI", "openai-chat"], ["BILI_DECOMPRESS_TOOL_RESPONSES", "responses"], ["BILI_DECOMPRESS_TOOL_GOOGLE", "google"],
-    ["ABSORB_TOOL_RESPONSES", "responses"],
+    ["BILI_SEARCH_CONTEXT_TOOL_GOOGLE", "google"],
+    ["BILI_DECOMPRESS_TOOL_GOOGLE", "google"],
 ];
 
 const BILI_CONSTANTS: Record<string, unknown> = {
-    BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_READONLY_TOOLS_RESPONSES,
-    BILI_SEARCH_CONTEXT_TOOL, BILI_SEARCH_CONTEXT_TOOL_OPENAI, BILI_SEARCH_CONTEXT_TOOL_RESPONSES, BILI_SEARCH_CONTEXT_TOOL_GOOGLE,
-    BILI_DECOMPRESS_TOOL, BILI_DECOMPRESS_TOOL_OPENAI, BILI_DECOMPRESS_TOOL_RESPONSES, BILI_DECOMPRESS_TOOL_GOOGLE,
-    ABSORB_TOOL_RESPONSES,
+    BILI_ACP_TOOLS_GOOGLE,
+    BILI_SEARCH_CONTEXT_TOOL_GOOGLE,
+    BILI_DECOMPRESS_TOOL_GOOGLE,
     RETRIEVE_TOOLS: retrieveToolsFor("acp_retrieve"),
 };
 
@@ -518,17 +500,13 @@ test("wire-contract B: every bili-built tool surface passes its wire validator",
         const t = BILI_CONSTANTS[constName] as ToolShape;
         failures.push(...VALIDATORS[wire](syntheticBody(wire, t)).map((s) => `${constName}: ${s}`));
     }
-    // retrieveToolsFor keys are {anthropic, openai, responses, google} — map onto this module's Wire names.
-    const r = BILI_CONSTANTS.RETRIEVE_TOOLS as { anthropic: ToolShape; openai: ToolShape; responses: ToolShape; google: ToolShape };
-    const retrieve: [Wire, ToolShape][] = [["anthropic", r.anthropic], ["openai-chat", r.openai], ["responses", r.responses], ["google", r.google]];
-    for (const [wire, t] of retrieve) {
-        failures.push(...VALIDATORS[wire](syntheticBody(wire, t)).map((s) => `retrieveToolsFor(acp_retrieve).${wire}: ${s}`));
-    }
+    const r = BILI_CONSTANTS.RETRIEVE_TOOLS as { google: ToolShape };
+    failures.push(...VALIDATORS.google(syntheticBody("google", r.google)).map((s) => `retrieveToolsFor(acp_retrieve).google: ${s}`));
     assert.equal(failures.length, 0, `bili serves wire-illegal tool schemas:\n${failures.join("\n")}`);
 });
 
 test("wire-contract B: compress keeps every advertised call-form property", () => {
-    const compress = BILI_ACP_TOOLS_ANTHROPIC.find((t) => t.name === "compress") as ToolShape;
+    const compress = BILI_ACP_TOOLS_GOOGLE.find((t) => t.name === "compress") as ToolShape;
     assertCompressFormsKept(compress, "served");
 });
 
@@ -565,10 +543,7 @@ const LANES: Lane[] = [
 // #3400: acp_read_original_image likewise — the egress rescale pass defaults ON,
 // so proxy-injection lanes forward it on every wire (tool-rejecting lanes
 // like codex degrade to size-only notes and never run these rigs).
-const BASE_EXPECTED: Record<Wire, string[]> = {
-    anthropic: [...BILI_ACP_TOOLS_ANTHROPIC.map((t) => t.name), READ_ORIGINAL_IMAGE_TOOL_NAME],
-    "openai-chat": [...BILI_ACP_TOOLS_OPENAI.map((t) => t.function.name), READ_ORIGINAL_IMAGE_TOOL_NAME],
-    responses: [...BILI_ACP_TOOLS_RESPONSES.map((t) => t.name), READ_ORIGINAL_IMAGE_TOOL_NAME],
+const BASE_EXPECTED: Partial<Record<Wire, string[]>> = {
     google: [...BILI_ACP_TOOLS_GOOGLE.map((t) => t.name), READ_ORIGINAL_IMAGE_TOOL_NAME],
 };
 
@@ -658,7 +633,7 @@ for (const lane of LANES) {
             }
 
             const fwdNames = extractForwardedNames(lane.wire, fake.requests[0].body);
-            const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames].sort();
+            const expected = [...(BASE_EXPECTED[lane.wire] ?? []), ...lane.clientToolNames].sort();
             assert.deepEqual(fwdNames.sort(), expected, `${lane.wire}: forwarded tool set is exactly bili's intended surface (+ client tools)`);
         } finally {
             if (rig) await rig.close();
@@ -682,7 +657,7 @@ test("wire-contract D: opt-in lane (absorb+ccr) forwards the extended surface le
         await res.text();
         assert.equal(fake.violations.length, 0, `opt-in fake violations:\n${fake.violations.join("\n")}`);
         const fwdNames = extractForwardedNames(lane.wire, fake.requests[0].body);
-        const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "absorb", "acp_retrieve"].sort();
+        const expected = [...(BASE_EXPECTED[lane.wire] ?? []), ...lane.clientToolNames, "absorb", "acp_retrieve"].sort();
         assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + absorb/acp_retrieve + client tools");
     } finally {
         if (rig) await rig.close();

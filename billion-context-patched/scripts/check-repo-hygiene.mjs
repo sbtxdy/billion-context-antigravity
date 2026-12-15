@@ -82,8 +82,13 @@ const RETIRED_PATHS = [
     "billion-context-patched/src/encrypt.ts",
     "billion-context-patched/src/nudge-decide.ts",
     "billion-context-patched/src/fake-completion.ts",
+    "billion-context-patched/src/attach-heartbeat.ts",
     "billion-context-patched/kernel/src/block-ops.ts",
     "billion-context-patched/kernel/src/filter",
+    "billion-context-patched/kernel/src/panel",
+    "billion-context-patched/kernel/src/wire/openai.ts",
+    "billion-context-patched/kernel/src/wire/responses.ts",
+    "billion-context-patched/kernel/src/wire/anthropic.ts",
 ];
 
 // Ephemeral AI planning/archive directories and shadow rule/handoff files forbidden anywhere in the tree.

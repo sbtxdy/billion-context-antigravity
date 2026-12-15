@@ -1551,48 +1551,6 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     };
 }
 
-function stripIfString(v: unknown, drop: boolean, requestText?: string): unknown {
-    return typeof v === "string" ? stripAcpTags(v, drop, requestText) : v;
-}
-
-// Plugin-passthrough parity for the OpenAI chat-completions wire (issue #14:
-// pi + qwen echoed render tags through the verbatim plugin stream): strip the
-// text fields a chat chunk / completion carries —
-// `choices[].delta.{content,reasoning_content,reasoning}` on streams,
-// `choices[].message.*` on non-streaming bodies. Tool-call arguments are
-// deliberately left untouched (#1039): they carry user intent that hosts
-// execute/persist, so a shape-based false positive would silently corrupt
-// data — only model prose is stripped. Mutates in place, mirroring
-// stripResponsesText.
-export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestText?: string): T {
-    if (!obj || typeof obj !== "object") return obj;
-    const o = obj as Record<string, unknown>;
-    if (!Array.isArray(o["choices"])) return obj;
-    o["choices"] = (o["choices"] as unknown[]).map((c) => {
-        if (!c || typeof c !== "object") return c;
-        const ch = c as Record<string, unknown>;
-        for (const holder of ["delta", "message"]) {
-            const h = ch[holder];
-            if (h && typeof h === "object") {
-                const hh = { ...(h as Record<string, unknown>) };
-                hh["content"] = stripIfString(hh["content"], drop, requestText);
-                // Unified ACP invariant (owner directive, #2229): the
-                // thinking/reasoning channel is byte-verbatim — it is the
-                // model's private channel, not prose, and reasoning replay
-                // (DeepSeek-style) or signature checks can validate it. Only
-                // the visible text channel is ever rewritten.
-                ch[holder] = hh;
-            }
-        }
-        return ch;
-    });
-    return obj;
-}
-
-
-// Strip render tags from the text fields of a Responses-API event/response
-// object (mutates in place). Handles the shapes that carry literal text:
-
 // #717 streaming counterpart of stripMarkerLines. Same contract as
 // createTagEchoFilter: push deltas, emit clean text, hold back at most the
 // undecidable line-start prefix (~8 chars) until a later push decides it,

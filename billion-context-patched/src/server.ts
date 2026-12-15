@@ -292,7 +292,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const ownShape: InstanceShape = {
         host: opts.host,
         passthrough: opts.passthrough,
-        mitmDomains: opts.mitm.enabled ? [...opts.mitm.domains] : [],
         modelWindows: { ...LAUNCHER_MODEL_WINDOWS },
         modelMaxOutputs: { ...LAUNCHER_MODEL_MAX_OUTPUTS },
         // #7878: store identity joins the shape — a same-build same-lane holder
@@ -934,7 +933,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             host: opts.host,
             port: actualPort,
             passthrough: opts.passthrough,
-            mitmDomains: opts.mitm.enabled ? opts.mitm.domains : [],
             modelWindows: { ...LAUNCHER_MODEL_WINDOWS },
             modelMaxOutputs: Object.keys(LAUNCHER_MODEL_MAX_OUTPUTS).length > 0 ? { ...LAUNCHER_MODEL_MAX_OUTPUTS } : undefined,
             launchToken: launchToken || undefined,
@@ -1047,7 +1045,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 ` — web UI: http://${displayHost}:${actualPort}/__bili/` +
                 ` — zero-config: prefix any baseURL with http://${displayHost}:${actualPort}/bili/` +
                 (nOverrides ? ` — context overrides for ${nOverrides} upstream URL(s)` : "")
-                + (opts.mitm.enabled ? ` — MITM proxy on (whitelist)${opts.mitm.domains.length ? ` +${opts.mitm.domains.join(",")}` : ""}` : "")
                 + (opts.passthrough ? " — PASSTHROUGH (compression OFF)" : ""),
         );
         // #4994 rung 2: the spawner's timeout adoption parses THIS child's

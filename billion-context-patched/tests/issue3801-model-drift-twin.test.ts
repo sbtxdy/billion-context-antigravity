@@ -19,7 +19,6 @@ function ownShape(over: Partial<InstanceShape> = {}): InstanceShape {
     return {
         host: "127.0.0.1",
         passthrough: false,
-        mitmDomains: [],
         modelWindows: { "model-a": 1000 },
         modelMaxOutputs: { "model-a": 128 },
         ...over,
@@ -35,7 +34,6 @@ function holder(over: Partial<RegistryEntry> = {}): RegistryEntry {
         startedAt: Date.now(),
         host: "127.0.0.1",
         passthrough: false,
-        mitmDomains: [],
         modelWindows: { "model-a": 1000 },
         modelMaxOutputs: { "model-a": 128 },
         lane: "pi",
@@ -89,17 +87,11 @@ test("sameInstanceShape: host or passthrough drift mismatches", () => {
     assert.equal(sameInstanceShape(ownShape(), ownShape({ passthrough: true })), false);
 });
 
-test("sameInstanceShape: mitm domains compare positionally (order matters)", () => {
-    assert.equal(sameInstanceShape(ownShape({ mitmDomains: ["a.example", "b.example"] }), ownShape({ mitmDomains: ["b.example", "a.example"] })), false);
-    assert.equal(sameInstanceShape(ownShape({ mitmDomains: ["a.example", "b.example"] }), ownShape({ mitmDomains: ["a.example", "b.example"] })), true);
-});
-
 test("entryShape: absent fields normalize to the empty value", () => {
     const bare: RegistryEntry = { instanceId: "x", pid: 1, port: 1, origin: "", startedAt: 0 };
     assert.deepEqual(entryShape(bare), {
         host: "",
         passthrough: false,
-        mitmDomains: [],
         modelWindows: {},
         modelMaxOutputs: {},
         sessionsDir: undefined,
@@ -145,15 +137,14 @@ test("classify: a live same-lane same-build holder with DRIFTED windows is not a
     assert.equal(peer?.entry.instanceId, "holder-1");
 });
 
-test("classify: drifted max outputs / host / passthrough / domain order all classify as drifted too", () => {
+test("classify: drifted max outputs / host / passthrough all classify as drifted too", () => {
     assert.equal(classify(ownShape({ modelMaxOutputs: { "model-a": 256 } }), [holder()])?.kind, "drifted");
     assert.equal(classify(ownShape({ host: "0.0.0.0" }), [holder()])?.kind, "drifted");
     assert.equal(classify(ownShape({ passthrough: true }), [holder()])?.kind, "drifted");
-    assert.equal(classify(ownShape({ mitmDomains: ["b.example", "a.example"] }), [holder({ mitmDomains: ["a.example", "b.example"] })])?.kind, "drifted");
 });
 
 test("classify: a holder with NO recorded shape cells is drifted against any non-empty own shape", () => {
-    const bare = holder({ host: undefined, passthrough: undefined, mitmDomains: undefined, modelWindows: undefined, modelMaxOutputs: undefined });
+    const bare = holder({ host: undefined, passthrough: undefined, modelWindows: undefined, modelMaxOutputs: undefined });
     assert.equal(classify(ownShape(), [bare])?.kind, "drifted");
 });
 

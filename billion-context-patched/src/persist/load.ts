@@ -6,7 +6,6 @@ import { mergeState } from "../state-hydration.js";
 import { LazyBlockContents, isDroppedMetadata, type BlockContent } from "../session-lazy.js";
 import type { Session } from "../session.js";
 import { orphanContents } from "../storage/shadow.js";
-import { noteColdLoad } from "../attach-heartbeat.js";
 import { toLegacyLike, type LegacySessionLike } from "../storage/ingest.js";
 import {
     STALE_COLD_LOAD_WARN_MIN,
@@ -223,10 +222,6 @@ function logColdLoad(host: PersistHost, id: string, source: string, session: Ses
     if (savedAt !== undefined && ageMin !== undefined && ageMin > STALE_COLD_LOAD_WARN_MIN && compressions > 0) {
         host.log("warn", `[persist] ${id} cold-loaded view is ~${ageMin} min old (savedAt ${new Date(savedAt).toISOString()}) with ${compressions} prior compression(s) — the served fold state predates unseen turns; expect preflight pressure to catch up sharply when traffic resumes (#5408)`);
     }
-    // #5408: a hot-at-attach session must show model traffic shortly after
-    // this load or the request path detached somewhere upstream of us —
-    // arm the observation heartbeat (no-op when the view is not hot).
-    noteColdLoad(id, source, savedAt);
 }
 
 /** Shared post-load fixups for the unified read path: rebuilds the

@@ -1,8 +1,6 @@
 import assert from "node:assert";
 import test from "node:test";
 
-import { createInitialState } from "acp-kernel";
-import { buildStatusPanel } from "acp-kernel/panel";
 import { storageStatusLabel } from "../src/persist.ts";
 
 function withEnv(env: Record<string, string | undefined>, fn: () => void): void {
@@ -69,24 +67,4 @@ test("storage mode label: env matrix matches the store's effective resolution", 
         });
     }
     });
-});
-
-test("status panel: storage line renders under the version line", () => {
-    const panel = buildStatusPanel({
-        version: "billion-context@0.1.191 (deadbeef) · pack: default",
-        storage: "storage: full (unified-first reads, dual-write)",
-        tokenCount: 1234,
-        systemPromptTokens: 0,
-        nudge: undefined,
-        modelContextLimit: 1_000_000,
-        state: createInitialState(),
-    });
-    const lines = panel.split("\n");
-    const vIdx = lines.findIndex((l) => l.includes("billion-context@0.1.191"));
-    const sIdx = lines.findIndex((l) => l.includes("storage: full"));
-    assert.ok(vIdx >= 0, "version line present");
-    assert.ok(sIdx === vIdx + 1, "storage line directly under version");
-    // omitted field hides the line entirely
-    const bare = buildStatusPanel({ tokenCount: 1234, systemPromptTokens: 0, nudge: undefined, modelContextLimit: 1_000_000, state: createInitialState() });
-    assert.ok(!bare.includes("storage:"), "no storage line when input omitted");
 });

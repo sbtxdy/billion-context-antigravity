@@ -381,7 +381,7 @@ export function compactStorage(
  *  and honors shouldAbort() before every batch and before VACUUM. */
 export async function compactStorageAsync(
     host: StoreHost,
-    opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean } = {},
+    opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean; canFullVacuum?: () => boolean } = {},
 ): Promise<StorageCompactResult> {
     const startedAt = Date.now();
     const rawBatchSize = typeof opts.batchSize === "number" && Number.isFinite(opts.batchSize) ? opts.batchSize : 200;
@@ -501,5 +501,6 @@ export async function compactStorageAsync(
     if (isAborted()) {
         return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, true);
     }
-    return finalizeCompactStorage(host, requestedVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
+    const effectiveVacuum = requestedVacuum === "full" && opts.canFullVacuum?.() === false ? "none" : requestedVacuum;
+    return finalizeCompactStorage(host, effectiveVacuum, contentCompressed, contentSavedBytes, blocksCompressed, blocksSavedBytes, zeroRefDeleted, egDebugDeleted, egressUsageDeleted, bytesBefore, startedAt, false);
 }

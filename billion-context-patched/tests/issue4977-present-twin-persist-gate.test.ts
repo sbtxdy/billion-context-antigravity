@@ -30,7 +30,6 @@ function ownShape(over: Partial<InstanceShape> = {}): InstanceShape {
     return {
         host: "127.0.0.1",
         passthrough: false,
-        mitmDomains: [],
         modelWindows: {},
         modelMaxOutputs: {},
         ...over,
@@ -46,7 +45,6 @@ function holder(over: Partial<RegistryEntry> = {}): RegistryEntry {
         startedAt: Date.now(),
         host: "127.0.0.1",
         passthrough: false,
-        mitmDomains: [],
         modelWindows: {},
         modelMaxOutputs: {},
         lane: LANE,
@@ -59,7 +57,6 @@ function sameShape(own: InstanceShape): (entry: RegistryEntry) => boolean {
     return (entry) =>
         entry.host === own.host &&
         Boolean(entry.passthrough) === own.passthrough &&
-        JSON.stringify(entry.mitmDomains ?? []) === JSON.stringify(own.mitmDomains) &&
         JSON.stringify(entry.modelWindows ?? {}) === JSON.stringify(own.modelWindows) &&
         JSON.stringify(entry.modelMaxOutputs ?? {}) === JSON.stringify(own.modelMaxOutputs);
 }

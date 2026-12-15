@@ -1,57 +1,50 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { affinityToken, clientConversationHeader, codexTurnIdentity, preferPromptCacheKeyIdentity } from "../src/session-id.ts";
-import { conversationIdentityResponses, conversationSignalResponses } from "acp-kernel/wire";
+import type { ConversationIdentity } from "acp-kernel/wire";
+
+const fpIdentity = (value: string): ConversationIdentity => ({ value, source: "content-fingerprint", clientProvided: false });
 
 test("preferPromptCacheKeyIdentity: fingerprint + prompt_cache_key → stable client-provided identity (omp stateless replay)", () => {
-    // omp replays full history with no headers/session_id/previous_response_id:
-    // kernel mints a per-request fingerprint. Two turns (different tails) must
-    // both resolve to the SAME prompt_cache_key identity.
-    const body1 = { input: [{ type: "message", role: "user", content: "hi" }], prompt_cache_key: "01a03971-c498-7000-a904-1c6bb148cccf" };
-    const body2 = { input: [...body1.input, { type: "message", role: "user", content: "and more" }], prompt_cache_key: "01a03971-c498-7000-a904-1c6bb148cccf" };
-    const id1 = preferPromptCacheKeyIdentity(conversationIdentityResponses(body1, undefined), body1);
-    const id2 = preferPromptCacheKeyIdentity(conversationIdentityResponses(body2, undefined), body2);
+    const body1 = { prompt_cache_key: "01a03971-c498-7000-a904-1c6bb148cccf" };
+    const body2 = { prompt_cache_key: "01a03971-c498-7000-a904-1c6bb148cccf" };
+    const id1 = preferPromptCacheKeyIdentity(fpIdentity("fp-turn-1"), body1);
+    const id2 = preferPromptCacheKeyIdentity(fpIdentity("fp-turn-2"), body2);
     assert.ok(id1 && id2);
     assert.equal(id1.source, "prompt-cache-key");
     assert.equal(id1.value, "01a03971-c498-7000-a904-1c6bb148cccf");
     assert.equal(id1.value, id2.value);
     assert.equal(id1.clientProvided, true);
-    // without the key the two turns would have diverged (per-request sessions)
-    assert.notEqual(
-        conversationIdentityResponses(body1, undefined).value,
-        conversationIdentityResponses(body2, undefined).value,
-    );
 });
 
 test("preferPromptCacheKeyIdentity: stronger signals win over prompt_cache_key", () => {
-    const pckBody = { input: [], prompt_cache_key: "cache-key-x" };
+    const pckBody = { prompt_cache_key: "cache-key-x" };
     const header = preferPromptCacheKeyIdentity(
-        conversationIdentityResponses(pckBody, "hdr-conv-1"),
+        { value: "hdr-conv-1", source: "header", clientProvided: true },
         pckBody,
     );
     assert.equal(header!.source, "header");
     assert.equal(header!.value, "hdr-conv-1");
     const bodySession = preferPromptCacheKeyIdentity(
-        conversationIdentityResponses({ input: [], session_id: "sess-1", prompt_cache_key: "cache-key-x" }, undefined),
-        { prompt_cache_key: "cache-key-x" },
+        { value: "sess-1", source: "body-session", clientProvided: true },
+        pckBody,
     );
     assert.equal(bodySession!.source, "body-session");
     const prevResp = preferPromptCacheKeyIdentity(
-        conversationIdentityResponses({ input: [], previous_response_id: "resp_1" }, undefined),
-        { prompt_cache_key: "cache-key-x" },
+        { value: "resp_1", source: "previous-response", clientProvided: false },
+        pckBody,
     );
     assert.equal(prevResp!.source, "previous-response");
 });
 
 test("preferPromptCacheKeyIdentity: no/blank/non-string prompt_cache_key keeps fingerprint", () => {
-    type RespBody = Parameters<typeof conversationIdentityResponses>[0];
-    const pckBodies: { input: RespBody["input"]; prompt_cache_key?: string | number }[] = [
-        { input: [] },
-        { input: [], prompt_cache_key: "   " },
-        { input: [], prompt_cache_key: 42 },
+    const pckBodies: Record<string, unknown>[] = [
+        {},
+        { prompt_cache_key: "   " },
+        { prompt_cache_key: 42 },
     ];
     for (const body of pckBodies) {
-        const id = preferPromptCacheKeyIdentity(conversationIdentityResponses(body as RespBody, undefined), body);
+        const id = preferPromptCacheKeyIdentity(fpIdentity("fp-keep"), body);
         assert.equal(id!.source, "content-fingerprint");
         assert.equal(id!.clientProvided, false);
     }
@@ -59,10 +52,9 @@ test("preferPromptCacheKeyIdentity: no/blank/non-string prompt_cache_key keeps f
 });
 
 test("preferPromptCacheKeyIdentity: client-provided value IS the session id, stable across growing turns (#286)", () => {
-    const body1 = { input: [{ type: "message", role: "user", content: "hi" }], prompt_cache_key: "pck-omp-1" };
-    const body2 = { input: [...body1.input, { type: "message", role: "user", content: "turn 2" }], prompt_cache_key: "pck-omp-1" };
-    const id1 = preferPromptCacheKeyIdentity(conversationIdentityResponses(body1, undefined), body1)!;
-    const id2 = preferPromptCacheKeyIdentity(conversationIdentityResponses(body2, undefined), body2)!;
+    const body = { prompt_cache_key: "pck-omp-1" };
+    const id1 = preferPromptCacheKeyIdentity(fpIdentity("fp-1"), body)!;
+    const id2 = preferPromptCacheKeyIdentity(fpIdentity("fp-2"), body)!;
     assert.equal(id1.value, id2.value);
     assert.equal(affinityToken(id1), "pck-omp-1");
 });
@@ -108,51 +100,6 @@ test("affinityToken: client-provided identity passes through verbatim (credentia
     // API key — so credential leakage is impossible by construction.
     const token = affinityToken({ value: "client-session", source: "body-session", clientProvided: true });
     assert.equal(token, "client-session");
-});
-
-test("conversationSignalResponses: prefers codex body.session_id (UUID) over previous_response_id and content hash", () => {
-    // Codex 0.147+ sends body.session_id (a per-conversation UUID). It is the
-    // most explicit identifier and must win over the fallbacks.
-    const body = {
-        input: "hello",
-        session_id: "019fdc81-a420-7a00-bbd1-0a64e3eb772c",
-        previous_response_id: "resp_abc",
-    } as unknown as Parameters<typeof conversationSignalResponses>[0];
-    const sig = conversationSignalResponses(body, undefined);
-    assert.equal(sig, "019fdc81-a420-7a00-bbd1-0a64e3eb772c");
-    const identity = conversationIdentityResponses(body, undefined);
-    assert.equal(identity.source, "body-session");
-    assert.equal(identity.clientProvided, true);
-});
-
-test("conversationSignalResponses: header (opencode x-session-affinity) still wins over body.session_id", () => {
-    // A client-provided session header is the strongest signal (it is what
-    // the client itself uses to identify the conversation).
-    const body = {
-        input: "hello",
-        session_id: "019fdc81-a420-7a00-bbd1-0a64e3eb772c",
-    } as unknown as Parameters<typeof conversationSignalResponses>[0];
-    const sig = conversationSignalResponses(body, "ses_opencode-123");
-    assert.equal(sig, "ses_opencode-123");
-});
-
-test("conversationIdentityResponses: previous_response_id is NOT client-provided (per-turn, not a stable conversation id)", () => {
-    const body = {
-        input: "hello",
-        previous_response_id: "resp_xyz",
-    } as unknown as Parameters<typeof conversationSignalResponses>[0];
-    const identity = conversationIdentityResponses(body, undefined);
-    assert.equal(identity.source, "previous-response");
-    assert.equal(identity.value, "resp_xyz");
-    assert.equal(identity.clientProvided, false);
-});
-
-test("conversationIdentityResponses: identical anonymous openers share a content fingerprint (rejected upstream by the server, #286)", () => {
-    const body = { input: "hello world" } as unknown as Parameters<typeof conversationSignalResponses>[0];
-    const a = conversationSignalResponses(body, undefined);
-    const b = conversationSignalResponses({ input: "hello world" } as never, undefined);
-    assert.equal(a, b);
-    assert.match(a, /^[0-9a-f]{16}$/);
 });
 
 // ---- codexTurnIdentity (#316 / PR-A): codex turn-metadata partitioning ----
@@ -248,8 +195,8 @@ test("codexTurnIdentity: no metadata header (omp / other Responses clients) → 
     // codexTurnIdentity must return undefined so the pck promotion chain runs.
     const id = codexTurnIdentity({});
     assert.equal(id, undefined);
-    const body = { input: [{ type: "message", role: "user", content: "hi" }], prompt_cache_key: "omp-pck-1" };
-    const promoted = preferPromptCacheKeyIdentity(conversationIdentityResponses(body, undefined), body);
+    const body = { prompt_cache_key: "omp-pck-1" };
+    const promoted = preferPromptCacheKeyIdentity(fpIdentity("fp-omp"), body);
     assert.equal(promoted!.source, "prompt-cache-key");
     assert.equal(promoted!.value, "omp-pck-1");
 });

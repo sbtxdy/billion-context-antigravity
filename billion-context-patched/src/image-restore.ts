@@ -21,16 +21,10 @@ import { mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
-    anthropicToCore,
     googleToCore,
-    openaiToCore,
     parseDataUrl,
-    responsesToCore,
-    type AnthropicRequestBody,
     type BiliMessage,
     type GoogleRequestBody,
-    type OpenAIRequestBody,
-    type ResponsesRequestBody,
 } from "acp-kernel/wire";
 import type { CompressionState, CoreMessage } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
@@ -342,10 +336,8 @@ export function buildIncomingImageIndex(
     let result: unknown;
     try {
         switch (protocol) {
-            case "anthropic": result = anthropicToCore(parsed as AnthropicRequestBody); break;
-            case "openai": result = openaiToCore(parsed as OpenAIRequestBody); break;
             case "google": result = googleToCore(parsed as GoogleRequestBody); break;
-            case "responses": result = responsesToCore(parsed as ResponsesRequestBody); break;
+            default: return index;
         }
     } catch (e) {
         // Fail-open by design (an unparseable body must not kill the request),

@@ -397,7 +397,7 @@ export class UnifiedStore {
         return compactStorage(this.host, opts);
     }
 
-    async compactStorageAsync(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean } = {}): Promise<StorageCompactResult> {
+    async compactStorageAsync(opts: { batchSize?: number; vacuum?: "full" | "incremental" | "none"; shouldAbort?: () => boolean; canFullVacuum?: () => boolean } = {}): Promise<StorageCompactResult> {
         return compactStorageAsync(this.host, opts);
     }
 

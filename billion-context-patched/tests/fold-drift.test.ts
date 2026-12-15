@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { foldCoverage } from "../src/session.ts";
-import { responsesToCore } from "acp-kernel/wire";
+import { googleToCore } from "acp-kernel/wire";
 import { reconcileFoldCoverage, METADATA_DRIFT_ESCALATED, type FoldAnchor } from "../src/fold-reconcile.ts";
 
 test("projected short requests preserve real kernel folds until the main history returns", () => {
@@ -13,14 +13,14 @@ test("projected short requests preserve real kernel folds until the main history
     const opts = { mode: "repair" as const };
     reconcileFoldCoverage(session, stableResend, opts);
     const blockIds = session.state.blocks.map((b) => b.blockId);
-    const input = Array.from({ length: 6 }, (_, i) => ({
-        type: "message" as const, role: "user" as const,
-        content: Array.from({ length: 13 }, (_, j) => ({ type: "input_text" as const, text: `short utility ${i} part ${j}` })),
+    const contents = Array.from({ length: 6 }, (_, i) => ({
+        role: "user" as const,
+        parts: Array.from({ length: 13 }, (_, j) => ({ text: `short utility ${i} part ${j}` })),
     }));
-    const { msgs } = responsesToCore({ input });
+    const { msgs } = googleToCore({ contents });
     assert.ok(msgs.length >= 10);
     for (let i = 0; i < 4; i++) {
-        reconcileFoldCoverage(session, msgs, { ...opts, inboundMessageCount: input.length });
+        reconcileFoldCoverage(session, msgs, { ...opts, inboundMessageCount: contents.length });
         session.state = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 0 }).state;
         assert.deepEqual(session.state.blocks.map((b) => b.blockId), blockIds, "sync may deactivate but must retain every fold");
     }

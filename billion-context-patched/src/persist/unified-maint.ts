@@ -257,7 +257,7 @@ export function unifiedCompact(
  *  rotation (used by POST /__bili/storage/compact). */
 export async function unifiedCompactAsync(
     host: PersistHost,
-    opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {},
+    opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number; canFullVacuum?: () => boolean } = {},
 ): Promise<{
     ok: boolean;
     backupPath?: string;
@@ -320,6 +320,7 @@ export async function unifiedCompactAsync(
                 vacuum,
                 batchSize: opts.batchSize,
                 shouldAbort: () => host.compactAbortRequested,
+                canFullVacuum: opts.canFullVacuum,
             });
             if (!result) return { ok: false, backupPath: backup.path, backupBytes: backup.bytes, error: "unified store unavailable mid-call" };
             host.log(

@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { contextFromRegistry, peekRegistryContext, peekRegistryOutputLimit, providerFromHost, newerFallback, bundledSnapshotLookup, bundledRegistryForTestsOnly, _resetForTest, _setForTest } from "../src/registry.ts";
+
+const SNAPSHOT_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/registry-snapshot.json");
 
 test("providerFromHost maps minimax domains", () => {
     assert.equal(providerFromHost("api.minimax.chat"), "minimax");
@@ -112,9 +117,10 @@ test("known-provider host does not cross-provider scan on a miss", () => {
 });
 
 test("bundled snapshot resolves relay-style bare names via provider-prefixed keys", () => {
-    // The exact #282 scenario: freeinference.org serving "deepseek-v4-flash",
-    // which the registry stores only as "deepseek/deepseek-v4-flash" (1M).
-    assert.equal(bundledSnapshotLookup("deepseek-v4-flash", "freeinference.org"), 1_000_000);
+    // Unknown relay host resolves Google/Anthropic bare model names via
+    // provider-prefixed keys in the slimmed single-line snapshot.
+    assert.equal(bundledSnapshotLookup("gemini-4-neon-xhigh", "freeinference.org"), 512_000);
+    assert.equal(bundledSnapshotLookup("claude-opus-5-5-high", "freeinference.org"), 840_000);
 });
 
 test("contextFromRegistry resolves from the warm cache (same lookup, async)", async () => {
@@ -140,35 +146,39 @@ test("_resetForTest clears the warm cache", () => {
     assert.equal(peekRegistryContext("gpt-y"), undefined);
 });
 
-test("bundled snapshot ships real data and resolves known models", () => {
+test("bundled snapshot ships real Google/Anthropic data and resolves known models", () => {
     // The committed snapshot must not be empty — it is the offline floor.
-    const deepseek = bundledSnapshotLookup("deepseek-chat", "api.deepseek.com");
-    assert.ok(typeof deepseek === "number" && deepseek >= 128_000, `deepseek-chat expected >=128k, got ${deepseek}`);
-    const minimax = bundledSnapshotLookup("MiniMax-M2.1", "api.minimax.chat");
-    assert.ok(typeof minimax === "number" && minimax >= 200_000, `MiniMax-M2.1 expected >=200k, got ${minimax}`);
+    const gemini4 = bundledSnapshotLookup("gemini-4-neon-xhigh", "daily-cloudcode-pa.googleapis.com");
+    assert.equal(gemini4, 512_000, `gemini-4-neon-xhigh expected 512k, got ${gemini4}`);
+    const gemini25 = bundledSnapshotLookup("gemini-2.5-pro", "generativelanguage.googleapis.com");
+    assert.equal(gemini25, 1_048_576, `gemini-2.5-pro expected 1M, got ${gemini25}`);
+    const claudeOpus = bundledSnapshotLookup("claude-opus-5-5-high", "daily-cloudcode-pa.googleapis.com");
+    assert.equal(claudeOpus, 840_000, `claude-opus-5-5-high expected 840k, got ${claudeOpus}`);
+    const claudeSonnet = bundledSnapshotLookup("claude-sonnet-4-6", "aiplatform.googleapis.com");
+    assert.equal(claudeSonnet, 1_000_000, `claude-sonnet-4-6 expected 1M, got ${claudeSonnet}`);
     // Unknown model must miss (no bogus 200k-style guessing).
-    assert.equal(bundledSnapshotLookup("totally-custom-model-x", "api.deepseek.com"), undefined);
+    assert.equal(bundledSnapshotLookup("totally-custom-model-x", "generativelanguage.googleapis.com"), undefined);
 });
 
-test("bundled snapshot carries the FULL models.dev entry, not just context", () => {
-    // The snapshot is the entire registry: future features (pricing,
-    // modality checks, reasoning/tool_call flags) get the offline floor for
-    // free. Guard against accidentally slimming it back down to numbers.
-    const snap = (bundledRegistryForTestsOnly() ?? {}) as Record<string, { family?: unknown; reasoning?: unknown; tool_call?: unknown; limit?: { context?: unknown; output?: unknown } }>;
+test("bundled snapshot is slimmed to Google/Anthropic/Vertex limit entries and stays compact (< 64 KB)", () => {
+    const snap = (bundledRegistryForTestsOnly() ?? {}) as Record<string, { limit?: { context?: unknown; output?: unknown } }>;
     const keys = Object.keys(snap);
-    assert.ok(keys.length >= 350, `expected the full registry (>=350), got ${keys.length}`);
-    let withFamily = 0;
+    assert.ok(keys.length >= 80, `expected >= 80 Google/Anthropic models in slimmed snapshot, got ${keys.length}`);
+    let withContext = 0;
     let withOutput = 0;
-    let withBoolFlags = 0;
     for (const k of keys) {
+        assert.ok(
+            k.startsWith("google/") || k.startsWith("anthropic/"),
+            `unexpected non-Google/Anthropic provider key in slimmed snapshot: ${k}`,
+        );
         const e = snap[k];
-        if (typeof e.family === "string") withFamily++;
+        if (typeof e.limit?.context === "number") withContext++;
         if (typeof e.limit?.output === "number") withOutput++;
-        if (typeof e.reasoning === "boolean" && typeof e.tool_call === "boolean") withBoolFlags++;
     }
-    assert.ok(withFamily >= 300, `family field missing on most entries (${withFamily}/${keys.length}) — snapshot slimmed?`);
-    assert.ok(withOutput >= 300, `limit.output missing on most entries (${withOutput}/${keys.length}) — snapshot slimmed?`);
-    assert.ok(withBoolFlags >= 300, `reasoning/tool_call booleans missing on most entries (${withBoolFlags}/${keys.length}) — snapshot slimmed?`);
+    assert.ok(withContext >= 80, `limit.context missing on entries (${withContext}/${keys.length})`);
+    assert.ok(withOutput >= 80, `limit.output missing on entries (${withOutput}/${keys.length})`);
+    const sizeBytes = statSync(SNAPSHOT_PATH).size;
+    assert.ok(sizeBytes < 64 * 1024, `expected slimmed snapshot < 64 KB, got ${sizeBytes} bytes`);
 });
 
 test("newerFallback picks the newer source, tolerating missing sides", () => {
@@ -205,17 +215,19 @@ test("a genuinely listed prefixed id outranks the bare-basename fallback (#736)"
     assert.equal(peekRegistryContext("relay/gpt-x", "some-relay.example"), 999_999);
 });
 
-test("bundled snapshot resolves the #736 vLLM name offline", () => {
-    const ctx = bundledSnapshotLookup("qwen/qwen3.8-27b");
-    assert.ok(typeof ctx === "number" && ctx >= 200_000, `snapshot should resolve qwen/qwen3.8-27b via alibaba/qwen3.8-27b (got ${ctx})`);
+test("bundled snapshot resolves prefixed relay names offline via bare basename (#736)", () => {
+    const geminiCtx = bundledSnapshotLookup("vertex/gemini-2.5-pro");
+    assert.equal(geminiCtx, 1_048_576, `snapshot should resolve vertex/gemini-2.5-pro via google/gemini-2.5-pro (got ${geminiCtx})`);
+    const claudeCtx = bundledSnapshotLookup("vertex/claude-sonnet-4-6");
+    assert.equal(claudeCtx, 1_000_000, `snapshot should resolve vertex/claude-sonnet-4-6 via anthropic/claude-sonnet-4-6 (got ${claudeCtx})`);
 });
 
-test("dashscope/comfly hosts reach listed Qwen windows from the bundled snapshot (#1434)", () => {
-    // Before #1434 both hosts mapped to provider ids absent from the catalog
-    // ("dashscope", "comfly"): known-provider candidates missed and the relay
-    // scan was skipped, so alibaba/qwen3-coder-plus was unreachable for them.
-    assert.equal(bundledSnapshotLookup("qwen3-coder-plus", "coding.dashscope.aliyuncs.com"), 1_048_576);
-    assert.equal(bundledSnapshotLookup("qwen3-coder-plus", "ai.comfly.org"), 1_048_576);
+test("cloudcode and relay hosts reach listed Gemini/Claude windows from the bundled snapshot", () => {
+    assert.equal(providerFromHost("daily-cloudcode-pa.googleapis.com", "gemini-4-neon-xhigh"), "google");
+    assert.equal(providerFromHost("daily-cloudcode-pa.googleapis.com", "claude-opus-5-5-high"), "anthropic");
+    assert.equal(bundledSnapshotLookup("gemini-2.5-pro", "daily-cloudcode-pa.googleapis.com"), 1_048_576);
+    assert.equal(bundledSnapshotLookup("claude-sonnet-4-6", "daily-cloudcode-pa.googleapis.com"), 1_000_000);
+    assert.equal(bundledSnapshotLookup("claude-sonnet-4-6", "ai.comfly.org"), 1_000_000);
 });
 
 test("roster lookup is case-insensitive on exact keys and the relay scan (#2074)", () => {

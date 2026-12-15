@@ -846,7 +846,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
             if (vacuum === "full" && rejectFullVacuumIfInFlight(res)) return;
             await runWithStorageMaintLock(res, async () => {
-                const out = await store.unifiedCompactAsync({ vacuum, batchSize, keepBackups });
+                const out = await store.unifiedCompactAsync({ vacuum, batchSize, keepBackups, canFullVacuum: () => totalInFlight() === 0 });
                 invalidateStorageDiskSummaryCache();
                 if (!out.ok) {
                     const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
