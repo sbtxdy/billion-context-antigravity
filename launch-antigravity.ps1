@@ -22,8 +22,59 @@ function Show-GuiMessage {
     return $ws.Popup($Message, 0, $Title, $Buttons)
 }
 
+$script:LauncherMutex = $null
+$script:LauncherMutexAcquired = $false
+
+function Get-LauncherMutexName {
+    param([int]$TargetPort)
+    return "Local\BiliAntigravityLauncher_$TargetPort"
+}
+
+function Enter-LauncherMutex {
+    param(
+        [int]$TargetPort,
+        [int]$WaitMs = 0
+    )
+    $mutexName = Get-LauncherMutexName -TargetPort $TargetPort
+    try {
+        $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+    } catch {
+        return $true
+    }
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne($WaitMs)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    } catch {
+        try { $mutex.Dispose() } catch {}
+        return $true
+    }
+    if ($acquired) {
+        $script:LauncherMutex = $mutex
+        $script:LauncherMutexAcquired = $true
+        return $true
+    }
+    try { $mutex.Dispose() } catch {}
+    return $false
+}
+
+function Exit-LauncherMutex {
+    if ($null -ne $script:LauncherMutex) {
+        if ($script:LauncherMutexAcquired) {
+            try { $script:LauncherMutex.ReleaseMutex() } catch {}
+            $script:LauncherMutexAcquired = $false
+        }
+        try { $script:LauncherMutex.Dispose() } catch {}
+        $script:LauncherMutex = $null
+    }
+}
+
 function Fail-Exit {
     param([string]$Message)
+    if (Get-Command Exit-LauncherMutex -ErrorAction SilentlyContinue) {
+        Exit-LauncherMutex
+    }
     Write-Host "[ERROR] $Message" -ForegroundColor Red
     if ($Gui) {
         $null = Show-GuiMessage -Message $Message -Buttons 16
@@ -317,26 +368,145 @@ function Test-IsBiliNodeProcess {
     }
 }
 
-function Get-PortListenerNodeProcess {
-    foreach ($addr in @('127.0.0.1', '::1')) {
+function Test-IsMockedNetTcpCommand {
+    $fn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    return ($null -ne $fn -and [string]::IsNullOrEmpty($fn.ModuleName))
+}
+
+function Get-FastLoopbackListenAddresses {
+    param([int]$ListenPort)
+    $found = [System.Collections.Generic.List[string]]::new()
+    try {
+        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        $hasV4 = $false
+        $hasV6 = $false
+        foreach ($ep in $endpoints) {
+            if ($ep.Port -ne $ListenPort) { continue }
+            $ip = $ep.Address
+            if ($ip.Equals([System.Net.IPAddress]::Loopback)) {
+                $hasV4 = $true
+            } elseif ($ip.Equals([System.Net.IPAddress]::IPv6Loopback)) {
+                $hasV6 = $true
+            }
+        }
+        if ($hasV4) { $found.Add('127.0.0.1') }
+        if ($hasV6) { $found.Add('::1') }
+        return $found.ToArray()
+    } catch {
+        return @('127.0.0.1', '::1')
+    }
+}
+
+function Get-NetstatLoopbackListeners {
+    param([string[]]$Protocols = @('tcp', 'tcpv6'))
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $allOk = $true
+    foreach ($proto in @($Protocols)) {
         try {
-            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-            foreach ($conn in $listeners) {
-                $ownerPid = [int]$conn.OwningProcess
-                if ($ownerPid -le 0) { continue }
-                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-                if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
-                    # When CIM CommandLine is readable, reject unrelated node servers on this port.
-                    # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
-                    # still allow returning the listener process.
-                    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
-                        continue
+            $lines = @(& netstat.exe -ano -p $proto 2>$null)
+            if ($LASTEXITCODE -ne 0) {
+                $allOk = $false
+                continue
+            }
+            foreach ($line in $lines) {
+                if (-not $line) { continue }
+                if ($proto -eq 'tcp') {
+                    $m = [regex]::Match($line, '^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
+                    if ($m.Success) {
+                        $rows.Add([PSCustomObject]@{
+                            LocalAddress  = '127.0.0.1'
+                            LocalPort     = [int]$m.Groups[1].Value
+                            OwningProcess = [int]$m.Groups[2].Value
+                        })
                     }
-                    return $ownerProc
+                } else {
+                    $m = [regex]::Match($line, '^\s*TCP\s+\[::1\]:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
+                    if ($m.Success) {
+                        $rows.Add([PSCustomObject]@{
+                            LocalAddress  = '::1'
+                            LocalPort     = [int]$m.Groups[1].Value
+                            OwningProcess = [int]$m.Groups[2].Value
+                        })
+                    }
                 }
             }
+        } catch {
+            $allOk = $false
+        }
+    }
+    return [PSCustomObject]@{ Ok = $allOk; Rows = $rows.ToArray() }
+}
+
+function Get-LoopbackPortListeners {
+    param([int]$ListenPort)
+    $results = [System.Collections.Generic.List[object]]::new()
+    if (Test-IsMockedNetTcpCommand) {
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+                foreach ($c in $conns) {
+                    if ($null -ne $c) { $results.Add($c) }
+                }
+            } catch {}
+        }
+        return $results.ToArray()
+    }
+    $activeAddrs = @(Get-FastLoopbackListenAddresses -ListenPort $ListenPort)
+    if ($activeAddrs.Count -eq 0) {
+        return @()
+    }
+    $protos = [System.Collections.Generic.List[string]]::new()
+    if ($activeAddrs -contains '127.0.0.1') { $protos.Add('tcp') }
+    if ($activeAddrs -contains '::1') { $protos.Add('tcpv6') }
+    $snap = Get-NetstatLoopbackListeners -Protocols $protos.ToArray()
+    if ($snap.Ok) {
+        $matched = @($snap.Rows | Where-Object { $_.LocalPort -eq $ListenPort })
+        if ($matched.Count -gt 0) {
+            return $matched
+        }
+    }
+    foreach ($addr in $activeAddrs) {
+        try {
+            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+            foreach ($c in $conns) {
+                if ($null -ne $c) { $results.Add($c) }
+            }
         } catch {}
+    }
+    return $results.ToArray()
+}
+
+function Get-PortListenerNodeProcess {
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
+    $listeners = [System.Collections.Generic.List[object]]::new()
+    if ($useFastNet) {
+        foreach ($c in @(Get-LoopbackPortListeners -ListenPort $Port)) {
+            if ($null -ne $c) { $listeners.Add($c) }
+        }
+    } else {
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                foreach ($c in @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+                    if ($null -ne $c) { $listeners.Add($c) }
+                }
+            } catch {}
+        }
+    }
+    foreach ($conn in $listeners) {
+        $ownerPid = [int]$conn.OwningProcess
+        if ($ownerPid -le 0) { continue }
+        $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if ($ownerProc -and $ownerProc.ProcessName -eq 'node') {
+            # When CIM CommandLine is readable, reject unrelated node servers on this port.
+            # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
+            # still allow returning the listener process.
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
+                continue
+            }
+            return $ownerProc
+        }
     }
     return $null
 }
@@ -471,20 +641,31 @@ function Test-HasResidualProxy {
             return $true
         }
     } catch {}
-    foreach ($addr in @('127.0.0.1', '::1')) {
-        try {
-            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-            foreach ($conn in $listeners) {
-                $ownerPid = [int]$conn.OwningProcess
-                if ($ownerPid -le 0) { continue }
-                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-                if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
-                $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-                if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
-                    return $true
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
+    $listeners = [System.Collections.Generic.List[object]]::new()
+    if ($useFastNet) {
+        foreach ($c in @(Get-LoopbackPortListeners -ListenPort $Port)) {
+            if ($null -ne $c) { $listeners.Add($c) }
+        }
+    } else {
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                foreach ($c in @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+                    if ($null -ne $c) { $listeners.Add($c) }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+    }
+    foreach ($conn in $listeners) {
+        $ownerPid = [int]$conn.OwningProcess
+        if ($ownerPid -le 0) { continue }
+        $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+        $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+        if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
+            return $true
+        }
     }
     return $false
 }
@@ -899,6 +1080,17 @@ function Start-BiliProxy {
     Write-Host "[OK] 代理已就绪 (PID=$($proc.Id))，控制台: $DashboardUrl" -ForegroundColor Green
 }
 
+if (-not (Enter-LauncherMutex -TargetPort $Port)) {
+    $busyMsg = "检测到另一个 Antigravity 压缩代理启动器正在运行 (端口 $Port)，请稍候或先处理已有提示窗口，无需重复启动。"
+    Write-Host "[WARN] $busyMsg" -ForegroundColor Yellow
+    if ($Gui) {
+        $null = Show-GuiMessage -Message $busyMsg -Buttons 0
+        exit 0
+    }
+    exit 2
+}
+
+try {
 if (-not (Test-Path $EntryJs)) {
     Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build。"
 }
@@ -1078,3 +1270,6 @@ Write-Host "[OK] Antigravity 已通过 billion-context 压缩代理启动！" -F
 Write-Host "     实时监控面板 : $DashboardUrl" -ForegroundColor White
 Write-Host "     代理日志文件 : $LauncherDir\bili.log" -ForegroundColor White
 Write-Host "     切回官方直连 : 退出 Antigravity 后直接点原来的图标打开即可。" -ForegroundColor DarkGray
+} finally {
+    Exit-LauncherMutex
+}

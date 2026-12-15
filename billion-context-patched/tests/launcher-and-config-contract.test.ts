@@ -139,7 +139,12 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
     assert.match(launchPs1, /\$env:ACP_AUTO_UPDATE\s*=\s*'0'/);
     assert.match(launchPs1, /\$env:BILI_AUTO_UPDATE\s*=\s*'0'/);
     assert.match(launchPs1, /-RedirectStandardError\s+\$startupErrFile/);
+    assert.match(launchPs1, /GetActiveTcpListeners\(\)/);
+    assert.match(launchPs1, /Enter-LauncherMutex/);
+    assert.match(launchPs1, /Exit-LauncherMutex/);
+    assert.match(launchPs1, /AbandonedMutexException/);
     assert.match(stopPs1, /\/__bili\/shutdown/);
+    assert.match(stopPs1, /GetActiveTcpListeners\(\)/);
 });
 
 test("bili-antigravity.json enforces loopback, redaction, error exemption, safe snip watermarks, and parses via runtime loader", () => {

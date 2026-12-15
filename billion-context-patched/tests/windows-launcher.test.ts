@@ -2469,3 +2469,213 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
         await srv.close();
     }
 });
+
+test("fast loopback listener helpers discover real listeners and skip slow WMI on closed ports", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const liveSrv = await startMockLoopbackServer((_req, res) => {
+        res.writeHead(200);
+        res.end("ok");
+    });
+    const closedSrv = await startMockLoopbackServer((_req, res) => {
+        res.writeHead(200);
+        res.end("ok");
+    });
+    const closedPort = closedSrv.port;
+    await closedSrv.close();
+
+    try {
+        for (const exe of shells) {
+            await t.test(exe, async () => {
+                const psCode = `
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$stopAst = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(STOP_PS1)}, [ref]$tokens, [ref]$errs)
+foreach ($fn in $stopAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in @('Test-IsMockedNetTcpCommand','Get-FastLoopbackListenAddresses','Get-NetstatLoopbackListeners','Get-LoopbackPortListeners','Test-PortListening')
+}, $true)) { Invoke-Expression $fn.Extent.Text }
+
+$isMock = Test-IsMockedNetTcpCommand
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$closedListen = Test-PortListening -ListenPort ${closedPort}
+$closedConns = @(Get-LoopbackPortListeners -ListenPort ${closedPort})
+$closedMs = $sw.ElapsedMilliseconds
+
+$sw.Restart()
+$liveListen = Test-PortListening -ListenPort ${liveSrv.port}
+$liveConns = @(Get-LoopbackPortListeners -ListenPort ${liveSrv.port})
+$liveMs = $sw.ElapsedMilliseconds
+
+$livePids = @($liveConns | ForEach-Object { [int]$_.OwningProcess })
+[PSCustomObject]@{
+    isMock       = [bool]$isMock
+    closedListen = [bool]$closedListen
+    closedCount  = $closedConns.Count
+    closedMs     = $closedMs
+    liveListen   = [bool]$liveListen
+    livePids     = $livePids
+    liveMs       = $liveMs
+} | ConvertTo-Json -Compress
+`;
+                const res = await runPsInlineAsync(exe, psCode);
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+                const parsed = JSON.parse(res.stdout.trim()) as {
+                    isMock: boolean;
+                    closedListen: boolean;
+                    closedCount: number;
+                    closedMs: number;
+                    liveListen: boolean;
+                    livePids: number[];
+                    liveMs: number;
+                };
+                assert.equal(parsed.isMock, false, "unmocked environment must use fast loopback listener path");
+                assert.equal(parsed.closedListen, false, "closed port must not report as listening");
+                assert.equal(parsed.closedCount, 0, "closed port must return zero listener records");
+                assert.ok(parsed.closedMs < 2000, `closed port fast check should stay well below WMI latency (got ${parsed.closedMs}ms)`);
+                assert.equal(parsed.liveListen, true, "live loopback server must be detected as listening");
+                assert.ok(
+                    parsed.livePids.includes(process.pid),
+                    `fast listener lookup must resolve owning PID ${process.pid} (got ${JSON.stringify(parsed.livePids)})`,
+                );
+                assert.ok(parsed.liveMs < 4000, `live port fast check should stay well below WMI latency (got ${parsed.liveMs}ms)`);
+            });
+        }
+    } finally {
+        await liveSrv.close();
+    }
+});
+
+test("launch-antigravity.ps1 single-instance Named Mutex blocks overlapping launches and recovers after crash", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    const srv = await startMockLoopbackServer((req, res) => {
+        if (req.url === "/__bili/health") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    try {
+        for (const exe of shells) {
+            await t.test(exe, async () => {
+                const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bili-launch-mutex-"));
+                const fakeEntryJs = path.join(tmpDir, "billion-context-patched", "dist", "index.js");
+                const fakeConfig = path.join(tmpDir, "bili-antigravity.json");
+                const sandboxLaunch = path.join(tmpDir, "launch-antigravity.ps1");
+                const sandboxStop = path.join(tmpDir, "stop-bili-proxy.ps1");
+                const tripwireFile = path.join(tmpDir, "stop-tripwire.txt");
+                const readyFile = path.join(tmpDir, "holder-ready.txt");
+                const releaseFile = path.join(tmpDir, "holder-release.txt");
+                const holderScriptPath = path.join(tmpDir, "hold-mutex.ps1");
+                const mutexName = `Local\\BiliAntigravityLauncher_${srv.port}`;
+
+                const waitForFile = async (filePath: string, timeoutMs = 10_000): Promise<void> => {
+                    const deadline = Date.now() + timeoutMs;
+                    while (Date.now() < deadline) {
+                        if (existsSync(filePath)) return;
+                        await new Promise((r) => setTimeout(r, 30));
+                    }
+                    throw new Error(`Timed out waiting for ${filePath}`);
+                };
+
+                let holder: ReturnType<typeof spawn> | null = null;
+                try {
+                    mkdirSync(path.dirname(fakeEntryJs), { recursive: true });
+                    writeFileSync(fakeEntryJs, "// stub\n", "utf8");
+                    const tOld = new Date(Date.now() - 120_000);
+                    utimesSync(fakeEntryJs, tOld, tOld);
+                    writeFileSync(fakeConfig, JSON.stringify({ host: "127.0.0.1", port: srv.port }) + "\n", "utf8");
+                    utimesSync(fakeConfig, tOld, tOld);
+                    copyFileSync(LAUNCH_PS1, sandboxLaunch);
+                    writeFileSync(
+                        sandboxStop,
+                        `[System.IO.File]::WriteAllText(${psQuote(tripwireFile)}, 'STOP_CALLED', [System.Text.UTF8Encoding]::new($false))\nexit 99\n`,
+                        "utf8",
+                    );
+
+                    const spawnHolder = (mode: "graceful" | "abandon"): ReturnType<typeof spawn> => {
+                        rmSync(readyFile, { force: true });
+                        rmSync(releaseFile, { force: true });
+                        writeFileSync(
+                            holderScriptPath,
+                            `\uFEFF$m = [System.Threading.Mutex]::new($false, ${psQuote(mutexName)})
+$acq = $false
+try {
+    $acq = $m.WaitOne(5000)
+} catch [System.Threading.AbandonedMutexException] {
+    $acq = $true
+}
+if (-not $acq) { exit 11 }
+[System.IO.File]::WriteAllText(${psQuote(readyFile)}, [string]$PID, [System.Text.UTF8Encoding]::new($false))
+while (-not (Test-Path ${psQuote(releaseFile)})) { Start-Sleep -Milliseconds 30 }
+if (${psQuote(mode)} -eq 'graceful') {
+    $m.ReleaseMutex()
+    $m.Dispose()
+}
+`,
+                            "utf8",
+                        );
+                        return spawn(
+                            exe,
+                            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", holderScriptPath],
+                            { cwd: tmpDir, stdio: "ignore" },
+                        );
+                    };
+
+                    // 1. Overlapping launch while mutex is held must exit with code 2 and never call stop-bili-proxy.ps1
+                    holder = spawnHolder("graceful");
+                    await waitForFile(readyFile);
+                    const blocked = await runPsFileAsync(
+                        exe,
+                        sandboxLaunch,
+                        ["-ProxyOnly", "-RestartProxy", "-ForceRestart", "-Port", String(srv.port)],
+                        { cwd: tmpDir },
+                    );
+                    assert.equal(blocked.status, 2, `contended CLI launch must exit 2 (stdout=${blocked.stdout} stderr=${blocked.stderr})`);
+                    assert.match(blocked.stdout, /另一个 Antigravity 压缩代理启动器正在运行/);
+                    assert.equal(existsSync(tripwireFile), false, "contended launcher must NOT invoke stop-bili-proxy.ps1");
+
+                    // 2. After holder releases cleanly, launcher proceeds normally
+                    const holderClosed = new Promise<void>((resolve) => holder!.once("close", () => resolve()));
+                    writeFileSync(releaseFile, "go", "utf8");
+                    await holderClosed;
+                    holder = null;
+
+                    const normal = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.equal(normal.status, 0, normal.stderr || normal.stdout);
+
+                    // 3. After a crashed holder abandons the mutex (SIGKILL), next launcher recovers cleanly
+                    holder = spawnHolder("abandon");
+                    await waitForFile(readyFile);
+                    const crashedClosed = new Promise<void>((resolve) => holder!.once("close", () => resolve()));
+                    holder.kill("SIGKILL");
+                    await crashedClosed;
+                    holder = null;
+
+                    const recovered = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.equal(recovered.status, 0, `launcher must recover abandoned mutex (stdout=${recovered.stdout} stderr=${recovered.stderr})`);
+                } finally {
+                    if (holder && holder.exitCode === null) {
+                        try { holder.kill("SIGKILL"); } catch { /* best-effort */ }
+                    }
+                    rmSync(tmpDir, { recursive: true, force: true });
+                }
+            });
+        }
+    } finally {
+        await srv.close();
+    }
+});

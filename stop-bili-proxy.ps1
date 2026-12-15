@@ -101,6 +101,114 @@ function Test-IsBiliCommandLine {
     return ($CommandLine -and ($CommandLine -like '*billion-context*' -or $CommandLine -like '*bili*'))
 }
 
+function Test-IsMockedNetTcpCommand {
+    $fn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    return ($null -ne $fn -and [string]::IsNullOrEmpty($fn.ModuleName))
+}
+
+function Get-FastLoopbackListenAddresses {
+    param([int]$ListenPort)
+    $found = [System.Collections.Generic.List[string]]::new()
+    try {
+        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        $hasV4 = $false
+        $hasV6 = $false
+        foreach ($ep in $endpoints) {
+            if ($ep.Port -ne $ListenPort) { continue }
+            $ip = $ep.Address
+            if ($ip.Equals([System.Net.IPAddress]::Loopback)) {
+                $hasV4 = $true
+            } elseif ($ip.Equals([System.Net.IPAddress]::IPv6Loopback)) {
+                $hasV6 = $true
+            }
+        }
+        if ($hasV4) { $found.Add('127.0.0.1') }
+        if ($hasV6) { $found.Add('::1') }
+        return $found.ToArray()
+    } catch {
+        return @('127.0.0.1', '::1')
+    }
+}
+
+function Get-NetstatLoopbackListeners {
+    param([string[]]$Protocols = @('tcp', 'tcpv6'))
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $allOk = $true
+    foreach ($proto in @($Protocols)) {
+        try {
+            $lines = @(& netstat.exe -ano -p $proto 2>$null)
+            if ($LASTEXITCODE -ne 0) {
+                $allOk = $false
+                continue
+            }
+            foreach ($line in $lines) {
+                if (-not $line) { continue }
+                if ($proto -eq 'tcp') {
+                    $m = [regex]::Match($line, '^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
+                    if ($m.Success) {
+                        $rows.Add([PSCustomObject]@{
+                            LocalAddress  = '127.0.0.1'
+                            LocalPort     = [int]$m.Groups[1].Value
+                            OwningProcess = [int]$m.Groups[2].Value
+                        })
+                    }
+                } else {
+                    $m = [regex]::Match($line, '^\s*TCP\s+\[::1\]:(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$')
+                    if ($m.Success) {
+                        $rows.Add([PSCustomObject]@{
+                            LocalAddress  = '::1'
+                            LocalPort     = [int]$m.Groups[1].Value
+                            OwningProcess = [int]$m.Groups[2].Value
+                        })
+                    }
+                }
+            }
+        } catch {
+            $allOk = $false
+        }
+    }
+    return [PSCustomObject]@{ Ok = $allOk; Rows = $rows.ToArray() }
+}
+
+function Get-LoopbackPortListeners {
+    param([int]$ListenPort)
+    $results = [System.Collections.Generic.List[object]]::new()
+    if (Test-IsMockedNetTcpCommand) {
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+                foreach ($c in $conns) {
+                    if ($null -ne $c) { $results.Add($c) }
+                }
+            } catch {}
+        }
+        return $results.ToArray()
+    }
+    $activeAddrs = @(Get-FastLoopbackListenAddresses -ListenPort $ListenPort)
+    if ($activeAddrs.Count -eq 0) {
+        return @()
+    }
+    $protos = [System.Collections.Generic.List[string]]::new()
+    if ($activeAddrs -contains '127.0.0.1') { $protos.Add('tcp') }
+    if ($activeAddrs -contains '::1') { $protos.Add('tcpv6') }
+    $snap = Get-NetstatLoopbackListeners -Protocols $protos.ToArray()
+    if ($snap.Ok) {
+        $matched = @($snap.Rows | Where-Object { $_.LocalPort -eq $ListenPort })
+        if ($matched.Count -gt 0) {
+            return $matched
+        }
+    }
+    foreach ($addr in $activeAddrs) {
+        try {
+            $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
+            foreach ($c in $conns) {
+                if ($null -ne $c) { $results.Add($c) }
+            }
+        } catch {}
+    }
+    return $results.ToArray()
+}
+
 function Get-BiliProxyPids {
     $pidSet = [System.Collections.Generic.HashSet[int]]::new()
 
@@ -148,28 +256,39 @@ function Get-BiliProxyPids {
     }
 
     # 3. Processes listening on loopback:$Port (node only, command line must contain billion-context or bili)
-    foreach ($addr in @('127.0.0.1', '::1')) {
-        try {
-            $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-            foreach ($conn in $listeners) {
-                $ownerPid = [int]$conn.OwningProcess
-                if ($ownerPid -le 0) { continue }
-                $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-                if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
-
-                $cmdLine = $null
-                if ($nodeCimByPid.ContainsKey($ownerPid)) {
-                    $cmdLine = $nodeCimByPid[$ownerPid].CommandLine
-                } else {
-                    $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-                    if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
+    $portListeners = [System.Collections.Generic.List[object]]::new()
+    if ($useFastNet) {
+        foreach ($c in @(Get-LoopbackPortListeners -ListenPort $Port)) {
+            if ($null -ne $c) { $portListeners.Add($c) }
+        }
+    } else {
+        foreach ($addr in @('127.0.0.1', '::1')) {
+            try {
+                foreach ($c in @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+                    if ($null -ne $c) { $portListeners.Add($c) }
                 }
+            } catch {}
+        }
+    }
+    foreach ($conn in $portListeners) {
+        $ownerPid = [int]$conn.OwningProcess
+        if ($ownerPid -le 0) { continue }
+        $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
 
-                if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
-                    $null = $pidSet.Add($ownerPid)
-                }
-            }
-        } catch {}
+        $cmdLine = $null
+        if ($nodeCimByPid.ContainsKey($ownerPid)) {
+            $cmdLine = $nodeCimByPid[$ownerPid].CommandLine
+        } else {
+            $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+            if ($cimOne) { $cmdLine = $cimOne.CommandLine }
+        }
+
+        if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
+            $null = $pidSet.Add($ownerPid)
+        }
     }
 
     $result = [System.Collections.Generic.List[int]]::new()
@@ -181,6 +300,11 @@ function Get-BiliProxyPids {
 
 function Test-PortListening {
     param([int]$ListenPort)
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-FastLoopbackListenAddresses -ErrorAction SilentlyContinue))
+    if ($useFastNet) {
+        return (@(Get-FastLoopbackListenAddresses -ListenPort $ListenPort).Count -gt 0)
+    }
     foreach ($addr in @('127.0.0.1', '::1')) {
         try {
             $conns = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue)
@@ -195,26 +319,37 @@ function Test-PortListening {
 function Get-UnverifiedListenerNodePids {
     param([int[]]$Ports)
     $unverified = [System.Collections.Generic.HashSet[int]]::new()
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
     foreach ($p in @($Ports)) {
         if ($p -lt 1 -or $p -gt 65535) { continue }
-        foreach ($addr in @('127.0.0.1', '::1')) {
-            try {
-                $listeners = @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $p -State Listen -ErrorAction SilentlyContinue)
-                foreach ($conn in $listeners) {
-                    $ownerPid = [int]$conn.OwningProcess
-                    if ($ownerPid -le 0) { continue }
-                    $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-                    if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
-                    $cmdLine = $null
-                    try {
-                        $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-                        if ($cimOne) { $cmdLine = $cimOne.CommandLine }
-                    } catch {}
-                    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
-                        $null = $unverified.Add($ownerPid)
+        $portListeners = [System.Collections.Generic.List[object]]::new()
+        if ($useFastNet) {
+            foreach ($c in @(Get-LoopbackPortListeners -ListenPort $p)) {
+                if ($null -ne $c) { $portListeners.Add($c) }
+            }
+        } else {
+            foreach ($addr in @('127.0.0.1', '::1')) {
+                try {
+                    foreach ($c in @(Get-NetTCPConnection -LocalAddress $addr -LocalPort $p -State Listen -ErrorAction SilentlyContinue)) {
+                        if ($null -ne $c) { $portListeners.Add($c) }
                     }
-                }
+                } catch {}
+            }
+        }
+        foreach ($conn in $portListeners) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 0) { continue }
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
+            $cmdLine = $null
+            try {
+                $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+                if ($cimOne) { $cmdLine = $cimOne.CommandLine }
             } catch {}
+            if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+                $null = $unverified.Add($ownerPid)
+            }
         }
     }
     if ($unverified.Count -eq 0 -and (Test-Path $PidFile) -and (Test-AnyPortListening -Ports $Ports)) {
@@ -269,7 +404,18 @@ function Get-BiliShutdownCandidates {
     )
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $liveList = [System.Collections.Generic.List[object]]::new()
-    $netTcpAvailable = ($null -ne (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue))
+    $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
+    $netTcpMocked = ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))
+    $useFastSnap = $false
+    $fastRows = @()
+    if ((-not $netTcpMocked) -and @($ProxyPids).Count -gt 0 -and ($null -ne (Get-Command Get-NetstatLoopbackListeners -ErrorAction SilentlyContinue))) {
+        $snap = Get-NetstatLoopbackListeners
+        if ($snap.Ok) {
+            $useFastSnap = $true
+            $fastRows = @($snap.Rows)
+        }
+    }
+    $netTcpAvailable = if ($useFastSnap) { $false } else { ($null -ne (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) }
 
     $cimByPid = @{}
     if (@($ProxyPids).Count -gt 0) {
@@ -285,7 +431,20 @@ function Get-BiliShutdownCandidates {
     foreach ($procId in @($ProxyPids)) {
         if ($procId -le 0) { continue }
         $pidHasSocketEntry = $false
-        if ($netTcpAvailable) {
+        if ($useFastSnap) {
+            foreach ($conn in @($fastRows | Where-Object { $_.OwningProcess -eq $procId })) {
+                $lp = [int]$conn.LocalPort
+                if ($lp -lt 1 -or $lp -gt 65535) { continue }
+                $epHost = ConvertTo-LoopbackUrlHost -Address ([string]$conn.LocalAddress)
+                if ($epHost) {
+                    $pidHasSocketEntry = $true
+                    $key = "${epHost}:$lp"
+                    if ($seen.Add($key)) {
+                        $liveList.Add([PSCustomObject]@{ UrlHost = $epHost; Port = $lp; Source = 'live' })
+                    }
+                }
+            }
+        } elseif ($netTcpAvailable) {
             try {
                 $ownedConns = @(Get-NetTCPConnection -State Listen -OwningProcess $procId -ErrorAction Stop)
                 foreach ($conn in $ownedConns) {
@@ -328,8 +487,16 @@ function Get-BiliShutdownCandidates {
                         }
                         # Verify ownership via socket table when available so a stale/mock CLI port
                         # never sends shutdown to an unrelated live proxy on another port.
-                        $allowCmdEndpoint = (-not $netTcpAvailable)
-                        if ($netTcpAvailable) {
+                        $allowCmdEndpoint = ((-not $useFastSnap) -and (-not $netTcpAvailable))
+                        if ($useFastSnap) {
+                            $probeAddrs = if ($cmdUrlHost -eq '[::1]') { @('::1') } else { @('127.0.0.1', '::1') }
+                            foreach ($c in @($fastRows | Where-Object { $_.LocalPort -eq $cmdPort -and ($probeAddrs -contains $_.LocalAddress) })) {
+                                if ([int]$c.OwningProcess -eq $procId) {
+                                    $allowCmdEndpoint = $true
+                                    if ($c.LocalAddress -eq '::1') { $cmdUrlHost = '[::1]' }
+                                }
+                            }
+                        } elseif ($netTcpAvailable) {
                             $probeAddrs = if ($cmdUrlHost -eq '[::1]') { @('::1') } else { @('127.0.0.1', '::1') }
                             $probeError = $false
                             $ownedByOther = $false
