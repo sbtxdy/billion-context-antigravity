@@ -189,11 +189,14 @@ export class LegacyViewBuilder {
      *  (#7574 rollback). */
     private columnKstate: Record<string, unknown> = {};
 
+    private readonly session: LegacyViewRows["session"];
+
     constructor(
-        private readonly session: LegacyViewRows["session"],
+        session: LegacyViewRows["session"],
         refs: LegacyViewRows["refs"],
         deadRefs: LegacyViewRows["deadRefs"],
     ) {
+        this.session = session;
         const kstate = JSON.parse(session.kstateJson) as Record<string, unknown>;
         this.columnKstate = kstate;
         this.tail = JSON.parse(session.tailJson);

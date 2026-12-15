@@ -32,8 +32,12 @@ export function sha256Hex(bytes: string | Buffer): string {
  * index.db{-wal,-shm} aside by hand, start again) is named in the alarm.
  */
 export class StorageIntegrityError extends Error {
-    constructor(public readonly dbPath: string, public readonly detail: string) {
+    readonly dbPath: string;
+    readonly detail: string;
+    constructor(dbPath: string, detail: string) {
         super(`[storage] integrity quick_check failed for ${dbPath}: ${detail}`);
+        this.dbPath = dbPath;
+        this.detail = detail;
         this.name = "StorageIntegrityError";
     }
 }

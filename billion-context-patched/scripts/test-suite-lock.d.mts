@@ -26,7 +26,10 @@ export function releaseLockSync(lockPath: string, myPid: number): void;
 export function listTestFiles(root?: string): string[];
 export function resolveTestConcurrency(env?: NodeJS.ProcessEnv): number;
 export function realSuiteArgs(env?: NodeJS.ProcessEnv): string[];
-export function resolveProductionSessionsDir(env?: NodeJS.ProcessEnv): string;
+export function resolveProductionSessionsDir(
+    env?: NodeJS.ProcessEnv,
+    opts?: { repoConfigPath?: string | null },
+): string;
 export function leakGuardEnabled(env?: NodeJS.ProcessEnv): boolean;
 export function snapshotSessionsTree(dir: string): Map<string, [number, number]> | null;
 export function diffSnapshots(

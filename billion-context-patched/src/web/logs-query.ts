@@ -74,7 +74,9 @@ class Tail {
     private readonly lines: string[];
     private readonly flags: boolean[];
     private seen = 0;
-    constructor(readonly cap: number) {
+    readonly cap: number;
+    constructor(cap: number) {
+        this.cap = cap;
         this.lines = new Array<string>(cap);
         this.flags = new Array<boolean>(cap);
     }
@@ -119,7 +121,9 @@ class ContextSelector {
     private beforeSeen = 0;
     private after = 0;
 
-    constructor(private readonly ctx: number) {
+    private readonly ctx: number;
+    constructor(ctx: number) {
+        this.ctx = ctx;
         this.before = new Array<string>(ctx);
     }
 

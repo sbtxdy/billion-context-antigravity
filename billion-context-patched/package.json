@@ -27,6 +27,7 @@
     "verify:e2e": "node scripts/verify-e2e.mjs",
     "pretest": "node scripts/test-suite-lock.mjs gate && node scripts/ci-pretest-cache.mjs",
     "test": "node scripts/test-suite-lock.mjs run",
+    "test:antigravity": "node scripts/ci-pretest-cache.mjs && node scripts/test-antigravity.mjs",
     "start": "node dist/index.js",
     "bench": "node --import tsx benchmarks/run.ts"
   },

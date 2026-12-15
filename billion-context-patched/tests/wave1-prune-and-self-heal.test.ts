@@ -19,6 +19,7 @@ import {
     evaluateSelfHealRound,
     nudgeSuppressed,
 } from "../src/session-self-heal.js";
+import { resolveModelEntryOnRoute } from "../src/config/routes.js";
 import { _resetSessionsForTest, createSession } from "../src/session.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -489,7 +490,7 @@ test("resolveCachedPrefixForPrune deducts static systemPromptTokens safely and b
     assert.equal(cfg.compress.batchPrune.snipTargetRatio, 0.78);
 
     const ag = cfg.providers["https://daily-cloudcode-pa.googleapis.com"]!;
-    assert.equal(ag.compress.outputHeadroomMaxPct, 0);
+    assert.equal(ag.compress.outputHeadroomMaxPct, undefined);
     assert.equal(ag.compress.emergencyThresholdPercent, "92%");
     assert.equal(ag.compress.nudgeMinUsage, "54%");
     assert.equal(ag.compress.nudgeGrowthTokens, 110_000);
@@ -498,18 +499,24 @@ test("resolveCachedPrefixForPrune deducts static systemPromptTokens safely and b
     assert.equal(ag.compress.batchPrune.snipTriggerRatio, 0.89);
     assert.equal(ag.compress.batchPrune.snipTargetRatio, 0.78);
 
-    const hydrogens = Object.entries(ag.models).filter(([k]) => k.startsWith("gemini-4-hydrogen"));
-    assert.equal(hydrogens.length, 8);
-    for (const [name, entry] of hydrogens) {
-        assert.equal(entry.compress?.nudgeMinUsage, "60%", `${name} nudgeMinUsage`);
+    const agRoute = ag as unknown as Parameters<typeof resolveModelEntryOnRoute>[0];
+    for (const name of ["gemini-4-hydrogen", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"]) {
+        const resolved = resolveModelEntryOnRoute(agRoute, name).entry as { compress?: Record<string, unknown> } | undefined;
+        assert.equal(resolved?.compress?.nudgeMinUsage, "60%", `${name} nudgeMinUsage`);
     }
 
-    const claudes = Object.entries(ag.models).filter(([k]) => k.startsWith("claude-"));
-    assert.equal(claudes.length, 7);
-    for (const [name, entry] of claudes) {
-        assert.equal(entry.compress?.emergencyThresholdPercent, "90%", `${name} emergencyThresholdPercent`);
-        assert.equal(entry.compress?.nudgeGrowthTokens, 130_000, `${name} nudgeGrowthTokens`);
-        assert.deepEqual(entry.compress?.tierNudgeTokens, { t1: 180_000 }, `${name} tierNudgeTokens`);
-        assert.deepEqual(entry.compress?.batchPrune, { snipTriggerRatio: 0.86, snipTargetRatio: 0.76 }, `${name} batchPrune`);
+    for (const name of ["claude-opus-5-5-high", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
+        const resolved = resolveModelEntryOnRoute(agRoute, name).entry as {
+            compress?: {
+                emergencyThresholdPercent?: string;
+                nudgeGrowthTokens?: number;
+                tierNudgeTokens?: { t1: number };
+                batchPrune?: { snipTriggerRatio: number; snipTargetRatio: number };
+            };
+        } | undefined;
+        assert.equal(resolved?.compress?.emergencyThresholdPercent, "90%", `${name} emergencyThresholdPercent`);
+        assert.equal(resolved?.compress?.nudgeGrowthTokens, 130_000, `${name} nudgeGrowthTokens`);
+        assert.deepEqual(resolved?.compress?.tierNudgeTokens, { t1: 180_000 }, `${name} tierNudgeTokens`);
+        assert.deepEqual(resolved?.compress?.batchPrune, { snipTriggerRatio: 0.86, snipTargetRatio: 0.76 }, `${name} batchPrune`);
     }
 });

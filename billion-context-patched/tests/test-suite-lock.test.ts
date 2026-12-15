@@ -330,19 +330,56 @@ test("CLI run: holds the lock while the suite runs, second run fails fast <2s, r
 
 // ---- #5107: production-sessions leak guard + hermetic preload wiring ----
 
-test("resolveProductionSessionsDir mirrors paths.ts sessionsDir() (explicit > XDG > ~/.local/share)", () => {
+test("resolveProductionSessionsDir mirrors paths.ts sessionsDir() (explicit > config sessions.dir > XDG > ~/.local/share)", () => {
     const explicit = join(tmpdir(), "x", "sessions-explicit");
     assert.equal(
         lck.resolveProductionSessionsDir({ BILI_SESSIONS_DIR: explicit } as NodeJS.ProcessEnv),
         resolve(explicit),
     );
+    const dir = mkdtempSync(join(tmpdir(), "bili-lock-cfg-"));
+    try {
+        const cfgFile = join(dir, "bili-antigravity.json");
+        writeFileSync(
+            cfgFile,
+            `{\n  // JSONC comment with URL https://daily-cloudcode-pa.googleapis.com\n  "sessions": {\n    "dir": "./custom-sessions",\n  },\n}\n`,
+            "utf8",
+        );
+        // BILI_CONFIG_FILE sessions.dir resolves relative to config file directory
+        assert.equal(
+            lck.resolveProductionSessionsDir({ BILI_CONFIG_FILE: cfgFile } as NodeJS.ProcessEnv),
+            resolve(dir, "custom-sessions"),
+        );
+        // Repo bili-antigravity.json fallback when BILI_CONFIG_FILE is unset
+        assert.equal(
+            lck.resolveProductionSessionsDir(
+                { XDG_CONFIG_HOME: join(dir, "empty-xdg-cfg") } as NodeJS.ProcessEnv,
+                { repoConfigPath: cfgFile },
+            ),
+            resolve(dir, "custom-sessions"),
+        );
+        // Explicit BILI_SESSIONS_DIR still outranks config sessions.dir
+        assert.equal(
+            lck.resolveProductionSessionsDir(
+                { BILI_SESSIONS_DIR: explicit, BILI_CONFIG_FILE: cfgFile } as NodeJS.ProcessEnv,
+            ),
+            resolve(explicit),
+        );
+    } finally {
+        rmrf(dir);
+    }
     const xdg = join(tmpdir(), "x", "data-home");
     assert.equal(
-        lck.resolveProductionSessionsDir({ BILI_SESSIONS_DIR: "", XDG_DATA_HOME: xdg } as NodeJS.ProcessEnv),
+        lck.resolveProductionSessionsDir(
+            { BILI_SESSIONS_DIR: "", XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: join(tmpdir(), "bili-nonexistent-cfg") } as NodeJS.ProcessEnv,
+            { repoConfigPath: null },
+        ),
         join(resolve(xdg), "billion-context", "sessions"),
     );
     assert.ok(
-        lck.resolveProductionSessionsDir({} as NodeJS.ProcessEnv).startsWith(join(homedir(), ".local", "share")),
+        lck.resolveProductionSessionsDir(
+            { XDG_CONFIG_HOME: join(tmpdir(), "bili-nonexistent-cfg") } as NodeJS.ProcessEnv,
+            { repoConfigPath: null },
+        ).startsWith(join(homedir(), ".local", "share")),
     );
 });
 

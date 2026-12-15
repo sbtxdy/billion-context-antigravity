@@ -12,7 +12,7 @@ import {
     type CcrConfig,
     type CoreMessage,
 } from "acp-kernel";
-import { coreToGoogle, type BiliMessage } from "acp-kernel/wire";
+import { coreToGoogle, googleToCore, type BiliMessage } from "acp-kernel/wire";
 import {
     applyBatchPrunePass,
     createBatchPruneLedger,
@@ -1099,6 +1099,325 @@ function runAntigravityHotpaths(): ScenarioResult {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Scenario 7: Antigravity Windows ZH E2E (Windows Paths + agyrs + Gemini 4 thoughtSignature)
+// ---------------------------------------------------------------------------
+function runAntigravityWindowsZhE2e(): ScenarioResult {
+    const t0 = performance.now();
+    const failures: string[] = [];
+
+    const winPathUpper = "D:\\billion-context\\billion-context-patched\\src\\server\\prepare-google.ts";
+    const winPathLowerSlash = "d:/billion-context/billion-context-patched/src/server/prepare-google.ts";
+    const srcContent = [
+        "// 中文注释：Google v1internal 请求预处理与 Windows 路径标准化",
+        'import { applyBatchPrunePass } from "../batch-prune.js";',
+        "export function prepareGoogleRequest(sessionId: string, model: string): string {",
+        `    return \`\${sessionId}@\${model}:${winPathUpper}\`;`,
+        "}",
+        ...Array.from(
+            { length: 180 },
+            (_, i) => `export const winStep${i} = "处理中文上下文块_${i}_路径_${winPathUpper}_${"数据".repeat(12)}";`,
+        ),
+    ].join("\n");
+
+    const agyrsSearchOutput = [
+        `## Query 1 [text] prepareGoogleRequest (in D:\\billion-context\\billion-context-patched\\src)`,
+        `src/server/prepare-google.ts`,
+        `  42: export function prepareGoogleRequest(sessionId: string, model: string): string {`,
+        `  188:   // 缓存前段命中统计与思维签名透传`,
+        ...Array.from(
+            { length: 190 },
+            (_, i) => `src/server/module_${i}.ts\n  ${10 + i}: // 中文索引命中记录 #${i} 路径=D:\\billion-context\\billion-context-patched\\src\\server\\module_${i}.ts ${"命中详情".repeat(10)}`,
+        ),
+    ].join("\n");
+
+    const zhBuildError = [
+        "正在执行 Windows TypeScript 增量检查...",
+        ...Array.from({ length: 120 }, (_, i) => `> 编译模块 src\\server\\worker_${i}.ts ... 完成`),
+        `D:\\billion-context\\billion-context-patched\\src\\server\\prepare-google.ts(421,18): error TS2345: 类型不匹配`,
+        "Command exited with code 1.",
+    ].join("\n");
+
+    const rawGoogleContents = [
+        {
+            role: "user",
+            parts: [{ text: `请排查 ${winPathUpper} 的中文压缩与缓存命中抖动问题，先检索符号再核对构建报错。` }],
+        },
+        {
+            role: "model",
+            parts: [
+                { thought: true, text: "先读取 prepare-google.ts 核对旧实现与 Windows 路径处理。" },
+                {
+                    thoughtSignature: "sig_g4_neon_win_zh_001",
+                    functionCall: { id: "call_read_1", name: "read_file", args: { Path: winPathUpper } },
+                },
+            ],
+        },
+        {
+            role: "user",
+            parts: [{ functionResponse: { id: "call_read_1", name: "read_file", response: { output: srcContent } } }],
+        },
+        {
+            role: "model",
+            parts: [
+                { thought: true, text: "使用 agyrs 并行检索全仓调用点。" },
+                {
+                    thoughtSignature: "sig_g4_neon_win_zh_002",
+                    functionCall: {
+                        id: "call_agyrs_1",
+                        name: "mcp_agyrs_agyrs_batch_search",
+                        args: { cwd: "D:\\billion-context\\billion-context-patched", queries: [{ type: "text", pattern: "prepareGoogleRequest" }] },
+                    },
+                },
+            ],
+        },
+        {
+            role: "user",
+            parts: [{ functionResponse: { id: "call_agyrs_1", name: "mcp_agyrs_agyrs_batch_search", response: { output: agyrsSearchOutput } } }],
+        },
+        {
+            role: "model",
+            parts: [
+                { thought: true, text: "验证当前类型检查报错位置。" },
+                {
+                    thoughtSignature: "sig_g4_neon_win_zh_003",
+                    functionCall: { id: "call_err_1", name: "run_command", args: { CommandLine: "npm run typecheck" } },
+                },
+            ],
+        },
+        {
+            role: "user",
+            parts: [{ functionResponse: { id: "call_err_1", name: "run_command", response: { output: zhBuildError } } }],
+        },
+        {
+            role: "model",
+            parts: [
+                { thought: true, text: "再次读取同一文件（小写盘符正斜杠路径）核对最新内容。" },
+                {
+                    thoughtSignature: "sig_g4_neon_win_zh_004",
+                    functionCall: { id: "call_read_2", name: "read_file", args: { Path: winPathLowerSlash } },
+                },
+            ],
+        },
+        {
+            role: "user",
+            parts: [{ functionResponse: { id: "call_read_2", name: "read_file", response: { output: srcContent } } }],
+        },
+        {
+            role: "model",
+            parts: [{ text: "已定位到 prepare-google.ts:421 的 TS2345 报错，准备修复。" }],
+        },
+    ];
+    const rawMessages: BiliMessage[] = googleToCore({ contents: rawGoogleContents }).msgs;
+    const refByRaw: Record<string, string> = {};
+    rawMessages.forEach((m, idx) => {
+        refByRaw[m.id] = `m${String(idx + 1).padStart(5, "0")}`;
+    });
+    const agyrsMsg = rawMessages.find((m) => m.contentType === "tool-result" && m.toolCallId === "call_agyrs_1")!;
+    const errMsg = rawMessages.find((m) => m.contentType === "tool-result" && m.toolCallId === "call_err_1")!;
+    const read1Msg = rawMessages.find((m) => m.contentType === "tool-result" && m.toolCallId === "call_read_1")!;
+    const read2Msg = rawMessages.find((m) => m.contentType === "tool-result" && m.toolCallId === "call_read_2")!;
+    const agyrsRef = refByRaw[agyrsMsg.id]!;
+
+    const rawTokens = totalTokens(rawMessages);
+
+    // Stage 1: CCR — archive large agyrs output while exempting build error and excluding read_file
+    const ccrCfg: CcrConfig = {
+        enabled: true,
+        toolName: "acp_retrieve",
+        minToolTokens: 1500,
+        excludeTools: ["read_file"],
+        maxHeadChars: 160,
+        exemptErrors: true,
+        previewMode: "structured",
+        maxPreviewChars: 600,
+        maxPreviewLines: 12,
+    };
+    const ccrRes = storeLargeResults({
+        messages: rawMessages,
+        store: createContentStore(),
+        state: makeStateWithRefs(refByRaw),
+        config: { ...defaultConfig(512_000), ccr: ccrCfg },
+        countTokens: defaultCountTokens,
+    });
+    const afterCcrTokens = totalTokens(ccrRes.messages);
+    const ccrSavedTokens = Math.max(0, rawTokens - afterCcrTokens);
+
+    const agyrsAfterCcr = ccrRes.messages.find((m) => m.id === agyrsMsg.id)?.text ?? "";
+    if (!isStoredPlaceholderText(agyrsAfterCcr)) {
+        failures.push("CCR did not archive large mcp_agyrs_agyrs_batch_search output");
+    }
+    const errAfterCcr = ccrRes.messages.find((m) => m.id === errMsg.id)?.text ?? "";
+    const errPreserved = !isStoredPlaceholderText(errAfterCcr) && errAfterCcr.includes("error TS2345");
+    if (!errPreserved) {
+        failures.push("CCR failed to exempt Chinese/Windows TypeScript build error");
+    }
+
+    const previewFacts = ["prepareGoogleRequest", "prepare-google.ts"];
+    const previewFactsRetained = previewFacts.filter((k) => agyrsAfterCcr.includes(k)).length;
+    if (previewFactsRetained < previewFacts.length) {
+        failures.push(`agyrs structured preview missed ${previewFacts.length - previewFactsRetained} expected anchor(s)`);
+    }
+
+    // Stage 2: IngestClean on live-zone messages
+    const cleanRes = applyLiveZoneIngestClean(ccrRes.messages as BiliMessage[], {
+        config: { enabled: true, redactSecrets: true, minChars: 400, minSavedChars: 64, minSavedRatio: 0.05 },
+        ledger: createIngestCleanLedger(),
+    });
+    const afterCleanTokens = totalTokens(cleanRes.messages);
+    const ingestCleanSavedTokens = Math.max(0, afterCcrTokens - afterCleanTokens);
+
+    // Stage 3: BatchPrune dedupReads across Windows case/slash path variants on fold piggyback
+    const bpCfg: Partial<BatchPruneConfig> = {
+        enabled: true,
+        dedupReads: true,
+        dedupCommands: true,
+        purgeErrorInputs: true,
+        shedOldMedia: true,
+        minSavingsTokens: 100,
+        minCooldownTurns: 0,
+        horizonTurns: 6,
+    };
+    const bpRes = applyBatchPrunePass(cleanRes.messages, {
+        config: bpCfg,
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: 1_760_000_000_000,
+        refByRawId: refByRaw,
+        contentStore: ccrRes.store,
+        allowCcrArchive: true,
+        retrieveToolName: "acp_retrieve",
+        modelContextLimit: 512_000,
+        currentTokens: afterCleanTokens,
+    });
+    const finalTokens = totalTokens(bpRes.messages);
+    const batchPruneSavedTokens = Math.max(0, afterCleanTokens - finalTokens);
+    const store = bpRes.contentStore ?? ccrRes.store;
+
+    if (bpRes.committedNow === 0) {
+        failures.push("BatchPrune dedupReads failed to deduplicate Windows case/slash variant read_file");
+    }
+    const oldReadText = bpRes.messages.find((m) => m.id === read1Msg.id)?.text ?? "";
+    const latestReadText = bpRes.messages.find((m) => m.id === read2Msg.id)?.text ?? "";
+    if (oldReadText.length >= latestReadText.length) {
+        failures.push("Earlier Windows read_file was not superseded by later case/slash variant");
+    }
+
+    // Stage 4: Gemini 4 thoughtSignature & thought preservation + byte-stable wire replay
+    const wire1 = JSON.stringify(coreToGoogle(bpRes.messages));
+    const replayBp = replayBatchPruneCommitted(cleanRes.messages, bpRes.ledger);
+    const wire2 = JSON.stringify(coreToGoogle(replayBp.messages));
+    const expectedSigs = [
+        "sig_g4_neon_win_zh_001",
+        "sig_g4_neon_win_zh_002",
+        "sig_g4_neon_win_zh_003",
+        "sig_g4_neon_win_zh_004",
+    ];
+    for (const sig of expectedSigs) {
+        if (!wire1.includes(sig)) failures.push(`Gemini 4 thoughtSignature lost on Google wire: ${sig}`);
+    }
+    if (!wire1.includes('"thought":true')) {
+        failures.push("Gemini 4 thought part lost on Google wire");
+    }
+    const prefixMatches = wire1 === wire2 ? 1 : 0;
+    if (prefixMatches !== 1) {
+        failures.push("Google wire output with Gemini 4 thoughtSignatures drifted on replay");
+    }
+
+    // Stage 5: Lossless recovery + regex slicing on archived agyrs output
+    const archivedCheck = retrieveByRef(store, agyrsRef);
+    const losslessOk = archivedCheck.ok && sha256(archivedCheck.text) === sha256(agyrsSearchOutput);
+    if (!losslessOk) failures.push("Lossless SHA-256 recovery failed for archived agyrs search output");
+
+    const fullRet = applyRetrieve({ store, ref: agyrsRef, inlineTokenLimit: 100_000 });
+    const slicedRet = applyRetrieve({ store, ref: agyrsRef, pattern: "prepareGoogleRequest", maxLines: 10 });
+    if (!slicedRet.ok || !slicedRet.toolResultText.includes("prepareGoogleRequest")) {
+        failures.push("Sliced acp_retrieve on agyrs search output failed");
+    }
+    const fullRetrieveTokens = fullRet.ok ? defaultCountTokens(fullRet.toolResultText) : 0;
+    const slicedRetrieveTokens = slicedRet.ok ? defaultCountTokens(slicedRet.toolResultText) : 0;
+
+    // Stage 6: Chinese relative date grounding + anchored summary audit
+    const goodSummary =
+        "Session Intent: 排查 D:\\billion-context\\billion-context-patched\\src\\server\\prepare-google.ts 中文缓存抖动与构建报错 (m00001)。\n" +
+        "Files & Symbols Touched: src/server/prepare-google.ts (prepareGoogleRequest), mcp_agyrs_agyrs_batch_search。\n" +
+        "Verification & Errors: 昨天复现 error TS2345 (Command exited with code 1.)，今天确认 Windows 路径去重与 thoughtSignature 保留。";
+    const grounded = groundRelativeDates(goodSummary, "2026-12-15");
+    const expectedDates = ["昨天 (2026-12-14)", "今天 (2026-12-15)"];
+    const groundedHits = expectedDates.filter((d) => grounded.text.includes(d)).length;
+    if (groundedHits < expectedDates.length) {
+        failures.push("Chinese relative date grounding missed expected tokens in Windows E2E summary");
+    }
+    const knownRefs = new Set(Object.values(refByRaw));
+    const goodAudit = auditCompressedBlock("b1", grounded.text, rawMessages, {
+        config: { enabled: true, mode: "strict", minSourceTokens: 200 },
+        knownRefs,
+        sourceTokens: rawTokens,
+    });
+    const goodFp = goodAudit.findings.length > 0 ? 1 : 0;
+    if (goodFp > 0) {
+        failures.push(`Good Chinese/Windows summary falsely flagged: ${goodAudit.findings.map((f) => f.code).join(", ")}`);
+    }
+    const badAudit = auditCompressedBlock("b2", "完成了几项检查并确认一切顺利 (m00001)。", rawMessages, {
+        config: { enabled: true, mode: "strict", minSourceTokens: 200 },
+        knownRefs,
+        sourceTokens: rawTokens,
+    });
+    const badDetected = badAudit.findings.some((f) => f.code === "missing_paths" || f.code === "missing_error_signal") ? 1 : 0;
+    if (badDetected === 0) {
+        failures.push("Audit missed swallowed Windows paths / error signal in bad Chinese summary");
+    }
+
+    return {
+        id: "antigravity-windows-zh-e2e",
+        title: "Antigravity Windows ZH E2E (Windows Paths + agyrs + Gemini 4 thoughtSignature)",
+        durationMs: performance.now() - t0,
+        passed: failures.length === 0,
+        failures,
+        efficiency: {
+            rawTokens,
+            finalTokens,
+            tokenReductionPct: pct(rawTokens - finalTokens, rawTokens),
+            stages: {
+                ingestCleanSavedTokens,
+                ccrSavedTokens,
+                batchPruneSavedTokens,
+                foldSavedTokens: 0,
+            },
+        },
+        cacheStability: {
+            prefixByteChecks: 1,
+            prefixByteMatches: prefixMatches,
+            prefixStabilityPct: pct(prefixMatches, 1),
+        },
+        fidelity: {
+            errorOutputsTotal: 1,
+            errorOutputsPreserved: errPreserved ? 1 : 0,
+            errorPreservationPct: pct(errPreserved ? 1 : 0, 1),
+            previewFactsTotal: previewFacts.length,
+            previewFactsRetained,
+            previewFactRetentionPct: pct(previewFactsRetained, previewFacts.length),
+            secretsInjected: 0,
+            secretsRedacted: 0,
+            secretFalsePositives: 0,
+            relativeDatesTotal: expectedDates.length,
+            relativeDatesGrounded: groundedHits,
+            auditBadCasesTotal: 1,
+            auditBadCasesDetected: badDetected,
+            auditGoodCasesTotal: 1,
+            auditGoodCasesFalsePositive: goodFp,
+        },
+        recovery: {
+            archivedItemsTotal: 1,
+            losslessExactMatches: losslessOk ? 1 : 0,
+            losslessRecoveryPct: pct(losslessOk ? 1 : 0, 1),
+            fullRetrieveTokens,
+            slicedRetrieveTokens,
+            sliceSavingsPct: pct(fullRetrieveTokens - slicedRetrieveTokens, fullRetrieveTokens),
+        },
+    };
+}
+
 export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResult }> = [
     { id: "debug-crash-loop", run: runDebugCrashLoop },
     { id: "refactor-multi-file", run: runRefactorMultiFile },
@@ -1106,4 +1425,5 @@ export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResul
     { id: "compress-audit-adversarial", run: runCompressAuditAdversarial },
     { id: "long-session-cache-amortization", run: runLongSessionCacheAmortization },
     { id: "antigravity-v1internal-hotpaths", run: runAntigravityHotpaths },
+    { id: "antigravity-windows-zh-e2e", run: runAntigravityWindowsZhE2e },
 ];

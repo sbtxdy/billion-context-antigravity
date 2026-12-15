@@ -8,8 +8,10 @@ import { Decompress as ZstdDecompress } from "fzstd";
  *  body so callers reject an oversized payload (413) while relaying genuinely
  *  undecodable ones verbatim (#619). */
 export class DecompressedTooLargeError extends Error {
-    constructor(public readonly limit: number) {
+    readonly limit: number;
+    constructor(limit: number) {
         super(`decompressed request exceeds ${limit} bytes`);
+        this.limit = limit;
         this.name = "DecompressedTooLargeError";
     }
 }
@@ -24,8 +26,12 @@ export class DecompressedTooLargeError extends Error {
  *  is already ≥ ~8M tokens, beyond every real model window, so refusing it is
  *  free. The message is the operator-facing actionable guidance. */
 export class IngestBodyTooLargeError extends Error {
-    constructor(public readonly limit: number, public readonly bytes: number) {
+    readonly limit: number;
+    readonly bytes: number;
+    constructor(limit: number, bytes: number) {
         super(`request body ${bytes.toLocaleString("en-US")} B (after decode) exceeds the ingestion cost band ${limit.toLocaleString("en-US")} B (#5794: bodies this large are ≥ ~8M tokens — beyond every model window — and burn the event loop for seconds in the parse sweep). Reduce the session history — restart the session or rewind to an earlier point — and retry.`);
+        this.limit = limit;
+        this.bytes = bytes;
         this.name = "IngestBodyTooLargeError";
     }
 }

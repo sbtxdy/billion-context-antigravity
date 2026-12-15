@@ -50,8 +50,6 @@ type Parsed = {
     sessionsSub?: "ls" | "rm" | "archive" | "restore";
     sessionsTarget?: string;
     sessionsNoVacuum?: boolean;
-    sessionsApply?: boolean;
-    sessionsRestoreTarget?: string;
     storageDays?: number;
     storageVacuum?: "full" | "incremental";
     storageDryRun?: boolean;
@@ -76,8 +74,6 @@ export function parseArgs(argv: string[]): Parsed {
     let sessionsSub: Parsed["sessionsSub"];
     let sessionsTarget: string | undefined;
     let sessionsNoVacuum = false;
-    let sessionsApply = false;
-    let sessionsRestoreTarget: string | undefined;
     let storageDays: number | undefined;
     let storageVacuum: Parsed["storageVacuum"];
     let storageDryRun = false;
@@ -130,18 +126,6 @@ export function parseArgs(argv: string[]): Parsed {
             case "--no-vacuum":
                 sessionsNoVacuum = true;
                 break;
-            case "--apply":
-                sessionsApply = true;
-                break;
-            case "--restore": {
-                const val = argv[++i];
-                if (val === undefined) {
-                    console.error(`bili: ${a} requires a value (<sessionId>:<blockId>)`);
-                    process.exit(2);
-                }
-                sessionsRestoreTarget = val;
-                break;
-            }
             case "--dry-run":
                 storageDryRun = true;
                 break;
@@ -297,7 +281,7 @@ export function parseArgs(argv: string[]): Parsed {
         }
     }
 
-    return { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput };
+    return { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput };
 }
 
 export async function main(): Promise<void> {

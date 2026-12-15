@@ -44,8 +44,10 @@ export class DecodedRequestAdmission {
 }
 
 export class OutboundBodyTooLargeError extends Error {
-    constructor(public readonly bytes: number) {
+    readonly bytes: number;
+    constructor(bytes: number) {
         super(`rebuilt request exceeds ${limitsOutboundBytes()} bytes (${bytes} bytes); reduce historical images or content before retrying`);
+        this.bytes = bytes;
         this.name = "OutboundBodyTooLargeError";
     }
 }

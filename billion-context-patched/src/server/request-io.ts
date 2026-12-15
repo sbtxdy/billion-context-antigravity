@@ -14,8 +14,10 @@ export function headerValue(req: http.IncomingMessage, name: string): string | u
  *  readBody also destroys the request socket so a client that keeps streaming a
  *  pathological body cannot hold the connection open. */
 export class BodyTooLargeError extends Error {
-    constructor(public readonly limit: number) {
+    readonly limit: number;
+    constructor(limit: number) {
         super(`request body exceeds ${limit} bytes`);
+        this.limit = limit;
         this.name = "BodyTooLargeError";
     }
 }

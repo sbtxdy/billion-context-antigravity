@@ -298,6 +298,14 @@ async function main() {
         const statusJson = await waitForStatus(baseUrl, child, exitState, logs);
         assert(statusJson && statusJson.inFlight === 0, `expected inFlight === 0, got ${JSON.stringify(statusJson)}`);
 
+        // Loopback connectivity & allowlist check: localhost + [::1] Origin must be accepted.
+        const localhostRes = await fetch(`http://localhost:${port}/__bili/status`);
+        assert(localhostRes.status === 200, `expected GET http://localhost:${port}/__bili/status -> 200, got ${localhostRes.status}`);
+        const ipv6OriginRes = await fetch(`${baseUrl}/__bili/status`, {
+            headers: { Origin: `http://[::1]:${port}` },
+        });
+        assert(ipv6OriginRes.status === 200, `expected GET /__bili/status [::1] Origin -> 200, got ${ipv6OriginRes.status}`);
+
         const evilStatus = await fetch(`${baseUrl}/__bili/status`, {
             headers: { Origin: "https://evil.example" },
         });
@@ -358,6 +366,33 @@ async function main() {
         const sessionsText = await sessionsRes.text();
         assert(sessionsText.includes(v1ConvId), `expected forwarded v1internal session ${v1ConvId} in /__bili/sessions`);
 
+        // 2b. Session detail, warn-filtered logs, and online SQLite backup smoke checks (all sandboxed)
+        const detailRes = await fetch(`${baseUrl}/__bili/sessions/${encodeURIComponent(v1ConvId)}/detail`);
+        assert(detailRes.status === 200, `expected GET /__bili/sessions/<id>/detail -> 200, got ${detailRes.status}`);
+        const detailJson = await detailRes.json();
+        assert(
+            detailJson && detailJson.id === v1ConvId && detailJson.handoffHtml === "",
+            `unexpected session detail payload: id=${detailJson?.id}, handoffHtmlLen=${String(detailJson?.handoffHtml ?? "").length}`,
+        );
+
+        const backupRes = await fetch(`${baseUrl}/__bili/storage/backup`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ keep: 2 }),
+        });
+        assert(backupRes.status === 200, `expected POST /__bili/storage/backup -> 200, got ${backupRes.status}`);
+        const backupJson = await backupRes.json();
+        assert(
+            backupJson && backupJson.ok === true && typeof backupJson.path === "string" && existsSync(backupJson.path) && backupJson.bytes > 0,
+            `unexpected backup response: ${JSON.stringify(backupJson)}`,
+        );
+        const resolvedTmpRoot = realpathSync(tmpRoot).toLowerCase();
+        const resolvedBackupPath = realpathSync(backupJson.path).toLowerCase();
+        assert(
+            resolvedBackupPath.startsWith(resolvedTmpRoot),
+            `sandbox backup escaped tmpRoot: ${backupJson.path}`,
+        );
+
         // 3. Hot reload and runtime effect verification (toggle debug=true and observe Google debug logs on next request)
         const reloadedConfig = structuredClone(sandboxConfig);
         reloadedConfig.debug = true;
@@ -394,6 +429,16 @@ async function main() {
             postReloadLog.includes("[debug] INCOMING protocol=google(v1internal)") && postReloadLog.includes("[debug] tools=["),
             "expected hot-reloaded debug=true to emit Google v1internal debug logs",
         );
+
+        const warnLogsRes = await fetch(`${baseUrl}/__bili/logs?level=warn`);
+        assert(warnLogsRes.status === 200, `expected GET /__bili/logs?level=warn -> 200, got ${warnLogsRes.status}`);
+        const warnLogsJson = await warnLogsRes.json();
+        assert(
+            warnLogsJson && Array.isArray(warnLogsJson.lines) && typeof warnLogsJson.total === "number" && typeof warnLogsJson.shown === "number",
+            `unexpected /__bili/logs?level=warn payload: ${JSON.stringify(warnLogsJson).slice(0, 300)}`,
+        );
+        const leakedNonWarn = warnLogsJson.lines.find((line) => /\s\[(debug|info)\]\s/i.test(line));
+        assert(!leakedNonWarn, `/__bili/logs?level=warn leaked non-warn line: ${leakedNonWarn}`);
 
         // A rejected reload must preserve both runtime routes and the last accepted reload metadata.
         for (const invalid of ['{"debug":false,,}', JSON.stringify({ compress: { injectTool: 7 } })]) {
@@ -441,7 +486,7 @@ async function main() {
         assert(exitResult.code === 0, `expected exit code 0, got code=${exitResult.code}, signal=${exitResult.signal}`);
 
         const elapsedMs = Math.round(performance.now() - startMs);
-        console.log(`PASS verify:e2e (port=${port}, status=200, ui=200, v1internal=ok, fold+resend=ok, evilOrigin=403/403, reload=400/200+live, restartKeys=roundtrip, shutdown=202, exit=0, ${elapsedMs}ms)`);
+        console.log(`PASS verify:e2e (port=${port}, loopback=127/localhost/::1, status=200, ui=200, detail=200, logs:warn=200, backup=200, v1internal=ok, fold+resend=ok, evilOrigin=403/403, reload=400/200+live, restartKeys=roundtrip, shutdown=202, exit=0, ${elapsedMs}ms)`);
     } finally {
         await closeHttpServer(mockUpstream?.server);
         if (child && !exitState.exited) {

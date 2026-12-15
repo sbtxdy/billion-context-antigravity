@@ -4,36 +4,40 @@ import { noteClientAbort } from "../cache-ledger.js";
 import { resolveCompress } from "../compress-settings.js";
 import { findRouteKey, type ProxyOptions } from "../config.js";
 import { epochConfirmPending } from "../fold-reconcile.js";
-import { resolveImageBilling } from "../image-tokens.js";
 import { limitsMaxMessages } from "../knobs.js";
-import { hostIdForLog, maskUrlForLog } from "../log-mask.js";
+import { maskUrlForLog } from "../log-mask.js";
 import {
     describeCoreTextDuplication,
     estimateCoreMessages,
     estimateCoreMessagesUpper,
     estimateCoreMessagesUpperBytes,
-    estimateRawBodyBreakdown,
     preflightCompress,
     type PreflightDeps,
     type PreflightResult,
-    type RawBodyBreakdown,
 } from "../preflight.js";
-import { markDirty, restoreNudgeStamps, setPostRebuildAnchor, type Session } from "../session.js";
+import { markDirty, setPostRebuildAnchor } from "../session.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { applyEstimateCalibration, currentCalibrationFactor, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin } from "../util.js";
-import { readOutputBudget, restorePressureNudgeGate } from "./budget.js";
 import { imageReserveFor } from "./image-budget.js";
+import {
+    buildWindowShrinkNote,
+    evaluatePostFoldOutcome,
+    isPreflightFailFast,
+    localRefusalCovers,
+    noteLocalRefusal,
+    type PreflightFailFast,
+} from "./preflight-gate-policy.js";
 import type { Prepared } from "./prepared.js";
 import { beginPreflightHold, preflightHoldGraceMs, registerRequestAbort, requestAborts } from "./request-liveness.js";
 import { buildForwardTarget, type resolveUpstream } from "./routing.js";
-import { outputBudgetField } from "./side-request.js";
 import {
     DOOMED_PROBE_ABSOLUTE_BYTES,
     DOOMED_PROBE_BYTES_PER_TOKEN,
-    measuredBreakdownClause,
     measuredOutbound,
     outboundPayloadBreakdown,
 } from "./token-estimate.js";
+
+export { isPreflightFailFast };
 
 /** #5191: per session|model|value dedup for the [arm-judge] line — the
  * session overflow arm's judging wall is session-scoped evidence, unlike the
@@ -51,122 +55,6 @@ const preflightGateBlockedLogged = new Set<string>();
 // the model sees it), so the session would be stuck. Compress oldest
 // compressible ranges first (summarization calls sized to fit the smaller
 // window), then rebuild the payload.
-/** Fail-fast outcome (#301): the payload still overflows the window and
- *  preflight could not fix it, so the proxy answers with a structured error
- *  instead of forwarding a guaranteed-400 payload (wasted quota + retry
- *  storms). */
-interface PreflightFailFast {
-    failFast: true;
-    status: number;
-    message: string;
-    retryable: boolean;
-    /** False when the client already disconnected — there is nothing to write. */
-    respond: boolean;
-}
-
-export function isPreflightFailFast(outcome: Prepared | PreflightFailFast): outcome is PreflightFailFast {
-    return "failFast" in outcome;
-}
-
-// #3846: a local 413 ("can never fit, NOT forwarded") is independent evidence
-// that this origin/model/window cannot accept the payload — but it only ever
-// lived in the #726 dead-end marker's body-hash dimension: the moment the
-// baseline source demotes to estimate (the #2313 probe re-arms at
-// baselineFloor === 0) or the body changes between turns (the hash misses),
-// the refusal evaporates and every forward-once escape hatch (estimate-only
-// probe / image arbitration / #1839 rebuilt-view divergence / #3146
-// fresh-session) re-bets the same estimator guess — production shape: three
-// consecutive full-bill forwards of 606K/620K/633K-token payloads bili itself
-// had already refused locally. Persist refusals as their own metadata channel
-// — NEVER as usage (that field is upstream billing evidence only) — scoped to
-// the route/model/window that saw them; an equal-or-wider refused window
-// covers the current equal-or-tighter one, anything else evaluates fresh.
-interface LocalRefusalRecord {
-    origin: string;
-    model: string;
-    window: number;
-    at: number;
-}
-
-const LOCAL_REFUSAL_MAX_RECORDS = 16;
-
-/** (#3974/#4079) a local refusal is route-scoped CIRCUMSTANTIAL evidence, not
- *  a permanent property of the model: windows get re-declared (config fix,
- *  catalog refresh, #3993-style fallback recovery), payloads shrink, and an
- *  unexpiring record locked new sessions out of every forward-once escape
- *  hatch forever. Ten minutes covers the aggressive host-retry window the
- *  record exists for (#3846's consecutive full-bill re-sends) while
- *  guaranteeing the lock self-heals without any user action. */
-const LOCAL_REFUSAL_TTL_MS = 10 * 60_000;
-
-function readLocalRefusals(metadata: Record<string, unknown>): LocalRefusalRecord[] {
-    const raw = metadata.localRefusals;
-    if (!Array.isArray(raw)) return [];
-    const now = Date.now();
-    return raw.filter((r): r is LocalRefusalRecord =>
-        !!r && typeof r === "object"
-        && typeof (r as LocalRefusalRecord).origin === "string"
-        && typeof (r as LocalRefusalRecord).model === "string"
-        && typeof (r as LocalRefusalRecord).window === "number"
-        // (#4079/#3974) a record without a readable timestamp is treated as
-        // expired too — sessions persisted before the TTL carried no `at`, and
-        // those are exactly the ones stuck in the never-expiring lock.
-        && typeof (r as LocalRefusalRecord).at === "number"
-        && (r as LocalRefusalRecord).at > now - LOCAL_REFUSAL_TTL_MS,
-    );
-}
-
-/** Record a local 413 refusal for (origin, model, window). A wider refusal in
- *  the same scope already dominates (it covers every tighter window); a
- *  narrower one replaces it so the record tracks the widest verdict seen. */
-function noteLocalRefusal(session: Session, origin: string | undefined, model: string | undefined, window: number): void {
-    if (!origin || !model || !Number.isFinite(window) || window <= 0) return;
-    const records = readLocalRefusals(session.metadata);
-    const existing = records.find((r) => r.origin === origin && r.model === model);
-    if (existing !== undefined && existing.window >= window) return;
-    session.metadata.localRefusals = [
-        ...records.filter((r) => !(r.origin === origin && r.model === model)),
-        { origin, model, window: Math.floor(window), at: Date.now() },
-    ].slice(-LOCAL_REFUSAL_MAX_RECORDS);
-    markDirty(session);
-}
-
-/** True when this session was locally refused (413) by the SAME origin+model
- *  at an equal or WIDER window — the current request may then not reopen any
- *  forward-once escape hatch (#3846). Both sides must be known
- *  (evidence-permitlist discipline: an unprovenanced refusal proves nothing
- *  about an unprovenanced request, and vice versa). */
-function localRefusalCovers(metadata: Record<string, unknown>, origin: string | undefined, model: string | undefined, window: number): boolean {
-    if (!origin || !model) return false;
-    return readLocalRefusals(metadata).some((r) => r.origin === origin && r.model === model && r.window >= window);
-}
-
-/** #736 / #2317: the preflight fail-fast "effective window below native" note. The
- *  operator and codex-route-hit texts are preserved byte-for-byte; the new
- *  codex-route-miss branch fires when the shrink is codex-driven AND the request's
- *  upstream matched NO configured providers key (so the operator's pinned window was
- *  never consulted — advising "set modelContextLimit" would be wrong). */
-function buildWindowShrinkNote(args: {
-    reason: "operator" | "codex" | undefined;
-    limit: number;
-    nativeWindow?: number;
-    routeMissedConfigured?: boolean;
-    upstreamEndpoint?: string;
-    knownKeys?: string[];
-}): string {
-    if (args.reason === undefined || args.nativeWindow === undefined || args.limit >= args.nativeWindow) return "";
-    const head = ` Note: bili's effective window ${args.limit} is below the model's full window ${args.nativeWindow} — `;
-    if (args.reason === "operator") {
-        return head + `your compress.modelContextLimit setting overrides it; if the upstream actually serves the larger window, raise or remove that setting (hot-reloaded, no session restart needed).`;
-    }
-    if (args.routeMissedConfigured) {
-        const up = args.upstreamEndpoint ? hostIdForLog(args.upstreamEndpoint) : "this upstream";
-        const keys = (args.knownKeys ?? []).map((k) => hostIdForLog(k)).join(", ");
-        return head + `it was aligned down to codex's own window perception, and your upstream (${up}) matched NO configured providers key${keys ? ` — your pinned context/modelContextLimit sit under: ${keys}` : ""}. Add a providers entry for this upstream so the pinned window applies here.`;
-    }
-    return head + `it was aligned down to codex's own window perception; set compress.modelContextLimit explicitly if your upstream serves the larger window.`;
-}
-
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
     runPrepare: (internalRebuild?: boolean) => Promise<Prepared>,
@@ -611,51 +499,6 @@ export async function preflightCompressIfNeeded(
     // folds removed hundreds of thousands of tokens. foldedTokens/rangesLeft
     // stay undefined when no fold ran, so the original phrasing holds there.
     let remainingImageTokens = imageTokens;
-    const failFast = (status: number, detail: string, retryable: boolean, foldedTokens?: number, rangesLeft?: number): PreflightFailFast => {
-        const imageNote = remainingImageTokens >= limit
-            ? ` Images alone account for ~${remainingImageTokens} estimated tokens (≥ window ${limit}); reduce the remaining image payload or raise the window.`
-            : "";
-        const sizeClause = foldedTokens !== undefined && foldedTokens < tokenCount
-            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds the model window ${limit}`
-            : `context ~${tokenCount} tokens exceeds the model window ${limit}`;
-        const rangesClause = rangesLeft !== undefined ? `, with ${rangesLeft} compressible range(s) still visible` : "";
-        // #736: when the wall is bili's own shrunken window, say so — "raise the
-        // model context window" otherwise sends operators to the upstream when
-        // their compress.modelContextLimit is the actual ceiling. Gate on
-        // windowShrinkReason (set ONLY by the operator-override and codex-align
-        // paths) — NOT just on limit < resolvedNativeWindow: the per-request
-        // output-headroom reservation (reserveOutputHeadroom) also lowers
-        // reqConfig.modelContextLimit below native for every turn whose route
-        // reserves headroom (non-anthropic wires plus anthropic routes lacking
-        // separate-output-budget evidence, #4205), so comparing alone would emit
-        // this note for a setting the operator never touched (#737 review).
-        const ffEmbeddedUrl = route?.rewrittenUrl;
-        const ffProviderKeys = Object.keys(opts.routes);
-        const shrinkNote = buildWindowShrinkNote({
-            reason: windowShrinkReason,
-            limit,
-            nativeWindow: resolvedNativeWindow,
-            routeMissedConfigured: ffProviderKeys.length > 0 && findRouteKey(opts.routes, ffEmbeddedUrl) === undefined,
-            upstreamEndpoint: ffEmbeddedUrl,
-            knownKeys: ffProviderKeys,
-        });
-        // #3146: when the size figure rests on bili's LOCAL estimate alone (no
-        // per-route calibration k̂, no usage/overflow-arm baseline), say so —
-        // presenting "~N tokens" as established fact misleads operators when the
-        // estimator diverges from upstream billing (#3146 read chars-as-tokens
-        // ~2x high). Rejections backed by real evidence keep today's wording.
-        const estimateOnly = baselineFloor === 0 && kFactor === undefined
-            && session.stats.lastInputTokensSource !== "usage" && session.stats.lastInputTokensSource !== "overflow-arm";
-        const estimateNote = estimateOnly ? " (size judged by bili's local estimate, which can diverge from what the upstream actually bills)" : "";
-        const message =
-            `${sizeClause} (model=${model})${rangesClause}${estimateNote} ` +
-            `and preflight compression could not bring it under: ${detail.replace(/\.\s*$/, "")}.` +
-            imageNote +
-            shrinkNote +
-            ` This request's over-window payload was NOT forwarded to the upstream.`;
-        log("error", `[${session.id}] preflight fail-fast ${status} (retryable=${retryable}): ${message}`);
-        return { failFast: true, status, message, retryable, respond: !res.writableEnded };
-    };
     if ((prepared.nudge?.compressibleRanges ?? []).length === 0) {
         // Headroom or a stale baseline can trigger preflight on a fitting payload.
         // #3146: fit is judged on the CJK-aware estimate (payloadFitsWindow) for
@@ -887,291 +730,40 @@ export async function preflightCompressIfNeeded(
         // core-only estimate can reject fitting requests or admit oversized ones.
         fits = unknownBaseline ? result.fitsWindow : payloadFitsWindow;
     }
-    const restoreRebuiltNudgeOnFailFast = (): void => {
-        if (outbound !== prepared) {
-            if (outbound.nudgeStampsBefore) restoreNudgeStamps(session, outbound.nudgeStampsBefore);
-            if (restorePressureNudgeGate(session, outbound.pressureNudgeGateRollback)) markDirty(session);
-            if (outbound.breakerRescueRollback && rollbackBreakerRescued(session)) {
-                outbound.breakerRescueRollback = false;
-                markDirty(session);
-            }
-        }
-    };
-    const f = result.failure;
-    // 重建过程也会让出执行权；所有转发许可都必须在此重新检查取消。
-    if (clientAbort.signal.aborted || f?.kind === "aborted") {
-        restoreRebuiltNudgeOnFailFast();
-        // One-shot fold gate: a client-disconnected abort is the livelock
-        // shape (2026-11-22 log-32: nine 3.5-4 min self-summaries of the
-        // same payload, each cut at exactly +300.0s, payload never
-        // shrinking). The aborted attempt spent the session's one preflight
-        // shot: the next trigger forwards as-is (overflow recovery stays
-        // with #1195 in-request refold). A FAST failure (summary 429/400/
-        // empty) does NOT spend the shot — the #726/#4079 retry contract
-        // must keep re-running the walk on transient summary outages.
-        session.stats.preflightRuns = (session.stats.preflightRuns ?? 0) + 1;
-        markDirty(session);
-        const detail = f?.kind === "aborted" ? f.detail : "the client disconnected during preflight compression";
-        log("warn", `[${session.id}] preflight aborted (${detail}); not forwarding`);
-        return { failFast: true, status: 0, message: detail, retryable: false, respond: false };
-    }
-    if (fits) {
-        if (result.compressedRanges === 0) {
-            // [#autoFold] A growth-armed payload fits the real window by definition,
-            // so a zero-progress fold is not an error — but it does mean the chain
-            // could not deliver at all. Arm the cooldown right here (the fail-open
-            // arm branch below is unreachable from this path — it sits after this
-            // return) so classic nudges resume instead of re-attempting the dead
-            // chain every turn. The arm is deliberately NOT gated on the calibrated
-            // payload: a calibration straddle (estimate < limit <= calibrated) used
-            // to skip it, re-firing the trigger every turn with a guaranteed-400
-            // forward and no recovery (PR #2581 review) — now the straddle arms
-            // too, and the forwarded request's 400 arms overflow-shrink with real
-            // evidence. Exception (#2662): when NO attempt was ever dispatched
-            // the chain did not fail — the shared pool dropped every batch in
-            // the queue, which clears on its own; backing off here would cost
-            // 10 minutes of auto-fold exactly while the host is congested.
-            log("warn", `[${session.id}] preflight made no progress but the payload fits; forwarding as-is${anonymous ? " — unattributed chain (no conversation identity in this request's headers): the effective window came from bili's static ladder, not a host report, and may be mis-sized for the model actually served; if this turn 400s or stalls upstream, make the sending path carry the identity headers so the turn attaches to the real session (#5907)" : ""}`);
-        }
-        return outbound;
-    }
-    // #5000/#4543/#5885: parse the rebuilt outbound ONCE, up front, for the
-    // measured-body doom tiers below (the #1839 arm and the #3146/#4185 gate)
-    // AND for the output-budget read nativeFitAfterClamp needs. The meter is
-    // the #554 side-request guard's own: it walks every string field of the
-    // serialized body (system + tools + arguments + messages, CJK-aware), so
-    // unlike the m.text byte floor it sees the mass that actually rides the
-    // wire. Parse failure leaves both readings undefined — the byte-floor
-    // fallbacks stay binding for those bodies.
-    let outboundBudgetTokens: number | undefined;
-    let outboundRawTokens: number | undefined;
-    let outboundBreakdown: RawBodyBreakdown | undefined;
-    try {
-        const outBody: unknown = JSON.parse(typeof outbound.body === "string" ? outbound.body : outbound.body.toString("utf8"));
-        outboundBreakdown = estimateRawBodyBreakdown(outBody);
-        outboundRawTokens = outboundBreakdown.total;
-        const outField = outputBudgetField(outBody);
-        const rawBudget = outField !== null ? readOutputBudget(outBody as Record<string, unknown>, outField) : undefined;
-        if (typeof rawBudget === "number" && rawBudget > 0) outboundBudgetTokens = rawBudget;
-    } catch {
-        outboundBudgetTokens = undefined;
-    }
-    // #1839: the two measurements disagree — preflight's own final view
-    // (post-fold content + images + wire overhead) fits, but the fresh
-    // normal-config rebuild measures over. That divergence produced the
-    // self-contradictory fail-fast ("context ~44231 … exceeds window
-    // 253725"). Forward once and let the upstream arbitrate (the #496
-    // house pattern): a genuinely over-window payload is rejected once
-    // and armOverflowShrink recovers with real evidence; a fitting
-    // payload is no longer refused on a stale measurement. One forward
-    // only — the #330 relaxed-zone caveat still bounds the risk.
-    if (result.compressedRanges > 0 && !unknownBaseline && result.payloadEstimate < limit && !localRefusalHere) {
-        // #5000/#4543/#5885: the disagreement above is between two ESTIMATES — a
-        // MEASURED body is authoritative. If the rebuilt body itself exceeds the
-        // window on the #554 meter, "forwarding once for arbitration" is a
-        // guaranteed 400 (#4543: a 4.1 MiB CJK body measuring 1,121,674 tokens
-        // against a 1M window) and the log's "NOT forwarded" claim would be a
-        // lie (#5885 defect 3) — answer it 413 instead of burning the send.
-        // Bar: the NATIVE window when bili knows it (a body over the upstream's
-        // real window can never fit, on any tokenizer), the headroom limit as
-        // fallback — a meter over-count against the POLICY headroom must not
-        // swallow the #1839/#4185 "fits the native window" forwards.
-        // Images are NOT part of this comparison: an image-dominated overage is
-        // the #496/#1800 billing-arbitration domain (forward, let upstream bill
-        // or 400 for real evidence), not a doom — #857's screenshot turn pins
-        // that. The #554 meter excludes image payloads (image_url/data/url/...),
-        // so `outboundRawTokens` is text-only by construction.
-        const armMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
-        if (outboundRawTokens !== undefined && outboundRawTokens > armMeasuredBar) {
-            // #7537: the measured body exceeds the local window bar — forward
-            // anyway. The meter reads the body honestly, but the BAR (the
-            // window) is a local value that is often wrong-small, and the
-            // upstream's own verdict carries its real numbers. Same
-            // no-estimate-refusal ruling as the probe gate above.
-            log("warn", `[${session.id}] rebuilt outbound measures ~${outboundRawTokens.toLocaleString("en-US")} TEXT tokens (${outboundBreakdown ? measuredBreakdownClause(outboundBreakdown) : "by field: n/a"}; the #554 meter) over window ${armMeasuredBar.toLocaleString("en-US")} (model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
-            return outbound;
-        }
-        log("warn", `[${session.id}] preflight view fits (~${result.payloadEstimate}/${limit}) but the rebuilt payload measures over — forwarding once for upstream arbitration (#1839)`);
-        return outbound;
-    }
-    // #1800: still over-window after compression, but the residual excess is carried
-    // ENTIRELY by the image estimate (text+overhead fits on its own) and we hold no
-    // upstream overflow evidence. Forward for the upstream to arbitrate billing
-    // instead of fail-fasting a payload whose real bill likely fits (#496). The text
-    // portion was already folded above when foldable; we do NOT re-loop.
-    const imageArbitrationAfterFold = reducedImageWire && resolveImageBilling(opts.imageBilling, upstreamUrl) === "pixels"
-        && session.stats.lastInputTokensSource !== "overflow-arm";
-    if ((imageArbitration || imageArbitrationAfterFold) && !localRefusalHere) {
-        // Same fallback as the fit-gate measurement above: processedMessages
-        // empty ⇒ kernel transform failure ⇒ the raw body rides.
-        const outMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        const outText = estimateCoreMessages(outMsgs);
-        const remainingImages = imageReserveFor(session, outbound.protocol, outbound.body, opts, upstreamUrl);
-        if (outText + overheadEstimate < limit && outText + overheadEstimate + remainingImages >= limit) {
-            log("info", `[${session.id}] preflight folded ${result.compressedRanges} range(s); remaining images (~${remainingImages} estimated tokens) still exceed window ${limit}; forwarding the reduced wire for upstream billing arbitration (#496/#1800)`);
-            return outbound;
-        }
-    }
-    // #3146: a FRESH (unknown-baseline) session that still measures over-window
-    // by the calibrated CJK-aware estimate after maximum folding holds NO upstream
-    // evidence either way — the local estimate may undershoot (dense content) or
-    // overshoot, exactly like the estimate-only meter the #2313 probe refuses to
-    // trust. Forward once and let the upstream arbitrate the size (the #496/#1839/
-    // #2313 house pattern): success settles a usage baseline, a 4xx overflow arms
-    // one (armOverflowShrink), and honest metering + fail-fast resume from the next
-    // request. A mathematically-doomed body (#2490 byte math on the POST-FOLD
-    // payload) fails fast with 413 instead of burning a multi-MB guaranteed-400
-    // forward. This replaces the old char-count reject-forward gate, which
-    // fail-fasted a successfully-folded payload that actually fit (#3146).
-    // #4185: the gate above keyed on unknownBaseline, whose `anonymous &&`
-    // (#553 trigger-side concern) excluded IDENTIFIED fresh sessions — the
-    // dsh/codex/claude-code lanes stamp their own session ids, so their first
-    // over-headroom request skipped this gate and hit the final fail-fast;
-    // #3846 pinned every retry and the session was dead from message one
-    // (2026-10-21 raccoon incident: ~227K est vs the 192001 headroom target
-    // while payload + clamped output budget fit the 256000 native window).
-    // Two more arms, same internals: noUpstreamEvidence extends "zero
-    // evidence → arbitrate" to identified fresh sessions — but only for a
-    // DETERMINISTIC exhaustion (zero compressible ranges after maximum
-    // folding, #4185's shape): a relay-dependent failure (transient summary
-    // 503/429/524, empty or truncated summaries) keeps the classic 502
-    // fail-fast, because the walk may succeed once the relay recovers and
-    // forwarding an over-window payload then would only hammer the upstream
-    // (#301/#726). nativeFitAfterClamp forwards whenever the OUTBOUND body
-    // (already #453/#2096-clamped in prepare) plus its declared output budget
-    // fits the NATIVE window — the headroom reservation is a policy
-    // preference, not a physical limit, and with nothing left to fold the
-    // choice is a smaller output budget vs a dead session. statedWall > 0
-    // (the upstream already stated its overflow wall on record) keeps the
-    // native-fit arm closed; doom bytes (#2490) and #3846 guard every arm.
-    const deterministicExhaustion = f?.kind === "exhausted" && f.deterministic;
-    const noUpstreamEvidence = session.stats.lastInputTokens <= 0 && statedWall <= 0 && deterministicExhaustion;
-    const outboundCalibrated = foldedCalibratedSize ?? calibratedPayload;
-    const nativeFitAfterClamp = statedWall <= 0 && outboundBudgetTokens !== undefined && typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0
-        && outboundCalibrated + outboundBudgetTokens <= resolvedNativeWindow;
-    // trustedForward joins the #3146/#4185 arms: for an identified session
-    // with same-origin+model upstream reality, "still over window after
-    // maximum folding" forwards the outbound instead of failing fast (the
-    // doom gates inside this block are bypassed for it, below).
-    if ((unknownBaseline || noUpstreamEvidence || nativeFitAfterClamp || trustedForward) && !growthArmed) {
-        const outMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        // #5000/#4543: the measured body is the stronger reading — if it exceeds
-        // the window no upstream can accept it, whatever the byte floor says
-        // (the floor only sees m.text; #5000's 55.2 MiB wire body and #4543's
-        // 4.1 MiB CJK body both cleared it). Same bar as the #1839 arm above:
-        // the native window when known (a #4185 headroom over-count must not
-        // false-refuse a natively-fitting body), the headroom limit as
-        // fallback. Measured tier first, byte floor below stays as the
-        // fallback for unparseable bodies.
-        // Same text-only rule as the #1839 arm above: image-dominated overage
-        // belongs to the #496/#1800 billing arbitration, never to a local doom.
-        const gateMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
-        if (outboundRawTokens !== undefined && outboundRawTokens > gateMeasuredBar) {
-            // #7537: measured over the local window bar after maximum folding —
-            // forward anyway (same no-estimate-refusal ruling as above).
-            log("warn", `[${session.id}] outbound measures ~${outboundRawTokens.toLocaleString("en-US")} TEXT tokens (${outboundBreakdown ? measuredBreakdownClause(outboundBreakdown) : "by field: n/a"}) over window ${gateMeasuredBar.toLocaleString("en-US")} after ${result.compressedRanges} fold(s) (model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
-            log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
-            return outbound;
-        }
-        const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
-        if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
-            // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
-            log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
-            return outbound;
-        }
-        if (localRefusalHere && !trustedForward) {
-            // #3846: bili already refused this scope locally — do not re-bet on
-            // the estimator; fall through to the fail-fast below. A trusted
-            // forward overrides a stale local refusal: that refusal was an
-            // ESTIMATOR verdict, and recorded upstream reality outranks it.
-            log("warn", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) but this origin/model was locally refused (413) at an equal or wider window — NOT re-forwarding for size arbitration (#3846/#4185)`);
-        } else if (trustedForward) {
-            log("warn", `[${session.id}] identity fast path: local verdict says over-window (~${Math.round(result.payloadEstimate)} tok est after ${result.compressedRanges} fold(s), window ${limit}) — upstream reality (~${session.stats.lastInputTokens} tok, ${evidenceSource} on this origin+model) outranks the local estimate; forwarding the outbound as configured`);
-            return outbound;
-        } else {
-            const viaNativeFit = nativeFitAfterClamp && !noUpstreamEvidence && !unknownBaseline;
-            log("info", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) ${viaNativeFit ? `but the outbound view (~${Math.round(outboundCalibrated)} tok) + clamped output budget ${outboundBudgetTokens ?? 0} fits the native window ${resolvedNativeWindow}` : "with no upstream evidence"} — forwarding once for the upstream to arbitrate size before failing fast (#3146/#4185)`);
-            return outbound;
-        }
-    }
-    // The payload still overflows the window: fail fast with a diagnostic
-    // error instead of forwarding a guaranteed-400 payload (#301).
-    // #3461 problem 2: DETERMINISTIC exhaustion (futile-round math proved no
-    // combination of folds can close the gap regardless of upstream health)
-    // can never succeed for this identical payload — answer it 413 like every
-    // other "can never fit as-is" verdict (#2847 lesson applied to the
-    // exhaustion path; #2921/#3146 doomed-bytes precedent) instead of 502,
-    // which status-code-driven headless hosts read as transient and spin on
-    // forever (field measurement: 5+ doomed rounds). Relay-dependent
-    // exhaustion (empty/truncated/incomplete summaries, budget draws, pool
-    // saturation) stays 502: those walks succeed once the relay recovers.
-    // AND only when bili's own calibrated meter agrees the payload is over the
-    // window (!payloadFitsWindow): when the calibrated estimate FITS but the
-    // walk still ran (char-count trigger arm, overflow-armed baseline), the
-    // doom is a relay-billing artifact bili cannot compute (#496/#767/#857
-    // byte-relay lanes) — bili must not declare structural doom for it; those
-    // lanes keep their 502 fail-fast contract where NOT re-forwarding IS the
-    // protection, not a client spin.
-    // Identity fast path, final net: a DETERMINISTIC exhaustion (futile-round
-    // math — no combination of folds closes the gap, #3461 problem 2) would
-    // answer 413 by the mapping below. For an identified session with
-    // same-origin+model upstream reality, that local doom-math is exactly the
-    // judgment the incident showed unreliable — forward the outbound instead.
-    // Relay-dependent (non-deterministic) exhaustion keeps its 502: that is
-    // bili's own summary relay failing, not a payload verdict.
-    if (trustedForward && f?.kind === "exhausted" && f.deterministic) {
-        log("warn", `[${session.id}] identity fast path: fold walk exhausted deterministically — upstream reality (~${session.stats.lastInputTokens} tok, ${evidenceSource} on this origin+model) outranks the local doom-math; forwarding the outbound as configured (a genuine 400 arms the overflow recovery)`);
-        return outbound;
-    }
-    // #7537 (owner ruling 2026-11-22): a DETERMINISTIC size exhaustion used to
-    // answer 413 — a LOCAL estimate verdict that the ruling supersedes: fold
-    // as far as the walk gets, then FORWARD; the upstream answers with its
-    // own real numbers (annotated in relay.ts). Only relay-side failures keep
-    // a local refusal: the summary relay itself is down (non-deterministic
-    // exhaustion → 502) or the relay hit an upstream 429 (→ 503).
-    if (f?.kind === "exhausted" && f.deterministic && !payloadFitsWindow) {
-        if (statedWall > 0) {
-            // Evidence-based refusal — the one local 413 that survives the
-            // #7537 estimate-refusal ruling: the UPSTREAM itself proved this
-            // wall (a stated overflow number, or its own 400/413 arming at
-            // ~statedWall tok), the futile-round math proves no combination of
-            // folds can close the gap, and bili's calibrated meter agrees the
-            // payload is over the window. This is upstream evidence, not a
-            // local estimate (#3461/#496/#767/#857) — re-forwarding unchanged
-            // bytes would only re-burn the wire and re-teach the same wall.
-            noteLocalRefusal(session, currentOrigin, model, limit);
-            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${statedWall.toLocaleString("en-US")} tok upstream evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
-            restoreRebuiltNudgeOnFailFast();
-            return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
-        }
-        const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
-        log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(fwdMsgs)}`);
-        return outbound;
-    }
-    const status = f?.kind === "upstream" && f.status === 429 ? 503 : 502;
-    // #3918: non-deterministic exhaustion WITH committed progress is not terminal —
-    // the folds persist in the session, so the next attempt starts from a smaller
-    // baseline and continues the fold. Reporting retryable=false told hosts to stop
-    // spinning exactly where each retry makes real progress (incident: 64 effective
-    // folds, every round declared terminal). Deterministic exhaustion keeps today's
-    // verdict: nothing more can fold from this view, so retries are genuinely doomed.
-    const progressContinues = f?.kind === "exhausted" && !f.deterministic && result.compressedRanges > 0;
-    // #3846: a deterministic can-never-fit verdict is local refusal evidence for
-    // #2189: an explicit retryable=false from preflight (credential-shape
-    // rejection — deterministic for the identical payload) overrides the
-    // status-based heuristic below; every other path keeps today's mapping.
-    const retryable = progressContinues ? true : f?.retryable === false ? false : f?.retryable === true || (f?.kind === "upstream" && f.status !== undefined && (f.status === 429 || f.status >= 500));
-    let ffDetail = f?.detail ?? "the payload still exceeds the window after preflight compression";
-    if (progressContinues) {
-        const shortfall = foldedCalibratedSize !== undefined ? Math.max(0, limit - foldedCalibratedSize) : undefined;
-        ffDetail += ` ${result.compressedRanges} range(s) folded this turn persist in the session — the next attempt starts from a smaller baseline and continues the fold${shortfall !== undefined ? ` (~${shortfall.toLocaleString("en-US")} tokens short of the target)` : ""}.`;
-    }
-    restoreRebuiltNudgeOnFailFast();
-    const ff = failFast(status, ffDetail, retryable, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
-    // (#4079) the #726 dead-end cooldown arming was removed with the whole
-    // mechanism — see the block comment where the walk starts. The retry
-    // contract lives entirely in this answer's retryable:false/status.
-    return ff;
+    return evaluatePostFoldOutcome({
+        prepared,
+        outbound,
+        result,
+        res,
+        opts,
+        session,
+        model,
+        limit,
+        statedWall,
+        resolvedNativeWindow,
+        windowShrinkReason,
+        route,
+        upstreamUrl,
+        currentOrigin,
+        anonymous,
+        tokenCount,
+        overheadEstimate,
+        remainingImageTokens,
+        calibratedPayload,
+        foldedCalibratedSize,
+        baselineFloor,
+        kFactor,
+        evidenceSource,
+        trustedForward,
+        unknownBaseline,
+        payloadFitsWindow,
+        localRefusalHere,
+        imageArbitration,
+        reducedImageWire,
+        growthArmed,
+        shrinkNote,
+        fits,
+        clientAborted: clientAbort.signal.aborted,
+        log,
+    });
 }

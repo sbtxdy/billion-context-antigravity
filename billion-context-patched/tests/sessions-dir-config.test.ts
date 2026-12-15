@@ -139,10 +139,10 @@ test("a not-yet-existing target directory is accepted (the store mkdirs it)", ()
     }
 });
 
-test("relative sessions.dir resolves against the process CWD", () => {
+test("relative sessions.dir resolves against the config file directory", () => {
     writeConfig(JSON.stringify({ sessions: { dir: "relative-sessions" } }));
     try {
-        assert.equal(sessionsDir(), path.resolve("relative-sessions"));
+        assert.equal(sessionsDir(), path.resolve(CONFIG_SUBDIR, "relative-sessions"));
     } finally {
         writeConfig("{}");
     }

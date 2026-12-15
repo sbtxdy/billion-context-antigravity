@@ -43,7 +43,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -271,12 +271,90 @@ export function realSuiteArgs(env = process.env) {
 // pre-existing files only warn (a concurrently LIVE bili instance can touch
 // its own sessions mid-run without any test fault).
 
+/** Minimal JSONC stripper (// line comments, /* block comments, trailing commas)
+ *  that respects string literals so URLs like "https://..." stay intact. */
+function parseJsonc(raw) {
+    const text = String(raw ?? "").replace(/^\uFEFF/, "");
+    let out = "";
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const next = text[i + 1];
+        if (inStr) {
+            out += ch;
+            if (esc) esc = false;
+            else if (ch === "\\") esc = true;
+            else if (ch === "\"") inStr = false;
+            continue;
+        }
+        if (ch === "\"") {
+            inStr = true;
+            out += ch;
+            continue;
+        }
+        if (ch === "/" && next === "/") {
+            i += 2;
+            while (i < text.length && text[i] !== "\n") i++;
+            if (i < text.length) out += "\n";
+            continue;
+        }
+        if (ch === "/" && next === "*") {
+            i += 2;
+            while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+            i++;
+            continue;
+        }
+        out += ch;
+    }
+    const cleaned = out.replace(/,\s*([}\]])/g, "$1");
+    return JSON.parse(cleaned);
+}
+
+function readSessionsDirFromConfig(configPath) {
+    if (!configPath || !existsSync(configPath)) return undefined;
+    try {
+        const parsed = parseJsonc(readFileSync(configPath, "utf8"));
+        const entry = parsed?.sessions?.dir;
+        if (typeof entry === "string" && entry.trim().length > 0) {
+            return path.resolve(path.dirname(configPath), entry.trim());
+        }
+    } catch {
+        // Malformed or unreadable config — ignore and fall through to next tier.
+    }
+    return undefined;
+}
+
 /** The PRODUCTION sessions dir as seen by this wrapper (pre-isolation env),
  *  mirroring src/paths.ts sessionsDir(): BILI_SESSIONS_DIR first, then
- *  $XDG_DATA_HOME/billion-context/sessions, then ~/.local/share/.... */
-export function resolveProductionSessionsDir(env = process.env) {
+ *  `sessions.dir` in the active config (BILI_CONFIG_FILE, XDG default config,
+ *  or repo root bili-antigravity.json), then $XDG_DATA_HOME/billion-context/sessions,
+ *  then ~/.local/share/.... */
+export function resolveProductionSessionsDir(env = process.env, opts = {}) {
     const explicit = env.BILI_SESSIONS_DIR;
     if (typeof explicit === "string" && explicit.length > 0) return path.resolve(explicit);
+
+    const xdgCfg = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.length > 0
+        ? path.resolve(env.XDG_CONFIG_HOME)
+        : path.join(homedir(), ".config");
+    const cfgDir = path.join(xdgCfg, "billion-context");
+    const cfgRef = typeof env.BILI_CONFIG_FILE === "string" && env.BILI_CONFIG_FILE.trim().length > 0
+        ? env.BILI_CONFIG_FILE.trim()
+        : undefined;
+    const candidates = [];
+    if (cfgRef) {
+        const isPathLike = cfgRef.includes("/") || cfgRef.includes("\\") || statSync(cfgRef, { throwIfNoEntry: false })?.isFile();
+        candidates.push(isPathLike ? path.resolve(cfgRef) : path.join(cfgDir, `${cfgRef}.json`));
+    } else {
+        candidates.push(path.join(cfgDir, "billion-context.json"));
+        const repoCfg = opts.repoConfigPath === undefined ? path.resolve(ROOT, "..", "bili-antigravity.json") : opts.repoConfigPath;
+        if (typeof repoCfg === "string" && repoCfg.length > 0) candidates.push(path.resolve(repoCfg));
+    }
+    for (const cfgPath of candidates) {
+        const fromCfg = readSessionsDirFromConfig(cfgPath);
+        if (fromCfg) return fromCfg;
+    }
+
     const xdg = typeof env.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.length > 0
         ? path.resolve(env.XDG_DATA_HOME)
         : path.join(homedir(), ".local", "share");

@@ -21,6 +21,7 @@ import {
     evaluateBatchCommitGate,
     replayBatchPruneCommitted,
 } from "../src/batch-prune.js";
+import { resolveModelEntryOnRoute } from "../src/config/routes.js";
 import { base64ImageCost } from "../src/image-tokens.js";
 import { applyLiveZoneIngestClean, createIngestCleanLedger } from "../src/ingest-clean.js";
 import { loadOptions, parseCompressSettings, type CompressSettings } from "../src/config.js";
@@ -439,7 +440,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
     assert.equal(kernelCfg.compressAudit?.dateGrounding, true);
     assert.equal(kernelCfg.compressAudit?.redactSecrets, true);
 
-    const claudeModelRaw = antigravity?.models?.["claude-opus-5-5-high"]?.compress;
+    const claudeModelRaw = (resolveModelEntryOnRoute(antigravity as Parameters<typeof resolveModelEntryOnRoute>[0], "claude-opus-5-5-high").entry as { compress?: unknown } | undefined)?.compress;
     assert.ok(claudeModelRaw);
     const claudeModelParsed = parseCompressSettings(claudeModelRaw);
     assert.ok(claudeModelParsed);

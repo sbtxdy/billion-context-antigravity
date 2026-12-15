@@ -9,6 +9,7 @@ export default defineConfig({
   format: ["esm"],
   dts: false,
   clean: false,
+  splitting: false,
   sourcemap: true,
   target: "es2022",
 });

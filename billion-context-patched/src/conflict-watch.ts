@@ -150,20 +150,6 @@ function isSuspectedEvent(e: ConflictEvent): boolean {
     return e.kind === "third-party-plugin" && e.detail.endsWith("[suspected]");
 }
 
-// #2545: evidence tiers. NEUTRAL = records naming things that are NOT second
-// compressors by verification: bili's own siblings (stand down while bili drives
-// the session, #2261) and verified non-compressing plugins (#2324/#2545/#2969).
-// CONFIRMED = bili identified who rewrote the conversation: a detected
-// native-compaction landing, or a plugin finding that is not name-only
-// [suspected]. UNCONFIRMED SIGNALS = observations consistent with external
-// rewriting whose CAUSE is not identified: unannounced rewrites (ref coverage
-// dropped) and orphan reaps (summarized content left the client history).
-// Severity surfaces must grade by tier — cross-session aggregate counts of
-// unconfirmed signals are NOT evidence of same-conversation double compression.
-function isNeutralEvent(_e: ConflictEvent): boolean {
-    return false;
-}
-
 function isConfirmedConflictEvent(e: ConflictEvent): boolean {
     // #2709: an attributed (inferred) native-compaction landing is confirmed enough to
     // stop the "hunt for a second compressor" errand — bili saw no checkpoint marker, so
@@ -174,7 +160,7 @@ function isConfirmedConflictEvent(e: ConflictEvent): boolean {
     // evidence. Warned-on-impact policy (#2912): a fully-handled ledger must not alarm.
     if (e.kind === "native-compaction-inferred") return true;
     if (e.kind !== "third-party-plugin") return false;
-    return !isNeutralEvent(e) && !isSuspectedEvent(e);
+    return !isSuspectedEvent(e);
 }
 
 export function formatConflictSection(events: ConflictEvent[], now: number = Date.now(), client?: string): string[] {
@@ -185,23 +171,22 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     const { active, historical } = splitConflictEvents(events, now);
     // #2545: tier the ledger BEFORE choosing framing — the double-compression
     // claim in the header is only made when confirmed evidence is present.
-    const meaningful = events.filter((e) => !isNeutralEvent(e));
-    const confirmed = meaningful.filter(isConfirmedConflictEvent);
+    const confirmed = events.filter(isConfirmedConflictEvent);
     const foreignConfirmed = confirmed.some((e) => e.kind === "third-party-plugin");
     // #2709/#2912: only an attribution-only (inferred) landing reaches the confirmed tier —
     // a marker-detected landing (`native-compaction`) is already rebased onto (#2372/#2432)
     // and is instead handled by the dedicated handledNativeOnly branch below.
     const nativePresent = confirmed.some((e) => e.kind === "native-compaction-inferred");
-    const signals = meaningful.filter((e) => e.kind === "unannounced-rewrite" || e.kind === "orphan-reap");
+    const signals = events.filter((e) => e.kind === "unannounced-rewrite" || e.kind === "orphan-reap");
     // #2802 review: identity-orphan-only ledgers are bili's own confirmed
     // diagnostic (host lane lost its identity stamp — #2791 family), not a
     // second-compressor hunt; the plugin-hunt tiers below would misframe them.
     // Gated to orphan-only so mixed ledgers keep their existing tier verbatim.
-    const orphanOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "identity-orphan");
-    // #2912: a ledger whose every meaningful event is a marker-detected native-compaction
+    const orphanOnly = events.length > 0 && events.every((e) => e.kind === "identity-orphan");
+    // #2912: a ledger whose every event is a marker-detected native-compaction
     // landing was fully rebased onto (#2372/#2432) — handled, no ongoing risk. Gated to the
     // pure case so mixed ledgers keep their existing tier verbatim.
-    const handledNativeOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "native-compaction");
+    const handledNativeOnly = events.length > 0 && events.every((e) => e.kind === "native-compaction");
     const activeConfirmed = confirmed.some((e) => now - e.at <= CONFLICT_ACTIVE_WINDOW_MS);
     lines.push(`COMPRESSION CONFLICTS — ${events.length} event(s) in this session (${active.length} active · ${historical.length} historical; active = within ${CONFLICT_ACTIVE_WINDOW_MS / 86_400_000} days). ${foreignConfirmed || nativePresent
         ? "Two compressors on one conversation (bili + another compression plugin — third-party or bili's own sibling — or client native compaction) double-compress and corrupt message refs:"
@@ -224,8 +209,8 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     //   pure [suspected]         -> #1736 soft wording
     //   unconfirmed signals      -> "cause not identified" framing, never imperative
     let advice: string;
-    if (meaningful.length === 0) {
-        advice = "Every event above names bili's OWN sibling extension (billion-context-pi / opencode-acp) or a verified non-compressing plugin (a read-only viewer/tool, or a protocol adapter whose name merely collides with a compression keyword — e.g. 'acp' meaning Agent Client Protocol): while bili drives the session the sibling stands down automatically (BILLION_CONTEXT_NATIVE marker in native mode, /bili/ baseUrl self-check otherwise) and the verified plugin does not compress anything, so no second compressor is active. Verify your bili/sibling versions are recent, then clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear.";
+    if (events.length === 0) {
+        advice = "No compression conflicts recorded in this session.";
     } else if (foreignConfirmed) {
         advice = activeConfirmed
             ? "Keep exactly ONE compressor per conversation: remove/disable the other plugin (or its native auto-compaction), then start a fresh session."
@@ -276,9 +261,9 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     // above already covers what to do. Confirmed, unconfirmed-signal, and MIXED
     // ledgers (incl. orphan+suspected, kept verbatim by the #2802-review gate)
     // keep the footer.
-    const pureSuspectedTier = meaningful.length > 0 && confirmed.length === 0 && signals.length === 0
-        && !meaningful.some((e) => e.kind === "identity-orphan");
-    if (meaningful.length > 0 && !orphanOnly && !pureSuspectedTier) {
+    const pureSuspectedTier = events.length > 0 && confirmed.length === 0 && signals.length === 0
+        && !events.some((e) => e.kind === "identity-orphan");
+    if (events.length > 0 && !orphanOnly && !pureSuspectedTier) {
         lines.push("", `Fix${client ? ` (${client})` : ""}: ${conflictRemediation(client)}`);
         lines.push(CONFLICT_DOCS_POINTER);
     }

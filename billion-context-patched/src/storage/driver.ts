@@ -63,8 +63,10 @@ interface OpenedDatabase {
 }
 
 class SqliteDriverError extends Error {
-    constructor(message: string, readonly engine: SqliteEngineName) {
+    readonly engine: SqliteEngineName;
+    constructor(message: string, engine: SqliteEngineName) {
         super(`[storage:${engine}] ${message}`);
+        this.engine = engine;
     }
 }
 
