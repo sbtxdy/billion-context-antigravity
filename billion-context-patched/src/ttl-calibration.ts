@@ -17,6 +17,7 @@ const DEFAULT_STATUS_TTL_MS = 300_000;
 const DEFAULT_LEDGER_TTL_GAP_MS = 600_000;
 const MIN_CALIBRATED_TTL_MS = 300_000;
 const MAX_CALIBRATED_TTL_MS = 3_600_000;
+const MAX_IDLE_COLD_CALIBRATED_MS = 25 * 60_000;
 const MIN_WARM_GAP_MS = 30_000;
 const MIN_COLD_GAP_MS = 60_000;
 const MAX_SAMPLES_PER_KEY = 64;
@@ -348,9 +349,11 @@ export function getEffectiveTtlThresholdMs(upstream?: string, model?: string): n
  * Conservative empirical threshold after which the upstream prompt cache for
  * `(upstream, modelFamily)` is reliably past its TTL expiry. Requires at least
  * 3 warm hits and 2 clean cold misses above the observed warm bound (`warmMaxMs`,
- * filtering out mid-window random evictions), taking an upper median capped at
- * 60 min (or `warmMaxMs` when larger) times a safety multiplier so hot caches
- * are never broken prematurely. Returns `null` when uncalibrated or noisy.
+ * filtering out mid-window random evictions and isolated warm outliers), taking
+ * a 20th-percentile anchor capped at 25 min when `warmBoundMs < 25 min` (or
+ * 60 min / `warmBoundMs + 1` when longer) times a safety multiplier so hot
+ * caches are never broken prematurely while single long-idle/sleep outliers
+ * cannot inflate the threshold. Returns `null` when uncalibrated or noisy.
  */
 export function getConfirmedColdThresholdMs(
     upstream?: string,
@@ -374,16 +377,17 @@ export function getConfirmedColdThresholdMs(
     let warmBoundMs = warmGaps[warmGaps.length - 1]!;
     let coldAboveWarm = coldGaps.filter((g) => g > warmBoundMs);
     if (coldAboveWarm.length < 2 || coldAboveWarm.length < Math.ceil(coldGaps.length * 0.5)) {
-        // Resist a single isolated warm outlier (e.g. sleep/wake clock skew >= 2.5x the
-        // second-longest warm gap) blinding an otherwise mature, clean bucket for 7 days,
-        // without downgrading corroborated multi-sample long-TTL tails or noisy relays.
-        if (warmGaps.length >= 8) {
+        // Resist a single isolated warm outlier (e.g. sleep/wake clock skew >= 3x for
+        // 4..7 warm samples or >= 2.5x for >= 8 warm samples) blinding a clean bucket
+        // for 7 days, without downgrading corroborated multi-sample long-TTL tails.
+        if (warmGaps.length >= 4) {
             const secondMaxMs = warmGaps[warmGaps.length - 2]!;
-            if (warmBoundMs >= secondMaxMs * 2.5) {
+            const outlierRatio = warmGaps.length >= 8 ? 2.5 : 3;
+            if (warmBoundMs >= secondMaxMs * outlierRatio) {
                 const coldAboveSecond = coldGaps.filter((g) => g > secondMaxMs);
                 if (
-                    coldAboveSecond.length >= 3 &&
-                    coldAboveSecond.length >= Math.ceil(coldGaps.length * 0.75)
+                    coldAboveSecond.length >= 2 &&
+                    coldAboveSecond.length >= Math.ceil(coldGaps.length * 0.65)
                 ) {
                     warmBoundMs = secondMaxMs;
                     coldAboveWarm = coldAboveSecond;
@@ -395,9 +399,12 @@ export function getConfirmedColdThresholdMs(
         return null;
     }
 
-    const medianIdx = Math.ceil((coldAboveWarm.length - 1) * 0.5);
-    const rawColdAnchorMs = coldAboveWarm[medianIdx]!;
-    const cappedColdAnchorMs = Math.min(rawColdAnchorMs, Math.max(MAX_CALIBRATED_TTL_MS, warmBoundMs));
+    const anchorIdx = Math.floor((coldAboveWarm.length - 1) * 0.2);
+    const rawColdAnchorMs = coldAboveWarm[anchorIdx]!;
+    const cappedColdAnchorMs =
+        warmBoundMs < MAX_IDLE_COLD_CALIBRATED_MS
+            ? Math.min(rawColdAnchorMs, MAX_IDLE_COLD_CALIBRATED_MS)
+            : Math.min(rawColdAnchorMs, Math.max(MAX_CALIBRATED_TTL_MS, warmBoundMs + 1));
     const anchorMs = Math.max(cappedColdAnchorMs, warmBoundMs, MIN_CALIBRATED_TTL_MS);
     const rawMult =
         typeof safetyMultiplier === "number" && Number.isFinite(safetyMultiplier)

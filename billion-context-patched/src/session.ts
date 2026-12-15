@@ -331,6 +331,9 @@ export type Session = {
          *  fold-boundary prune or Round 2 exit so a failed Round 2 cannot leave
          *  a phantom fold-piggyback armed for a later un-folded turn. */
         pendingFoldPrune?: boolean;
+        /** Block IDs created or rewritten by the pending compress fold; used by
+         *  fold-piggyback batch-prune to protect the hot prefix ahead of the fold. */
+        pendingFoldBlockIds?: string[];
         /** Current effective in-context token count at last processTurn — for usage-grade sources this is the post-fold wire footprint (provenance in contextTokensSource), never the unfolded local history size and never cumulative billing (#2837). */
         contextTokens: number;
         /** #1839: provenance of contextTokens — "usage" = billing-grade
@@ -1724,6 +1727,7 @@ export function resetSessionCompression(session: Session): void {
     clearResidentWeight(session);
     session.incomingImageIndex = undefined;
     delete session.stats.pendingFoldPrune;
+    delete session.stats.pendingFoldBlockIds;
     session.ccrReconcilePending = false;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.

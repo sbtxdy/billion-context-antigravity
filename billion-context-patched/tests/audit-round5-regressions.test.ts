@@ -336,7 +336,7 @@ test("AC-R5-A4: estimate-mode postFoldPostReplay does not double-subtract ccrNew
         const t2 = [
             ...structuredClone(seedT1),
             { role: "model", parts: [{ text: "ok" }] },
-            ...makeGoogleReadTurn(1, 190_000), // ~47.5K tok in egressMessages (outside tail!)
+            ...makeGoogleReadTurn(1, 210_000), // ~52.5K tok (>=50K hardCliff) in egressMessages (outside tail!)
             { role: "model", parts: [{ text: makeText("tail-mid", 2_400) }] }, // > 500 protectRecentTokens
             { role: "user", parts: [{ text: "continue" }] },
         ];
@@ -461,8 +461,8 @@ test("AC-R5-B1: pre-processTurn replay prevents phantom pendingT1 across all 4 b
             { role: "user", parts: [{ text: "continue" }] },
         ];
 
-        // Turn 1 triggers batch-prune across all 4 strategy families at 69% usage
-        session.stats.lastInputTokens = 360_000;
+        // Turn 1 triggers batch-prune across all 4 strategy families including Pass C (excludeTools) at hardCliff (>=75%)
+        session.stats.lastInputTokens = 400_000;
         session.stats.lastInputTokensSource = "usage";
         await prepareGoogle(
             { contents: structuredClone(contents) },
@@ -927,11 +927,11 @@ test("AC-R5-C4: bili-antigravity.json resolves claude-sonnet-5-5 and variant suf
         const merged = resolveCompress(routes, upstream, modelName, globalCompress);
         assert.equal(merged.modelContextLimit, 840_000);
         assert.equal(merged.maxContextLimit, "72%");
-        assert.equal(merged.emergencyThresholdPercent, "88%");
+        assert.equal(merged.emergencyThresholdPercent, "90%");
         assert.equal(merged.nudgeMinUsage, "56%");
         assert.deepEqual(merged.priceProfile, { w: 1.25, r: 0.1, q: 5 });
-        assert.equal(merged.batchPrune?.snipTriggerRatio, 0.84);
-        assert.equal(merged.batchPrune?.snipTargetRatio, 0.70);
+        assert.equal(merged.batchPrune?.snipTriggerRatio, 0.86);
+        assert.equal(merged.batchPrune?.snipTargetRatio, 0.76);
 
         const cfg = applyCompressSettings(defaultConfig(limit!), limit!, merged);
         assert.equal(cfg.modelContextLimit, 840_000);

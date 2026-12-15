@@ -378,6 +378,7 @@ async function forwardCaptured({
                     }
                     if (activePrepared.session.stats.pendingFoldPrune === true) {
                         activePrepared.session.stats.pendingFoldPrune = false;
+                        activePrepared.session.stats.pendingFoldBlockIds = undefined;
                     }
                 }
             }

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import tls from "node:tls";
 import { Pool, ProxyAgent } from "undici";
@@ -66,7 +66,10 @@ type UpstreamConnectionStatus = {
 const dispatcherCache = new Map<string, ProxyAgent>();
 let dispatcherCaIdentity: string | undefined;
 let lastConnection: UpstreamConnectionStatus = {};
+const WINDOWS_PROXY_TTL_MS = 30_000;
 let windowsProxyCache: { at: number; value: WindowsSystemProxy } | undefined;
+let windowsProxyRefreshInFlight = false;
+let windowsProxyResetGeneration = 0;
 
 function defaultPort(protocol: string): number {
     return protocol === "https:" ? 443 : 80;
@@ -252,25 +255,67 @@ function registryValue(output: string, name: string): string | undefined {
     return output.match(new RegExp(`^\\s*${escaped}\\s+REG_\\w+\\s+(.+)$`, "mi"))?.[1]?.trim();
 }
 
+function parseWindowsRegistryOutput(output: string): WindowsSystemProxy {
+    const enabledRaw = registryValue(output, "ProxyEnable");
+    const enabled = enabledRaw === "0x1" || enabledRaw === "1";
+    const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
+    const bypass = registryValue(output, "ProxyOverride");
+    const autoConfigUrl = registryValue(output, "AutoConfigURL");
+    return {
+        enabled,
+        ...staticProxy,
+        ...(bypass ? { bypass } : {}),
+        ...(autoConfigUrl ? { autoConfigUrl } : {}),
+    };
+}
+
+/** Non-blocking background refresh of Windows Internet Settings registry proxy.
+ *  Single-flight guarded with a 30s TTL so default-direct hot paths never block
+ *  the event loop on synchronous `reg.exe` spawns. */
+function scheduleWindowsProxyRefresh(): void {
+    if (process.platform !== "win32") return;
+    const now = Date.now();
+    if (windowsProxyCache && now - windowsProxyCache.at < WINDOWS_PROXY_TTL_MS) return;
+    if (windowsProxyRefreshInFlight) return;
+    windowsProxyRefreshInFlight = true;
+    const gen = windowsProxyResetGeneration;
+    try {
+        const child = execFile(
+            "reg",
+            [
+                "query",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            ],
+            { encoding: "utf8", windowsHide: true, timeout: 3000 },
+            (err, stdout) => {
+                if (gen !== windowsProxyResetGeneration) return;
+                windowsProxyRefreshInFlight = false;
+                const value: WindowsSystemProxy = !err && typeof stdout === "string"
+                    ? parseWindowsRegistryOutput(stdout)
+                    : { enabled: false };
+                windowsProxyCache = { at: Date.now(), value };
+            },
+        );
+        child.unref();
+    } catch {
+        if (gen === windowsProxyResetGeneration) {
+            windowsProxyRefreshInFlight = false;
+            windowsProxyCache = { at: Date.now(), value: { enabled: false } };
+        }
+    }
+}
+
 function readWindowsSystemProxy(): WindowsSystemProxy {
     if (process.platform !== "win32") return { enabled: false };
     const now = Date.now();
-    if (windowsProxyCache && now - windowsProxyCache.at < 5000) return windowsProxyCache.value;
+    if (windowsProxyCache && now - windowsProxyCache.at < WINDOWS_PROXY_TTL_MS) return windowsProxyCache.value;
     let value: WindowsSystemProxy = { enabled: false };
     try {
         const output = execFileSync("reg", [
             "query",
             "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
         ], { encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] });
-        const enabledRaw = registryValue(output, "ProxyEnable");
-        const enabled = enabledRaw === "0x1" || enabledRaw === "1";
-        const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
-        value = {
-            enabled,
-            ...staticProxy,
-            ...(registryValue(output, "ProxyOverride") ? { bypass: registryValue(output, "ProxyOverride") } : {}),
-            ...(registryValue(output, "AutoConfigURL") ? { autoConfigUrl: registryValue(output, "AutoConfigURL") } : {}),
-        };
+        value = parseWindowsRegistryOutput(output);
     } catch {
     }
     windowsProxyCache = { at: now, value };
@@ -307,7 +352,12 @@ export function resolveProxyDecision(
         // failure diagnostics can name the skipped proxy. Egress stays direct
         // either way — only the diagnostic payload changes (#346/#357 intact).
         if (!fallback.defaultDirect) return { source: "direct" };
-        const peek = autoDetectProxy(target, fallback);
+        // Never invoke synchronous `reg.exe` on the default-direct hot path:
+        // read the in-memory snapshot (or empty sentinel) and refresh in the
+        // background when missing/stale. Explicit test injections stay verbatim.
+        const peekSystemProxy = fallback.systemProxy ?? (windowsProxyCache ? windowsProxyCache.value : { enabled: false });
+        if (!fallback.systemProxy) scheduleWindowsProxyRefresh();
+        const peek = autoDetectProxy(target, { ...fallback, systemProxy: peekSystemProxy });
         return peek.proxy ? { source: "direct", skippedProxy: { proxy: peek.proxy, source: peek.source } } : { source: "direct" };
     }
     const explicit = parseHttpProxy(globalProxy, fallback.biliPort)?.url;
@@ -703,5 +753,7 @@ export function _resetUpstreamProxyForTest(): void {
     resetProxyCache();
     lastConnection = {};
     windowsProxyCache = undefined;
+    windowsProxyRefreshInFlight = false;
+    windowsProxyResetGeneration++;
     warnedUnsupportedSchemes.clear();
 }

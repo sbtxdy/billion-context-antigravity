@@ -2367,18 +2367,21 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
         }
         if (req.url === "/__bili/config/reload" && req.method === "POST") {
             reloadCalls++;
-            if (reloadMode === "bad") {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "invalid json" }));
-                return;
-            }
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({
-                ok: true,
-                count: 1,
-                configRestartRequired: reloadMode === "restartReq",
-                lastConfigReloadedAt: Date.now(),
-            }));
+            req.resume();
+            req.once("end", () => {
+                if (reloadMode === "bad") {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: false, error: "invalid json" }));
+                    return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                    ok: true,
+                    count: 1,
+                    configRestartRequired: reloadMode === "restartReq",
+                    lastConfigReloadedAt: Date.now(),
+                }));
+            });
             return;
         }
         res.writeHead(404);

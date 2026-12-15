@@ -553,11 +553,12 @@ export function createGoogleAdapter(
                 }),
             );
             const tagFilter = makeFilter();
+            let emittedVisibleChars = 0;
+            const noteVisible = (s: string) => { const t = s.trim(); if (t.length > 0) emittedVisibleChars += t.length; };
+            const isEchoDroppedAll = () => !sawOpaqueOutput && tagFilter.stats().dropCount > 0 && emittedVisibleChars === 0;
             const flushFilter = function* (): Generator<ParsedStreamEvent> {
                 const tail = tagFilter.flush();
-                if (tail.length > 0) {
-                    yield { kind: "text", delta: tail, raw: buildChunk([{ text: tail }]) } as ParsedStreamEvent;
-                }
+                if (tail.length > 0) { noteVisible(tail); yield { kind: "text", delta: tail, raw: buildChunk([{ text: tail }]) } as ParsedStreamEvent; }
             };
             // #7416: the turn-bleed breaker watches the visible text channel
             // ahead of the tag-echo filter (it needs the raw follower bytes
@@ -568,9 +569,7 @@ export function createGoogleAdapter(
                 const tail = bleed.flush();
                 if (tail.length > 0) {
                     const clean = tagFilter.push(tail);
-                    if (clean.length > 0) {
-                        yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
-                    }
+                    if (clean.length > 0) { noteVisible(clean); yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent; }
                 }
             };
             let callIndex = 0;
@@ -952,10 +951,9 @@ export function createGoogleAdapter(
                         editedParts[i] = { ...part, text: clean };
                     }
                     if (clean.length === 0) continue;
+                    noteVisible(clean);
                     partEvents.push({
-                        kind: "text",
-                        delta: clean,
-                        rawHandled: true,
+                        kind: "text", delta: clean, rawHandled: true,
                         ...(signed ? { rawGooglePart: part } : {}),
                         ...(i > 0 ? { partBoundary: true } : {}),
                     });
@@ -1067,7 +1065,7 @@ export function createGoogleAdapter(
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
                         yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
-                        yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}), ...(isEchoDroppedAll() ? { echoDroppedAll: true } : {}) } as ParsedStreamEvent;
                     } else {
                         const contExtra: Record<string, unknown> = {};
                         if (latestContinuationTop) {
@@ -1083,6 +1081,7 @@ export function createGoogleAdapter(
                             finishReason,
                             ...(truncated ? { truncated: true } : {}),
                             ...(thinking ? { thinking: true } : {}),
+                            ...(isEchoDroppedAll() ? { echoDroppedAll: true } : {}),
                             ...(Object.keys(contExtra).length > 0 ? { terminalExtra: contExtra } : {}),
                         } as ParsedStreamEvent;
                     }
@@ -1142,7 +1141,7 @@ export function createGoogleAdapter(
                 maybeWarnDegenerate("STOP");
                 maybeSummarizeStrips();
                 loggerLog("warn", "[tag-echo] turn-bleed: truncated response at hallucinated user turn");
-                yield { kind: "done", finishReason: "STOP" } as ParsedStreamEvent;
+                yield { kind: "done", finishReason: "STOP", ...(isEchoDroppedAll() ? { echoDroppedAll: true } : {}) } as ParsedStreamEvent;
             }
             // A stream that died mid-flight still has to hand the client the
             // usage it reported, and a held-back filter tail must not be lost.

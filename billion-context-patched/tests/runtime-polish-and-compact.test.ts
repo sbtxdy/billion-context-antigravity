@@ -27,12 +27,14 @@ import { startServer } from "../src/server.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import {
     _resetSessionsForTest,
+    acquireInFlight,
     closeSessionStorage,
     flushAllSessions,
     getSession,
     initSessions,
     listSessions,
     markDirty,
+    releaseInFlight,
 } from "../src/session.ts";
 import { settleUsageReport } from "../src/cache-ledger.ts";
 import { planIngest, toLegacyLike } from "../src/storage/ingest.ts";
@@ -526,7 +528,7 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
         });
         assert.equal(badVacuum.status, 400);
 
-        // First compact pass: backs up first, compresses legacy content + legacy block b2, sweeps orphan, shrinks file
+        // First compact pass with default `{}`: backs up first, compresses legacy content + legacy block b2, sweeps orphan, defaults to vacuum="none" (never blocks live traffic with exclusive full VACUUM)
         const firstRes = await rawHttpRequest({
             port,
             method: "POST",
@@ -542,10 +544,55 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
         assert.ok(firstBody.contentCompressed >= 31, `expected >=31 legacy content rows compacted, got ${firstBody.contentCompressed}`);
         assert.equal(firstBody.blocksCompressed, 3, "expected verified b2 + b3 deduplicated to NULL and diverged b4 inline-compressed");
         assert.equal(firstBody.zeroRefDeleted, 1, "expected zero-ref orphan to be collected");
-        assert.equal(firstBody.vacuumed, "full");
-        assert.ok(firstBody.bytesAfter < firstBody.bytesBefore, `expected file shrink: ${firstBody.bytesBefore} -> ${firstBody.bytesAfter}`);
+        assert.equal(firstBody.vacuumed, "none");
 
-        // Second compact pass: idempotent (zero new rows compressed)
+        // Full VACUUM must be refused with 409 while any request is in flight (both /storage/compact and /storage/gc)
+        const busySession = getSession("s-compact-inflight-guard");
+        acquireInFlight(busySession);
+        try {
+            const busyCompactRes = await rawHttpRequest({
+                port,
+                method: "POST",
+                path: "/__bili/storage/compact",
+                hostHeader: `127.0.0.1:${port}`,
+                body: JSON.stringify({ vacuum: "full" }),
+            });
+            assert.equal(busyCompactRes.status, 409, `expected 409 while inFlight > 0, got ${busyCompactRes.status}: ${busyCompactRes.body}`);
+            const busyCompactBody = JSON.parse(busyCompactRes.body) as { ok: boolean; error: string; inFlight: number };
+            assert.equal(busyCompactBody.ok, false);
+            assert.ok(busyCompactBody.inFlight >= 1);
+            assert.match(busyCompactBody.error, /full VACUUM/i);
+
+            const busyGcRes = await rawHttpRequest({
+                port,
+                method: "POST",
+                path: "/__bili/storage/gc",
+                hostHeader: `127.0.0.1:${port}`,
+                body: JSON.stringify({ vacuum: "full" }),
+            });
+            assert.equal(busyGcRes.status, 409, `expected 409 for /storage/gc vacuum=full while inFlight > 0, got ${busyGcRes.status}: ${busyGcRes.body}`);
+            const busyGcBody = JSON.parse(busyGcRes.body) as { ok: boolean; error: string; inFlight: number };
+            assert.equal(busyGcBody.ok, false);
+            assert.ok(busyGcBody.inFlight >= 1);
+        } finally {
+            releaseInFlight(busySession);
+        }
+
+        // Explicit `{ vacuum: "full" }` pass when idle: reclaims freelist pages and shrinks the DB file
+        const fullRes = await rawHttpRequest({
+            port,
+            method: "POST",
+            path: "/__bili/storage/compact",
+            hostHeader: `127.0.0.1:${port}`,
+            body: JSON.stringify({ vacuum: "full" }),
+        });
+        assert.equal(fullRes.status, 200, `explicit full compact failed: ${fullRes.body}`);
+        const fullBody = JSON.parse(fullRes.body) as StorageCompactResult & { ok: boolean };
+        assert.equal(fullBody.ok, true);
+        assert.equal(fullBody.vacuumed, "full");
+        assert.ok(fullBody.bytesAfter < fullBody.bytesBefore, `expected file shrink: ${fullBody.bytesBefore} -> ${fullBody.bytesAfter}`);
+
+        // Third compact pass: idempotent (zero new rows compressed, default vacuum="none")
         const secondRes = await rawHttpRequest({
             port,
             method: "POST",
@@ -558,6 +605,7 @@ test("AC-4: inline blocks.summary_bytes compresses transparently, legacy rows co
         assert.equal(secondBody.contentCompressed, 0);
         assert.equal(secondBody.blocksCompressed, 0);
         assert.equal(secondBody.zeroRefDeleted, 0);
+        assert.equal(secondBody.vacuumed, "none");
 
         // Close server + store and verify all blocks and messages read back byte-identical
         await closeServer(proxy);

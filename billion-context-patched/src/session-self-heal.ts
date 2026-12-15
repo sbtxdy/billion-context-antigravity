@@ -89,6 +89,23 @@ export function nudgeSuppressed(session: Session): boolean {
     return selfHealOf(session)?.action === "suppress-nudge";
 }
 
+/** Clear an active `nudge-idle` suppression and reset the in-memory idle streak
+ *  so the nudge channel can re-open (e.g. after emergency-snip touches
+ *  soft-excluded tools or enters a sawtooth streak). Never touches
+ *  `plugin-lane-gone` remedies. */
+export function clearNudgeIdleSuppression(session: Session): boolean {
+    const sh = selfHealOf(session);
+    if (sh?.detected !== "nudge-idle" || sh.action !== "suppress-nudge") {
+        return false;
+    }
+    clearSelfHeal(session);
+    const st = counters.get(session);
+    if (st !== undefined) {
+        st.idleStreak = 0;
+    }
+    return true;
+}
+
 
 function clearSelfHeal(session: Session): void {
     delete session.metadata["selfHeal"];

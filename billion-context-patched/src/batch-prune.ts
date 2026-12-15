@@ -191,6 +191,15 @@ interface ApplyBatchPruneOptions {
     config?: Partial<BatchPruneConfig>;
     ledger?: BatchPruneLedger;
     foldJustCommitted?: boolean;
+    /** Optional minimum message index eligible for free fold-piggyback commits
+     *  (protects the hot prefix ahead of the newly materialized fold summary). */
+    freeRewriteFromIndex?: number;
+    /** Optional calibrated scale factor (`[0.5, 2.5]`, default `1`) converting
+     *  raw chars/4 savings estimates into billing-grade token units for snip sizing. */
+    savingsScale?: number;
+    /** When true, soft-excluded `excludeTools` (passC/passD) are only scanned by
+     *  emergency-snip once usage reaches `hardCliffRatio` (defaults to false). */
+    snipExcludeToolsOnlyAtHardCliff?: boolean;
     /** Whether to advance `ledger.turnCounter` by 1 (default true; pass false
      *  for in-loop fold-piggyback passes within the same client turn). */
     advanceTurn?: boolean;
@@ -1583,7 +1592,8 @@ function buildRetrieveExportPruneCandidate(params: {
     const stubText = `[acp-pruned: file read of exported CCR payload #${params.exportRef.ref} (${params.exportRef.path}) — read that exported file directly if needed]`;
     const stubTokens = params.countTokens(stubText);
     const savedTokens = Math.max(0, tokens - stubTokens);
-    if (savedTokens <= 0) return undefined;
+    const minNetSavings = Math.max(Math.min(150, Math.round(tokens * 0.5)), Math.round(tokens * 0.35));
+    if (savedTokens <= 0 || savedTokens < minNetSavings) return undefined;
     return {
         messageId: params.msg.id,
         messageIndex: params.messageIndex,
@@ -1635,7 +1645,8 @@ function buildArchivedToolFoldCandidate(params: {
     });
     const stubTokens = params.countTokens(stubText);
     const savedTokens = Math.max(0, tokens - stubTokens);
-    if (savedTokens <= 0) return undefined;
+    const minNetSavings = Math.max(Math.min(150, Math.round(tokens * 0.5)), Math.round(tokens * 0.35));
+    if (savedTokens <= 0 || savedTokens < minNetSavings) return undefined;
     const storeSpec: StoreSpec = {
         ref: params.ref,
         rawId: params.msg.id,
@@ -2879,6 +2890,9 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         messageTokens,
         cachedPrefixTokens,
         freeRewrite: freeRewriteBase,
+        ...(!isIdleColdCache && opts.foldJustCommitted === true && typeof opts.freeRewriteFromIndex === "number"
+            ? { freeRewriteFromIndex: opts.freeRewriteFromIndex }
+            : {}),
         evaluateGate: (subSavings, affectedPrefixTokens) =>
             evaluateBatchCommitGate({
                 foldJustCommitted: opts.foldJustCommitted === true,
@@ -2908,12 +2922,6 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0
             ? Math.max(0, nextTurn - baseLedger.lastSnipTurn)
             : Number.POSITIVE_INFINITY;
-    let recentSnipStreak = decaySnipSawtoothStreak(
-        baseLedger.recentSnipStreak ?? 0,
-        turnsSinceLastSnipBase,
-        cfg.minCooldownTurns,
-        freeRewriteBase,
-    );
     let firstMutatedIndex: number | undefined;
     const newlyCommitted: Array<{ messageId: string; savedTokens: number }> = [];
 
@@ -2941,11 +2949,25 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         }
     }
 
+    let recentSnipStreak = decaySnipSawtoothStreak(
+        baseLedger.recentSnipStreak ?? 0,
+        turnsSinceLastSnipBase,
+        cfg.minCooldownTurns,
+        freeRewriteBase && (opts.foldJustCommitted === true || committedNow > 0),
+    );
+
     // 4. Lossless 0-LLM emergency snip when context exceeds snipTriggerRatio.
     //    Pre-plan all snip candidates BEFORE mutating so we can enforce an economic
     //    minimum-relief floor and post-snip cooldown (never nuke a 400k+ hot cache
     //    for a few thousand tokens, nor fire turn-after-turn when excludeTools
     //    prevents reaching targetRatio).
+    const savingsScale =
+        typeof opts.savingsScale === "number" && Number.isFinite(opts.savingsScale)
+            ? Math.min(2.5, Math.max(0.5, opts.savingsScale))
+            : 1;
+    const scaleSavings = (raw: number): number =>
+        raw <= 0 ? 0 : savingsScale === 1 ? raw : Math.round(raw * savingsScale);
+
     const modelContextLimit =
         typeof opts.modelContextLimit === "number" && Number.isFinite(opts.modelContextLimit) && opts.modelContextLimit > 0
             ? opts.modelContextLimit
@@ -2956,11 +2978,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             baselineTokens =
                 opts.currentTokensReflectsReplay === true
                     ? opts.currentTokens
-                    : Math.max(0, opts.currentTokens - replayedSavingsTokens);
+                    : Math.max(0, opts.currentTokens - scaleSavings(replayedSavingsTokens));
         } else {
             baselineTokens = estimatePrefixTokens(out, countTokens, estimateImageTokens);
         }
-        const effectiveTokens = Math.max(0, baselineTokens - committedSavingsTokens);
+        const effectiveTokens = Math.max(0, baselineTokens - scaleSavings(committedSavingsTokens));
         const triggerTokens = modelContextLimit * cfg.snipTriggerRatio;
         const baseTargetRatio = Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
         const sawtoothPlan = computeSnipSawtoothPlan({
@@ -2974,9 +2996,26 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         const targetTokens = modelContextLimit * sawtoothPlan.effectiveTargetRatio;
 
         if (effectiveTokens >= triggerTokens) {
+            const hardCliffRatio =
+                typeof opts.hardCliffRatio === "number" &&
+                Number.isFinite(opts.hardCliffRatio) &&
+                opts.hardCliffRatio > 0 &&
+                opts.hardCliffRatio <= 1
+                    ? opts.hardCliffRatio
+                    : 0.92;
+            const hardCliff = effectiveTokens >= modelContextLimit * hardCliffRatio;
+            const yieldCliffRatio =
+                typeof opts.yieldCliffRatio === "number" &&
+                Number.isFinite(opts.yieldCliffRatio) &&
+                opts.yieldCliffRatio > 0 &&
+                opts.yieldCliffRatio <= 1
+                    ? Math.max(hardCliffRatio, opts.yieldCliffRatio)
+                    : hardCliffRatio;
+            const yieldCliff = effectiveTokens >= modelContextLimit * yieldCliffRatio;
             const plannedSnip: BatchPruneCandidate[] = [];
             const plannedIds = new Set<string>(committedIds);
             const plannedSoftExcludedIds = new Set<string>();
+            let plannedSnipRawSavings = 0;
             let plannedTokens = effectiveTokens;
 
             // 4a. Deferred normal candidates (dedup/error-input/media)
@@ -2985,7 +3024,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     if (plannedIds.has(c.messageId)) continue;
                     plannedSnip.push(c);
                     plannedIds.add(c.messageId);
-                    plannedTokens = Math.max(0, plannedTokens - c.savedTokens);
+                    plannedSnipRawSavings += c.savedTokens;
+                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings));
                 }
             }
 
@@ -3028,7 +3068,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 }
 
                 const softExcludedIndexSet = new Set<number>([...passC, ...passD]);
-                for (const idx of [...passA, ...passB, ...passC, ...passD]) {
+                const includeSoftExcluded = opts.snipExcludeToolsOnlyAtHardCliff !== true || hardCliff;
+                const passOrder = includeSoftExcluded
+                    ? [...passA, ...passB, ...passC, ...passD]
+                    : [...passA, ...passB];
+                for (const idx of passOrder) {
                     if (plannedTokens <= targetTokens) break;
                     const msg = out[idx]!;
                     const archiveText = combineToolArchiveText(
@@ -3068,30 +3112,15 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     if (softExcludedIndexSet.has(idx)) {
                         plannedSoftExcludedIds.add(candidate.messageId);
                     }
-                    plannedTokens = Math.max(0, plannedTokens - candidate.savedTokens);
+                    plannedSnipRawSavings += candidate.savedTokens;
+                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings));
                 }
             }
 
-            const plannedSnipSavings = plannedSnip.reduce((sum, c) => sum + c.savedTokens, 0);
+            const plannedSnipSavings = scaleSavings(plannedSnipRawSavings);
             if (plannedSnipSavings > 0) {
                 const needToShed = Math.max(1, effectiveTokens - targetTokens);
                 const reachesTarget = effectiveTokens - plannedSnipSavings <= targetTokens;
-                const hardCliffRatio =
-                    typeof opts.hardCliffRatio === "number" &&
-                    Number.isFinite(opts.hardCliffRatio) &&
-                    opts.hardCliffRatio > 0 &&
-                    opts.hardCliffRatio <= 1
-                        ? opts.hardCliffRatio
-                        : 0.92;
-                const hardCliff = effectiveTokens >= modelContextLimit * hardCliffRatio;
-                const yieldCliffRatio =
-                    typeof opts.yieldCliffRatio === "number" &&
-                    Number.isFinite(opts.yieldCliffRatio) &&
-                    opts.yieldCliffRatio > 0 &&
-                    opts.yieldCliffRatio <= 1
-                        ? Math.max(hardCliffRatio, opts.yieldCliffRatio)
-                        : hardCliffRatio;
-                const yieldCliff = effectiveTokens >= modelContextLimit * yieldCliffRatio;
                 const freeRewrite = opts.foldJustCommitted === true || isIdleColdCache;
                 const turnsSinceLastSnip =
                     typeof baseLedger.lastSnipTurn === "number" && baseLedger.lastSnipTurn >= 0

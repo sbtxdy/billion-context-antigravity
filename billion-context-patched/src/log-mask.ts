@@ -266,7 +266,7 @@ export function maskPathsForPublish(text: string): string {
  *  BILI_LOG_MASK_HOSTS — the local log host-visibility preference must not
  *  weaken the publish boundary (#3811). */
 export function redactForPublish(text: string): string {
-    return maskPathsForPublish(maskUrlsForPublish(redactSecretsInText(text)));
+    return maskPathsForPublish(maskIpsForPublish(maskUrlsForPublish(redactSecretsInText(text))));
 }
 
 /** Mask a URL for DIAGNOSTIC payloads (#3651): same public/private rule as
@@ -411,8 +411,8 @@ export function maskHostPortForDisplay(target: string): string {
  * preserved (matches maskHostPortForLog). Loopback (127.*, ::1, 0.0.0.0) is
  * exempt — it identifies bili's own local proxy, not an external party.
  */
-export function maskIpsInText(text: string): string {
-    if (!text || !maskHostsEnabled) return text;
+function maskIpsCore(text: string): string {
+    if (!text) return text;
     // Bracketed IPv6 (URL/socket form): [2001:db8::1]:8443 -> [<private-host>]:8443
     text = text.replace(/\[((?:[0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}|::+)\]/g, (m, inner: string) =>
         isLoopbackIp(inner.replace(/^:+|:+$/g, "") === "" ? "::" : inner) ? m : `[${PRIVATE_HOST}]`);
@@ -421,10 +421,25 @@ export function maskIpsInText(text: string): string {
         if (!run.includes(":") || !STRICT_IPV6_RE.test(run)) return m;
         return isLoopbackIp(run) ? m : PRIVATE_HOST;
     });
-    // Bare IPv4: validate octets (rejects "10.0.19045.3209"-style version strings).
-    text = text.replace(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, (m, ip: string) =>
+    // Bare IPv4: validate octets (rejects "10.0.19045.3209"-style version strings)
+    // and skip single-slash product versions (e.g. "Chrome/134.0.0.0") while still
+    // catching authority IPs after "//" (e.g. "http://10.0.0.5").
+    text = text.replace(/(?<!(?<!\/)\/)\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, (m, ip: string) =>
         isIpv4Literal(ip) && !isLoopbackIp(ip) ? PRIVATE_HOST : m);
     return text;
+}
+
+export function maskIpsInText(text: string): string {
+    if (!text || !maskHostsEnabled) return text;
+    return maskIpsCore(text);
+}
+
+/** Publish-boundary counterpart of maskIpsInText: ALWAYS scrubs non-loopback
+ *  bare IPv4/IPv6 literals regardless of BILI_LOG_MASK_HOSTS, while keeping
+ *  loopback (127.*, ::1, 0.0.0.0) and slash-prefixed versions intact. */
+export function maskIpsForPublish(text: string): string {
+    if (!text) return text;
+    return maskIpsCore(text);
 }
 
 /**

@@ -18,7 +18,7 @@
     },
     "ccr": {
       "enabled": true,
-      "minToolTokens": 24000,
+      "minToolTokens": 10000,
       "exemptErrors": true,
       "previewMode": "structured",
       "maxPreviewChars": 600,
@@ -35,7 +35,13 @@
         "mcp_agyrs_agyrs_batch_search",
         "mcp_agyrs_agyrs_quick_outline",
         "mcp_agyrs_agyrs_diff_impact",
-        "mcp_agyrs_agyrs_dep_graph"
+        "mcp_agyrs_agyrs_dep_graph",
+        "mcp_agyrs_agyrs_apply_edits",
+        "update_steps",
+        "update_focus",
+        "manage_task",
+        "ask_question",
+        "mcp_win-explorer_explorer_ask_card"
       ]
     },
     "ingestClean": {
@@ -61,8 +67,8 @@
       "idleMinToolTokens": 500,
       "idleKeepRecentTools": 5,
       "snipEnabled": true,
-      "snipTriggerRatio": 0.88,
-      "snipTargetRatio": 0.74,
+      "snipTriggerRatio": 0.89,
+      "snipTargetRatio": 0.78,
       "snipKeepRecentMessages": 14,
       "snipMinToolTokens": 250,
       "snipYieldToCompress": true
@@ -86,21 +92,20 @@
       "compress": {
         "modelContextLimit": 512000,
         "maxContextLimit": "78%",
-        "emergencyThresholdPercent": "90%",
+        "emergencyThresholdPercent": "92%",
         "outputHeadroomMaxPct": 0,
-        "nudgeMinUsage": "62%",
+        "nudgeMinUsage": "54%",
         "nudgeIgnoredBackoff": 2,
-        "nudgeGrowthTokens": 180000,
-        "tierNudgeTokens": { "t1": 240000 },
+        "nudgeGrowthTokens": 110000,
+        "tierNudgeTokens": { "t1": 140000 },
         "priceProfile": { "w": 1, "r": 0.05, "q": 5 },
         "deferInLoopFoldRefresh": true,
-        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"],
+        "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode", "update_focus", "invoke_subagent", "send_message", "ask_question", "mcp_win-explorer_explorer_ask_card"],
         "batchPrune": {
-          "idleColdMinutes": 0,
           "idleColdUseCalibratedTtl": true,
           "idleColdTtlMultiplier": 1.15,
-          "snipTriggerRatio": 0.88,
-          "snipTargetRatio": 0.74
+          "snipTriggerRatio": 0.89,
+          "snipTargetRatio": 0.78
         }
       },
       "models": {
@@ -119,28 +124,28 @@
         "gemini-4-helix-xhigh": { "context": 512000, "output": 262144 },
         "gemini-4-helix-high": { "context": 512000, "output": 262144 },
         "gemini-4-helix": { "context": 512000, "output": 262144 },
-        "gemini-4-hydrogen-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-medium": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-low": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-tiered-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-tiered-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
-        "gemini-4-hydrogen-sonar": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "72%" } },
+        "gemini-4-hydrogen-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-medium": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-low": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-tiered-xhigh": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-tiered-high": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
+        "gemini-4-hydrogen-sonar": { "context": 512000, "output": 262144, "compress": { "nudgeMinUsage": "60%" } },
         "claude-opus-5-5-high": {
           "context": 840000,
           "output": 128000,
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -150,14 +155,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -167,14 +172,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -184,14 +189,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -201,14 +206,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -218,14 +223,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         },
@@ -235,14 +240,14 @@
           "compress": {
             "modelContextLimit": 840000,
             "maxContextLimit": "72%",
-            "emergencyThresholdPercent": "88%",
+            "emergencyThresholdPercent": "90%",
             "nudgeMinUsage": "56%",
-            "nudgeGrowthTokens": 200000,
-            "tierNudgeTokens": { "t1": 280000 },
+            "nudgeGrowthTokens": 130000,
+            "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
-              "snipTriggerRatio": 0.84,
-              "snipTargetRatio": 0.70
+              "snipTriggerRatio": 0.86,
+              "snipTargetRatio": 0.76
             }
           }
         }

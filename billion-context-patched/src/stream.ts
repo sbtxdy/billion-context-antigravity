@@ -2006,6 +2006,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: liveTokensCompressed };
         ctx.session.stats.pendingFoldUsage = true;
         ctx.session.stats.pendingFoldPrune = true;
+        const foldedBlockIds = res.state.blocks.filter((b) => !beforeIds.has(b.blockId) || beforeSummaries.get(b.blockId) !== b.summary).map((b) => b.blockId);
+        if (foldedBlockIds.length > 0) ctx.session.stats.pendingFoldBlockIds = Array.from(new Set([...(ctx.session.stats.pendingFoldBlockIds ?? []), ...foldedBlockIds]));
         bumpFoldEpoch(ctx.session);
         // Context analysis: pair this commit with the recent nudge offer so the
         // acceptance rate (offered vs folded) is measurable (#session-aedc188c).

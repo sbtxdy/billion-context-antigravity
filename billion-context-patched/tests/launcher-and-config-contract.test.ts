@@ -205,7 +205,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     const agyBatchPrune = asRecord(agyCompress.batchPrune);
     const snipTrigger = Number(agyBatchPrune?.snipTriggerRatio);
     const snipTarget = Number(agyBatchPrune?.snipTargetRatio);
-    assert.equal(agyBatchPrune?.idleColdMinutes, 0);
+    assert.equal(agyBatchPrune?.idleColdMinutes, undefined);
     assert.equal(agyBatchPrune?.idleColdUseCalibratedTtl, true);
     const mult = Number(agyBatchPrune?.idleColdTtlMultiplier);
     assert.ok(Number.isFinite(mult) && mult >= 1 && mult <= 4, "idleColdTtlMultiplier must be in [1, 4]");
@@ -260,7 +260,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     assert.ok(hydrogenModels.includes("gemini-4-hydrogen-tiered-xhigh"), "tiered hydrogen variant must be declared");
     for (const hm of hydrogenModels) {
         const hCompress = asRecord(asRecord(models[hm])?.compress);
-        assert.equal(hCompress?.nudgeMinUsage, "72%", `${hm} must pin nudgeMinUsage="72%" to leave enough buffer before the 90% hard cliff`);
+        assert.equal(hCompress?.nudgeMinUsage, "60%", `${hm} must pin nudgeMinUsage="60%" to leave enough buffer before the 78% maxContextLimit and 92% hard cliff`);
     }
 
     const prevCfg = process.env.BILI_CONFIG_FILE;

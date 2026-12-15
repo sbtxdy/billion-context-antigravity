@@ -225,3 +225,57 @@ test("exit mode kills the WHOLE process while the main thread is wedged, not jus
         rmrf(dir);
     }
 });
+
+test("host sleep/suspend wall-clock jump rebases heartbeat instead of killing proxy", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-watchdog-sleep-"));
+    const logFile = path.join(dir, "bili.log");
+    let trips = 0;
+    let workerRef: Worker | undefined;
+    const handle = armEventLoopWatchdog({
+        logFile,
+        version: "0.0.0-test",
+        heartbeatMs: 5_000,
+        checkIntervalMs: 20,
+        softWarnMs: 60,
+        hardTimeoutMs: 120,
+        suspendThresholdMs: 90,
+        fatalMode: "report",
+        stderrTty: false,
+        onTrip: () => { trips += 1; },
+        spawnWorker: (code, o) => {
+            // Append a test-only message hook that freezes the worker thread via
+            // Atomics.wait to reproduce a host sleep/suspend wall-clock jump
+            // across both the main thread and worker timer loop.
+            const hook = [
+                "",
+                "if (parentPort !== null) parentPort.on(\"message\", (m) => {",
+                "  if (m && m.type === \"test-sleep\" && typeof m.ms === \"number\") {",
+                "    const sab = new Int32Array(new SharedArrayBuffer(4));",
+                "    Atomics.wait(sab, 0, 0, m.ms);",
+                "  }",
+                "});",
+            ].join("\n");
+            workerRef = new Worker(code + hook, { ...o, eval: true });
+            return workerRef;
+        },
+    });
+    try {
+        assert.ok(handle, "handle expected");
+        assert.ok(workerRef, "worker reference captured");
+        await sleep(50);
+        // Simulate a 220ms host suspend jump (> hardTimeoutMs=120ms and > suspendThresholdMs=90ms)
+        workerRef!.postMessage({ type: "test-sleep", ms: 220 });
+        await waitUntil(
+            () => fs.existsSync(logFile) && /detected host sleep\/suspend jump/.test(fs.readFileSync(logFile, "utf8")),
+            2_000,
+        );
+        const content = fs.readFileSync(logFile, "utf8");
+        assert.match(content, /\[event-loop-watchdog\] detected host sleep\/suspend jump \(\d+(?:ms|s)\) — rebased heartbeat without killing proxy/);
+        assert.doesNotMatch(content, /FATAL:/, "host sleep jump must not emit FATAL or trip watchdog");
+        assert.equal(trips, 0, "host sleep jump must rebase heartbeat without tripping");
+    } finally {
+        handle?.stop();
+        await sleep(20);
+        await rmrf(dir);
+    }
+});

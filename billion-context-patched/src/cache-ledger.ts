@@ -1661,6 +1661,11 @@ export function noteUpstreamErrorForTtl(session: Session): void {
     (session.transient ??= {}).upstreamErrorSinceLastSettle = true;
 }
 
+const MIN_PREFIX_RETAINED_WARM_CACHED = 4096;
+const MIN_PREFIX_RETAINED_WARM_RATIO = 0.85;
+const MIN_SIDE_COLD_GAP_MS = 180_000;
+const MAX_OBSERVED_COLD_GAP_MS = 45 * 60_000;
+
 function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = false): void {
     if (led.lines.length < 2) return;
     const line = led.lines[led.lines.length - 1]!;
@@ -1676,11 +1681,17 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
     const gapRefAt = sentAt !== undefined && Number.isFinite(sentAt) ? Math.min(sentAt, line.at) : line.at;
     const gapMs = Math.max(0, gapRefAt - prev.at);
     if (!Number.isFinite(gapMs) || gapMs < 30_000) return;
-    if ((line.hitPct ?? 0) >= 75) {
+    const prefixRetainedWarm =
+        prev.input > 0 &&
+        line.cached >= MIN_PREFIX_RETAINED_WARM_CACHED &&
+        line.cached / prev.input >= MIN_PREFIX_RETAINED_WARM_RATIO;
+    if ((line.hitPct ?? 0) >= 75 || prefixRetainedWarm) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
     } else if (
         !suppressCold &&
         gapMs >= 60_000 &&
+        gapMs <= MAX_OBSERVED_COLD_GAP_MS &&
+        !(gapMs < MIN_SIDE_COLD_GAP_MS && line.prov === "side") &&
         (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
     ) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "cold", ts: line.at });

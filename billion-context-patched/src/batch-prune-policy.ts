@@ -93,7 +93,8 @@ export function evaluateBatchCommitGate(input: BatchCommitGateInput): BatchCommi
     }
 
     if (input.idleColdCache === true) {
-        if (pendingSavings < minSavings) {
+        const coldMinSavings = Math.min(1000, minSavings);
+        if (pendingSavings < coldMinSavings) {
             return { allow: false, reason: "below-min-savings", expectedSavingsUnits, rewriteCostUnits: 0 };
         }
         return { allow: true, reason: "idle-cold-cache", expectedSavingsUnits, rewriteCostUnits: 0 };
@@ -196,6 +197,7 @@ interface SuffixPruneInput<C extends SuffixPruneCandidate, D extends SuffixGateD
     readonly messageTokens: readonly number[];
     readonly cachedPrefixTokens: number;
     readonly freeRewrite: boolean;
+    readonly freeRewriteFromIndex?: number;
     readonly evaluateGate: (pendingSavingsTokens: number, affectedPrefixTokens: number) => D;
 }
 
@@ -226,6 +228,31 @@ export function selectProfitablePruneSuffix<C extends SuffixPruneCandidate, D ex
     }
 
     if (freeRewrite) {
+        if (
+            typeof input.freeRewriteFromIndex === "number" &&
+            Number.isFinite(input.freeRewriteFromIndex) &&
+            input.freeRewriteFromIndex >= 0
+        ) {
+            const ordered = candidates
+                .map((c, idx) => ({ c, idx }))
+                .sort((a, b) => (a.c.messageIndex !== b.c.messageIndex ? a.c.messageIndex - b.c.messageIndex : a.idx - b.idx))
+                .map((x) => x.c);
+            const floorIdx = input.freeRewriteFromIndex;
+            const afterFold: C[] = [];
+            const beforeFold: C[] = [];
+            for (const c of ordered) {
+                if (c.messageIndex >= floorIdx) afterFold.push(c);
+                else beforeFold.push(c);
+            }
+            if (afterFold.length === 0) {
+                return { gate: evaluateGate(0, cachedPrefix), selected: [], deferred: ordered };
+            }
+            const afterSavings = afterFold.reduce((sum, c) => sum + c.savedTokens, 0);
+            const gate = evaluateGate(afterSavings, cachedPrefix);
+            return gate.allow
+                ? { gate, selected: afterFold, deferred: beforeFold }
+                : { gate, selected: [], deferred: ordered };
+        }
         const totalSavings = candidates.reduce((sum, c) => sum + c.savedTokens, 0);
         const gate = evaluateGate(totalSavings, cachedPrefix);
         return gate.allow
@@ -286,7 +313,36 @@ export function selectProfitablePruneSuffix<C extends SuffixPruneCandidate, D ex
                 deferred: ordered.slice(0, k),
             };
         }
+        if (subGate.reason === "below-min-savings") {
+            break;
+        }
     }
 
     return { gate: fullGate, selected: [], deferred: ordered };
+}
+
+/** Locate the earliest materialized fold-summary index (`acp_summary_<bid>`)
+ *  for pending fold block IDs so fold-piggyback never mutates messages ahead
+ *  of the fold boundary. Returns `undefined` when no pending block is found. */
+export function findFoldFreeRewriteFromIndex(
+    messages: readonly { id?: string }[],
+    pendingFoldBlockIds?: readonly string[],
+): number | undefined {
+    if (!Array.isArray(pendingFoldBlockIds) || pendingFoldBlockIds.length === 0) return undefined;
+    const wanted = new Set(pendingFoldBlockIds.map((bid) => `acp_summary_${bid}`));
+    for (let i = 0; i < messages.length; i++) {
+        const id = messages[i]?.id;
+        if (typeof id === "string" && wanted.has(id)) return i;
+    }
+    return undefined;
+}
+
+/** Deduct static system-prompt/tool overhead from a raw cached-prefix baseline
+ *  so CADOC prices only the mutable message prefix. */
+export function resolveCachedPrefixForPrune(rawCachedPrefix: number, systemPromptTokens: unknown): number {
+    const raw = Number.isFinite(rawCachedPrefix) && rawCachedPrefix > 0 ? rawCachedPrefix : 0;
+    const sys = typeof systemPromptTokens === "number" && Number.isFinite(systemPromptTokens) && systemPromptTokens > 0
+        ? systemPromptTokens
+        : 0;
+    return Math.max(0, raw - sys);
 }

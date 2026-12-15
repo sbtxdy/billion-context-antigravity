@@ -33,6 +33,11 @@ import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persi
 import { applyRanges } from "../src/stream.js";
 import { parseCompressInput } from "../src/compress-tool.js";
 import {
+    getCacheLedger,
+    noteForwardedBody,
+    settleUsageReport,
+} from "../src/cache-ledger.js";
+import {
     _resetTtlCalibrationForTest,
     getConfirmedColdThresholdMs,
     getTtlStatus,
@@ -119,11 +124,11 @@ test("evaluateBatchCommitGate enforces minSavingsTokens on idle-cold-cache and b
     assert.equal(hot.allow, false);
     assert.equal(hot.reason, "cooldown");
 
-    // Tiny savings must NOT rewrite prefix even on idle cold-cache (protects against underestimated provider TTL)
+    // Tiny savings (< min(1000, minSavings)) must NOT rewrite prefix even on idle cold-cache
     const coldTooSmall = evaluateBatchCommitGate({
         foldJustCommitted: false,
         idleColdCache: true,
-        pendingSavingsTokens: 2000,
+        pendingSavingsTokens: 500,
         cachedPrefixTokens: 80_000,
         turnsSinceLastCommit: 1,
         config: { minCooldownTurns: 8, minSavingsTokens: 12_000, horizonTurns: 6 },
@@ -366,7 +371,7 @@ test("emergency snip triggers at 60%, stops at 48%, archives losslessly, preserv
     }
 });
 
-test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini and 84%/70% Claude snip overrides", () => {
+test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini and 86%/76% Claude snip overrides", () => {
     const rawJson = JSON.parse(
         readFileSync(path.resolve(import.meta.dirname, "../../bili-antigravity.json"), "utf8"),
     ) as {
@@ -376,15 +381,15 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
 
     const globalParsed = parseCompressSettings(rawJson.compress);
     assert.ok(globalParsed, "global compress settings must validate");
-    assert.equal(globalParsed.ccr?.minToolTokens, 24_000);
+    assert.equal(globalParsed.ccr?.minToolTokens, 10_000);
     assert.equal(globalParsed.ccr?.exemptErrors, true);
     assert.equal(globalParsed.ccr?.previewMode, "structured");
     assert.equal(globalParsed.ccr?.maxPreviewChars, 600);
     assert.equal(globalParsed.ccr?.maxPreviewLines, 12);
     assert.equal(globalParsed.batchPrune?.idleColdMinutes, 10);
     assert.equal(globalParsed.batchPrune?.snipEnabled, true);
-    assert.equal(globalParsed.batchPrune?.snipTriggerRatio, 0.88);
-    assert.equal(globalParsed.batchPrune?.snipTargetRatio, 0.74);
+    assert.equal(globalParsed.batchPrune?.snipTriggerRatio, 0.89);
+    assert.equal(globalParsed.batchPrune?.snipTargetRatio, 0.78);
 
     const antigravity = rawJson.providers["https://daily-cloudcode-pa.googleapis.com"];
     const antigravityRaw = antigravity?.compress;
@@ -394,26 +399,38 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
 
     const merged: CompressSettings = mergeCompress(globalParsed, providerParsed, undefined);
     assert.equal(merged.modelContextLimit, 512_000);
-    assert.deepEqual(merged.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
-    assert.equal(merged.batchPrune?.idleColdMinutes, 0);
+    const expectedProtectedLatestTools = [
+        "update_steps",
+        "manage_task",
+        "manage_subagents",
+        "exit_plan_mode",
+        "enter_plan_mode",
+        "update_focus",
+        "invoke_subagent",
+        "send_message",
+        "ask_question",
+        "mcp_win-explorer_explorer_ask_card",
+    ];
+    assert.deepEqual(merged.protectedLatestTools, expectedProtectedLatestTools);
+    assert.equal(merged.batchPrune?.idleColdMinutes, 10);
     assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(merged.batchPrune?.snipEnabled, true);
-    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.88);
-    assert.equal(merged.batchPrune?.snipTargetRatio, 0.74);
+    assert.equal(merged.batchPrune?.snipTriggerRatio, 0.89);
+    assert.equal(merged.batchPrune?.snipTargetRatio, 0.78);
 
     const kernelCfg = applyCompressSettings(defaultConfig(512_000), 512_000, merged);
-    assert.deepEqual(kernelCfg.protectedLatestTools, ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode"]);
-    assert.equal(kernelCfg.ccr?.minToolTokens, 24_000);
+    assert.deepEqual(kernelCfg.protectedLatestTools, expectedProtectedLatestTools);
+    assert.equal(kernelCfg.ccr?.minToolTokens, 10_000);
     assert.equal(kernelCfg.ccr?.exemptErrors, true);
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
-    assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 0);
+    assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 10);
     assert.equal(kernelCfg.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(kernelCfg.batchPrune?.idleColdTtlMultiplier, 1.15);
-    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.88);
-    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.74);
+    assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.89);
+    assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.78);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
     assert.equal(kernelCfg.compressAudit?.enabled, true);
     assert.equal(kernelCfg.compressAudit?.mode, "warn");
@@ -426,11 +443,11 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 88%/74% Gemini
     assert.ok(claudeModelParsed);
     const claudeMerged = mergeCompress(globalParsed, providerParsed, claudeModelParsed);
     assert.equal(claudeMerged.modelContextLimit, 840_000);
-    assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 0);
+    assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 10);
     assert.equal(claudeMerged.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(claudeMerged.batchPrune?.idleColdTtlMultiplier, 1.15);
-    assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.84);
-    assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.70);
+    assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.86);
+    assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.76);
 
     // Invalid values rejected
     assert.equal(parseCompressSettings({ ccr: { previewMode: "xml" } }), undefined);
@@ -2374,9 +2391,9 @@ test("getConfirmedColdThresholdMs enforces minimum samples, isolates model famil
         recordTtlObservation({ upstream: origin, model: neon, gapMs: 28 * min, outcome: "warm", ts: ts += 1000 });
         const neonThresh = getConfirmedColdThresholdMs(origin, neon);
         assert.ok(neonThresh, "Neon calibrated with 4 warm + 2 clean cold");
-        assert.equal(neonThresh.coldAnchorMs, 38 * min);
+        assert.equal(neonThresh.coldAnchorMs, 35 * min);
         assert.equal(neonThresh.warmBoundMs, 28 * min);
-        assert.equal(neonThresh.thresholdMs, Math.round(38 * min * 1.15)); // 43.7m
+        assert.equal(neonThresh.thresholdMs, Math.round(35 * min * 1.15)); // 40.25m
 
         // 2. Same origin, shorter-TTL model family (Hydrogen ~5m) stays completely isolated
         for (const g of [1 * min, 2 * min, 4 * min]) {
@@ -2387,17 +2404,17 @@ test("getConfirmedColdThresholdMs enforces minimum samples, isolates model famil
         }
         const hydroThresh = getConfirmedColdThresholdMs(origin, hydrogen);
         assert.ok(hydroThresh);
-        assert.equal(hydroThresh.coldAnchorMs, 7 * min);
-        assert.equal(hydroThresh.thresholdMs, Math.round(7 * min * 1.15)); // 8.05m
-        assert.equal(getConfirmedColdThresholdMs(origin, neon)?.thresholdMs, Math.round(38 * min * 1.15));
+        assert.equal(hydroThresh.coldAnchorMs, 6 * min);
+        assert.equal(hydroThresh.thresholdMs, Math.round(6 * min * 1.15)); // 6.9m
+        assert.equal(getConfirmedColdThresholdMs(origin, neon)?.thresholdMs, Math.round(35 * min * 1.15));
 
         // 3. Single fluke early eviction inside warm window (e.g. 4m) does not collapse Neon threshold
         recordTtlObservation({ upstream: origin, model: neon, gapMs: 29 * min, outcome: "warm", ts: ts += 1000 });
         recordTtlObservation({ upstream: origin, model: neon, gapMs: 4 * min, outcome: "cold", ts: ts += 1000 });
         const neonAfterFluke = getConfirmedColdThresholdMs(origin, neon);
         assert.ok(neonAfterFluke, "one fluke eviction out of 3 cold samples still clears >=50% guard");
-        assert.equal(neonAfterFluke.coldAnchorMs, 38 * min);
-        assert.equal(neonAfterFluke.thresholdMs, Math.round(38 * min * 1.15));
+        assert.equal(neonAfterFluke.coldAnchorMs, 35 * min);
+        assert.equal(neonAfterFluke.thresholdMs, Math.round(35 * min * 1.15));
 
         // 4. Noisy non-TTL relay (>=50% cold misses inside warmP90) -> null
         for (const g of [5 * min, 15 * min, 25 * min]) {
@@ -2408,8 +2425,8 @@ test("getConfirmedColdThresholdMs enforces minimum samples, isolates model famil
         }
         assert.equal(getConfirmedColdThresholdMs(origin, noisyModel), null, "noisy relay dominated by mid-window misses must return null");
 
-        // 5. Overnight-only cold misses (8h / 10h) cap coldAnchorMs at 60m (69m @ 1.15x),
-        //    unless an actual warm hit >60m (75m) raises the floor
+        // 5. Overnight-only cold misses (8h / 10h) with warmBoundMs=25m cap coldAnchorMs at 60m (69m @ 1.15x),
+        //    and an actual warm hit >60m (75m) raises the floor strictly above warmBoundMs (75m + 1ms)
         for (const g of [10 * min, 20 * min, 25 * min]) {
             recordTtlObservation({ upstream: origin, model: overnightModel, gapMs: g, outcome: "warm", ts: ts += 1000 });
         }
@@ -2425,8 +2442,9 @@ test("getConfirmedColdThresholdMs enforces minimum samples, isolates model famil
         const overnightWarmRaised = getConfirmedColdThresholdMs(origin, overnightModel);
         assert.ok(overnightWarmRaised);
         assert.equal(overnightWarmRaised.warmBoundMs, 75 * min);
-        assert.equal(overnightWarmRaised.coldAnchorMs, 75 * min);
-        assert.equal(overnightWarmRaised.thresholdMs, Math.round(75 * min * 1.15)); // 86.25m
+        assert.equal(overnightWarmRaised.coldAnchorMs, 75 * min + 1);
+        assert.ok(overnightWarmRaised.coldAnchorMs > overnightWarmRaised.warmBoundMs);
+        assert.equal(overnightWarmRaised.thresholdMs, Math.round((75 * min + 1) * 1.15)); // ~86.25m
     } finally {
         _resetTtlCalibrationForTest();
     }
@@ -2471,7 +2489,8 @@ test("ttl-calibration preserves long-gap warm envelope under active short-gap tr
         const cal = getConfirmedColdThresholdMs(origin, model);
         assert.ok(cal, "clean cold misses past warmMaxMs should calibrate safely");
         assert.equal(cal.warmBoundMs, Math.round(27.3 * min));
-        assert.ok(cal.thresholdMs >= Math.round(38 * min * 1.15), `expected threshold >= 43.7m, got ${cal.thresholdMs}ms`);
+        assert.equal(cal.coldAnchorMs, 35 * min);
+        assert.ok(cal.thresholdMs >= Math.round(35 * min * 1.15), `expected threshold >= 40.25m, got ${cal.thresholdMs}ms`);
     } finally {
         _resetTtlCalibrationForTest();
     }
@@ -2498,6 +2517,167 @@ test("ttl-calibration drops samples older than 7 days relative to newest bucket 
         assert.equal(st.coldSamples, 0, "cold samples >7d older than newest observation must decay out");
         assert.equal(getConfirmedColdThresholdMs(origin, model), null);
     } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("getConfirmedColdThresholdMs anchors at p20, caps <25m warm buckets at 25m, preserves coldAnchorMs > warmBoundMs for >=25m warm, and resists isolated warm outliers from 4 samples", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const min = 60_000;
+        let ts = 1_700_050_000_000;
+
+        // 1. Two cold samples [12m, 65m] anchor at 12m (p20 min) instead of 60m*1.15=69m
+        const p20Model = "gemini-4-p20-anchor-xhigh";
+        for (const g of [2 * min, 4 * min, 6 * min]) {
+            recordTtlObservation({ upstream: origin, model: p20Model, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        for (const g of [12 * min, 65 * min]) {
+            recordTtlObservation({ upstream: origin, model: p20Model, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        const p20Thresh = getConfirmedColdThresholdMs(origin, p20Model);
+        assert.ok(p20Thresh);
+        assert.equal(p20Thresh.warmBoundMs, 6 * min);
+        assert.equal(p20Thresh.coldAnchorMs, 12 * min);
+        assert.equal(p20Thresh.thresholdMs, Math.round(12 * min * 1.15));
+
+        // 2. All cold samples > 25m ([40m, 55m]) with warmBoundMs = 5m cap at 25m * 1.15
+        const cap25Model = "gemini-4-cap25-xhigh";
+        for (const g of [1 * min, 3 * min, 5 * min]) {
+            recordTtlObservation({ upstream: origin, model: cap25Model, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        for (const g of [40 * min, 55 * min]) {
+            recordTtlObservation({ upstream: origin, model: cap25Model, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        const cap25Thresh = getConfirmedColdThresholdMs(origin, cap25Model);
+        assert.ok(cap25Thresh);
+        assert.equal(cap25Thresh.warmBoundMs, 5 * min);
+        assert.equal(cap25Thresh.coldAnchorMs, 25 * min);
+        assert.equal(cap25Thresh.thresholdMs, Math.round(25 * min * 1.15));
+
+        // 3. warmBoundMs = 30m (>= 25m) with cold = [40m, 50m] preserves coldAnchorMs > warmBoundMs
+        const longWarmModel = "gemini-4-warm30-xhigh";
+        for (const g of [10 * min, 20 * min, 30 * min]) {
+            recordTtlObservation({ upstream: origin, model: longWarmModel, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        for (const g of [40 * min, 50 * min]) {
+            recordTtlObservation({ upstream: origin, model: longWarmModel, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        const longWarmThresh = getConfirmedColdThresholdMs(origin, longWarmModel);
+        assert.ok(longWarmThresh);
+        assert.equal(longWarmThresh.warmBoundMs, 30 * min);
+        assert.equal(longWarmThresh.coldAnchorMs, 40 * min);
+        assert.ok(longWarmThresh.coldAnchorMs > longWarmThresh.warmBoundMs);
+        assert.equal(longWarmThresh.thresholdMs, Math.round(40 * min * 1.15));
+
+        // 4. Isolated warm outlier with 4 warm samples (>= 3x secondMax) does not blind bucket
+        const outlier4Model = "gemini-4-outlier4-xhigh";
+        for (const g of [1 * min, 2 * min, 4 * min, 20 * min]) {
+            recordTtlObservation({ upstream: origin, model: outlier4Model, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        for (const g of [6 * min, 8 * min]) {
+            recordTtlObservation({ upstream: origin, model: outlier4Model, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        const outlier4Thresh = getConfirmedColdThresholdMs(origin, outlier4Model);
+        assert.ok(outlier4Thresh, "single >=3x warm outlier in 4-sample bucket must be rejected");
+        assert.equal(outlier4Thresh.warmBoundMs, 4 * min);
+        assert.equal(outlier4Thresh.coldAnchorMs, 6 * min);
+        assert.equal(outlier4Thresh.thresholdMs, Math.round(6 * min * 1.15));
+
+        // 4b. Sub-3x warm step in 4-sample bucket stays conservatively uncalibrated
+        const nonOutlier4Model = "gemini-4-nonoutlier4-xhigh";
+        for (const g of [1 * min, 2 * min, 4 * min, 10 * min]) {
+            recordTtlObservation({ upstream: origin, model: nonOutlier4Model, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        for (const g of [6 * min, 8 * min]) {
+            recordTtlObservation({ upstream: origin, model: nonOutlier4Model, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        assert.equal(getConfirmedColdThresholdMs(origin, nonOutlier4Model), null);
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("observeTtlOutcome records prefix-retained warm hits under diluted hitPct and skips <180s side evictions and >45m sleep cold misses", () => {
+    _resetTtlCalibrationForTest();
+    _resetSessionsForTest();
+    const realNow = Date.now;
+    let nowMs = 1_700_300_000_000;
+    Date.now = () => nowMs;
+    try {
+        const upstream = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-observe-criteria-xhigh";
+        const s = createSession("ttl-observe-criteria");
+        s.metadata.lastModel = model;
+        const trailingTail = {
+            systemInstruction: { parts: [{ text: makeText("sys-observe-ttl", 300) }] },
+            generationConfig: { temperature: 0.2, maxOutputTokens: 8192 },
+        };
+        const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [
+            { role: "user", parts: [{ text: makeText("obs-p1", 4000) }] },
+        ];
+        const snap = () => JSON.stringify({ ...trailingTail, contents });
+
+        // Turn 1: baseline
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 40_000, reportedCached: 38_000, output: 100, protocol: "google", upstream, model });
+
+        // Turn 2 (+2m): huge appended input dilutes hitPct to 45% (<75%), but cached/prev.input = 36k/40k = 90% (>=85%) -> warm
+        nowMs += 120_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-1" }] },
+            { role: "user", parts: [{ text: makeText("big-tool-append", 8000) }] },
+        );
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 80_000, reportedCached: 36_000, output: 100, protocol: "google", upstream, model });
+
+        const led = getCacheLedger(s);
+        assert.ok((led.lines[1]?.hitPct ?? 100) < 75, "turn 2 hitPct should be diluted below 75%");
+        let st = getTtlStatus(upstream, model);
+        assert.equal(st.warmSamples, 1, "prefix-retained >=85% hit must record warm even when diluted hitPct < 75%");
+        assert.equal(st.lowerBoundSec, 120);
+        assert.equal(st.coldSamples, 0);
+
+        // Turn 3 (+90s < 180s): short-idle prov='side' eviction must NOT pollute cold samples
+        nowMs += 90_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-2" }] },
+            { role: "user", parts: [{ text: "short side eviction turn" }] },
+        );
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 85_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+        assert.equal(led.lines[2]?.prov, "side");
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 0, "<180s prov='side' eviction must be skipped");
+
+        // Turn 4 (+50m > 45m): long sleep/lunch cold miss must NOT pollute cold samples
+        nowMs += 50 * 60_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-3" }] },
+            { role: "user", parts: [{ text: "after 50m sleep" }] },
+        );
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 90_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+        assert.equal(led.lines[3]?.prov, "ttl");
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 0, ">45m sleep cold miss must be skipped");
+
+        // Turn 5 (+4m, >=180s and <=45m): genuine cold miss records cleanly
+        nowMs += 240_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-4" }] },
+            { role: "user", parts: [{ text: "genuine 4m cold miss" }] },
+        );
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 95_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+        assert.equal(led.lines[4]?.prov, "side");
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 1, ">=180s and <=45m cold miss must record");
+        assert.equal(st.upperBoundSec, 240);
+    } finally {
+        Date.now = realNow;
+        _resetSessionsForTest();
         _resetTtlCalibrationForTest();
     }
 });
@@ -2838,7 +3018,8 @@ test("ttl-calibration stratifies high-gap cold bands so short-gap cold noise bur
         const cal = getConfirmedColdThresholdMs(origin, model);
         assert.ok(cal, "preserved >=15m/>=30m cold strata + 8 newer >5m cold samples must clear 50% guard and calibrate");
         assert.equal(cal.warmBoundMs, 4 * min);
-        assert.ok(cal.coldAnchorMs >= 16 * min, `expected upper median >= 16m from preserved strata, got ${cal.coldAnchorMs}ms`);
+        assert.equal(cal.coldSamples, 16, "all 8 preserved high-gap + 8 newer >5m cold samples must survive stratification");
+        assert.equal(cal.coldAnchorMs, 7.5 * min, `expected p20 anchor 7.5m from 16 clean cold samples, got ${cal.coldAnchorMs}ms`);
     } finally {
         _resetTtlCalibrationForTest();
     }

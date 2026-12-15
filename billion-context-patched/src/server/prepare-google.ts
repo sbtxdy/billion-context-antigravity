@@ -16,7 +16,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { excludeDeadRefRanges } from "../live-ranges.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeSuppressed } from "../session-self-heal.js";
+import { clearNudgeIdleSuppression, nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, rollbackBreakerRescued, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, evaluateV1CheckpointWitnessPreTurn, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
@@ -33,6 +33,7 @@ import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
+import { findFoldFreeRewriteFromIndex, resolveCachedPrefixForPrune } from "../batch-prune-policy.js";
 import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
@@ -479,7 +480,7 @@ export async function prepareGoogle(
             normReqOrigin !== undefined &&
             normCalOrigin === normReqOrigin;
         const calibratedScale = kOriginMatches ? Math.min(2.5, Math.max(0.5, rawKFactor)) : 1;
-        const archiveSavingsScale = calibratedScale < 1 ? calibratedScale : 1;
+        const archiveSavingsScale = calibratedScale;
         // Account for prior-turn lossless archives already active on the wire
         // whose usage report has not settled yet (e.g. 503/abort retries after
         // emergency-snip or CCR), or unreplayed raw estimates after cold start.
@@ -572,7 +573,7 @@ export async function prepareGoogle(
                     }
                 }
             }
-            if (archiveSavingsScale < 1 && ccrNewSavedTokens > 0) {
+            if (archiveSavingsScale !== 1 && ccrNewSavedTokens > 0) {
                 ccrNewSavedTokens = Math.round(ccrNewSavedTokens * archiveSavingsScale);
             }
         }
@@ -985,30 +986,25 @@ export async function prepareGoogle(
                 internalRebuild === true
                     ? { ...resolvedCfg.batchPrune, idleColdMinutes: 0, idleColdUseCalibratedTtl: false }
                     : resolvedCfg.batchPrune;
-            const ttlModelName =
-                model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined);
-            const confirmedCold =
-                internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true
-                    ? getConfirmedColdThresholdMs(upstreamOrigin, ttlModelName, effectiveBpConfig.idleColdTtlMultiplier)
-                    : null;
+            const ttlModelName = model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined);
+            const confirmedCold = internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true
+                ? getConfirmedColdThresholdMs(upstreamOrigin, ttlModelName, effectiveBpConfig.idleColdTtlMultiplier)
+                : null;
             const ledMeta = session.metadata?.cacheLedger as { lines?: Array<{ at?: number }> } | undefined;
-            const lastLedgerAt =
-                Array.isArray(ledMeta?.lines) && ledMeta.lines.length > 0
-                    ? ledMeta.lines[ledMeta.lines.length - 1]?.at
-                    : undefined;
+            const lastLedgerAt = Array.isArray(ledMeta?.lines) && ledMeta.lines.length > 0 ? ledMeta.lines[ledMeta.lines.length - 1]?.at : undefined;
+            const foldFreeRewriteFromIndex = hasPendingFoldPrune ? findFoldFreeRewriteFromIndex(egressMessages, session.stats.pendingFoldBlockIds) : undefined;
+            const rawCachedPrefix = session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : tokenCount;
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: effectiveBpConfig,
                 ledger: bpLedger,
-                foldJustCommitted: hasPendingFoldPrune,
+                foldJustCommitted: hasPendingFoldPrune && foldFreeRewriteFromIndex !== undefined,
+                ...(foldFreeRewriteFromIndex !== undefined ? { freeRewriteFromIndex: foldFreeRewriteFromIndex } : {}),
+                savingsScale: archiveSavingsScale,
+                snipExcludeToolsOnlyAtHardCliff: true,
                 advanceTurn: internalRebuild !== true,
                 ...(confirmedCold ? { calibratedIdleColdMs: confirmedCold.thresholdMs } : {}),
-                ...(typeof lastLedgerAt === "number" && Number.isFinite(lastLedgerAt) && lastLedgerAt > 0
-                    ? { lastUpstreamAtMs: lastLedgerAt }
-                    : {}),
-                cachedPrefixTokens:
-                    session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0
-                        ? session.stats.lastInputTokens
-                        : tokenCount,
+                ...(typeof lastLedgerAt === "number" && Number.isFinite(lastLedgerAt) && lastLedgerAt > 0 ? { lastUpstreamAtMs: lastLedgerAt } : {}),
+                cachedPrefixTokens: resolveCachedPrefixForPrune(rawCachedPrefix, session.metadata.systemPromptTokens),
                 priceProfile: session.metadata.cachePriceProfile as PriceProfile | undefined,
                 recoverableRefs,
                 refByRawId: session.state.messageRefs.byRaw,
@@ -1019,22 +1015,13 @@ export async function prepareGoogle(
                 excludeTools: resolvedCfg.ccr?.excludeTools,
                 protectedTools: config.protectedTools,
                 protectedLatestTools: config.protectedLatestTools,
-                ccrPreview: resolvedCfg.ccr
-                    ? {
-                        maxHeadChars: resolvedCfg.ccr.maxHeadChars,
-                        maxPreviewChars: resolvedCfg.ccr.maxPreviewChars,
-                        maxPreviewLines: resolvedCfg.ccr.maxPreviewLines,
-                    }
-                    : undefined,
+                ccrPreview: resolvedCfg.ccr ? { maxHeadChars: resolvedCfg.ccr.maxHeadChars, maxPreviewChars: resolvedCfg.ccr.maxPreviewChars, maxPreviewLines: resolvedCfg.ccr.maxPreviewLines } : undefined,
                 modelContextLimit: config.modelContextLimit,
                 currentTokens: snipCurrentTokens,
                 currentTokensReflectsReplay: snipSizing.currentTokensReflectsReplay,
                 ...(deferTruncateToPostSnip ? { hardCliffRatio: Math.min(0.92, loopConfig.truncate.threshold) } : {}),
                 ...(bpCfg?.snipYieldToCompress === true ? { yieldCliffRatio: snipYieldCliffRatio } : {}),
-                deferSnipForPendingCompress:
-                    willInjectNudge &&
-                    turn.nudge?.shouldInject === true &&
-                    (!inPreSnipYieldBand || snipYieldAvailable),
+                deferSnipForPendingCompress: willInjectNudge && modelWantsIt && (turn.nudge?.compressibleRanges?.length ?? 0) > 0 && (!inPreSnipYieldBand || snipYieldAvailable),
                 ...(liveRawIdsForPrune ? { liveRawIds: liveRawIdsForPrune } : {}),
                 ...(crossFoldRereads && crossFoldRereads.size > 0 ? { crossFoldRereads } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
@@ -1045,24 +1032,35 @@ export async function prepareGoogle(
                 const postSnipUnreplayed = snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale);
                 const postSnipUsageRatio = Math.max(0, snipCurrentTokens - postSnipUnreplayed - postSnipSaved) / config.modelContextLimit;
                 const isSawtoothStreak = (bpRes.snipSawtoothStreak ?? 0) >= 2;
-                if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct && !isSawtoothStreak && bpRes.snipSoftExcludedCount === 0) {
+                const clearGateWithRollback = () => {
                     const gateSnap = snapshotPressureNudgeGate(session);
                     if (gateSnap.existed) {
                         clearPressureNudgeGate(session);
                         if (!pressureNudgeGateRollback) pressureNudgeGateRollback = gateSnap;
                     }
+                };
+                if (postSnipUsageRatio < loopConfig.nudge.maxContextLimitPct && !isSawtoothStreak && bpRes.snipSoftExcludedCount === 0) {
+                    clearGateWithRollback();
                     if (willInjectNudge) {
                         nudgeSuppressedBySameTurnSnip = true;
                         log("info", `[${sessionId}] [batch-prune] emergency-snip relieved context to ${Math.round(postSnipUsageRatio * 100)}% (< ${Math.round(loopConfig.nudge.maxContextLimitPct * 100)}%) — skipping stale pre-snip nudge`);
                     }
-                } else if (willInjectNudge && bpRes.snipSoftExcludedCount > 0) {
-                    log("info", `[${sessionId}] [batch-prune] emergency-snip archived ${bpRes.snipSoftExcludedCount} excludeTools item(s) (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge so the model folds cleanly instead of re-fetching`);
-                } else if (willInjectNudge && isSawtoothStreak) {
-                    log("info", `[${sessionId}] [batch-prune] emergency-snip sawtooth streak=${bpRes.snipSawtoothStreak} (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge to break repeated snipping`);
+                } else if (bpRes.snipSoftExcludedCount > 0 || isSawtoothStreak) {
+                    clearGateWithRollback();
+                    if (clearNudgeIdleSuppression(session)) {
+                        markDirty(session);
+                        log("info", `[${sessionId}] [self-heal] cleared nudge-idle suppression after emergency-snip (${bpRes.snipSoftExcludedCount > 0 ? `excludeTools=${bpRes.snipSoftExcludedCount}` : `sawtooth streak=${bpRes.snipSawtoothStreak}`}) so the nudge channel can re-open`);
+                    }
+                    if (willInjectNudge && bpRes.snipSoftExcludedCount > 0) {
+                        log("info", `[${sessionId}] [batch-prune] emergency-snip archived ${bpRes.snipSoftExcludedCount} excludeTools item(s) (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge so the model folds cleanly instead of re-fetching`);
+                    } else if (willInjectNudge && isSawtoothStreak) {
+                        log("info", `[${sessionId}] [batch-prune] emergency-snip sawtooth streak=${bpRes.snipSawtoothStreak} (relieved to ${Math.round(postSnipUsageRatio * 100)}%) — keeping compress nudge to break repeated snipping`);
+                    }
                 }
             }
             if (hasPendingFoldPrune) {
                 session.stats.pendingFoldPrune = false;
+                session.stats.pendingFoldBlockIds = undefined;
             }
             egressMessages = bpRes.messages;
             session.metadata.batchPrune = bpRes.ledger;
@@ -1125,6 +1123,7 @@ export async function prepareGoogle(
             }
         } else if (!isTitleGen && hasPendingFoldPrune) {
             session.stats.pendingFoldPrune = false;
+            session.stats.pendingFoldBlockIds = undefined;
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.

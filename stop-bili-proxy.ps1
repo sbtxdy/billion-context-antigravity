@@ -1,6 +1,7 @@
 ﻿param(
     [int]$Port = 8787,
-    [int]$GracefulTimeoutMs = 25000
+    [int]$GracefulTimeoutMs = 25000,
+    [switch]$CompactDb
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -646,13 +647,136 @@ if ($afterPids.Count -eq 0 -and $unverifiedNodePids.Count -eq 0) {
     } catch {}
 }
 
+function Resolve-BiliSessionsDbPath {
+    param(
+        [string]$ConfigPath,
+        [string]$LauncherRoot
+    )
+    $defaultDb = Join-Path $env:USERPROFILE '.local\share\billion-context\sessions\index.db'
+    if ($ConfigPath -and (Test-Path $ConfigPath)) {
+        try {
+            $q = [string][char]34
+            $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+            $noComments = [regex]::Replace(
+                $raw,
+                $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
+                { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+            )
+            $clean = [regex]::Replace(
+                $noComments,
+                $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
+                { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
+            )
+            $cfg = ConvertFrom-Json $clean
+            if ($null -ne $cfg -and $cfg.PSObject.Properties['sessions'] -and $null -ne $cfg.sessions) {
+                if ($cfg.sessions.PSObject.Properties['dir'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.sessions.dir)) {
+                    $rawDir = ([string]$cfg.sessions.dir).Trim()
+                    if ($rawDir.StartsWith('~/') -or $rawDir.StartsWith('~\')) {
+                        $rawDir = Join-Path $env:USERPROFILE $rawDir.Substring(2)
+                    }
+                    if ([System.IO.Path]::IsPathRooted($rawDir)) {
+                        return (Join-Path $rawDir 'index.db')
+                    }
+                    $patchedDir = Join-Path $LauncherRoot 'billion-context-patched'
+                    $configDir = Split-Path -Parent $ConfigPath
+                    $candPatched = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $patchedDir $rawDir))) 'index.db'
+                    $candConfig = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $configDir $rawDir))) 'index.db'
+                    if (Test-Path $candPatched) { return $candPatched }
+                    if (Test-Path $candConfig) { return $candConfig }
+                    return $candPatched
+                }
+            }
+        } catch {}
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:BILI_SESSIONS_DIR)) {
+        return (Join-Path $env:BILI_SESSIONS_DIR.Trim() 'index.db')
+    }
+    return $defaultDb
+}
+
+function Get-SqliteBundleBytes {
+    param([string]$DbPath)
+    [int64]$total = 0
+    foreach ($p in @($DbPath, "$DbPath-wal", "$DbPath-shm")) {
+        if (Test-Path $p) {
+            try {
+                $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+                if ($null -ne $item) { $total += [int64]$item.Length }
+            } catch {}
+        }
+    }
+    return $total
+}
+
+function Invoke-OfflineCompactDb {
+    param(
+        [string]$ConfigPath,
+        [string]$LauncherRoot
+    )
+    $lingering = @(Get-BiliProxyPids)
+    if ($lingering.Count -gt 0) {
+        Write-Host "[WARN] 检测到仍有残留 billion-context 代理进程 (PID=$($lingering -join ', '))，为保护数据库安全已跳过离线 VACUUM。" -ForegroundColor Yellow
+        return $false
+    }
+    $dbPath = Resolve-BiliSessionsDbPath -ConfigPath $ConfigPath -LauncherRoot $LauncherRoot
+    if (-not (Test-Path -LiteralPath $dbPath)) {
+        Write-Host "[INFO] 未找到会话数据库 ($dbPath)，跳过离线压缩。" -ForegroundColor Cyan
+        return $true
+    }
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $nodeCmd) {
+        Write-Host "[ERROR] 离线压缩失败：未找到 node 可执行文件（需要 Node >= 22.13）。" -ForegroundColor Red
+        return $false
+    }
+    $nodeVerRaw = (& $nodeCmd.Source -v 2>$null | Select-Object -First 1)
+    $verMatch = [regex]::Match([string]$nodeVerRaw, '^v(\d+)\.(\d+)\.')
+    if (-not $verMatch.Success) {
+        Write-Host "[ERROR] 离线压缩失败：无法识别 Node 版本 ($nodeVerRaw)，需要 Node >= 22.13。" -ForegroundColor Red
+        return $false
+    }
+    $major = [int]$verMatch.Groups[1].Value
+    $minor = [int]$verMatch.Groups[2].Value
+    if ($major -lt 22 -or ($major -eq 22 -and $minor -lt 13)) {
+        Write-Host "[ERROR] 离线压缩失败：当前 Node 版本为 $nodeVerRaw，需要 Node >= 22.13 以支持原生 node:sqlite。" -ForegroundColor Red
+        return $false
+    }
+
+    $beforeBytes = Get-SqliteBundleBytes -DbPath $dbPath
+    Write-Host "[INFO] 开始离线压缩会话数据库: $dbPath ($beforeBytes bytes)..." -ForegroundColor Cyan
+    $compactJs = 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]); try { db.exec("PRAGMA busy_timeout = 5000;"); db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); db.exec("VACUUM;"); db.exec("PRAGMA optimize;"); } finally { db.close(); }'
+    $compactOutput = @(& $nodeCmd.Source --no-warnings -e $compactJs -- $dbPath 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        $errDetail = ($compactOutput | Out-String).Trim()
+        Write-Host "[ERROR] 离线 VACUUM 执行失败 (exit=$LASTEXITCODE): $errDetail" -ForegroundColor Red
+        return $false
+    }
+    $afterBytes = Get-SqliteBundleBytes -DbPath $dbPath
+    $freedBytes = $beforeBytes - $afterBytes
+    $beforeMb = [Math]::Round($beforeBytes / 1048576.0, 2)
+    $afterMb = [Math]::Round($afterBytes / 1048576.0, 2)
+    $freedMb = [Math]::Round($freedBytes / 1048576.0, 2)
+    Write-Host "[OK] 离线数据库压缩完成: $beforeBytes -> $afterBytes bytes (${beforeMb} MiB -> ${afterMb} MiB，释放 $freedBytes bytes / ${freedMb} MiB)。" -ForegroundColor Green
+    return $true
+}
+
 if ($afterPids.Count -gt 0) {
     Write-Host "[WARN] 仍有残留 billion-context 代理进程未能退出 (PID=$($afterPids -join ', '))，已保留 bili-proxy.pid 以便排查。" -ForegroundColor Yellow
+    if ($CompactDb) {
+        Write-Host "[WARN] 因代理进程尚未完全退出，已跳过 -CompactDb 离线压缩。" -ForegroundColor Yellow
+    }
 } elseif ($unverifiedNodePids.Count -gt 0) {
     Write-Host "[ERROR] 代理端口 ($($watchPortArr -join ', ')) 仍被无法读取命令行的 node 进程占用 (PID=$($unverifiedNodePids -join ', '))，已保留 bili-proxy.pid 以便排查。" -ForegroundColor Red
     exit 1
 } elseif ($stopped) {
     Write-Host "[OK] billion-context 本地代理已停止。" -ForegroundColor Green
+    if ($CompactDb) {
+        $compactOk = Invoke-OfflineCompactDb -ConfigPath $ConfigFile -LauncherRoot $LauncherDir
+        if (-not $compactOk) { exit 1 }
+    }
 } else {
     Write-Host "[INFO] 未检测到正在运行的 billion-context 本地代理。" -ForegroundColor Cyan
+    if ($CompactDb) {
+        $compactOk = Invoke-OfflineCompactDb -ConfigPath $ConfigFile -LauncherRoot $LauncherDir
+        if (-not $compactOk) { exit 1 }
+    }
 }

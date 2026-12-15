@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { maskPathsForPublish, redactForPublish } from "../src/log-mask.js";
+import { isMaskHostsEnabled, maskIpsForPublish, maskPathsForPublish, redactForPublish, setMaskHostsEnabled } from "../src/log-mask.js";
 
 function withProfile(profile: string, run: () => void): void {
     const previous = process.env.USERPROFILE;
@@ -167,5 +167,29 @@ test("logger file sink and storageStatusWire redact local username home paths", 
         await closeLogger().catch(() => {});
         _resetStorageRuntimeStatusForTest();
         fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("redactForPublish unconditionally masks bare private IPs even when maskHosts is disabled, while preserving loopback and Chromium UA versions idempotently", () => {
+    const prevMaskHosts = isMaskHostsEnabled();
+    setMaskHostsEnabled(false);
+    try {
+        const sample = "connect ETIMEDOUT 192.168.1.50:8443 via 10.0.0.5 (local 127.0.0.1:8787, ipv6 [2001:db8::1]:8443 and [::1]:8787, ua Mozilla/5.0 Chrome/134.0.0.0)";
+        const masked = redactForPublish(sample);
+        assert.equal(masked.includes("192.168.1.50"), false, `leaked bare IPv4 192.168.1.50: ${masked}`);
+        assert.equal(masked.includes("10.0.0.5"), false, `leaked bare IPv4 10.0.0.5: ${masked}`);
+        assert.equal(masked.includes("2001:db8::1"), false, `leaked bracketed IPv6: ${masked}`);
+        assert.ok(masked.includes("ETIMEDOUT <private-host>:8443 via <private-host>"), `expected masked private IPv4s: ${masked}`);
+        assert.ok(masked.includes("[<private-host>]:8443"), `expected masked bracketed IPv6: ${masked}`);
+        assert.ok(masked.includes("127.0.0.1:8787"), `loopback IPv4 must be preserved: ${masked}`);
+        assert.ok(masked.includes("[::1]:8787"), `loopback IPv6 must be preserved: ${masked}`);
+        assert.ok(masked.includes("Chrome/134.0.0.0"), `Chromium UA version must not be mistaken for IP: ${masked}`);
+        assert.equal(redactForPublish(masked), masked, "redactForPublish must be idempotent");
+
+        const ipOnly = maskIpsForPublish("connect ETIMEDOUT 192.168.1.50:8443 via 10.0.0.5 Chrome/134.0.0.0 127.0.0.1:8787");
+        assert.equal(ipOnly, "connect ETIMEDOUT <private-host>:8443 via <private-host> Chrome/134.0.0.0 127.0.0.1:8787");
+        assert.equal(maskIpsForPublish(ipOnly), ipOnly, "maskIpsForPublish must be idempotent");
+    } finally {
+        setMaskHostsEnabled(prevMaskHosts);
     }
 });

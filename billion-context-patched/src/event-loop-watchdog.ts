@@ -73,6 +73,10 @@ interface ArmEventLoopWatchdogOptions {
     softWarnMs?: number;
     hardTimeoutMs?: number;
     checkIntervalMs?: number;
+    /** Test seam: override the wall-clock tick-delta threshold that classifies
+     *  a host sleep/suspend jump instead of a wedged main loop. Defaults to
+     *  `Math.max(checkIntervalMs * 3, 15000)`. */
+    suspendThresholdMs?: number;
     /** "exit" (production): the worker SIGKILLs its own process itself,
      *  required because a wedged main thread can never receive a message
      *  asking it to die (and process.exit() in a worker ends only the worker).
@@ -97,6 +101,7 @@ interface WatchdogInitMsg {
     softWarnMs: number;
     hardTimeoutMs: number;
     checkIntervalMs: number;
+    suspendThresholdMs?: number;
     fatalMode: "exit" | "report";
     stderrTty: boolean;
 }
@@ -121,8 +126,11 @@ const WORKER_CODE = [
     "let version = \"\";",
     "let softWarnMs = 0;",
     "let hardTimeoutMs = 0;",
+    "let checkIntervalMs = 5000;",
+    "let suspendThresholdMs = 15000;",
     "let fatalMode = \"exit\";",
     "let lastBeat = Date.now();",
+    "let lastTickAt = Date.now();",
     "let warned = false;",
     "let tripped = false;",
     "let timer = null;",
@@ -156,7 +164,17 @@ const WORKER_CODE = [
     "}",
     "",
     "function tick() {",
-    "  const gap = Date.now() - lastBeat;",
+    "  const now = Date.now();",
+    "  const tickDelta = now - lastTickAt;",
+    "  lastTickAt = now;",
+    "  if (tickDelta > suspendThresholdMs) {",
+    "    lastBeat = now;",
+    "    warned = false;",
+    "    tripped = false;",
+    "    line(\"info\", \"[event-loop-watchdog] detected host sleep/suspend jump (\" + fmt(tickDelta) + \") — rebased heartbeat without killing proxy\");",
+    "    return;",
+    "  }",
+    "  const gap = now - lastBeat;",
     "  const v = verdict(gap);",
     "  if (v === \"warn\") {",
     "    warned = true;",
@@ -177,11 +195,15 @@ const WORKER_CODE = [
     "    version = String(m.version ?? \"\");",
     "    softWarnMs = Number(m.softWarnMs) || 0;",
     "    hardTimeoutMs = Number(m.hardTimeoutMs) || 0;",
+    "    checkIntervalMs = Math.max(10, Number(m.checkIntervalMs) || 5000);",
+    "    const customSuspend = Number(m.suspendThresholdMs);",
+    "    suspendThresholdMs = (Number.isFinite(customSuspend) && customSuspend > 0) ? customSuspend : Math.max(checkIntervalMs * 3, 15000);",
     "    fatalMode = m.fatalMode === \"report\" ? \"report\" : \"exit\";",
     "    lastBeat = Date.now();",
+    "    lastTickAt = lastBeat;",
     "    warned = false;",
     "    tripped = false;",
-    "    if (timer === null) timer = setInterval(tick, Math.max(10, Number(m.checkIntervalMs) || 5000));",
+    "    if (timer === null) timer = setInterval(tick, checkIntervalMs);",
     "  } else if (m.type === \"beat\") {",
     "    lastBeat = Date.now();",
     "    warned = false;",
@@ -242,6 +264,7 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
             softWarnMs,
             hardTimeoutMs,
             checkIntervalMs,
+            ...(opts.suspendThresholdMs !== undefined ? { suspendThresholdMs: opts.suspendThresholdMs } : {}),
             fatalMode,
             stderrTty: opts.stderrTty ?? process.stderr.isTTY === true,
         } satisfies WatchdogInitMsg);

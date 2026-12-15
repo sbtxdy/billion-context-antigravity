@@ -161,6 +161,8 @@ function Invoke-DirectLoopbackRequest {
     $request = [System.Net.HttpWebRequest]::Create([uri]$Options.Uri)
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
+    $request.KeepAlive = $false
+    $request.ServicePoint.Expect100Continue = $false
     $request.Timeout = 1000 * $Options.TimeoutSec
     $request.ReadWriteTimeout = $request.Timeout
     if ($Options.Method) { $request.Method = $Options.Method }
@@ -176,10 +178,13 @@ function Invoke-DirectLoopbackRequest {
         if ($null -eq $response) { throw }
     }
     try {
-        $reader = [IO.StreamReader]::new($response.GetResponseStream())
-        try {
-            return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $reader.ReadToEnd() }
-        } finally { $reader.Dispose() }
+        $respStream = $response.GetResponseStream()
+        $content = ''
+        if ($null -ne $respStream -and $respStream.CanRead) {
+            $reader = [IO.StreamReader]::new($respStream, [Text.Encoding]::UTF8)
+            try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        return [PSCustomObject]@{ StatusCode = [int]$response.StatusCode; Content = $content }
     } finally { $response.Dispose() }
 }
 

@@ -38,7 +38,7 @@ import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../k
 import { dumpsDir } from "../paths.js";
 import { log as loggerLog } from "../logger.js";
 import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverflow, normalizeUpstreamOrigin, promptInputTotal, type WireProtocol } from "../util.js";
-import { DEGENERATE_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
+import { DEGENERATE_RETRY_NUDGE, TAG_ECHO_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
 import { buildVisibilityMarker } from "./visibility-marker.js";
@@ -385,7 +385,7 @@ export type ParsedStreamEvent =
     // (e.g. Anthropic's safeguard_results) — the loop replaces that frame with
     // a synthetic completion, so anything not carried here vanishes from the
     // client's view.
-    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown> }
+    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; echoDroppedAll?: boolean; terminalExtra?: Record<string, unknown> }
     | { kind: "error"; message: string; noRetry?: boolean }
 | { kind: "diag"; level: "info" | "warn"; message: string }
     // #1455: stateless marks an inert keep-alive frame (anthropic ping) whose
@@ -654,7 +654,7 @@ export async function* runCompressLoop(
     // re-fetch available, because the second attempt added nothing the
     // client can see.
     let continuationRetried = false;
-    let degenerateRetried = false;
+    let degenerateRetries = 0;
     // #1029: a retry storm re-executes the same failing proxy call every round;
     // re-streaming the identical status marker each time only accumulates noise
     // in client-stored history (incoming-history stripping removes it next turn,
@@ -990,6 +990,7 @@ export async function* runCompressLoop(
             let suppressCompletion = false;
             let truncatedDone = false;
             let sawThinking = false;
+            let echoDroppedAll = false;
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
             // Track model-VISIBLE output separately: a reasoning prefix is invisible to host turn
@@ -1051,6 +1052,7 @@ export async function* runCompressLoop(
                 suppressCompletion = false;
                 truncatedDone = false;
                 sawThinking = false;
+                echoDroppedAll = false;
                 forwardedFraming = false;
                 forwardedVisible = false;
                 unsignedThinkingOnWire = false;
@@ -1146,6 +1148,7 @@ export async function* runCompressLoop(
                         suppressCompletion = ev.suppressCompletion === true;
                         truncatedDone = ev.truncated === true;
                         sawThinking = ev.thinking === true;
+                        echoDroppedAll = ev.echoDroppedAll === true;
                         if (ev.terminalExtra && Object.keys(ev.terminalExtra).length > 0) {
                             terminalExtra = { ...terminalExtra, ...ev.terminalExtra };
                         }
@@ -1350,10 +1353,11 @@ export async function* runCompressLoop(
                 }
 
                 // #732 (completes the auto-retry groundwork of #673/#674), extended by #821: a reasoning model can end a turn with ONLY a thinking block — zero visible text, zero tool calls, status completed — most often right after a post-compress re-request, where it sees the freshly-shrunk context and "wraps up" into a silent thought. The client then receives an empty completed turn and stalls until manually nudged. Retriable when no VISIBLE output reached the client yet (!forwardedVisible): on Responses rounds the framing is suppressed so nothing was forwarded at all; on openai/anthropic a thinking-only prefix WAS streamed verbatim, but it is invisible to host turn semantics and its chunks carry no finish_reason, so appending the retry's content to the same stream is safe. Re-fetch once with a continuation nudge (a plain re-fetch reproduces the same silent output deterministically). One-shot per request. `sawThinking` is mandatory so a genuinely empty (no-reasoning) terminal turn is left untouched — only the "silent thought" shape retries.
+                const maxDegenerateRetries = echoDroppedAll ? 2 : 1;
                 if (
-                    !degenerateRetried &&
+                    degenerateRetries < maxDegenerateRetries &&
                     sawDone &&
-                    sawThinking &&
+                    (sawThinking || echoDroppedAll) &&
                     !truncatedDone &&
                     !suppressCompletion &&
                     typeof finishReason === "string" &&
@@ -1368,14 +1372,20 @@ export async function* runCompressLoop(
                     calls.length === 0 &&
                     !signal?.aborted
                 ) {
-                    degenerateRetried = true;
-                    ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (#732/#821)`);
-                    loggerLog("warn", `[acp-loop] degenerate-turn auto-retry round ${round} (session ${ctx.session.id})`);
+                    degenerateRetries += 1;
+                    const retryNudgeText = echoDroppedAll ? TAG_ECHO_RETRY_NUDGE : DEGENERATE_RETRY_NUDGE;
+                    if (echoDroppedAll) {
+                        ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (tag-echo-stripped to empty); retrying (${degenerateRetries}/${maxDegenerateRetries}) with tag-echo correction nudge`);
+                        loggerLog("warn", `[acp-loop] degenerate-turn auto-retry (tag-echo-stripped, retry ${degenerateRetries}/${maxDegenerateRetries}) round ${round} (session ${ctx.session.id})`);
+                    } else {
+                        ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (#732/#821)`);
+                        loggerLog("warn", `[acp-loop] degenerate-turn auto-retry round ${round} (session ${ctx.session.id})`);
+                    }
                     const nudge: CoreMessage = {
-                        id: `acp_degenerate_retry_r${round}`,
+                        id: degenerateRetries === 1 ? `acp_degenerate_retry_r${round}` : `acp_degenerate_retry_r${round}_${degenerateRetries}`,
                         role: "user",
                         contentType: "text",
-                        text: DEGENERATE_RETRY_NUDGE,
+                        text: retryNudgeText,
                     };
                     try {
                         const retryBody = await buildLoopRequestBody([nudge]);
@@ -1423,7 +1433,7 @@ export async function* runCompressLoop(
                 // as its budget: a draft-tail retry that degenerates again falls
                 // through to the plain completion, exactly like the #732 twin.
                 if (
-                    !degenerateRetried &&
+                    degenerateRetries === 0 &&
                     sawDone &&
                     !truncatedDone &&
                     !suppressCompletion &&
@@ -1444,7 +1454,7 @@ export async function* runCompressLoop(
                     !requestExpectsProseSummary(lastUserSummaryInstruction(coreMessages)) &&
                     !signal?.aborted
                 ) {
-                    degenerateRetried = true;
+                    degenerateRetries += 1;
                     if (stalledTail === "announce") {
                         ctx.log(`[acp-loop] round ${round}: terminal turn is a bare announcement (ends mid-promise, no tool call); retrying once with continuation nudge (#3905)`);
                         loggerLog("warn", `[acp-loop] announcement-tail auto-retry round ${round} (session ${ctx.session.id})`);
@@ -1488,7 +1498,7 @@ export async function* runCompressLoop(
             // The host nudge is the only remaining safety net; make the fleet able to
             // count these pass-throughs.
             if (
-                degenerateRetried &&
+                degenerateRetries > 0 &&
                 sawDone &&
                 !truncatedDone &&
                 !suppressCompletion &&
@@ -2485,6 +2495,7 @@ export async function* runCompressLoop(
         ) {
             if (ctx.session.stats.pendingFoldPrune === true) {
                 ctx.session.stats.pendingFoldPrune = false;
+                ctx.session.stats.pendingFoldBlockIds = undefined;
             }
             if (ctx.session.stats.pendingFoldUsage === true) {
                 ctx.session.stats.pendingFoldUsage = false;

@@ -210,7 +210,7 @@ export function unifiedCompact(
     if (host.compactInProgress) {
         return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
     }
-    const vacuum = opts.vacuum ?? "full";
+    const vacuum = opts.vacuum ?? "none";
     if (vacuum === "full") {
         const writer = host.unifiedActiveWriter();
         if (writer !== null) {
@@ -274,7 +274,7 @@ export async function unifiedCompactAsync(
     if (host.compactInProgress) {
         return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
     }
-    const vacuum = opts.vacuum ?? "full";
+    const vacuum = opts.vacuum ?? "none";
     if (vacuum === "full") {
         const writer = host.unifiedActiveWriter();
         if (writer !== null) {

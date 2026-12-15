@@ -2,6 +2,9 @@ import type { TagEchoFilterStats } from "./loop/tag-echo-filter.js";
 export const DEGENERATE_RETRY_NUDGE =
     "[billion-context] Your previous response ended without a tool call. Continue now: take your next concrete action — issue the tool call you were about to make, or state your final answer explicitly.";
 
+export const TAG_ECHO_RETRY_NUDGE =
+    "[billion-context] Your previous response contained only disallowed <acp ...> context render tags, which were stripped to empty output. Continue the task immediately: call the required tool or write your normal response directly, and NEVER echo any <acp ...> or </acp> tags in your output.";
+
 // #673: detection of degenerate terminal turns — upstream finishes normally
 // (end_turn / stop / completed) but the client receives zero visible text and
 // zero tool calls. Observed cause: the turn's only text was a render-tag echo

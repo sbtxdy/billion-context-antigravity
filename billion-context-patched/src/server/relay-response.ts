@@ -9,6 +9,7 @@ import { warnCacheCollapse } from "../cache-warn.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
+import { findFoldFreeRewriteFromIndex } from "../batch-prune-policy.js";
 import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { type ProxyOptions } from "../config.js";
@@ -228,10 +229,13 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                                           blocks: prepared.session.state.blocks,
                                       })
                                     : undefined;
+                            const foldFreeRewriteFromIndex = findFoldFreeRewriteFromIndex(out, prepared.session.stats.pendingFoldBlockIds);
+                            const effectiveFoldJustCommitted = foldFreeRewriteFromIndex !== undefined;
                             const bpRes = applyBatchPrunePass(out, {
                                 config: { ...resolvedLoopCfg.batchPrune, snipEnabled: false, idleColdMinutes: 0, idleColdUseCalibratedTtl: false },
                                 ledger: bpLedger,
-                                foldJustCommitted: true,
+                                foldJustCommitted: effectiveFoldJustCommitted,
+                                ...(foldFreeRewriteFromIndex !== undefined ? { freeRewriteFromIndex: foldFreeRewriteFromIndex } : {}),
                                 advanceTurn: false,
                                 cachedPrefixTokens: cachedPrefix,
                                 priceProfile: prepared.session.metadata.cachePriceProfile as PriceProfile | undefined,
@@ -255,6 +259,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                                 estimateImageTokens: (info) => base64ImageCost(info.base64, bpImageBilling, bpImageCap),
                             });
                             prepared.session.stats.pendingFoldPrune = false;
+                            prepared.session.stats.pendingFoldBlockIds = undefined;
                             out = bpRes.messages;
                             for (const id of Object.keys(bpRes.ledger.committed)) {
                                 if (id.length > 0) loopSanctionedRewriteIds.add(id);
@@ -541,7 +546,10 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
         const epochMatchesAtNonStream = (prepared.session.transient?.foldEpoch ?? 0) === foldEpochAtStart;
         const foldNew = epochMatchesAtNonStream && prepared.session.stats.pendingFoldUsage === true;
         if (foldNew) prepared.session.stats.pendingFoldUsage = false;
-        if (epochMatchesAtNonStream && prepared.session.stats.pendingFoldPrune === true) prepared.session.stats.pendingFoldPrune = false;
+        if (epochMatchesAtNonStream && prepared.session.stats.pendingFoldPrune === true) {
+            prepared.session.stats.pendingFoldPrune = false;
+            prepared.session.stats.pendingFoldBlockIds = undefined;
+        }
         // #3280: read responseBody, not upstream — in v1 mode the Round-1
         // unwrap above replaced responseBody with a TransformStream that
         // LOCKS upstream.body, so upstream.arrayBuffer() threw "Body is

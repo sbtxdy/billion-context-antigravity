@@ -115,6 +115,59 @@ const ROTATION_BACKOFF_MAX_MS = 60_000;
 let rotationFailures = 0;
 let rotationRetryAfterMs = 0;
 
+// Throttle synchronous fstatSync+statSync inode/size probes on the hot log path.
+// Steady-state files (>=16 KiB) probe at most once every 2000ms or 50 lines;
+// small/fresh files keep a shorter 50ms interval so external rename/unlink
+// checks after brief pauses stay prompt while synchronous bursts stay throttled.
+const STAT_CHECK_INTERVAL_MS = 2_000;
+const STAT_CHECK_SMALL_FILE_INTERVAL_MS = 50;
+const STAT_CHECK_SMALL_FILE_BYTES = 16 * 1024;
+const STAT_CHECK_LINE_INTERVAL = 50;
+let lastStatAtMs = 0;
+let linesSinceStat = 0;
+
+const SEAL_RETRY_DELAYS_MS = [10, 20, 40] as const;
+const SEAL_SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4));
+
+function resetStatThrottle(now = 0): void {
+    lastStatAtMs = now;
+    linesSinceStat = 0;
+}
+
+function sleepSyncMs(ms: number): void {
+    try {
+        Atomics.wait(SEAL_SLEEP_SAB, 0, 0, ms);
+    } catch {
+        /* best-effort */
+    }
+}
+
+/** Retry sealing on transient Windows rename locks (EBUSY/EPERM/EACCES) with
+ *  short backoff (10ms/20ms/40ms). Zero overhead on the happy path; skips
+ *  retries immediately when the file is gone or archive path is blocked by a
+ *  non-directory entry. */
+function sealActiveLogWithRetry(file: string, now: number): { sealed: string | null } {
+    const first = sealActiveLog(file, now);
+    if (first.sealed !== null) return first;
+    const archivePath = path.join(path.dirname(file), `${path.basename(file)}.archive`);
+    try {
+        if (!statSync(file).isFile()) return first;
+    } catch {
+        return first;
+    }
+    try {
+        if (!statSync(archivePath).isDirectory()) return first;
+    } catch {
+        // archive dir not created yet — retrying may still succeed if rename failed
+    }
+    for (const delayMs of SEAL_RETRY_DELAYS_MS) {
+        sleepSyncMs(delayMs);
+        const attempt = sealActiveLog(file, now);
+        if (attempt.sealed !== null) return attempt;
+    }
+    return { sealed: null };
+}
+
 function resetRotationBackoff(): void {
     rotationFailures = 0;
     rotationRetryAfterMs = 0;
@@ -249,7 +302,7 @@ function openStream(file: string, deferRetention = false): WriteStream {
         if (existingSize >= MAX_BYTES()) {
             const now = Date.now();
             if (now >= rotationRetryAfterMs) {
-                if (sealActiveLog(file, now).sealed !== null) {
+                if (sealActiveLogWithRetry(file, now).sealed !== null) {
                     existingSize = 0;
                     resetRotationBackoff();
                 } else {
@@ -284,18 +337,34 @@ function openStream(file: string, deferRetention = false): WriteStream {
             stream = undefined;
             streamFd = undefined;
             writeProven = false;
+            resetStatThrottle(0);
             warnReopenFailed(err);
         }
     });
     bytesWritten = existingSize;
+    resetStatThrottle(Date.now());
     return s;
 }
 
 /** Size of the current path when it still names this stream's inode; undefined
- *  after an external rename/replacement. The size also captures direct appenders
- *  that bypass this process's write counter. */
+ *  after an external rename/replacement. Throttled by elapsed wall-clock time
+ *  and line count so hot logging does not pay two sync stat syscalls per line. */
 function activeFileSize(s: WriteStream): number | undefined {
     if (stream === s && streamFd === undefined) return 0; // open still in flight
+    const now = Date.now();
+    const intervalMs = bytesWritten < STAT_CHECK_SMALL_FILE_BYTES
+        ? STAT_CHECK_SMALL_FILE_INTERVAL_MS
+        : STAT_CHECK_INTERVAL_MS;
+    if (
+        lastStatAtMs > 0
+        && linesSinceStat < STAT_CHECK_LINE_INTERVAL
+        && now >= lastStatAtMs
+        && now - lastStatAtMs < intervalMs
+    ) {
+        return bytesWritten;
+    }
+    lastStatAtMs = now;
+    linesSinceStat = 0;
     try {
         const fdStat = fstatSync(streamFd!);
         const pathStat = statSync(logPath!);
@@ -303,6 +372,32 @@ function activeFileSize(s: WriteStream): number | undefined {
     } catch {
         return undefined;
     }
+}
+
+/** Drain and detach the currently held WriteStream/fd while preserving the
+ *  deferred retention reclamation gate until the replaced stream closes. */
+function retireCurrentStream(): void {
+    if (stream) {
+        const replaced = stream;
+        const replacedPath = logPath;
+        pendingRetentionDrains++;
+        // Settle once. 'close' (always fires) backs up end() so a stream that
+        // errors without 'finish' cannot wedge the counter and kill reclamation.
+        let settled = false;
+        const settle = (): void => {
+            if (settled) return;
+            settled = true;
+            replaced.removeListener("close", settle);
+            pendingRetentionDrains--;
+            if (pendingRetentionDrains === 0 && replacedPath) applyLogRetention(replacedPath);
+        };
+        replaced.once("close", settle);
+        closeQuietly(replaced, settle);
+    }
+    stream = undefined;
+    streamFd = undefined;
+    writeProven = false;
+    resetStatThrottle(0);
 }
 
 /** end() first so buffered lines drain to their file instead of being lost. */
@@ -353,26 +448,7 @@ function getStream(): WriteStream | undefined {
             return stream;
         }
     }
-    if (stream) {
-        const replaced = stream;
-        const replacedPath = logPath;
-        pendingRetentionDrains++;
-        // Settle once. 'close' (always fires) backs up end() so a stream that
-        // errors without 'finish' cannot wedge the counter and kill reclamation.
-        let settled = false;
-        const settle = (): void => {
-            if (settled) return;
-            settled = true;
-            replaced.removeListener("close", settle);
-            pendingRetentionDrains--;
-            if (pendingRetentionDrains === 0 && replacedPath) applyLogRetention(replacedPath);
-        };
-        replaced.once("close", settle);
-        closeQuietly(replaced, settle);
-    }
-    stream = undefined;
-    streamFd = undefined;
-    writeProven = false;
+    retireCurrentStream();
     try {
         stream = openStream(logPath, pendingRetentionDrains > 0);
         return stream;
@@ -380,6 +456,7 @@ function getStream(): WriteStream | undefined {
         stream = undefined;
         streamFd = undefined;
         writeProven = false;
+        resetStatThrottle(0);
         warnReopenFailed(err);
         return undefined;
     }
@@ -396,6 +473,7 @@ function getStream(): WriteStream | undefined {
 export function configureLogger(file?: string): string | undefined {
     loggerClosed = false;
     resetRotationBackoff();
+    resetStatThrottle(0);
     if (!file || file === "off") {
         logPath = undefined;
         stream = undefined;
@@ -503,17 +581,19 @@ export const log: Logger = (level, msg) => {
     let s = getStream();
     if (s) {
         // Runtime rotation: if we've crossed the segment size since last check,
-        // seal the oversized file, then let getStream close the old stream and
-        // reopen. Its byte-budget pass waits until every replaced stream drains.
+        // retire our held stream/fd first, seal the oversized file (retrying
+        // transient Windows locks), then reopen via getStream(). Its byte-budget
+        // pass waits until every replaced stream drains.
         if (bytesWritten >= MAX_BYTES()) {
             const now = Date.now();
             if (now >= rotationRetryAfterMs) {
-                if (sealActiveLog(logPath!, now).sealed !== null) {
+                retireCurrentStream();
+                if (sealActiveLogWithRetry(logPath!, now).sealed !== null) {
                     resetRotationBackoff();
-                    s = getStream();
                 } else {
                     recordRotationFailure(now);
                 }
+                s = getStream();
             }
         }
         if (s) {
@@ -521,10 +601,14 @@ export const log: Logger = (level, msg) => {
             try {
                 w.write(line, (err) => { if (!err) noteProvenWrite(w); });
                 bytesWritten += Buffer.byteLength(line);
+                linesSinceStat++;
             } catch {
                 // write failed (fd gone) — drop the stream; next line reopens.
                 try { w.destroy(); } catch { /* best-effort */ }
                 stream = undefined;
+                streamFd = undefined;
+                writeProven = false;
+                resetStatThrottle(0);
             }
         }
     }
@@ -555,6 +639,7 @@ export function closeLogger(): Promise<void> {
     writeProven = false;
     bytesWritten = 0;
     resetRotationBackoff();
+    resetStatThrottle(0);
     if (!s) return Promise.resolve();
     return new Promise((resolve) => {
         let done = false;

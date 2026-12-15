@@ -280,7 +280,7 @@ function finalizeCompactStorage(
             zeroRefDeleted > 0 ||
             egDebugDeleted > 0 ||
             egressUsageDeleted > 0 ||
-            freelistCount >= 256
+            (requestedVacuum === "full" ? freelistCount > 0 : freelistCount >= 256)
         ) {
             host.vacuum(requestedVacuum);
             vacuumed = requestedVacuum;

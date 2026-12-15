@@ -33,7 +33,30 @@ import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 import { getSafetyMonitorSummary } from "../safety-monitor.js";
 
-let safeGcInProgress = false;
+let storageMaintInProgress = false;
+const FULL_VACUUM_IN_FLIGHT_ERROR = "full VACUUM holds an exclusive SQLite write lock and cannot run while requests are in flight — wait for active requests to finish or run stop-bili-proxy.ps1 -CompactDb offline";
+const STORAGE_MAINT_BUSY_ERROR = "storage maintenance is already in progress — please wait for the active run to finish";
+
+function writeAdminJson(res: http.ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+}
+
+function rejectFullVacuumIfInFlight(res: http.ServerResponse): boolean {
+    const activeInFlight = totalInFlight();
+    if (activeInFlight <= 0) return false;
+    writeAdminJson(res, 409, { ok: false, error: FULL_VACUUM_IN_FLIGHT_ERROR, inFlight: activeInFlight });
+    return true;
+}
+
+async function runWithStorageMaintLock(res: http.ServerResponse, fn: () => Promise<void> | void): Promise<void> {
+    if (storageMaintInProgress || isSessionGcInProgress()) {
+        writeAdminJson(res, 409, { ok: false, inProgress: true, error: STORAGE_MAINT_BUSY_ERROR });
+        return;
+    }
+    storageMaintInProgress = true;
+    try { await fn(); } finally { storageMaintInProgress = false; }
+}
 registerGcMutationListener(() => {
     invalidateSessionWebCache();
     invalidateStorageDiskSummaryCache();
@@ -704,22 +727,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { archiveAfterDays?: unknown; maxAgeDaysWithBlocks?: unknown; vacuum?: unknown; mode?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "storage gc requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
+                writeAdminJson(res, 501, { ok: false, error: "storage gc requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" });
                 return;
             }
             if (parsed.mode === "safe") {
-                if (safeGcInProgress || isSessionGcInProgress()) {
-                    res.writeHead(409, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ ok: false, inProgress: true, error: "storage gc is already in progress — please wait for the active run to finish" }));
-                    return;
-                }
-                safeGcInProgress = true;
-                try {
+                await runWithStorageMaintLock(res, async () => {
                     const before = cachedStorageDiskSummary(store, true);
-                    const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0
-                        ? parsed.archiveAfterDays
-                        : undefined;
+                    const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0 ? parsed.archiveAfterDays : undefined;
                     const maxAgeDaysWithBlocks = parsed.maxAgeDaysWithBlocks === null || parsed.maxAgeDaysWithBlocks === 0
                         ? null
                         : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
@@ -730,65 +744,46 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                     const after = cachedStorageDiskSummary(store, true);
                     invalidateStorageDiskSummaryCache();
                     log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
-                    res.writeHead(200, { "content-type": "application/json" });
-                    res.end(JSON.stringify({
-                        ok: true,
-                        mode: "safe",
-                        removedSessions: gcRes.removed,
-                        unifiedRemoved: gcRes.unifiedRemoved,
-                        zeroRefDeleted: gcRes.zeroRefDeleted,
-                        bytesBefore: before?.totalBytes ?? null,
-                        bytesAfter: after?.totalBytes ?? null,
-                    }));
-                    return;
-                } finally {
-                    safeGcInProgress = false;
-                }
+                    writeAdminJson(res, 200, { ok: true, mode: "safe", removedSessions: gcRes.removed, unifiedRemoved: gcRes.unifiedRemoved, zeroRefDeleted: gcRes.zeroRefDeleted, bytesBefore: before?.totalBytes ?? null, bytesAfter: after?.totalBytes ?? null });
+                });
+                return;
             }
             const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
             const vacuum = qVacuum === "full" || qVacuum === "incremental" ? qVacuum : parsed.vacuum === "full" ? "full" : parsed.vacuum === "incremental" ? "incremental" : undefined;
-            // #4612: full VACUUM refuses to start while another live process
-            // writes the same db (exclusive write lock across the whole
-            // O(db-size) rewrite) — same preflight as the CLI lane.
             if (vacuum === "full") {
+                if (rejectFullVacuumIfInFlight(res)) return;
                 const writer = store.unifiedActiveWriter();
                 if (writer !== null) {
-                    res.writeHead(409, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ ok: false, error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock across the whole rewrite; stop the other process first or use ?vacuum=incremental`, writerPid: writer }));
+                    writeAdminJson(res, 409, { ok: false, error: `another process (pid ${writer}) is actively writing index.db — full VACUUM holds the exclusive write lock across the whole rewrite; stop the other process first or use ?vacuum=incremental`, writerPid: writer });
                     return;
                 }
             }
-            const archivedIds: string[] = [];
-            const excludeSessionIds = new Set(
-                listSessions()
-                    .filter((s) => s.inFlight > 0 || store.hasPending(s.id))
-                    .map((s) => s.id),
-            );
-            const result = store.unifiedGc({
-                archiveAfterDays: typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays >= 0 ? parsed.archiveAfterDays : undefined,
-                vacuum,
-                excludeSessionIds,
-                onArchived: (id) => archivedIds.push(id),
+            await runWithStorageMaintLock(res, () => {
+                const archivedIds: string[] = [];
+                const excludeSessionIds = new Set(listSessions().filter((s) => s.inFlight > 0 || store.hasPending(s.id)).map((s) => s.id));
+                const result = store.unifiedGc({
+                    archiveAfterDays: typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays >= 0 ? parsed.archiveAfterDays : undefined,
+                    vacuum,
+                    excludeSessionIds,
+                    onArchived: (id) => archivedIds.push(id),
+                });
+                if (!result) {
+                    writeAdminJson(res, 503, { ok: false, error: "unified store unavailable mid-call" });
+                    return;
+                }
+                for (const id of archivedIds) {
+                    store.cancelPendingSave(id);
+                    dropSessionForGc(id);
+                    invalidateSessionWebCache(id);
+                }
+                if (archivedIds.length > 0) invalidateSessionWebCache();
+                invalidateStorageDiskSummaryCache();
+                log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
+                writeAdminJson(res, 200, { ok: true, ...result });
             });
-            if (!result) {
-                res.writeHead(503, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "unified store unavailable mid-call" }));
-                return;
-            }
-            for (const id of archivedIds) {
-                store.cancelPendingSave(id);
-                dropSessionForGc(id);
-                invalidateSessionWebCache(id);
-            }
-            if (archivedIds.length > 0) invalidateSessionWebCache();
-            invalidateStorageDiskSummaryCache();
-            log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, ...result }));
             return;
         } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            writeAdminJson(res, err instanceof BodyTooLargeError ? 413 : 400, { ok: false, error: String(err) });
             return;
         }
     }
@@ -800,15 +795,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { dst?: unknown; keep?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "storage backup requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
+                writeAdminJson(res, 501, { ok: false, error: "storage backup requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" });
                 return;
             }
             const qKeep = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("keep"); } catch { return null; } })();
             const keepParsed = parseOptionalPositiveInt(qKeep, parsed.keep);
             if (!keepParsed.ok) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: `invalid keep "${String(keepParsed.raw)}" (expected integer >= 1)` }));
+                writeAdminJson(res, 400, { ok: false, error: `invalid keep "${String(keepParsed.raw)}" (expected integer >= 1)` });
                 return;
             }
             const keep = keepParsed.value;
@@ -816,12 +809,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const result = store.unifiedBackup(dst, keep !== undefined ? { keep } : undefined);
             if (result.ok) invalidateStorageDiskSummaryCache();
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}${keep !== undefined ? ` keep=${keep}` : ""}`);
-            res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
-            res.end(JSON.stringify(result));
+            writeAdminJson(res, result.ok ? 200 : 409, result);
             return;
         } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            writeAdminJson(res, err instanceof BodyTooLargeError ? 413 : 400, { ok: false, error: String(err) });
             return;
         }
     }
@@ -831,18 +822,16 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const parsed = (rawBody === "" ? {} : JSON.parse(rawBody)) as { vacuum?: unknown; batchSize?: unknown; keepBackups?: unknown; keep?: unknown };
             const store = getStore();
             if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "storage compact requires the unified store" }));
+                writeAdminJson(res, 501, { ok: false, error: "storage compact requires the unified store" });
                 return;
             }
             const sp = (() => { try { return new URL(req.url!, "http://localhost").searchParams; } catch { return null; } })();
             const qVacuum = sp?.get("vacuum") ?? null;
             const vRaw = qVacuum ?? parsed.vacuum;
-            let vacuum: "full" | "incremental" | "none" = "full";
+            let vacuum: "full" | "incremental" | "none" = "none";
             if (vRaw !== undefined && vRaw !== null && vRaw !== "") {
                 if (vRaw !== "full" && vRaw !== "incremental" && vRaw !== "none") {
-                    res.writeHead(400, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ ok: false, error: `invalid vacuum mode "${String(vRaw)}" (expected full|incremental|none)` }));
+                    writeAdminJson(res, 400, { ok: false, error: `invalid vacuum mode "${String(vRaw)}" (expected full|incremental|none)` });
                     return;
                 }
                 vacuum = vRaw;
@@ -850,33 +839,27 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const qKeepBackups = (sp?.get("keepBackups")?.trim() || "") || (sp?.get("keep")?.trim() || "");
             const keepParsed = parseOptionalPositiveInt(qKeepBackups || null, parsed.keepBackups ?? parsed.keep);
             if (!keepParsed.ok) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: `invalid keepBackups "${String(keepParsed.raw)}" (expected integer >= 1)` }));
+                writeAdminJson(res, 400, { ok: false, error: `invalid keepBackups "${String(keepParsed.raw)}" (expected integer >= 1)` });
                 return;
             }
             const keepBackups = keepParsed.value;
             const batchSize = typeof parsed.batchSize === "number" && Number.isFinite(parsed.batchSize) ? parsed.batchSize : undefined;
-            const out = await store.unifiedCompactAsync({ vacuum, batchSize, keepBackups });
-            invalidateStorageDiskSummaryCache();
-            if (!out.ok) {
-                const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
-                res.writeHead(status, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: out.error ?? "compact failed", writerPid: out.conflictPid, inProgress: out.inProgress === true ? true : undefined, backupPath: out.backupPath }));
-                return;
-            }
-            const r = out.result!;
-            log("info", `[admin] POST /__bili/storage/compact — content=${r.contentCompressed} blocks=${r.blocksCompressed} zeroRef=${r.zeroRefDeleted}${r.egDebugDeleted ? ` egDebug=${r.egDebugDeleted}` : ""}${r.egressUsageDeleted ? ` egressUsage=${r.egressUsageDeleted}` : ""} vacuum=${r.vacuumed} (${r.bytesBefore} -> ${r.bytesAfter})`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({
-                ok: true,
-                backupPath: out.backupPath ?? null,
-                backupBytes: out.backupBytes ?? null,
-                ...r,
-            }));
+            if (vacuum === "full" && rejectFullVacuumIfInFlight(res)) return;
+            await runWithStorageMaintLock(res, async () => {
+                const out = await store.unifiedCompactAsync({ vacuum, batchSize, keepBackups });
+                invalidateStorageDiskSummaryCache();
+                if (!out.ok) {
+                    const status = out.conflictPid !== undefined || out.inProgress === true ? 409 : 500;
+                    writeAdminJson(res, status, { ok: false, error: out.error ?? "compact failed", writerPid: out.conflictPid, inProgress: out.inProgress === true ? true : undefined, backupPath: out.backupPath });
+                    return;
+                }
+                const r = out.result!;
+                log("info", `[admin] POST /__bili/storage/compact — content=${r.contentCompressed} blocks=${r.blocksCompressed} zeroRef=${r.zeroRefDeleted}${r.egDebugDeleted ? ` egDebug=${r.egDebugDeleted}` : ""}${r.egressUsageDeleted ? ` egressUsage=${r.egressUsageDeleted}` : ""} vacuum=${r.vacuumed} (${r.bytesBefore} -> ${r.bytesAfter})`);
+                writeAdminJson(res, 200, { ok: true, backupPath: out.backupPath ?? null, backupBytes: out.backupBytes ?? null, ...r });
+            });
             return;
         } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            writeAdminJson(res, err instanceof BodyTooLargeError ? 413 : 400, { ok: false, error: String(err) });
             return;
         }
     }
