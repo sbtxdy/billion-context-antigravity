@@ -26,7 +26,7 @@ function makeTempDir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeNoisyImage(width: number, height: number): InstanceType<typeof Jimp> {
+function makeNoisyImage(width: number, height: number, transparentCorners = false): InstanceType<typeof Jimp> {
     const img = new Jimp({ width, height, color: 0xffffffff });
     const data = img.bitmap.data;
     let seed = 0x12345678;
@@ -38,6 +38,29 @@ function makeNoisyImage(width: number, height: number): InstanceType<typeof Jimp
         data[i + 1] = (seed >>> 8) & 0xff;
         data[i + 2] = (seed >>> 16) & 0xff;
         data[i + 3] = 255;
+    }
+    if (transparentCorners) {
+        for (const [cx, cy] of [[0, 0], [width - 1, 0], [0, height - 1], [width - 1, height - 1]] as const) {
+            data[(cy * width + cx) * 4 + 3] = 0;
+        }
+    }
+    return img;
+}
+
+function makeUiNoisyBmpImage(width: number, height: number): InstanceType<typeof Jimp> {
+    // 50% flat dark UI background (>= 0.35 top8ColorCoverage -> lossless "ui" path under Wave 4.7)
+    // + 50% high-entropy region so PNG stays representative while BMP->PNG downscale still saves heavily.
+    const img = makeNoisyImage(width, height);
+    const data = img.bitmap.data;
+    const flatRows = Math.floor(height / 2);
+    for (let y = 0; y < flatRows; y++) {
+        for (let x = 0; x < width; x++) {
+            const i = (y * width + x) * 4;
+            data[i] = 0x1e;
+            data[i + 1] = 0x1e;
+            data[i + 2] = 0x1e;
+            data[i + 3] = 255;
+        }
     }
     return img;
 }
@@ -400,8 +423,8 @@ test("knobs & image-rescale-worker: default maxDim is 1536, resolves filesystem 
         const jimpPath = resolveJimpModulePath();
         assert.ok(jimpPath && path.isAbsolute(jimpPath) && !jimpPath.startsWith("file://"), `jimpPath must be filesystem absolute path, got ${String(jimpPath)}`);
 
-        // 1. Oversized noisy PNG downscales cleanly inside the Worker thread.
-        const bigPngBuf = await makeNoisyImage(2048, 1024).getBuffer("image/png");
+        // 1a. Oversized transparent PNG downscales cleanly inside the Worker thread and stays lossless PNG.
+        const bigPngBuf = await makeNoisyImage(2048, 1024, true).getBuffer("image/png");
         const bigRes = await rescaleImageInWorker({
             mime: "image/png",
             b64: bigPngBuf.toString("base64"),
@@ -411,14 +434,31 @@ test("knobs & image-rescale-worker: default maxDim is 1536, resolves filesystem 
             jpegQuality: 80,
             triggerBytes: 100 * 1024,
         });
-        assert.ok(bigRes !== null, "2048x1024 noisy PNG should downscale in worker");
+        assert.ok(bigRes !== null, "2048x1024 transparent noisy PNG should downscale in worker");
         assert.equal(bigRes.width, 1536);
         assert.equal(bigRes.height, 768);
         assert.equal(bigRes.mime, "image/png");
         assert.ok(bigRes.newBytes < bigPngBuf.length * 0.8);
 
-        // 2. Already-compressed PNG within maxDim (scale >= 1, < 3.5 bytes/px) skips pointless re-encode.
-        const withinPngBuf = await makeNoisyImage(600, 600).getBuffer("image/png");
+        // 1b. Oversized opaque high-entropy PNG takes Wave 4.7 perceptual photo path -> valid JPEG.
+        const bigOpaquePngBuf = await makeNoisyImage(2048, 1024).getBuffer("image/png");
+        const bigOpaqueRes = await rescaleImageInWorker({
+            mime: "image/png",
+            b64: bigOpaquePngBuf.toString("base64"),
+            origBytes: bigOpaquePngBuf.length,
+            maxDim: 1536,
+            keepRatio: 0.8,
+            jpegQuality: 80,
+            triggerBytes: 100 * 1024,
+        });
+        assert.ok(bigOpaqueRes !== null, "2048x1024 opaque noisy PNG should downscale in worker");
+        assert.equal(bigOpaqueRes.width, 1536);
+        assert.equal(bigOpaqueRes.height, 768);
+        assert.equal(bigOpaqueRes.mime, "image/jpeg");
+        assert.ok(bigOpaqueRes.newBytes < bigOpaquePngBuf.length * 0.8);
+
+        // 2. Already-compressed non-photo PNG within maxDim (scale >= 1, < 3.5 bytes/px) skips pointless re-encode.
+        const withinPngBuf = await makeNoisyImage(600, 600, true).getBuffer("image/png");
         assert.ok(withinPngBuf.length > 100 * 1024 && withinPngBuf.length < 600 * 600 * 3.5);
         const skipped = await rescaleImageInWorker({
             mime: "image/png",
@@ -429,10 +469,10 @@ test("knobs & image-rescale-worker: default maxDim is 1536, resolves filesystem 
             jpegQuality: 80,
             triggerBytes: 100 * 1024,
         });
-        assert.equal(skipped, null, "compressed PNG already within maxDim must skip re-encoding");
+        assert.equal(skipped, null, "compressed non-photo PNG already within maxDim must skip re-encoding");
 
-        // 3. Oversized BMP downscales and outputs image/png (both in worker and on egress carrier MIME).
-        const bigBmpBuf = await makeNoisyImage(2000, 800).getBuffer("image/bmp");
+        // 3. Oversized UI BMP downscales and outputs image/png (both in worker and on egress carrier MIME).
+        const bigBmpBuf = await makeUiNoisyBmpImage(2000, 800).getBuffer("image/bmp");
         const session = getSession(`img-bmp-${Date.now()}`);
         const core = createCore();
         const cfg = defaultConfig(200_000);
