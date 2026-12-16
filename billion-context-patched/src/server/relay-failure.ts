@@ -1,5 +1,6 @@
 import type http from "node:http";
 import { defaultCountTokens } from "acp-kernel";
+import { rollbackBatchPruneForPrepared } from "../batch-prune-policy.js";
 import { noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, settleOverflowCalibration, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { type ProxyOptions } from "../config.js";
 import { dumpRejectedBody } from "../error-dump.js";
@@ -564,6 +565,9 @@ export async function handleNonOkUpstreamResponse(input: HandleNonOkUpstreamResp
         nudgeTracker.rollback(prepared, { restoreStamps: false });
     } else {
         nudgeTracker.rollback(prepared);
+    }
+    if (prepared?.session && rollbackBatchPruneForPrepared(prepared)) {
+        markDirty(prepared.session);
     }
     // #762: persist the exact forwarded body on 4xx (env-gated: BILI_DUMP_4XX=1).
     if (upstream.status >= 400 && upstream.status < 500) {

@@ -34,7 +34,7 @@ import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-
 import { redactSecretsInText } from "../secret-redact.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
 import { stampPendingHotTailAnchor } from "../batch-prune-free-window.js";
-import { findFoldFreeRewriteFromIndex, formatBatchPruneCommitDetail, resolveCachedPrefixForPrune, resolveSessionPruneContext } from "../batch-prune-policy.js";
+import { attachBatchPruneRollback, captureBatchPruneRollback, findFoldFreeRewriteFromIndex, formatBatchPruneCommitDetail, resolveCachedPrefixForPrune, resolveSessionPruneContext, rollbackBatchPruneSnapshot, type BatchPruneRollbackSnapshot } from "../batch-prune-policy.js";
 import { normalizeModelCacheIdentity } from "../cache-ledger-shared.js";
 import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
 import { GOOGLE_SLIM_NUDGE_DEFAULTS, resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
@@ -292,6 +292,7 @@ export async function prepareGoogle(
     let imageRescaleMs = 0;
     let recoveredTrailingTurn = false;
     let preparedModelNorm: string | undefined;
+    let bpRollback: BatchPruneRollbackSnapshot | undefined;
     try {
         const coreOut = googleToCore(parsed);
         let msgs = coreOut.msgs;
@@ -926,6 +927,7 @@ export async function prepareGoogle(
         let snipYieldedThisTurn = false;
         let nudgeSuppressedBySameTurnSnip = false;
         preparedModelNorm = !isTitleGen ? normalizeModelCacheIdentity(model ?? (typeof session.metadata?.lastModel === "string" ? session.metadata.lastModel : undefined)) : undefined;
+        bpRollback = !isTitleGen ? captureBatchPruneRollback(session, internalRebuild === true) : undefined;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
@@ -1080,6 +1082,7 @@ export async function prepareGoogle(
             egressMessages = bpRes.messages;
             session.metadata.batchPrune = bpRes.ledger;
             const recycledLatches = bpRes.committedNow > 0 && bpRes.firstMutatedIndex !== undefined ? pruneLatchedNudgesAtOrAfter(session.metadata, egressMessages, bpRes.firstMutatedIndex) : 0;
+            if (recycledLatches > 0 && bpRollback) bpRollback.recycledLatchedNudges = true;
             if (bpRes.contentStoreChanged && bpRes.contentStore) {
                 adoptContentStore(session, bpRes.contentStore);
             }
@@ -1531,9 +1534,8 @@ export async function prepareGoogle(
             }
         }
     } catch (err) {
-        if (breakerRescueRollback && rollbackBreakerRescued(session)) {
-            breakerRescueRollback = false;
-        }
+        if (breakerRescueRollback && rollbackBreakerRescued(session)) breakerRescueRollback = false;
+        if (bpRollback && rollbackBatchPruneSnapshot(session, bpRollback)) markDirty(session);
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
@@ -1581,7 +1583,7 @@ export async function prepareGoogle(
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
     getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
     if (willMarkDirty) markDirty(session);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, ...(snipYieldGrantedThisTurn ? { snipYieldGranted: true } : {}), nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared;
+    return attachBatchPruneRollback({ body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, ...(snipYieldGrantedThisTurn ? { snipYieldGranted: true } : {}), nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared, bpRollback);
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

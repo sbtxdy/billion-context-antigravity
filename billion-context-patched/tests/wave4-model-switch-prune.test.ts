@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import type http from "node:http";
+import { once } from "node:events";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import {
     applyRetrieve,
@@ -38,8 +40,12 @@ import {
     maybeRunInvariantJudge,
     type JudgeVerdict,
 } from "../src/invariant-judge.js";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
+import { _setForTest as setRegistryForTest } from "../src/registry.js";
+import { startServer } from "../src/server.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
-import { _resetSessionsForTest, createSession } from "../src/session.js";
+import { _resetSessionsForTest, createSession, peekSession } from "../src/session.js";
+import { _resetUpstreamAlertsForTest, _resetUpstreamCircuitsForTest } from "../src/upstream-alerts.js";
 
 function makeText(tag: string, chars: number): string {
     const unit = `${tag}: payload line alpha beta gamma delta\n`;
@@ -526,6 +532,306 @@ test("Wave 4.1: prepareGoogle e2e detects switch after metadata.lastModel overwr
         assert.match(handleAcpCache(s).text, /free-window prune: model-switch 1x/);
     } finally {
         _setInvariantJudgeForTest(false);
+        _resetSessionsForTest();
+    }
+});
+
+test("Wave 4.1 RT-1: failed cross-model attempt (429/503, transport failure, pre-response abort) rolls back batchPrune ledger and lastPreparedModel while keeping contentStore intact", async () => {
+    _resetSessionsForTest();
+    _resetUpstreamAlertsForTest();
+    _resetUpstreamCircuitsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+
+    const prevRetryMax = process.env.BILI_REPLAY_RETRY_MAX;
+    const prevRetryBase = process.env.BILI_REPLAY_RETRY_BASE_MS;
+    process.env.BILI_REPLAY_RETRY_MAX = "1";
+    process.env.BILI_REPLAY_RETRY_BASE_MS = "1";
+
+    type UpstreamMode =
+        | { kind: "ok" }
+        | { kind: "status"; status: number; body: string }
+        | { kind: "hold-abort" };
+    let mode: UpstreamMode = { kind: "ok" };
+    const seenPayloads: Array<{ model: string; bodyText: string }> = [];
+    let holdArrivedResolve: (() => void) | undefined;
+    let holdWaiter = new Promise<void>((r) => { holdArrivedResolve = r; });
+
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const bodyText = Buffer.concat(chunks).toString("utf8");
+            let reqModel = "";
+            try {
+                const p = JSON.parse(bodyText) as { model?: string };
+                reqModel = typeof p.model === "string" ? p.model : "";
+            } catch { /* ignore */ }
+            seenPayloads.push({ model: reqModel, bodyText });
+            if (mode.kind === "status") {
+                res.writeHead(mode.status, { "content-type": "application/json" });
+                res.end(mode.body);
+                return;
+            }
+            if (mode.kind === "hold-abort") {
+                holdArrivedResolve?.();
+                // Deliberately hold headers until client aborts.
+                req.on("close", () => {
+                    if (!res.writableEnded) res.destroy();
+                });
+                return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+                `data: ${JSON.stringify({
+                    response: {
+                        candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+                        usageMetadata: { promptTokenCount: 180_000, cachedContentTokenCount: 170_000, candidatesTokenCount: 12 },
+                    },
+                })}\n\n`,
+            );
+        });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+
+    // Immediately closed ephemeral port for deterministic transport failure
+    const deadServer = http.createServer();
+    await new Promise<void>((resolve) => deadServer.listen(0, "127.0.0.1", resolve));
+    const deadPort = (deadServer.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => deadServer.close(() => resolve()));
+
+    const limit = 512_000;
+    const compress = {
+        injectTool: true,
+        injectNudge: false,
+        maxContextLimit: "75%",
+        emergencyThresholdPercent: "92%",
+        outputHeadroomMaxPct: 0,
+        ccr: { enabled: true, minToolTokens: 100_000, excludeTools: ["read_file"] },
+        batchPrune: {
+            enabled: true,
+            dedupReads: true,
+            purgeErrorInputs: true,
+            preserveRecentMessages: 2,
+            errorMinAgeTurns: 2,
+            errorInputMinChars: 1500,
+            minSavingsTokens: 25_000,
+            minCooldownTurns: 8,
+            idleColdMinutes: 0,
+            snipEnabled: false,
+        },
+        reconcile: "off" as const,
+    };
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        routes: {
+            [`http://127.0.0.1:${upstreamPort}`]: {
+                compress,
+                models: {
+                    "gemini-4-neon-xhigh": { context: limit },
+                    "claude-opus-4-6": { context: limit },
+                },
+            },
+            [`http://127.0.0.1:${deadPort}`]: {
+                compress,
+                models: {
+                    "gemini-4-neon-xhigh": { context: limit },
+                    "claude-opus-4-6": { context: limit },
+                },
+            },
+        },
+        modelContextLimit: limit,
+        kernelConfig: applyCompressSettings(defaultConfig(limit), limit, compress) as Config,
+        compress,
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as AddressInfo).port;
+
+    const fileText = "Showing lines 1-120 of 120\n" + makeText("rt1-warm-file", 3_000);
+    const errOutput = "Error: compile failed\n" + makeText("rt1-err-output", 2_400);
+    const bloatContents: GoogleContent[] = [
+        { role: "user", parts: [{ text: "start task" }] },
+        { role: "model", parts: [{ functionCall: { id: "c1", name: "read_file", args: { Path: "src/mod.ts", StartLine: 1, EndLine: 120 } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c1", name: "read_file", response: { output: fileText } } }] },
+        { role: "model", parts: [{ functionCall: { id: "ce", name: "run_command", args: { CommandLine: "npm run build" } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "ce", name: "run_command", response: { error: errOutput } } }] },
+        { role: "user", parts: [{ text: "turn 1" }] },
+        { role: "model", parts: [{ text: "ack 1" }] },
+        { role: "user", parts: [{ text: "turn 2" }] },
+        { role: "model", parts: [{ functionCall: { id: "c2", name: "read_file", args: { Path: "src/mod.ts", StartLine: 1, EndLine: 120 } } }] },
+        { role: "user", parts: [{ functionResponse: { id: "c2", name: "read_file", response: { output: fileText } } }] },
+        { role: "model", parts: [{ text: "done" }] },
+        { role: "user", parts: [{ text: "next step" }] },
+    ];
+    const cleanContents: GoogleContent[] = [
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: "hi" }] },
+        { role: "user", parts: [{ text: "continue" }] },
+    ];
+
+    const sendV1 = async (
+        convId: string,
+        model: string,
+        contents: GoogleContent[],
+        targetPort = upstreamPort,
+        signal?: AbortSignal,
+    ): Promise<Response> => {
+        const envelope = {
+            project: "proj",
+            requestId: `agent/${convId}`,
+            model,
+            userAgent: "antigravity",
+            requestType: "agent",
+            request: {
+                contents,
+                systemInstruction: { parts: [{ text: `<user_information>\nConversation ID: ${convId}\n</user_information>` }] },
+                generationConfig: { maxOutputTokens: 4096 },
+            },
+        };
+        return fetch(
+            `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${targetPort}/v1internal:streamGenerateContent?alt=sse`,
+            {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-acp-session": convId },
+                body: JSON.stringify(envelope),
+                signal,
+            },
+        );
+    };
+
+    try {
+        // 1. Failed Model B attempt WITH candidates (HTTP 429) -> rolls back batchPrune & lastPreparedModel, keeps contentStore, fallback to Model A stays intact
+        const conv429 = "rt1-conv-429-fallback";
+        mode = { kind: "ok" };
+        const r1 = await sendV1(conv429, "gemini-4-neon-xhigh", bloatContents);
+        assert.equal(r1.status, 200);
+        await r1.text();
+        const s1 = peekSession(conv429)!;
+        assert.equal(s1.transient?.lastPreparedModel, "gemini-4-neon-xhigh");
+        assert.equal((s1.metadata.batchPrune as { commits?: number; lastModel?: string } | undefined)?.commits ?? 0, 0);
+        assert.equal((s1.metadata.batchPrune as { lastModel?: string } | undefined)?.lastModel, "gemini-4-neon-xhigh");
+
+        mode = { kind: "status", status: 429, body: JSON.stringify({ error: { message: "quota exhausted" } }) };
+        const r2 = await sendV1(conv429, "claude-opus-4-6", bloatContents);
+        assert.equal(r2.status, 429);
+        await r2.text();
+        // Verify Model B outbound attempt had swept stubs before 429 rejection
+        assert.match(seenPayloads[seenPayloads.length - 1]!.bodyText, /\[acp-pruned:/);
+        // Verify full rollback of batchPrune ledger and lastPreparedModel while keeping append-only contentStore
+        const bpAfter429 = normalizeBatchPruneLedger(s1.metadata.batchPrune);
+        assert.equal(bpAfter429.commits, 0, "429 must roll back committed model-switch sweep");
+        assert.equal(Object.keys(bpAfter429.committed).length, 0, "429 must roll back committed map");
+        assert.equal(bpAfter429.lastModel, "gemini-4-neon-xhigh", "429 must restore lastModel to Model A");
+        assert.equal(bpAfter429.modelSwitchSweeps, undefined, "429 must clear false modelSwitchSweeps telemetry");
+        assert.equal(bpAfter429.lastModelSwitch, undefined, "429 must clear lastModelSwitch telemetry");
+        assert.equal(s1.transient?.lastPreparedModel, "gemini-4-neon-xhigh", "429 must restore lastPreparedModel");
+        assert.ok(
+            Object.keys(s1.contentStore?.byRef ?? {}).length >= 1,
+            "append-only contentStore entries must remain intact after rollback",
+        );
+
+        // Fall back to Model A: must NOT replay Model B prunes or fire phantom reverse model-switch sweep
+        mode = { kind: "ok" };
+        const r3 = await sendV1(conv429, "gemini-4-neon-xhigh", bloatContents);
+        assert.equal(r3.status, 200);
+        await r3.text();
+        const fallbackBody = seenPayloads[seenPayloads.length - 1]!.bodyText;
+        assert.ok(!fallbackBody.includes("[acp-pruned:"), "Model A fallback must not replay rolled-back Model B prunes");
+        assert.ok(fallbackBody.includes("rt1-warm-file"), "Model A warm prefix content must stay verbatim");
+        assert.ok(fallbackBody.includes("rt1-err-output"), "Model A error output must not be phantom-swept");
+        const bpAfterFallback = normalizeBatchPruneLedger(s1.metadata.batchPrune);
+        assert.equal(bpAfterFallback.commits, 0);
+        assert.equal(bpAfterFallback.modelSwitchSweeps, undefined);
+        assert.equal(bpAfterFallback.lastModel, "gemini-4-neon-xhigh");
+
+        // 2. Failed Model B attempt with ZERO candidates (HTTP 503) -> fallback to Model A must NOT trigger phantom reverse sweep
+        const conv503 = "rt1-conv-503-zero-cand";
+        mode = { kind: "ok" };
+        const z1 = await sendV1(conv503, "gemini-4-neon-xhigh", cleanContents);
+        assert.equal(z1.status, 200);
+        await z1.text();
+        const s2 = peekSession(conv503)!;
+
+        mode = { kind: "status", status: 503, body: JSON.stringify({ error: { status: "UNAVAILABLE", message: "MODEL_CAPACITY_EXHAUSTED" } }) };
+        const z2 = await sendV1(conv503, "claude-opus-4-6", cleanContents);
+        assert.equal(z2.status, 503);
+        await z2.text();
+        assert.equal(s2.transient?.lastPreparedModel, "gemini-4-neon-xhigh");
+        assert.equal(normalizeBatchPruneLedger(s2.metadata.batchPrune).lastModel, "gemini-4-neon-xhigh");
+
+        mode = { kind: "ok" };
+        const z3 = await sendV1(conv503, "gemini-4-neon-xhigh", bloatContents);
+        assert.equal(z3.status, 200);
+        await z3.text();
+        assert.equal(normalizeBatchPruneLedger(s2.metadata.batchPrune).commits, 0, "no phantom reverse model-switch sweep on Model A");
+        assert.equal(normalizeBatchPruneLedger(s2.metadata.batchPrune).modelSwitchSweeps, undefined);
+
+        // 3. Transport failure (dead port) & pre-response client abort both roll back cleanly, and a later succeeding Model B retry commits once
+        const convNet = "rt1-conv-transport-abort";
+        mode = { kind: "ok" };
+        const n1 = await sendV1(convNet, "gemini-4-neon-xhigh", bloatContents);
+        assert.equal(n1.status, 200);
+        await n1.text();
+        const s3 = peekSession(convNet)!;
+
+        const nFail = await sendV1(convNet, "claude-opus-4-6", bloatContents, deadPort);
+        assert.ok(nFail.status >= 500);
+        await nFail.text();
+        assert.equal(s3.transient?.lastPreparedModel, "gemini-4-neon-xhigh");
+        assert.equal(normalizeBatchPruneLedger(s3.metadata.batchPrune).commits, 0);
+        assert.equal(normalizeBatchPruneLedger(s3.metadata.batchPrune).lastModel, "gemini-4-neon-xhigh");
+
+        // Pre-response client abort while upstream holds headers
+        mode = { kind: "hold-abort" };
+        holdWaiter = new Promise<void>((r) => { holdArrivedResolve = r; });
+        const ac = new AbortController();
+        const abortedPromise = sendV1(convNet, "claude-opus-4-6", bloatContents, upstreamPort, ac.signal).catch(() => null);
+        await holdWaiter;
+        ac.abort();
+        await abortedPromise;
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(s3.transient?.lastPreparedModel, "gemini-4-neon-xhigh", "pre-response abort must restore lastPreparedModel");
+        assert.equal(normalizeBatchPruneLedger(s3.metadata.batchPrune).commits, 0, "pre-response abort must roll back batchPrune commits");
+        assert.equal(normalizeBatchPruneLedger(s3.metadata.batchPrune).lastModel, "gemini-4-neon-xhigh");
+
+        // Later succeeding Model B retry commits cleanly once
+        mode = { kind: "ok" };
+        const nSuccess = await sendV1(convNet, "claude-opus-4-6", bloatContents);
+        assert.equal(nSuccess.status, 200);
+        await nSuccess.text();
+        const bpFinal = normalizeBatchPruneLedger(s3.metadata.batchPrune);
+        assert.equal(bpFinal.commits, 1);
+        assert.equal(bpFinal.modelSwitchSweeps, 1);
+        assert.equal(bpFinal.lastModel, "claude-opus-4-6");
+        assert.equal(s3.transient?.lastPreparedModel, "claude-opus-4-6");
+    } finally {
+        proxy.closeAllConnections?.();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        upstream.closeAllConnections?.();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        if (prevRetryMax === undefined) delete process.env.BILI_REPLAY_RETRY_MAX;
+        else process.env.BILI_REPLAY_RETRY_MAX = prevRetryMax;
+        if (prevRetryBase === undefined) delete process.env.BILI_REPLAY_RETRY_BASE_MS;
+        else process.env.BILI_REPLAY_RETRY_BASE_MS = prevRetryBase;
+        _resetUpstreamAlertsForTest();
+        _resetUpstreamCircuitsForTest();
+        _resetStoreForTest();
         _resetSessionsForTest();
     }
 });

@@ -696,3 +696,93 @@ export function formatBatchPruneCommitDetail(res: {
     }
     return parts.join("");
 }
+
+interface BatchPruneRollbackSession {
+    metadata: Record<string, unknown>;
+    stats: { pendingFoldPrune?: boolean; pendingFoldBlockIds?: string[] };
+    transient?: { lastPreparedModel?: string; unsettledArchiveSavingsByRawId?: Map<string, number>; lastBatchPruneDeferredSig?: string };
+}
+
+export interface BatchPruneRollbackSnapshot {
+    readonly hadBatchPrune: boolean; readonly prevBatchPrune: unknown;
+    readonly hadLastPreparedModel: boolean; readonly prevLastPreparedModel: string | undefined;
+    readonly hadUnsettledArchiveSavings: boolean; readonly prevUnsettledArchiveSavings: Array<[string, number]> | undefined;
+    readonly prevPendingFoldPrune: boolean | undefined; readonly prevPendingFoldBlockIds: string[] | undefined;
+    readonly hadLatchedNudges: boolean; readonly prevLatchedNudges: unknown;
+    recycledLatchedNudges: boolean; applied: boolean; settled: boolean;
+}
+
+const pendingTurnRollbackBySession = new WeakMap<object, BatchPruneRollbackSnapshot>();
+const rollbackByPrepared = new WeakMap<object, BatchPruneRollbackSnapshot>();
+
+/** Capture pre-pass batch-prune & model-tracking state so a failed/aborted turn restores
+ *  `metadata.batchPrune` and `transient.lastPreparedModel` without touching `contentStore`. */
+export function captureBatchPruneRollback(session: BatchPruneRollbackSession, internalRebuild: boolean): BatchPruneRollbackSnapshot | undefined {
+    if (internalRebuild) {
+        const inherited = pendingTurnRollbackBySession.get(session);
+        return inherited && !inherited.applied && !inherited.settled ? inherited : undefined;
+    }
+    const prevUnsettled = session.transient?.unsettledArchiveSavingsByRawId;
+    const snap: BatchPruneRollbackSnapshot = {
+        hadBatchPrune: session.metadata.batchPrune !== undefined,
+        prevBatchPrune: session.metadata.batchPrune !== undefined ? structuredClone(session.metadata.batchPrune) : undefined,
+        hadLastPreparedModel: session.transient?.lastPreparedModel !== undefined,
+        prevLastPreparedModel: session.transient?.lastPreparedModel,
+        hadUnsettledArchiveSavings: prevUnsettled !== undefined,
+        prevUnsettledArchiveSavings: prevUnsettled ? [...prevUnsettled.entries()] : undefined,
+        prevPendingFoldPrune: session.stats.pendingFoldPrune,
+        prevPendingFoldBlockIds: Array.isArray(session.stats.pendingFoldBlockIds) ? [...session.stats.pendingFoldBlockIds] : undefined,
+        hadLatchedNudges: session.metadata.latchedNudges !== undefined,
+        prevLatchedNudges: session.metadata.latchedNudges !== undefined ? structuredClone(session.metadata.latchedNudges) : undefined,
+        recycledLatchedNudges: false, applied: false, settled: false,
+    };
+    pendingTurnRollbackBySession.set(session, snap);
+    return snap;
+}
+
+export function attachBatchPruneRollback<T extends object>(prepared: T, snapshot: BatchPruneRollbackSnapshot | undefined): T {
+    if (snapshot && !snapshot.applied && !snapshot.settled) rollbackByPrepared.set(prepared, snapshot);
+    return prepared;
+}
+
+export function settleBatchPruneForPrepared(prepared: { session?: object } | null | undefined): void {
+    if (!prepared) return;
+    const snap = rollbackByPrepared.get(prepared);
+    rollbackByPrepared.delete(prepared);
+    if (!snap) return;
+    snap.settled = true;
+    if (prepared.session && pendingTurnRollbackBySession.get(prepared.session) === snap) pendingTurnRollbackBySession.delete(prepared.session);
+}
+
+export function rollbackBatchPruneSnapshot(session: BatchPruneRollbackSession, snap: BatchPruneRollbackSnapshot | undefined): boolean {
+    if (!snap || snap.applied || snap.settled) return false;
+    snap.applied = true;
+    if (pendingTurnRollbackBySession.get(session) === snap) pendingTurnRollbackBySession.delete(session);
+    const changed =
+        snap.hadBatchPrune || session.metadata.batchPrune !== undefined || snap.recycledLatchedNudges || snap.prevPendingFoldPrune === true ||
+        (snap.hadLastPreparedModel ? session.transient?.lastPreparedModel !== snap.prevLastPreparedModel : session.transient?.lastPreparedModel !== undefined) ||
+        snap.hadUnsettledArchiveSavings || session.transient?.unsettledArchiveSavingsByRawId !== undefined;
+    if (snap.hadBatchPrune) session.metadata.batchPrune = structuredClone(snap.prevBatchPrune);
+    else delete session.metadata.batchPrune;
+    if (snap.recycledLatchedNudges) {
+        if (snap.hadLatchedNudges) session.metadata.latchedNudges = structuredClone(snap.prevLatchedNudges);
+        else delete session.metadata.latchedNudges;
+    }
+    if (snap.hadLastPreparedModel) (session.transient ??= {}).lastPreparedModel = snap.prevLastPreparedModel;
+    else if (session.transient) delete session.transient.lastPreparedModel;
+    if (snap.hadUnsettledArchiveSavings) (session.transient ??= {}).unsettledArchiveSavingsByRawId = new Map(snap.prevUnsettledArchiveSavings);
+    else if (session.transient) delete session.transient.unsettledArchiveSavingsByRawId;
+    if (snap.prevPendingFoldPrune === true) {
+        session.stats.pendingFoldPrune = true;
+        if (snap.prevPendingFoldBlockIds !== undefined) session.stats.pendingFoldBlockIds = [...snap.prevPendingFoldBlockIds];
+    }
+    if (session.transient) delete session.transient.lastBatchPruneDeferredSig;
+    return changed;
+}
+
+export function rollbackBatchPruneForPrepared(prepared: { session: BatchPruneRollbackSession } | null | undefined): boolean {
+    if (!prepared?.session) return false;
+    const snap = rollbackByPrepared.get(prepared);
+    rollbackByPrepared.delete(prepared);
+    return rollbackBatchPruneSnapshot(prepared.session, snap);
+}

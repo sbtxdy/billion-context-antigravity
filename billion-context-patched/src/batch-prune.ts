@@ -261,6 +261,8 @@ const DEDUP_READ_MIN_CHARS = 600;
 const DEDUP_COMMAND_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
 const MAX_COMMITTED_ENTRIES = 500;
+const HOT_TAIL_PRESERVE_RECENT_MESSAGES = 2;
+const HOT_TAIL_ERROR_MIN_AGE_TURNS = 1;
 
 const FULL_WRITE_TOOL_BASENAMES = new Set(["write_file", "write_to_file", "write"]);
 const CONTENT_ARG_KEYS = ["Content", "content", "CodeContent", "codeContent"] as const;
@@ -2788,13 +2790,6 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         newlyCommitted.push({ messageId: c.messageId, savedTokens: c.savedTokens });
     };
 
-    if (gate.allow) {
-        for (const c of gateSelection.selected) {
-            commitCandidate(c);
-        }
-        if (gateSelection.selected.length > 0) hadNonHotTailCommit = true;
-    }
-
     const savingsScale =
         typeof opts.savingsScale === "number" && Number.isFinite(opts.savingsScale)
             ? Math.min(2.5, Math.max(0.5, opts.savingsScale))
@@ -2802,26 +2797,42 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     const scaleSavings = (raw: number): number =>
         raw <= 0 ? 0 : savingsScale === 1 ? raw : Math.round(raw * savingsScale);
 
+    // RT-2: snapshot pre-Step-3 conservative message tokens BEFORE Step 3 mutates `out` in place,
+    // so shrinking a large message at `j <= scanEndIdx` cannot pull `hotTailStartIndex` backward
+    // into an already-sealed 2048-token Gemini 4 cache block.
+    const evaluateHotTail = cfg.hotTailZeroCostPrune !== false && !isModelSwitch && isGemini4Model(opts.currentModel);
+    const preStep3ConservativeTokens = evaluateHotTail
+        ? out.map((m) => {
+              let imgTok = 0;
+              for (const info of collectMediaInfos(m)) imgTok += estimateImageTokens(info);
+              return estimateConservativeGeminiMessageTokens(m, readMessageText(m), imgTok, savingsScale);
+          })
+        : undefined;
+    const preStep3MessageIds = evaluateHotTail ? out.map((m) => m.id) : undefined;
+
+    if (gate.allow) {
+        for (const c of gateSelection.selected) {
+            commitCandidate(c);
+        }
+        if (gateSelection.selected.length > 0) hadNonHotTailCommit = true;
+    }
+
     // 3b. Wave 4.2: Gemini 4 2048-token cache block unsealed hot-tail zero-cost cleanup.
-    if (cfg.hotTailZeroCostPrune !== false && !isModelSwitch && isGemini4Model(opts.currentModel)) {
-        const conservativeTokens = out.map((m) => {
-            let imgTok = 0;
-            for (const info of collectMediaInfos(m)) imgTok += estimateImageTokens(info);
-            return estimateConservativeGeminiMessageTokens(m, readMessageText(m), imgTok, savingsScale);
-        });
+    if (evaluateHotTail && preStep3ConservativeTokens && preStep3MessageIds) {
         hotTailBoundary = computeGeminiHotTailBoundary({
             model: opts.currentModel,
             anchorPromptTokens: opts.hotTailAnchorTokens,
             anchorCachedTokens: opts.hotTailCachedTokens,
-            messageConservativeTokens: conservativeTokens,
-            messageIds: out.map((m) => m.id),
+            messageConservativeTokens: preStep3ConservativeTokens,
+            messageIds: preStep3MessageIds,
             anchorTailMessageId: opts.hotTailAnchorTailId,
             prevSentIds: opts.hotTailPrevSentIds,
             trailingOverheadTokens: opts.hotTailTrailingOverheadTokens,
             safetyMarginTokens: cfg.hotTailSafetyMarginTokens,
         });
-        if (hotTailBoundary.eligible && remainingDeferred.length > 0) {
+        if (hotTailBoundary.eligible) {
             const hotTailCandidates: BatchPruneCandidate[] = [];
+            const hotTailCandidateIds = new Set<string>();
             const stillDeferred: BatchPruneCandidate[] = [];
             for (const c of remainingDeferred) {
                 if (
@@ -2830,11 +2841,53 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     !committedIds.has(c.messageId)
                 ) {
                     hotTailCandidates.push(c);
+                    hotTailCandidateIds.add(c.messageId);
                 } else {
                     stillDeferred.push(c);
                 }
             }
+            // RT-3: allow strictly zero-penalty unsealed hot-tail candidates (`idx >= hotTailStartIndex`)
+            // to use a narrower hot-tail-only recency window so default `preserveRecentMessages=8` /
+            // `errorMinAgeTurns=4` do not starve unsealed tail cleanup while keeping sealed/paid
+            // prunes and the active latest turn / subsuming read strictly protected.
+            const hotTailPreserveRecent = Math.min(cfg.preserveRecentMessages, HOT_TAIL_PRESERVE_RECENT_MESSAGES);
+            const hotTailErrorMinAge = Math.min(cfg.errorMinAgeTurns, HOT_TAIL_ERROR_MIN_AGE_TURNS);
+            if (
+                (cfg.dedupReads || cfg.purgeErrorInputs) &&
+                (hotTailPreserveRecent < cfg.preserveRecentMessages || hotTailErrorMinAge < cfg.errorMinAgeTurns) &&
+                hotTailBoundary.hotTailStartIndex < Math.max(0, out.length - hotTailPreserveRecent)
+            ) {
+                const extraHotTail = scanBatchPruneCandidates(out, {
+                    config: {
+                        ...cfg,
+                        dedupCommands: false,
+                        shedOldMedia: false,
+                        preserveRecentMessages: hotTailPreserveRecent,
+                        errorMinAgeTurns: hotTailErrorMinAge,
+                    },
+                    committedIds,
+                    refByRawId: opts.refByRawId,
+                    includeIdleToolFold: false,
+                    includeErrorOutputs: false,
+                    allowCcrArchive: false,
+                    countTokens,
+                    estimateImageTokens,
+                    crossFoldRereads: opts.crossFoldRereads,
+                });
+                for (const c of extraHotTail) {
+                    if (
+                        c.messageIndex >= hotTailBoundary.hotTailStartIndex &&
+                        (c.kind === "dedup-read" || c.kind === "purge-error-input") &&
+                        !committedIds.has(c.messageId) &&
+                        !hotTailCandidateIds.has(c.messageId)
+                    ) {
+                        hotTailCandidates.push(c);
+                        hotTailCandidateIds.add(c.messageId);
+                    }
+                }
+            }
             if (hotTailCandidates.length > 0) {
+                hotTailCandidates.sort((a, b) => a.messageIndex - b.messageIndex);
                 const hotTailSavings = hotTailCandidates.reduce((sum, c) => sum + c.savedTokens, 0);
                 const hotTailGate = evaluateBatchCommitGate({
                     foldJustCommitted: false,

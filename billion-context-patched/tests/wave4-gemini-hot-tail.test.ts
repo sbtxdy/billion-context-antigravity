@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import type http from "node:http";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
     createCore,
     defaultConfig,
@@ -23,6 +26,7 @@ import {
     computeGeminiHotTailBoundary,
     conservativeGeminiTextTokens,
     HOT_TAIL_PER_MESSAGE_FRAMING_TOKENS,
+    resolveBatchPruneConfig,
     resolveSessionPruneContext,
 } from "../src/batch-prune-policy.js";
 import {
@@ -34,7 +38,7 @@ import {
     settleUsageReport,
 } from "../src/cache-ledger.js";
 import { applyCompressSettings } from "../src/compress-settings.js";
-import { loadOptions, type ProxyOptions } from "../src/config.js";
+import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.js";
 import {
     _setInvariantJudgeForTest,
     activeCcrStoredRefs,
@@ -746,6 +750,266 @@ test("Wave 4.2: prepareGoogle e2e cleans Gemini 4 unsealed hot tail, respects la
         assert.equal(rep.tailGranularity.count, 1);
         assert.equal(rep.freeWindowPrune?.hotTailSweeps, 1);
         assert.match(handleAcpCache(s).text, /free-window prune: hot-tail 1x/);
+    } finally {
+        _setInvariantJudgeForTest(false);
+        _resetSessionsForTest();
+    }
+});
+
+test("Wave 4.2 RT-2: Step 3 suffix shrink cannot pull Step 3b hotTailStartIndex backward into a sealed 2048-token block", () => {
+    const sealedFile = "Showing lines 1-30 of 30\n" + makeText("sealed-rt2", 650);
+    const hugeStep3File = "Showing lines 1-500 of 500\n" + makeText("huge-step3-shrink", 18_000);
+
+    // Index 2 is a small duplicate read inside a sealed 2048-token block.
+    // Index 6 is a huge 18K-char read superseded by a short full overwrite at idx 7-8;
+    // Step 3 selects suffix [idx 6] as cadoc-profitable while deferring [idx 2] as
+    // cadoc-unprofitable. Post-Step-3, indices 2..6 sum to < 1,200 conservative tokens,
+    // so WITHOUT the RT-2 pre-Step-3 snapshot, Step 3b would walk past shrunk index 6
+    // into sealed index 2!
+    const messages: BiliMessage[] = [
+        makeUserMsg("u0", "start " + makeText("prefix-block-pad", 16_000)),
+        makeGoogleCall("c_early1", "call_e1", "read_file", { Path: "src/sealed-early.ts", StartLine: 1, EndLine: 30 }),
+        makeGoogleResult("r_early1", "call_e1", "read_file", sealedFile),
+        makeGoogleCall("c_early2", "call_e2", "read_file", { Path: "src/sealed-early.ts", StartLine: 1, EndLine: 30 }),
+        makeGoogleResult("r_early2", "call_e2", "read_file", sealedFile),
+        makeGoogleCall("c_big1", "call_b1", "read_file", { Path: "src/huge.ts", StartLine: 1, EndLine: 500 }),
+        makeGoogleResult("r_big1", "call_b1", "read_file", hugeStep3File),
+        makeGoogleCall("c_big_ow", "call_ow", "write_file", { Path: "src/huge.ts", Content: "export const ok = 1;\n", Overwrite: true }),
+        makeGoogleResult("r_big_ow", "call_ow", "write_file", "ok"),
+        makeUserMsg("u_tail", "go"),
+    ];
+
+    const ledger0 = createBatchPruneLedger();
+    ledger0.lastModel = "gemini-4-neon-xhigh";
+    const res = applyBatchPrunePass(messages, {
+        config: {
+            enabled: true,
+            dedupReads: true,
+            preserveRecentMessages: 1,
+            minSavingsTokens: 1_000,
+            minCooldownTurns: 0,
+            horizonTurns: 1,
+            idleColdMinutes: 0,
+            snipEnabled: false,
+            hotTailZeroCostPrune: true,
+        },
+        ledger: ledger0,
+        currentModel: "gemini-4-neon-xhigh",
+        cachedPrefixTokens: 9_000,
+        priceProfile: { w: 1, r: 0.05, q: 5 },
+        // Anchor ends at r_big1 (idx 6): pre-Step-3 r_big1 is ~11K conservative tokens,
+        // far larger than usableBudgetTokens (1900 - 256 = 1644), so hotTailStartIndex MUST stay > 6.
+        hotTailAnchorTokens: 50 * 2048 + 1900,
+        hotTailAnchorTailId: "r_big1",
+        nowMs: 1_700_000_000_000,
+    });
+
+    assert.equal(res.gateReason, "cadoc-profitable", "Step 3 commits profitable suffix at index 6");
+    assert.equal(res.committedNow, 1, "only index 6 should commit; sealed index 2 must NOT commit");
+    assert.equal(res.hotTailCommittedCount, 0, "Step 3b must not walk past shrunk index 6 into sealed index 2");
+    assert.equal(res.pendingCount, 1, "sealed index 2 stays deferred");
+    assert.match(res.messages[6]!.text ?? "", /^\[acp-pruned:/, "index 6 committed by Step 3");
+    assert.equal(res.messages[2]!.text, sealedFile, "sealed index 2 must remain verbatim");
+    assert.ok(
+        (res.hotTailBoundary?.hotTailStartIndex ?? 0) > 6,
+        `hotTailStartIndex (${res.hotTailBoundary?.hotTailStartIndex}) must stay > 6 using pre-Step-3 tokens`,
+    );
+});
+
+test("Wave 4.2 RT-3: hotTailZeroCostPrune is reachable under default bili-antigravity.json batchPrune settings without weakening sealed/paid preserveRecentMessages", async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+    const rawCfg = JSON.parse(fs.readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
+        compress?: Record<string, unknown>;
+    };
+    const parsedCompress = parseCompressSettings(rawCfg.compress);
+    assert.ok(parsedCompress?.batchPrune, "bili-antigravity.json must define compress.batchPrune");
+    const prodBatchPrune = parsedCompress.batchPrune;
+    const resolved = resolveBatchPruneConfig(prodBatchPrune);
+    // Pin the exact default production thresholds that RT-3 addresses without modifying bili-antigravity.json
+    assert.equal(resolved.preserveRecentMessages, 8);
+    assert.equal(resolved.errorMinAgeTurns, 4);
+    assert.equal(resolved.errorInputMinChars, 1500);
+    assert.equal(resolved.hotTailSafetyMarginTokens, 256);
+    assert.equal(resolved.hotTailZeroCostPrune, true);
+
+    const sealedFile = "Showing lines 1-100 of 100\n" + makeText("sealed-default-cfg", 9_000);
+    const hotFile = "Showing lines 1-30 of 30\n" + makeText("hot-default-cfg", 700);
+    const failedWrite1600 = makeText("failed-write-default", 1_600);
+    const activeTurnFailed1600 = makeText("active-turn-failed", 1_600);
+
+    // Case 1: unsealed hot-tail dedup-read sits at n - 5 (inside default preserveRecentMessages=8)
+    const readMessages: BiliMessage[] = [
+        makeUserMsg("u_sealed", "start " + makeText("sealed-pad", 12_000)),
+        makeGoogleCall("c_s1", "call_s1", "read_file", { Path: "src/sealed.ts", StartLine: 1, EndLine: 100 }),
+        makeGoogleResult("r_s1", "call_s1", "read_file", sealedFile),
+        makeGoogleCall("c_s2", "call_s2", "read_file", { Path: "src/sealed.ts", StartLine: 1, EndLine: 100 }),
+        makeGoogleResult("r_s2", "call_s2", "read_file", sealedFile),
+        makeAssistantMsg("a_sealed", makeText("sealed-analysis", 10_000)),
+        makeUserMsg("u_hot", "check hot"),
+        makeGoogleCall("c_h1", "call_h1", "read_file", { Path: "src/hot.ts", StartLine: 1, EndLine: 30 }),
+        makeGoogleResult("r_h1", "call_h1", "read_file", hotFile),
+        makeGoogleCall("c_h2", "call_h2", "read_file", { Path: "src/hot.ts", StartLine: 1, EndLine: 30 }),
+        makeGoogleResult("r_h2", "call_h2", "read_file", hotFile),
+        makeAssistantMsg("a_ok", "ok"),
+        makeUserMsg("u_next", "next"),
+    ];
+    const ledger0 = createBatchPruneLedger();
+    ledger0.turnCounter = 5;
+    ledger0.commits = 1;
+    ledger0.lastCommitTurn = 4; // active cooldown
+    ledger0.lastModel = "gemini-4-neon-xhigh";
+
+    const hotReadPass = applyBatchPrunePass(readMessages, {
+        config: { ...prodBatchPrune, idleColdMinutes: 0, snipEnabled: false },
+        ledger: ledger0,
+        currentModel: "gemini-4-neon-xhigh",
+        cachedPrefixTokens: 100_000,
+        hotTailAnchorTokens: 50 * 2048 + 1950,
+        hotTailAnchorTailId: "r_h2",
+        nowMs: 1_700_000_000_000,
+    });
+    assert.equal(hotReadPass.gateReason, "hot-tail-unsealed");
+    assert.equal(hotReadPass.hotTailCommittedCount, 1);
+    assert.match(hotReadPass.messages[8]!.text ?? "", /^\[acp-pruned:/, "unsealed hot-tail dedup-read pruned under default preserveRecentMessages=8");
+    assert.equal(hotReadPass.messages[10]!.text, hotFile, "newer subsuming read stays verbatim");
+    assert.equal(hotReadPass.messages[2]!.text, sealedFile, "sealed-block duplicate read stays untouched");
+    assert.equal(hotReadPass.ledger.lastCommitTurn, 4, "zero-cost hot-tail cleanup must not touch CADOC cooldown");
+
+    // Non-Gemini (Claude) and hotTailZeroCostPrune=false MUST keep preserveRecentMessages=8 strictly intact
+    const claudeReadPass = applyBatchPrunePass(readMessages, {
+        config: { ...prodBatchPrune, idleColdMinutes: 0, snipEnabled: false },
+        ledger: { ...ledger0, lastModel: "claude-opus-4-6" },
+        currentModel: "claude-opus-4-6",
+        cachedPrefixTokens: 100_000,
+        hotTailAnchorTokens: 50 * 2048 + 1950,
+        hotTailAnchorTailId: "r_h2",
+        nowMs: 1_700_000_000_000,
+    });
+    assert.equal(claudeReadPass.committedNow, 0);
+    assert.equal(claudeReadPass.hotTailCommittedCount, 0);
+    assert.equal(claudeReadPass.messages[8]!.text, hotFile, "Claude must keep preserveRecentMessages=8 untouched");
+
+    // Case 2: unsealed hot-tail purge-error-input (>= 1500 chars, turnAge=1, inside preserveRecentMessages=8 & errorMinAgeTurns=4)
+    // while active-turn (turnAge=0) failed write stays strictly protected.
+    const errMessages: BiliMessage[] = [
+        makeUserMsg("u_sealed_e", "start " + makeText("sealed-pad-e", 12_000)),
+        makeAssistantMsg("a_sealed_e", makeText("sealed-mid-e", 10_000)),
+        makeGoogleCall("c_err_old", "call_eo", "write_file", { Path: "src/old-fail.ts", Content: failedWrite1600 }),
+        makeGoogleResult("r_err_old", "call_eo", "write_file", "Permission denied", true),
+        makeUserMsg("u_after_err", "retry"),
+        makeGoogleCall("c_err_now", "call_en", "write_file", { Path: "src/active-fail.ts", Content: activeTurnFailed1600 }),
+        makeGoogleResult("r_err_now", "call_en", "write_file", "Permission denied", true),
+    ];
+    const hotErrPass = applyBatchPrunePass(errMessages, {
+        config: { ...prodBatchPrune, idleColdMinutes: 0, snipEnabled: false },
+        ledger: ledger0,
+        currentModel: "gemini-4-neon-xhigh",
+        cachedPrefixTokens: 100_000,
+        hotTailAnchorTokens: 50 * 2048 + 1950,
+        hotTailAnchorTailId: "u_after_err",
+        nowMs: 1_700_000_000_000,
+    });
+    assert.equal(hotErrPass.gateReason, "hot-tail-unsealed");
+    assert.equal(hotErrPass.hotTailCommittedCount, 1);
+    assert.ok((hotErrPass.messages[2]!.text ?? "").includes("src/old-fail.ts"), "protected Path arg kept");
+    assert.ok(!(hotErrPass.messages[2]!.text ?? "").includes("failed-write-default"), "aged unsealed failed write Content purged under default thresholds");
+    assert.equal(hotErrPass.messages[5]!.text, errMessages[5]!.text, "active latest turn failed write (turnAge=0) stays strictly protected");
+
+    // Case 3: full prepareGoogle e2e using exact bili-antigravity.json batchPrune settings (zero recency overrides)
+    _resetSessionsForTest();
+    const verdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
+    const logs: string[] = [];
+    const reqStub = { headers: {} } as unknown as http.IncomingMessage;
+    try {
+        const limit = 512_000;
+        const { opts, kernelConfig } = makeTestProxyOpts(limit, {
+            ...prodBatchPrune,
+            idleColdMinutes: 0,
+            snipEnabled: false,
+        });
+        const s = createSession("wave4-rt3-default-cfg-e2e");
+        s.metadata.lastModel = "gemini-4-neon-xhigh";
+        const turn1: GoogleContent[] = [
+            { role: "user", parts: [{ text: "start " + makeText("prefix-rt3", 9_000) }] },
+            { role: "model", parts: [{ functionCall: { id: "cs1", name: "read_file", args: { Path: "src/sealed.ts", StartLine: 1, EndLine: 100 } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "cs1", name: "read_file", response: { output: sealedFile } } }] },
+            { role: "model", parts: [{ functionCall: { id: "cs2", name: "read_file", args: { Path: "src/sealed.ts", StartLine: 1, EndLine: 100 } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "cs2", name: "read_file", response: { output: sealedFile } } }] },
+            { role: "model", parts: [{ text: makeText("sealed-rt3-mid", 8_000) }] },
+            { role: "user", parts: [{ text: "check hot" }] },
+            { role: "model", parts: [{ functionCall: { id: "ch1", name: "read_file", args: { Path: "src/hot.ts", StartLine: 1, EndLine: 30 } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "ch1", name: "read_file", response: { output: hotFile } } }] },
+            { role: "model", parts: [{ functionCall: { id: "ch2", name: "read_file", args: { Path: "src/hot.ts", StartLine: 1, EndLine: 30 } } }] },
+            { role: "user", parts: [{ functionResponse: { id: "ch2", name: "read_file", response: { output: hotFile } } }] },
+        ];
+        const prep1 = await prepareGoogle(
+            { contents: turn1 },
+            opts,
+            createCore(),
+            kernelConfig,
+            resolvePrompts(),
+            { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as never,
+            (_l, m) => logs.push(m),
+            s,
+            false,
+            limit,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "http://127.0.0.1:19997",
+            reqStub,
+        );
+        const anchorTotal = 50 * 2048 + 1950;
+        s.stats.lastInputTokens = anchorTotal;
+        s.stats.lastInputTokensSource = "usage";
+        s.stats.lastInputTokensModel = "gemini-4-neon-xhigh";
+        noteForwardedBody(s, String(prep1.body), turn1.length);
+        settleUsageReport(s, { total: anchorTotal, reportedCached: 50 * 2048, output: 20, protocol: "google", upstream: "http://127.0.0.1:19997" });
+
+        const turn2: GoogleContent[] = [
+            ...turn1,
+            { role: "model", parts: [{ text: "ok" }] },
+            { role: "user", parts: [{ text: "next" }] },
+        ];
+        const prep2 = await prepareGoogle(
+            { contents: turn2 },
+            opts,
+            createCore(),
+            kernelConfig,
+            resolvePrompts(),
+            { toolPrompts: {}, promptSections: {}, nudgeSections: {} } as never,
+            (_l, m) => logs.push(m),
+            s,
+            false,
+            limit,
+            "gemini-4-neon-xhigh",
+            true,
+            false,
+            "http://127.0.0.1:19997",
+            reqStub,
+        );
+        const bpMeta = s.metadata.batchPrune as { commits: number; hotTailSweeps?: number };
+        assert.equal(bpMeta.commits, 1);
+        assert.equal(bpMeta.hotTailSweeps, 1);
+        assert.ok(logs.some((l) => l.includes("gate=hot-tail-unsealed")));
+        const outContents = (prep2.parsedBody as GoogleRequestBody).contents ?? [];
+        assert.ok(JSON.stringify(outContents[2]).includes("sealed-default-cfg"), "sealed read stays verbatim");
+        assert.ok(JSON.stringify(outContents[8]).includes("[acp-pruned:"), "unsealed hot-tail read pruned under default bili-antigravity.json");
+
+        maybeRunInvariantJudge({
+            parsed: prep2.parsedBody as Record<string, unknown>,
+            originalMessages: prep2.judgeBaseline ?? prep2.originalMessages,
+            body: prep2.body,
+            protocol: "google",
+            sessionId: s.id,
+            storedCcrRefs: activeCcrStoredRefs(s.contentStore),
+            sanctionedRewrittenIds: new Set([
+                ...(activeSanctionedRewriteIds(s.metadata) ?? []),
+                ...(prep2.sanctionedRewrittenIds ?? []),
+            ]),
+        });
+        assert.ok(verdicts.length >= 1 && verdicts.every((v) => v.ok), `judge violations: ${JSON.stringify(verdicts)}`);
     } finally {
         _setInvariantJudgeForTest(false);
         _resetSessionsForTest();

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHandoffReply } from "./handoff-response.js";
+import { rollbackBatchPruneForPrepared, settleBatchPruneForPrepared } from "../batch-prune-policy.js";
 import { noteClientAbort, restoreOutboundContextEstimatesOnAbort, withCacheCapture } from "../cache-ledger.js";
 import { log as loggerLog } from "../logger.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
@@ -94,23 +95,33 @@ async function forwardCaptured({
     const nudgeTracker = createNudgeBookingTracker();
     if (res.destroyed || res.writableEnded) {
         nudgeTracker.rollback(relayState.prepared);
+        if (relayState.prepared?.session && rollbackBatchPruneForPrepared(relayState.prepared)) markDirty(relayState.prepared.session);
         return;
     }
-    const outbound = prepareOutboundEgress({
-        req,
-        res,
-        opts,
-        state: relayState,
-        upstreamUrl,
-        headers,
-        proxyUrl,
-        route,
-        onWireBody,
-        v1Helpers,
-        nudgeTracker,
-        log,
-    });
-    if (!outbound) return;
+    let outbound: ReturnType<typeof prepareOutboundEgress>;
+    try {
+        outbound = prepareOutboundEgress({
+            req,
+            res,
+            opts,
+            state: relayState,
+            upstreamUrl,
+            headers,
+            proxyUrl,
+            route,
+            onWireBody,
+            v1Helpers,
+            nudgeTracker,
+            log,
+        });
+    } catch (err) {
+        if (relayState.prepared?.session && rollbackBatchPruneForPrepared(relayState.prepared)) markDirty(relayState.prepared.session);
+        throw err;
+    }
+    if (!outbound) {
+        if (relayState.prepared?.session && rollbackBatchPruneForPrepared(relayState.prepared)) markDirty(relayState.prepared.session);
+        return;
+    }
     const { init, rawBase } = outbound;
     // Must be created before fetchWithTimeout: the signal aborts the upstream
     // request when the client disconnects (IDE cancel), otherwise the proxy
@@ -120,6 +131,7 @@ async function forwardCaptured({
     registerRequestAbort(res, clientAbort);
     if (clientAbort.signal.aborted) {
         nudgeTracker.rollback(relayState.prepared);
+        if (relayState.prepared?.session && rollbackBatchPruneForPrepared(relayState.prepared)) markDirty(relayState.prepared.session);
         return;
     }
     res.on("close", () => {
@@ -135,6 +147,9 @@ async function forwardCaptured({
             if (relayState.prepared?.session && !isCountTokensReq) {
                 noteClientAbort(relayState.prepared.session);
                 nudgeTracker.rollback(relayState.prepared);
+                if (rollbackBatchPruneForPrepared(relayState.prepared)) {
+                    markDirty(relayState.prepared.session);
+                }
                 if (restoreOutboundContextEstimatesOnAbort(relayState.prepared.session, relayState.preSendEstimateSnapshot)) {
                     markDirty(relayState.prepared.session);
                 }
@@ -304,6 +319,7 @@ async function forwardCaptured({
     }
     if (!upstream.body) {
         nudgeTracker.rollback(activePrepared);
+        if (activePrepared?.session && rollbackBatchPruneForPrepared(activePrepared)) markDirty(activePrepared.session);
         rollbackAttachedRetrievals("upstream empty body");
         res.end();
         clearUpstreamTimer();
@@ -321,6 +337,7 @@ async function forwardCaptured({
         }
         return;
     }
+    settleBatchPruneForPrepared(activePrepared);
     const useRewriter =
         activePrepared !== null &&
         activePrepared.compressInjected &&

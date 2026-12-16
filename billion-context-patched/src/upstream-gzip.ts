@@ -43,32 +43,62 @@ export function markOriginGzipUnsupported(
     }
 }
 
+function isPrivateOrLocalIpv4(host: string): boolean {
+    const parts = host.split(".");
+    if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
+        return false;
+    }
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+}
+
+function unwrapIpv4MappedIpv6(host: string): string | null {
+    const match = /^(.*:)ffff:(.+)$/i.exec(host);
+    if (!match) return null;
+    const prefix = match[1]!;
+    const tail = match[2]!;
+    if (!/^[:0]+$/.test(prefix)) return null;
+    if (!prefix.includes("::") && prefix.split(":").filter(Boolean).length !== 5) return null;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
+    if (!hex) return null;
+    const hi = Number.parseInt(hex[1]!, 16);
+    const lo = Number.parseInt(hex[2]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateOrLocalHostname(rawHost: string): boolean {
-    const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase();
+    const host = rawHost.replace(/^\[|\]$/g, "").split("%", 1)[0]!.replace(/\.+$/, "").toLowerCase();
     if (!host) return true;
     if (isLoopbackHost(host)) return true;
-    if (
-        host.endsWith(".localhost") ||
-        host.endsWith(".local") ||
-        host.endsWith(".lan") ||
-        host.endsWith(".internal")
-    ) {
+    if (!host.includes(":")) {
+        // Single-label dotless hostnames (e.g. Docker/intranet `ollama`, `vllm`) are local.
+        if (!host.includes(".")) return true;
+        if (
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".lan") ||
+            host.endsWith(".internal")
+        ) {
+            return true;
+        }
+        return isPrivateOrLocalIpv4(host);
+    }
+    // IPv6 unspecified/loopback, ULA (fc00::/7), link-local (fe80::/10),
+    // and IPv4-mapped IPv6 (::ffff:127.0.0.1 / ::ffff:7f00:1).
+    if (host === "::" || /^(?:0{0,4}:){1,7}0{0,4}$/.test(host) || /^(?:0{0,4}:){1,7}0{0,3}1$/.test(host)) {
         return true;
     }
-    // IPv4 private / link-local / CGNAT ranges
-    const parts = host.split(".");
-    if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
-        const a = Number(parts[0]);
-        const b = Number(parts[1]);
-        if (a === 10 || a === 127 || a === 0) return true;
-        if (a === 192 && b === 168) return true;
-        if (a === 172 && b >= 16 && b <= 31) return true;
-        if (a === 169 && b === 254) return true;
-        if (a === 100 && b >= 64 && b <= 127) return true;
-    }
-    // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
-    if (host.includes(":")) {
-        if (/^(?:fc|fd|fe[89ab])/i.test(host)) return true;
+    if (/^(?:fc|fd|fe[89ab])/i.test(host)) return true;
+    const mappedIpv4 = unwrapIpv4MappedIpv6(host);
+    if (mappedIpv4 !== null) {
+        return isLoopbackHost(mappedIpv4) || isPrivateOrLocalIpv4(mappedIpv4);
     }
     return false;
 }

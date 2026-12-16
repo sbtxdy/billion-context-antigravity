@@ -1,4 +1,5 @@
 import type http from "node:http";
+import { rollbackBatchPruneForPrepared } from "../batch-prune-policy.js";
 import { noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, rollbackNudgeInject } from "../cache-ledger.js";
 import { type ProxyOptions } from "../config.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
@@ -125,12 +126,13 @@ export async function dispatchUpstreamRequest(
         // circuit stays OPEN (the OPEN/CLOSED/probe state flips log at their own
         // sites) so a single dead upstream stops re-amplifying every blocked round.
         if (noteCircuitFailFastLog(upstreamUrl)) {
-            log("warn", `[${prepared?.session.id ?? "passthrough"}] [acp-proxy] upstream circuit open — failing fast without contacting ${upstreamUrl}: ${circuitBlock}`);
+            log("warn", `[${prepared?.session.id ?? "passthrough"}] [acp-proxy] upstream circuit open — failing fast without contacting ${maskUrlForLog(upstreamUrl)}: ${circuitBlock}`);
         }
         // Fail-fast sends zero bytes to the upstream, so it can never be a
         // context-overflow rejection; do not arm emergency shrink.
         if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
         nudgeTracker.rollback(prepared);
+        if (prepared?.session && rollbackBatchPruneForPrepared(prepared)) markDirty(prepared.session);
         if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, state.preSendEstimateSnapshot)) {
             markDirty(prepared.session);
         }
@@ -182,6 +184,7 @@ export async function dispatchUpstreamRequest(
         if (state.clientDisconnected) {
             if (circuitPermit.isProbe) releaseUpstreamCircuitProbe(upstreamUrl);
             nudgeTracker.rollback(prepared);
+            if (prepared?.session && rollbackBatchPruneForPrepared(prepared)) markDirty(prepared.session);
             log("info", `[${prepared?.session.id ?? "passthrough"}] upstream request aborted by client disconnect — skipping failure shrink, circuit penalty, and retrieval drop`);
             return null;
         }
@@ -193,6 +196,7 @@ export async function dispatchUpstreamRequest(
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, { isProbe: circuitPermit.isProbe, skipped: skippedProxy });
             if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
             nudgeTracker.rollback(prepared);
+            if (prepared?.session && rollbackBatchPruneForPrepared(prepared)) markDirty(prepared.session);
             if (prepared?.session && restoreOutboundContextEstimatesOnAbort(prepared.session, state.preSendEstimateSnapshot)) {
                 markDirty(prepared.session);
             }
@@ -215,6 +219,7 @@ export async function dispatchUpstreamRequest(
             })
             : false;
         nudgeTracker.rollback(prepared);
+        if (prepared?.session && rollbackBatchPruneForPrepared(prepared)) markDirty(prepared.session);
         if (prepared?.session && !netShrinkArmed && restoreOutboundContextEstimatesOnAbort(prepared.session, state.preSendEstimateSnapshot)) {
             markDirty(prepared.session);
         }

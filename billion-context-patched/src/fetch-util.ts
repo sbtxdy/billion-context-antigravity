@@ -374,6 +374,14 @@ export async function fetchWithTimeout(
                   }
                 : finalOpts,
         );
+        // #5904 / RT-4: phase 1 ends HERE — undici resolves the fetch around
+        // the FIRST BODY DATA (headers written → first chunk). Enter `"body"`
+        // phase BEFORE probing any HTTP 400 gzip-rejection body so slow error
+        // streams run under the full idle budget rather than mis-tripping
+        // `firstByteTripped`; `resetPhase1Timer()` re-enters `"first-byte"`
+        // before an uncompressed fallback retry, and `retryUncompressed`
+        // re-arms back to `"body"` once the retry response resolves.
+        rearm();
         if (compressedBody !== null && gzipPlan !== null && (raw.status === 400 || raw.status === 415 || raw.status === 501)) {
             raw = await maybeFallbackFromGzipRejection({
                 url,
@@ -387,18 +395,13 @@ export async function fetchWithTimeout(
                     phase = "first-byte";
                     timer = armTimer(firstByteBudget);
                 },
-                retryUncompressed: () => dispatchOnce(finalOpts),
+                retryUncompressed: async () => {
+                    const retried = await dispatchOnce(finalOpts);
+                    rearm();
+                    return retried;
+                },
             });
         }
-        // #5904: phase 1 ends HERE — undici resolves the fetch around the
-        // FIRST BODY DATA (a headers-only-then-silent upstream stays pending,
-        // as observed live: headers written at t=0, fetch resolved at the first
-        // chunk at t=300ms). So phase 1 covers request-sent → first response
-        // byte, and once we get here the remaining silence (inter-chunk gaps,
-        // thinking phases, long prefills) is phase-2 mid-stream silence guarded
-        // by the full idle budget — never the shorter first-byte budget
-        // (#1706/#1714 guarantee).
-        rearm();
         if (raw.body) {
             // Wrap the body so each chunk re-arms the timer (idle timeout); carry
             // status/headers onto a fresh Response so callers see an identical shape.
