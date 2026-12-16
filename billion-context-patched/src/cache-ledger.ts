@@ -26,7 +26,7 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import { canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary } from "./cache-ledger-shared.js";
+import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
 export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
 export type { ContextObservation, FreeWindowPruneSummary };
 
@@ -476,6 +476,10 @@ export interface SeamEvent {
      *  rebuild artifact. Carries the divergent message's role/length/class
      *  (never raw content). */
     client?: { idx: number; role: string; len: number; cls: string };
+    /** Present iff every shared message stayed byte-identical and only the
+     *  system/tools surface changed (sparse: omitted otherwise). */
+    sysToolsChanged?: true;
+    sysToolsFields?: string[];
 }
 
 const SEAM_BODY_CAP = 512 * 1024;
@@ -537,6 +541,7 @@ export interface SeamSlot {
     msgFps?: string[];
     /** Short SHA-256 (16 hex) of outbound system + tools prefix surface. */
     sysToolsFp?: string;
+    sysToolsFieldFps?: SysToolsFieldFps;
     /** True when this settled body came from an in-loop Round 2+ re-request
      *  carrying ephemeral acp_loop_* tail frames past the Round-1 prefix. */
     endedWithLoopFrames?: boolean;
@@ -850,35 +855,6 @@ export function generationParamFp(body: Record<string, unknown> | null | undefin
  *  the outbound credential fingerprint (#2131) — likewise inherited from the
  *  prior slot on a byte-identical re-note without a fresh capture. `effFp` is
  *  the generation-parameter fingerprint (#3803) — same inheritance rule. */
-function extractWireEnvelope(parsed: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    if (Array.isArray(parsed.messages) || Array.isArray(parsed.input) || Array.isArray(parsed.contents)) return parsed;
-    const req = parsed.request;
-    if (req && typeof req === "object" && !Array.isArray(req)) {
-        const rec = req as Record<string, unknown>;
-        if (Array.isArray(rec.contents) || Array.isArray(rec.messages) || Array.isArray(rec.input)) return rec;
-    }
-    return null;
-}
-
-function captureWireFingerprints(
-    parsed: Record<string, unknown> | null | undefined,
-): { msgFps?: string[]; sysToolsFp?: string } {
-    const env = extractWireEnvelope(parsed);
-    if (!env) return {};
-    const arr = [env.messages, env.input, env.contents].find((v): v is unknown[] => Array.isArray(v));
-    if (!arr || arr.length > INBOUND_MSG_CAP) return {};
-    const msgFps = arr.map((item) =>
-        createHash("sha256").update(JSON.stringify(item) ?? "null", "utf8").digest("hex").slice(0, 16),
-    );
-    const sysTools: Record<string, unknown> = {};
-    for (const k of ["system", "systemInstruction", "instructions", "tools", "toolConfig", "tool_choice"] as const) {
-        if (env[k] !== undefined) sysTools[k] = env[k];
-    }
-    const sysToolsFp = createHash("sha256").update(canonicalJson(sysTools), "utf8").digest("hex").slice(0, 16);
-    return { msgFps, sysToolsFp };
-}
-
 const LOOP_PROXY_TOOL_NAMES = new Set([
     "compress", "decompress", "search_context", "acp_status",
     "acp_cache", "acp_retrieve", "acp_read_original_image", "absorb",
@@ -944,9 +920,9 @@ export function noteForwardedBody(
     const digest = sameBytes ? prior.digest : createHash("sha256").update(buf).digest("hex");
     const samePayload = prior !== undefined && prior.digest === digest;
     const wireFps = samePayload && prior.msgFps !== undefined
-        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp }
+        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp, sysToolsFieldFps: prior.sysToolsFieldFps }
         : parsed !== undefined
-          ? captureWireFingerprints(parsed)
+          ? captureWireFingerprints(parsed, INBOUND_MSG_CAP)
           : {};
     const nextRound = "round" in transient ? ++transient.round : undefined;
     const resolvedMsgs =
@@ -1007,6 +983,7 @@ export function noteForwardedBody(
         ownedSeparatorCores: samePayload ? prior.ownedSeparatorCores : undefined,
         ...(wireFps.msgFps !== undefined ? { msgFps: wireFps.msgFps } : {}),
         ...(wireFps.sysToolsFp !== undefined ? { sysToolsFp: wireFps.sysToolsFp } : {}),
+        ...(wireFps.sysToolsFieldFps !== undefined ? { sysToolsFieldFps: wireFps.sysToolsFieldFps } : {}),
         ...(endedWithLoopFrames ? { endedWithLoopFrames: true } : {}),
         ...(preLoopMsgs !== undefined ? { preLoopMsgs } : {}),
     };
@@ -1333,8 +1310,8 @@ function isEphemeralLoopReplacement(
         fpDivIdx = k;
     } else if (!prevCapped && !curCapped) {
         try {
-            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>);
-            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>);
+            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
+            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
             if (pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp) {
                 sysToolsChanged = true;
             }
@@ -1419,6 +1396,8 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
     };
     let f: ReturnType<typeof seamLcp> | undefined;
+    let sysToolsOnly = false;
+    let sysToolsFields: string[] | undefined;
     if (cur !== undefined && prev !== undefined) {
         // #2131/#2868: check cap BEFORE seamLcp so >512 KiB truncated buffers skip wasted JSON.parse throws.
         const prevCapped = prev.bytes > SEAM_BODY_CAP;
@@ -1450,6 +1429,11 @@ function detectSeam(session: Session, led: CacheLedger): void {
             if (f.msgIndex === null || prevCapped || curCapped || sysToolsChanged) {
                 const exactLcp = prev.full !== null && cur.full !== null ? byteLcp(prev.full, cur.full) : f.lcpBytes;
                 const msgDiverged = fpDivIdx < Math.min(pFps.length, cFps.length);
+                if (sysToolsChanged && !msgDiverged && cFps.length >= pFps.length) {
+                    sysToolsOnly = true;
+                    const changed = diffSysToolsFields(prev.sysToolsFieldFps, cur.sysToolsFieldFps);
+                    if (changed.length > 0) sysToolsFields = changed;
+                }
                 f = {
                     lcpBytes: exactLcp,
                     msgIndex: sysToolsChanged && !msgDiverged ? null : fpDivIdx,
@@ -1543,9 +1527,15 @@ function detectSeam(session: Session, led: CacheLedger): void {
                     let sysChanged = false;
                     if (!hasFpPair) {
                         try {
-                            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>).sysToolsFp;
-                            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>).sysToolsFp;
-                            sysChanged = pFp !== undefined && cFp !== undefined && pFp !== cFp;
+                            const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
+                            const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
+                            sysChanged = pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp;
+                            if (sysChanged) {
+                                sysToolsOnly = true;
+                                const changed = diffSysToolsFields(pFp.sysToolsFieldFps, cFp.sysToolsFieldFps);
+                                if (changed.length > 0) sysToolsFields = changed;
+                                f = { ...f, msgIndex: null };
+                            }
                         } catch { sysChanged = true; }
                     }
                     if (!sysChanged) { bookProvider(); return; }
@@ -1647,10 +1637,14 @@ function detectSeam(session: Session, led: CacheLedger): void {
     }
     if (cur !== undefined && prev !== undefined) {
         const forensics = f ?? seamLcp(prev.head, cur.head);
-        const ev: SeamEvent = { seq: line.seq, at: line.at, input: line.input, hitPct: line.hitPct ?? 0, ...forensics, prevMsgs: prev.msgs ?? forensics.prevMsgs, curMsgs: cur.msgs ?? forensics.curMsgs };
+        const ev: SeamEvent = { seq: line.seq, at: line.at, input: line.input, hitPct: line.hitPct ?? 0, ...forensics, prevMsgs: prev.msgs ?? forensics.prevMsgs, curMsgs: cur.msgs ?? forensics.curMsgs, ...(sysToolsOnly ? { sysToolsChanged: true as const, ...(sysToolsFields ? { sysToolsFields } : {}) } : {}) };
         (led.seamEvents ?? (led.seamEvents = [])).push(ev);
         if (agg.seamSuspects === 1) {
-            loggerLog("warn", `[${session.id}] [cache-seam] suspected mid-history prefix break: hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok, no fold/switch/restart attribution); first divergence at byte ${ev.lcpBytes}, message[${ev.msgIndex ?? "?"}] of ${ev.prevMsgs}→${ev.curMsgs} — see /acp-cache for the seam section`);
+            if (ev.sysToolsChanged) {
+                loggerLog("warn", `[${session.id}] [cache-seam] system/tools changed (messages prefix intact): hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok, no fold/switch/restart attribution); first divergence at byte ${ev.lcpBytes}, ${formatSysToolsLabel(ev.sysToolsFields)} (messages ${ev.prevMsgs}→${ev.curMsgs} intact) — see /acp-cache for the seam section`);
+            } else {
+                loggerLog("warn", `[${session.id}] [cache-seam] suspected mid-history prefix break: hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok, no fold/switch/restart attribution); first divergence at byte ${ev.lcpBytes}, message[${ev.msgIndex ?? "?"}] of ${ev.prevMsgs}→${ev.curMsgs} — see /acp-cache for the seam section`);
+            }
         }
     } else if (agg.seamSuspects === 1) {
         loggerLog("warn", `[${session.id}] [cache-seam] suspected mid-history prefix break: hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok, no fold/switch/restart attribution); outbound body pair unavailable (lane without body capture) — aggregate flag only`);
@@ -3601,12 +3595,16 @@ function formatSeam(r: BiliCacheReport): string {
         // sections stay disjoint and a client insert is never misread as a seam.
         const suspectEvents = r.seam.events.filter((e) => !e.client);
         for (const e of suspectEvents) {
-            out.push(`    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · divergence ≥${fmtTok(e.lcpBytes)}B at message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
+            out.push(e.sysToolsChanged
+                ? `    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · divergence ≥${fmtTok(e.lcpBytes)}B at ${formatSysToolsLabel(e.sysToolsFields)} (messages ${e.prevMsgs}→${e.curMsgs} intact)`
+                : `    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · divergence ≥${fmtTok(e.lcpBytes)}B at message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
         }
         if (suspectEvents.length === 0) {
             out.push("    (no body-pair forensics retained for the suspect samples on this lane — aggregate flag only; client-side rewrites are listed separately below)");
         }
-        out.push("  if reproducible: /acp-cache detail:\"full\" + bili.log around the timestamps above (likely a #1548-family round-2/steady render seam)");
+        out.push(suspectEvents.length > 0 && suspectEvents.every((e) => e.sysToolsChanged)
+            ? "  note: shared message history stayed intact — divergence is in system/tools declarations (usually host-updated systemInstruction/tools, not a bili mid-history rewrite)"
+            : "  if reproducible: /acp-cache detail:\"full\" + bili.log around the timestamps above (likely a #1548-family round-2/steady render seam)");
     }
     if (r.seam.rewinds.count > 0) {
         out.push("↩ HISTORY REWOUND (client revert/trim)");

@@ -1427,8 +1427,9 @@ export const WEB_CLIENT = `(function () {
             const msg = ev.msgIndex != null ? ev.msgIndex : "?";
             const prev = ev.prevMsgs != null ? ev.prevMsgs : "?";
             const cur = ev.curMsgs != null ? ev.curMsgs : "?";
-            seamMarks += '<line x1="' + fx.toFixed(1) + '" y1="' + PT + '" x2="' + fx.toFixed(1) + '" y2="' + (PT + ih) + '" stroke="#cf222e" stroke-width="1.8"><title>'
-                + t("det.seam_mark_tip", { seq: ev.seq != null ? ev.seq : "?", at: fmtDT(ev.at), hit, lcp, msg, prev, cur }) + "</title></line>";
+            const stScope = ev.sysToolsChanged ? ("system/tools" + (Array.isArray(ev.sysToolsFields) && ev.sysToolsFields.length ? "[" + ev.sysToolsFields.join(",") + "]" : "")) : null;
+            const tip = stScope ? t("det.seam_mark_tip_systools", { seq: ev.seq != null ? ev.seq : "?", at: fmtDT(ev.at), hit, lcp, scope: stScope, prev, cur }) : t("det.seam_mark_tip", { seq: ev.seq != null ? ev.seq : "?", at: fmtDT(ev.at), hit, lcp, msg, prev, cur });
+            seamMarks += '<line x1="' + fx.toFixed(1) + '" y1="' + PT + '" x2="' + fx.toFixed(1) + '" y2="' + (PT + ih) + '" stroke="#cf222e" stroke-width="1.8"><title>' + tip + "</title></line>";
         });
         return seamMarks;
     }
@@ -2969,7 +2970,8 @@ export const WEB_CLIENT = `(function () {
                 + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + evHead + "</thead><tbody>");
             seam.events.forEach((ev) => {
                 const cli = ev.client ? ' · <span style="color:#0969da">' + t("det.attr_client") + " @" + escapeHtml(ev.client.idx) + " (" + escapeHtml(ev.client.role) + "/" + escapeHtml(ev.client.cls) + ", " + fmtB(ev.client.len || 0) + ")</span>" : "";
-                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + fmtB(ev.lcpBytes || 0) + " @ " + escapeHtml(t("det.seam_msg", { i: ev.msgIndex != null ? ev.msgIndex : "?", prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" })) + cli + "</td></tr>");
+                const divLabel = ev.sysToolsChanged ? t("det.seam_systools", { scope: "system/tools" + (Array.isArray(ev.sysToolsFields) && ev.sysToolsFields.length ? "[" + ev.sysToolsFields.join(",") + "]" : ""), prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" }) : t("det.seam_msg", { i: ev.msgIndex != null ? ev.msgIndex : "?", prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" });
+                parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + fmtB(ev.lcpBytes || 0) + " @ " + escapeHtml(divLabel) + cli + "</td></tr>");
             });
             parts.push("</tbody></table></div></details>");
         }

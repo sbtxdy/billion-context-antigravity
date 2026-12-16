@@ -421,3 +421,91 @@ test("seam detector: same-length resend changing systemInstruction/tools after c
     assert.equal(ledHead.agg.seamSuspects, 1, "pre-messages header change must stay seam-suspect");
     assert.equal(ledHead.agg.providerSideMisses, 0);
 });
+
+test("seam detector: system/tools-only change marks sysToolsChanged + changed fields instead of misleading message[?]", () => {
+    // 1. Growing v1internal conversation (2 -> 3 contents) where shared messages stay intact and only tools changes
+    const sTools = makeSession();
+    const g1 = {
+        contents: [
+            { role: "user", parts: [{ text: "a".repeat(2000) }] },
+            { role: "model", parts: [{ text: "b".repeat(2000) }] },
+        ],
+        systemInstruction: { parts: [{ text: "stable-sys" }] },
+        tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+    };
+    const g2 = {
+        contents: [
+            ...g1.contents,
+            { role: "user", parts: [{ text: "c".repeat(500) }] },
+        ],
+        systemInstruction: { parts: [{ text: "stable-sys" }] },
+        tools: [{ functionDeclarations: [{ name: "read_file" }, { name: "write_file" }] }],
+    };
+    const v1 = { project: "p", model: "gemini-4-neon-high", request: g1 };
+    const v2 = { project: "p", model: "gemini-4-neon-high", request: g2 };
+    noteForwardedBody(sTools, JSON.stringify(v1), 2, undefined, undefined, v1);
+    settle(sTools, T0, 134_539, 131_216);
+    noteForwardedBody(sTools, JSON.stringify(v2), 3, undefined, undefined, v2);
+    settle(sTools, T0 + 1000, 138_638, 0);
+
+    const ledTools = getCacheLedger(sTools);
+    assert.equal(ledTools.agg.seamSuspects, 1);
+    assert.equal(ledTools.agg.providerSideMisses, 0);
+    const evTools = ledTools.seamEvents?.[0];
+    assert.ok(evTools, "seam event recorded");
+    assert.equal(evTools!.msgIndex, null);
+    assert.equal(evTools!.sysToolsChanged, true);
+    assert.deepEqual(evTools!.sysToolsFields, ["tools"]);
+    assert.equal(evTools!.prevMsgs, 2);
+    assert.equal(evTools!.curMsgs, 3);
+    const txtTools = handleAcpCache(sTools).text;
+    assert.match(txtTools, /at system\/tools\[tools\] \(messages 2→3 intact\)/);
+    assert.ok(!txtTools.includes("message[?]"), "must not render misleading message[?] for system/tools-only divergence");
+    assert.match(txtTools, /shared message history stayed intact/);
+
+    // 2. Same-length resend changing systemInstruction (both passParsed=true and passParsed=false)
+    for (const passParsed of [true, false]) {
+        const sSys = makeSession();
+        const b1 = {
+            contents: [{ role: "user", parts: [{ text: "x".repeat(2000) }] }],
+            systemInstruction: { parts: [{ text: "sys-v1" }] },
+            tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+        };
+        const b2 = {
+            contents: [{ role: "user", parts: [{ text: "x".repeat(2000) }] }],
+            systemInstruction: { parts: [{ text: "sys-v2" }] },
+            tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+        };
+        noteForwardedBody(sSys, JSON.stringify(b1), 1, undefined, undefined, passParsed ? b1 : undefined);
+        settle(sSys, T0, 100_000, 99_000);
+        noteForwardedBody(sSys, JSON.stringify(b2), 1, undefined, undefined, passParsed ? b2 : undefined);
+        settle(sSys, T0 + 1000, 100_000, 0);
+        const ev = getCacheLedger(sSys).seamEvents?.[0];
+        assert.equal(ev?.sysToolsChanged, true, `sysToolsChanged must be set (parsed=${passParsed})`);
+        assert.deepEqual(ev?.sysToolsFields, ["systemInstruction"], `changed field detected (parsed=${passParsed})`);
+        assert.equal(ev?.msgIndex, null);
+        assert.match(handleAcpCache(sSys).text, /system\/tools\[systemInstruction\] \(messages 1→1 intact\)/);
+    }
+
+    // 3. >512 KiB capped payload where messages stay intact and only tools changes
+    const sBig = makeSession();
+    const big1 = {
+        contents: [{ role: "user", parts: [{ text: "z".repeat(550 * 1024) }] }],
+        tools: [{ functionDeclarations: [{ name: "t1" }] }],
+    };
+    const big2 = {
+        contents: [
+            ...big1.contents,
+            { role: "model", parts: [{ text: "ok" }] },
+        ],
+        tools: [{ functionDeclarations: [{ name: "t1" }, { name: "t2" }] }],
+    };
+    noteForwardedBody(sBig, JSON.stringify(big1), 1, undefined, undefined, big1);
+    settle(sBig, T0, 150_000, 148_000);
+    noteForwardedBody(sBig, JSON.stringify(big2), 2, undefined, undefined, big2);
+    settle(sBig, T0 + 1000, 152_000, 0);
+    const evBig = getCacheLedger(sBig).seamEvents?.[0];
+    assert.equal(evBig?.sysToolsChanged, true);
+    assert.deepEqual(evBig?.sysToolsFields, ["tools"]);
+    assert.match(handleAcpCache(sBig).text, /system\/tools\[tools\] \(messages 1→2 intact\)/);
+});

@@ -43,7 +43,7 @@ interface ReportData {
             abortCorrelated?: number;
             providerSide?: { count?: number; missed?: number };
             rewinds?: { count?: number; missed?: number };
-            events?: Array<{ seq?: number | string; at?: number; hitPct?: number; input?: number; lcpBytes?: number; msgIndex?: number | null }>;
+            events?: Array<{ seq?: number | string; at?: number; hitPct?: number; input?: number; lcpBytes?: number; msgIndex?: number | null; sysToolsChanged?: boolean; sysToolsFields?: string[] }>;
         };
         stability?: { paired?: number; equal?: number; diverged?: number; head?: number; append?: number; mid?: number; unknownOffset?: number };
         folds?: Array<{ seq?: number | null; at?: number; S?: number; sigma?: number; hPct?: number | null; T?: number }>;
@@ -201,7 +201,8 @@ export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): stri
         L.push("| # | time | hit % | input | divergence |");
         L.push("|---|---|---|---|---|");
         seamEvents.forEach((ev) => {
-            L.push("| " + ev.seq + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-") + " | " + f.W(ev.input || 0) + " | " + f.B(ev.lcpBytes || 0) + " @m" + (ev.msgIndex != null ? ev.msgIndex : "?") + " |");
+            const loc = ev.sysToolsChanged ? "@system/tools" + (ev.sysToolsFields?.length ? "[" + ev.sysToolsFields.join(",") + "]" : "") : "@m" + (ev.msgIndex != null ? ev.msgIndex : "?");
+            L.push("| " + ev.seq + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-") + " | " + f.W(ev.input || 0) + " | " + f.B(ev.lcpBytes || 0) + " " + loc + " |");
         });
         L.push("");
         if (Number(seam!.missed) > 0) L.push("- attributed missed: " + f.W(seam!.missed) + (seam!.suspects ? " (suspects ×" + seam!.suspects + ")" : ""));
@@ -396,7 +397,8 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         const scols = [{ t: "#", w: 48 }, { t: t("det.fold_time"), w: 120 }, { t: t("det.rpt_hit"), w: 90 }, { t: t("det.rpt_input"), w: 110 }, { t: "divergence", w: W - PAD * 2 - 368 }];
         tableHead(scols);
         seamEvents.slice(0, 10).forEach((ev) => {
-            tableRow([String(ev.seq), ev.at ? f.DT(ev.at) : "-", typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-", f.W(ev.input || 0), f.B(ev.lcpBytes || 0) + " @m" + (ev.msgIndex != null ? ev.msgIndex : "?")], [scols[0].w, scols[1].w, scols[2].w, scols[3].w, scols[4].w]);
+            const loc = ev.sysToolsChanged ? "@system/tools" + (ev.sysToolsFields?.length ? "[" + ev.sysToolsFields.join(",") + "]" : "") : "@m" + (ev.msgIndex != null ? ev.msgIndex : "?");
+            tableRow([String(ev.seq), ev.at ? f.DT(ev.at) : "-", typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-", f.W(ev.input || 0), f.B(ev.lcpBytes || 0) + " " + loc], [scols[0].w, scols[1].w, scols[2].w, scols[3].w, scols[4].w]);
         });
         if (seamEvents.length > 10) noteLine("… +" + (seamEvents.length - 10) + " more (see .md)");
         if (Number(seam!.missed) > 0) noteLine("attributed missed " + f.W(seam!.missed) + (seam!.suspects ? " (×" + seam!.suspects + ")" : ""), RED);

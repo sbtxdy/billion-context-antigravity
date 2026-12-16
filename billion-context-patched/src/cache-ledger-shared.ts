@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Session } from "./session.js";
 
 export interface ContextObservation {
@@ -364,4 +365,51 @@ export function formatFreeWindowPruneLine(
         parts.push(`hot-tail ${fw.hotTailSweeps}x (~${fmtTok(fw.hotTailSavedTokens)} tok saved)`);
     }
     return parts.length > 0 ? `    free-window prune: ${parts.join(" · ")} — zero cache penalty` : undefined;
+}
+
+const SYS_TOOLS_KEYS = ["system", "systemInstruction", "instructions", "tools", "toolConfig", "tool_choice"] as const;
+type SysToolsKey = (typeof SYS_TOOLS_KEYS)[number];
+export type SysToolsFieldFps = Partial<Record<SysToolsKey, string>>;
+
+export function extractWireEnvelope(parsed: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (Array.isArray(parsed.messages) || Array.isArray(parsed.input) || Array.isArray(parsed.contents)) return parsed;
+    const req = parsed.request;
+    if (req && typeof req === "object" && !Array.isArray(req)) {
+        const rec = req as Record<string, unknown>;
+        if (Array.isArray(rec.contents) || Array.isArray(rec.messages) || Array.isArray(rec.input)) return rec;
+    }
+    return null;
+}
+
+export function diffSysToolsFields(a?: SysToolsFieldFps, b?: SysToolsFieldFps): SysToolsKey[] {
+    if (!a && !b) return [];
+    return SYS_TOOLS_KEYS.filter((k) => a?.[k] !== b?.[k]);
+}
+
+export function formatSysToolsLabel(fields?: readonly string[]): string {
+    return fields && fields.length > 0 ? `system/tools[${fields.join(",")}]` : "system/tools";
+}
+
+export function captureWireFingerprints(
+    parsed: Record<string, unknown> | null | undefined,
+    maxMsgs: number,
+): { msgFps?: string[]; sysToolsFp?: string; sysToolsFieldFps?: SysToolsFieldFps } {
+    const env = extractWireEnvelope(parsed);
+    if (!env) return {};
+    const arr = [env.messages, env.input, env.contents].find((v): v is unknown[] => Array.isArray(v));
+    if (!arr || arr.length > maxMsgs) return {};
+    const msgFps = arr.map((item) =>
+        createHash("sha256").update(JSON.stringify(item) ?? "null", "utf8").digest("hex").slice(0, 16),
+    );
+    const sysTools: Record<string, unknown> = {};
+    const sysToolsFieldFps: SysToolsFieldFps = {};
+    for (const k of SYS_TOOLS_KEYS) {
+        if (env[k] !== undefined) {
+            sysTools[k] = env[k];
+            sysToolsFieldFps[k] = createHash("sha256").update(canonicalJson(env[k]), "utf8").digest("hex").slice(0, 16);
+        }
+    }
+    const sysToolsFp = createHash("sha256").update(canonicalJson(sysTools), "utf8").digest("hex").slice(0, 16);
+    return { msgFps, sysToolsFp, sysToolsFieldFps };
 }
