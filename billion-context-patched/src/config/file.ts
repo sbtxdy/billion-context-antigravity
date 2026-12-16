@@ -334,8 +334,8 @@ export function resolveMessageTimestamps(fileCompress?: CompressSettings, env: N
 
 /** Template written on first run so the user has a file to edit instead
  *  of having to invent the path/schema. Left empty on purpose: the proxy
- *  can't guess your provider, so we don't put a fake one. Fill it in per
- *  the README Quickstart, then restart `bili`. */
+ *  can't guess your provider, so we don't put a fake one. Configure your
+ *  providers (see `bili-antigravity.json` / README), then restart `bili`. */
 const TEMPLATE_CONFIG = `{
   "providers": {
   }
@@ -351,7 +351,7 @@ export function ensureConfigTemplate(): boolean {
     try {
         mkdirSync(dirname(p), { recursive: true });
         writeFileSync(p, TEMPLATE_CONFIG + "\n", "utf8");
-        loggerLog("info", `[acp-config] created empty config at ${p} — add your providers (see README Quickstart), then restart`);
+        loggerLog("info", `[acp-config] created empty config at ${p} — add your providers (see bili-antigravity.json / README), then restart`);
         return true;
     } catch {
         return false;

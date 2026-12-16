@@ -63,7 +63,7 @@ export const WIRE_RULES: readonly WireRule[] = [
         lane: "vertex-anthropic",
         summary: 'on the Vertex Anthropic wire the API version is a BODY field, not a header: anthropic_version must be "vertex-2023-10-16" inside the request body, while the client still sends anthropic-version: 2023-06-01 as a header — both must survive to the upstream, and a compression path that rebuilds the body from an allowlist must carry anthropic_version or it drops the field the wire requires',
         provenance:
-            'Anthropic Claude-on-Agent-Platform docs (platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai): "On Agent Platform, model is not passed in the request body. Instead, it is specified in the Google Cloud endpoint URL" and "anthropic_version is passed in the request body (rather than as a header), and must be set to the value vertex-2023-10-16". Both halves confirmed against the real client: the captured request in tests/fixtures/vertex-anthropic/ carries anthropic_version in the body AND anthropic-version: 2023-06-01 in the headers (claude-cli/2.1.300, 2026-10-15, loopback recorder). No rule is recorded for a body `model` field: whether Vertex tolerates one is unverified and the client never sends it.',
+            'Anthropic Claude-on-Agent-Platform docs (platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai): "On Agent Platform, model is not passed in the request body. Instead, it is specified in the Google Cloud endpoint URL" and "anthropic_version is passed in the request body (rather than as a header), and must be set to the value vertex-2023-10-16". Both halves confirmed against the real client (upstream vertex-anthropic loopback capture, claude-cli/2.1.300, 2026-10-15): the request carries anthropic_version in the body AND anthropic-version: 2023-06-01 in the headers. No rule is recorded for a body `model` field: whether Vertex tolerates one is unverified and the client never sends it.',
     },
     {
         id: "WC-020",
@@ -71,7 +71,7 @@ export const WIRE_RULES: readonly WireRule[] = [
         lane: "vertex-anthropic",
         summary: 'the Vertex Anthropic endpoint is the publisher path /v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:rawPredict|streamRawPredict and it is the ONLY source of the model — a request to /v1/messages, or any path carrying no model segment, is not this wire',
         provenance:
-            'Vertex serves /v1/projects/…:rawPredict with a 429 quota error and 404s the version-less /projects/… form (live, 2026-10-15, project aolshev-playground); the real client appends that path verbatim to ANTHROPIC_VERTEX_BASE_URL, so the /v1 segment arrives from the base URL (capture, tests/fixtures/vertex-anthropic/). Google documents the same form in docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/use-claude. Enforcement in the fake is the upstream behavior itself: a wrong path answers 404.',
+            'Vertex serves /v1/projects/…:rawPredict with a 429 quota error and 404s the version-less /projects/… form (live, 2026-10-15, project aolshev-playground); the real client appends that path verbatim to ANTHROPIC_VERTEX_BASE_URL, so the /v1 segment arrives from the base URL (upstream vertex-anthropic loopback capture). Google documents the same form in docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/use-claude. Enforcement in the fake is the upstream behavior itself: a wrong path answers 404.',
     },
     {
         id: "WC-021",
@@ -918,8 +918,7 @@ export function validateVertexAnthropicBody(body: unknown): string[] {
     return out;
 }
 
-/** The doc-derived unary `Message` (msg_vrtx_ id) and the documented SSE sequence, ping included (see
- *  tests/fixtures/vertex-anthropic/README.md — a parity test keeps this in step with the fixture). */
+/** The doc-derived unary `Message` (msg_vrtx_ id) and the documented SSE sequence, ping included (modeled on the upstream vertex-anthropic fixture). */
 function vertexAnthropicReply(res: http.ServerResponse, parsed: Record<string, unknown>, text: string, model: string | null): void {
     const id = "msg_vrtx_fake";
     if (parsed.stream !== true) {

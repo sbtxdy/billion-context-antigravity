@@ -11,7 +11,7 @@
 ### 1. Windows 一键隔离启动与进程治理
 - **隔离环境变量启动**：通过进程级 `CLOUD_CODE_URL=http://127.0.0.1:8787/bili/https://daily-cloudcode-pa.googleapis.com` 启动 Antigravity，不修改系统环境变量；退出后点击原版图标即可无缝切回官方直连。
 - **防 split-brain、守护自启与只读体检**：启动脚本内置单实例命名互斥锁、快速回环端口探测、防 Electron 单实例冲突与陈旧产物检测，支持 `-Diagnose` 只读环境/端口/数据库体检、`-Supervised` 守护退避重启（含托盘气泡告警与熔断）及桌面/登录快捷方式管理。
-- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（默认最长等待 25 秒，覆盖服务端 10 秒排空窗口与首轮活跃连接顺延排空，先落盘 `prefix-affinity`/`safety-monitor`/`ttl-calibration` 再关闭 SQLite）与锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`），首页展示存储占用、Antigravity 关键开关实态、5 小时 `agent_monitoring` 安全监测、512K/840K 原生余量条、脱敏项目分组与子代理树折叠、模型定价状态以及一键在线备份、存量无损瘦身压缩与安全清理入口，会话详情展示经验 TTL 热度倒计时、思考令牌占比与 7 桶上下文构成拆解。
+- **优雅关闭与实时面板**：支持 `/__bili/shutdown` 优雅排空（默认最长等待 25 秒，覆盖服务端 10 秒排空窗口与首轮活跃连接顺延排空，先落盘 `prefix-affinity`/`safety-monitor`/`ttl-calibration` 再关闭 SQLite）与锁释放（`stop-bili-proxy.cmd`），一键打开本地监控面板 `http://127.0.0.1:8787/__bili/`（`open-bili-dashboard.cmd`，若代理未运行则自动拉起）。总览页展示存储占用、Antigravity 关键开关实态、5 小时 `agent_monitoring` 安全监测、模型定价状态以及一键在线备份、存量无损瘦身压缩与安全清理入口（“最近会话”行内附带工程短名标签与迷你余量条）；会话列表支持脱敏项目分组与子代理树折叠；会话详情展示 512K/840K 原生强压缩余量条、经验 TTL 热度倒计时、思考令牌占比与 7 桶上下文构成拆解。
 
 ### 2. 已集成的上游 Antigravity / `v1internal` 修复
 基于 `ranxianglei/billion-context` 基线 `bc0d6e99` 合入以下关键修复与测试：
@@ -35,7 +35,7 @@
   - 优化 `runaway-guard` 对 Gemini 长换行输出（`\n` / `\r`）的阈值策略，降低误拦。
   - 增强 Google `inlineData` / `inline_data` Worker 线程图片缩放、双通道感知重编码（UI/代码截图保无损 PNG、高色深摄影图在体积更优时转 JPEG）与 `acp_read_original_image` 原图恢复支持，并支持上游大请求体 gzip 压缩转发（自动探测并在不支持时按 origin 负缓存降级）。
   - 提供更稳健的 `v1internal` SSE keepalive、增量 UTF-8 分帧解码、退化轮次重试与 Cloud Code 模型官方定价匹配（覆盖 `-tiered` 档位后缀及 `priceProfile` 缓存定价）。
-  - 本地 SQLite 存储基于 Node 原生 `node:sqlite`，支持热/冷会话元数据分离（Schema v10）、后台维护与在线备份 Worker（不阻塞主事件循环）、`node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（含短周期子代理 GC 策略与极短会话前缀亲和快速跳过，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
+  - 本地 SQLite 存储基于 Node 原生 `node:sqlite`，支持热/冷会话元数据分离（Schema v12，probe-first 演进）、后台维护与在线备份 Worker（不阻塞主事件循环）、`node:zlib` 透明内容压缩与压缩块内联压缩（向下兼容历史未压缩记录）、一键“先在线备份再无损瘦身压缩”（`POST /__bili/storage/compact` 与看板按钮）及双阈值自动安全清理（含短周期子代理 GC 策略与极短会话前缀亲和快速跳过，严格守护在途与常驻活会话），并自动提取 Antigravity 主会话及子代理/蜂群任务标题。
   - 完成 Antigravity 单线架构收口（移除非 Antigravity 死代码与多数据库驱动），并内置 `check:repo-hygiene`、`check:cycles`、`check:file-size` 等静态门禁。
 
 ---
@@ -51,7 +51,7 @@
 ├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -ReloadConfig / -ForceRestart / -IdleWaitTimeoutSec / -Gui / -Port / -AntigravityExe / -Diagnose / -Supervised / -NoTray / -InstallDesktopShortcut / -InstallStartupShortcut / -RemoveShortcuts / -ShortcutTargetDir）
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
 ├── stop-bili-proxy.ps1            # 优雅停机、残留进程清理与离线压缩（-CompactDb）脚本
-├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
+├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/；若代理未运行则自动拉起)
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
     ├── src/                       # 代理主源码（含 batch-prune、ingest-clean、secret-redact、compress-audit 等）
@@ -122,7 +122,7 @@ npm run build
   ```
 
 ### 3. 查看监控与停止代理
-- **实时面板**：双击 `open-bili-dashboard.cmd` 或访问 `http://127.0.0.1:8787/__bili/`
+- **实时面板**：双击 `open-bili-dashboard.cmd`（若代理未运行会自动以后台模式拉起）或访问 `http://127.0.0.1:8787/__bili/`
 - **停止代理**：双击 `stop-bili-proxy.cmd` 或运行 `.\stop-bili-proxy.ps1`；停机后离线执行 SQLite `VACUUM` 物理缩容可运行 `.\stop-bili-proxy.ps1 -CompactDb`
 - **切回官方直连**：完全退出 Antigravity 后，直接点击系统原版 Antigravity 图标打开即可。
 

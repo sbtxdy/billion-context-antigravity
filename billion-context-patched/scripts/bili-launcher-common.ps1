@@ -845,7 +845,7 @@ function Invoke-BiliDiagnose {
         }
 
         if ($parsedCfgObj.PSObject.Properties['autoUpdate'] -and $parsedCfgObj.autoUpdate -eq $true) {
-            $cfgWarnings.Add('autoUpdate is true (recommended false)')
+            $cfgWarnings.Add('autoUpdate is true (ignored — auto-update removed; set false to silence)')
         }
         if ($parsedCfgObj.PSObject.Properties['storage'] -and $null -ne $parsedCfgObj.storage -and $parsedCfgObj.storage.PSObject.Properties['walJournalSizeLimitBytes']) {
             [int64]$cfgWalCap = 0

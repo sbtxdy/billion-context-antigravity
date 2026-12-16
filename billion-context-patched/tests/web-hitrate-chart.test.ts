@@ -31,7 +31,7 @@ test("#3484: golden — unzoomed hit-rate SVG is byte-stable", () => {
     const fx = smallFixture();
     const svg = (fn as HitSvgFn)(fx.lines, fx.folds, seamEventsOf(fx.seam));
     const golden = readFileSync(join(import.meta.dirname, "golden", "web-hitrate", "small-full.svg"), "utf8");
-    assert.equal(svg, golden, "renderer output drifted from the golden — regenerate via scripts/update-web-hitrate-golden.ts and justify the change in the PR");
+    assert.equal(svg, golden, "renderer output drifted from tests/golden/web-hitrate/small-full.svg — verify the visual diff and update the golden fixture deliberately");
 });
 
 test("#3484: hit-rate cause dots match the ledger classification and the trajectory bands", () => {

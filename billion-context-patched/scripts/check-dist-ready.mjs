@@ -1,7 +1,7 @@
 // Install gate (#2471): the manifest entry points (main/bin/exports) exist
 // only inside built dist/, which the repository does not carry. A consumer
 // install from a git source used to pass as "success" and leave a package
-// whose entries all dangle — the dsh profile loader then skips the bundle
+// whose entries all dangle — hosts then fail or skip the bundle
 // silently. prepare is the one checkpoint every such install passes through:
 // pass when dist/ is ready, pass when a dev checkout can build it itself,
 // and fail loudly — naming the supported install forms — for a consumer
@@ -64,10 +64,8 @@ if (isMain) {
     });
     if (!verdict.ok) {
         console.error(`dist-ready: FAIL — ${verdict.reason}.`);
-        console.error("dist-ready: install the published package instead of the git source:");
-        console.error("dist-ready:   npm install -g billion-context");
-        console.error("dist-ready:   dsh plugin --profile <name> add billion-context");
-        console.error("dist-ready: (dev checkouts build dist/ with: npm run build)");
+        console.error("dist-ready: build dist/ before running or packaging:");
+        console.error("dist-ready:   npm run build");
         process.exit(1);
     }
     console.log(`dist-ready: OK (${verdict.reason})`);

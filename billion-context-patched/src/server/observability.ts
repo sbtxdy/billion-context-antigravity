@@ -38,7 +38,7 @@ export function logUnrecognizedPath(log: (level: string, msg: string) => void, u
     const n = (unrecognizedPathCounts.get(key) ?? 0) + 1;
     unrecognizedPathCounts.set(key, n);
     if (n <= 3) {
-        log("warn", `unrecognized path ${key} — not a known protocol (/v1internal:*, /v1beta/models/*:generateContent, /v1/messages, /chat/completions, /responses); forwarding unchanged`);
+        log("warn", `unrecognized path ${key} — not a known Google protocol (/v1internal:*, /v1beta/models/*:generateContent); forwarding unchanged`);
     } else if (n === 4) {
         log("info", `unrecognized path ${key}: forwarding unchanged; further occurrences suppressed`);
     }

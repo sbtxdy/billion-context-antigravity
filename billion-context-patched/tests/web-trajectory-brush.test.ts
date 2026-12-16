@@ -29,7 +29,7 @@ test("#2489: golden — unzoomed trajectory SVG is byte-stable", () => {
     const fx = smallFixture();
     const svg = trajSvg(fx.lines, fx.folds, fx.win, fx.baseIn, seamEventsOf(fx.seam));
     const golden = readFileSync(join(import.meta.dirname, "golden", "web-trajectory", "small-full.svg"), "utf8");
-    assert.equal(svg, golden, "renderer output drifted from the golden — regenerate via scripts/update-web-trajectory-golden.ts and justify the change in the PR");
+    assert.equal(svg, golden, "renderer output drifted from tests/golden/web-trajectory/small-full.svg — verify the visual diff and update the golden fixture deliberately");
 });
 
 test("#2489: brush zoom-to-selection with reset paths", async () => {

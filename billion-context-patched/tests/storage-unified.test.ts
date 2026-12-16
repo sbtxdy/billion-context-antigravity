@@ -80,7 +80,7 @@ function loadCase(name: string): Session {
     }
 }
 
-/** Same digest shape as the corpus manifest (see scripts/update-storage-corpus.ts). */
+/** Same digest shape as the frozen corpus manifest (upstream historical generator, not vendored here). */
 function sessionDigest(view: ReturnType<typeof loadLegacyView>): string {
     // #4316 PR3/3: cold-load alignment sets refLedgerAligned on the served
     // state — a marker, not view content. The parity digest strips it (the

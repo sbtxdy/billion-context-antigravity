@@ -544,14 +544,14 @@ pre.hc-io { margin: 0; padding: 8px 10px; background: var(--bg-muted); border-ra
 pre.hc-io code { white-space: pre; word-break: normal; }
 /* syntax-highlight tokens — web/mdrender.ts's hand-rolled scanners emit
    these classes; colors track the highlight.js github / github-dark palette. */
-.handoff .hl-key, .handoff .hl-num, .post-body .hl-key, .post-body .hl-num { color: var(--hl-key); }
-.handoff .hl-str, .post-body .hl-str { color: var(--hl-str); }
-.handoff .hl-bool, .post-body .hl-bool { color: var(--hl-bool); }
-.handoff .hl-k, .post-body .hl-k { color: var(--hl-k); font-weight: 600; }
-.handoff .hl-c, .post-body .hl-c { color: var(--hl-c); font-style: italic; }
-.handoff .hl-add, .post-body .hl-add { color: var(--hl-add); }
-.handoff .hl-del, .post-body .hl-del { color: var(--hl-del); }
-.handoff .hl-hunk, .post-body .hl-hunk { color: var(--hl-hunk); font-weight: 600; }
+.handoff .hl-key, .handoff .hl-num { color: var(--hl-key); }
+.handoff .hl-str { color: var(--hl-str); }
+.handoff .hl-bool { color: var(--hl-bool); }
+.handoff .hl-k { color: var(--hl-k); font-weight: 600; }
+.handoff .hl-c { color: var(--hl-c); font-style: italic; }
+.handoff .hl-add { color: var(--hl-add); }
+.handoff .hl-del { color: var(--hl-del); }
+.handoff .hl-hunk { color: var(--hl-hunk); font-weight: 600; }
 /* tool name chips (kept from #1426 — reused by the new tool cards) */
 .tool-chip { display: inline-flex; align-items: center; padding: 1px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--bg-muted); color: var(--text-muted); margin-right: 8px; font-family: var(--mono); }
 .tool-chip.t-shell { background: #1f2328; color: #ffffff; }

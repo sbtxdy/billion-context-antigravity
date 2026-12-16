@@ -9,8 +9,9 @@ Single-line slimming policy (billion-context-antigravity):
      projected down to `{ limit: v.limit }` (only `limit.context` and
      `limit.output` are consumed at runtime; description/benchmarks/modalities
      are dropped).
-  2. Built-in Antigravity models (`gemini-4-*`, `gemini-pro-orchestrator-neon`,
-     `claude-*-5-5`, `claude-fable-5-2`, matching `bili-antigravity.json`) are
+  2. Built-in Antigravity offline fallback limits (`gemini-4-*`,
+     `gemini-pro-orchestrator-neon`, `claude-*` variants aligned with
+     `bili-antigravity.json` wildcard tiers) are
      supplemented when absent from models.dev so cold-start offline lookups hit
      their configured context/output windows immediately.
   3. `costs`: keep rows whose flattened `<host>/<model-id>` key matches
@@ -40,7 +41,8 @@ const MODEL_PROVIDER_RE = /^(google|anthropic)\//i;
 const MODEL_FAMILY_RE = /(gemini|claude)/i;
 const COST_PROVIDER_RE = /^(google|anthropic|google-vertex|google-vertex-anthropic)\//i;
 
-// Antigravity models configured in bili-antigravity.json that may be absent from
+// Offline fallback limits for Antigravity model families (aligned with
+// bili-antigravity.json wildcard tiers) that may be absent from
 // upstream models.dev snapshots; supplemented only when missing from catalog.json.
 const ANTIGRAVITY_MODEL_LIMITS = {
     "google/gemini-4-neon-xhigh": { context: 512000, output: 262144 },

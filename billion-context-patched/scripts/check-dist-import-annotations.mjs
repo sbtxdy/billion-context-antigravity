@@ -51,7 +51,7 @@ if (isMain) {
         for (const v of violations) {
             console.error(`dist-import-annotations: ${v.file}: ${v.refs.slice(0, 5).join("  ")}${v.refs.length > 5 ? ` … (+${v.refs.length - 5})` : ""}`);
         }
-        console.error(`dist-import-annotations: FAIL — ${violations.reduce((n, v) => n + v.refs.length, 0)} relative import()/require() ref(s) across ${violations.length} file(s). These break host loaders that resolve JSDoc import() annotations as files (opencode) and indicate unresolved bundling.`);
+        console.error(`dist-import-annotations: FAIL — ${violations.reduce((n, v) => n + v.refs.length, 0)} relative import()/require() ref(s) across ${violations.length} file(s). These break standalone bundle loaders that resolve relative import() annotations as files and indicate unresolved bundling.`);
         process.exit(1);
     }
     console.log("dist-import-annotations: OK");

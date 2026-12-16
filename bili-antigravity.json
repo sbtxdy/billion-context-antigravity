@@ -36,8 +36,6 @@
         "mcp_agyrs_agyrs_read_slices",
         "mcp_agyrs_agyrs_batch_search",
         "mcp_agyrs_agyrs_quick_outline",
-        "mcp_agyrs_agyrs_diff_impact",
-        "mcp_agyrs_agyrs_dep_graph",
         "mcp_agyrs_agyrs_apply_edits",
         "mcp_agyrs_agyrs_inspect",
         "mcp_agyrs_agyrs_trace",
