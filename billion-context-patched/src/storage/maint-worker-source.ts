@@ -1,3 +1,5 @@
+import { CONTENT_ALGO_DEFLATE } from "./store-codec.js";
+
 /**
  * Self-contained CJS worker source executed via `new Worker(src, { eval: true })`.
  * Uses variable indirection for `require("node:sqlite")` so `scripts/check-dist-external.mjs`
@@ -502,6 +504,40 @@ try {
                         break;
                     }
                     if (!cbs.ok) overallOk = false;
+                } else if (task === "content_stats") {
+                    const statRes = runWithBusyRetry(maxBusyRetries, retryBaseDelayMs, () => {
+                        const hasContent = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'content'").get();
+                        if (!hasContent) {
+                            return { contentRows: 0, compressedRows: 0, uncompressedBytes: 0, storedBlobBytes: 0 };
+                        }
+                        const cas = db.prepare(
+                            "SELECT COUNT(*) AS n, " +
+                            "COALESCE(SUM(CASE WHEN algo = '${CONTENT_ALGO_DEFLATE}' THEN 1 ELSE 0 END), 0) AS comp, " +
+                            "COALESCE(SUM(byte_len), 0) AS uncomp, " +
+                            "COALESCE(SUM(LENGTH(bytes)), 0) AS stored " +
+                            "FROM content"
+                        ).get() || {};
+                        return {
+                            contentRows: Number(cas.n || 0),
+                            compressedRows: Number(cas.comp || 0),
+                            uncompressedBytes: Number(cas.uncomp || 0),
+                            storedBlobBytes: Number(cas.stored || 0),
+                        };
+                    });
+                    totalBusyRetries += statRes.retries;
+                    if (statRes.aborted) {
+                        steps.push({ task, ok: false, aborted: true, busyRetries: statRes.retries, durationMs: Date.now() - t0 });
+                        overallAborted = true;
+                        overallOk = false;
+                        break;
+                    }
+                    steps.push({
+                        task,
+                        ok: true,
+                        busyRetries: statRes.retries,
+                        durationMs: Date.now() - t0,
+                        stats: statRes.value,
+                    });
                 } else {
                     overallOk = false;
                     steps.push({ task, ok: false, busyRetries: 0, durationMs: Date.now() - t0, error: "unknown task: " + String(task) });

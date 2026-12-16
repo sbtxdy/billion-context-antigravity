@@ -24,7 +24,9 @@ import type {
     SqliteMaintenanceOptions,
     SqliteMaintenanceResult,
     StorageCompactResult,
+    StorageContentStats,
     StorageDiskSummary,
+    StorageFastDiskSummary,
     UnifiedGcCandidate,
     UnifiedStore,
     WebSummaryRow,
@@ -105,7 +107,9 @@ import {
     unifiedRestoreArchived,
     unifiedRestoreBlock,
     unifiedSessionStorageStats,
+    unifiedStorageContentStats,
     unifiedStorageDiskSummary,
+    unifiedStorageFastDiskSummary,
     unifiedVacuum,
 } from "./unified-maint.js";
 import {
@@ -490,6 +494,8 @@ export class SessionStore {
     unifiedIsArchived(sessionId: string): boolean { return unifiedIsArchived(this.host, sessionId); }
     isWriterOff(): boolean { return isWriterOff(this.host); }
     isStorageMaintenanceInProgress(): boolean { return this.backupInProgress || this.compactInProgress || this.maintenanceInProgress; }
+    unifiedStorageFastDiskSummary(): StorageFastDiskSummary | null { return unifiedStorageFastDiskSummary(this.host); }
+    unifiedStorageContentStats(): StorageContentStats | null { return unifiedStorageContentStats(this.host); }
     unifiedStorageDiskSummary(): StorageDiskSummary | null { return unifiedStorageDiskSummary(this.host); }
     async requestCompactAbortAndWait(timeoutMs = 5_000): Promise<void> { return requestCompactAbortAndWait(this.host, timeoutMs); }
     unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): { ok: boolean; backupPath?: string; backupBytes?: number; result?: StorageCompactResult; conflictPid?: number; inProgress?: boolean; error?: string } { return unifiedCompact(this.host, opts); }

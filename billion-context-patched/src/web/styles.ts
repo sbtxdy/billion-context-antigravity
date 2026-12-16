@@ -304,6 +304,10 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-fam
 .ag-sw-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ag-sw-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-muted); color: var(--text-muted); }
 .ag-sw-chip.on { background: var(--green-soft); color: var(--green); border-color: var(--green); }
+.ag-storage-note { margin-top: 6px; padding: 7px 10px; border-radius: var(--radius); border: 1px solid var(--border-soft); background: var(--bg-muted); font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.ag-storage-note.warn { border-color: var(--amber); background: var(--amber-soft); }
+.ag-storage-actions { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ag-cmd { font-family: var(--mono); font-size: 11.5px; padding: 2px 6px; border-radius: 4px; background: var(--bg-elev); border: 1px solid var(--border); color: var(--text); user-select: all; }
 .block-item .body.md h2, .bd-panel .body.md h2, .block-item .body.md h3, .bd-panel .body.md h3, .block-item .body.md h4, .bd-panel .body.md h4 { margin: 12px 0 6px; line-height: 1.35; color: var(--text); }
 .block-item .body.md h2, .bd-panel .body.md h2 { font-size: 13.5px; } .block-item .body.md h3, .bd-panel .body.md h3 { font-size: 13px; } .block-item .body.md h4, .bd-panel .body.md h4 { font-size: 12.5px; }
 .block-item .body.md ul, .bd-panel .body.md ul, .block-item .body.md ol, .bd-panel .body.md ol { margin: 6px 0; padding-left: 22px; }

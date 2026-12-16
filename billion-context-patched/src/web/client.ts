@@ -1,6 +1,7 @@
 import { MESSAGES } from "./i18n.js";
 import { makeMdRender } from "./mdrender.js";
 import { WEB_CLIENT_WAVE48_HELPER } from "./client-wave48.js";
+import { WEB_CLIENT_OPS_HELPER } from "./client-ops.js";
 
 // #3572 (client half): the server accepts JSONC config files (comments +
 // trailing commas) since the parseBiliConfig fix, but the web editor still
@@ -401,23 +402,8 @@ export const WEB_CLIENT = `(function () {
             if (timer !== null) clearTimeout(timer);
         }
     }
-    async function putCfg(btn, payload) {
-        busy(btn, true);
-        try {
-            const res = await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
-            if (res && res.restartRequired) {
-                const keys = Array.isArray(res.restartKeys) && res.restartKeys.length > 0 ? "（" + res.restartKeys.join("、") + "）" : "";
-                toast("配置已保存，修改项" + keys + "需重启代理后生效", "ok");
-                renderRestartBanner(true, res.restartKeys);
-            } else { toast(t("cfg.saved"), "ok"); renderRestartBanner(false); }
-            loadConfig();
-            return true;
-        } catch (e) {
-            toast(e.message, "err");
-            return false;
-        } finally {
-            busy(btn, false);
-        }
+    async function putCfg(btn, payload, opts) {
+        return await ops.putCfg(btn, payload, opts, loadConfig);
     }
     function fmtW(n) {
         if (n === null || n === undefined || isNaN(n)) return t("common.none");
@@ -431,6 +417,7 @@ export const WEB_CLIENT = `(function () {
         return String(n);
     }
     const wave48 = (${WEB_CLIENT_WAVE48_HELPER})({ escapeHtml, fmtW, t });
+    const ops = (${WEB_CLIENT_OPS_HELPER})({ $, escapeHtml, fmtBytes, t, busy, json, toast, API_ROOT, parseConfigDraft, sortKeysDeep, renderRestartBanner, loadOverview, loadDashboardHealth });
     function fmtB(n) {
         if (n === null || n === undefined || isNaN(n)) return t("common.none");
         n = Number(n);
@@ -606,20 +593,8 @@ export const WEB_CLIENT = `(function () {
         if (x !== null && typeof x === "object") { const o = {}; Object.keys(x).sort().forEach((k) => { o[k] = sortKeysDeep(x[k]); }); return o; }
         return x;
     }
-    function canonCfgText(s) {
-        try { return JSON.stringify(sortKeysDeep(JSON.parse(s))); } catch (e) { return "\u0000" + s; }
-    }
-    let cfgSavedSnap = null;
     function refreshDirtyFlag() {
-        const el = $("cfg-file-edit");
-        const dirty = Boolean(el && cfgSavedSnap !== null && canonCfgText(el.value) !== canonCfgText(cfgSavedSnap));
-        ["card-quick", "card-file"].forEach((id) => {
-            const c = $(id);
-            if (!c) return;
-            c.style.borderColor = dirty ? "#bf8700" : "";
-            const n = c.querySelector(".cfg-dirty-note");
-            if (n) n.hidden = !dirty;
-        });
+        ops.refreshAllDirtyFlags(pricingModels, syncPricingDraftFromDom);
         refreshRelayWarn();
     }
     // #3816: the admin-relay warning rides every editor change and the initial
@@ -768,6 +743,9 @@ export const WEB_CLIENT = `(function () {
                     sessions: String(sg.activeSessions || 0),
                     comp: compText,
                 });
+                ops.renderStorageNote(sg);
+            } else {
+                ops.renderStorageNote(null);
             }
             const swEl = $("ag-health-switches");
             const ag = h.antigravity;
@@ -915,6 +893,7 @@ export const WEB_CLIENT = `(function () {
             $("sys-version").textContent = d.version ? (d.commit ? d.version + " (" + d.commit + ")" : d.version) : "?";
             $("sys-lane").textContent = d.origin || t("common.none");
             $("sys-inflight").textContent = String(d.inFlight || 0);
+            ops.setLastInFlight(d.inFlight || 0);
             const rb = $("recent-body");
             rb.innerHTML = "";
             const recent = (o.recent || []).slice(0, 8);
@@ -940,20 +919,25 @@ export const WEB_CLIENT = `(function () {
         } else { lastRestartKeys = []; rb.hidden = true; rb.classList.remove("show"); rb.innerHTML = ""; }
     }
     function renderBanners(d) {
+        if (typeof d.inFlight === "number") ops.setLastInFlight(d.inFlight);
         if (typeof d.configRestartRequired === "boolean") renderRestartBanner(d.configRestartRequired);
         const sb = $("storage-degraded-banner");
         if (sb) {
             const sg = d.storage;
             if (sg && sg.degraded) {
-                sb.hidden = false;
-                sb.classList.add("show");
-                sb.innerHTML = "<strong>" + t("sys.storage_degraded_title") + "</strong> " + escapeHtml(t("sys.storage_degraded", { reason: sg.reason || "" }))
-                    + '<div style="margin-top:8px;display:flex;gap:8px">'
-                    + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
-                    + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
-                    + "</div>";
-                attachReportButtons("storage-legacy-only", sb);
+                const sig = String(sg.reason || "");
+                if (ops.shouldRenderBanner("storageDegraded", sig, sb)) {
+                    sb.hidden = false;
+                    sb.classList.add("show");
+                    sb.innerHTML = "<strong>" + t("sys.storage_degraded_title") + "</strong> " + escapeHtml(t("sys.storage_degraded", { reason: sg.reason || "" }))
+                        + '<div style="margin-top:8px;display:flex;gap:8px">'
+                        + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
+                        + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
+                        + "</div>";
+                    attachReportButtons("storage-legacy-only", sb);
+                }
             } else {
+                ops.clearBannerSig("storageDegraded");
                 sb.hidden = true;
                 sb.classList.remove("show");
                 sb.innerHTML = "";
@@ -986,35 +970,41 @@ export const WEB_CLIENT = `(function () {
             // pid/lane, with a dismiss action that clears the surfaced entry.
             const sb = d.storage && typeof d.storage === "object" ? d.storage.splitBrain : null;
             if (sb && typeof sb.sessionId === "string" && sb.self && typeof sb.self.pid === "number" && sb.peer && typeof sb.peer.pid === "number") {
-                sbb.hidden = false;
-                sbb.classList.add("show");
                 const laneOf = (x) => (x && typeof x.lane === "string" && x.lane ? x.lane : t("sys.split_brain_lane_undeclared"));
-                // #4626: .slice(0, 8) of "session-…" is literally "session-" — show enough to tell sessions apart
                 const shortSid = sb.sessionId.length > 24 ? sb.sessionId.slice(0, 24) + "…" : sb.sessionId;
-                sbb.innerHTML = "<strong>" + escapeHtml(t("sys.split_brain_title")) + "</strong> "
-                    + escapeHtml(t("sys.split_brain", {
-                        title: typeof sb.title === "string" && sb.title ? sb.title : shortSid,
-                        sid: shortSid,
-                        selfPid: String(sb.self.pid),
-                        selfLane: laneOf(sb.self),
-                        peerPid: String(sb.peer.pid),
-                        peerLane: laneOf(sb.peer),
-                    }))
-                    + '<div style="margin-top:8px"><button id="split-brain-ack-btn" class="btn sm">' + escapeHtml(t("sys.split_brain_ack_btn")) + "</button></div>";
-                const ackBtn = $("split-brain-ack-btn");
-                if (ackBtn) ackBtn.addEventListener("click", async () => {
-                    busy(ackBtn, true);
-                    try {
-                        await json(API_ROOT + "/storage/split-brain/ack", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: sb.sessionId }) });
-                        toast(t("sys.split_brain_acked"), "ok");
-                        await loadOverview(true);
-                    } catch (e) {
-                        toast(e instanceof Error ? e.message : String(e), "err");
-                    } finally {
-                        busy(ackBtn, false);
+                const sbSig = [sb.sessionId, sb.title || "", sb.self.pid, laneOf(sb.self), sb.peer.pid, laneOf(sb.peer)].join("|");
+                if (ops.shouldRenderBanner("splitBrain", sbSig, sbb, "splitBrainAck")) {
+                    sbb.hidden = false;
+                    sbb.classList.add("show");
+                    // #4626: .slice(0, 8) of "session-…" is literally "session-" — show enough to tell sessions apart
+                    sbb.innerHTML = "<strong>" + escapeHtml(t("sys.split_brain_title")) + "</strong> "
+                        + escapeHtml(t("sys.split_brain", {
+                            title: typeof sb.title === "string" && sb.title ? sb.title : shortSid,
+                            sid: shortSid,
+                            selfPid: String(sb.self.pid),
+                            selfLane: laneOf(sb.self),
+                            peerPid: String(sb.peer.pid),
+                            peerLane: laneOf(sb.peer),
+                        }))
+                        + '<div style="margin-top:8px"><button id="split-brain-ack-btn" class="btn sm">' + escapeHtml(t("sys.split_brain_ack_btn")) + "</button></div>";
+                    const ackBtn = $("split-brain-ack-btn");
+                    if (ackBtn) {
+                        if (ops.isBannerBusy("splitBrainAck")) busy(ackBtn, true);
+                        ackBtn.addEventListener("click", () => void ops.runBannerAction("splitBrainAck", "split-brain-ack-btn", ackBtn, async () => {
+                            try {
+                                await json(API_ROOT + "/storage/split-brain/ack", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: sb.sessionId }) });
+                                toast(t("sys.split_brain_acked"), "ok");
+                                ops.clearBannerSig("splitBrain");
+                                return true;
+                            } catch (e) {
+                                toast(e instanceof Error ? e.message : String(e), "err");
+                                return false;
+                            }
+                        }, () => loadOverview(true)));
                     }
-                });
-            } else {
+                }
+            } else if (!ops.isBannerBusy("splitBrainAck")) {
+                ops.clearBannerSig("splitBrain");
                 sbb.hidden = true;
                 sbb.classList.remove("show");
                 sbb.innerHTML = "";
@@ -1043,52 +1033,50 @@ export const WEB_CLIENT = `(function () {
             const sev0 = c && c.events > 0 ? bili_conflictSeverity(c) : null;
             const dismissed = c && c.events > 0 ? bili_conflictDismissed(c, loadConflictDismiss()) : false;
             if (c && c.events > 0 && sev0 && sev0.landed && !dismissed) {
-                cb.hidden = false;
-                cb.classList.add("show");
-                // #2102: attribute per kind family present; split active from historical
-                // stock; detail pointer must target a cross-session surface (acp_status
-                // renders conflicts for the CURRENT session only).
-                // #2261: bili's own siblings (billion-context-pi / opencode-acp) are NOT
-                // third-party plugins — the server counts them separately so the sentence
-                // never mislabels them or commands removal of something that stands down.
                 const sev = bili_conflictSeverity(c);
-                // #2219: per-client remediation block between the summary line and the
-                // details pointer — clients[] comes from summarizeConflicts (server-side
-                // resolution); payloads without it degrade to the generic hint only.
-                cb.innerHTML = '<strong>' + sev.onText + "</strong>" + t("conflict.found") + escapeHtml(sev.what) + sev.riskText + '<span class="mono">(' + bili_conflictLine(c) + ")</span>" + (sev.showHints ? conflictHintBlock(c.clients) : "") + t("conflict.where") + '<button id="conflicts-clear-btn" class="btn sm">' + t("conflict.clear_btn") + "</button>" + '<button id="conflicts-dismiss-btn" class="btn sm">' + t("conflict.dismiss") + "</button>" + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>" + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>";
-                // #2545: red styling follows CONFIRMED liveness — a fresh unconfirmed
-                // signal beside a stale confirmed ledger renders as info, not warn.
-                cb.classList.toggle("info", !(sev.hasConfirmed && sev.activeConfirmed > 0));
-                cb.classList.toggle("warn", sev.hasConfirmed && sev.activeConfirmed > 0);
-                const btn = $("conflicts-clear-btn");
-                if (btn) {
-                    btn.addEventListener("click", async () => {
-                        busy(btn, true);
-                        try {
-                            await json(API_ROOT + "/conflicts/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-                            toast(t("conflict.cleared"), "ok");
-                            await loadOverview(true);
-                        } catch (e) {
-                            toast(e.message, "err");
-                        } finally {
-                            busy(btn, false);
-                        }
-                    });
+                const cLine = bili_conflictLine(c);
+                const cSig = [sev.onText, sev.what, sev.riskText, cLine, sev.showHints ? (c.clients || []).join(",") : "", sev.hasConfirmed ? 1 : 0, sev.activeConfirmed > 0 ? 1 : 0].join("|");
+                if (ops.shouldRenderBanner("conflicts", cSig, cb, "conflictsClear")) {
+                    cb.hidden = false;
+                    cb.classList.add("show");
+                    // #2102/#2261/#2219: per-kind attribution + per-client remediation block
+                    cb.innerHTML = '<strong>' + sev.onText + "</strong>" + t("conflict.found") + escapeHtml(sev.what) + sev.riskText + '<span class="mono">(' + cLine + ")</span>" + (sev.showHints ? conflictHintBlock(c.clients) : "") + t("conflict.where") + '<button id="conflicts-clear-btn" class="btn sm">' + t("conflict.clear_btn") + "</button>" + '<button id="conflicts-dismiss-btn" class="btn sm">' + t("conflict.dismiss") + "</button>" + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>" + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>";
+                    // #2545: red styling follows CONFIRMED liveness — a fresh unconfirmed
+                    // signal beside a stale confirmed ledger renders as info, not warn.
+                    cb.classList.toggle("info", !(sev.hasConfirmed && sev.activeConfirmed > 0));
+                    cb.classList.toggle("warn", sev.hasConfirmed && sev.activeConfirmed > 0);
+                    const btn = $("conflicts-clear-btn");
+                    if (btn) {
+                        if (ops.isBannerBusy("conflictsClear")) busy(btn, true);
+                        btn.addEventListener("click", () => void ops.runBannerAction("conflictsClear", "conflicts-clear-btn", btn, async () => {
+                            try {
+                                await json(API_ROOT + "/conflicts/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+                                toast(t("conflict.cleared"), "ok");
+                                ops.clearBannerSig("conflicts");
+                                return true;
+                            } catch (e) {
+                                toast(e.message, "err");
+                                return false;
+                            }
+                        }, () => loadOverview(true)));
+                    }
+                    const dBtn = $("conflicts-dismiss-btn");
+                    if (dBtn) {
+                        dBtn.addEventListener("click", () => {
+                            saveConflictDismiss(c);
+                            toast(t("conflict.dismissed"), "ok");
+                            ops.clearBannerSig("conflicts");
+                            cb.hidden = true;
+                            cb.classList.remove("show");
+                            cb.innerHTML = "";
+                        });
+                    }
+                    // #3235: ride the shared #3040 report wiring — copy diagnostics + prefilled
+                    // GitHub issue link, cached per topic so the 5s overview poll stays cheap.
+                    attachReportButtons("conflict-banner", cb);
                 }
-                const dBtn = $("conflicts-dismiss-btn");
-                if (dBtn) {
-                    dBtn.addEventListener("click", () => {
-                        saveConflictDismiss(c);
-                        toast(t("conflict.dismissed"), "ok");
-                        cb.hidden = true;
-                        cb.classList.remove("show");
-                        cb.innerHTML = "";
-                    });
-                }
-                // #3235: ride the shared #3040 report wiring — copy diagnostics + prefilled
-                // GitHub issue link, cached per topic so the 5s overview poll stays cheap.
-                attachReportButtons("conflict-banner", cb);
-            } else {
+            } else if (!ops.isBannerBusy("conflictsClear")) {
+                ops.clearBannerSig("conflicts");
                 cb.hidden = true;
                 cb.classList.remove("show");
                 cb.innerHTML = "";
@@ -3775,7 +3763,10 @@ export const WEB_CLIENT = `(function () {
         });
     }
 
-    async function loadConfig() {
+    async function loadConfig(opts) {
+        const scope = (opts && opts.scope) || "all";
+        let preservedFileDraft = false;
+        let preservedPricingDraft = false;
         try {
             const cfg = await json(API_ROOT + "/config");
             const cfgPathEl = $("cfg-path");
@@ -3794,20 +3785,23 @@ export const WEB_CLIENT = `(function () {
             }
             // #1426: one raw config-file editor replaced the per-section JSON boxes
             const fe = $("cfg-file-edit");
-            if (fe) {
-                let val = typeof cfg.raw === "string" && cfg.raw.trim() ? cfg.raw : "";
-                if (!val) {
-                    const o = {};
-                    if (cfg.providers && typeof cfg.providers === "object" && Object.keys(cfg.providers).length) o.providers = cfg.providers;
-                    if (cfg.upstreamProxyMode || cfg.upstreamProxy) { o.upstreamProxyMode = cfg.upstreamProxyMode || "auto"; if (cfg.upstreamProxy) o.upstreamProxy = cfg.upstreamProxy; }
-                    if (cfg.compress && typeof cfg.compress === "object" && Object.keys(cfg.compress).length) o.compress = cfg.compress;
-                    val = JSON.stringify(o, null, 2);
-                }
-                fe.value = val;
+            let val = typeof cfg.raw === "string" && cfg.raw.trim() ? cfg.raw : "";
+            if (!val) {
+                const o = {};
+                if (cfg.providers && typeof cfg.providers === "object" && Object.keys(cfg.providers).length) o.providers = cfg.providers;
+                if (cfg.upstreamProxyMode || cfg.upstreamProxy) { o.upstreamProxyMode = cfg.upstreamProxyMode || "auto"; if (cfg.upstreamProxy) o.upstreamProxy = cfg.upstreamProxy; }
+                if (cfg.compress && typeof cfg.compress === "object" && Object.keys(cfg.compress).length) o.compress = cfg.compress;
+                val = JSON.stringify(o, null, 2);
             }
-            if (fe) cfgSavedSnap = fe.value;
-            hydrateQuickConfig(cfg);
-            refreshDirtyFlag();
+            const partialScope = scope === "pricing" || scope === "upstream" || scope === "passthrough";
+            if (partialScope && ops.isFileDraftDirty()) {
+                preservedFileDraft = true;
+                ops.setFileSavedSnap(val);
+            } else {
+                if (fe) fe.value = val;
+                ops.setFileSavedSnap(fe ? fe.value : val);
+                hydrateQuickConfig(cfg);
+            }
             const broken = Boolean(cfg.parseError);
             ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-pricing"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
             const ptState = $("pt-state");
@@ -3830,10 +3824,21 @@ export const WEB_CLIENT = `(function () {
                 if (ptSource) ptSource.textContent = pt && pt.source ? (pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file")) : "";
                 if (clearPt) clearPt.hidden = true;
             }
-            loadUpstream(cfg);
-            void loadPricing();
+            if (scope === "all" || scope === "file" || scope === "upstream") loadUpstream(cfg);
+            const pricingDirty = ops.isPricingDraftDirty(pricingModels, syncPricingDraftFromDom);
+            if (scope === "all" || scope === "pricing") {
+                await loadPricing();
+            } else if (scope === "file") {
+                if (pricingDirty) preservedPricingDraft = true;
+                else await loadPricing();
+            } else if (pricingDirty) {
+                preservedPricingDraft = true;
+            }
+            refreshDirtyFlag();
+            return { preservedFileDraft, preservedPricingDraft };
         } catch (e) {
             toast(t("toast.failed", { msg: e.message }), "err");
+            return { preservedFileDraft, preservedPricingDraft };
         }
     }
     // #4899: per-model billing price editor — GET /__bili/pricing renders one
@@ -3881,10 +3886,9 @@ export const WEB_CLIENT = `(function () {
     function renderPricing() {
         const host = $("pricing-fields");
         if (!host) return;
-        const note = host.parentElement ? host.parentElement.querySelector(".cfg-dirty-note") : null;
         if (!pricingModels.length) {
             host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>";
-            if (note) note.hidden = true;
+            ops.refreshPricingDirtyFlag(pricingModels);
             return;
         }
         host.innerHTML = pricingModels.map((m) =>
@@ -3897,7 +3901,7 @@ export const WEB_CLIENT = `(function () {
             + priceInput(m, "cacheRead", t("cfg.pricing_cacheread"))
             + priceInput(m, "cacheWrite", t("cfg.pricing_cachewrite"))
             + "</div></div>").join("");
-        if (note) note.hidden = true;
+        ops.refreshPricingDirtyFlag(pricingModels);
     }
     async function loadPricing() {
         const host = $("pricing-fields");
@@ -3905,11 +3909,14 @@ export const WEB_CLIENT = `(function () {
         try {
             const data = await json(API_ROOT + "/pricing");
             pricingModels = Array.isArray(data.models) ? data.models : [];
+            ops.setPricingSavedSnap(pricingModels);
             renderPricing();
         } catch (e) {
+            ops.resetPricingSnap();
             host.innerHTML = '<span class="dim small">' + escapeHtml(t("toast.failed", { msg: e.message })) + "</span>";
         }
     }
+    let onCfgFileDraftInput = null;
     function hydrateQuickConfig(cfg) {
         const box = $("quick-fields");
         if (!box) return;
@@ -4523,7 +4530,7 @@ export const WEB_CLIENT = `(function () {
         moreA.style.cssText = "font-size:12px;color:#0969da";
         moreA.textContent = t("cfg.q_more");
         box.appendChild(moreA);
-        if (fe) fe.addEventListener("input", () => { quickBroken(freshDraft() === null); refreshDirtyFlag(); });
+        onCfgFileDraftInput = () => quickBroken(freshDraft() === null);
         syncAll();
     }
     async function loadUpstream(cfg) {
@@ -4676,12 +4683,7 @@ export const WEB_CLIENT = `(function () {
             busy(agCompactBtn, true);
             try {
                 const r = await json(API_ROOT + '/storage/compact', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vacuum: 'incremental' }), timeoutMs: 180000 });
-                toast(t("ov.ag_compact_ok", {
-                    c: String((r && r.contentCompressed) || 0),
-                    b: String((r && r.blocksCompressed) || 0),
-                    before: fmtBytes(r && r.bytesBefore),
-                    after: fmtBytes(r && r.bytesAfter),
-                }), 'ok');
+                toast(ops.formatCompactToast(r), 'ok');
                 await Promise.all([loadOverview(true), loadDashboardHealth()]);
             } catch (e) {
                 toast(t("toast.failed", { msg: e.message }), 'err');
@@ -4790,6 +4792,8 @@ export const WEB_CLIENT = `(function () {
                 busy(testBtn, false);
             }
         });
+        const feInput = $("cfg-file-edit");
+        if (feInput) feInput.addEventListener("input", () => { if (onCfgFileDraftInput) onCfgFileDraftInput(); refreshDirtyFlag(); });
         // #1426: restore the config editors lost in the web UI rewrite (PUT endpoints were already in place)
         const su = $("save-upstream");
         if (su) su.addEventListener("click", async () => {
@@ -4797,7 +4801,7 @@ export const WEB_CLIENT = `(function () {
             const mode = modeEl ? modeEl.value : "auto";
             const pu = $("proxy-url");
             const val = pu ? pu.value.trim() : "";
-            await putCfg(su, { upstreamProxyMode: mode, upstreamProxy: val || null });
+            await putCfg(su, { upstreamProxyMode: mode, upstreamProxy: val || null }, { scope: "upstream" });
         });
         // #1748: quick-config controls edit the same in-memory draft as the raw JSON
         // editor; every change re-serializes into #cfg-file-edit, one Save writes once.
@@ -4808,7 +4812,7 @@ export const WEB_CLIENT = `(function () {
             let parsed;
             try { parsed = parseConfigDraft(raw || "{}"); } catch (e) { toast(t("cfg.invalid_json"), "err"); return; }
             if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) { toast(t("cfg.invalid_json"), "err"); return; }
-            await putCfg(sq, { file: raw });
+            await putCfg(sq, { file: raw }, { scope: "file" });
         });
         // #1426: single raw config-file editor — the server validates every known field
         const sf = $("save-file");
@@ -4824,8 +4828,6 @@ export const WEB_CLIENT = `(function () {
             pricingModels.push({ model, price: null, override: null });
             inp.value = "";
             renderPricing();
-            const note = $("pricing-fields").parentElement && $("pricing-fields").parentElement.querySelector(".cfg-dirty-note");
-            if (note) note.hidden = false;
         });
         const pf = $("pricing-fields");
         if (pf) pf.addEventListener("click", (ev) => {
@@ -4837,13 +4839,8 @@ export const WEB_CLIENT = `(function () {
             syncPricingDraftFromDom();
             pricingModels = pricingModels.filter((m) => m.model !== model);
             renderPricing();
-            const note = pf.parentElement && pf.parentElement.querySelector(".cfg-dirty-note");
-            if (note) note.hidden = false;
         });
-        if (pf) pf.addEventListener("input", () => {
-            const note = pf.parentElement && pf.parentElement.querySelector(".cfg-dirty-note");
-            if (note) note.hidden = false;
-        });
+        if (pf) pf.addEventListener("input", () => { ops.refreshPricingDirtyFlag(pricingModels, syncPricingDraftFromDom); });
         const spr = $("save-pricing");
         if (spr) spr.addEventListener("click", async () => {
             const prices = {};
@@ -4875,7 +4872,7 @@ export const WEB_CLIENT = `(function () {
                 toast(t("cfg.pricing_invalid", { msg: e.message }), "err");
                 return;
             }
-            await putCfg(spr, { billing: { prices } });
+            await putCfg(spr, { billing: { prices } }, { scope: "pricing" });
         });
         if (sf) sf.addEventListener("click", async () => {
             const el = $("cfg-file-edit");
@@ -4883,15 +4880,15 @@ export const WEB_CLIENT = `(function () {
             let parsed;
             try { parsed = parseConfigDraft(raw || "{}"); } catch (e) { toast(t("cfg.invalid_json"), "err"); return; }
             if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) { toast(t("cfg.invalid_json"), "err"); return; }
-            await putCfg(sf, { file: raw });
+            await putCfg(sf, { file: raw }, { scope: "file" });
         });
         const cp = $("clear-passthrough");
         if (cp) cp.addEventListener("click", async () => {
             busy(cp, true);
             try {
                 await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ passthrough: null }) });
-                toast(t("toast.passthrough_cleared"), "ok");
-                loadConfig();
+                const loadRes = await loadConfig({ scope: "passthrough" });
+                toast(t("toast.passthrough_cleared") + ops.preservedDraftSuffix(loadRes), "ok");
             } catch (e) {
                 toast(e.message, "err");
             } finally {
@@ -5039,13 +5036,14 @@ export const WEB_CLIENT = `(function () {
         if (pollFailures > 0 && Date.now() < nextPollAt) return;
         pollBusy = true;
         try {
-            let ok = current === "overview" ? await loadOverview() : await loadStatusBanners();
+            const wasFailing = pollFailures > 0;
+            let ok = current === "overview" ? await loadOverview(true) : await loadStatusBanners();
             // A paged-down or searched list must not be clobbered by the background refresh.
             if (current === "sessions" && $("session-detail-view").hidden && sesPage === 1 && !hasActiveFilters()) ok = (await refreshSessions(false, 1)) && ok;
             else if (current === "logs") { if (!($("log-pause") && $("log-pause").checked)) ok = (await loadLogs()) && ok; }
             // #4173: session DETAIL view → keep the in-pane tree panorama live.
             else if (current === "sessions") ok = (await refreshTreeMap()) && ok;
-            if (ok) { pollFailures = 0; nextPollAt = 0; hideDataError(); }
+            if (ok) { pollFailures = 0; nextPollAt = 0; hideDataError(); if (wasFailing && current === "overview") void loadDashboardHealth(); }
             else {
                 pollFailures += 1;
                 nextPollAt = Date.now() + Math.min(5000 * Math.pow(2, pollFailures), 60000);

@@ -43,7 +43,9 @@ import type {
     SessionStorageStats,
     SessionSummaryRow,
     StorageCompactResult,
+    StorageContentStats,
     StorageDiskSummary,
+    StorageFastDiskSummary,
     UnifiedGcCandidate,
     WebSummaryRow,
 } from "./store-types.js";
@@ -349,6 +351,16 @@ export class UnifiedShadow {
     getGcCandidateById(sessionId: string): UnifiedGcCandidate | null {
         if (this.sync === null) return null;
         return this.sync.getGcCandidateById(sessionId);
+    }
+
+    storageFastDiskSummary(): StorageFastDiskSummary | null {
+        if (this.sync === null) return null;
+        return this.sync.storageFastDiskSummary();
+    }
+
+    storageContentStats(): StorageContentStats | null {
+        if (this.sync === null) return null;
+        return this.sync.storageContentStats();
     }
 
     storageDiskSummary(): StorageDiskSummary | null {

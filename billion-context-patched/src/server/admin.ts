@@ -35,6 +35,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 import { getSafetyMonitorSummary } from "../safety-monitor.js";
+import { cachedStorageDiskSummaryAsync, invalidateStorageDiskSummaryCache } from "./storage-health-cache.js";
 
 let storageMaintInProgress = false;
 const FULL_VACUUM_IN_FLIGHT_ERROR = "full VACUUM holds an exclusive SQLite write lock and cannot run while requests are in flight — wait for active requests to finish or run stop-bili-proxy.ps1 -CompactDb offline";
@@ -230,23 +231,6 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
     } catch {
         return { proxy: null, source: null };
     }
-}
-
-let diskSummaryCache: { store: unknown; at: number; value: ReturnType<ReturnType<typeof getStore>["unifiedStorageDiskSummary"]> } | null = null;
-const DISK_SUMMARY_CACHE_MS = 15_000;
-
-function invalidateStorageDiskSummaryCache(): void {
-    diskSummaryCache = null;
-}
-
-function cachedStorageDiskSummary(store: ReturnType<typeof getStore>, forceRefresh = false) {
-    const now = Date.now();
-    if (!forceRefresh && diskSummaryCache && diskSummaryCache.store === store && now - diskSummaryCache.at < DISK_SUMMARY_CACHE_MS) {
-        return diskSummaryCache.value;
-    }
-    const value = store.unifiedStorageDiskSummary();
-    diskSummaryCache = { store, at: now, value };
-    return value;
 }
 
 interface ConfigReloadState {
@@ -494,7 +478,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
     if (req.method === "GET" && req.url === "/__bili/dashboard-health") {
         const store = getStore();
-        const storageDisk = cachedStorageDiskSummary(store);
+        const storageDisk = await cachedStorageDiskSummaryAsync(store);
         const storageWire = storageStatusWire();
         const reloadState = getConfigReloadState(opts, ctx.bootConfigSnapshot);
         const fileCfg = loadConfigFile();
@@ -738,7 +722,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             if (parsed.mode === "safe") {
                 await runWithStorageMaintLock(res, async () => {
-                    const before = cachedStorageDiskSummary(store, true);
+                    const before = store.unifiedStorageFastDiskSummary();
                     const maxAgeDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays > 0 ? parsed.archiveAfterDays : undefined;
                     const maxAgeDaysWithBlocks = parsed.maxAgeDaysWithBlocks === null || parsed.maxAgeDaysWithBlocks === 0
                         ? null
@@ -747,7 +731,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                             : null;
                     const gcRes = await gcSessionFiles({ forceEnabled: true, allowDuringStorageMaint: true, maxAgeDays, maxAgeDaysWithBlocks });
                     invalidateSessionWebCache();
-                    const after = cachedStorageDiskSummary(store, true);
+                    const after = store.unifiedStorageFastDiskSummary();
                     invalidateStorageDiskSummaryCache();
                     log("info", `[admin] POST /__bili/storage/gc (mode=safe) — removed=${gcRes.removed} unified=${gcRes.unifiedRemoved} zeroRef=${gcRes.zeroRefDeleted}`);
                     writeAdminJson(res, 200, { ok: true, mode: "safe", removedSessions: gcRes.removed, unifiedRemoved: gcRes.unifiedRemoved, zeroRefDeleted: gcRes.zeroRefDeleted, bytesBefore: before?.totalBytes ?? null, bytesAfter: after?.totalBytes ?? null });

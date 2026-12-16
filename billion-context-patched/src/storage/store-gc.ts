@@ -10,7 +10,9 @@ import {
     type GcPlan,
     type GcPlanCandidate,
     type SessionStorageStats,
+    type StorageContentStats,
     type StorageDiskSummary,
+    type StorageFastDiskSummary,
     type StoreHost,
     type UnifiedGcCandidate,
 } from "./store-types.js";
@@ -562,13 +564,52 @@ export function getGcCandidateById(host: StoreHost, sessionId: string): UnifiedG
     return row ? mapExtendedGcCandidateRow(row) : null;
 }
 
-/** Disk footprint + CAS compression statistics for the dashboard health card. */
-export function storageDiskSummary(host: StoreHost): StorageDiskSummary {
+function readPragmaInt(host: StoreHost, sql: string, fallback = 0): number {
+    try {
+        const row = host.db.prepare(sql).get() as Record<string, unknown> | undefined;
+        const val = row ? Number(Object.values(row)[0]) : NaN;
+        return Number.isFinite(val) ? val : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+/** O(1) disk footprint + SQLite header/freelist + indexed session counts (no content table scan). */
+export function storageFastDiskSummary(host: StoreHost): StorageFastDiskSummary {
     const dbBytes = Math.max(0, dbFileSize(host.state.dbPath));
     let walBytes = 0;
     try {
         walBytes = statSync(`${host.state.dbPath}-wal`).size;
     } catch { /* no WAL */ }
+    const autoVacuum = readPragmaInt(host, "PRAGMA auto_vacuum", 0);
+    const pageSize = Math.max(0, readPragmaInt(host, "PRAGMA page_size", 4096));
+    const pageCount = Math.max(0, readPragmaInt(host, "PRAGMA page_count", 0));
+    const freelistPages = Math.max(0, readPragmaInt(host, "PRAGMA freelist_count", 0));
+    const freelistBytes = freelistPages * pageSize;
+    // Uses covering index idx_sessions_status_updated(status, updated_at) instead of full-table scan.
+    const activeRow = host.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE status = 'active'").get() as { n?: number } | undefined;
+    const archivedRow = host.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE status = 'archived'").get() as { n?: number } | undefined;
+    return {
+        dbPath: host.state.dbPath,
+        dbBytes,
+        walBytes,
+        totalBytes: dbBytes + walBytes,
+        autoVacuum,
+        pageSize,
+        pageCount,
+        freelistPages,
+        freelistBytes,
+        activeSessions: Number(activeRow?.n ?? 0),
+        archivedSessions: Number(archivedRow?.n ?? 0),
+    };
+}
+
+/** CAS compression statistics scanned from the content table. */
+export function storageContentStats(host: StoreHost): StorageContentStats {
+    const hasContent = host.db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'content'").get();
+    if (!hasContent) {
+        return { contentRows: 0, compressedRows: 0, uncompressedBytes: 0, storedBlobBytes: 0 };
+    }
     const cas = host.db.prepare(
         `SELECT COUNT(*) AS n,
                 COALESCE(SUM(CASE WHEN algo = '${CONTENT_ALGO_DEFLATE}' THEN 1 ELSE 0 END), 0) AS comp,
@@ -576,21 +617,18 @@ export function storageDiskSummary(host: StoreHost): StorageDiskSummary {
                 COALESCE(SUM(LENGTH(bytes)), 0) AS stored
          FROM content`,
     ).get() as { n: number; comp: number; uncomp: number; stored: number };
-    const sess = host.db.prepare(
-        `SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_n,
-                COALESCE(SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END), 0) AS archived_n
-         FROM sessions`,
-    ).get() as { active_n: number; archived_n: number };
     return {
-        dbPath: host.state.dbPath,
-        dbBytes,
-        walBytes,
-        totalBytes: dbBytes + walBytes,
-        contentRows: cas.n,
-        compressedRows: cas.comp,
-        uncompressedBytes: cas.uncomp,
-        storedBlobBytes: cas.stored,
-        activeSessions: sess.active_n,
-        archivedSessions: sess.archived_n,
+        contentRows: Number(cas.n ?? 0),
+        compressedRows: Number(cas.comp ?? 0),
+        uncompressedBytes: Number(cas.uncomp ?? 0),
+        storedBlobBytes: Number(cas.stored ?? 0),
+    };
+}
+
+/** Disk footprint + CAS compression statistics for the dashboard health card. */
+export function storageDiskSummary(host: StoreHost): StorageDiskSummary {
+    return {
+        ...storageFastDiskSummary(host),
+        ...storageContentStats(host),
     };
 }

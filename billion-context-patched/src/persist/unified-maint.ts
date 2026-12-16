@@ -21,7 +21,9 @@ import {
     type SqliteMaintenanceResult,
     type SqliteMaintenanceTask,
     type StorageCompactResult,
+    type StorageContentStats,
     type StorageDiskSummary,
+    type StorageFastDiskSummary,
     type UnifiedGcCandidate,
 } from "../storage/store.js";
 import {
@@ -247,6 +249,24 @@ export function unifiedIsArchived(host: PersistHost, sessionId: string): boolean
 
 export function isWriterOff(host: PersistHost): boolean {
     return host.writerOffActive();
+}
+
+export function unifiedStorageFastDiskSummary(host: PersistHost): StorageFastDiskSummary | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.storageFastDiskSummary();
+    } catch {
+        return null;
+    }
+}
+
+export function unifiedStorageContentStats(host: PersistHost): StorageContentStats | null {
+    if (!host.shadow || host.shadow.stats.disabled) return null;
+    try {
+        return host.shadow.storageContentStats();
+    } catch {
+        return null;
+    }
 }
 
 export function unifiedStorageDiskSummary(host: PersistHost): StorageDiskSummary | null {

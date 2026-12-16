@@ -368,19 +368,31 @@ export interface GcCandidateRow {
     ccr_bytes: number;
 }
 
-/** Disk footprint and CAS compression summary for the dashboard health card. */
-export interface StorageDiskSummary {
+/** Fast O(1) disk footprint + SQLite header/freelist + indexed session counts. */
+export interface StorageFastDiskSummary {
     dbPath: string;
     dbBytes: number;
     walBytes: number;
     totalBytes: number;
+    autoVacuum: number;
+    pageSize: number;
+    pageCount: number;
+    freelistPages: number;
+    freelistBytes: number;
+    activeSessions: number;
+    archivedSessions: number;
+}
+
+/** CAS compression statistics scanned from the content table (expensive on large DBs). */
+export interface StorageContentStats {
     contentRows: number;
     compressedRows: number;
     uncompressedBytes: number;
     storedBlobBytes: number;
-    activeSessions: number;
-    archivedSessions: number;
 }
+
+/** Disk footprint and CAS compression summary for the dashboard health card. */
+export interface StorageDiskSummary extends StorageFastDiskSummary, StorageContentStats {}
 
 /** Summary returned by lossless in-place storage compaction. */
 export interface StorageCompactResult {
@@ -398,6 +410,14 @@ export interface StorageCompactResult {
     /** Wave 4.3: orphan/archived `session_cold_blobs` rows reclaimed during compact. */
     coldBlobsOrphansDeleted?: number;
     vacuumed: "full" | "incremental" | "none";
+    /** Active SQLite `PRAGMA auto_vacuum` mode (0=NONE, 1=FULL, 2=INCREMENTAL). */
+    autoVacuumMode?: number;
+    /** Whether the vacuum step actually reclaimed physical file pages. */
+    vacuumEffective?: boolean;
+    /** Explains why physical file shrinkage did not occur during compact. */
+    vacuumSkippedReason?: "auto_vacuum_disabled" | "in_flight" | "no_reclaimable_pages";
+    /** Remaining freelist bytes inside index.db after compact completes. */
+    freelistBytesAfter?: number;
     aborted?: boolean;
     bytesBefore: number;
     bytesAfter: number;

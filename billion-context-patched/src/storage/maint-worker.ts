@@ -32,7 +32,8 @@ export type SqliteMaintenanceTask =
     | "wal_checkpoint"
     | "quick_check"
     | "integrity_check"
-    | "cold_blob_split";
+    | "cold_blob_split"
+    | "content_stats";
 
 export interface SqliteMaintenanceStepResult {
     task: SqliteMaintenanceTask;
@@ -91,6 +92,7 @@ interface ActiveMaintRun {
 const READ_ONLY_TASKS: ReadonlySet<SqliteMaintenanceTask> = new Set([
     "quick_check",
     "integrity_check",
+    "content_stats",
 ]);
 
 /** Whether every requested maintenance task is strictly read-only. */

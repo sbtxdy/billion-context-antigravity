@@ -279,6 +279,16 @@ function shouldRunVacuum(
     );
 }
 
+function readCompactPragmaInt(host: StoreHost, sql: string, fallback = 0): number {
+    try {
+        const row = host.db.prepare(sql).get() as Record<string, unknown> | undefined;
+        const val = row ? Number(Object.values(row)[0]) : NaN;
+        return Number.isFinite(val) ? val : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
 function finalizeCompactStorage(
     host: StoreHost,
     requestedVacuum: "full" | "incremental" | "none",
@@ -295,6 +305,7 @@ function finalizeCompactStorage(
     startedAt: number,
     aborted = false,
     preVacuumed?: "full" | "incremental" | "none",
+    originalRequestedVacuum?: "full" | "incremental" | "none",
 ): StorageCompactResult {
     host.state.webSummaryCache.clear();
     host.state.coldBlobCache.clear();
@@ -315,6 +326,28 @@ function finalizeCompactStorage(
         }
     }
 
+    const autoVacuumMode = readCompactPragmaInt(host, "PRAGMA auto_vacuum", 0);
+    const pageSize = Math.max(0, readCompactPragmaInt(host, "PRAGMA page_size", 4096));
+    const freelistPages = Math.max(0, readCompactPragmaInt(host, "PRAGMA freelist_count", 0));
+    const freelistBytesAfter = freelistPages * pageSize;
+    const origReq = originalRequestedVacuum ?? requestedVacuum;
+    const vacuumEffective =
+        vacuumed === "full"
+            ? true
+            : vacuumed === "incremental"
+                ? autoVacuumMode !== 0
+                : false;
+    let vacuumSkippedReason: StorageCompactResult["vacuumSkippedReason"];
+    if (!aborted) {
+        if (origReq === "full" && requestedVacuum === "none") {
+            vacuumSkippedReason = "in_flight";
+        } else if (origReq === "incremental" && autoVacuumMode === 0) {
+            vacuumSkippedReason = "auto_vacuum_disabled";
+        } else if (origReq !== "none" && vacuumed === "none") {
+            vacuumSkippedReason = "no_reclaimable_pages";
+        }
+    }
+
     const bytesAfter = measureCompactTotalBytes(host);
     return {
         contentCompressed,
@@ -327,6 +360,10 @@ function finalizeCompactStorage(
         ...(coldBlobsMigrated > 0 ? { coldBlobsMigrated } : {}),
         ...(coldBlobsOrphansDeleted > 0 ? { coldBlobsOrphansDeleted } : {}),
         vacuumed,
+        autoVacuumMode,
+        vacuumEffective,
+        ...(vacuumSkippedReason ? { vacuumSkippedReason } : {}),
+        freelistBytesAfter,
         ...(aborted ? { aborted: true } : {}),
         bytesBefore,
         bytesAfter,
@@ -610,5 +647,6 @@ export async function compactStorageAsync(
         startedAt,
         false,
         preVacuumed,
+        requestedVacuum,
     );
 }

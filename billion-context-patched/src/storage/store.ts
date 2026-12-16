@@ -25,7 +25,9 @@ import {
     type SessionStorageStats,
     type SessionSummaryRow,
     type StorageCompactResult,
+    type StorageContentStats,
     type StorageDiskSummary,
+    type StorageFastDiskSummary,
     type StoreHost,
     type StoreState,
     type UnifiedGcCandidate,
@@ -125,7 +127,9 @@ import {
     getGcCandidateById,
     listGcCandidates,
     sessionStorageStats,
+    storageContentStats,
     storageDiskSummary,
+    storageFastDiskSummary,
     vacuum,
 } from "./store-gc.js";
 import { compactStorage, compactStorageAsync } from "./store-compact.js";
@@ -155,7 +159,9 @@ export {
     type SessionStorageStats,
     type SessionSummaryRow,
     type StorageCompactResult,
+    type StorageContentStats,
     type StorageDiskSummary,
+    type StorageFastDiskSummary,
     type UnifiedGcCandidate,
     type WebSummaryRow,
 } from "./store-types.js";
@@ -406,6 +412,14 @@ export class UnifiedStore {
 
     getGcCandidateById(sessionId: string): UnifiedGcCandidate | null {
         return getGcCandidateById(this.host, sessionId);
+    }
+
+    storageFastDiskSummary(): StorageFastDiskSummary {
+        return storageFastDiskSummary(this.host);
+    }
+
+    storageContentStats(): StorageContentStats {
+        return storageContentStats(this.host);
     }
 
     storageDiskSummary(): StorageDiskSummary {
