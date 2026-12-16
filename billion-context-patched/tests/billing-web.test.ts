@@ -828,14 +828,19 @@ test("AC-R3-S3: pricing row delete and add preserve unsaved DOM drafts on siblin
     const scriptCode = scriptMatch[1];
 
     class DraftInputEl {
+        readonly field: string;
         value: string;
-        constructor(readonly field: string, initial: string) {
+        constructor(field: string, initial: string) {
+            this.field = field;
             this.value = initial;
         }
     }
     class DraftRowEl {
+        readonly model: string;
         readonly inputs = new Map<string, DraftInputEl>();
-        constructor(readonly model: string) {}
+        constructor(model: string) {
+            this.model = model;
+        }
         getAttribute(name: string): string | null {
             return name === "data-model" ? this.model : null;
         }
@@ -881,7 +886,10 @@ test("AC-R3-S3: pricing row delete and add preserve unsaved DOM drafts on siblin
             },
             contains: (c: string) => this.className.split(/\s+/).includes(c),
         };
-        constructor(public tagName = "div") {}
+        tagName: string;
+        constructor(tagName = "div") {
+            this.tagName = tagName;
+        }
         get innerHTML(): string {
             return this._innerHTML;
         }

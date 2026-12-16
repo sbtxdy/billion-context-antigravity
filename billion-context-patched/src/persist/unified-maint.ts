@@ -169,6 +169,9 @@ async function runUnifiedBackupAsyncUnlocked(
         return { ok: true, path: target, bytes, pruned };
     } catch (err) {
         if (!existedBefore && existsSync(target)) cleanupBackupArtifacts(target);
+        if (host.compactAbortRequested) {
+            return { ok: false, error: "storage backup aborted: shutdown in progress" };
+        }
         const error = String(err);
         host.log("warn", `[persist] unified backup failed: ${error}`);
         return { ok: false, error };
@@ -466,6 +469,9 @@ export async function unifiedCompactAsync(
             backup = await runUnifiedBackupAsyncUnlocked(host, undefined, { keep: opts.keepBackups });
         } finally {
             host.backupInProgress = false;
+        }
+        if (host.compactAbortRequested) {
+            return { ok: false, error: "storage compact aborted: shutdown in progress" };
         }
         if (!backup.ok) {
             return { ok: false, error: `pre-compact backup failed (aborted safely): ${backup.error ?? "unknown error"}` };

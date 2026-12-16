@@ -60,7 +60,6 @@ export async function flushAll(host: PersistHost, sessions: Iterable<Session> = 
         await host.store.flushAll();
     } finally {
         if (opts?.closeStorage !== false) {
-            host.compactAbortRequested = true;
             const dbPath = path.join(host.sessionsDir, "index.db");
             await Promise.allSettled([
                 drainSqliteMaintenanceWorkers({ dbPath, abort: true, timeoutMs: 3_000 }),

@@ -965,6 +965,7 @@ test("WIN-3 & WIN-4 (supervised): existing supervisor blocks -ProxyOnly -Supervi
             });
 
             let holderProc: ReturnType<typeof spawn> | null = null;
+            const holdStop = path.join(sandbox, "mutex-stop.flag");
             try {
                 const launchPath = copySandboxLauncher(sandbox);
                 const distFile = path.join(sandbox, "billion-context-patched", "dist", "index.js");
@@ -978,7 +979,6 @@ test("WIN-3 & WIN-4 (supervised): existing supervisor blocks -ProxyOnly -Supervi
 
                 // Hold Local\BiliAntigravitySupervisor_<port> in a separate child process
                 const holdReady = path.join(sandbox, "mutex-held.flag");
-                const holdStop = path.join(sandbox, "mutex-stop.flag");
                 const holderScript = path.join(sandbox, "hold-mutex.ps1");
                 writeFileSync(
                     holderScript,
