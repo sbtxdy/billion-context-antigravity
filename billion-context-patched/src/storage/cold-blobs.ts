@@ -311,6 +311,7 @@ export function sweepOrphanColdBlobs(host: StoreHost): number {
  *  (zero write transactions opened in the already-migrated steady state). */
 export function migrateLegacyColdBlobs(
     db: MinimalSqlite,
+    coldBlobCache?: Map<string, Record<string, string>>,
 ): { migratedSessions: number; migratedBlobs: number } {
     try {
         const q = db.prepare("PRAGMA query_only").get() as Record<string, unknown> | undefined;
@@ -349,7 +350,8 @@ export function migrateLegacyColdBlobs(
     );
     const insertCold = db.prepare(
         "INSERT INTO session_cold_blobs (session_id, blob_key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
-            "ON CONFLICT(session_id, blob_key) DO NOTHING",
+            "ON CONFLICT(session_id, blob_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at " +
+            "WHERE excluded.updated_at >= session_cold_blobs.updated_at",
     );
     const updateSession = db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?");
 
@@ -394,6 +396,9 @@ export function migrateLegacyColdBlobs(
         });
         migratedSessions += batchCounts.batchSessions;
         migratedBlobs += batchCounts.batchBlobs;
+        if (batchCounts.batchSessions > 0) {
+            coldBlobCache?.clear();
+        }
 
         if (candidates.length < LEGACY_MIGRATION_BATCH) break;
     }

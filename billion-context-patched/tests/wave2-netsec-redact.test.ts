@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 import { syncBuiltinESMExports } from "node:module";
 import { _directDispatcherForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 import {
@@ -473,4 +476,51 @@ test("log-mask: redactSecretsInText avoids xai-grok, Basic English prose, and pl
     assert.ok(!masked.includes(realToken), `real token value leaked: ${masked}`);
     assert.ok(!masked.includes("RealOdbcSecret99"), `real ODBC password leaked: ${masked}`);
     assert.equal(redactLogSecrets(masked), masked, "redactSecretsInText in log-mask must remain strictly idempotent");
+});
+
+test("SW-3 secret-redact: gates odbc_password on connection-string context and npmrc_auth_token on realistic tokens", () => {
+    // Positive cases: genuine ODBC connection strings & real .npmrc tokens MUST be redacted
+    const realOdbc1 = ["Super", "Odbc", "Secret!42"].join("");
+    const realOdbc2 = ["Another", "Sql", "Pass#9876"].join("");
+    const realNpmrc1 = ["Npmrc", "Opaque", "Token987654"].join("");
+    const realNpmrc2 = ["Quoted", "Registry", "Secret4321"].join("");
+    const positives = [
+        `Data Source=sql.internal;Initial Catalog=prod;User ID=app;Password=${realOdbc1}`,
+        `Provider=SQLOLEDB;Server=db01;Trusted_Connection=no;Pwd=${realOdbc2};Encrypt=yes`,
+        `//registry.npmjs.org/:_authToken=${realNpmrc1}`,
+        `//npm.pkg.github.com/:_authToken="${realNpmrc2}"`,
+    ].join("\n");
+    const posRes = redactSecretsInText(positives);
+    assert.equal(posRes.changed, true);
+    for (const secret of [realOdbc1, realOdbc2, realNpmrc1, realNpmrc2]) {
+        assert.ok(!posRes.text.includes(secret), `real secret leaked: ${secret}\n${posRes.text}`);
+    }
+    assert.equal(redactSecretsInText(posRes.text).changed, false, "redaction output must remain strictly idempotent");
+
+    // Negative cases: JS/TS/Python/PowerShell code, docs, regexes, and short placeholders MUST stay untouched
+    const safeCode = [
+        "const password = userInput;",
+        "let pwd = process.cwd();",
+        "var password = rawSecretInput;",
+        "const server = 'db'; const password = myVar;",
+        "this.server = cfg.host; this.password = cfg.pass;",
+        "password = get_user_password",
+        "pwd = os.getcwd()",
+        "$pwd = Get-Location; Write-Host $pwd",
+        "// ODBC connection string passwords (Password=... / Pwd=...)",
+        "// .npmrc authToken entries (//registry/:_authToken=...)",
+        "const npmrcRe = /(:_authToken=)([\"']?)([^\\s\"']+)\\2/g;",
+        "//registry.npmjs.org/:_authToken=short",
+        "//registry.npmjs.org/:_authToken=........",
+        "//registry.npmjs.org/:_authToken=${NPM_TOKEN}",
+    ].join("\n");
+    const safeRes = redactSecretsInText(safeCode);
+    assert.equal(safeRes.changed, false, `false positive redaction in code/docs:\n${safeRes.text}`);
+    assert.equal(safeRes.text, safeCode);
+
+    // Self-check: secret-redact.ts source code itself must NEVER trigger false-positive redactions
+    const selfPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/secret-redact.ts");
+    const selfSrc = readFileSync(selfPath, "utf8");
+    const selfRes = redactSecretsInText(selfSrc);
+    assert.equal(selfRes.changed, false, "secret-redact.ts must never redact its own source code");
 });

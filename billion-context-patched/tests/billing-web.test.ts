@@ -31,7 +31,7 @@ import { buildOverview, buildSessionList, _resetDiskCacheForTest, _diskScanStats
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession } from "../src/session.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { loadOptions } from "../src/config.ts";
+import { loadOptions, parseBiliConfig } from "../src/config.ts";
 import { startServer } from "../src/server.ts";
 import { resolveBillingPrice, setBillingOverrides } from "../src/billing.ts";
 import { setLogCapture } from "../src/logger.ts";
@@ -233,7 +233,7 @@ test("#4899 pricing PUT: writes billing.prices, hot-applies overrides, empty map
 
     const put = await putConfig({ billing: { prices: { "anthropic/claude-bill": { input: 6, output: 30, cacheRead: 0.6 } } } });
     assert.equal(put.status, 200, `save accepted (${JSON.stringify(put.payload)})`);
-    const saved = JSON.parse(readFileSync(process.env.BILI_CONFIG_FILE!, "utf8")) as Record<string, unknown>;
+    const saved = parseBiliConfig(readFileSync(process.env.BILI_CONFIG_FILE!, "utf8")) as Record<string, unknown>;
     assert.deepEqual(
         saved.billing,
         { prices: { "anthropic/claude-bill": { input: 6, output: 30, cacheRead: 0.6 } } },
@@ -249,7 +249,7 @@ test("#4899 pricing PUT: writes billing.prices, hot-applies overrides, empty map
     // Saving an empty prices map deletes the block (registry defaults take over).
     const put2 = await putConfig({ billing: { prices: {} } });
     assert.equal(put2.status, 200);
-    const saved2 = JSON.parse(readFileSync(process.env.BILI_CONFIG_FILE!, "utf8")) as Record<string, unknown>;
+    const saved2 = parseBiliConfig(readFileSync(process.env.BILI_CONFIG_FILE!, "utf8")) as Record<string, unknown>;
     assert.equal(saved2.billing, undefined, "empty prices map removes the block");
     assert.equal(resolveBillingPrice("claude-bill")?.source, "registry", "registry row back in charge");
 });

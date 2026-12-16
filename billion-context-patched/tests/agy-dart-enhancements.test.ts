@@ -551,6 +551,7 @@ test("AC-5: empirical TTL calibration, Google thoughtsTokenCount plumbing, sessi
                 className = "";
                 style: Record<string, string> = {};
                 dataset: Record<string, string> = {};
+                attrs = new Map<string, string>();
                 children: MockEl[] = [];
                 listeners = new Map<string, Array<(ev: unknown) => void>>();
                 classList = {
@@ -561,6 +562,8 @@ test("AC-5: empirical TTL calibration, Google thoughtsTokenCount plumbing, sessi
                 };
                 constructor(tag = "div") { this.tagName = tag.toUpperCase(); }
                 appendChild(n: MockEl) { this.children.push(n); return n; }
+                setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+                getAttribute(k: string) { return this.attrs.get(k) ?? null; }
                 addEventListener(type: string, fn: (ev: unknown) => void) {
                     const list = this.listeners.get(type) ?? [];
                     list.push(fn);

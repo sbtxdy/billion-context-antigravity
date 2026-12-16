@@ -1,8 +1,9 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { applyEdits as applyJsoncEdits, modify as modifyJsonc } from "jsonc-parser";
+import { renameWithRetrySync, unlinkWithRetrySync } from "../fs-retry.js";
 import { configFile } from "../paths.js";
 import {
     diffRestartRequiredKeys,
@@ -91,10 +92,10 @@ function atomicWriteRawConfig(rawText: string): void {
         fsyncSync(descriptor);
         closeSync(descriptor);
         descriptor = undefined;
-        renameSync(tempPath, filePath);
+        renameWithRetrySync(tempPath, filePath);
     } catch (error) {
         if (descriptor !== undefined) closeSync(descriptor);
-        try { unlinkSync(tempPath); } catch { }
+        try { unlinkWithRetrySync(tempPath); } catch { }
         throw error;
     }
 }
@@ -173,7 +174,7 @@ export async function handleConfigPut(
         } catch (error) {
             try {
                 if (hadConfigFile && prevRaw !== undefined) atomicWriteRawConfig(prevRaw);
-                else unlinkSync(configFile());
+                else unlinkWithRetrySync(configFile());
             } catch { /* best-effort rollback */ }
             const msg = error instanceof Error ? error.message : String(error);
             sendError(res, 400, `invalid config: ${msg}`);

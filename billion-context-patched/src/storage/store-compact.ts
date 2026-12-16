@@ -402,7 +402,8 @@ export function compactStorage(
     const zeroRefDeleted = sweepZeroRefBatchedSync(host, batchSize);
     const egDebugDeleted = sweepLegacyTableBatchedSync(host, "eg_debug", batchSize);
     const egressUsageDeleted = sweepLegacyTableBatchedSync(host, "egress_usage", batchSize);
-    const coldMigrated = migrateLegacyColdBlobs(host.db).migratedSessions;
+    const coldMigrated = migrateLegacyColdBlobs(host.db, host.state.coldBlobCache).migratedSessions;
+    if (coldMigrated > 0) host.state.coldBlobCache.clear();
     const coldOrphansDeleted = sweepOrphanColdBlobs(host);
     return finalizeCompactStorage(
         host,
@@ -550,7 +551,8 @@ export async function compactStorageAsync(
     }
 
     if (isAborted()) return finalizeAborted();
-    coldBlobsMigrated = migrateLegacyColdBlobs(host.db).migratedSessions;
+    coldBlobsMigrated = migrateLegacyColdBlobs(host.db, host.state.coldBlobCache).migratedSessions;
+    if (coldBlobsMigrated > 0) host.state.coldBlobCache.clear();
     coldBlobsOrphansDeleted = sweepOrphanColdBlobs(host);
 
     await yieldLoop();

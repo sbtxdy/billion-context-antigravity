@@ -104,20 +104,17 @@ export function migrateSchema(db: {
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
     }
-    // Wave 4.3: idempotently split any legacy unsplit cold metadata blobs out
-    // of sessions.metadata_json into session_cold_blobs (zero write tx when
-    // already migrated; strictly skipped when sessions does not exist yet or
-    // connection is read-only).
-    if (sessionCols.length > 0) {
-        const coldMig = migrateLegacyColdBlobs(db);
-        if (coldMig.migratedSessions > 0) {
-            loggerLog(
-                "info",
-                `[storage] migrated ${coldMig.migratedSessions} legacy session(s) (${coldMig.migratedBlobs} cold blob(s)) into session_cold_blobs`,
-            );
+    // Wave 4.3: one-time cold-blob split ONLY when upgrading a legacy DB
+    // (either session_cold_blobs was just created on a pre-Wave-4.3 DB, or
+    // user_version < STORAGE_SCHEMA_VERSION). On an already-migrated steady-state
+    // open (from >= STORAGE_SCHEMA_VERSION && hasColdBlobs), return immediately
+    // with zero sessions B-tree scan / zero writes (#7156 open contract).
+    if (from >= STORAGE_SCHEMA_VERSION) {
+        if (!hasColdBlobs && sessionCols.length > 0) {
+            runLegacyColdBlobMigration(db);
         }
+        return { from, to: from };
     }
-    if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;
     db.transaction(() => {
         if (from < 1) {
@@ -255,6 +252,7 @@ export function migrateSchema(db: {
         // (T1 pins the byte-identical behavior in both directions).
     });
     if (needV8Backfill) migrateV8Identities(db);
+    if (from > 0) runLegacyColdBlobMigration(db);
     db.exec(`PRAGMA user_version = ${STORAGE_SCHEMA_VERSION}`);
     // #7574: idx_conversations_session ships inside STORAGE_DDL_V1, so only
     // a database BORN on a current build ever had it — a library that
@@ -273,6 +271,19 @@ export function migrateSchema(db: {
         db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id)");
     }
     return { from, to: STORAGE_SCHEMA_VERSION };
+}
+
+function runLegacyColdBlobMigration(db: {
+    prepare(sql: string): { get(...a: unknown[]): unknown; all(...a: unknown[]): unknown[]; run(...a: unknown[]): unknown };
+    transaction<T>(fn: () => T): T;
+}): void {
+    const coldMig = migrateLegacyColdBlobs(db);
+    if (coldMig.migratedSessions > 0) {
+        loggerLog(
+            "info",
+            `[storage] migrated ${coldMig.migratedSessions} legacy session(s) (${coldMig.migratedBlobs} cold blob(s)) into session_cold_blobs`,
+        );
+    }
 }
 
 /** Same v7 shape as the wireIndex-split generations the polluted formula

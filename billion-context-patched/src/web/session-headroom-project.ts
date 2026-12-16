@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { redactForPublish } from "../log-mask.js";
 import { redactSecretsInText } from "../secret-redact.js";
 
@@ -214,7 +216,9 @@ const WSL_UNC_RE = /\\\\wsl(?:\$|\.localhost)\\[^\\/\s"'<>]+\\[^\s"'<>()[\]{}，
 const WIN_DRIVE_RE = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'<>|*?\t()[\]{}，。；：、！？（）【】《》]+/g;
 const WSL_MNT_RE = /(?<![A-Za-z0-9_])\/mnt\/[A-Za-z]\/[^\s"'<>()[\]{}，。；：、！？（）【】《》]+/g;
 const POSIX_HOME_RE = /(?<![A-Za-z0-9_])\/(?:Users|home|workspace|workspaces|projects|repos|work|dev|code)\/[^\s"'<>()[\]{}，。；：、！？（）【】《》]+/g;
-const MSYS_DRIVE_RE = /(?<![A-Za-z0-9_.:/])\/[A-Za-z]\/[^\s"'<>()[\]{}，。；：、！？（）【】《》]+/g;
+// Free-text Git Bash / MSYS2 paths require a known Windows/dev root container so
+// HTTP/API routes like "/v/api/users" or "/r/sessions" are never misread as projects.
+const MSYS_DRIVE_RE = /(?<![A-Za-z0-9_.:/])\/[A-Za-z]\/(?:Users|home|workspace|workspaces|projects|repos|work|dev|code)\/[^\s"'<>()[\]{}，。；：、！？（）【】《》]+/gi;
 
 function normalizeSegments(rawSegments: string[]): string[] {
     const stack: string[] = [];
@@ -390,8 +394,35 @@ interface ProjectNameSource {
     firstBlockHint?: string;
 }
 
+function collectRuntimeUsernames(out: Set<string>): void {
+    const addUser = (raw: string | undefined) => {
+        if (typeof raw !== "string") return;
+        const trimmed = raw.trim().toLowerCase();
+        if (trimmed.length >= 2 && trimmed !== "." && trimmed !== "..") {
+            out.add(trimmed);
+        }
+    };
+    const addPathLeaf = (rawPath: string | undefined) => {
+        if (typeof rawPath !== "string" || !rawPath.trim()) return;
+        const stripped = rawPath.trim().replace(/[/\\]+$/, "");
+        if (!stripped) return;
+        addUser(path.basename(stripped));
+    };
+    try {
+        addUser(os.userInfo().username);
+    } catch { /* container / restricted passwd lookup */ }
+    try {
+        addPathLeaf(os.homedir());
+    } catch { /* ignore */ }
+    addUser(process.env.USERNAME);
+    addUser(process.env.USER);
+    addPathLeaf(process.env.USERPROFILE);
+    addPathLeaf(process.env.HOME);
+}
+
 export function extractRedactedProjectName(source: ProjectNameSource): string | undefined {
     const blockedUsers = new Set<string>();
+    collectRuntimeUsernames(blockedUsers);
     const meta = source.metadata ?? {};
 
     // First pass: collect any usernames appearing anywhere in metadata or title hints so they can never leak via another field.

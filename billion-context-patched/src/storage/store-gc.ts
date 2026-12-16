@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { log as loggerLog } from "../logger.js";
 import { subagentGcMaxAgeMs } from "../knobs/storage-diag.js";
 import { isEphemeralSubagentSession } from "../session-title.js";
+import { hasColdBlobsTable } from "./cold-blobs.js";
 import { putContent, releaseContent } from "./store-cas.js";
 import {
     sha256Hex,
@@ -148,6 +149,14 @@ export function sessionStorageStats(host: StoreHost, sessionId: string): Session
         refs: number; ccrEntries: number; orphanBlocks: number; ext: number; cps: number; pinnedCps: number;
         stateFields: number;
     };
+    const coldBlobs = hasColdBlobsTable(host)
+        ? (host.db
+            .prepare(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b " +
+                    "FROM session_cold_blobs WHERE session_id = ?",
+            )
+            .get(sessionId) as { n: number; b: number })
+        : { n: 0, b: 0 };
     const inlineBytes =
         ((host.db
             .prepare(
@@ -163,7 +172,8 @@ export function sessionStorageStats(host: StoreHost, sessionId: string): Session
             .get(sessionId) as { b: number }).b ?? 0) +
         ((host.db
             .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM session_ext WHERE session_id = ?")
-            .get(sessionId) as { b: number }).b ?? 0);
+            .get(sessionId) as { b: number }).b ?? 0) +
+        (coldBlobs.b ?? 0);
     const cas = host.db
         .prepare(
             `WITH owned_refs(hash, released) AS (
@@ -192,7 +202,7 @@ export function sessionStorageStats(host: StoreHost, sessionId: string): Session
             refs: counts.refs,
             ccrEntries: counts.ccrEntries,
             orphanBlocks: counts.orphanBlocks,
-            sessionExt: counts.ext,
+            sessionExt: counts.ext + (coldBlobs.n ?? 0),
             checkpoints: counts.cps,
             pinnedCheckpoints: counts.pinnedCps,
             l1Entries: 0,

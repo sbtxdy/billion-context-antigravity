@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
@@ -159,6 +159,34 @@ test("Wave 4.8 project extraction: parses Windows/POSIX/WSL paths while strictly
     assert.equal(extractRedactedProjectName({ hostTitle: "Fix C:\\Users\\alice\\projects\\alpha-repo\\src\\app.ts crash" }), "alpha-repo");
     assert.equal(extractRedactedProjectName({ title: "你好，帮我写一段排序算法" }), undefined);
     assert.equal(extractRedactedProjectName({ title: "See https://example.com/a/foo-bar for docs" }), undefined);
+    // SW-8: free-text HTTP/API route segments must never match MSYS2 drive extraction
+    assert.equal(extractRedactedProjectName({ title: "Fix GET /v/api/users 500 error" }), undefined);
+    assert.equal(extractRedactedProjectName({ title: "Inspect /r/sessions pagination handler" }), undefined);
+    assert.equal(extractRedactedProjectName({ firstBlockHint: "POST /a/auth/refresh returned 401" }), undefined);
+    assert.equal(extractRedactedProjectName({ title: "Debug /d/projects/demo-app/src/index.ts" }), "demo-app");
+
+    // SW-8: running OS username must be pre-seeded in blockedUsers even outside Users/<name>
+    const runtimeUsers = new Set<string>();
+    try {
+        const u = userInfo().username.trim();
+        if (u.length >= 2) runtimeUsers.add(u);
+    } catch { /* ignore */ }
+    try {
+        const leaf = path.basename(homedir().replace(/[/\\]+$/, "")).trim();
+        if (leaf.length >= 2) runtimeUsers.add(leaf);
+    } catch { /* ignore */ }
+    for (const currentUser of runtimeUsers) {
+        assert.equal(
+            extractRedactedProjectName({ metadata: { cwd: `D:\\${currentUser}\\app` } }),
+            undefined,
+            `must never leak runtime OS username ${currentUser} from non-home path`,
+        );
+        assert.equal(
+            extractRedactedProjectName({ metadata: { projectName: currentUser } }),
+            undefined,
+            `must never leak runtime OS username ${currentUser} from explicit projectName`,
+        );
+    }
 
     // RED LINE #3 security: MUST NEVER leak usernames, user home roots, OS dirs, secrets, IPs, emails, UNC shares, or path traversal
     const forbiddenCases = [

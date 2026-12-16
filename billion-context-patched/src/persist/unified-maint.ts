@@ -9,7 +9,7 @@ import {
     fileStorageArchiveAfterDays,
     fileStorageWalJournalSizeLimit,
 } from "../knobs.js";
-import { runVacuumBackupInWorker } from "../storage/backup-worker.js";
+import { abortAndDrainBackupWorkers, abortBackupWorkersSync, runVacuumBackupInWorker } from "../storage/backup-worker.js";
 import { abortMaintenanceWorkersSync, drainSqliteMaintenanceWorkers } from "../storage/maint-worker.js";
 import { recordBackupOutcome } from "../storage/runtime-status.js";
 import { UnifiedShadow, hadIntegrityQuickCheckFailure } from "../storage/shadow.js";
@@ -30,6 +30,8 @@ import {
     type PersistHost,
 } from "./types.js";
 
+const activeBackupPromises = new WeakMap<PersistHost, Promise<unknown>>();
+
 /** #3901/#3463: run the unified-store GC (age-sweep archive + zero-ref
  *  collection + optional vacuum) through the live sidecar. Returns null
  *  when the unified store is unavailable (legacy-only lanes). The
@@ -39,6 +41,10 @@ export function unifiedGc(
     opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string; excludeSessionIds?: ReadonlySet<string>; onArchived?: (sessionId: string) => void } = {},
 ): { archived: number; contentRowsDeleted: number } | null {
     if (!host.shadow || host.shadow.stats.disabled) return null;
+    if (host.backupInProgress || host.compactInProgress || host.maintenanceInProgress) {
+        host.log("warn", "[persist] unified gc skipped: storage backup, compact, or maintenance is already in progress");
+        return null;
+    }
     try {
         const days = opts.archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
         return host.shadow.gc({
@@ -127,6 +133,7 @@ async function runUnifiedBackupAsyncUnlocked(
     opts: { keep?: number } = {},
 ): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; error?: string }> {
     if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.compactAbortRequested) return { ok: false, error: "storage backup aborted: shutdown in progress" };
     const backupsDir = join(host.sessionsDir, "backups");
     const defaultTarget = dst === undefined;
     const target = dst ?? join(backupsDir, `index-${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
@@ -137,7 +144,16 @@ async function runUnifiedBackupAsyncUnlocked(
         if (customShadowBackup) {
             host.shadow.backupInto(target, { verify: false });
         } else {
-            await runVacuumBackupInWorker(join(host.sessionsDir, "index.db"), target);
+            await runVacuumBackupInWorker(
+                join(host.sessionsDir, "index.db"),
+                target,
+                undefined,
+                { shouldAbort: () => host.compactAbortRequested },
+            );
+        }
+        if (host.compactAbortRequested) {
+            if (!existedBefore && existsSync(target)) cleanupBackupArtifacts(target);
+            return { ok: false, error: "storage backup aborted: shutdown in progress" };
         }
         const verdict = verifySqliteBackupQuickCheck(target);
         if (!verdict.ok) {
@@ -168,14 +184,20 @@ export async function unifiedBackupAsync(
     opts: { keep?: number } = {},
 ): Promise<{ ok: boolean; path?: string; bytes?: number; pruned?: number; inProgress?: boolean; error?: string }> {
     if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
+    if (host.compactAbortRequested) {
+        return { ok: false, error: "storage backup aborted: shutdown in progress" };
+    }
     if (host.backupInProgress || host.compactInProgress || host.maintenanceInProgress) {
         return { ok: false, inProgress: true, error: "storage backup, compact, or maintenance is already in progress — please wait for the active run to finish" };
     }
     host.backupInProgress = true;
+    const run = runUnifiedBackupAsyncUnlocked(host, dst, opts);
+    activeBackupPromises.set(host, run);
     try {
-        return await runUnifiedBackupAsyncUnlocked(host, dst, opts);
+        return await run;
     } finally {
         host.backupInProgress = false;
+        if (activeBackupPromises.get(host) === run) activeBackupPromises.delete(host);
     }
 }
 
@@ -240,11 +262,15 @@ export async function requestCompactAbortAndWait(host: PersistHost, timeoutMs = 
     host.compactAbortRequested = true;
     const dbPath = join(host.sessionsDir, "index.db");
     abortMaintenanceWorkersSync(dbPath);
+    abortBackupWorkersSync(dbPath);
     const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000;
     const waiters: Promise<unknown>[] = [];
     if (host.compactPromise) waiters.push(host.compactPromise.then(() => undefined, () => undefined));
     if (host.maintenancePromise) waiters.push(host.maintenancePromise.then(() => undefined, () => undefined));
+    const backupPromise = activeBackupPromises.get(host);
+    if (backupPromise) waiters.push(backupPromise.then(() => undefined, () => undefined));
     waiters.push(drainSqliteMaintenanceWorkers({ dbPath, abort: true, timeoutMs: waitMs }));
+    waiters.push(abortAndDrainBackupWorkers(dbPath, waitMs));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         await Promise.race([
@@ -347,8 +373,8 @@ export function unifiedCompact(
     error?: string;
 } {
     if (!host.shadow || host.shadow.stats.disabled) return { ok: false, error: "unavailable" };
-    if (host.compactInProgress) {
-        return { ok: false, inProgress: true, error: "storage compact is already in progress — please wait for the active run to finish" };
+    if (host.backupInProgress || host.compactInProgress || host.maintenanceInProgress) {
+        return { ok: false, inProgress: true, error: "storage backup, compact, or maintenance is already in progress — please wait for the active run to finish" };
     }
     const vacuum = opts.vacuum ?? "none";
     if (vacuum === "full") {
@@ -514,6 +540,9 @@ export function unifiedActiveWriter(host: PersistHost): number | null {
 /** #3901/#3463: restore an archived session from its export file. */
 export function unifiedRestoreArchived(host: PersistHost, sessionId: string, archiveDir?: string): { ok: boolean; reason?: string } | null {
     if (!host.shadow || host.shadow.stats.disabled) return null;
+    if (host.backupInProgress || host.compactInProgress || host.maintenanceInProgress) {
+        return { ok: false, reason: "storage backup, compact, or maintenance is already in progress — please wait for the active run to finish" };
+    }
     try {
         return host.shadow.restoreArchived(sessionId, { archiveDir: archiveDir ?? join(host.sessionsDir, "archive") });
     } catch (err) {

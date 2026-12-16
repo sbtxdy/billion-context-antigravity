@@ -136,7 +136,8 @@ function runColdBlobSplit(db, maxRetries, baseDelayMs, stepYieldMs) {
     const selFresh = db.prepare("SELECT metadata_json, updated_at, status FROM sessions WHERE session_id = ?");
     const ins = db.prepare(
         "INSERT INTO session_cold_blobs (session_id, blob_key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
-        "ON CONFLICT(session_id, blob_key) DO NOTHING"
+        "ON CONFLICT(session_id, blob_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at " +
+        "WHERE excluded.updated_at >= session_cold_blobs.updated_at"
     );
     const upd = db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?");
     let cursor = "";
@@ -394,6 +395,7 @@ try {
                 } else if (task === "full_vacuum") {
                     let stepRetries = 0;
                     const vr = runWithBusyRetry(maxBusyRetries, retryBaseDelayMs, () => {
+                        db.exec("PRAGMA auto_vacuum = 0");
                         db.exec("VACUUM");
                     });
                     stepRetries += vr.retries;

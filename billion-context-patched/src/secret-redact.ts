@@ -20,6 +20,7 @@ interface SecretRule {
     kind: string;
     re: RegExp;
     format: (...args: string[]) => string | null;
+    context?: (offset: number, input: string, match: string) => boolean;
 }
 
 const PLACEHOLDER_SECRETS = new Set([
@@ -73,6 +74,31 @@ function isPlaceholderValue(value: string): boolean {
     const lower = trimmed.toLowerCase();
     if (PLACEHOLDER_SECRETS.has(lower)) return true;
     if (/^(?:your|my|example|sample|dummy|fake|test)[_-]/.test(lower)) return true;
+    return false;
+}
+
+const NPMRC_REGISTRY_PREFIX_RE = /(?:^|[\s"'`(])\/\/[^\s/:][^/\s]*\/[^\s"'`]*$/;
+
+const ODBC_PEER_ATTR_RE =
+    /(?:^|[;,"'`(\s])(?:Server|Data[ \t]+Source|Database|Initial[ \t]+Catalog|Uid|User[ \t]+ID|Driver|Provider|Trusted_Connection|TrustServerCertificate|Encrypt|DSN)[ \t]*=/gi;
+
+function hasOdbcConnectionContext(offset: number, input: string, match: string): boolean {
+    const before = input.slice(Math.max(0, offset - 20), offset);
+    if (/(?:^|[^\w$])(?:const|let|var)\s+$/i.test(before)) return false;
+    const winStart = Math.max(0, offset - 512);
+    const winEnd = Math.min(input.length, offset + match.length + 512);
+    const lineStart = input.lastIndexOf("\n", offset);
+    const lineEnd = input.indexOf("\n", offset + match.length);
+    const start = lineStart >= winStart ? lineStart + 1 : winStart;
+    const end = lineEnd !== -1 && lineEnd <= winEnd ? lineEnd : winEnd;
+    const lineSlice = input.slice(start, end);
+    if (!lineSlice.includes(";")) return false;
+    ODBC_PEER_ATTR_RE.lastIndex = 0;
+    let peer: RegExpExecArray | null;
+    while ((peer = ODBC_PEER_ATTR_RE.exec(lineSlice)) !== null) {
+        const beforePeer = lineSlice.slice(Math.max(0, peer.index - 20), peer.index);
+        if (!/(?:^|[^\w$])(?:const|let|var)\s+$/i.test(beforePeer)) return true;
+    }
     return false;
 }
 
@@ -288,9 +314,15 @@ const SECRET_RULES: readonly SecretRule[] = [
     // .npmrc authToken entries (//registry/:_authToken=...)
     {
         kind: "npmrc_auth_token",
-        re: /(:_authToken=)(["']?)([^\s"']+)\2/g,
+        re: /(:_authToken=)(["']?)([A-Za-z0-9._~+/=-]{8,})\2(?=$|[\s;#"'`),\]}])/g,
+        context: (offset, input) => {
+            const lineStart = input.lastIndexOf("\n", offset);
+            const prefix = input.slice(Math.max(lineStart + 1, offset - 256), offset);
+            return NPMRC_REGISTRY_PREFIX_RE.test(prefix) || !/[/([]$/.test(prefix);
+        },
         format: (_match, prefix, quote, value) => {
             if (isPlaceholderValue(value)) return null;
+            if (!/[A-Za-z0-9]/.test(value)) return null;
             return `${prefix}${quote}${tokenTag("npmrc_auth_token", value)}${quote}`;
         },
     },
@@ -310,7 +342,8 @@ const SECRET_RULES: readonly SecretRule[] = [
     // ODBC connection string passwords (Password=... / Pwd=...)
     {
         kind: "odbc_password",
-        re: /(\b(?:Password|Pwd)[ \t]*=[ \t]*)(?![=>])([^;\s"']+)/gi,
+        re: /((?<![.$\w])(?:Password|Pwd)[ \t]*=[ \t]*)(?![=>])([^;\s"']+)/gi,
+        context: hasOdbcConnectionContext,
         format: (_match, prefix, value) => {
             if (isPlaceholderValue(value)) return null;
             if (/^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(value)) return null;
@@ -345,8 +378,13 @@ export function redactSecretsInText(input: string): SecretRedactResult {
         let ruleHits = 0;
         const next = current.replace(rule.re, (...args: unknown[]) => {
             const match = args[0] as string;
+            const hasNamedGroups = typeof args[args.length - 1] === "object" && args[args.length - 1] !== null;
+            const tailLen = hasNamedGroups ? 3 : 2;
+            const offset = args[args.length - tailLen] as number;
+            const full = args[args.length - tailLen + 1] as string;
+            if (rule.context && !rule.context(offset, full, match)) return match;
             // Capture groups precede offset & full string in String.prototype.replace callback.
-            const captures = args.slice(1, -2).filter((v): v is string => typeof v === "string");
+            const captures = args.slice(1, -tailLen).filter((v): v is string => typeof v === "string");
             const replacement = rule.format(match, ...captures);
             if (replacement === null || replacement === match) return match;
             ruleHits++;

@@ -101,7 +101,7 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
 
     function syncToggleBtn(btn) {
         if (!btn) return;
-        btn.setAttribute("aria-pressed", grouped ? "true" : "false");
+        if (typeof btn.setAttribute === "function") btn.setAttribute("aria-pressed", grouped ? "true" : "false");
         if (btn.classList) {
             if (grouped) btn.classList.add("active");
             else btn.classList.remove("active");

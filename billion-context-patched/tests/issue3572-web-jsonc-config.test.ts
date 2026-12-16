@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import { parseBiliConfig } from "../src/config.js";
 import { handleConfigGet, handleConfigPut } from "../src/web/api.js";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -69,12 +70,14 @@ test("#3572 web: a // commented config (the documented format) shows its values 
     assert.ok((payload.providers as Record<string, unknown>)["https://example.com"]);
 });
 
-test("#3572 web: PUT against a JSONC config is NOT blocked (guard only fires on real syntax errors)", async (t) => {
+test("#3572 web: PUT against a JSONC config is NOT blocked and preserves comments (guard only fires on real syntax errors)", async (t) => {
     const p = withRawConfig(t, "// leading comment\n{\n  \"upstreamProxy\": null,\n}\n");
     const { status } = await putConfig({ upstreamProxy: "http://127.0.0.1:8888" });
     assert.equal(status, 200);
-    const saved = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+    const savedRaw = readFileSync(p, "utf8");
+    const saved = parseBiliConfig(savedRaw) as Record<string, unknown>;
     assert.equal(saved.upstreamProxy, "http://127.0.0.1:8888");
+    assert.ok(savedRaw.includes("// leading comment"), "structured JSONC patch preserves user comments");
 });
 
 test("#3572 web: a genuinely broken file STILL blocks PUT (409) and shows parseError — guard not over-loosened", async (t) => {
@@ -86,14 +89,14 @@ test("#3572 web: a genuinely broken file STILL blocks PUT (409) and shows parseE
     assert.match(String(payload.error ?? ""), /refusing to overwrite/);
 });
 
-test("#3572 web: pasting JSONC into the raw-config save is accepted and normalized to strict JSON", async (t) => {
+test("#3572 web: pasting JSONC into the raw-config save is accepted and preserves comments as valid JSONC", async (t) => {
     const p = withRawConfig(t, "{}");
     const { status } = await putConfig({ file: "// note\n{ \"upstreamProxy\": \"http://127.0.0.1:7777\", }\n" });
     assert.equal(status, 200);
     const savedRaw = readFileSync(p, "utf8");
-    const saved = JSON.parse(savedRaw) as Record<string, unknown>;
+    const saved = parseBiliConfig(savedRaw) as Record<string, unknown>;
     assert.equal(saved.upstreamProxy, "http://127.0.0.1:7777");
-    assert.ok(!savedRaw.includes("// note"), "the pasted comment is dropped on save (re-serialized)");
+    assert.ok(savedRaw.includes("// note"), "whole-file JSONC save preserves pasted comments");
 });
 
 test("#3572 web: pasting a genuinely broken raw config is rejected (400)", async (t) => {

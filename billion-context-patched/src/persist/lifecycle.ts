@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { peekSession } from "../session-table.js";
 import type { Session } from "../session.js";
+import { abortAndDrainBackupWorkers, abortBackupWorkersSync } from "../storage/backup-worker.js";
 import { abortMaintenanceWorkersSync, drainSqliteMaintenanceWorkers } from "../storage/maint-worker.js";
 import type { PersistedSession, PersistHost } from "./types.js";
 import { withPreoomSnapshot } from "./envelope-io.js";
@@ -59,11 +60,12 @@ export async function flushAll(host: PersistHost, sessions: Iterable<Session> = 
         await host.store.flushAll();
     } finally {
         if (opts?.closeStorage !== false) {
-            await drainSqliteMaintenanceWorkers({
-                dbPath: path.join(host.sessionsDir, "index.db"),
-                abort: true,
-                timeoutMs: 3_000,
-            });
+            host.compactAbortRequested = true;
+            const dbPath = path.join(host.sessionsDir, "index.db");
+            await Promise.allSettled([
+                drainSqliteMaintenanceWorkers({ dbPath, abort: true, timeoutMs: 3_000 }),
+                abortAndDrainBackupWorkers(dbPath, 3_000),
+            ]);
             host.shadow?.close();
         }
     }
@@ -72,7 +74,9 @@ export async function flushAll(host: PersistHost, sessions: Iterable<Session> = 
 /** Close the unified SQLite handle after all shutdown-time kv flushes settle. */
 export function closeStorage(host: PersistHost): void {
     host.compactAbortRequested = true;
-    abortMaintenanceWorkersSync(path.join(host.sessionsDir, "index.db"));
+    const dbPath = path.join(host.sessionsDir, "index.db");
+    abortMaintenanceWorkersSync(dbPath);
+    abortBackupWorkersSync(dbPath);
     host.shadow?.close();
 }
 
@@ -97,20 +101,22 @@ export function cancelAll(host: PersistHost): void {
  *  the caller's cleanup. Never throws. */
 export function closeQuietly(host: PersistHost): void {
     host.compactAbortRequested = true;
-    abortMaintenanceWorkersSync(path.join(host.sessionsDir, "index.db"));
+    const dbPath = path.join(host.sessionsDir, "index.db");
+    abortMaintenanceWorkersSync(dbPath);
+    abortBackupWorkersSync(dbPath);
     cancelAll(host);
     host.shadow?.close();
 }
 
-/** Async shutdown helper that drains any in-flight SQLite maintenance workers
- *  before closing the handle cleanly (prevents Windows EBUSY on file cleanup). */
+/** Async shutdown helper that drains any in-flight SQLite maintenance & backup
+ *  workers before closing the handle cleanly (prevents Windows EBUSY on file cleanup). */
 export async function closeQuietlyAsync(host: PersistHost): Promise<void> {
     host.compactAbortRequested = true;
-    await drainSqliteMaintenanceWorkers({
-        dbPath: path.join(host.sessionsDir, "index.db"),
-        abort: true,
-        timeoutMs: 3_000,
-    });
+    const dbPath = path.join(host.sessionsDir, "index.db");
+    await Promise.allSettled([
+        drainSqliteMaintenanceWorkers({ dbPath, abort: true, timeoutMs: 3_000 }),
+        abortAndDrainBackupWorkers(dbPath, 3_000),
+    ]);
     closeQuietly(host);
 }
 

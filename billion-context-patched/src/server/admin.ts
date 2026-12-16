@@ -810,10 +810,12 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             const keep = keepParsed.value;
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            const result = await store.unifiedBackupAsync(dst, keep !== undefined ? { keep } : undefined);
-            if (result.ok) invalidateStorageDiskSummaryCache();
-            log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}${keep !== undefined ? ` keep=${keep}` : ""}`);
-            writeAdminJson(res, result.ok ? 200 : 409, result);
+            await runWithStorageMaintLock(res, async () => {
+                const result = await store.unifiedBackupAsync(dst, keep !== undefined ? { keep } : undefined);
+                if (result.ok) invalidateStorageDiskSummaryCache();
+                log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}${keep !== undefined ? ` keep=${keep}` : ""}`);
+                writeAdminJson(res, result.ok ? 200 : 409, result);
+            });
             return;
         } catch (err) {
             writeAdminJson(res, err instanceof BodyTooLargeError ? 413 : 400, { ok: false, error: String(err) });
@@ -871,32 +873,31 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         try {
             const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; archiveDir?: unknown };
             if (typeof parsed.sessionId !== "string" || !parsed.sessionId) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, archiveDir?: string }" }));
+                writeAdminJson(res, 400, { ok: false, error: "expected { sessionId: string, archiveDir?: string }" });
                 return;
             }
+            const sessionId = parsed.sessionId;
             const store = getStore();
             if (!store.replicasAvailable()) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "restore requires the unified store" }));
+                writeAdminJson(res, 501, { ok: false, error: "restore requires the unified store" });
                 return;
             }
-            const live = peekSession(parsed.sessionId);
-            if ((live && live.inFlight > 0) || store.hasPending(parsed.sessionId)) {
-                res.writeHead(409, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: `session ${parsed.sessionId} has an active request or pending disk flush; retry once idle` }));
+            const live = peekSession(sessionId);
+            if ((live && live.inFlight > 0) || store.hasPending(sessionId)) {
+                writeAdminJson(res, 409, { ok: false, error: `session ${sessionId} has an active request or pending disk flush; retry once idle` });
                 return;
             }
-            const result = store.unifiedRestoreArchived(parsed.sessionId, typeof parsed.archiveDir === "string" && parsed.archiveDir ? parsed.archiveDir : undefined);
-            if (result?.ok) {
-                store.cancelPendingSave(parsed.sessionId);
-                dropSessionForGc(parsed.sessionId);
-                invalidateSessionWebCache(parsed.sessionId);
-                invalidateStorageDiskSummaryCache();
-            }
-            log("info", `[admin] POST /__bili/storage/restore ${parsed.sessionId} → ${JSON.stringify(result)}`);
-            res.writeHead(result?.ok ? 200 : 404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") }));
+            await runWithStorageMaintLock(res, () => {
+                const result = store.unifiedRestoreArchived(sessionId, typeof parsed.archiveDir === "string" && parsed.archiveDir ? parsed.archiveDir : undefined);
+                if (result?.ok) {
+                    store.cancelPendingSave(sessionId);
+                    dropSessionForGc(sessionId);
+                    invalidateSessionWebCache(sessionId);
+                    invalidateStorageDiskSummaryCache();
+                }
+                log("info", `[admin] POST /__bili/storage/restore ${sessionId} → ${JSON.stringify(result)}`);
+                writeAdminJson(res, result?.ok ? 200 : result?.reason?.includes("in progress") ? 409 : 404, { ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") });
+            });
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
