@@ -489,6 +489,7 @@ export class SessionStore {
     unifiedGetGcCandidate(sessionId: string): UnifiedGcCandidate | null { return unifiedGetGcCandidate(this.host, sessionId); }
     unifiedIsArchived(sessionId: string): boolean { return unifiedIsArchived(this.host, sessionId); }
     isWriterOff(): boolean { return isWriterOff(this.host); }
+    isStorageMaintenanceInProgress(): boolean { return this.backupInProgress || this.compactInProgress || this.maintenanceInProgress; }
     unifiedStorageDiskSummary(): StorageDiskSummary | null { return unifiedStorageDiskSummary(this.host); }
     async requestCompactAbortAndWait(timeoutMs = 5_000): Promise<void> { return requestCompactAbortAndWait(this.host, timeoutMs); }
     unifiedCompact(opts: { vacuum?: "full" | "incremental" | "none"; batchSize?: number; keepBackups?: number } = {}): { ok: boolean; backupPath?: string; backupBytes?: number; result?: StorageCompactResult; conflictPid?: number; inProgress?: boolean; error?: string } { return unifiedCompact(this.host, opts); }

@@ -1,11 +1,12 @@
 import http from "node:http";
 import fs from "node:fs";
+import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import { captureRestartConfigValues, configFileEpoch, loadConfigFile, loadOptions, parseCompressSettings, type ProxyOptions } from "../config.js";
 import { resetRoutingDiagCaches } from "./routing.js";
 import { resolveBillingPrice } from "../billing.js";
-import { gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
+import { enterStorageMaintenanceLock, gcConfigFromEnv, gcSessionFiles, isSessionGcInProgress, registerGcMutationListener } from "../session-gc.js";
 import { clearConflictEvents, conflictEventsOf, summarizeConflicts } from "../conflict-watch.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { fetchWithTimeout } from "../fetch-util.js";
@@ -21,7 +22,7 @@ import { isLoopbackAddress, normalizeUpstreamOrigin } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { VERSION, getBuildCommit } from "../version.js";
-import { setMaskHostsEnabled } from "../log-mask.js";
+import { maskPathsForPublish, setMaskHostsEnabled } from "../log-mask.js";
 import { setSimhashAdoptionEnabled } from "../prefix-affinity.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { invalidateSessionWebCache, listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
@@ -52,12 +53,13 @@ function rejectFullVacuumIfInFlight(res: http.ServerResponse): boolean {
 }
 
 async function runWithStorageMaintLock(res: http.ServerResponse, fn: () => Promise<void> | void): Promise<void> {
-    if (storageMaintInProgress || isSessionGcInProgress()) {
+    if (storageMaintInProgress || isSessionGcInProgress() || getStore().isStorageMaintenanceInProgress?.()) {
         writeAdminJson(res, 409, { ok: false, inProgress: true, error: STORAGE_MAINT_BUSY_ERROR });
         return;
     }
     storageMaintInProgress = true;
-    try { await fn(); } finally { storageMaintInProgress = false; }
+    const releaseMaintLock = enterStorageMaintenanceLock();
+    try { await fn(); } finally { releaseMaintLock(); storageMaintInProgress = false; }
 }
 registerGcMutationListener(() => {
     invalidateSessionWebCache();
@@ -534,8 +536,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             configRestartRequired: reloadState.configRestartRequired,
             uptimeSec: Math.max(0, Math.floor((Date.now() - instanceStartedAt) / 1000)),
             upstream: opts.upstream,
-            configPath: configFile(),
-            storage: storageDisk,
+            configPath: maskPathsForPublish(path.normalize(configFile())),
+            storage: storageDisk ? { ...storageDisk, dbPath: maskPathsForPublish(path.normalize(storageDisk.dbPath)) } : null,
             pricing: {
                 totalModels: seenModels.size,
                 unpricedCount: unpricedModels.length,
@@ -558,7 +560,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 lastErrorAt: logStats.lastErrorAt,
                 activeConflicts: conflicts.active,
                 splitBrainCount: storageWire.splitBrain !== null ? 1 : 0,
-                lastBackupPath: storageWire.backup?.lastPath ?? null,
+                lastBackupPath: storageWire.backup?.lastPath ? maskPathsForPublish(path.normalize(storageWire.backup.lastPath)) : null,
                 lastBackupBytes: storageWire.backup?.lastBytes ?? null,
             },
             safetyMonitor: getSafetyMonitorSummary(),
@@ -743,7 +745,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                         : typeof parsed.maxAgeDaysWithBlocks === "number" && Number.isFinite(parsed.maxAgeDaysWithBlocks) && Math.floor(parsed.maxAgeDaysWithBlocks) >= 1
                             ? Math.floor(parsed.maxAgeDaysWithBlocks)
                             : null;
-                    const gcRes = await gcSessionFiles({ forceEnabled: true, maxAgeDays, maxAgeDaysWithBlocks });
+                    const gcRes = await gcSessionFiles({ forceEnabled: true, allowDuringStorageMaint: true, maxAgeDays, maxAgeDaysWithBlocks });
                     invalidateSessionWebCache();
                     const after = cachedStorageDiskSummary(store, true);
                     invalidateStorageDiskSummaryCache();

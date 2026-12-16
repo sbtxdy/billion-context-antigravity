@@ -41,13 +41,19 @@ export function captureRestartConfigValues(
         const val = (obj as Record<string, unknown>)[key];
         return val === undefined ? "__undefined__" : JSON.stringify(val);
     };
+    out["persist.enabled"] = rawObjVal(raw.persist, "enabled");
     out["persist.debounceMs"] = rawObjVal(raw.persist, "debounceMs");
     const rawSessions = raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)
         ? (raw.sessions as Record<string, unknown>)
         : undefined;
+    out["sessions.dir"] = rawObjVal(rawSessions, "dir");
     out["sessions.max"] = rawObjVal(rawSessions, "max");
+    out["sessions.warmMax"] = rawObjVal(rawSessions, "warmMax");
+    out["sessions.warmMaxBytes"] = rawObjVal(rawSessions, "warmMaxBytes");
     out["sessions.residentMaxBytes"] = rawObjVal(rawSessions, "residentMaxBytes");
     out["sessions.gc.intervalMs"] = rawObjVal(rawSessions?.gc, "intervalMs");
+    out["diagnostics.logRetentionHours"] = rawObjVal(raw.diagnostics, "logRetentionHours");
+    out["diagnostics.logBudgetBytes"] = rawObjVal(raw.diagnostics, "logBudgetBytes");
     out["compress.cacheLedgerLinesMax"] = rawObjVal(rawCompress, "cacheLedgerLinesMax");
     out["compress.foldMaxOrder"] = rawObjVal(rawCompress, "foldMaxOrder");
     out["compress.foldFastResendDelta"] = rawObjVal(rawCompress, "foldFastResendDelta");

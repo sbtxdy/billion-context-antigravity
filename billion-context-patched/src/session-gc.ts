@@ -255,6 +255,17 @@ async function removeExportDirIfExists(dirPath: string): Promise<boolean> {
 
 const activeGcByDir = new Map<string, Promise<GcResult>>();
 const gcMutationListeners = new Set<() => void>();
+let externalStorageMaintDepth = 0;
+
+export function enterStorageMaintenanceLock(): () => void {
+    externalStorageMaintDepth++;
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        externalStorageMaintDepth = Math.max(0, externalStorageMaintDepth - 1);
+    };
+}
 
 export function isSessionGcInProgress(dir?: string): boolean {
     return activeGcByDir.has(path.resolve(dir ?? sessionsDir()));
@@ -284,10 +295,16 @@ interface GcRunOptions {
     maxAgeDaysWithBlocks?: number | null;
     subagentMaxAgeHours?: number | null;
     reconcileOrphanAffinities?: boolean;
+    allowDuringStorageMaint?: boolean;
 }
 
 export async function gcSessionFiles(opts?: GcRunOptions & GcIntegrityGateOptions): Promise<GcResult> {
     if (opts?.forceEnabled !== true && !gcConfigFromEnv().enabled) return emptyGcResult();
+    const storeForLock = opts?.store ?? getStore();
+    if (opts?.allowDuringStorageMaint !== true && (externalStorageMaintDepth > 0 || storeForLock.isStorageMaintenanceInProgress?.())) {
+        loggerLog("info", "[gc] skipped session sweep: storage maintenance or backup is already in progress");
+        return emptyGcResult();
+    }
     if (opts?.skipIfIntegrityInflight || opts?.deferWhileIntegrityInflight) {
         if (await shouldSkipGcForBackgroundIntegrity(opts)) return emptyGcResult();
     }
@@ -778,11 +795,11 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                 }
             }
         }
-        if (result.unifiedRemoved > 0 || opts?.forceEnabled === true) {
-            const swept = store.unifiedGc({ archiveAfterDays: 0, vacuum: "incremental" });
-            if (swept && swept.contentRowsDeleted > 0) {
-                result.zeroRefDeleted += swept.contentRowsDeleted;
-            }
+        // Always sweep aged retired large-text payloads & dangling zero-ref CAS rows,
+        // even on cycles where no whole session aged out (guards live inside unifiedGc).
+        const swept = store.unifiedGc({ archiveAfterDays: 0, vacuum: "incremental" });
+        if (swept && swept.contentRowsDeleted > 0) {
+            result.zeroRefDeleted += swept.contentRowsDeleted;
         }
         const liveUnifiedIds = (opts?.reconcileOrphanAffinities === true || opts?.store === undefined) ? store.unifiedListSessionIds() : null;
         if (liveUnifiedIds !== null) {

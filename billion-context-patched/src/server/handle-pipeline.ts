@@ -14,6 +14,7 @@ import { buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageI
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound } from "../session-self-heal.js";
 import { markDirty, noteV1ContinuationReplayLookup, readLiveV1ContinuationReplay, restoreNudgeStamps, storeEffectiveConfig, tickPostRebuildAnchor, type Session } from "../session.js";
 import { rollbackBreakerRescued } from "../stream.js";
+import { rollbackBatchPruneForPrepared } from "../batch-prune-policy.js";
 import { rollbackSystemPromptFingerprint } from "../fold-reconcile.js";
 import { restorePressureNudgeGate } from "./budget.js";
 import { compressFoldSignature } from "../nudge-latch.js";
@@ -404,6 +405,9 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             }
             if (target.breakerRescueRollback && rollbackBreakerRescued(session)) {
                 target.breakerRescueRollback = false;
+                dirtyAfterAbort = true;
+            }
+            if (rollbackBatchPruneForPrepared(target)) {
                 dirtyAfterAbort = true;
             }
             if (dirtyAfterAbort) markDirty(session);

@@ -10,6 +10,7 @@ import {
     type PreflightResult,
     type RawBodyBreakdown,
 } from "../preflight.js";
+import { rollbackBatchPruneForPrepared } from "../batch-prune-policy.js";
 import { markDirty, restoreNudgeStamps, type Session } from "../session.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { readOutputBudget, restorePressureNudgeGate } from "./budget.js";
@@ -236,6 +237,7 @@ export function evaluatePostFoldOutcome(args: PostFoldOutcomeArgs): Prepared | P
                 outbound.breakerRescueRollback = false;
                 markDirty(session);
             }
+            if (rollbackBatchPruneForPrepared(outbound)) markDirty(session);
         }
     };
 
