@@ -3,6 +3,7 @@
  * `bili` — billion-context proxy CLI (Antigravity Edition).
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
+import { validateConfigFile } from "./config/validate.js";
 import { startServer } from "./server.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
@@ -19,6 +20,7 @@ Usage:
   bili export [session] [--full]   list sessions / export one as a Markdown handoff
   bili sessions ls|rm|archive|restore [id]
   bili storage gc|backup|repair    manage local SQLite session storage
+  bili validate-config [file]      read-only validate JSONC config and business blocks
   bili acp-cache diff <dir>        offline prefix-diff attribution over ACP_DUMP_BODY dumps
   bili --version                   print version
   bili --help                      show this help
@@ -37,8 +39,9 @@ Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "help" | "version" | "export" | "acp-cache" | "sessions" | "storage";
+    command: "start" | "help" | "version" | "export" | "acp-cache" | "sessions" | "storage" | "validate-config";
     overrides: Record<string, string | undefined>;
+    validateConfigTarget?: string;
     exportSelector?: string;
     exportOutput?: string;
     exportFull?: boolean;
@@ -80,6 +83,7 @@ export function parseArgs(argv: string[]): Parsed {
     let storageSub: Parsed["storageSub"];
     let storageKeep: number | undefined;
     let storageFrom: string | undefined;
+    let validateConfigTarget: string | undefined;
     let jsonOutput = false;
 
     for (let i = 0; i < argv.length; i++) {
@@ -275,17 +279,20 @@ export function parseArgs(argv: string[]): Parsed {
                 process.exit(2);
             }
             storageSub = sub as Parsed["storageSub"];
+        } else if (cmd === "validate-config") {
+            command = "validate-config";
+            validateConfigTarget = positional[1];
         } else {
             console.error(`bili: unknown command "${cmd}" (try "bili --help")`);
             process.exit(2);
         }
     }
 
-    return { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput };
+    return { command, overrides, validateConfigTarget, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput };
 }
 
 export async function main(): Promise<void> {
-    const { command, overrides, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput } = parseArgs(process.argv.slice(2));
+    const { command, overrides, validateConfigTarget, exportSelector, exportOutput, exportFull, exportJsonl, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput } = parseArgs(process.argv.slice(2));
     const configRef = overrides.BILI_CONFIG_FILE ?? process.env.BILI_CONFIG_FILE;
     if (configRef && command !== "help" && command !== "version") {
         const configErr = checkNamedConfigRef(configRef);
@@ -300,6 +307,22 @@ export async function main(): Promise<void> {
     }
     if (command === "version") {
         process.stdout.write(`${VERSION} (${getBuildCommit()})\n`);
+        return;
+    }
+    if (command === "validate-config") {
+        for (const [k, v] of Object.entries(overrides)) {
+            if (v !== undefined) process.env[k] = v;
+        }
+        const target = validateConfigTarget ?? defaultConfigFile();
+        const result = validateConfigFile(target);
+        if (jsonOutput) {
+            process.stdout.write(JSON.stringify(result) + "\n");
+        } else {
+            for (const err of result.errors) console.error(`ERROR: ${err}`);
+            for (const warn of result.warnings) console.warn(`WARN: ${warn}`);
+            if (result.ok) process.stdout.write("OK\n");
+        }
+        if (!result.ok) process.exit(1);
         return;
     }
     if (command === "acp-cache") {

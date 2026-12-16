@@ -367,10 +367,12 @@ export type FileConfig = {
          attachUrl?: string;
      };
     /** Unified SQLite storage sidecar (#2671). `storage.unified` selects the
-     *  whole-lane mode ("legacy" | "shadow" | "full"); env
-     *  BILI_STORAGE_UNIFIED wins over this file value, absent/invalid falls
-     *  back to "legacy". Resolved at store construction (lane boot) — hot
-     *  edits apply on the next restart, not mid-session. */
+     *  whole-lane mode ("legacy" | "shadow" | "full" | "sqlite"); env
+     *  BILI_STORAGE_UNIFIED wins over this file value. When unset, defaults to
+     *  "full" in pure-sqlite posture (`storage.jsonWriter` defaults to "off");
+     *  only explicit "legacy" or an unrecognized spelling degrades to "legacy".
+     *  Resolved at store construction (lane boot) — hot edits apply on the next
+     *  restart, not mid-session. */
     storage?: {
         unified?: string;
         /** NOTE: `storage.snapBase` (enabled/cohorts/cutEveryKUserTurns, the

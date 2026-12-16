@@ -117,9 +117,11 @@ export function isMcpBiliCompress(toolName: string): boolean {
 }
 
 export function loadOptions(env: NodeJS.ProcessEnv = process.env, fileConfig = loadConfigFile()): ProxyOptions {
-    // --- Source 1: JSON config file (~/.config/billion-context/billion-context.json) ---
-    // The canonical, user-editable config. Loaded first so env vars below can
-    // override it (env wins for environment-specific overrides).
+    // --- Source 1: JSON/JSONC config file ---
+    // Resolved via BILI_CONFIG_FILE (Antigravity launchers pass `--config`
+    // pointing at the repo-root `bili-antigravity.json`) or the XDG default
+    // (`~/.config/billion-context/billion-context.json`). Loaded first so env
+    // vars below can override it (env wins for environment-specific overrides).
 
     // #4899: parse billing settings here, but defer publishing via
     // setBillingOverrides until ALL loadOptions validations succeed (#P0-4b),

@@ -96,47 +96,162 @@ export function safeReadJson(path: string): unknown {
 // #1815: a top-level key the loader does not consume must not vanish without
 // feedback — a misplaced key (e.g. "promptPack" at root instead of under
 // "compress") was dropped silently, violating the never-silently-drop-user-
-// config rule (§7.3). KNOWN_TOP_LEVEL_KEYS is the runtime mirror of FileConfig
-// above; keep it in sync when adding fields there.
-const KNOWN_TOP_LEVEL_KEYS = new Set([
-    "port", "host", "upstream", "providersPath", "providers", "proxy",
-    "modelContextLimit", "sessionHeader", "log", "debug", "dumpSse",
-    "passthrough", "autoUpdate", "autoRestartOnUpdate", "updateTag",
-    "advisoryCheck", "advisoryUrl", "releaseNotesCheck", "releaseNotesUrl", "remoteAnnouncementsUrl",
-    "upstreamProxy", "upstreamProxyMode",
-    "logFile", "compress", "promptCache", "mitm", "maskHosts",
-    "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
-    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor",
-    "rollout",
-    "dsh",
-    "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
+// config rule (§7.3). Compile-time exhaustive mirror of FileConfig: adding a
+// field to FileConfig without updating this map fails `tsc --noEmit`.
+const KNOWN_TOP_LEVEL_KEYS_MAP = {
+    port: true,
+    host: true,
+    upstream: true,
+    providersPath: true,
+    providers: true,
+    modelEndpointPatterns: true,
+    proxy: true,
+    modelContextLimit: true,
+    sessionHeader: true,
+    log: true,
+    debug: true,
+    dumpSse: true,
+    passthrough: true,
+    autoUpdate: true,
+    autoRestartOnUpdate: true,
+    updateTag: true,
+    advisoryCheck: true,
+    advisoryUrl: true,
+    releaseNotesCheck: true,
+    releaseNotesUrl: true,
+    remoteAnnouncementsUrl: true,
+    upstreamProxy: true,
+    upstreamProxyMode: true,
+    logFile: true,
+    compress: true,
+    promptCache: true,
+    mitm: true,
+    snapshot: true,
+    maskHosts: true,
+    subagentSplit: true,
+    personaSplit: true,
+    forkAdoption: true,
+    affinitySimhash: true,
+    resumeInheritance: true,
+    chainContentDetection: true,
+    chainEgressStamp: true,
+    stableSystemAnchor: true,
+    rollout: true,
+    dsh: true,
+    compat: true,
+    imageBilling: true,
+    imageTokenCap: true,
+    claude: true,
+    native: true,
+    resign: true,
     // #5706: FileConfig.opencode (upstream opencode lane block, src/agent/opencode-native.ts).
-    "pi", "opencode", "storage", "security",
+    pi: true,
+    opencode: true,
+    storage: true,
+    security: true,
     // #4899: per-model billing prices (web panel pricing editor).
-    "billing",
+    billing: true,
     // #2030 subsystem blocks:
-    "network", "persist", "sessions", "plugin", "update", "diagnostics",
-    "fakeCompletion", "codexCompact", "ccrRetrievalTtlMs", "decompressTmpCap",
-    "autoModeForge", "imageRescale", "guardrails",
+    network: true,
+    persist: true,
+    sessions: true,
+    plugin: true,
+    update: true,
+    diagnostics: true,
+    fakeCompletion: true,
+    codexCompact: true,
+    ccrRetrievalTtlMs: true,
+    decompressTmpCap: true,
+    autoModeForge: true,
+    imageRescale: true,
+    guardrails: true,
     // #3376:
-    "cacheKeepalive",
+    cacheKeepalive: true,
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
-    "egressTransforms",
-]);
+    egressTransforms: true,
+} as const satisfies Record<keyof FileConfig, true>;
+
+export const KNOWN_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set(Object.keys(KNOWN_TOP_LEVEL_KEYS_MAP));
 
 // Deduped per unique key set per process (same pattern as
 // seenAbsorbDivergenceWarnings): loadConfigFile() runs on every config read,
 // so without this one startup would log the same warning several times.
 const seenUnknownTopLevelKeySignatures = new Set<string>();
+const seenInertConfigKeySignatures = new Set<string>();
 
-export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
+function isNonEmptyPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value as Record<string, unknown>).length > 0;
+}
+
+function isNonEmptyString(value: unknown): boolean {
+    return typeof value === "string" && value.trim().length > 0;
+}
+
+export function collectUnknownTopLevelKeys(obj: Record<string, unknown>): string[] {
     // #3651: the removed top-level allowDshCompaction key gets its own deprecation
     // note (warnRemovedDshAllowKey) — exclude it here so it isn't named twice.
     // #6132: the experimental fold-point relocation keys were REMOVED entirely
     // (v1 #5471 + unreleased v2 #5949) — they parse nowhere and are inert at
     // every level. Named here (not in the generic unknown-key warning) with
     // the removal reason, like allowDshCompaction (#3651).
-    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && key !== "imageCompression" && key !== "compressAtFoldPoint" && key !== "compressAtFoldPointClearThinking");
+    return Object.keys(obj).filter(
+        (key) =>
+            !KNOWN_TOP_LEVEL_KEYS.has(key) &&
+            key !== "allowDshCompaction" &&
+            key !== "imageCompression" &&
+            key !== "compressAtFoldPoint" &&
+            key !== "compressAtFoldPointClearThinking",
+    );
+}
+
+/** Collect upstream-only or retired config keys that are tolerated for schema
+ *  compatibility but have no runtime effect in Antigravity single-line mode. */
+export function collectInertAntigravityConfigKeys(obj: Record<string, unknown>): string[] {
+    const inert: string[] = [];
+
+    if (isNonEmptyPlainObject(obj.cacheKeepalive)) {
+        const ck = obj.cacheKeepalive;
+        const onlyExplicitFalse = Object.keys(ck).length === 1 && ck.enabled === false;
+        if (!onlyExplicitFalse) inert.push("cacheKeepalive");
+    }
+    if (isNonEmptyPlainObject(obj.rollout)) inert.push("rollout");
+    if (obj.autoUpdate === true) inert.push("autoUpdate");
+    if (obj.autoRestartOnUpdate === true) inert.push("autoRestartOnUpdate");
+    if (isNonEmptyString(obj.updateTag)) inert.push("updateTag");
+    if (obj.advisoryCheck === true) inert.push("advisoryCheck");
+    if (obj.releaseNotesCheck === true) inert.push("releaseNotesCheck");
+    if (isNonEmptyString(obj.advisoryUrl)) inert.push("advisoryUrl");
+    if (isNonEmptyString(obj.releaseNotesUrl)) inert.push("releaseNotesUrl");
+    if (isNonEmptyString(obj.remoteAnnouncementsUrl)) inert.push("remoteAnnouncementsUrl");
+    if (isNonEmptyPlainObject(obj.update)) inert.push("update");
+    if (isNonEmptyPlainObject(obj.pi)) inert.push("pi");
+    if (isNonEmptyPlainObject(obj.opencode)) inert.push("opencode");
+    if (isNonEmptyPlainObject(obj.dsh)) inert.push("dsh");
+
+    if (isNonEmptyPlainObject(obj.compress) && isNonEmptyPlainObject(obj.compress.outputSteering)) {
+        inert.push("compress.outputSteering");
+    }
+    if (isNonEmptyPlainObject(obj.guardrails)) {
+        for (const sub of ["bashTimeout", "maxOutputBytes", "repetition"] as const) {
+            if (obj.guardrails[sub] !== undefined && obj.guardrails[sub] !== null) {
+                inert.push(`guardrails.${sub}`);
+            }
+        }
+    }
+    if (isNonEmptyPlainObject(obj.storage)) {
+        if (obj.storage.sqliteAutoDownload === true) inert.push("storage.sqliteAutoDownload");
+        if (isNonEmptyString(obj.storage.backend)) {
+            const b = String(obj.storage.backend).trim().toLowerCase();
+            if (b !== "sqlite" && b !== "node:sqlite") inert.push("storage.backend");
+        }
+        if (isNonEmptyPlainObject(obj.storage.mysql)) inert.push("storage.mysql");
+    }
+
+    return [...new Set(inert)].sort();
+}
+
+export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
+    const unknown = collectUnknownTopLevelKeys(obj);
     if (unknown.length === 0) return;
     const signature = [...unknown].sort().join("\u0000");
     if (seenUnknownTopLevelKeySignatures.has(signature)) return;
@@ -146,6 +261,18 @@ export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
         ? ` — ${misplaced.map((k) => `"${k}" belongs under "compress" (did you mean "compress.${k}"?)`).join("; ")}`
         : "";
     loggerLog("warn", `[acp-config] ignoring unknown top-level config key(s): ${unknown.join(", ")}${hint}`);
+}
+
+export function warnInertAntigravityConfigKeys(obj: Record<string, unknown>): void {
+    const inert = collectInertAntigravityConfigKeys(obj);
+    if (inert.length === 0) return;
+    const signature = inert.join("\u0000");
+    if (seenInertConfigKeySignatures.has(signature)) return;
+    seenInertConfigKeySignatures.add(signature);
+    loggerLog(
+        "warn",
+        `[acp-config] ignoring inert upstream-only config key(s) in Antigravity single-line mode: ${inert.join(", ")} (tolerated for schema compatibility; no runtime effect here)`,
+    );
 }
 
 // #2078: parse-once cache for loadConfigFile(). Every knob resolves its file
@@ -207,6 +334,7 @@ export function loadConfigFile(strict = false): FileConfig {
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
             warnUnknownTopLevelKeys(obj);
+            warnInertAntigravityConfigKeys(obj);
             warnInertResignPassthrough(obj);
             value = obj as FileConfig;
         } else {
@@ -317,12 +445,11 @@ export function resolveZonePortBase(env: NodeJS.ProcessEnv = process.env): numbe
 /** #4313 (PR #5236; default-on follow-up): global message-timestamp display gate.
  *  BILI_MESSAGE_TIMESTAMPS follows BILI_RESIGN semantics — defined and not
  *  "0" enables; any other value disables even against an explicit file true;
- *  unset ⇒ file `compress.messageTimestamps !== false`; default TRUE —
- *  first-sight immutable stamps are deterministic render inputs (never wall
- *  clock at render time), so bytes stay stable turn over turn; the leak audit
- *  on live sessions showed identical hit-rates with the flag on vs off.
- *  Upgrading users pay ONE frozen-prefix rewrite per active session at the
- *  restart after which the flag first resolves true, then stable.
+ *  unset ⇒ file `compress.messageTimestamps !== false` (code-level fallback is
+ *  true; this repo's `bili-antigravity.json` explicitly sets `false` so
+ *  Antigravity desktop sessions keep timestamp rendering off unless opted in).
+ *  First-sight immutable stamps are deterministic render inputs (never wall
+ *  clock at render time), so bytes stay stable turn over turn.
  *  Opt-out: file `compress.messageTimestamps: false` or env "0" keeps every
  *  byte identical to pre-#4313 master. GLOBAL level only: provider/model
  *  settings are ignored because the gate flows into one shared CompressionCore

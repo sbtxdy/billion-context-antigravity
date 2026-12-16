@@ -1150,7 +1150,7 @@ function Start-BiliProxy {
             }
         }
         if ($null -eq $proc -and $null -eq $earlyDetachedExit) {
-            $proc = Start-Process -FilePath 'node' `
+            $proc = Start-Process -FilePath $nodeExe `
                 -ArgumentList "`"$EntryJs`" start --host $BindHost --port $Port --config `"$ConfigFile`" --no-auto-update" `
                 -WorkingDirectory $RepoDir `
                 -WindowStyle Hidden `
@@ -1470,7 +1470,12 @@ if ($Supervised -and -not (Enter-SupervisorMutex -TargetPort $Port)) {
 
 try {
 if (-not (Test-Path $EntryJs)) {
-    Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build。"
+    $needsRootInstall = -not (Test-Path -LiteralPath (Join-Path $RepoDir 'node_modules') -PathType Container)
+    $needsKernelInstall = -not (Test-Path -LiteralPath (Join-Path $RepoDir 'kernel\node_modules') -PathType Container)
+    if ($needsRootInstall -or $needsKernelInstall) {
+        Fail-Exit "未找到编译产物: $EntryJs`n首次使用请先在 $RepoDir 依次运行：`n  npm install && npm --prefix kernel install && npm run build"
+    }
+    Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build（若依赖未装，先运行 npm install && npm --prefix kernel install）。"
 }
 
 if (-not $ProxyOnly) {

@@ -533,51 +533,57 @@ function Invoke-OfflineCompactDb {
         [string]$ConfigPath,
         [string]$LauncherRoot
     )
-    $lingering = @(Get-BiliProxyPids)
-    if ($lingering.Count -gt 0) {
-        Write-Host "[WARN] 检测到仍有残留 billion-context 代理进程 (PID=$($lingering -join ', '))，为保护数据库安全已跳过离线 VACUUM。" -ForegroundColor Yellow
-        return $false
-    }
-    $dbPath = Resolve-BiliSessionsDbPath -ConfigPath $ConfigPath -LauncherRoot $LauncherRoot
-    if (-not (Test-Path -LiteralPath $dbPath)) {
-        Write-Host "[INFO] 未找到会话数据库 ($dbPath)，跳过离线压缩。" -ForegroundColor Cyan
-        return $true
-    }
-    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($null -eq $nodeCmd) {
-        Write-Host "[ERROR] 离线压缩失败：未找到 node 可执行文件（需要 Node >= 22.13）。" -ForegroundColor Red
-        return $false
-    }
-    $nodeVerRaw = (& $nodeCmd.Source -v 2>$null | Select-Object -First 1)
-    $verMatch = [regex]::Match([string]$nodeVerRaw, '^v(\d+)\.(\d+)\.')
-    if (-not $verMatch.Success) {
-        Write-Host "[ERROR] 离线压缩失败：无法识别 Node 版本 ($nodeVerRaw)，需要 Node >= 22.13。" -ForegroundColor Red
-        return $false
-    }
-    $major = [int]$verMatch.Groups[1].Value
-    $minor = [int]$verMatch.Groups[2].Value
-    if ($major -lt 22 -or ($major -eq 22 -and $minor -lt 13)) {
-        Write-Host "[ERROR] 离线压缩失败：当前 Node 版本为 $nodeVerRaw，需要 Node >= 22.13 以支持原生 node:sqlite。" -ForegroundColor Red
-        return $false
-    }
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lingering = @(Get-BiliProxyPids)
+        if ($lingering.Count -gt 0) {
+            Write-Host "[WARN] 检测到仍有残留 billion-context 代理进程 (PID=$($lingering -join ', '))，为保护数据库安全已跳过离线 VACUUM。" -ForegroundColor Yellow
+            return $false
+        }
+        $dbPath = Resolve-BiliSessionsDbPath -ConfigPath $ConfigPath -LauncherRoot $LauncherRoot
+        if (-not (Test-Path -LiteralPath $dbPath)) {
+            Write-Host "[INFO] 未找到会话数据库 ($dbPath)，跳过离线压缩。" -ForegroundColor Cyan
+            return $true
+        }
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        if ($null -eq $nodeCmd) {
+            Write-Host "[ERROR] 离线压缩失败：未找到 node 可执行文件（需要 Node >= 22.13）。" -ForegroundColor Red
+            return $false
+        }
+        $nodeVerRaw = (& $nodeCmd.Source -v 2>$null | Select-Object -First 1)
+        $verMatch = [regex]::Match([string]$nodeVerRaw, '^v(\d+)\.(\d+)\.')
+        if (-not $verMatch.Success) {
+            Write-Host "[ERROR] 离线压缩失败：无法识别 Node 版本 ($nodeVerRaw)，需要 Node >= 22.13。" -ForegroundColor Red
+            return $false
+        }
+        $major = [int]$verMatch.Groups[1].Value
+        $minor = [int]$verMatch.Groups[2].Value
+        if ($major -lt 22 -or ($major -eq 22 -and $minor -lt 13)) {
+            Write-Host "[ERROR] 离线压缩失败：当前 Node 版本为 $nodeVerRaw，需要 Node >= 22.13 以支持原生 node:sqlite。" -ForegroundColor Red
+            return $false
+        }
 
-    $beforeBytes = Get-SqliteBundleBytes -DbPath $dbPath
-    Write-Host "[INFO] 开始离线压缩会话数据库: $dbPath ($beforeBytes bytes)..." -ForegroundColor Cyan
-    # Keep JS snippet double-quote-free so Windows PowerShell 5.1 native argument quoting preserves it verbatim.
-    $compactJs = "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); try { db.exec('PRAGMA busy_timeout = 5000;'); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.exec('VACUUM;'); db.exec('PRAGMA optimize;'); } finally { db.close(); }"
-    $compactOutput = @(& $nodeCmd.Source --no-warnings -e $compactJs -- $dbPath 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        $errDetail = ($compactOutput | Out-String).Trim()
-        Write-Host "[ERROR] 离线 VACUUM 执行失败 (exit=$LASTEXITCODE): $errDetail" -ForegroundColor Red
+        $beforeBytes = Get-SqliteBundleBytes -DbPath $dbPath
+        Write-Host "[INFO] 开始离线压缩会话数据库: $dbPath ($beforeBytes bytes)..." -ForegroundColor Cyan
+        # Keep JS snippet double-quote-free so Windows PowerShell 5.1 native argument quoting preserves it verbatim.
+        $compactJs = "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); try { db.exec('PRAGMA busy_timeout = 5000;'); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.exec('VACUUM;'); db.exec('PRAGMA optimize;'); } finally { db.close(); }"
+        $compactOutput = @(& $nodeCmd.Source --no-warnings -e $compactJs -- $dbPath 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $errDetail = ($compactOutput | Out-String).Trim()
+            Write-Host "[ERROR] 离线 VACUUM 执行失败 (exit=$LASTEXITCODE): $errDetail" -ForegroundColor Red
+            return $false
+        }
+        $afterBytes = Get-SqliteBundleBytes -DbPath $dbPath
+        $freedBytes = $beforeBytes - $afterBytes
+        $beforeMb = [Math]::Round($beforeBytes / 1048576.0, 2)
+        $afterMb = [Math]::Round($afterBytes / 1048576.0, 2)
+        $freedMb = [Math]::Round($freedBytes / 1048576.0, 2)
+        Write-Host "[OK] 离线数据库压缩完成: $beforeBytes -> $afterBytes bytes (${beforeMb} MiB -> ${afterMb} MiB，释放 $freedBytes bytes / ${freedMb} MiB)。" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "[ERROR] 离线 VACUUM 过程出现异常: $($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
-    $afterBytes = Get-SqliteBundleBytes -DbPath $dbPath
-    $freedBytes = $beforeBytes - $afterBytes
-    $beforeMb = [Math]::Round($beforeBytes / 1048576.0, 2)
-    $afterMb = [Math]::Round($afterBytes / 1048576.0, 2)
-    $freedMb = [Math]::Round($freedBytes / 1048576.0, 2)
-    Write-Host "[OK] 离线数据库压缩完成: $beforeBytes -> $afterBytes bytes (${beforeMb} MiB -> ${afterMb} MiB，释放 $freedBytes bytes / ${freedMb} MiB)。" -ForegroundColor Green
-    return $true
 }
 
 if ($afterPids.Count -gt 0) {

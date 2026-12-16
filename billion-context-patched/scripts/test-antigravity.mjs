@@ -10,7 +10,7 @@ import * as nodeModule from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { REDLINE_TEST_SUITES } from "./check-fast.mjs";
+import { parseNodeTestSummary, REDLINE_TEST_SUITES } from "./check-fast.mjs";
 import {
     acquireLock,
     blockedMessage,
@@ -30,21 +30,26 @@ import {
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const patchedRoot = path.resolve(scriptDir, "..");
 
-const EXACT_SUITES = new Set([
+export const EXACT_SUITES = new Set([
     ...REDLINE_TEST_SUITES,
     "tests/agy-dart-enhancements.test.ts",
+    "tests/archive-reference-counts.test.ts",
     "tests/billing-web.test.ts",
+    "tests/bounded-storage-scale.test.ts",
     "tests/cli-export.test.ts",
     "tests/conflict-lifecycle.test.ts",
     "tests/conflict-remediation.test.ts",
     "tests/egress-signature-exclusion.test.ts",
+    "tests/issue1815-unknown-top-level-keys.test.ts",
     "tests/issue3572-web-jsonc-config.test.ts",
     "tests/issue6947-turn-final-writeback.test.ts",
     "tests/issue7156-pure-sqlite-refusal.test.ts",
     "tests/issue7156-storage-corruption.test.ts",
     "tests/protected-tools-config.test.ts",
+    "tests/route1-health-fixes.test.ts",
     "tests/routine-nudge-guard.test.ts",
     "tests/routing.test.ts",
+    "tests/runtime-audit-fixes-v218.test.ts",
     "tests/runtime-polish-and-compact.test.ts",
     "tests/sessions-dir-config.test.ts",
     "tests/snip-symbol-outline.test.ts",
@@ -53,6 +58,7 @@ const EXACT_SUITES = new Set([
 ]);
 
 const SUITE_PATTERNS = [
+    /^audit-.*\.test\.ts$/i,
     /^wave\d+.*\.test\.ts$/i,
     /^windows-launcher.*\.test\.ts$/i,
     /antigravity.*\.test\.ts$/i,
@@ -61,6 +67,14 @@ const SUITE_PATTERNS = [
     /^batch-prune-.*\.test\.ts$/i,
     /(?:^|-)google(?:[-.]|$).*\.test\.ts$/i,
 ];
+
+export function listMissingExactSuites(rootDir = patchedRoot) {
+    const missing = [];
+    for (const rel of EXACT_SUITES) {
+        if (!existsSync(path.join(rootDir, rel))) missing.push(rel);
+    }
+    return missing.sort();
+}
 
 export function discoverAntigravitySuites(rootDir = patchedRoot) {
     const testsDir = path.join(rootDir, "tests");
@@ -100,20 +114,64 @@ export function buildAntigravityTestArgs(suites, env = process.env) {
     ];
 }
 
+const SUMMARY_TAIL_LIMIT_CHARS = 65_536;
+
+export function verifyAntigravityTestSummary(output, exitCode = 0) {
+    const summary = parseNodeTestSummary(output);
+    if (exitCode !== 0) {
+        return { ok: false, reason: "nonzero-exit", summary };
+    }
+    if (!summary) {
+        return { ok: false, reason: "unparseable-summary", summary: null };
+    }
+    if (summary.tests <= 0) {
+        return { ok: false, reason: "zero-tests", summary };
+    }
+    if (summary.fail > 0) {
+        return { ok: false, reason: "failed-tests", summary };
+    }
+    if (summary.pass <= 0) {
+        return {
+            ok: false,
+            reason: summary.skipped > 0 ? "all-skipped" : "zero-pass",
+            summary,
+        };
+    }
+    return { ok: true, reason: "ok", summary };
+}
+
+function appendTail(prev, chunk) {
+    const next = prev + chunk;
+    return next.length > SUMMARY_TAIL_LIMIT_CHARS
+        ? next.slice(next.length - SUMMARY_TAIL_LIMIT_CHARS)
+        : next;
+}
+
 function spawnAntigravitySuite(args) {
     return new Promise((resolve) => {
         let child;
         try {
             child = spawn(process.execPath, args, {
                 cwd: patchedRoot,
-                stdio: "inherit",
+                stdio: ["inherit", "pipe", "pipe"],
                 windowsHide: true,
             });
         } catch (err) {
             console.error(`[test:antigravity] spawn failed: ${err instanceof Error ? err.message : String(err)}`);
-            resolve(1);
+            resolve({ code: 1, tailOutput: "" });
             return;
         }
+        let tailOutput = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+            process.stdout.write(chunk);
+            tailOutput = appendTail(tailOutput, chunk);
+        });
+        child.stderr.on("data", (chunk) => {
+            process.stderr.write(chunk);
+            tailOutput = appendTail(tailOutput, chunk);
+        });
         const onSignal = (sig) => {
             try {
                 child.kill(sig);
@@ -133,11 +191,11 @@ function spawnAntigravitySuite(args) {
         child.once("error", (err) => {
             cleanupSignals();
             console.error(`[test:antigravity] spawn failed: ${err.message}`);
-            resolve(1);
+            resolve({ code: 1, tailOutput });
         });
         child.once("close", (c, signal) => {
             cleanupSignals();
-            resolve(c === null ? (signal ? 1 : 0) : c);
+            resolve({ code: c === null ? (signal ? 1 : 0) : c, tailOutput });
         });
     });
 }
@@ -145,6 +203,13 @@ function spawnAntigravitySuite(args) {
 async function main() {
     const startMs = performance.now();
     const extraSuites = process.argv.slice(2).filter((arg) => !arg.startsWith("-"));
+    if (extraSuites.length === 0) {
+        const missingExact = listMissingExactSuites(patchedRoot);
+        if (missingExact.length > 0) {
+            console.error(`FAIL test:antigravity: missing EXACT_SUITES entries: ${missingExact.join(", ")}`);
+            process.exit(1);
+        }
+    }
     const suites = extraSuites.length > 0 ? extraSuites : discoverAntigravitySuites(patchedRoot);
     if (suites.length === 0) {
         console.error("FAIL test:antigravity: no matching suites discovered");
@@ -174,8 +239,11 @@ async function main() {
 
     console.log(`[test:antigravity] running ${suites.length} suite(s) via ${loader} (concurrency=${concurrency})`);
     let code = 1;
+    let tailOutput = "";
     try {
-        code = await spawnAntigravitySuite(args);
+        const runRes = await spawnAntigravitySuite(args);
+        code = runRes.code;
+        tailOutput = runRes.tailOutput;
     } finally {
         if (ownsLock) await releaseLock(lockPath, process.pid);
     }
@@ -190,12 +258,22 @@ async function main() {
         }
     }
 
+    const verdict = verifyAntigravityTestSummary(tailOutput, code);
+    if (code === 0 && !verdict.ok) {
+        console.error(
+            `FAIL test:antigravity: anti-false-green guard rejected run (${verdict.reason}; summary=${JSON.stringify(verdict.summary)})`,
+        );
+        code = 1;
+    }
+
     const secs = ((performance.now() - startMs) / 1000).toFixed(2);
     if (code !== 0) {
         console.error(`FAIL test:antigravity (${suites.length} suites, loader=${loader}, ${secs}s)`);
         process.exit(code);
     }
-    console.log(`PASS test:antigravity (${suites.length} suites, loader=${loader}, ${secs}s)`);
+    const s = verdict.summary;
+    const counts = s ? `${s.tests} tests, ${s.pass} pass, ${s.skipped} skipped, ` : "";
+    console.log(`PASS test:antigravity (${suites.length} suites, ${counts}loader=${loader}, ${secs}s)`);
 }
 
 const invoked = process.argv[1];

@@ -609,7 +609,7 @@ function Test-BiliSessionsReadOnly {
         if (Test-NtfsExplicitDenyOnDir -DirPath $probe) {
             return [PSCustomObject]@{ Status = 'FAIL'; Detail = "sessions parent directory has explicit NTFS Deny ACL ($probe)" }
         }
-        return [PSCustomObject]@{ Status = 'WARN'; Detail = "sessions directory not initialized yet ($SessionsDir); parent NTFS access ok" }
+        return [PSCustomObject]@{ Status = 'PASS'; Detail = "sessions directory not initialized yet ($SessionsDir, fresh state); parent NTFS access ok" }
     }
 
     # Strictly read-only directory access check (zero files written)
@@ -728,6 +728,7 @@ function Invoke-BiliDiagnose {
     }
 
     # 1. Node.js version (>= 22.13)
+    $nodeOk = $false
     $nodeExe = $NodeExeOverride
     if ([string]::IsNullOrWhiteSpace($nodeExe)) {
         $nodeCmd = Get-Command 'node' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -747,6 +748,7 @@ function Invoke-BiliDiagnose {
             $maj = [int]$m.Groups[1].Value
             $min = [int]$m.Groups[2].Value
             if ($maj -gt 22 -or ($maj -eq 22 -and $min -ge 13)) {
+                $nodeOk = $true
                 & $addCheck 'Node.js' 'PASS' "$($verRaw.Trim()) (>= 22.13 ok)"
             } else {
                 & $addCheck 'Node.js' 'FAIL' "$($verRaw.Trim()) is below required minimum v22.13.0 (native node:sqlite)"
@@ -755,13 +757,31 @@ function Invoke-BiliDiagnose {
     }
 
     # 2. dist/index.js existence & freshness vs src/
+    $distIsRealBundle = $false
+    $needsDepsHint = $false
+    if ($RepoDir -and (Test-Path -LiteralPath $RepoDir -PathType Container)) {
+        $hasRootModules = Test-Path -LiteralPath (Join-Path $RepoDir 'node_modules') -PathType Container
+        $hasKernelDir = Test-Path -LiteralPath (Join-Path $RepoDir 'kernel') -PathType Container
+        $hasKernelModules = (-not $hasKernelDir) -or (Test-Path -LiteralPath (Join-Path $RepoDir 'kernel\node_modules') -PathType Container)
+        if (-not $hasRootModules -or -not $hasKernelModules) {
+            $needsDepsHint = $true
+        }
+    }
+    $buildRepairHint = if ($needsDepsHint) {
+        'run npm install && npm --prefix kernel install && npm run build in billion-context-patched'
+    } else {
+        'run npm run build in billion-context-patched'
+    }
     if (-not $EntryJs -or -not (Test-Path -LiteralPath $EntryJs -PathType Leaf)) {
-        & $addCheck 'Build' 'FAIL' "dist/index.js missing ($EntryJs); run npm run build in billion-context-patched"
+        & $addCheck 'Build' 'FAIL' "dist/index.js missing ($EntryJs); $buildRepairHint"
     } else {
         $distItem = Get-Item -LiteralPath $EntryJs -ErrorAction SilentlyContinue
         if ($null -eq $distItem -or $distItem.Length -le 0) {
-            & $addCheck 'Build' 'FAIL' "dist/index.js is empty ($EntryJs); run npm run build in billion-context-patched"
+            & $addCheck 'Build' 'FAIL' "dist/index.js is empty ($EntryJs); $buildRepairHint"
         } else {
+            if ([int64]$distItem.Length -ge 4096) {
+                $distIsRealBundle = $true
+            }
             $distUtc = $distItem.LastWriteTimeUtc
             $newestSrcUtc = [DateTime]::MinValue
             $newestSrcRel = ''
@@ -847,7 +867,42 @@ function Invoke-BiliDiagnose {
         if ($parsedCfgObj.PSObject.Properties['autoUpdate'] -and $parsedCfgObj.autoUpdate -eq $true) {
             $cfgWarnings.Add('autoUpdate is true (ignored — auto-update removed; set false to silence)')
         }
-        if ($parsedCfgObj.PSObject.Properties['storage'] -and $null -ne $parsedCfgObj.storage -and $parsedCfgObj.storage.PSObject.Properties['walJournalSizeLimitBytes']) {
+        foreach ($objKey in @('compress', 'providers', 'sessions', 'storage', 'billing', 'guardrails')) {
+            if ($parsedCfgObj.PSObject.Properties[$objKey] -and $null -ne $parsedCfgObj.$objKey -and -not ($parsedCfgObj.$objKey -is [PSCustomObject])) {
+                $cfgProblems.Add("$objKey must be a JSON object")
+            }
+        }
+        if ($nodeOk -and $distIsRealBundle) {
+            try {
+                $valOut = (& $nodeExe --no-warnings $EntryJs validate-config $ConfigFile --json 2>$null | Out-String).Trim()
+                if ($valOut -and $valOut.StartsWith('{')) {
+                    $valJson = ConvertFrom-Json $valOut -ErrorAction Stop
+                    if ($null -ne $valJson) {
+                        if ($valJson.PSObject.Properties['errors'] -and $null -ne $valJson.errors) {
+                            foreach ($eMsg in @($valJson.errors)) {
+                                $sMsg = [string]$eMsg
+                                if (-not [string]::IsNullOrWhiteSpace($sMsg) -and -not ($cfgProblems -contains $sMsg)) {
+                                    $cfgProblems.Add($sMsg)
+                                }
+                            }
+                        }
+                        if ($valJson.PSObject.Properties['warnings'] -and $null -ne $valJson.warnings) {
+                            foreach ($wMsg in @($valJson.warnings)) {
+                                $sMsg = [string]$wMsg
+                                if ([string]::IsNullOrWhiteSpace($sMsg)) { continue }
+                                if ($sMsg -eq 'inert upstream-only key(s) in Antigravity mode: autoUpdate' -and ($cfgWarnings | Where-Object { $_ -like 'autoUpdate is true*' })) {
+                                    continue
+                                }
+                                if (-not ($cfgWarnings -contains $sMsg)) {
+                                    $cfgWarnings.Add($sMsg)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+        if ($parsedCfgObj.PSObject.Properties['storage'] -and ($parsedCfgObj.storage -is [PSCustomObject]) -and $parsedCfgObj.storage.PSObject.Properties['walJournalSizeLimitBytes']) {
             [int64]$cfgWalCap = 0
             if ([int64]::TryParse([string]$parsedCfgObj.storage.walJournalSizeLimitBytes, [ref]$cfgWalCap) -and $cfgWalCap -gt 0) {
                 $walWarnBytes = [Math]::Max([int64]33554432, [int64]($cfgWalCap * 2))
@@ -936,12 +991,24 @@ function Invoke-BiliDiagnose {
         }
     }
     $cloudCodeEnv = Get-BiliEnvValue -Name 'CLOUD_CODE_URL' -EnvOverride $EnvOverride
+    $inheritedMatchingCloudCode = $false
+    $safeInheritedCloudCode = ''
     if (-not [string]::IsNullOrWhiteSpace($cloudCodeEnv)) {
-        $safeCc = Format-RedactedProxyUrl -RawUrl $cloudCodeEnv
-        $proxyEnvIssues.Add("CLOUD_CODE_URL=$safeCc (present in ambient env; launcher prefers process-scoped injection)")
+        $trimmedCc = $cloudCodeEnv.Trim()
+        $expectedHostPattern = if ($effectiveUrlHost -eq '[::1]') { '\[::1\]' } else { '(?:127\.0\.0\.1|localhost)' }
+        $expectedCcPattern = "(?i)^http://${expectedHostPattern}:${effectivePort}/bili/https://daily-cloudcode-pa\.googleapis\.com/?$"
+        $safeCc = Format-RedactedProxyUrl -RawUrl $trimmedCc
+        if ($trimmedCc -match $expectedCcPattern) {
+            $inheritedMatchingCloudCode = $true
+            $safeInheritedCloudCode = $safeCc
+        } else {
+            $proxyEnvIssues.Add("CLOUD_CODE_URL=$safeCc (present in ambient env; launcher prefers process-scoped injection)")
+        }
     }
     if ($proxyEnvIssues.Count -gt 0) {
         & $addCheck 'Proxy Env' 'WARN' ($proxyEnvIssues -join '; ')
+    } elseif ($inheritedMatchingCloudCode) {
+        & $addCheck 'Proxy Env' 'PASS' "CLOUD_CODE_URL=$safeInheritedCloudCode (matches active bili proxy; inherited from Antigravity terminal)"
     } else {
         & $addCheck 'Proxy Env' 'PASS' 'no conflicting HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/CLOUD_CODE_URL in environment'
     }
