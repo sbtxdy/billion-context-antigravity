@@ -1117,7 +1117,7 @@ function Start-BiliProxy {
 
     $nodeCmd = Get-Command 'node' -ErrorAction SilentlyContinue | Select-Object -First 1
     $nodeExe = if ($nodeCmd -and $nodeCmd.Source) { $nodeCmd.Source } else { 'node' }
-    $nodeArgs = @($EntryJs, 'start', '--port', "$Port", '--config', $ConfigFile, '--no-auto-update')
+    $nodeArgs = @($EntryJs, 'start', '--host', $BindHost, '--port', "$Port", '--config', $ConfigFile, '--no-auto-update')
 
     $prevAcpAutoUpdate = $env:ACP_AUTO_UPDATE
     $prevBiliAutoUpdate = $env:BILI_AUTO_UPDATE
@@ -1151,7 +1151,7 @@ function Start-BiliProxy {
         }
         if ($null -eq $proc -and $null -eq $earlyDetachedExit) {
             $proc = Start-Process -FilePath 'node' `
-                -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
+                -ArgumentList "`"$EntryJs`" start --host $BindHost --port $Port --config `"$ConfigFile`" --no-auto-update" `
                 -WorkingDirectory $RepoDir `
                 -WindowStyle Hidden `
                 -RedirectStandardError $startupErrFile `
@@ -1283,7 +1283,7 @@ function Start-SupervisedProxyChild {
         $env:ACP_AUTO_UPDATE = '0'
         $env:BILI_AUTO_UPDATE = '0'
         $proc = Start-Process -FilePath $nodeExe `
-            -ArgumentList "`"$EntryJs`" start --port $Port --config `"$ConfigFile`" --no-auto-update" `
+            -ArgumentList "`"$EntryJs`" start --host $BindHost --port $Port --config `"$ConfigFile`" --no-auto-update" `
             -WorkingDirectory $RepoDir `
             -WindowStyle Hidden `
             -RedirectStandardError $startupErrFile `
@@ -1454,14 +1454,18 @@ if (-not (Enter-LauncherMutex -TargetPort $Port)) {
 }
 
 if ($Supervised -and -not (Enter-SupervisorMutex -TargetPort $Port)) {
-    Exit-LauncherMutex
-    $supBusyMsg = "检测到端口 $Port 已有另一个 -Supervised 守护进程正在运行，无需重复启动。"
-    Write-Host "[WARN] $supBusyMsg" -ForegroundColor Yellow
-    if ($Gui) {
-        $null = Show-GuiMessage -Message $supBusyMsg -Buttons 0
-        exit 0
+    if ($ProxyOnly) {
+        Exit-LauncherMutex
+        $supBusyMsg = "检测到端口 $Port 已有另一个 -Supervised 守护进程正在运行，无需重复启动。"
+        Write-Host "[WARN] $supBusyMsg" -ForegroundColor Yellow
+        if ($Gui) {
+            $null = Show-GuiMessage -Message $supBusyMsg -Buttons 0
+            exit 0
+        }
+        exit 2
     }
-    exit 2
+    Write-Host "[INFO] 检测到端口 $Port 已有另一个 -Supervised 守护进程在运行，将复用现有守护进程并继续启动 Antigravity 桌面版。" -ForegroundColor Cyan
+    $Supervised = $false
 }
 
 try {
@@ -1649,7 +1653,7 @@ if ($Supervised) {
             exit 0
         }
         try { $null = $attachedProc.Handle } catch {}
-        $attachedHasPidFile = Test-Path -LiteralPath $PidFile -PathType Leaf
+        $attachedHasPidFile = (Test-Path -LiteralPath $PidFile -PathType Leaf) -and (Test-PidFileStillOwned -PidFile $PidFile -ExpectedPid $attachedProc.Id)
         Exit-LauncherMutex
         if (-not $ProxyOnly) {
             Start-AntigravityDesktopProcess
@@ -1666,10 +1670,6 @@ if ($Supervised) {
         if (-not $ProxyOnly) {
             Start-AntigravityDesktopProcess
         }
-    }
-
-    if ($ProxyOnly -and $needStartProxy) {
-        Exit-LauncherMutex
     }
 
     $supResult = Invoke-BiliSupervisorLoop `

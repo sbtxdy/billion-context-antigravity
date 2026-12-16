@@ -48,9 +48,9 @@
 ├── bili-antigravity.json          # Antigravity 专用代理预设配置
 ├── launch-antigravity.cmd         # 终端入口：启动代理并以代理模式打开 Antigravity
 ├── launch-antigravity-silent.vbs  # 静默弹窗入口（适合放桌面快捷方式）
-├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -ReloadConfig / -ForceRestart / -IdleWaitTimeoutSec / -Gui / -Port）
+├── launch-antigravity.ps1         # 核心启动脚本（支持 -Restart / -ProxyOnly / -RestartProxy / -ReloadConfig / -ForceRestart / -IdleWaitTimeoutSec / -Gui / -Port / -AntigravityExe / -Diagnose / -Supervised / -NoTray / -InstallDesktopShortcut / -InstallStartupShortcut / -RemoveShortcuts / -ShortcutTargetDir）
 ├── stop-bili-proxy.cmd            # 停止本地代理入口
-├── stop-bili-proxy.ps1            # 优雅停机与残留进程清理脚本
+├── stop-bili-proxy.ps1            # 优雅停机、残留进程清理与离线压缩（-CompactDb）脚本
 ├── open-bili-dashboard.cmd        # 打开本地监控面板 (http://127.0.0.1:8787/__bili/)
 ├── LICENSE                        # MIT License + 上游产品署名条款
 └── billion-context-patched/       # 打补丁与增强后的 billion-context + acp-kernel 源码与测试
@@ -107,13 +107,23 @@ npm run build
   # 重建 dist/index.js 或配置需重启生效后重启本地代理（默认等待活跃请求空闲，加 -ForceRestart 可强制中断）
   .\launch-antigravity.ps1 -ProxyOnly -RestartProxy
 
-  # 自定义监听端口（默认 8787）
-  .\launch-antigravity.ps1 -Port 8787
+  # 自定义监听端口（默认 8787）或手动指定 Antigravity.exe 路径
+  .\launch-antigravity.ps1 -Port 8787 -AntigravityExe "C:\Path\To\Antigravity.exe"
+
+  # 只读环境/配置/端口/数据库体检诊断（不写文件、不改注册表）
+  .\launch-antigravity.ps1 -Diagnose
+
+  # 守护模式（异常退出自动退避重启与熔断；加 -NoTray 禁用托盘气泡）
+  .\launch-antigravity.ps1 -ProxyOnly -Supervised -NoTray
+
+  # 创建或移除用户桌面 / 登录自启快捷方式（可用 -ShortcutTargetDir 指定目标目录）
+  .\launch-antigravity.ps1 -InstallDesktopShortcut -InstallStartupShortcut -Supervised
+  .\launch-antigravity.ps1 -RemoveShortcuts
   ```
 
 ### 3. 查看监控与停止代理
 - **实时面板**：双击 `open-bili-dashboard.cmd` 或访问 `http://127.0.0.1:8787/__bili/`
-- **停止代理**：双击 `stop-bili-proxy.cmd` 或运行 `.\stop-bili-proxy.ps1`
+- **停止代理**：双击 `stop-bili-proxy.cmd` 或运行 `.\stop-bili-proxy.ps1`；停机后离线执行 SQLite `VACUUM` 物理缩容可运行 `.\stop-bili-proxy.ps1 -CompactDb`
 - **切回官方直连**：完全退出 Antigravity 后，直接点击系统原版 Antigravity 图标打开即可。
 
 ### 4. 更新到最新版本
@@ -141,7 +151,7 @@ cd ..
 
 - `host` / `port` / `logFile`：仅绑定本机回环；相对路径 `"./bili.log"` 按 `bili-antigravity.json` 所在目录解析，写入仓库根目录下的 `bili.log`。
 - `compress`：集中控制 CCR、入站清洗与脱敏、压缩审计、Batch Prune / 无损 Snip 与 `absorb`（默认关闭，开启后代理通道以 `inline-summary` 就地留存摘要并剥离原图）；老配置中若残留已下线键（如 `outputSteering`）仍静默兼容。
-- `sessions.gc`：开启双阈值自动安全清理，严格守护在途与常驻活会话；在线清理仅归还 SQLite 库内复用页，物理缩容需停机离线执行 `VACUUM`；看板手动「立即安全清理」仅清理超期未压缩会话，严格保留已压缩会话。
+- `sessions.gc`：开启双阈值自动安全清理，严格守护在途与常驻活会话；在线清理仅归还 SQLite 库内复用页，物理缩容需停机离线执行 `.\stop-bili-proxy.ps1 -CompactDb`（内部执行 `VACUUM`）；看板手动「立即安全清理」仅清理超期未压缩会话，严格保留已压缩会话。
 - `providers["https://daily-cloudcode-pa.googleapis.com"]`：预设 Antigravity 通道 Gemini 4 与 Vertex Claude 双线定标、TTL 校准冷缓存归档及 `priceProfile` 缓存读写定价，可直接按需修改 [`bili-antigravity.json`](./bili-antigravity.json) 并通过 `launch-antigravity.ps1` `-ProxyOnly -ReloadConfig` 热重载。
 
 ---

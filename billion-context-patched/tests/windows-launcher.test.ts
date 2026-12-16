@@ -10,12 +10,14 @@ import {
     mkdtempSync,
     readFileSync,
     rmSync,
+    statSync,
     utimesSync,
     writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { defaultConfig } from "acp-kernel";
 import { loadOptions } from "../src/config.ts";
@@ -1025,7 +1027,7 @@ function Stop-Process {
             writeFileSync(cfgPath, JSON.stringify({ host: "localhost", port: 18789 }, null, 2), "utf8");
             const rCustom = runDash();
             assert.equal(rCustom.status, 0, rCustom.stderr || rCustom.stdout);
-            assert.equal(rCustom.stdout.trim(), "http://localhost:18789/__bili/");
+            assert.equal(rCustom.stdout.trim(), "http://127.0.0.1:18789/__bili/");
 
             writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port: 9876 }, null, 2), "utf8");
             const rPortOnly = runDash();
@@ -1291,6 +1293,7 @@ $stopListeningV6 = Test-PortListening -ListenPort 19111
     v6Host = $epV6.Host
     v6UrlHost = $epV6.UrlHost
     v6Port = $epV6.Port
+    lhHost = $epLh.Host
     lhUrlHost = $epLh.UrlHost
     lhPort = $epLh.Port
     badHostUrl = $epBadHost.UrlHost
@@ -1308,7 +1311,8 @@ $stopListeningV6 = Test-PortListening -ListenPort 19111
                 assert.equal(parsed.v6Host, "::1");
                 assert.equal(parsed.v6UrlHost, "[::1]");
                 assert.equal(parsed.v6Port, 19111);
-                assert.equal(parsed.lhUrlHost, "localhost");
+                assert.equal(parsed.lhHost, "127.0.0.1", "localhost must normalize to IPv4 127.0.0.1 matching src/config.ts");
+                assert.equal(parsed.lhUrlHost, "127.0.0.1", "localhost UrlHost must normalize to 127.0.0.1 to avoid IPv6 ::1 probe stall");
                 assert.equal(parsed.lhPort, 19112);
                 assert.equal(parsed.badHostUrl, "127.0.0.1", "non-loopback host must fall back to 127.0.0.1");
                 assert.equal(parsed.badHostPort, 19113);
@@ -1390,11 +1394,11 @@ test("AC-R2-7: open-bili-dashboard.cmd parses JSONC trailing commas, ::1, and no
                 assert.equal(rExternal.status, 0, rExternal.stderr || rExternal.stdout);
                 assert.equal(rExternal.stdout.trim(), "http://127.0.0.1:19889/__bili/");
 
-                // 4. Invalid/float port must fall back to 8787
+                // 4. Invalid/float port must fall back to 8787 (and localhost normalizes to 127.0.0.1)
                 writeFileSync(cfgPath, '{\n  "host": "localhost",\n  "port": 8787.5,\n}\n', "utf8");
                 const rBadPort = runDash();
                 assert.equal(rBadPort.status, 0, rBadPort.stderr || rBadPort.stdout);
-                assert.equal(rBadPort.stdout.trim(), "http://localhost:8787/__bili/");
+                assert.equal(rBadPort.stdout.trim(), "http://127.0.0.1:8787/__bili/");
             } finally {
                 rmSync(tmpDir, { recursive: true, force: true });
             }
@@ -3205,5 +3209,366 @@ exit $LASTEXITCODE
             try { realChild.kill("SIGKILL"); } catch { /* best-effort */ }
         }
         rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("WIN-1 & WIN-6: stop-bili-proxy.ps1 -CompactDb succeeds on pwsh and PS 5.1 and resolves relative sessions.dir against configDir without ~/ expansion", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(exe, async () => {
+            const outerTmp = mkdtempSync(path.join(os.tmpdir(), "bili-win1-win6-"));
+            // Include a space in sandbox root to verify quoting across PS 5.1 & PS 7
+            const sandbox = path.join(outerTmp, "launcher dir");
+            mkdirSync(sandbox, { recursive: true });
+            copySandboxCommon(sandbox);
+            const sandboxStop = path.join(sandbox, "stop-bili-proxy.ps1");
+            copyFileSync(STOP_PS1, sandboxStop);
+
+            // Pick a free ephemeral port so stop-bili-proxy.ps1 never touches 8787
+            const probeSrv = await startMockLoopbackServer((_req, res) => { res.writeHead(404); res.end(); });
+            const unusedPort = probeSrv.port;
+            await probeSrv.close();
+
+            const cfgDirSessions = path.join(sandbox, "rel-sessions");
+            const patchedDecoySessions = path.join(sandbox, "billion-context-patched", "rel-sessions");
+            mkdirSync(cfgDirSessions, { recursive: true });
+            mkdirSync(patchedDecoySessions, { recursive: true });
+
+            const targetDbPath = path.join(cfgDirSessions, "index.db");
+            const decoyDbPath = path.join(patchedDecoySessions, "index.db");
+
+            // Create bloated WAL SQLite DBs in both locations so VACUUM shrinks only targetDbPath
+            const createBloatedDb = (dbFile: string) => {
+                const db = new DatabaseSync(dbFile);
+                try {
+                    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE bloat (id INTEGER PRIMARY KEY, payload TEXT);");
+                    const stmt = db.prepare("INSERT INTO bloat (payload) VALUES (?)");
+                    const chunk = "x".repeat(4096);
+                    for (let i = 0; i < 64; i++) stmt.run(chunk);
+                    db.exec("DELETE FROM bloat WHERE id > 1;");
+                } finally {
+                    db.close();
+                }
+            };
+            createBloatedDb(targetDbPath);
+            createBloatedDb(decoyDbPath);
+
+            const targetSizeBefore = statSync(targetDbPath).size;
+            const decoySizeBefore = statSync(decoyDbPath).size;
+            assert.ok(targetSizeBefore > 100_000, `expected bloated target DB, got ${targetSizeBefore}`);
+
+            const cfgPath = path.join(sandbox, "bili-antigravity.json");
+            writeFileSync(
+                cfgPath,
+                JSON.stringify({ host: "127.0.0.1", port: unusedPort, sessions: { dir: "./rel-sessions" } }, null, 2),
+                "utf8",
+            );
+
+            // Build clean env without BILI_SESSIONS_DIR / XDG_DATA_HOME so config.sessions.dir takes effect
+            const cleanEnv: NodeJS.ProcessEnv = {};
+            for (const [k, v] of Object.entries(process.env)) {
+                const u = k.toUpperCase();
+                if (u === "BILI_SESSIONS_DIR" || u === "XDG_DATA_HOME") continue;
+                cleanEnv[k] = v;
+            }
+
+            try {
+                const compactRes = await runPsFileAsync(
+                    exe,
+                    sandboxStop,
+                    ["-CompactDb", "-Port", String(unusedPort)],
+                    { cwd: sandbox, env: cleanEnv, timeoutMs: 25_000 },
+                );
+                assert.equal(compactRes.status, 0, `${exe} -CompactDb failed:\nSTDOUT:\n${compactRes.stdout}\nSTDERR:\n${compactRes.stderr}`);
+                assert.match(compactRes.stdout, /离线数据库压缩完成/);
+
+                const targetSizeAfter = statSync(targetDbPath).size;
+                const decoySizeAfter = statSync(decoyDbPath).size;
+                assert.ok(
+                    targetSizeAfter < targetSizeBefore / 2,
+                    `configDir relative DB must shrink via VACUUM (${targetSizeBefore} -> ${targetSizeAfter})`,
+                );
+                assert.equal(
+                    decoySizeAfter,
+                    decoySizeBefore,
+                    "decoy DB under billion-context-patched/ must remain untouched when config.sessions.dir is relative",
+                );
+
+                // Verify ~/... is NOT expanded to USERPROFILE (matches src/paths.ts:139 path.resolve(dirname(file), entry))
+                const tildeCfg = path.join(sandbox, "tilde-cfg.json");
+                writeFileSync(tildeCfg, JSON.stringify({ sessions: { dir: "~/literal-tilde" } }), "utf8");
+                const resolveScript = `
+$ErrorActionPreference = 'Stop'
+. ${psQuote(path.join(sandbox, "billion-context-patched", "scripts", "bili-launcher-common.ps1"))}
+${psLoadFunctions([sandboxStop], ["Resolve-BiliSessionsDbPath"])}
+$d1 = Resolve-BiliSessionsDir -ConfigPath ${psQuote(cfgPath)} -LauncherRoot ${psQuote(sandbox)} -EnvOverride @{}
+$d2 = Resolve-BiliSessionsDir -ConfigPath ${psQuote(tildeCfg)} -LauncherRoot ${psQuote(sandbox)} -EnvOverride @{}
+$db2 = Resolve-BiliSessionsDbPath -ConfigPath ${psQuote(tildeCfg)} -LauncherRoot ${psQuote(sandbox)}
+[PSCustomObject]@{ d1 = $d1; d2 = $d2; db2 = $db2 } | ConvertTo-Json -Compress
+`;
+                const resolveRes = await runPsInlineAsync(exe, resolveScript, { cwd: sandbox, env: cleanEnv });
+                assert.equal(resolveRes.status, 0, resolveRes.stderr || resolveRes.stdout);
+                const resolved = JSON.parse(resolveRes.stdout.trim()) as { d1: string; d2: string; db2: string };
+                assert.equal(path.normalize(resolved.d1).toLowerCase(), path.normalize(cfgDirSessions).toLowerCase());
+                const expectedTilde = path.resolve(sandbox, "~/literal-tilde");
+                assert.equal(path.normalize(resolved.d2).toLowerCase(), path.normalize(expectedTilde).toLowerCase());
+                assert.equal(path.normalize(resolved.db2).toLowerCase(), path.normalize(path.join(expectedTilde, "index.db")).toLowerCase());
+            } finally {
+                rmSync(outerTmp, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
+test("WIN-2 & WIN-4: localhost config probes IPv4-only server without ::1 timeout and Start-BiliProxy passes clamped --host across normal and detached paths", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    // Part A: WIN-2 live IPv4-only server probe when bili-antigravity.json specifies "host": "localhost"
+    let healthHits = 0;
+    const ipv4Srv = await startMockLoopbackServer((req, res) => {
+        if (req.url === "/__bili/health") {
+            healthHits++;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    const dashTmp = mkdtempSync(path.join(os.tmpdir(), "bili-win2-dash-"));
+    try {
+        const dashPath = path.join(dashTmp, "open-bili-dashboard.cmd");
+        const autoStartMarker = path.join(dashTmp, "unexpected-autostart.txt");
+        copyFileSync(DASHBOARD_CMD, dashPath);
+        writeFileSync(
+            path.join(dashTmp, "bili-antigravity.json"),
+            JSON.stringify({ host: "localhost", port: ipv4Srv.port }),
+            "utf8",
+        );
+        writeFileSync(
+            path.join(dashTmp, "launch-antigravity.ps1"),
+            `param([switch]$ProxyOnly)\n[System.IO.File]::WriteAllText(${psQuote(autoStartMarker)}, 'CALLED')\nexit 0\n`,
+            "utf8",
+        );
+
+        const runCmdAsync = (args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number }) =>
+            new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+                const child = spawn("cmd.exe", args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+                let stdout = "";
+                let stderr = "";
+                child.stdout?.on("data", (d) => { stdout += d.toString("utf8"); });
+                child.stderr?.on("data", (d) => { stderr += d.toString("utf8"); });
+                const timer = setTimeout(() => {
+                    try { child.kill("SIGKILL"); } catch { /* ignore */ }
+                    reject(new Error(`cmd.exe timed out`));
+                }, opts.timeoutMs ?? 15_000);
+                child.on("error", (err) => { clearTimeout(timer); reject(err); });
+                child.on("close", (code) => { clearTimeout(timer); resolve({ status: code, stdout, stderr }); });
+            });
+
+        // Node health path + PS-only (:health_ps) path must both succeed against IPv4-only server
+        const sysRoot = process.env.SystemRoot ?? "C:\\Windows";
+        const psOnlyPath = `${path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0")};${path.join(sysRoot, "System32")}`;
+        for (const [label, env] of [
+            ["node-path", { ...process.env, BILI_DASHBOARD_SKIP_OPEN: "1" }],
+            ["ps51-health-path", { ...withEnvPath(psOnlyPath), BILI_DASHBOARD_SKIP_OPEN: "1" }],
+        ] as const) {
+            const beforeHits = healthHits;
+            const res = await runCmdAsync(["/c", dashPath], { cwd: dashTmp, env });
+            assert.equal(res.status, 0, `${label}: ${res.stderr || res.stdout}`);
+            assert.ok(healthHits > beforeHits, `${label}: open-bili-dashboard.cmd must probe IPv4 127.0.0.1 health endpoint`);
+            assert.equal(existsSync(autoStartMarker), false, `${label}: healthy IPv4 proxy must not trigger auto-start on localhost config`);
+        }
+
+        for (const exe of shells) {
+            await t.test(`${exe}: WIN-2 launch-antigravity.ps1 localhost config probes IPv4 server cleanly`, async () => {
+                const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win2-launch-"));
+                try {
+                    copySandboxCommon(sandbox);
+                    const sandboxLaunch = path.join(sandbox, "launch-antigravity.ps1");
+                    copyFileSync(LAUNCH_PS1, sandboxLaunch);
+                    copyFileSync(STOP_PS1, path.join(sandbox, "stop-bili-proxy.ps1"));
+                    const fakeEntry = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                    mkdirSync(path.dirname(fakeEntry), { recursive: true });
+                    writeFileSync(fakeEntry, "// stub\n", "utf8");
+                    const tOld = new Date(Date.now() - 120_000);
+                    utimesSync(fakeEntry, tOld, tOld);
+                    const cfgPath = path.join(sandbox, "bili-antigravity.json");
+                    writeFileSync(cfgPath, JSON.stringify({ host: "localhost", port: ipv4Srv.port }), "utf8");
+                    utimesSync(cfgPath, tOld, tOld);
+
+                    const beforeHits = healthHits;
+                    const wrapper = `
+function Get-Process { [CmdletBinding()] param([int[]]$Id, [string[]]$Name) return @() }
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$LocalAddress, [int]$LocalPort, [string]$State) return @() }
+& ${psQuote(sandboxLaunch)} -ProxyOnly
+`;
+                    const t0 = Date.now();
+                    const res = await runPsInlineAsync(exe, wrapper, { cwd: sandbox });
+                    const elapsed = Date.now() - t0;
+                    assert.equal(res.status, 0, res.stderr || res.stdout);
+                    assert.ok(healthHits > beforeHits, "launch-antigravity.ps1 must reach IPv4-only health server for host=localhost");
+                    assert.match(res.stdout, new RegExp(`127\\.0\\.0\\.1:${ipv4Srv.port}`));
+                    assert.ok(elapsed < 10_000, `localhost probe must not stall on IPv6 ::1 (elapsed=${elapsed}ms)`);
+                } finally {
+                    rmSync(sandbox, { recursive: true, force: true });
+                }
+            });
+
+            // Part B: WIN-4 Start-BiliProxy passes clamped loopback --host in both normal and detached launch paths
+            await t.test(`${exe}: WIN-4 Start-BiliProxy passes --host 127.0.0.1 even with non-loopback config and ACP_HOST`, async () => {
+                for (const detached of [false, true]) {
+                    const sandbox = mkdtempSync(path.join(os.tmpdir(), `bili-win4-${detached ? "det" : "std"}-`));
+                    const portProbe = await startMockLoopbackServer((_req, res) => { res.writeHead(404); res.end(); });
+                    const port = portProbe.port;
+                    await portProbe.close();
+
+                    const argvFile = path.join(sandbox, "child-argv.json");
+                    const pidFile = path.join(sandbox, "bili-proxy.pid");
+                    let childPid: number | null = null;
+                    try {
+                        copySandboxCommon(sandbox);
+                        const sandboxLaunch = path.join(sandbox, "launch-antigravity.ps1");
+                        copyFileSync(LAUNCH_PS1, sandboxLaunch);
+                        copyFileSync(STOP_PS1, path.join(sandbox, "stop-bili-proxy.ps1"));
+                        const fakeEntry = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                        mkdirSync(path.dirname(fakeEntry), { recursive: true });
+                        writeFileSync(
+                            fakeEntry,
+                            `
+const fs = require("node:fs");
+const http = require("node:http");
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), "utf8");
+const hostIdx = process.argv.indexOf("--host");
+const bindHost = hostIdx >= 0 ? process.argv[hostIdx + 1] : "MISSING";
+const srv = http.createServer((req, res) => {
+    if (req.url === "/__bili/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, bindHost }));
+        return;
+    }
+    if (req.method === "POST" && req.url === "/__bili/shutdown") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        srv.close(() => process.exit(0));
+        return;
+    }
+    res.writeHead(404);
+    res.end();
+});
+srv.listen(${port}, bindHost === "127.0.0.1" ? "127.0.0.1" : "127.0.0.1");
+`,
+                            "utf8",
+                        );
+                        // Non-loopback host in config + ambient non-loopback ACP_HOST must both be clamped via explicit --host 127.0.0.1
+                        writeFileSync(
+                            path.join(sandbox, "bili-antigravity.json"),
+                            JSON.stringify({ host: "192.168.1.99", port }),
+                            "utf8",
+                        );
+
+                        const env: NodeJS.ProcessEnv = {
+                            ...process.env,
+                            ACP_HOST: "192.168.1.99",
+                            BILI_FORCE_DETACHED_LAUNCH: detached ? "1" : "0",
+                        };
+                        // Listen on "exit" (not "close") and destroy stdio pipes immediately:
+                        // in the non-detached Start-Process path, the background node proxy inherits
+                        // the launcher's stdout handle until shut down, which would otherwise block "close".
+                        const launchRes = await new Promise<PsRunResult>((resolve, reject) => {
+                            const child = spawn(
+                                exe,
+                                ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", sandboxLaunch, "-ProxyOnly"],
+                                { cwd: sandbox, env, stdio: ["ignore", "pipe", "pipe"] },
+                            );
+                            let stdout = "";
+                            let stderr = "";
+                            child.stdout.setEncoding("utf8");
+                            child.stderr.setEncoding("utf8");
+                            child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+                            child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+                            const timer = setTimeout(() => {
+                                try { child.kill("SIGKILL"); } catch { /* best-effort */ }
+                                child.stdout.destroy();
+                                child.stderr.destroy();
+                                reject(new Error(`${exe} (detached=${detached}) timed out after 25000ms`));
+                            }, 25_000);
+                            child.once("error", (err) => {
+                                clearTimeout(timer);
+                                child.stdout.destroy();
+                                child.stderr.destroy();
+                                reject(err);
+                            });
+                            child.once("exit", (code) => {
+                                clearTimeout(timer);
+                                setTimeout(() => {
+                                    child.stdout.destroy();
+                                    child.stderr.destroy();
+                                    resolve({ status: code, stdout, stderr });
+                                }, 50);
+                            });
+                        });
+                        assert.equal(launchRes.status, 0, `detached=${detached}: ${launchRes.stderr || launchRes.stdout}`);
+                        if (existsSync(pidFile)) {
+                            const n = Number(readFileSync(pidFile, "utf8").trim());
+                            if (Number.isInteger(n) && n > 0) childPid = n;
+                        }
+                        assert.equal(existsSync(argvFile), true, `detached=${detached}: stub proxy must record argv`);
+                        const argv = JSON.parse(readFileSync(argvFile, "utf8")) as string[];
+                        const hostFlagIdx = argv.indexOf("--host");
+                        assert.ok(hostFlagIdx >= 0, `detached=${detached}: --host flag missing in argv: ${JSON.stringify(argv)}`);
+                        assert.equal(argv[hostFlagIdx + 1], "127.0.0.1", `detached=${detached}: --host must be clamped to 127.0.0.1`);
+
+                        // Cleanly shut down spawned stub proxy
+                        await new Promise<void>((resolve) => {
+                            const req = http.request({ hostname: "127.0.0.1", port, path: "/__bili/shutdown", method: "POST" }, (r) => {
+                                r.resume();
+                                r.on("end", () => resolve());
+                            });
+                            req.on("error", () => resolve());
+                            req.end();
+                        });
+                    } finally {
+                        if (childPid === null && existsSync(pidFile)) {
+                            const n = Number(readFileSync(pidFile, "utf8").trim());
+                            if (Number.isInteger(n) && n > 0) childPid = n;
+                        }
+                        if (childPid !== null) {
+                            const waitDead = async (ms: number): Promise<boolean> => {
+                                const deadline = Date.now() + ms;
+                                while (Date.now() < deadline) {
+                                    try {
+                                        process.kill(childPid!, 0);
+                                        await new Promise((r) => setTimeout(r, 30));
+                                    } catch {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            };
+                            if (!(await waitDead(1_000))) {
+                                try { process.kill(childPid, "SIGKILL"); } catch { /* already exited */ }
+                                await waitDead(2_000);
+                            }
+                        }
+                        rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+                    }
+                }
+            });
+        }
+    } finally {
+        await ipv4Srv.close();
+        rmSync(dashTmp, { recursive: true, force: true });
     }
 });

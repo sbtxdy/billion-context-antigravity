@@ -507,49 +507,11 @@ function Resolve-BiliSessionsDbPath {
         [string]$ConfigPath,
         [string]$LauncherRoot
     )
-    # Match src/paths.ts precedence: BILI_SESSIONS_DIR > config.sessions.dir > XDG_DATA_HOME > ~/.local/share
-    if (-not [string]::IsNullOrWhiteSpace($env:BILI_SESSIONS_DIR)) {
-        return (Join-Path $env:BILI_SESSIONS_DIR.Trim() 'index.db')
-    }
-    if ($ConfigPath -and (Test-Path $ConfigPath)) {
-        try {
-            $q = [string][char]34
-            $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-            $noComments = [regex]::Replace(
-                $raw,
-                $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|//[^\r\n]*|/\*[\s\S]*?\*/',
-                { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-            )
-            $clean = [regex]::Replace(
-                $noComments,
-                $q + '(?:\\.|[^' + $q + '\\])*' + $q + '|,(?=\s*[\]}])',
-                { param($m) if ($m.Value.StartsWith($q)) { $m.Value } else { '' } }
-            )
-            $cfg = ConvertFrom-Json $clean
-            if ($null -ne $cfg -and $cfg.PSObject.Properties['sessions'] -and $null -ne $cfg.sessions) {
-                if ($cfg.sessions.PSObject.Properties['dir'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.sessions.dir)) {
-                    $rawDir = ([string]$cfg.sessions.dir).Trim()
-                    if ($rawDir.StartsWith('~/') -or $rawDir.StartsWith('~\')) {
-                        $rawDir = Join-Path $env:USERPROFILE $rawDir.Substring(2)
-                    }
-                    if ([System.IO.Path]::IsPathRooted($rawDir)) {
-                        return (Join-Path $rawDir 'index.db')
-                    }
-                    $patchedDir = Join-Path $LauncherRoot 'billion-context-patched'
-                    $configDir = Split-Path -Parent $ConfigPath
-                    $candPatched = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $patchedDir $rawDir))) 'index.db'
-                    $candConfig = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $configDir $rawDir))) 'index.db'
-                    if (Test-Path $candPatched) { return $candPatched }
-                    if (Test-Path $candConfig) { return $candConfig }
-                    return $candPatched
-                }
-            }
-        } catch {}
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
-        return (Join-Path $env:XDG_DATA_HOME.Trim() 'billion-context\sessions\index.db')
-    }
-    return (Join-Path $env:USERPROFILE '.local\share\billion-context\sessions\index.db')
+    # Delegate to shared Resolve-BiliSessionsDir so stop-bili-proxy.ps1 matches
+    # src/paths.ts precedence (BILI_SESSIONS_DIR > config.sessions.dir > XDG_DATA_HOME > ~/.local/share)
+    # and resolves relative sessions.dir against the config file directory.
+    $dir = Resolve-BiliSessionsDir -ConfigPath $ConfigPath -LauncherRoot $LauncherRoot
+    return (Join-Path $dir 'index.db')
 }
 
 function Get-SqliteBundleBytes {
@@ -601,7 +563,8 @@ function Invoke-OfflineCompactDb {
 
     $beforeBytes = Get-SqliteBundleBytes -DbPath $dbPath
     Write-Host "[INFO] 开始离线压缩会话数据库: $dbPath ($beforeBytes bytes)..." -ForegroundColor Cyan
-    $compactJs = 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]); try { db.exec("PRAGMA busy_timeout = 5000;"); db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); db.exec("VACUUM;"); db.exec("PRAGMA optimize;"); } finally { db.close(); }'
+    # Keep JS snippet double-quote-free so Windows PowerShell 5.1 native argument quoting preserves it verbatim.
+    $compactJs = "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); try { db.exec('PRAGMA busy_timeout = 5000;'); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.exec('VACUUM;'); db.exec('PRAGMA optimize;'); } finally { db.close(); }"
     $compactOutput = @(& $nodeCmd.Source --no-warnings -e $compactJs -- $dbPath 2>&1)
     if ($LASTEXITCODE -ne 0) {
         $errDetail = ($compactOutput | Out-String).Trim()

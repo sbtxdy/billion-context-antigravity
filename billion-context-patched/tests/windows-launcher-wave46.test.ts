@@ -938,3 +938,660 @@ $cancelRes = Invoke-BiliSupervisorLoop \`
         });
     }
 });
+
+test("WIN-3 & WIN-4 (supervised): existing supervisor blocks -ProxyOnly -Supervised but allows desktop launch, and Start-SupervisedProxyChild passes clamped --host", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(`${exe}: WIN-3 SupervisorMutex allows non-ProxyOnly desktop launch while still blocking -ProxyOnly -Supervised`, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win3-sup-mutex-"));
+            const port = await getFreeLoopbackPort();
+            const healthSrv = http.createServer((req, res) => {
+                if (req.url === "/__bili/health") {
+                    res.writeHead(200, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: true }));
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+            await new Promise<void>((resolve, reject) => {
+                healthSrv.once("error", reject);
+                healthSrv.listen(port, "127.0.0.1", () => resolve());
+            });
+
+            let holderProc: ReturnType<typeof spawn> | null = null;
+            try {
+                const launchPath = copySandboxLauncher(sandbox);
+                const distFile = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                mkdirSync(path.dirname(distFile), { recursive: true });
+                writeFileSync(distFile, "// stub\n", "utf8");
+                const cfgPath = path.join(sandbox, "bili-antigravity.json");
+                writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port }), "utf8");
+                const tOld = new Date(Date.now() - 120_000);
+                utimesSync(distFile, tOld, tOld);
+                utimesSync(cfgPath, tOld, tOld);
+
+                // Hold Local\BiliAntigravitySupervisor_<port> in a separate child process
+                const holdReady = path.join(sandbox, "mutex-held.flag");
+                const holdStop = path.join(sandbox, "mutex-stop.flag");
+                const holderScript = path.join(sandbox, "hold-mutex.ps1");
+                writeFileSync(
+                    holderScript,
+                    `\uFEFF$m = [System.Threading.Mutex]::new($false, 'Local\\BiliAntigravitySupervisor_${port}')
+$ok = $m.WaitOne(2000)
+if (-not $ok) { exit 9 }
+[System.IO.File]::WriteAllText(${psQuote(holdReady)}, '1')
+try {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath ${psQuote(holdStop)}) -and $sw.ElapsedMilliseconds -lt 25000) {
+        Start-Sleep -Milliseconds 50
+    }
+} finally {
+    try { $m.ReleaseMutex() } catch {}
+    $m.Dispose()
+}
+`,
+                    "utf8",
+                );
+                holderProc = spawn(
+                    exe,
+                    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", holderScript],
+                    { cwd: os.tmpdir(), stdio: ["ignore", "pipe", "pipe"] },
+                );
+                const holdDeadline = Date.now() + 10_000;
+                while (!existsSync(holdReady) && Date.now() < holdDeadline) {
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+                assert.equal(existsSync(holdReady), true, "mutex holder must acquire Local\\BiliAntigravitySupervisor_<port>");
+
+                // 1. -ProxyOnly -Supervised MUST still exit 2 when supervisor mutex is held
+                const proxyOnlyBlocked = await runPsFileAsync(
+                    exe,
+                    launchPath,
+                    ["-ProxyOnly", "-Supervised", "-NoTray", "-Port", String(port)],
+                    { cwd: sandbox, env: cleanProxyEnv(), timeoutMs: 15_000 },
+                );
+                assert.equal(proxyOnlyBlocked.status, 2, `-ProxyOnly -Supervised must exit 2 while supervisor mutex is held: ${proxyOnlyBlocked.stdout}\n${proxyOnlyBlocked.stderr}`);
+                assert.match(proxyOnlyBlocked.stdout, /\[WARN\].*-Supervised/);
+
+                // 2. Desktop launch (-Supervised WITHOUT -ProxyOnly) MUST downgrade to non-supervised and launch Antigravity
+                const agyMarker = path.join(sandbox, "agy-launched.txt");
+                const fakeAgyCmd = path.join(sandbox, "fake-agy.cmd");
+                writeFileSync(
+                    fakeAgyCmd,
+                    `@echo off\r\necho %CLOUD_CODE_URL%> "${agyMarker}"\r\nexit /b 0\r\n`,
+                    "utf8",
+                );
+                const desktopWrapper = `
+function Get-Process { [CmdletBinding()] param([int[]]$Id, [string[]]$Name) return @() }
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$LocalAddress, [int]$LocalPort, [string]$State) return @() }
+& ${psQuote(launchPath)} -Supervised -NoTray -Port ${port} -AntigravityExe ${psQuote(fakeAgyCmd)}
+exit $LASTEXITCODE
+`;
+                const desktopRes = await runPsInlineAsync(exe, desktopWrapper, {
+                    cwd: sandbox,
+                    env: cleanProxyEnv({ BILI_SKIP_QUICK_EXIT_CHECK: "1" }),
+                    timeoutMs: 15_000,
+                });
+                assert.equal(desktopRes.status, 0, `desktop -Supervised launch must succeed while supervisor mutex is held:\n${desktopRes.stdout}\n${desktopRes.stderr}`);
+                assert.match(desktopRes.stdout, /\[INFO\].*-Supervised/);
+                assert.equal(existsSync(agyMarker), true, "Antigravity stub must be launched when supervisor already runs");
+                assert.equal(
+                    readFileSync(agyMarker, "utf8").trim(),
+                    `http://127.0.0.1:${port}/bili/https://daily-cloudcode-pa.googleapis.com`,
+                );
+
+                writeFileSync(holdStop, "1", "utf8");
+            } finally {
+                try { writeFileSync(holdStop, "1", "utf8"); } catch { /* best-effort */ }
+                if (holderProc) {
+                    if (holderProc.exitCode === null) {
+                        const waitExit = new Promise<void>((resolve) => {
+                            holderProc!.once("exit", () => resolve());
+                            setTimeout(resolve, 2_000);
+                        });
+                        await waitExit;
+                        if (holderProc.exitCode === null) {
+                            try { holderProc.kill("SIGKILL"); } catch { /* best-effort */ }
+                            await new Promise<void>((resolve) => {
+                                holderProc!.once("exit", () => resolve());
+                                setTimeout(resolve, 1_000);
+                            });
+                        }
+                    }
+                    holderProc.stdout?.destroy();
+                    holderProc.stderr?.destroy();
+                }
+                await new Promise<void>((resolve) => healthSrv.close(() => resolve()));
+                rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+            }
+        });
+
+        await t.test(`${exe}: WIN-4 Start-SupervisedProxyChild passes clamped --host 127.0.0.1`, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win4-sup-host-"));
+            const port = await getFreeLoopbackPort();
+            try {
+                const launchPath = copySandboxLauncher(sandbox);
+                writeFileSync(
+                    path.join(sandbox, "stop-bili-proxy.ps1"),
+                    "Write-Error 'TRIPWIRE'; exit 99\n",
+                    "utf8",
+                );
+                const distFile = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                mkdirSync(path.dirname(distFile), { recursive: true });
+                const argvFile = path.join(sandbox, "sup-argv.json");
+                const readyFile = path.join(sandbox, "sup-ready.flag");
+                writeFileSync(
+                    path.join(sandbox, "bili-antigravity.json"),
+                    JSON.stringify({ host: "192.168.1.99", port }),
+                    "utf8",
+                );
+                writeFileSync(
+                    distFile,
+                    `
+const fs = require("node:fs");
+const http = require("node:http");
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), "utf8");
+const srv = http.createServer((req, res) => {
+    if (req.url === "/__bili/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+    }
+    if (req.method === "POST" && req.url === "/__bili/shutdown") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        srv.close(() => process.exit(0));
+        return;
+    }
+    res.writeHead(404);
+    res.end();
+});
+srv.listen(${port}, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(readyFile)}, "1", "utf8"));
+`,
+                    "utf8",
+                );
+
+                const supPromise = runPsFileAsync(
+                    exe,
+                    launchPath,
+                    ["-ProxyOnly", "-Supervised", "-NoTray"],
+                    { cwd: sandbox, env: cleanProxyEnv({ ACP_HOST: "192.168.1.99" }), timeoutMs: 25_000 },
+                );
+                const deadline = Date.now() + 15_000;
+                while (!existsSync(readyFile) && Date.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 80));
+                }
+                assert.equal(existsSync(readyFile), true, "supervised stub proxy must come online");
+                const argv = JSON.parse(readFileSync(argvFile, "utf8")) as string[];
+                const hostIdx = argv.indexOf("--host");
+                assert.ok(hostIdx >= 0, `--host flag missing in supervised argv: ${JSON.stringify(argv)}`);
+                assert.equal(argv[hostIdx + 1], "127.0.0.1", "Start-SupervisedProxyChild must clamp --host to 127.0.0.1");
+
+                const sd = await postLoopback(port, "/__bili/shutdown");
+                assert.equal(sd.statusCode, 200);
+                const res = await supPromise;
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+            } finally {
+                rmSync(sandbox, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
+test("WIN-5: LauncherMutex stays held until supervised child is ready and supervisor detects PID file takeover", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(`${exe}: LauncherMutex held during supervised boot then released on first ready`, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win5-mutex-"));
+            const port = await getFreeLoopbackPort();
+            try {
+                const launchPath = copySandboxLauncher(sandbox);
+                writeFileSync(
+                    path.join(sandbox, "stop-bili-proxy.ps1"),
+                    "Write-Error 'TRIPWIRE'; exit 99\n",
+                    "utf8",
+                );
+                const distFile = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                mkdirSync(path.dirname(distFile), { recursive: true });
+                const bootingFile = path.join(sandbox, "booting.flag");
+                const allowListenFile = path.join(sandbox, "allow-listen.flag");
+                const readyFile = path.join(sandbox, "ready.flag");
+                writeFileSync(
+                    path.join(sandbox, "bili-antigravity.json"),
+                    JSON.stringify({ host: "127.0.0.1", port }),
+                    "utf8",
+                );
+                writeFileSync(
+                    distFile,
+                    `
+const fs = require("node:fs");
+const http = require("node:http");
+fs.writeFileSync(${JSON.stringify(bootingFile)}, String(process.pid), "utf8");
+const srv = http.createServer((req, res) => {
+    if (req.url === "/__bili/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+    }
+    if (req.method === "POST" && req.url === "/__bili/shutdown") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        srv.close(() => process.exit(0));
+        return;
+    }
+    res.writeHead(404);
+    res.end();
+});
+const poll = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(allowListenFile)})) {
+        clearInterval(poll);
+        srv.listen(${port}, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(readyFile)}, "1", "utf8"));
+    }
+}, 40);
+`,
+                    "utf8",
+                );
+
+                const supPromise = runPsFileAsync(
+                    exe,
+                    launchPath,
+                    ["-ProxyOnly", "-Supervised", "-NoTray", "-Port", String(port)],
+                    { cwd: sandbox, env: cleanProxyEnv(), timeoutMs: 30_000 },
+                );
+
+                const bootDeadline = Date.now() + 15_000;
+                while (!existsSync(bootingFile) && Date.now() < bootDeadline) {
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+                assert.equal(existsSync(bootingFile), true, "supervised child must start booting");
+
+                // While child is booting (health not yet ready), LauncherMutex MUST still be held
+                const probeMutex = async (): Promise<boolean> => {
+                    const r = await runPsInlineAsync(
+                        exe,
+                        `
+$m = [System.Threading.Mutex]::new($false, 'Local\\BiliAntigravityLauncher_${port}')
+try {
+    $acq = $m.WaitOne(80)
+    if ($acq) { try { $m.ReleaseMutex() } catch {} }
+    Write-Output $(if ($acq) { 'FREE' } else { 'HELD' })
+} finally {
+    $m.Dispose()
+}
+`,
+                        { cwd: sandbox, timeoutMs: 10_000 },
+                    );
+                    assert.equal(r.status, 0, r.stderr || r.stdout);
+                    return r.stdout.trim() === "HELD";
+                };
+
+                assert.equal(await probeMutex(), true, "LauncherMutex MUST stay held while supervised child is booting");
+
+                // Let the child open /__bili/health, wait for supervisor to complete first-ready release
+                writeFileSync(allowListenFile, "1", "utf8");
+                const readyDeadline = Date.now() + 15_000;
+                while (!existsSync(readyFile) && Date.now() < readyDeadline) {
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+                assert.equal(existsSync(readyFile), true, "supervised child must open health endpoint");
+
+                // Wait briefly for supervisor's PollIntervalMs (200ms) to fire OnFirstReadyCallback and release LauncherMutex
+                let released = false;
+                const relDeadline = Date.now() + 5_000;
+                while (Date.now() < relDeadline) {
+                    if (!(await probeMutex())) {
+                        released = true;
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 100));
+                }
+                assert.equal(released, true, "LauncherMutex must be released once OnFirstReadyCallback fires");
+
+                const sd = await postLoopback(port, "/__bili/shutdown");
+                assert.equal(sd.statusCode, 200);
+                const supRes = await supPromise;
+                assert.equal(supRes.status, 0, supRes.stderr || supRes.stdout);
+            } finally {
+                rmSync(sandbox, { recursive: true, force: true });
+            }
+        });
+
+        await t.test(`${exe}: PID file overwritten with foreign PID triggers external-stop immediately and during backoff`, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win5-pidtakeover-"));
+            try {
+                const pidImmediate = path.join(sandbox, "imm.pid");
+                const pidBackoff = path.join(sandbox, "backoff.pid");
+                const takeoverCrashScript = path.join(sandbox, "takeover-crash.js");
+                const plainCrashScript = path.join(sandbox, "plain-crash.js");
+                writeFileSync(
+                    takeoverCrashScript,
+                    `const fs=require('node:fs');setTimeout(()=>{fs.writeFileSync(${JSON.stringify(pidImmediate)},'999999\\n');process.exit(1);},80);`,
+                    "utf8",
+                );
+                writeFileSync(plainCrashScript, "process.exit(1);", "utf8");
+
+                const psCode = `
+$ErrorActionPreference = 'Stop'
+. ${psQuote(COMMON_PS1)}
+$nodeExe = ${psQuote(process.execPath)}
+
+# 1. PID file overwritten with a different PID before child exit -> immediate external-stop
+$immRes = Invoke-BiliSupervisorLoop \`
+    -StartChildCallback {
+        $p = Start-Process -FilePath $nodeExe -ArgumentList ${psQuote(takeoverCrashScript)} -WindowStyle Hidden -PassThru
+        try { $null = $p.Handle } catch {}
+        [System.IO.File]::WriteAllText(${psQuote(pidImmediate)}, "$($p.Id)\`n", [System.Text.UTF8Encoding]::new($false))
+        return [PSCustomObject]@{ Proc = $p; StderrFile = ''; WrotePidFile = $true; StartError = $null }
+    } \`
+    -HealthCheckCallback { return $false } \`
+    -PidFile ${psQuote(pidImmediate)} \`
+    -Port 19993 \`
+    -MaxRestartsInWindow 3 \`
+    -BaseDelayMs 1500 \`
+    -PollIntervalMs 40 \`
+    -EnableTray $false \`
+    -LogCallback { param($l,$m) }
+
+# 2. PID file overwritten with foreign PID during post-crash backoff sleep -> aborts backoff early
+$script:boSpawns = 0
+$boWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$boRes = Invoke-BiliSupervisorLoop \`
+    -StartChildCallback {
+        $script:boSpawns++
+        $p = Start-Process -FilePath $nodeExe -ArgumentList ${psQuote(plainCrashScript)} -WindowStyle Hidden -PassThru
+        try { $null = $p.Handle } catch {}
+        [System.IO.File]::WriteAllText(${psQuote(pidBackoff)}, "$($p.Id)\`n", [System.Text.UTF8Encoding]::new($false))
+        return [PSCustomObject]@{ Proc = $p; StderrFile = ''; WrotePidFile = $true; StartError = $null }
+    } \`
+    -HealthCheckCallback { return $false } \`
+    -PidFile ${psQuote(pidBackoff)} \`
+    -Port 19994 \`
+    -MaxRestartsInWindow 3 \`
+    -BaseDelayMs 2500 \`
+    -PollIntervalMs 40 \`
+    -EnableTray $false \`
+    -TrayNotifierOverride ([PSCustomObject]@{ Enabled = $true; Available = $true; NotifyIcon = $null }) \`
+    -DoEventsCallback {
+        if ($boWatch.ElapsedMilliseconds -ge 150) {
+            [System.IO.File]::WriteAllText(${psQuote(pidBackoff)}, "888888\`n", [System.Text.UTF8Encoding]::new($false))
+        }
+    } \`
+    -LogCallback { param($l,$m) }
+$boWatch.Stop()
+
+[PSCustomObject]@{
+    immExit = $immRes.ExitCode
+    immReason = $immRes.StopReason
+    immRestarts = $immRes.Restarts
+    immPidContent = (Get-Content -LiteralPath ${psQuote(pidImmediate)} -Raw).Trim()
+    boExit = $boRes.ExitCode
+    boReason = $boRes.StopReason
+    boSpawns = $script:boSpawns
+    boElapsedMs = $boWatch.ElapsedMilliseconds
+    boPidContent = (Get-Content -LiteralPath ${psQuote(pidBackoff)} -Raw).Trim()
+} | ConvertTo-Json -Compress
+`;
+                const res = await runPsInlineAsync(exe, psCode, { cwd: sandbox, timeoutMs: 20_000 });
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+                const out = JSON.parse(res.stdout.trim());
+
+                assert.equal(out.immExit, 0);
+                assert.equal(out.immReason, "external-stop");
+                assert.equal(out.immRestarts, 0);
+                assert.equal(out.immPidContent, "999999", "supervisor must NOT delete foreign PID file on takeover");
+
+                assert.equal(out.boExit, 0);
+                assert.equal(out.boReason, "external-stop");
+                assert.equal(out.boSpawns, 1, "must abort backoff without spawning a competing second child");
+                assert.ok(out.boElapsedMs < 1800, `backoff must abort early on PID takeover (elapsed=${out.boElapsedMs}ms)`);
+                assert.equal(out.boPidContent, "888888", "foreign PID file must stay intact after backoff abort");
+            } finally {
+                rmSync(sandbox, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
+test("WIN-7, WIN-8, WIN-9 & QA-6: mock active-tray lifecycle + circuit-break dwell, sanitized stderr tail, and Resolve-BiliPowerShellExe null env guards", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("PowerShell not available");
+        return;
+    }
+
+    for (const exe of shells) {
+        await t.test(exe, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-win789-qa6-"));
+            try {
+                const crashStderrScript = path.join(sandbox, "crash-stderr.js");
+                const userHomeSample = process.env.USERPROFILE || "C:\\Users\\demo";
+                writeFileSync(
+                    crashStderrScript,
+                    `process.stderr.write("FATAL_BOOT_ERR: sqlite open failed\\nAuthorization: Bearer sk-super-secret-token-1234567890abcdef\\nPath: ${userHomeSample.replace(/\\/g, "\\\\")}\\\\secret-vault\\\\cfg.json\\n"); process.exit(2);`,
+                    "utf8",
+                );
+
+                const psCode = `
+$ErrorActionPreference = 'Stop'
+. ${psQuote(COMMON_PS1)}
+$nodeExe = ${psQuote(process.execPath)}
+
+function New-MockTrayNotifier {
+    $balloons = [System.Collections.Generic.List[object]]::new()
+    $stateObj = [PSCustomObject]@{
+        Visible        = $true
+        Balloons       = $balloons
+        DisposeCount   = 0
+        DisposedAtMs   = -1
+        Watch          = [System.Diagnostics.Stopwatch]::StartNew()
+    }
+    $mockIcon = [PSCustomObject]@{
+        Visible = $true
+        _state  = $stateObj
+    }
+    $mockIcon | Add-Member -MemberType ScriptMethod -Name 'ShowBalloonTip' -Value {
+        param($timeout, $title, $msg, $icon)
+        $this._state.Balloons.Add([PSCustomObject]@{
+            Timeout = [int]$timeout
+            Title   = [string]$title
+            Message = [string]$msg
+            Icon    = [string]$icon
+            AtMs    = [int]$this._state.Watch.ElapsedMilliseconds
+        })
+    }
+    $mockIcon | Add-Member -MemberType ScriptMethod -Name 'Dispose' -Value {
+        $this._state.Visible = [bool]$this.Visible
+        $this._state.DisposeCount++
+        $this._state.DisposedAtMs = [int]$this._state.Watch.ElapsedMilliseconds
+    }
+    return [PSCustomObject]@{
+        Enabled        = $true
+        Available      = $true
+        NotifyIcon     = $mockIcon
+        DegradedReason = $null
+        _state         = $stateObj
+    }
+}
+
+# 1. QA-6: Direct Send-BiliTrayBalloon + Close-BiliTrayNotifier active-tray lifecycle & redaction/truncation
+$directTray = New-MockTrayNotifier
+$longTitle = 'T' * 80
+$longMsg = "Auth Bearer sk-direct-secret-9876543210abcdef at $env:USERPROFILE\\docs\\file.txt " + ('M' * 300)
+$directSent = Send-BiliTrayBalloon -Notifier $directTray -Title $longTitle -Message $longMsg -Level 'Warning' -TimeoutMs 4000
+Close-BiliTrayNotifier -Notifier $directTray
+
+# 2. WIN-7 + WIN-8 + QA-6: CircuitBreak dwells with DoEvents BEFORE Close-BiliTrayNotifier disposes NotifyIcon, and emits redacted stderr tail
+$cbTray = New-MockTrayNotifier
+$script:cbPumps = 0
+$script:cbLogs = [System.Collections.Generic.List[object]]::new()
+$script:createdErrFiles = [System.Collections.Generic.List[string]]::new()
+$cbPidFile = ${psQuote(path.join(sandbox, "win78.pid"))}
+
+$cbRes = Invoke-BiliSupervisorLoop \`
+    -StartChildCallback {
+        $errFile = Join-Path ${psQuote(sandbox)} ("stderr-" + [guid]::NewGuid().ToString('N').Substring(0,8) + ".log")
+        $script:createdErrFiles.Add($errFile)
+        $p = Start-Process -FilePath $nodeExe -ArgumentList ${psQuote(crashStderrScript)} -WindowStyle Hidden -RedirectStandardError $errFile -PassThru
+        try { $null = $p.Handle } catch {}
+        [System.IO.File]::WriteAllText($cbPidFile, "$($p.Id)\`n", [System.Text.UTF8Encoding]::new($false))
+        return [PSCustomObject]@{ Proc = $p; StderrFile = $errFile; WrotePidFile = $true; StartError = $null }
+    } \`
+    -HealthCheckCallback { return $false } \`
+    -PidFile $cbPidFile \`
+    -Port 19995 \`
+    -MaxRestartsInWindow 1 \`
+    -WindowSeconds 30 \`
+    -BaseDelayMs 60 \`
+    -MaxDelayMs 120 \`
+    -PollIntervalMs 30 \`
+    -CircuitBreakTrayDwellMs 240 \`
+    -TrayNotifierOverride $cbTray \`
+    -DoEventsCallback { $script:cbPumps++ } \`
+    -LogCallback { param($lvl, $msg) $script:cbLogs.Add([PSCustomObject]@{ Level = $lvl; Msg = $msg }) }
+
+$errFilesRemaining = @($script:createdErrFiles | Where-Object { Test-Path -LiteralPath $_ }).Count
+
+# 3. WIN-7 cancel-breakable dwell: CancelCheckCallback stops CircuitBreak dwell early
+$cancelTray = New-MockTrayNotifier
+$script:cancelDwellPumps = 0
+$script:cancelFlag = $false
+$cancelWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$cbCancelRes = Invoke-BiliSupervisorLoop \`
+    -StartChildCallback {
+        return [PSCustomObject]@{ Proc = $null; StderrFile = ''; WrotePidFile = $false; StartError = 'boom' }
+    } \`
+    -HealthCheckCallback { return $false } \`
+    -Port 19996 \`
+    -MaxRestartsInWindow 1 \`
+    -BaseDelayMs 50 \`
+    -MaxDelayMs 50 \`
+    -CircuitBreakTrayDwellMs 3000 \`
+    -TrayNotifierOverride $cancelTray \`
+    -CancelCheckCallback { return $script:cancelFlag } \`
+    -DoEventsCallback {
+        $hasErrBalloon = (@($cancelTray._state.Balloons | Where-Object { $_.Icon -eq 'Error' }).Count -gt 0)
+        if ($hasErrBalloon) {
+            $script:cancelDwellPumps++
+            if ($script:cancelDwellPumps -ge 2) { $script:cancelFlag = $true }
+        }
+    } \`
+    -LogCallback { param($l,$m) }
+$cancelWatch.Stop()
+
+# 4. WIN-9: Resolve-BiliPowerShellExe succeeds without throwing when ProgramFiles / ProgramFiles(x86) / SystemRoot are unset
+$origPf = $env:ProgramFiles
+$origPf86 = \${env:ProgramFiles(x86)}
+$origSys = $env:SystemRoot
+$resolvedPs = ''
+try {
+    Remove-Item Env:ProgramFiles -ErrorAction SilentlyContinue
+    Remove-Item 'Env:ProgramFiles(x86)' -ErrorAction SilentlyContinue
+    Remove-Item Env:SystemRoot -ErrorAction SilentlyContinue
+    $resolvedPs = Resolve-BiliPowerShellExe
+} finally {
+    if ($null -ne $origPf) { $env:ProgramFiles = $origPf }
+    if ($null -ne $origPf86) { \${env:ProgramFiles(x86)} = $origPf86 }
+    if ($null -ne $origSys) { $env:SystemRoot = $origSys }
+}
+
+$cbErrorBalloon = @($cbTray._state.Balloons | Where-Object { $_.Icon -eq 'Error' } | Select-Object -Last 1)
+$dwellDeltaMs = if ($cbErrorBalloon.Count -gt 0 -and $cbTray._state.DisposedAtMs -ge 0) {
+    $cbTray._state.DisposedAtMs - $cbErrorBalloon[0].AtMs
+} else { -1 }
+
+[PSCustomObject]@{
+    directSent         = $directSent
+    directTitleLen     = $directTray._state.Balloons[0].Title.Length
+    directMsgLen       = $directTray._state.Balloons[0].Message.Length
+    directMsg          = $directTray._state.Balloons[0].Message
+    directIcon         = $directTray._state.Balloons[0].Icon
+    directVisibleAfter = $directTray._state.Visible
+    directDisposeCount = $directTray._state.DisposeCount
+    directAvailAfter   = $directTray.Available
+    directIconNull     = ($null -eq $directTray.NotifyIcon)
+    cbExit             = $cbRes.ExitCode
+    cbBroken           = $cbRes.CircuitBroken
+    cbTrayAvailReturn  = $cbRes.TrayAvailable
+    cbTrayAvailAfter   = $cbTray.Available
+    cbVisibleAfter     = $cbTray._state.Visible
+    cbDisposeCount     = $cbTray._state.DisposeCount
+    cbPumps            = $script:cbPumps
+    cbDwellDeltaMs     = $dwellDeltaMs
+    cbBalloonIcons     = @($cbTray._state.Balloons | ForEach-Object { $_.Icon })
+    cbLogs             = @($script:cbLogs)
+    errFilesRemaining  = $errFilesRemaining
+    cancelDwellMs      = $cancelWatch.ElapsedMilliseconds
+    cancelDwellPumps   = $script:cancelDwellPumps
+    cancelDisposeCount = $cancelTray._state.DisposeCount
+    cancelExit         = $cbCancelRes.ExitCode
+    cancelBroken       = $cbCancelRes.CircuitBroken
+    resolvedPs         = $resolvedPs
+} | ConvertTo-Json -Depth 5 -Compress
+`;
+                const res = await runPsInlineAsync(exe, psCode, { cwd: sandbox, timeoutMs: 25_000 });
+                assert.equal(res.status, 0, res.stderr || res.stdout);
+                const out = JSON.parse(res.stdout.trim());
+
+                // QA-6 direct active-tray assertions
+                assert.equal(out.directSent, true);
+                assert.equal(out.directTitleLen, 63, "balloon title must truncate to 63 chars");
+                assert.equal(out.directMsgLen, 250, "balloon message must truncate to 250 chars");
+                assert.equal(out.directIcon, "Warning");
+                assert.doesNotMatch(out.directMsg, /sk-direct-secret/, "balloon message must redact Bearer tokens");
+                assert.match(out.directMsg, /\[REDACTED:bearer\]/, "balloon message must emit bearer redaction marker");
+                assert.equal(out.directMsg.toLowerCase().includes(userHomeSample.toLowerCase()), false, "balloon message must not leak raw USERPROFILE path");
+                assert.match(out.directMsg, /~\\docs\\file\.txt/, "balloon message must redact USERPROFILE path to ~");
+                assert.equal(out.directVisibleAfter, false, "Close-BiliTrayNotifier must set Visible = false before Dispose");
+                assert.equal(out.directDisposeCount, 1);
+                assert.equal(out.directAvailAfter, false);
+                assert.equal(out.directIconNull, true);
+
+                // WIN-7 circuit-break dwell + active tray lifecycle assertions
+                assert.equal(out.cbExit, 1);
+                assert.equal(out.cbBroken, true);
+                assert.equal(out.cbTrayAvailReturn, true);
+                assert.equal(out.cbTrayAvailAfter, false);
+                assert.equal(out.cbVisibleAfter, false);
+                assert.equal(out.cbDisposeCount, 1);
+                assert.ok(out.cbPumps >= 2, `expected DoEvents pumps during dwell, got ${out.cbPumps}`);
+                assert.ok(out.cbDwellDeltaMs >= 180, `CircuitBreak must dwell before Dispose (delta=${out.cbDwellDeltaMs}ms)`);
+                assert.ok(out.cbBalloonIcons.includes("Error"), `expected Error balloon on CircuitBreak: ${JSON.stringify(out.cbBalloonIcons)}`);
+
+                // WIN-7 cancel-breakable dwell assertion
+                assert.equal(out.cancelExit, 1);
+                assert.equal(out.cancelBroken, true);
+                assert.equal(out.cancelDisposeCount, 1);
+                assert.ok(out.cancelDwellPumps >= 2);
+                assert.ok(out.cancelDwellMs < 1500, `cancelled dwell must break well before 3000ms (elapsed=${out.cancelDwellMs}ms)`);
+
+                // WIN-8 sanitized stderr tail assertions
+                const logs = out.cbLogs as Array<{ Level: string; Msg: string }>;
+                const stderrWarns = logs.filter((l) => l.Level === "WARN" && l.Msg.includes("FATAL_BOOT_ERR"));
+                assert.ok(stderrWarns.length >= 1, `expected WARN log with stderr tail, got: ${JSON.stringify(logs)}`);
+                const allLogText = logs.map((l) => l.Msg).join("\n");
+                assert.doesNotMatch(allLogText, /sk-super-secret-token/, "stderr tail must redact Bearer tokens");
+                assert.match(allLogText, /\[REDACTED:bearer\]/, "stderr tail must emit bearer redaction marker");
+                assert.equal(allLogText.toLowerCase().includes(userHomeSample.toLowerCase()), false, "stderr tail must not leak raw USERPROFILE path");
+                assert.match(allLogText, /~\\secret-vault\\cfg\.json/, "stderr tail must redact USERPROFILE path to ~");
+                assert.equal(out.errFilesRemaining, 0, "temporary stderr files must still be cleaned up after reading tail");
+
+                // WIN-9 null env guard assertion
+                assert.ok(typeof out.resolvedPs === "string" && out.resolvedPs.length > 0, `Resolve-BiliPowerShellExe must return fallback exe, got ${JSON.stringify(out.resolvedPs)}`);
+            } finally {
+                rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+            }
+        });
+    }
+});

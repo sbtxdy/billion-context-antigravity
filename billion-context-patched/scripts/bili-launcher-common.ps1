@@ -27,8 +27,10 @@
             if ($cfg.PSObject.Properties['host'] -and $null -ne $cfg.host) {
                 $h = ([string]$cfg.host).Trim().ToLowerInvariant()
                 if ($h -in @('127.0.0.1', 'localhost')) {
-                    $bindHost = $h
-                    $urlHost = $h
+                    # Match src/config.ts IPv4-only normalization for "localhost" so Windows
+                    # probes never stall ~2s on closed IPv6 [::1] before IPv4 fallback.
+                    $bindHost = '127.0.0.1'
+                    $urlHost = '127.0.0.1'
                 } elseif ($h -eq '::1') {
                     $bindHost = '::1'
                     $urlHost = '[::1]'
@@ -54,7 +56,7 @@ function ConvertTo-LoopbackUrlHost {
     param([string]$Address)
     if (-not $Address) { return $null }
     $h = $Address.Trim().Trim('[', ']').ToLowerInvariant()
-    if ($h -in @('127.0.0.1', 'localhost')) { return $h }
+    if ($h -in @('127.0.0.1', 'localhost')) { return '127.0.0.1' }
     if ($h -eq '::1') { return '[::1]' }
     return $null
 }
@@ -480,11 +482,7 @@ function Resolve-BiliSessionsDir {
     if ($null -ne $cfg -and $cfg.PSObject.Properties['sessions'] -and $null -ne $cfg.sessions) {
         if ($cfg.sessions.PSObject.Properties['dir'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.sessions.dir)) {
             $rawDir = ([string]$cfg.sessions.dir).Trim()
-            $userProfile = Get-BiliEnvValue -Name 'USERPROFILE' -EnvOverride $EnvOverride
-            if ([string]::IsNullOrWhiteSpace($userProfile)) { $userProfile = $env:USERPROFILE }
-            if (($rawDir.StartsWith('~/') -or $rawDir.StartsWith('~\')) -and -not [string]::IsNullOrWhiteSpace($userProfile)) {
-                $rawDir = Join-Path $userProfile $rawDir.Substring(2)
-            }
+            # Match src/paths.ts:139 (path.resolve(path.dirname(file), entry.trim())) without ~/ expansion.
             if ([System.IO.Path]::IsPathRooted($rawDir)) {
                 return [System.IO.Path]::GetFullPath($rawDir)
             }
@@ -1200,10 +1198,17 @@ function Send-BiliTrayBalloon {
         return $false
     }
     try {
-        $tipIcon = switch ($Level) {
-            'Error'   { [System.Windows.Forms.ToolTipIcon]::Error }
-            'Warning' { [System.Windows.Forms.ToolTipIcon]::Warning }
-            default   { [System.Windows.Forms.ToolTipIcon]::Info }
+        if (-not ('System.Windows.Forms.ToolTipIcon' -as [type])) {
+            try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue } catch {}
+        }
+        $tipIcon = if ('System.Windows.Forms.ToolTipIcon' -as [type]) {
+            switch ($Level) {
+                'Error'   { [System.Windows.Forms.ToolTipIcon]::Error }
+                'Warning' { [System.Windows.Forms.ToolTipIcon]::Warning }
+                default   { [System.Windows.Forms.ToolTipIcon]::Info }
+            }
+        } else {
+            $Level
         }
         $safeTitle = Protect-DiagnosticText -Text $Title
         $safeMsg = Protect-DiagnosticText -Text $Message
@@ -1282,6 +1287,66 @@ function Remove-OwnedPidFile {
     } catch {}
 }
 
+function Test-PidFileStillOwned {
+    param(
+        [string]$PidFile,
+        [int]$ExpectedPid
+    )
+    if ([string]::IsNullOrWhiteSpace($PidFile) -or $ExpectedPid -le 0) { return $true }
+    if (-not (Test-Path -LiteralPath $PidFile -PathType Leaf)) { return $false }
+    try {
+        $raw = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $raw) { return $false }
+        $parsed = 0
+        if ([int]::TryParse($raw.Trim().TrimStart([char]0xFEFF), [ref]$parsed) -and $parsed -eq $ExpectedPid) {
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Read-BiliStderrTail {
+    param(
+        [string]$Path,
+        [int]$MaxLines = 10,
+        [int]$MaxChars = 600
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        $fs = [System.IO.FileStream]::new(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            if ($fs.Length -gt 16384) {
+                $null = $fs.Seek(-16384, [System.IO.SeekOrigin]::End)
+            }
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8)
+            try {
+                $raw = $sr.ReadToEnd()
+            } finally {
+                $sr.Dispose()
+            }
+        } finally {
+            $fs.Dispose()
+        }
+        if (-not $raw) { return '' }
+        $lines = @($raw -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+        if ($lines.Count -eq 0) { return '' }
+        $tail = @($lines | Select-Object -Last $MaxLines) -join "`n"
+        if ($tail.Length -gt $MaxChars) {
+            $tail = $tail.Substring($tail.Length - $MaxChars)
+        }
+        return $tail.Trim()
+    } catch {
+        return ''
+    }
+}
+
 function Stop-SupervisedChildGracefully {
     param(
         [System.Diagnostics.Process]$ChildProcess,
@@ -1339,6 +1404,9 @@ function Invoke-BiliSupervisorLoop {
         [int]$GracefulShutdownTimeoutMs = 25000,
         [bool]$EnableTray = $true,
         [int]$PollIntervalMs = 200,
+        [int]$CircuitBreakTrayDwellMs = 2500,
+        [object]$TrayNotifierOverride = $null,
+        [scriptblock]$DoEventsCallback = $null,
         [scriptblock]$CancelCheckCallback = $null,
         [scriptblock]$OnFirstReadyCallback = $null
     )
@@ -1380,9 +1448,20 @@ function Invoke-BiliSupervisorLoop {
         -MaxDelayMs $MaxDelayMs `
         -StableResetSeconds $StableResetSeconds
 
-    $notifier = New-BiliTrayNotifier -Enabled $EnableTray -Tooltip "Antigravity Bili Proxy (:$Port)"
-    if ($EnableTray -and -not $notifier.Available) {
-        & $emitLog 'INFO' "托盘通知不可用 ($($notifier.DegradedReason))，已自动降级为控制台日志。"
+    if ($null -ne $TrayNotifierOverride) {
+        $notifier = $TrayNotifierOverride
+    } else {
+        $notifier = New-BiliTrayNotifier -Enabled $EnableTray -Tooltip "Antigravity Bili Proxy (:$Port)"
+        if ($EnableTray -and -not $notifier.Available) {
+            & $emitLog 'INFO' "托盘通知不可用 ($($notifier.DegradedReason))，已自动降级为控制台日志。"
+        }
+    }
+    $pumpEvents = {
+        if ($null -ne $DoEventsCallback) {
+            try { & $DoEventsCallback } catch {}
+        } else {
+            try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+        }
     }
 
     $currentProc = $InitialProcess
@@ -1392,6 +1471,7 @@ function Invoke-BiliSupervisorLoop {
     $childAlreadyReady = ($null -ne $InitialProcess)
     $firstReadyFired = $childAlreadyReady
     $lastSpawnExitCode = $null
+    $startupTimedOut = $false
 
     try {
         while ($true) {
@@ -1453,7 +1533,7 @@ function Invoke-BiliSupervisorLoop {
                         }
                     } catch {}
                     if ($notifier.Available) {
-                        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+                        & $pumpEvents
                     }
                     $rem = $StartupReadyTimeoutMs - [int]$readyWatch.ElapsedMilliseconds
                     if ($rem -le 0) { break }
@@ -1482,6 +1562,7 @@ function Invoke-BiliSupervisorLoop {
                     Remove-OwnedPidFile -PidFile $PidFile -ExpectedPid $cid
                     $wrotePidFile = $false
                     $lastSpawnExitCode = 1
+                    $startupTimedOut = $true
                 }
             }
 
@@ -1491,7 +1572,7 @@ function Invoke-BiliSupervisorLoop {
                     try { $currentProc.Refresh() } catch {}
                     if ($currentProc.HasExited) { break }
                     if ($notifier.Available) {
-                        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+                        & $pumpEvents
                     }
                     try { $null = $currentProc.WaitForExit($PollIntervalMs) } catch { Start-Sleep -Milliseconds $PollIntervalMs }
                 }
@@ -1513,12 +1594,18 @@ function Invoke-BiliSupervisorLoop {
             $lastSpawnExitCode = $null
             $runDurationSec = ([DateTime]::UtcNow - $startedAtUtc).TotalSeconds
 
+            $stderrTail = ''
+            $isAbnormalExit = ($startupTimedOut -or ($null -eq $exitCode) -or ([int]$exitCode -ne 0))
+            if ($isAbnormalExit -and $currentStderrFile -and (Test-Path -LiteralPath $currentStderrFile -PathType Leaf)) {
+                $stderrTail = Read-BiliStderrTail -Path $currentStderrFile
+            }
             if ($currentStderrFile -and (Test-Path -LiteralPath $currentStderrFile -PathType Leaf)) {
                 Remove-Item -LiteralPath $currentStderrFile -Force -ErrorAction SilentlyContinue
             }
             $currentStderrFile = ''
+            $startupTimedOut = $false
 
-            $pidRemovedExternally = ($wrotePidFile -and -not [string]::IsNullOrWhiteSpace($PidFile) -and (-not (Test-Path -LiteralPath $PidFile -PathType Leaf)))
+            $pidRemovedExternally = ($wrotePidFile -and $childId -gt 0 -and -not [string]::IsNullOrWhiteSpace($PidFile) -and (-not (Test-PidFileStillOwned -PidFile $PidFile -ExpectedPid $childId)))
             $healthyPeer = $false
             if ($null -ne $exitCode -and [int]$exitCode -eq 3) {
                 try { $healthyPeer = [bool](& $HealthCheckCallback) } catch { $healthyPeer = $false }
@@ -1531,6 +1618,13 @@ function Invoke-BiliSupervisorLoop {
                 -StopRequested (& $isCancelled) `
                 -PidFileRemovedExternally $pidRemovedExternally `
                 -HealthyPeerRunning $healthyPeer
+
+            if ($stderrTail -and $decision.Action -ne 'Stop') {
+                $safeStderr = Protect-DiagnosticText -Text $stderrTail
+                if ($safeStderr) {
+                    & $emitLog 'WARN' "受管代理早期错误输出:`n$safeStderr"
+                }
+            }
 
             if ($decision.Action -eq 'Stop') {
                 if ($childId -gt 0) { Remove-OwnedPidFile -PidFile $PidFile -ExpectedPid $childId }
@@ -1549,6 +1643,18 @@ function Invoke-BiliSupervisorLoop {
                 $cbMsg = "受管代理在 ${WindowSeconds}s 内异常退出 $($decision.CrashesInWindow) 次（上限 $MaxRestartsInWindow 次），已触发熔断停止自动重启。"
                 & $emitLog 'ERROR' $cbMsg
                 $null = Send-BiliTrayBalloon -Notifier $notifier -Title 'Antigravity 压缩代理熔断' -Message $cbMsg -Level 'Error'
+                if ($notifier.Available -and $CircuitBreakTrayDwellMs -gt 0) {
+                    # Keep NotifyIcon alive briefly so Windows displays the circuit-breaker balloon before finally disposes it.
+                    $dwellWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                    while ($dwellWatch.ElapsedMilliseconds -lt $CircuitBreakTrayDwellMs) {
+                        if (& $isCancelled) { break }
+                        & $pumpEvents
+                        $rem = $CircuitBreakTrayDwellMs - [int]$dwellWatch.ElapsedMilliseconds
+                        if ($rem -le 0) { break }
+                        Start-Sleep -Milliseconds ([Math]::Min(50, $rem))
+                    }
+                    $dwellWatch.Stop()
+                }
                 return [PSCustomObject]@{
                     ExitCode      = 1
                     StopReason    = 'rapid-crash-limit'
@@ -1576,8 +1682,8 @@ function Invoke-BiliSupervisorLoop {
                         TrayAvailable = $notifier.Available
                     }
                 }
-                if ($wrotePidFile -and -not [string]::IsNullOrWhiteSpace($PidFile) -and (-not (Test-Path -LiteralPath $PidFile -PathType Leaf))) {
-                    & $emitLog 'INFO' '检测到 PID 文件已被外部停止脚本清理，取消自动重启并退出守护。'
+                if ($wrotePidFile -and $childId -gt 0 -and -not [string]::IsNullOrWhiteSpace($PidFile) -and (-not (Test-PidFileStillOwned -PidFile $PidFile -ExpectedPid $childId))) {
+                    & $emitLog 'INFO' '检测到 PID 文件已被外部清理或接管，取消自动重启并退出守护。'
                     return [PSCustomObject]@{
                         ExitCode      = 0
                         StopReason    = 'external-stop'
@@ -1587,7 +1693,7 @@ function Invoke-BiliSupervisorLoop {
                     }
                 }
                 if ($notifier.Available) {
-                    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+                    & $pumpEvents
                 }
                 $rem = $decision.DelayMs - [int]$sleepWatch.ElapsedMilliseconds
                 if ($rem -le 0) { break }
@@ -1625,10 +1731,13 @@ function Invoke-BiliSupervisorLoop {
 }
 
 function Resolve-BiliPowerShellExe {
-    $candidates = @(
-        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'PowerShell\7\pwsh.exe')
-    )
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $candidates.Add((Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $candidates.Add((Join-Path ${env:ProgramFiles(x86)} 'PowerShell\7\pwsh.exe'))
+    }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
     }
@@ -1636,8 +1745,10 @@ function Resolve-BiliPowerShellExe {
     if ($null -ne $pwshCmd -and $pwshCmd.Source -and (Test-Path -LiteralPath $pwshCmd.Source -PathType Leaf)) {
         return $pwshCmd.Source
     }
-    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    if (Test-Path -LiteralPath $winPs -PathType Leaf) { return $winPs }
+    if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+        $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (Test-Path -LiteralPath $winPs -PathType Leaf) { return $winPs }
+    }
     return 'powershell.exe'
 }
 
@@ -1732,7 +1843,8 @@ function Install-BiliShortcuts {
     $launchPs1 = Join-Path $LauncherDir 'launch-antigravity.ps1'
     $silentVbs = Join-Path $LauncherDir 'launch-antigravity-silent.vbs'
     $psExe = Resolve-BiliPowerShellExe
-    $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $sysRoot = if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) { $env:SystemRoot } else { 'C:\Windows' }
+    $wscriptExe = Join-Path $sysRoot 'System32\wscript.exe'
     $effectiveIconExe = if ($IconExePath -and (Test-Path -LiteralPath $IconExePath -PathType Leaf)) {
         $IconExePath
     } elseif ($ExplicitAntigravityExe -and (Test-Path -LiteralPath $ExplicitAntigravityExe -PathType Leaf)) {
@@ -1743,7 +1855,7 @@ function Install-BiliShortcuts {
     $iconLoc = if ($effectiveIconExe) {
         "$effectiveIconExe,0"
     } else {
-        "$(Join-Path $env:SystemRoot 'System32\shell32.dll'),13"
+        "$(Join-Path $sysRoot 'System32\shell32.dll'),13"
     }
 
     $created = [System.Collections.Generic.List[string]]::new()
