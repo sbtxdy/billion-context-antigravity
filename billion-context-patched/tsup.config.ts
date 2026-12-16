@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import ts from "typescript";
 import { defineConfig } from "tsup";
@@ -108,6 +109,33 @@ const minifyWebAssetsPlugin: esbuild.Plugin = {
     },
 };
 
+// tsup `clean: true` removes files under outDir (`**/*`) but leaves empty
+// subdirectories behind (e.g. legacy dist/agent, dist/kimi, dist/zcode).
+// Prune genuinely empty subdirectories bottom-up with rmdirSync (which refuses
+// non-empty directories atomically) so fresh outputs and dist/build-info.json
+// are never affected.
+function pruneEmptySubdirs(dir: string, isRoot = true): boolean {
+    if (!fs.existsSync(dir)) return false;
+    let empty = true;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            if (pruneEmptySubdirs(full, false)) {
+                try {
+                    fs.rmdirSync(full);
+                } catch {
+                    empty = false;
+                }
+            } else {
+                empty = false;
+            }
+        } else {
+            empty = false;
+        }
+    }
+    return !isRoot && empty;
+}
+
 export default defineConfig({
     entry: ["src/index.ts"],
     format: ["esm"],
@@ -120,6 +148,10 @@ export default defineConfig({
     },
     outDir: "dist",
     clean: true,
+    async onSuccess() {
+        const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "dist");
+        pruneEmptySubdirs(distDir);
+    },
     sourcemap: false,
     splitting: false,
     shims: false,

@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { readFileSync } from "node:fs";
-import { loadOptions, lookupContextLimit, resolveContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveModelEntry, parseRouteEntry, parsePromptCacheRouting, parseCompressSettings, normalizeUrlKey } from "../src/config.ts";
+import { loadOptions, lookupContextLimit, resolveContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveModelEntry, resolveModelEntryOnRoute, parseRouteEntry, parsePromptCacheRouting, parseCompressSettings, normalizeUrlKey } from "../src/config.ts";
 import { resolveCompress } from "../src/compress-settings.ts";
 import type { ProviderRoutes } from "../src/config.ts";
 
@@ -279,24 +279,31 @@ test("resolveCompressProtocol: longest-prefix URL match, undefined = default too
     assert.equal(resolveCompressProtocol(routes, undefined), undefined);
 });
 
-test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravity models, prioritizes exact, refuses ambiguity and cross-version merges", () => {
-    const cfgPath = join(process.cwd(), "..", "bili-antigravity.json");
+test("AC-R3-P3: resolveModelEntry matches Wave 3A bili-antigravity glob routes, prioritizes exact, refuses ambiguity and cross-version merges", () => {
+    const cfgPath = resolve(import.meta.dirname, "..", "..", "bili-antigravity.json");
     const rawCfg = JSON.parse(readFileSync(cfgPath, "utf8")) as { providers: Record<string, unknown> };
     const routes: ProviderRoutes = {};
     for (const [k, v] of Object.entries(rawCfg.providers)) {
         const parsed = parseRouteEntry(v);
         if (parsed) routes[normalizeUrlKey(k)] = parsed;
     }
-    const baseUrl = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent";
+    const agOrigin = "https://daily-cloudcode-pa.googleapis.com";
+    const agRoute = routes[agOrigin];
+    assert.ok(agRoute, "bili-antigravity.json must define the Antigravity CloudCode route");
+    const baseUrl = `${agOrigin}/v1internal:streamGenerateContent`;
 
-    // Variant suffix fallback inherits 840k window, configured output, and priceProfile
+    // Wave 3A layered glob routes inherit 840k window, configured output, and priceProfile
     for (const [variant, expectedDeclared, expectedOutput] of [
-        ["claude-opus-4-6-thinking", "claude-opus-4-6", 128_000],
-        ["claude-sonnet-4-6-thinking", "claude-sonnet-4-6", 64_000],
-        ["claude-opus-4-6-thinking-32k", "claude-opus-4-6", 128_000],
+        ["claude-opus-4-6-thinking", "claude-*", 128_000],
+        ["claude-sonnet-4-6-thinking", "claude-sonnet-*", 64_000],
+        ["claude-haiku-4-5-thinking", "claude-haiku-*", 64_000],
+        ["claude-opus-4-6-thinking-32k", "claude-*", 128_000],
+        ["claude-opus-5-5-high", "claude-*", 128_000],
     ] as const) {
+        const onRoute = resolveModelEntryOnRoute(agRoute, variant);
         const resolved = resolveModelEntry(routes, baseUrl, variant);
-        assert.equal(resolved.declaredName, expectedDeclared, `${variant} must fall back to ${expectedDeclared}`);
+        assert.deepEqual(resolved, onRoute, `resolveModelEntry and resolveModelEntryOnRoute must agree on ${variant}`);
+        assert.equal(resolved.declaredName, expectedDeclared, `${variant} must match glob ${expectedDeclared}`);
         assert.equal(resolved.viaNormalization, true);
         assert.equal(resolveConfiguredContextLimit(routes, baseUrl, variant), 840_000, `${variant} must inherit 840k context`);
         assert.equal(resolveConfiguredOutputLimit(routes, baseUrl, variant), expectedOutput, `${variant} must inherit output ceiling`);
@@ -305,27 +312,56 @@ test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravi
         assert.equal(comp.modelContextLimit, 840_000, `${variant} must inherit 840k compress.modelContextLimit`);
     }
 
-    // Multi-suffix peel: gemini-4-neon-tiered-xhigh -> gemini-4-neon (512k Antigravity window)
-    const neonTiered = resolveModelEntry(routes, baseUrl, "gemini-4-neon-tiered-xhigh");
-    assert.equal(neonTiered.declaredName, "gemini-4-neon");
+    // Gemini 4 glob & layered hydrogen override on bili-antigravity.json
+    const neonTiered = resolveModelEntryOnRoute(agRoute, "gemini-4-neon-tiered-xhigh");
+    assert.equal(neonTiered.declaredName, "gemini-4-*");
     assert.equal(neonTiered.viaNormalization, true);
     assert.equal(resolveConfiguredOutputLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 262_144);
     assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-neon-tiered-xhigh"), 512_000);
-    assert.equal(resolveContextLimit(routes, baseUrl, "gemini-4-hydrogen-sonar"), 512_000);
 
-    // Exact match always wins over variant stripping
-    const exactOpusHigh = resolveModelEntry(routes, baseUrl, "claude-opus-5-5-high");
+    for (const hydrogenModel of ["gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen-sonar"] as const) {
+        const resolved = resolveModelEntryOnRoute(agRoute, hydrogenModel);
+        assert.equal(resolved.declaredName, "gemini-4-hydrogen*");
+        assert.equal(resolved.viaNormalization, true);
+        assert.equal(resolved.entry?.output, 262_144);
+        assert.equal(resolveContextLimit(routes, baseUrl, hydrogenModel), 512_000);
+        assert.equal(resolveCompress(routes, baseUrl, hydrogenModel).nudgeMinUsage, "60%");
+    }
+
+    // Exact match on bili-antigravity.json does not report viaNormalization, while suffix-stripped variant does
+    const exactOrchestrator = resolveModelEntryOnRoute(agRoute, "gemini-pro-orchestrator-neon");
+    assert.equal(exactOrchestrator.entry?.context, 512_000);
+    assert.equal(exactOrchestrator.entry?.output, 262_144);
+    assert.equal(exactOrchestrator.viaNormalization, undefined, "exact match must not report viaNormalization");
+    assert.equal(exactOrchestrator.declaredName, undefined);
+
+    const variantOrchestrator = resolveModelEntryOnRoute(agRoute, "gemini-pro-orchestrator-neon-high");
+    assert.equal(variantOrchestrator.declaredName, "gemini-pro-orchestrator-neon");
+    assert.equal(variantOrchestrator.viaNormalization, true);
+    assert.equal(variantOrchestrator.entry?.context, 512_000);
+
+    // Non-glob route contract: exact wins over suffix stripping, and stripping never cross-merges versions/lines
+    const exactRoutes: ProviderRoutes = {
+        "https://exact.example": {
+            models: {
+                "claude-opus-4-6": { context: 840_000, output: 128_000 },
+                "claude-opus-5-5-high": { context: 840_000, output: 128_000 },
+                "gemini-4-neon": { context: 512_000, output: 262_144 },
+            },
+        },
+    };
+    const exactUrl = "https://exact.example/v1internal:streamGenerateContent";
+    const strippedOpus = resolveModelEntry(exactRoutes, exactUrl, "claude-opus-4-6-thinking-32k");
+    assert.equal(strippedOpus.declaredName, "claude-opus-4-6");
+    assert.equal(strippedOpus.viaNormalization, true);
+
+    const exactOpusHigh = resolveModelEntry(exactRoutes, exactUrl, "claude-opus-5-5-high");
     assert.equal(exactOpusHigh.entry?.context, 840_000);
-    assert.equal(exactOpusHigh.viaNormalization, undefined, "exact match must not report viaNormalization");
+    assert.equal(exactOpusHigh.viaNormalization, undefined, "exact match must win over variant stripping");
     assert.equal(exactOpusHigh.declaredName, undefined);
 
-    const exactHydrogenTiered = resolveModelEntry(routes, baseUrl, "gemini-4-hydrogen-tiered-xhigh");
-    assert.equal(exactHydrogenTiered.entry?.output, 262_144);
-    assert.equal(exactHydrogenTiered.viaNormalization, undefined);
-
-    // Must never cross-merge different model versions or product lines
-    assert.equal(resolveModelEntry(routes, baseUrl, "claude-opus-4-5-thinking").entry, undefined, "must not cross-merge 4.5 into 4.6");
-    assert.equal(resolveModelEntry(routes, baseUrl, "gemini-4-pro-thinking").entry, undefined, "must not cross-merge pro into neon");
+    assert.equal(resolveModelEntry(exactRoutes, exactUrl, "claude-opus-4-5-thinking").entry, undefined, "must not cross-merge 4.5 into 4.6");
+    assert.equal(resolveModelEntry(exactRoutes, exactUrl, "gemini-4-pro-thinking").entry, undefined, "must not cross-merge pro into neon");
 
     // Ambiguous canonical base refuses cleanly
     const ambiguousRoutes: ProviderRoutes = {
@@ -340,6 +376,21 @@ test("AC-R3-P3: resolveModelEntry variant suffix fallback matches bili-antigravi
         resolveModelEntry(ambiguousRoutes, "https://ambig.example/v1internal:streamGenerateContent", "claude-opus-4-6-thinking"),
         {},
         "ambiguous base after suffix stripping must return empty",
+    );
+
+    // Equal-specificity wildcard tie refuses cleanly (16 literal chars each)
+    const tiedGlobRoutes: ProviderRoutes = {
+        "https://tie.example": {
+            models: {
+                "claude-*-thinking": { context: 800_000 },
+                "claude-opus-*king": { context: 900_000 },
+            },
+        },
+    };
+    assert.deepEqual(
+        resolveModelEntry(tiedGlobRoutes, "https://tie.example/v1internal:streamGenerateContent", "claude-opus-thinking"),
+        {},
+        "equal-specificity wildcard tie must refuse cleanly",
     );
 
     // Cross-group CCR config key: compress.ccr.retrieveInlineTokens accepted and floored

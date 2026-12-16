@@ -2,11 +2,13 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const patchedRoot = path.resolve(scriptDir, "..");
@@ -100,6 +102,71 @@ function sleep(ms) {
 
 function assert(cond, message) {
     if (!cond) throw new Error(message);
+}
+
+const CRC32_TABLE = (() => {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let j = 0; j < 8; j++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        tbl[i] = c >>> 0;
+    }
+    return tbl;
+})();
+
+function crc32(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+    const typeBuf = Buffer.from(type, "ascii");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+/** Zero-dependency RGBA PNG fixture builder (store-mode zlib so downscaling
+ *  produces an unmistakable >95% byte reduction while keeping pixel count tiny
+ *  and Jimp decode/resize fast). */
+function makeValidPngBase64(width, height) {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA
+    const stride = 1 + width * 4;
+    const raw = Buffer.alloc(height * stride);
+    for (let y = 0; y < height; y++) {
+        const rowOff = y * stride;
+        raw[rowOff] = 0; // filter: None
+        for (let x = 0; x < width; x++) {
+            const px = rowOff + 1 + x * 4;
+            raw[px] = 0x20;
+            raw[px + 1] = 0x40;
+            raw[px + 2] = 0x60;
+            raw[px + 3] = 0xff;
+        }
+    }
+    const idat = deflateSync(raw, { level: 0 });
+    return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", idat),
+        pngChunk("IEND", Buffer.alloc(0)),
+    ]).toString("base64");
+}
+
+function hasOptionalJimp() {
+    try {
+        createRequire(import.meta.url).resolve("jimp");
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 async function waitForStatus(baseUrl, child, exitState, logs) {
@@ -326,6 +393,22 @@ async function main() {
             uiHtml.includes('id="ag-gc-btn"') && uiHtml.includes('id="ag-health-storage"'),
             "expected dashboard HTML to contain Antigravity health and safe GC controls",
         );
+        const scriptBodies = [...uiHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+        assert(scriptBodies.length >= 1, "expected at least one inline <script> block in GET /__bili/ HTML");
+        let totalScriptChars = 0;
+        for (let i = 0; i < scriptBodies.length; i++) {
+            const scriptBody = scriptBodies[i];
+            totalScriptChars += scriptBody.length;
+            try {
+                // Validate the minified WEB_CLIENT JS actually emitted by dist/index.js
+                new Function(scriptBody);
+            } catch (err) {
+                throw new Error(
+                    `GET /__bili/ <script>[${i}] failed syntax validation: ${err instanceof Error ? err.message : String(err)}`,
+                );
+            }
+        }
+        assert(totalScriptChars > 1000, `expected non-trivial dashboard <script> body, got ${totalScriptChars} chars`);
 
         const dashHealthRes = await fetch(`${baseUrl}/__bili/dashboard-health`);
         assert(dashHealthRes.status === 200, `expected GET /__bili/dashboard-health -> 200, got ${dashHealthRes.status}`);
@@ -477,6 +560,74 @@ async function main() {
         const followUp = mockUpstream.received.at(-1).raw;
         assert(followUp.includes("VERIFY_FOLD_SUMMARY") && !followUp.includes("VERIFY_FOLD_INPUT_4 "), "client resend must retain the fold");
 
+        // 4. Bundled inline image-rescale smoke check (1600x8 exceeds 1536px maxDim while decoding in ms)
+        const imgReqBody = structuredClone(v1ReqBody);
+        imgReqBody.request.systemInstruction.parts[0].text = "Conversation ID: e2e00003-0000-4000-8000-000000000003";
+        imgReqBody.request.contents = [
+            {
+                role: "user",
+                parts: [
+                    { text: "Verify inline PNG image-rescale worker path." },
+                    { inlineData: { mimeType: "image/png", data: makeValidPngBase64(1600, 8) } },
+                ],
+            },
+        ];
+        const imgRes = await fetch(v1Url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(imgReqBody),
+        });
+        assert(imgRes.status === 200, `expected inline image v1internal forward -> 200, got ${imgRes.status}`);
+        const imgSse = await imgRes.text();
+        assert(imgSse.includes("VERIFY_E2E_V1_OK"), `expected mock upstream SSE after image request, got: ${imgSse.slice(0, 300)}`);
+        const imgForwarded = mockUpstream.received.at(-1).raw;
+        if (hasOptionalJimp()) {
+            assert(
+                imgForwarded.includes("[bili][resized]"),
+                "expected bundled image-rescale worker (with optional jimp present) to downscale 1600x8 PNG and attach [bili][resized] note",
+            );
+        }
+        const imgLogText = existsSync(logFilePath) ? readFileSync(logFilePath, "utf8") : logs.join("");
+        for (const badSignal of ["rescale worker error", "failed to spawn rescale worker", "rescale worker timed out"]) {
+            assert(!imgLogText.includes(badSignal), `image-rescale worker reported failure (${badSignal})`);
+        }
+
+        // 5. Sandboxed POST /__bili/storage/compact smoke check (archive idle sandbox sessions first
+        //    so SQLite has real free pages and compact MUST spawn bundled MAINT_WORKER_SOURCE under dist/index.js)
+        await sleep(30);
+        const gcRes = await fetch(`${baseUrl}/__bili/storage/gc`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ archiveAfterDays: 1e-7 }),
+        });
+        assert(gcRes.status === 200, `expected POST /__bili/storage/gc -> 200, got ${gcRes.status}`);
+        const gcJson = await gcRes.json();
+        assert(
+            gcJson && gcJson.ok === true && typeof gcJson.archived === "number" && gcJson.archived >= 1,
+            `expected sandbox gc to archive at least 1 idle session before compact, got ${JSON.stringify(gcJson)}`,
+        );
+
+        const compactRes = await fetch(`${baseUrl}/__bili/storage/compact`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ vacuum: "full", batchSize: 50, keepBackups: 2 }),
+        });
+        assert(compactRes.status === 200, `expected POST /__bili/storage/compact -> 200, got ${compactRes.status}`);
+        const compactJson = await compactRes.json();
+        assert(
+            compactJson
+                && compactJson.ok === true
+                && compactJson.aborted !== true
+                && compactJson.vacuumed === "full"
+                && typeof compactJson.bytesAfter === "number"
+                && compactJson.bytesAfter > 0,
+            `expected compact to execute MAINT_WORKER_SOURCE full vacuum cleanly, got: ${JSON.stringify(compactJson)}`,
+        );
+        if (typeof compactJson.backupPath === "string") {
+            const resolvedCompactBackup = realpathSync(compactJson.backupPath).toLowerCase();
+            assert(resolvedCompactBackup.startsWith(resolvedTmpRoot), `sandbox compact backup escaped tmpRoot: ${compactJson.backupPath}`);
+        }
+
         const shutdownRes = await fetch(`${baseUrl}/__bili/shutdown`, { method: "POST" });
         assert(shutdownRes.status === 202, `expected POST /__bili/shutdown -> 202, got ${shutdownRes.status}`);
         const shutdownJson = await shutdownRes.json();
@@ -486,7 +637,7 @@ async function main() {
         assert(exitResult.code === 0, `expected exit code 0, got code=${exitResult.code}, signal=${exitResult.signal}`);
 
         const elapsedMs = Math.round(performance.now() - startMs);
-        console.log(`PASS verify:e2e (port=${port}, loopback=127/localhost/::1, status=200, ui=200, detail=200, logs:warn=200, backup=200, v1internal=ok, fold+resend=ok, evilOrigin=403/403, reload=400/200+live, restartKeys=roundtrip, shutdown=202, exit=0, ${elapsedMs}ms)`);
+        console.log(`PASS verify:e2e (port=${port}, loopback=127/localhost/::1, status=200, ui=200+js-ok, detail=200, logs:warn=200, backup=200, compact=200(vacuum=${compactJson.vacuumed}), imageRescale=ok, v1internal=ok, fold+resend=ok, evilOrigin=403/403, reload=400/200+live, restartKeys=roundtrip, shutdown=202, exit=0, ${elapsedMs}ms)`);
     } finally {
         await closeHttpServer(mockUpstream?.server);
         if (child && !exitState.exited) {

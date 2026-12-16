@@ -11,24 +11,50 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { REDLINE_TEST_SUITES } from "./check-fast.mjs";
-import { resolveTestConcurrency } from "./test-suite-lock.mjs";
+import {
+    acquireLock,
+    blockedMessage,
+    diffSnapshots,
+    forceEnabled,
+    leakFailureMessage,
+    leakGuardEnabled,
+    leakWarningMessage,
+    releaseLock,
+    releaseLockSync,
+    resolveLockPath,
+    resolveProductionSessionsDir,
+    resolveTestConcurrency,
+    snapshotSessionsTree,
+} from "./test-suite-lock.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const patchedRoot = path.resolve(scriptDir, "..");
 
 const EXACT_SUITES = new Set([
     ...REDLINE_TEST_SUITES,
+    "tests/agy-dart-enhancements.test.ts",
+    "tests/billing-web.test.ts",
     "tests/cli-export.test.ts",
     "tests/conflict-lifecycle.test.ts",
     "tests/conflict-remediation.test.ts",
+    "tests/egress-signature-exclusion.test.ts",
+    "tests/issue3572-web-jsonc-config.test.ts",
+    "tests/issue6947-turn-final-writeback.test.ts",
+    "tests/issue7156-pure-sqlite-refusal.test.ts",
+    "tests/issue7156-storage-corruption.test.ts",
+    "tests/protected-tools-config.test.ts",
+    "tests/routine-nudge-guard.test.ts",
+    "tests/routing.test.ts",
     "tests/runtime-polish-and-compact.test.ts",
     "tests/sessions-dir-config.test.ts",
+    "tests/snip-symbol-outline.test.ts",
     "tests/storage-maintenance-cli.test.ts",
     "tests/test-suite-lock.test.ts",
 ]);
 
 const SUITE_PATTERNS = [
-    /^wave[123]-.*\.test\.ts$/i,
+    /^wave\d+.*\.test\.ts$/i,
+    /^windows-launcher.*\.test\.ts$/i,
     /antigravity.*\.test\.ts$/i,
     /^pbt-.*\.test\.ts$/i,
     /^web-.*\.test\.ts$/i,
@@ -74,6 +100,48 @@ export function buildAntigravityTestArgs(suites, env = process.env) {
     ];
 }
 
+function spawnAntigravitySuite(args) {
+    return new Promise((resolve) => {
+        let child;
+        try {
+            child = spawn(process.execPath, args, {
+                cwd: patchedRoot,
+                stdio: "inherit",
+                windowsHide: true,
+            });
+        } catch (err) {
+            console.error(`[test:antigravity] spawn failed: ${err instanceof Error ? err.message : String(err)}`);
+            resolve(1);
+            return;
+        }
+        const onSignal = (sig) => {
+            try {
+                child.kill(sig);
+            } catch {
+                /* already gone */
+            }
+            setTimeout(() => process.exit(130), 3000).unref();
+        };
+        const sigintHandler = () => onSignal("SIGINT");
+        const sigtermHandler = () => onSignal("SIGTERM");
+        process.on("SIGINT", sigintHandler);
+        process.on("SIGTERM", sigtermHandler);
+        const cleanupSignals = () => {
+            process.off("SIGINT", sigintHandler);
+            process.off("SIGTERM", sigtermHandler);
+        };
+        child.once("error", (err) => {
+            cleanupSignals();
+            console.error(`[test:antigravity] spawn failed: ${err.message}`);
+            resolve(1);
+        });
+        child.once("close", (c, signal) => {
+            cleanupSignals();
+            resolve(c === null ? (signal ? 1 : 0) : c);
+        });
+    });
+}
+
 async function main() {
     const startMs = performance.now();
     const extraSuites = process.argv.slice(2).filter((arg) => !arg.startsWith("-"));
@@ -84,20 +152,44 @@ async function main() {
     }
     const loader = supportsNativeTypeStripping() ? "native-ts" : "tsx";
     const concurrency = resolveTestConcurrency();
-    console.log(`[test:antigravity] running ${suites.length} suite(s) via ${loader} (concurrency=${concurrency})`);
     const args = buildAntigravityTestArgs(suites);
-    const code = await new Promise((resolve) => {
-        const child = spawn(process.execPath, args, {
-            cwd: patchedRoot,
-            stdio: "inherit",
-            windowsHide: true,
-        });
-        child.once("error", (err) => {
-            console.error(`[test:antigravity] spawn failed: ${err.message}`);
-            resolve(1);
-        });
-        child.once("close", (c) => resolve(c ?? 1));
-    });
+
+    const lockPath = resolveLockPath();
+    let ownsLock = false;
+    if (!forceEnabled()) {
+        const meta = { pid: process.pid, cmdline: process.argv.join(" "), cwd: process.cwd() };
+        const res = await acquireLock(lockPath, meta);
+        if (!res.acquired) {
+            if (res.holder) console.error(blockedMessage(res.holder, lockPath));
+            else console.error(`[test:antigravity] could not claim ${lockPath}; another suite likely owns it.`);
+            process.exit(1);
+        }
+        ownsLock = true;
+        process.on("exit", () => releaseLockSync(lockPath, process.pid));
+    }
+
+    const guardOn = ownsLock && leakGuardEnabled();
+    const prodDir = guardOn ? resolveProductionSessionsDir() : null;
+    const before = prodDir !== null ? snapshotSessionsTree(prodDir) : null;
+
+    console.log(`[test:antigravity] running ${suites.length} suite(s) via ${loader} (concurrency=${concurrency})`);
+    let code = 1;
+    try {
+        code = await spawnAntigravitySuite(args);
+    } finally {
+        if (ownsLock) await releaseLock(lockPath, process.pid);
+    }
+
+    if (prodDir !== null) {
+        const after = snapshotSessionsTree(prodDir);
+        const { created, changed } = diffSnapshots(before, after);
+        if (changed.length > 0) console.error(leakWarningMessage(changed));
+        if (created.length > 0) {
+            console.error(leakFailureMessage(prodDir, created));
+            code = code === 0 ? 1 : code;
+        }
+    }
+
     const secs = ((performance.now() - startMs) / 1000).toFixed(2);
     if (code !== 0) {
         console.error(`FAIL test:antigravity (${suites.length} suites, loader=${loader}, ${secs}s)`);

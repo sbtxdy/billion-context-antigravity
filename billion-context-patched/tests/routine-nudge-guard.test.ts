@@ -5,7 +5,7 @@ import type http from "node:http";
 import path from "node:path";
 import { applyRetrieve, createCore, createInitialState, defaultConfig, defaultPrompts, isStoredPlaceholderText, validateConfig, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings, mergeCompress, resolveRequestConfig } from "../src/compress-settings.ts";
-import { loadOptions, parseCompressSettings, parseRouteEntry, type CompressSettings, type ProviderRoutes } from "../src/config.ts";
+import { loadOptions, parseCompressSettings, parseRouteEntry, resolveModelEntryOnRoute, type CompressSettings, type ProviderRoutes } from "../src/config.ts";
 import { emergencyNudgeArmed, emergencyNudgeForConfig } from "../src/server/budget.ts";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { type ProxyOptions } from "../src/server.ts";
@@ -120,8 +120,15 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     assert.equal(kernelCfg.nudge.maxContextLimitPct, 0.78);
     assert.equal(kernelCfg.nudge.emergencyThresholdPct, 0.92);
 
-    // Claude 840k model-level override merges cleanly while inheriting provider guardrails
-    const claudeModelParsed = parseCompressSettings(providerEntry?.models?.["claude-opus-5-5-high"]?.compress);
+    // Claude 840k model-level override merges cleanly via Wave 3A glob inheritance while inheriting provider guardrails
+    const parsedRoute = parseRouteEntry(providerEntry);
+    assert.ok(parsedRoute, "Antigravity provider route must parse cleanly");
+    const claudeResolved = resolveModelEntryOnRoute(parsedRoute, "claude-opus-5-5-high");
+    assert.equal(claudeResolved.declaredName, "claude-*");
+    assert.equal(claudeResolved.viaNormalization, true);
+    assert.equal(claudeResolved.entry?.context, 840_000);
+    assert.equal(claudeResolved.entry?.output, 128_000);
+    const claudeModelParsed = claudeResolved.entry?.compress;
     assert.ok(claudeModelParsed);
     const claudeMerged = mergeCompress(globalParsed, providerParsed, claudeModelParsed);
     const claudeCfg = applyCompressSettings(defaultConfig(840_000), 840_000, claudeMerged);
@@ -136,6 +143,22 @@ test("AC-3: bili-antigravity.json Google preset applies 512k Gemini and 840k Cla
     assert.equal(claudeCfg.batchPrune?.idleColdMinutes, 10);
     assert.equal(claudeCfg.batchPrune?.snipTriggerRatio, 0.86);
     assert.equal(claudeCfg.batchPrune?.snipTargetRatio, 0.76);
+
+    // Layered glob overrides: claude-sonnet-* inherits claude-* 840k compress block + overrides output to 64k;
+    // gemini-4-hydrogen* inherits gemini-4-* 512k/262k + sets nudgeMinUsage="60%".
+    const sonnetResolved = resolveModelEntryOnRoute(parsedRoute, "claude-sonnet-4-6-thinking");
+    assert.equal(sonnetResolved.declaredName, "claude-sonnet-*");
+    assert.equal(sonnetResolved.viaNormalization, true);
+    assert.equal(sonnetResolved.entry?.context, 840_000);
+    assert.equal(sonnetResolved.entry?.output, 64_000);
+    assert.equal(sonnetResolved.entry?.compress?.modelContextLimit, 840_000);
+
+    const hydrogenResolved = resolveModelEntryOnRoute(parsedRoute, "gemini-4-hydrogen-tiered-xhigh");
+    assert.equal(hydrogenResolved.declaredName, "gemini-4-hydrogen*");
+    assert.equal(hydrogenResolved.viaNormalization, true);
+    assert.equal(hydrogenResolved.entry?.context, 512_000);
+    assert.equal(hydrogenResolved.entry?.output, 262_144);
+    assert.equal(hydrogenResolved.entry?.compress?.nudgeMinUsage, "60%");
 
     // End-to-end Google 512k preset trajectory: 50% held -> 56% fires once -> 61% backed off (floor 99K) -> 79% OVER-LIMIT fires
     const core = createCore();
