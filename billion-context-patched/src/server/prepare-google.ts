@@ -36,7 +36,7 @@ import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitt
 import { stampPendingHotTailAnchor } from "../batch-prune-free-window.js";
 import { attachBatchPruneRollback, captureBatchPruneRollback, findFoldFreeRewriteFromIndex, formatBatchPruneCommitDetail, resolveCachedPrefixForPrune, resolveSessionPruneContext, rollbackBatchPruneSnapshot, type BatchPruneRollbackSnapshot } from "../batch-prune-policy.js";
 import { normalizeModelCacheIdentity } from "../cache-ledger-shared.js";
-import { getConfirmedColdThresholdMs } from "../ttl-calibration.js";
+import { resolveIdleColdTtlOptions } from "../ttl-calibration.js";
 import { GOOGLE_SLIM_NUDGE_DEFAULTS, resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
@@ -1005,7 +1005,7 @@ export async function prepareGoogle(
                     ? { ...resolvedCfg.batchPrune, idleColdMinutes: 0, idleColdUseCalibratedTtl: false }
                     : resolvedCfg.batchPrune;
             const pruneCtx = resolveSessionPruneContext({ sessionMetadata: session.metadata, sessionStats: session.stats, sessionTransient: session.transient, bpLedger, model, internalRebuild: internalRebuild === true, tokenCountSource, postRebuildAnchor, preTurnRewriteHandled, latchedEntries: latchedForPrune });
-            const confirmedCold = internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true ? getConfirmedColdThresholdMs(upstreamOrigin, pruneCtx.currentModel, effectiveBpConfig.idleColdTtlMultiplier) : null;
+            const idleColdOpt = internalRebuild !== true && effectiveBpConfig?.idleColdUseCalibratedTtl === true ? resolveIdleColdTtlOptions(upstreamOrigin, pruneCtx.currentModel, effectiveBpConfig.idleColdTtlMultiplier) : undefined;
             const foldFreeRewriteFromIndex = hasPendingFoldPrune ? findFoldFreeRewriteFromIndex(egressMessages, session.stats.pendingFoldBlockIds) : undefined;
             const rawCachedPrefix = session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : tokenCount;
             const bpRes = applyBatchPrunePass(egressMessages, {
@@ -1016,7 +1016,7 @@ export async function prepareGoogle(
                 savingsScale: archiveSavingsScale,
                 snipExcludeToolsOnlyAtHardCliff: true,
                 advanceTurn: internalRebuild !== true,
-                ...(confirmedCold ? { calibratedIdleColdMs: confirmedCold.thresholdMs } : {}),
+                ...idleColdOpt,
                 ...(pruneCtx.lastLedgerAt !== undefined ? { lastUpstreamAtMs: pruneCtx.lastLedgerAt } : {}),
                 ...(pruneCtx.currentModel ? { currentModel: pruneCtx.currentModel } : {}),
                 ...(pruneCtx.previousModel ? { previousModel: pruneCtx.previousModel } : {}),

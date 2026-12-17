@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { GoogleRequestBody } from "acp-kernel/wire";
 import {
+    buildSessionCacheReport,
     getCacheLedger,
     handleAcpCache,
     noteCalibrationPair,
@@ -373,4 +374,75 @@ test("formatStability distinguishes expected fold/switch mid divergences from un
     );
     const mixedText = handleAcpCache(mixed).text;
     assert.ok(mixedText.includes("⚠ 2 mid-history divergence(s) (1 expected from fold/switch/prune, 1 unexplained — inspect the seam events above)"));
+
+    // High-hit mid-history divergence with no material cache drop (e.g. 99.2% hit, tr=2049)
+    // must NOT emit a false "unexplained — inspect the seam events above" warning.
+    const noLossOnly = createSession("stability-noloss-mid");
+    const noLossLed = getCacheLedger(noLossOnly);
+    noLossLed.lines.push(
+        makeLine(1, { foldSeq: 1 }) as never,
+        makeLine(2, { input: 241_739, cached: 239_690, hitPct: 99.2, missed: 2_049, nc: 0, cr: 0, tr: 2_049 }) as never,
+    );
+    const noLossRep = buildSessionCacheReport(noLossOnly);
+    assert.equal(noLossRep.stability.mid, 2);
+    assert.equal(noLossRep.stability.midExplained, 1);
+    assert.equal(noLossRep.stability.midNoCacheLoss, 1);
+    const noLossText = handleAcpCache(noLossOnly).text;
+    assert.equal(noLossText.includes("⚠"), false, `no-cache-loss mid divergence must not warn: ${noLossText}`);
+    assert.ok(noLossText.includes("1 expected from fold/switch/prune, 1 with no material cache drop — 0 unexplained seams"));
+
+    // Legacy persisted bs="head" line caused by a recorded fold on m00001 (<1 KiB offset)
+    // must be reclassified as explained mid-history instead of warning as host-side param change.
+    const legacyFoldHead = createSession("stability-legacy-fold-head");
+    const legacyLed = getCacheLedger(legacyFoldHead);
+    legacyLed.lines.push(
+        makeLine(1, { bs: "head", bl: 596, foldSeq: 1, input: 111_014, cached: 0, hitPct: 0, missed: 111_014, cr: 111_014, tr: 0 }) as never,
+    );
+    const legacyRep = buildSessionCacheReport(legacyFoldHead);
+    assert.equal(legacyRep.stability.head, 0, "legacy foldSeq!=null line under 1KiB must not count as host head divergence");
+    assert.equal(legacyRep.stability.mid, 1);
+    assert.equal(legacyRep.stability.midExplained, 1);
+    const legacyText = handleAcpCache(legacyFoldHead).text;
+    assert.equal(legacyText.includes("head-region divergence"), false, `legacy m00001 fold must not warn as head-region: ${legacyText}`);
+
+    // New v1internal payloads diverging INSIDE request.contents[] at <1 KiB offset (e.g. m00001 fold at byte ~600)
+    // must classify as bs="mid", while changing a pre-contents field ("model") stays bs="head".
+    const v1Sess = createSession("stability-v1internal-m00001-offset");
+    const v1Base = {
+        project: "proj-test",
+        model: "gemini-4-neon-xhigh",
+        request: {
+            contents: [
+                { role: "user", parts: [{ text: "A".repeat(450) + "OLD_CONTENT" + "B".repeat(900) }] },
+                { role: "model", parts: [{ text: "reply-1" }] },
+            ],
+            systemInstruction: { parts: [{ text: "S".repeat(500) }] },
+        },
+    };
+    const v1FoldedM1 = {
+        ...v1Base,
+        request: {
+            ...v1Base.request,
+            contents: [
+                { role: "user", parts: [{ text: "A".repeat(450) + "NEW_FOLDED!" + "B".repeat(900) }] },
+                { role: "model", parts: [{ text: "reply-1" }] },
+            ],
+        },
+    };
+    const v1ModelChanged = {
+        ...v1FoldedM1,
+        model: "gemini-4-hydrogen-xhigh",
+    };
+    noteForwardedBody(v1Sess, JSON.stringify(v1Base), 2);
+    settleUsageReport(v1Sess, { total: 50_000, reportedCached: 48_000, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com", model: "gemini-4-neon-xhigh" });
+    noteForwardedBody(v1Sess, JSON.stringify(v1FoldedM1), 2);
+    settleUsageReport(v1Sess, { total: 45_000, reportedCached: 0, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com", model: "gemini-4-neon-xhigh" });
+    const m1Line = getCacheLedger(v1Sess).lines[1]!;
+    assert.ok((m1Line.bl ?? 9999) < 1024, `expected <1KiB divergence offset inside contents[0], got ${m1Line.bl}`);
+    assert.equal(m1Line.bs, "mid", "divergence physically inside request.contents[] under 1KiB must classify as mid, not head");
+
+    noteForwardedBody(v1Sess, JSON.stringify(v1ModelChanged), 2);
+    settleUsageReport(v1Sess, { total: 45_000, reportedCached: 0, output: 100, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com", model: "gemini-4-hydrogen-xhigh" });
+    const modelLine = getCacheLedger(v1Sess).lines[2]!;
+    assert.equal(modelLine.bs, "head", "divergence before request.contents[] (model field) must stay head");
 });

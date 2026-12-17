@@ -116,6 +116,7 @@
         "deferInLoopFoldRefresh": true,
         "protectedLatestTools": ["update_steps", "manage_task", "manage_subagents", "exit_plan_mode", "enter_plan_mode", "update_focus", "invoke_subagent", "send_message", "ask_question", "mcp_win-explorer_explorer_ask_card", "mcp_win-explorer_explorer_show_files_inline", "notify_user"],
         "batchPrune": {
+          "idleColdMinutes": 30,
           "idleColdUseCalibratedTtl": true,
           "idleColdTtlMultiplier": 1.15,
           "snipTriggerRatio": 0.89,
@@ -138,6 +139,7 @@
             "tierNudgeTokens": { "t1": 180000 },
             "priceProfile": { "w": 1.25, "r": 0.1, "q": 5 },
             "batchPrune": {
+              "idleColdMinutes": 10,
               "snipTriggerRatio": 0.86,
               "snipTargetRatio": 0.76
             }

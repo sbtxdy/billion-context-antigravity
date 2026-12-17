@@ -41,6 +41,7 @@ import {
 import {
     _resetTtlCalibrationForTest,
     getConfirmedColdThresholdMs,
+    getObservedWarmFloorMs,
     getTtlStatus,
     recordTtlObservation,
 } from "../src/ttl-calibration.js";
@@ -415,7 +416,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
         "notify_user",
     ];
     assert.deepEqual(merged.protectedLatestTools, expectedProtectedLatestTools);
-    assert.equal(merged.batchPrune?.idleColdMinutes, 10);
+    assert.equal(merged.batchPrune?.idleColdMinutes, 30);
     assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(merged.batchPrune?.snipEnabled, true);
@@ -429,7 +430,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
     assert.equal(kernelCfg.ccr?.previewMode, "structured");
     assert.equal(kernelCfg.ccr?.maxPreviewChars, 600);
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
-    assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 10);
+    assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 30);
     assert.equal(kernelCfg.batchPrune?.idleColdUseCalibratedTtl, true);
     assert.equal(kernelCfg.batchPrune?.idleColdTtlMultiplier, 1.15);
     assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.89);
@@ -2654,6 +2655,42 @@ test("observeTtlOutcome records prefix-retained warm hits under diluted hitPct a
         st = getTtlStatus(upstream, model);
         assert.equal(st.coldSamples, 0, "<180s prov='side' eviction must be skipped");
 
+        // Turn 4b (+5m, partial prefix hit 48%): prov='side' with >20% hit is NOT full TTL expiry
+        nowMs += 5 * 60_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-2b" }] },
+            { role: "user", parts: [{ text: "partial hit eviction turn" }] },
+        );
+        noteForwardedBody(s, snap(), contents.length);
+        settleUsageReport(s, { total: 90_000, reportedCached: 43_200, output: 100, protocol: "google", upstream, model });
+        assert.equal(led.lines[3]?.prov, "side");
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 0, "partial hit (48% > 20%) prov='side' must NOT pollute cold samples");
+
+        // Turn 4c (+90s < 180s, unattributed bs='tail' cold miss with >512KiB payload where prov is undefined):
+        // must NOT bypass MIN_SIDE_COLD_GAP_MS
+        const sBig = createSession("ttl-observe-unattrib-short");
+        sBig.metadata.lastModel = model;
+        const bigBody1 = JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: makeText("big-p1", 600_000) }] }],
+            ...trailingTail,
+        });
+        const bigBody2 = JSON.stringify({
+            contents: [
+                { role: "user", parts: [{ text: makeText("big-p1", 600_000) }] },
+                { role: "model", parts: [{ text: "ok" }] },
+                { role: "user", parts: [{ text: "short-gap unattributed miss" }] },
+            ],
+            ...trailingTail,
+        });
+        noteForwardedBody(sBig, bigBody1, 1);
+        settleUsageReport(sBig, { total: 150_000, reportedCached: 145_000, output: 100, protocol: "google", upstream, model });
+        nowMs += 90_000;
+        noteForwardedBody(sBig, bigBody2, 3);
+        settleUsageReport(sBig, { total: 152_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 0, "<180s unattributed bs='tail' cold miss must NOT bypass MIN_SIDE_COLD_GAP_MS");
+
         // Turn 4 (+50m > 45m): long sleep/lunch cold miss must NOT pollute cold samples
         nowMs += 50 * 60_000;
         contents.push(
@@ -2662,7 +2699,7 @@ test("observeTtlOutcome records prefix-retained warm hits under diluted hitPct a
         );
         noteForwardedBody(s, snap(), contents.length);
         settleUsageReport(s, { total: 90_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
-        assert.equal(led.lines[3]?.prov, "ttl");
+        assert.equal(led.lines[4]?.prov, "ttl");
         st = getTtlStatus(upstream, model);
         assert.equal(st.coldSamples, 0, ">45m sleep cold miss must be skipped");
 
@@ -2674,13 +2711,107 @@ test("observeTtlOutcome records prefix-retained warm hits under diluted hitPct a
         );
         noteForwardedBody(s, snap(), contents.length);
         settleUsageReport(s, { total: 95_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
-        assert.equal(led.lines[4]?.prov, "side");
+        assert.equal(led.lines[5]?.prov, "side");
         st = getTtlStatus(upstream, model);
         assert.equal(st.coldSamples, 1, ">=180s and <=45m cold miss must record");
         assert.equal(st.upperBoundSec, 240);
     } finally {
         Date.now = realNow;
         _resetSessionsForTest();
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("getObservedWarmFloorMs guards static idleColdMinutes when calibrated cold threshold is unavailable", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const origin = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-warm-floor-xhigh";
+        const min = 60_000;
+        let ts = 1_700_400_000_000;
+
+        // Fewer than 3 warm samples -> null
+        recordTtlObservation({ upstream: origin, model, gapMs: 10 * min, outcome: "warm", ts: (ts += 1000) });
+        recordTtlObservation({ upstream: origin, model, gapMs: 24 * min, outcome: "warm", ts: (ts += 1000) });
+        assert.equal(getObservedWarmFloorMs(origin, model), null);
+
+        // 3+ warm samples (up to 24m) with noisy cold misses -> confirmedCold is null, warm floor is 24m
+        recordTtlObservation({ upstream: origin, model, gapMs: 15 * min, outcome: "warm", ts: (ts += 1000) });
+        for (const g of [4 * min, 6 * min, 8 * min]) {
+            recordTtlObservation({ upstream: origin, model, gapMs: g, outcome: "cold", ts: (ts += 1000) });
+        }
+        assert.equal(getConfirmedColdThresholdMs(origin, model), null);
+        const floorMs = getObservedWarmFloorMs(origin, model);
+        assert.equal(floorMs, 24 * min);
+
+        // Isolated extreme warm outlier (>=3x secondMax) is rejected
+        const outlierModel = "gemini-4-warm-floor-outlier-xhigh";
+        for (const g of [2 * min, 4 * min, 5 * min, 30 * min]) {
+            recordTtlObservation({ upstream: origin, model: outlierModel, gapMs: g, outcome: "warm", ts: (ts += 1000) });
+        }
+        assert.equal(getObservedWarmFloorMs(origin, outlierModel), 5 * min);
+
+        // applyBatchPrunePass with static idleColdMinutes=10 + observedWarmFloorMs=24m:
+        // blocked at 18m (< 24m * 1.15 = 27.6m), fires at 30m with idleColdSource='warm-floor'
+        const t0 = 1_700_450_000_000;
+        const messages: BiliMessage[] = [
+            makeUserMsg("wf-u1", "start"),
+            makeGoogleAssistantCall("wf-c1", "call1", "bash", { cmd: "cat big.log" }),
+            makeGoogleToolResult("wf-r1", "call1", "bash", makeText("warm-floor-tool", 4_000)),
+            makeUserMsg("wf-u2", "follow up"),
+            makeGoogleAssistantCall("wf-c2", "call2", "bash", { cmd: "git status" }),
+            makeGoogleToolResult("wf-r2", "call2", "bash", makeText("warm-floor-recent", 800)),
+        ];
+        const refByRawId = { "wf-r1": "m00003", "wf-r2": "m00006" };
+        const baseCfg = {
+            enabled: true,
+            dedupReads: false,
+            dedupCommands: false,
+            purgeErrorInputs: false,
+            shedOldMedia: false,
+            snipEnabled: false,
+            preserveRecentMessages: 2,
+            idleColdMinutes: 10,
+            idleColdUseCalibratedTtl: true,
+            idleColdTtlMultiplier: 1.15,
+            idleMinToolTokens: 500,
+            idleKeepRecentTools: 1,
+            minSavingsTokens: 500,
+            minCooldownTurns: 10,
+        };
+        const seed = applyBatchPrunePass(messages, {
+            config: baseCfg,
+            ledger: createBatchPruneLedger(),
+            contentStore: createContentStore(),
+            refByRawId,
+            countTokens,
+            nowMs: t0,
+        });
+        const at18m = applyBatchPrunePass(messages, {
+            config: baseCfg,
+            ledger: seed.ledger,
+            contentStore: seed.contentStore,
+            refByRawId,
+            countTokens,
+            nowMs: t0 + 18 * min,
+            observedWarmFloorMs: floorMs!,
+        });
+        assert.equal(at18m.idleColdTriggered, false, "18m idle must NOT fire when observedWarmFloorMs=24m");
+        assert.equal(at18m.committedNow, 0);
+
+        const at30m = applyBatchPrunePass(messages, {
+            config: baseCfg,
+            ledger: seed.ledger,
+            contentStore: seed.contentStore,
+            refByRawId,
+            countTokens,
+            nowMs: t0 + 30 * min,
+            observedWarmFloorMs: floorMs!,
+        });
+        assert.equal(at30m.idleColdTriggered, true, "30m idle past 24m*1.15 must fire");
+        assert.equal(at30m.idleColdSource, "warm-floor");
+        assert.equal(at30m.idleColdThresholdMs, Math.round(24 * min * 1.15));
+    } finally {
         _resetTtlCalibrationForTest();
     }
 });

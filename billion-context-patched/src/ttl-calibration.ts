@@ -421,6 +421,48 @@ export function getConfirmedColdThresholdMs(
     };
 }
 
+/**
+ * Conservative lower bound on upstream prompt-cache survival proven by recent
+ * warm hits for `(upstream, modelFamily)`. Acts as a safety floor when
+ * `getConfirmedColdThresholdMs` returns `null` (not enough clean cold misses
+ * above the warm envelope) so static `idleColdMinutes` never prunes a cache
+ * that has already been observed staying warm past that idle gap.
+ */
+export function getObservedWarmFloorMs(upstream?: string, model?: string): number | null {
+    const samples = buckets.get(ttlBucketKey(upstream, model));
+    if (!samples || samples.length === 0) return null;
+    const warmGaps = samples
+        .filter((s) => s.outcome === "warm" && s.gapMs >= MIN_WARM_GAP_MS)
+        .map((s) => s.gapMs)
+        .sort((a, b) => a - b);
+    if (warmGaps.length < 3) return null;
+    // Reject an isolated extreme warm outlier (e.g. sleep/wake clock skew) using
+    // the same ratio guard as getConfirmedColdThresholdMs.
+    let warmBoundMs = warmGaps[warmGaps.length - 1]!;
+    if (warmGaps.length >= 4) {
+        const secondMaxMs = warmGaps[warmGaps.length - 2]!;
+        const outlierRatio = warmGaps.length >= 8 ? 2.5 : 3;
+        if (warmBoundMs >= secondMaxMs * outlierRatio) {
+            warmBoundMs = secondMaxMs;
+        }
+    }
+    return clampMs(warmBoundMs, MIN_WARM_GAP_MS, MAX_CALIBRATED_TTL_MS);
+}
+
+/** Resolve calibrated idle-cold options for `applyBatchPrunePass`: prefers the
+ *  confirmed cold threshold, falling back to the observed warm-survival floor
+ *  so static `idleColdMinutes` never prunes a cache proven warm past that gap. */
+export function resolveIdleColdTtlOptions(
+    upstream?: string,
+    model?: string,
+    safetyMultiplier?: number,
+): { calibratedIdleColdMs?: number; observedWarmFloorMs?: number } {
+    const confirmed = getConfirmedColdThresholdMs(upstream, model, safetyMultiplier);
+    if (confirmed !== null) return { calibratedIdleColdMs: confirmed.thresholdMs };
+    const warmFloor = getObservedWarmFloorMs(upstream, model);
+    return warmFloor !== null ? { observedWarmFloorMs: warmFloor } : {};
+}
+
 export function getTtlStatus(
     upstream?: string,
     model?: string,

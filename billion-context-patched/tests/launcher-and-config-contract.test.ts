@@ -238,7 +238,7 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
     const agyBatchPrune = asRecord(agyCompress.batchPrune);
     const snipTrigger = Number(agyBatchPrune?.snipTriggerRatio);
     const snipTarget = Number(agyBatchPrune?.snipTargetRatio);
-    assert.equal(agyBatchPrune?.idleColdMinutes, undefined);
+    assert.equal(agyBatchPrune?.idleColdMinutes, 30);
     assert.equal(agyBatchPrune?.idleColdUseCalibratedTtl, true);
     const mult = Number(agyBatchPrune?.idleColdTtlMultiplier);
     assert.ok(Number.isFinite(mult) && mult >= 1 && mult <= 4, "idleColdTtlMultiplier must be in [1, 4]");
@@ -282,7 +282,8 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
         const cNudgeMin = Number.parseFloat(String(mCompress?.nudgeMinUsage ?? ""));
         const cMaxPct = Number.parseFloat(String(mCompress?.maxContextLimit ?? ""));
         const cEmergency = Number.parseFloat(String(mCompress?.emergencyThresholdPercent ?? ""));
-        const cBatchPrune = mCompress?.batchPrune;
+        const cBatchPrune: NonNullable<ModelEntry["compress"]>["batchPrune"] = mCompress?.batchPrune;
+        assert.equal(cBatchPrune?.idleColdMinutes, 10, `${mName} must retain 10m static idleColdMinutes`);
         const cSnipTrig = Number(cBatchPrune?.snipTriggerRatio);
         const cSnipTgt = Number(cBatchPrune?.snipTargetRatio);
         assert.ok(

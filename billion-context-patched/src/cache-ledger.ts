@@ -26,7 +26,7 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
+import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
 export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
 export type { ContextObservation, FreeWindowPruneSummary };
 
@@ -1221,65 +1221,6 @@ function isMidInsertionAppend(prev: Buffer, cur: Buffer, lcp: number): boolean {
     return lcp + lo === prev.length;
 }
 
-// #2982: byte offset of the CLOSING bracket terminating the top-level
-// messages/input/contents array (same key set as seamLcp's msgsOf), or null
-// when the body carries no such array (or is not valid JSON). String-aware
-// depth scan over the raw text instead of JSON.parse + re-serialization:
-// re-serialized element offsets do not match the original text (whitespace),
-// and one linear pass keeps multi-MiB bodies cheap. Runs only on pairs that
-// would otherwise class "mid" — the hot path never pays for it.
-// #2868: scans the UTF-8 Buffer directly, returning a BYTE offset comparable
-// to byteLcp's result. Safe on multi-byte content: every delimiter checked
-// here (quotes/backslash/braces/brackets/whitespace ≤0x20) is ASCII, and
-// UTF-8 continuation bytes (0x80–0xBF) and lead bytes (0xC0+) can never
-// equal an ASCII code point — a multi-byte character cannot hide or fake a
-// delimiter. Escapes consume exactly one following byte, matching valid JSON
-// where the escaped char after '\' is always ASCII.
-function messagesArrayCloseOffset(body: Buffer): number | null {
-    const n = body.length;
-    const colonThen = (from: number, open: number): boolean => {
-        let j = from;
-        while (j < n && body[j] <= 32) j++;
-        if (body[j] !== 58) return false; // ':'
-        j++;
-        while (j < n && body[j] <= 32) j++;
-        return body[j] === open;
-    };
-    let depth = 0, inStr = false, want = -1, requestObjDepth = -1, keyAt = -1, i = 0;
-    while (i < n) {
-        const c = body[i];
-        if (inStr) {
-            if (c === 92) {
-                let j = i;
-                while (j < n && body[j] === 92) j++;
-                i = (j - i) % 2 === 1 ? j + 1 : j;
-                continue;
-            }
-            if (c === 34) {
-                inStr = false;
-                if (keyAt >= 0) {
-                    const key = body.subarray(keyAt + 1, i).toString("utf8");
-                    keyAt = -1;
-                    const atEnvelopeDepth = depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth);
-                    if (depth === 1 && key === "request" && colonThen(i + 1, 123)) requestObjDepth = depth + 1;
-                    else if (atEnvelopeDepth && (key === "messages" || key === "input" || key === "contents") && colonThen(i + 1, 91)) want = depth + 1;
-                }
-            }
-            i++;
-            continue;
-        }
-        if (c === 34) { inStr = true; keyAt = (depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth)) ? i : -1; i++; continue; }
-        if (c === 123 || c === 91) { depth++; i++; continue; }
-        if (c === 125 || c === 93) {
-            if (want !== -1 && c === 93 && depth === want) return i;
-            if (requestObjDepth !== -1 && c === 125 && depth === requestObjDepth) requestObjDepth = -1;
-            depth--;
-        }
-        i++;
-    }
-    return null;
-}
-
 function isEphemeralLoopReplacement(
     prev: SeamSlot,
     cur: SeamSlot,
@@ -1685,8 +1626,12 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         !suppressCold &&
         gapMs >= 60_000 &&
         gapMs <= MAX_OBSERVED_COLD_GAP_MS &&
-        !(gapMs < MIN_SIDE_COLD_GAP_MS && line.prov === "side") &&
-        (line.prov === "ttl" || line.prov === "side" || ((line.hitPct ?? 100) <= 20 && line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
+        // Partial prefix hits (>20%) are NOT full TTL expiry; non-TTL short-gap
+        // misses (<180s, including unattributed bs="tail") are provider-side
+        // evictions and must not poison the TTL bucket.
+        (line.hitPct ?? 100) <= 20 &&
+        !(gapMs < MIN_SIDE_COLD_GAP_MS && line.prov !== "ttl") &&
+        (line.prov === "ttl" || line.prov === "side" || (line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
     ) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "cold", ts: line.at });
     }
@@ -2869,14 +2814,23 @@ export function settleUsageReport(
                         // (unparseable body) keeps the conservative pre-fix class.
                         const shorterFull = prevSlot.full.length <= curSlot.full.length ? prevSlot.full : curSlot.full;
                         if (lcp >= shorterFull.length - 64) curLine.bs = "append";
-                        else if (lcp < 1024) curLine.bs = "head";
                         else {
-                            const arrClose = messagesArrayCloseOffset(shorterFull);
-                            // #3476: a growing logical unit (single giant message whose interior
-                            // container extends in place) is byte-wise a mid-body insertion but
-                            // semantically an append — recognize it in the would-be-mid slot.
-                            curLine.bs = arrClose !== null && lcp >= arrClose ? "tail"
-                                : isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : "mid";
+                            const bounds = messagesArrayBounds(shorterFull, lcp);
+                            if (bounds !== null && bounds.close !== null && lcp >= bounds.close) {
+                                curLine.bs = "tail";
+                            } else if (bounds !== null && lcp >= bounds.open) {
+                                // Divergence is physically inside messages/contents/input[] (e.g.
+                                // Google v1internal folding m00001 at byte ~600) — never a head-region
+                                // host parameter change.
+                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : "mid";
+                            } else if (lcp < 1024) {
+                                curLine.bs = "head";
+                            } else {
+                                // #3476: a growing logical unit (single giant message whose interior
+                                // container extends in place) is byte-wise a mid-body insertion but
+                                // semantically an append — recognize it in the would-be-mid slot.
+                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : "mid";
+                            }
                         }
                     } else {
                         curLine.bs = "unknown";
@@ -3042,6 +2996,8 @@ interface BodyStability {
     mid: number;
     /** Subset of mid divergences already explained by recorded fold/switch/prune/client events. */
     midExplained?: number;
+    /** Subset of mid divergences with high cache retention and no material cache drop (below seam threshold). */
+    midNoCacheLoss?: number;
     /** #2982: divergence at/past the shorter body's message-array closing bracket — trailing top-level params or ephemeral tail notes; shared history bytes untouched, though a provider may partition its prompt cache on a trailing field (#3803). */
     tail: number;
     /** Diverged but offset unknown (bodies above BODY_FULL_CAP, digest-only mode). */
@@ -3214,13 +3170,29 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
     let append = 0;
     let mid = 0;
     let midExplained = 0;
+    let midNoCacheLoss = 0;
     let tail = 0;
     let unknownOffset = 0;
     for (const l of knownLines) {
         if (l.be === undefined) continue;
         paired += 1;
         if (l.be === 1) { equal += 1; continue; }
-        if (l.bs === "head") head += 1;
+        if (l.bs === "head") {
+            // Legacy persisted lines where a fold/prune on m00001 fell under 1 KiB:
+            // attribute recorded bili history rewrites to explained mid-history instead
+            // of misreporting them as host-side parameter changes.
+            if (
+                l.foldSeq !== null ||
+                l.prov === "batch-prune" ||
+                l.prov === "emergency-truncate" ||
+                l.prov === "orphan-sweep"
+            ) {
+                mid += 1;
+                midExplained += 1;
+            } else {
+                head += 1;
+            }
+        }
         else if (l.bs === "append") append += 1;
         else if (l.bs === "mid") {
             mid += 1;
@@ -3234,6 +3206,13 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
                 l.prov === "ephemeral-loop" || l.prov === "ttl"
             ) {
                 midExplained += 1;
+            } else if (
+                l.unk !== 1 &&
+                l.nb !== 1 &&
+                (l.hitPct ?? 0) >= 80 &&
+                !(l.tr > 8192 && l.tr > 0.3 * l.input)
+            ) {
+                midNoCacheLoss += 1;
             }
         }
         else if (l.bs === "tail") tail += 1;
@@ -3271,6 +3250,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         append,
         mid,
         midExplained,
+        midNoCacheLoss,
         tail,
         unknownOffset,
         sizeBuckets,
@@ -3490,11 +3470,22 @@ function formatStability(st: BodyStability): string {
     if (st.head > 0) out.push(`  ⚠ ${st.head} head-region divergence(s) — model/tools/sampling/system changed between calls (host-side parameter change, NOT a bili history rewrite)`);
     if (st.mid > 0) {
         const explained = Math.min(st.mid, st.midExplained ?? 0);
-        const unexplained = st.mid - explained;
+        const noLoss = Math.min(st.mid - explained, st.midNoCacheLoss ?? 0);
+        const unexplained = st.mid - explained - noLoss;
         if (unexplained === 0) {
-            out.push(`  ${st.mid} mid-history divergence(s) — all expected from recorded fold/switch/prune events (0 unexplained seams)`);
-        } else if (explained > 0) {
-            out.push(`  ⚠ ${st.mid} mid-history divergence(s) (${explained} expected from fold/switch/prune, ${unexplained} unexplained — inspect the seam events above)`);
+            if (noLoss === 0) {
+                out.push(`  ${st.mid} mid-history divergence(s) — all expected from recorded fold/switch/prune events (0 unexplained seams)`);
+            } else if (explained === 0) {
+                out.push(`  ${st.mid} mid-history divergence(s) — no material cache drop (0 unexplained seams)`);
+            } else {
+                out.push(`  ${st.mid} mid-history divergence(s) (${explained} expected from fold/switch/prune, ${noLoss} with no material cache drop — 0 unexplained seams)`);
+            }
+        } else if (explained > 0 || noLoss > 0) {
+            const parts: string[] = [];
+            if (explained > 0) parts.push(`${explained} expected from fold/switch/prune`);
+            if (noLoss > 0) parts.push(`${noLoss} with no material cache drop`);
+            parts.push(`${unexplained} unexplained — inspect the seam events above`);
+            out.push(`  ⚠ ${st.mid} mid-history divergence(s) (${parts.join(", ")})`);
         } else {
             out.push(`  ⚠ ${st.mid} mid-history divergence(s) — real prefix rewrites; inspect the seam events above`);
         }

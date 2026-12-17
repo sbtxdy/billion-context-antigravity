@@ -133,6 +133,10 @@ interface ApplyBatchPruneOptions {
     nowMs?: number;
     /** Optional empirically calibrated cold-cache threshold in ms (honored when `idleColdUseCalibratedTtl` is true). */
     calibratedIdleColdMs?: number;
+    /** Optional empirically observed warm-cache survival floor in ms; when `calibratedIdleColdMs`
+     *  is unavailable and `idleColdUseCalibratedTtl` is true, keeps static `idleColdMinutes` from
+     *  firing below proven warm survival. */
+    observedWarmFloorMs?: number;
     /** Optional epoch ms of last real upstream request/usage sample; combined via max() with `ledger.lastPassAtMs`. */
     lastUpstreamAtMs?: number;
     /** Per-session content store for lossless archiving during idle fold / emergency snip. */
@@ -210,7 +214,7 @@ interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
     contentStore?: MessageContentStore;
     contentStoreChanged: boolean;
     idleColdTriggered: boolean;
-    idleColdSource?: "calibrated-ttl" | "static-minutes";
+    idleColdSource?: "calibrated-ttl" | "warm-floor" | "static-minutes";
     idleColdElapsedMs?: number;
     idleColdThresholdMs?: number;
     /** Wave 4.1: true when a cross-model switch free-window sweep committed on this pass. */
@@ -2627,7 +2631,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     const nextPassAtMs = nowMs ?? baseLedger.lastPassAtMs;
 
     let idleThresholdMs = Number.POSITIVE_INFINITY;
-    let idleColdSource: "calibrated-ttl" | "static-minutes" | undefined;
+    let idleColdSource: "calibrated-ttl" | "warm-floor" | "static-minutes" | undefined;
     if (
         cfg.idleColdUseCalibratedTtl === true &&
         typeof opts.calibratedIdleColdMs === "number" &&
@@ -2639,6 +2643,23 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     } else if (cfg.idleColdMinutes > 0) {
         idleThresholdMs = cfg.idleColdMinutes * 60_000;
         idleColdSource = "static-minutes";
+        if (
+            cfg.idleColdUseCalibratedTtl === true &&
+            typeof opts.observedWarmFloorMs === "number" &&
+            Number.isFinite(opts.observedWarmFloorMs) &&
+            opts.observedWarmFloorMs > 0
+        ) {
+            const rawMult =
+                typeof cfg.idleColdTtlMultiplier === "number" && Number.isFinite(cfg.idleColdTtlMultiplier)
+                    ? cfg.idleColdTtlMultiplier
+                    : 1.15;
+            const mult = Math.min(4, Math.max(1, rawMult));
+            const warmFloorThresholdMs = Math.round(opts.observedWarmFloorMs * mult);
+            if (warmFloorThresholdMs > idleThresholdMs) {
+                idleThresholdMs = warmFloorThresholdMs;
+                idleColdSource = "warm-floor";
+            }
+        }
     }
     const prevPassAtMs =
         typeof baseLedger.lastPassAtMs === "number" && Number.isFinite(baseLedger.lastPassAtMs) && baseLedger.lastPassAtMs > 0

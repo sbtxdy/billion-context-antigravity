@@ -413,3 +413,67 @@ export function captureWireFingerprints(
     const sysToolsFp = createHash("sha256").update(canonicalJson(sysTools), "utf8").digest("hex").slice(0, 16);
     return { msgFps, sysToolsFp, sysToolsFieldFps };
 }
+
+/** #2982: byte bounds `[open, close]` of the top-level messages/input/contents
+ *  array (or `request.contents` in Google v1internal envelopes). Supports early
+ *  exit past `stopAfterOffset` so `<1 KiB` checks never scan multi-MiB bodies. */
+export function messagesArrayBounds(
+    body: Buffer,
+    stopAfterOffset?: number,
+): { open: number; close: number | null } | null {
+    const n = body.length;
+    const colonThen = (from: number, openChar: number): number => {
+        let j = from;
+        while (j < n && body[j]! <= 32) j++;
+        if (body[j] !== 58) return -1; // ':'
+        j++;
+        while (j < n && body[j]! <= 32) j++;
+        return body[j] === openChar ? j : -1;
+    };
+    let depth = 0, inStr = false, want = -1, openIdx = -1, requestObjDepth = -1, keyAt = -1, i = 0;
+    while (i < n) {
+        if (stopAfterOffset !== undefined && i > stopAfterOffset) {
+            return openIdx >= 0 ? { open: openIdx, close: null } : null;
+        }
+        const c = body[i]!;
+        if (inStr) {
+            if (c === 92) {
+                let j = i;
+                while (j < n && body[j] === 92) j++;
+                i = (j - i) % 2 === 1 ? j + 1 : j;
+                continue;
+            }
+            if (c === 34) {
+                inStr = false;
+                if (keyAt >= 0) {
+                    const key = body.subarray(keyAt + 1, i).toString("utf8");
+                    keyAt = -1;
+                    const atEnvelopeDepth = depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth);
+                    if (depth === 1 && key === "request" && colonThen(i + 1, 123) >= 0) requestObjDepth = depth + 1;
+                    else if (atEnvelopeDepth && (key === "messages" || key === "input" || key === "contents")) {
+                        const bracket = colonThen(i + 1, 91);
+                        if (bracket >= 0) {
+                            want = depth + 1;
+                            openIdx = bracket;
+                        }
+                    }
+                }
+            }
+            i++;
+            continue;
+        }
+        if (c === 34) { inStr = true; keyAt = (depth === 1 || (requestObjDepth !== -1 && depth === requestObjDepth)) ? i : -1; i++; continue; }
+        if (c === 123 || c === 91) { depth++; i++; continue; }
+        if (c === 125 || c === 93) {
+            if (want !== -1 && c === 93 && depth === want) return { open: openIdx, close: i };
+            if (requestObjDepth !== -1 && c === 125 && depth === requestObjDepth) requestObjDepth = -1;
+            depth--;
+        }
+        i++;
+    }
+    return null;
+}
+
+export function messagesArrayCloseOffset(body: Buffer): number | null {
+    return messagesArrayBounds(body)?.close ?? null;
+}
