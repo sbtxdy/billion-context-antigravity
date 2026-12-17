@@ -102,13 +102,14 @@ async function freePort(): Promise<number> {
     return p;
 }
 
-test("AC-1: bili-antigravity.json enables 4d/7d session GC and stop script drain exceeds 10s", () => {
+test("AC-1: bili-antigravity.json enables 3d/5d/12h-archived session GC and stop script drain exceeds 10s", () => {
     const cfg = JSON.parse(readFileSync(path.join(repoRoot, "bili-antigravity.json"), "utf8")) as {
-        sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number; maxAgeDaysWithBlocks?: number } };
+        sessions?: { gc?: { enabled?: boolean; maxAgeDays?: number; maxAgeDaysWithBlocks?: number; archivedMaxAgeHours?: number } };
     };
     assert.equal(cfg.sessions?.gc?.enabled, true, "safe session GC enabled by default");
-    assert.equal(cfg.sessions?.gc?.maxAgeDays, 4, "safe session GC retains 4 days");
-    assert.equal(cfg.sessions?.gc?.maxAgeDaysWithBlocks, 7, "cold compressed sessions expire after 7 days by default");
+    assert.equal(cfg.sessions?.gc?.maxAgeDays, 3, "safe session GC retains 3 days");
+    assert.equal(cfg.sessions?.gc?.maxAgeDaysWithBlocks, 5, "cold compressed sessions expire after 5 days by default");
+    assert.equal(cfg.sessions?.gc?.archivedMaxAgeHours, 12, "archived Antigravity sessions expire after 12 hours by default");
 
     const stopPs1 = readFileSync(path.join(repoRoot, "stop-bili-proxy.ps1"), "utf8");
     const timeoutParamMatch = /\$GracefulTimeoutMs\s*=\s*(\d+)/.exec(stopPs1);

@@ -32,6 +32,7 @@ import { sideRequestGuard } from "../src/server/side-request.ts";
 import { createSession } from "../src/session.ts";
 import {
     _resetTtlCalibrationForTest,
+    flushTtlCalibration,
     getConfirmedColdThresholdMs,
     getEffectiveTtlThresholdMs,
     getTtlStatus,
@@ -311,16 +312,33 @@ test("TTL computeInterval resists mid-window cold outlier collapse and cleans le
                     { gapMs: 120_000, outcome: "warm", ts },
                     { gapMs: 138_000, outcome: "warm", ts: ts + 1 },
                     { gapMs: 188_000, outcome: "warm", ts: ts + 2 },
-                    { gapMs: 240_000, outcome: "cold", ts: ts + 3 },
-                    { gapMs: 360_000, outcome: "cold", ts: ts + 4 },
+                    { gapMs: 85_000, outcome: "cold", ts: ts + 3 },
+                    { gapMs: 210_000, outcome: "cold", ts: ts + 4 },
                 ],
             },
         });
 
+        // First boot on v3: migrates clean warm bounds from v2, drops polluted v2 cold samples, persists v3, cleans v1 & v2.
         await hydrateTtlCalibration();
         assert.equal(await store.getKvAsync("ttl-calibration", "v1"), undefined, "legacy v1 row should be cleaned on hydrate");
-        assert.ok(await store.getKvAsync("ttl-calibration", "v2"), "v2 row must remain intact");
-        assert.equal(getTtlStatus(origin, model).source, "calibrated");
+        assert.equal(await store.getKvAsync("ttl-calibration", "v2"), undefined, "legacy v2 row should be cleaned after warm-only migration");
+        assert.ok(await store.getKvAsync("ttl-calibration", "v3"), "v3 row must be persisted during v2 migration");
+        const migrated = getTtlStatus(origin, model);
+        assert.equal(migrated.warmSamples, 3, "clean v2 warm samples must survive migration");
+        assert.equal(migrated.coldSamples, 0, "polluted v2 cold samples must be dropped on v3 migration");
+        assert.equal(migrated.lowerBoundSec, 188);
+
+        // Clean v3 observations persist and reload intact across restarts.
+        recordTtlObservation({ upstream: origin, model, gapMs: 240_000, outcome: "cold", ts: ts + 5 });
+        recordTtlObservation({ upstream: origin, model, gapMs: 360_000, outcome: "cold", ts: ts + 6 });
+        await flushTtlCalibration();
+        _resetTtlCalibrationForTest();
+        await hydrateTtlCalibration();
+        const reloaded = getTtlStatus(origin, model);
+        assert.equal(reloaded.source, "calibrated");
+        assert.equal(reloaded.warmSamples, 3);
+        assert.equal(reloaded.coldSamples, 2);
+        assert.equal(reloaded.upperBoundSec, 240);
     } finally {
         _resetTtlCalibrationForTest();
         _resetStoreForTest();

@@ -95,8 +95,9 @@
   "sessions": {
     "gc": {
       "enabled": true,
-      "maxAgeDays": 4,
-      "maxAgeDaysWithBlocks": 7
+      "maxAgeDays": 3,
+      "maxAgeDaysWithBlocks": 5,
+      "archivedMaxAgeHours": 12
     }
   },
   "storage": {

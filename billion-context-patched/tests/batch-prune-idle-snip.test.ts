@@ -2722,6 +2722,79 @@ test("observeTtlOutcome records prefix-retained warm hits under diluted hitPct a
     }
 });
 
+test("observeTtlOutcome skips system/tools seam misses even when bs='tail' and gap >= 180s", () => {
+    _resetTtlCalibrationForTest();
+    _resetSessionsForTest();
+    const realNow = Date.now;
+    let nowMs = 1_700_350_000_000;
+    Date.now = () => nowMs;
+    try {
+        const upstream = "https://daily-cloudcode-pa.googleapis.com";
+        const model = "gemini-4-seam-ttl-guard-xhigh";
+        const s = createSession("ttl-observe-seam-guard");
+        s.metadata.lastModel = model;
+
+        const baseSys = { parts: [{ text: makeText("sys-seam-ttl", 300) }] };
+        const toolsV1 = [{ functionDeclarations: [{ name: "tool_alpha", description: "v1" }] }];
+        const toolsV2 = [{ functionDeclarations: [{ name: "tool_alpha", description: "v2-changed" }] }];
+        const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [
+            { role: "user", parts: [{ text: makeText("seam-ttl-p1", 4000) }] },
+        ];
+        // Mirror Google v1internal wire layout: contents serialized BEFORE systemInstruction/tools.
+        const makeEnv = (tools: typeof toolsV1) => ({
+            project: "p",
+            model,
+            request: {
+                contents: contents.map((m) => ({ ...m })),
+                systemInstruction: baseSys,
+                tools,
+            },
+        });
+
+        // Turn 1: warm baseline
+        const env1 = makeEnv(toolsV1);
+        noteForwardedBody(s, JSON.stringify(env1), contents.length, undefined, undefined, env1);
+        settleUsageReport(s, { total: 110_000, reportedCached: 107_000, output: 100, protocol: "google", upstream, model });
+
+        // Turn 2 (+210s >= 180s): host modifies trailing `tools` while `contents` prefix is intact.
+        // Produces bs="tail" AND seam=1 (sysToolsChanged) with hitPct=0%. Must NOT record a cold TTL sample.
+        nowMs += 210_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-1" }] },
+            { role: "user", parts: [{ text: "after host tool change" }] },
+        );
+        const env2 = makeEnv(toolsV2);
+        noteForwardedBody(s, JSON.stringify(env2), contents.length, undefined, undefined, env2);
+        settleUsageReport(s, { total: 114_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+
+        const led = getCacheLedger(s);
+        assert.equal(led.lines[1]?.bs, "tail", "trailing tools divergence after contents classifies as bs='tail'");
+        assert.equal(led.lines[1]?.seam, 1, "system/tools change must mark seam=1");
+        assert.equal(led.seamEvents?.[0]?.sysToolsChanged, true, "seam event must record sysToolsChanged");
+        let st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 0, "seam=1 system/tools cache break must NOT pollute TTL cold samples");
+
+        // Turn 3 (+240s, tools unchanged): genuine provider-side cold miss still records normally.
+        nowMs += 240_000;
+        contents.push(
+            { role: "model", parts: [{ text: "ok-2" }] },
+            { role: "user", parts: [{ text: "genuine cold miss after stable tools" }] },
+        );
+        const env3 = makeEnv(toolsV2);
+        noteForwardedBody(s, JSON.stringify(env3), contents.length, undefined, undefined, env3);
+        settleUsageReport(s, { total: 118_000, reportedCached: 0, output: 100, protocol: "google", upstream, model });
+
+        assert.equal(led.lines[2]?.seam, undefined, "stable tools cold miss is not a seam");
+        st = getTtlStatus(upstream, model);
+        assert.equal(st.coldSamples, 1, "genuine stable-tools cold miss >=180s must still record");
+        assert.equal(st.upperBoundSec, 240);
+    } finally {
+        Date.now = realNow;
+        _resetSessionsForTest();
+        _resetTtlCalibrationForTest();
+    }
+});
+
 test("getObservedWarmFloorMs guards static idleColdMinutes when calibrated cold threshold is unavailable", () => {
     _resetTtlCalibrationForTest();
     try {

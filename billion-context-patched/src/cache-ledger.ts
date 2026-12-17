@@ -1610,6 +1610,9 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         line.sw === 1 || line.pw === 1 || line.uw === 1 || line.kw === 1 ||
         line.sf === 1 || line.pf === 1 || line.ef === 1 ||
         line.rs === 1 || line.sdtr === 1 || line.abortedNear === 1 ||
+        // Seam suspects (including system/tools changes that classify as bs="tail"
+        // when Google serializes tools after contents) are prefix breaks, not TTL expiry.
+        line.seam === 1 ||
         line.cause !== undefined || line.foldSeq !== null
     ) return;
     if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep" || line.prov === "ephemeral-loop") return;

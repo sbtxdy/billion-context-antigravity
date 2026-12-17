@@ -11,7 +11,8 @@ import { persistDebounceMs, persistMaxDelayMs } from "./knobs.js";
 import { normalizeUpstreamOrigin } from "./util.js";
 
 const TTL_NS = "ttl-calibration";
-const TTL_KEY = "v2";
+const TTL_KEY = "v3";
+const LEGACY_TTL_KEYS = ["v1", "v2"] as const;
 
 const DEFAULT_STATUS_TTL_MS = 300_000;
 const DEFAULT_LEDGER_TTL_GAP_MS = 600_000;
@@ -65,7 +66,7 @@ const buckets = new Map<string, TtlSample[]>();
 let timer: NodeJS.Timeout | null = null;
 let pendingSince: number | null = null;
 let hydrated = false;
-let legacyV1Cleaned = false;
+let legacyCleaned = false;
 let kvChain: Promise<void> = Promise.resolve();
 
 function normalizeModelFamily(model: string | undefined): string {
@@ -148,11 +149,12 @@ function capBalancedSamples(samples: readonly TtlSample[]): TtlSample[] {
     return merged.length > MAX_SAMPLES_PER_KEY ? merged.slice(-MAX_SAMPLES_PER_KEY) : merged;
 }
 
-function parseBuckets(raw: unknown): Map<string, TtlSample[]> {
+function parseBuckets(raw: unknown, opts?: { warmOnly?: boolean }): Map<string, TtlSample[]> {
     const out = new Map<string, TtlSample[]>();
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
     const rec = (raw as { buckets?: unknown }).buckets;
     if (!rec || typeof rec !== "object" || Array.isArray(rec)) return out;
+    const warmOnly = opts?.warmOnly === true;
     for (const [k, list] of Object.entries(rec as Record<string, unknown>)) {
         if (!k || k.length > 256 || !Array.isArray(list)) continue;
         const cleaned: TtlSample[] = [];
@@ -164,7 +166,11 @@ function parseBuckets(raw: unknown): Map<string, TtlSample[]> {
                 (s.outcome === "warm" || s.outcome === "cold") &&
                 typeof s.ts === "number" && Number.isFinite(s.ts) && s.ts > 0
             ) {
-                cleaned.push({ gapMs: Math.round(s.gapMs), outcome: s.outcome, ts: Math.floor(s.ts) });
+                if (warmOnly && s.outcome !== "warm") continue;
+                const gapMs = Math.round(s.gapMs);
+                if (s.outcome === "warm" && gapMs < MIN_WARM_GAP_MS) continue;
+                if (s.outcome === "cold" && gapMs < MIN_COLD_GAP_MS) continue;
+                cleaned.push({ gapMs, outcome: s.outcome, ts: Math.floor(s.ts) });
             }
         }
         if (cleaned.length > 0) {
@@ -216,10 +222,12 @@ function persistSnapshotNow(): Promise<void> {
             buckets.set(k, localList ? mergeSampleLists(remoteList, localList) : remoteList);
         }
         enforceBucketCap(buckets);
-        await store.setKvAsync(TTL_NS, TTL_KEY, { version: 2, buckets: serializeBuckets() });
-        if (!legacyV1Cleaned && typeof store.deleteKvAsync === "function") {
-            legacyV1Cleaned = true;
-            await store.deleteKvAsync(TTL_NS, "v1").catch(() => {});
+        await store.setKvAsync(TTL_NS, TTL_KEY, { version: 3, buckets: serializeBuckets() });
+        if (!legacyCleaned && typeof store.deleteKvAsync === "function") {
+            legacyCleaned = true;
+            for (const legacyKey of LEGACY_TTL_KEYS) {
+                await store.deleteKvAsync(TTL_NS, legacyKey).catch(() => {});
+            }
         }
     }).catch(() => {
         // Fail-open: never disturb proxy traffic on kv_store write contention.
@@ -500,16 +508,36 @@ export async function hydrateTtlCalibration(): Promise<void> {
     const store = kvStore();
     if (!store) return;
     try {
-        const loaded = parseBuckets(await store.getKvAsync(TTL_NS, TTL_KEY));
+        const rawV3 = await store.getKvAsync(TTL_NS, TTL_KEY);
+        const loaded = parseBuckets(rawV3);
+        let migratedFromV2 = false;
+        if (rawV3 == null && loaded.size === 0) {
+            // Migrate clean warm survival bounds from v2 while dropping historical
+            // v2 cold samples (which could include pre-fix <180s / partial-hit /
+            // system-tools seam misses). Persist v3 before deleting v2 so warm
+            // bounds survive a crash mid-migration.
+            const legacyV2 = parseBuckets(await store.getKvAsync(TTL_NS, "v2"), { warmOnly: true });
+            if (legacyV2.size > 0) {
+                for (const [k, warmList] of legacyV2.entries()) {
+                    loaded.set(k, warmList);
+                }
+                migratedFromV2 = true;
+            }
+        }
         for (const [k, remoteList] of loaded.entries()) {
             const localList = buckets.get(k);
             buckets.set(k, localList ? mergeSampleLists(remoteList, localList) : remoteList);
         }
         enforceBucketCap(buckets);
         hydrated = true;
-        if (!legacyV1Cleaned && typeof store.deleteKvAsync === "function") {
-            legacyV1Cleaned = true;
-            await store.deleteKvAsync(TTL_NS, "v1").catch(() => {});
+        if (migratedFromV2) {
+            await store.setKvAsync(TTL_NS, TTL_KEY, { version: 3, buckets: serializeBuckets() });
+        }
+        if (!legacyCleaned && typeof store.deleteKvAsync === "function") {
+            legacyCleaned = true;
+            for (const legacyKey of LEGACY_TTL_KEYS) {
+                await store.deleteKvAsync(TTL_NS, legacyKey).catch(() => {});
+            }
         }
     } catch {
         // Fail-open on boot hydration errors.
@@ -528,7 +556,7 @@ export async function flushTtlCalibration(): Promise<void> {
 export function _resetTtlCalibrationForTest(): void {
     buckets.clear();
     hydrated = false;
-    legacyV1Cleaned = false;
+    legacyCleaned = false;
     pendingSince = null;
     if (timer) {
         clearTimeout(timer);
