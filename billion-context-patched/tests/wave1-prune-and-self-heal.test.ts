@@ -495,7 +495,7 @@ test("resolveCachedPrefixForPrune deducts static systemPromptTokens safely and b
     assert.equal(ag.compress.nudgeMinUsage, "54%");
     assert.equal(ag.compress.nudgeGrowthTokens, 110_000);
     assert.equal(ag.compress.tierNudgeTokens.t1, 140_000);
-    assert.equal(ag.compress.batchPrune.idleColdMinutes, undefined, "provider batchPrune must inherit top-level idleColdMinutes");
+    assert.equal(ag.compress.batchPrune.idleColdMinutes, 30, "provider batchPrune sets 30m Gemini idleColdMinutes fallback");
     assert.equal(ag.compress.batchPrune.snipTriggerRatio, 0.89);
     assert.equal(ag.compress.batchPrune.snipTargetRatio, 0.78);
 
@@ -511,12 +511,12 @@ test("resolveCachedPrefixForPrune deducts static systemPromptTokens safely and b
                 emergencyThresholdPercent?: string;
                 nudgeGrowthTokens?: number;
                 tierNudgeTokens?: { t1: number };
-                batchPrune?: { snipTriggerRatio: number; snipTargetRatio: number };
+                batchPrune?: { idleColdMinutes?: number; snipTriggerRatio: number; snipTargetRatio: number };
             };
         } | undefined;
         assert.equal(resolved?.compress?.emergencyThresholdPercent, "90%", `${name} emergencyThresholdPercent`);
         assert.equal(resolved?.compress?.nudgeGrowthTokens, 130_000, `${name} nudgeGrowthTokens`);
         assert.deepEqual(resolved?.compress?.tierNudgeTokens, { t1: 180_000 }, `${name} tierNudgeTokens`);
-        assert.deepEqual(resolved?.compress?.batchPrune, { snipTriggerRatio: 0.86, snipTargetRatio: 0.76 }, `${name} batchPrune`);
+        assert.deepEqual(resolved?.compress?.batchPrune, { idleColdMinutes: 10, snipTriggerRatio: 0.86, snipTargetRatio: 0.76 }, `${name} batchPrune`);
     }
 });
