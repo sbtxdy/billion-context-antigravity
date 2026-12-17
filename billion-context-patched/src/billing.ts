@@ -247,3 +247,90 @@ export function savedUsdFromFolds(
     }
     return seen ? total : undefined;
 }
+
+/** Gemini 4 long-context tiered pricing reference observation (>200K input tokens = 2x input & cache-read).
+ *  Observational only: flat spend accounting (`billInputUsage`/`billOutputUsage`/`costUsd`) stays untouched. */
+export const GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS = 200_000;
+export const GEMINI_LONG_CONTEXT_MULTIPLIER = 2;
+
+export interface GeminiLongContextTierObservation {
+    thresholdTokens: number;
+    multiplier: number;
+    currentOverThreshold: boolean;
+    crossedTurns: number;
+    totalObservedTurns: number;
+    peakInputTokens: number;
+    /** Estimated extra USD above 1x flat billing if >200K turns bill at 2x input & cache-read rates (rounded to 4 decimals). Omitted when unpriced or 0 crossed turns. */
+    estimatedExtraUsd?: number;
+}
+
+export function isGeminiLongContextModel(model: string | undefined): boolean {
+    const m = typeof model === "string" ? model.trim().toLowerCase() : "";
+    if (!m) return false;
+    if (/(?:^|[/:_-])claude(?:$|[-_/.])/i.test(m) || m.startsWith("claude")) return false;
+    return /(?:^|[/:_-])gemini-4(?:$|[-_/.])/i.test(m) || /(?:^|[/:_-])gemini-pro-orchestrator/i.test(m);
+}
+
+export function estimateGeminiLongContextObservation(input: {
+    currentTokens: number;
+    model?: string;
+    ledgerLines?: ReadonlyArray<{ input?: number; cached?: number; model?: string }>;
+    price?: { input: number; cacheRead: number };
+}): GeminiLongContextTierObservation | undefined {
+    if (!isGeminiLongContextModel(input.model)) return undefined;
+
+    const thresholdTokens = GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS;
+    const multiplier = GEMINI_LONG_CONTEXT_MULTIPLIER;
+    const safeCurrentTokens = typeof input.currentTokens === "number" && Number.isFinite(input.currentTokens)
+        ? Math.max(0, Math.round(input.currentTokens))
+        : 0;
+    const validPrice = input.price
+        && typeof input.price.input === "number" && Number.isFinite(input.price.input) && input.price.input >= 0
+        && typeof input.price.cacheRead === "number" && Number.isFinite(input.price.cacheRead) && input.price.cacheRead >= 0
+        ? input.price
+        : undefined;
+
+    let crossedTurns = 0;
+    let totalObservedTurns = 0;
+    let peakInputTokens = 0;
+    let extraUsd = 0;
+
+    if (Array.isArray(input.ledgerLines)) {
+        for (const line of input.ledgerLines) {
+            if (!line || typeof line !== "object") continue;
+            if (typeof line.model === "string" && line.model.trim().length > 0 && !isGeminiLongContextModel(line.model)) {
+                continue;
+            }
+            if (typeof line.input !== "number" || !Number.isFinite(line.input) || !(line.input > 0)) {
+                continue;
+            }
+            totalObservedTurns += 1;
+            const roundedInput = Math.round(line.input);
+            if (roundedInput > peakInputTokens) peakInputTokens = roundedInput;
+            if (line.input > thresholdTokens) {
+                crossedTurns += 1;
+                if (validPrice) {
+                    const rawCached = typeof line.cached === "number" && Number.isFinite(line.cached) ? line.cached : 0;
+                    const cachedPart = Math.min(Math.max(0, rawCached), line.input);
+                    const fresh = Math.max(0, line.input - cachedPart);
+                    extraUsd += ((fresh * validPrice.input + cachedPart * validPrice.cacheRead) * (multiplier - 1)) / 1e6;
+                }
+            }
+        }
+    }
+
+    peakInputTokens = Math.max(peakInputTokens, safeCurrentTokens);
+    const estimatedExtraUsd = crossedTurns > 0 && validPrice && extraUsd > 0
+        ? Math.round(extraUsd * 1e4) / 1e4
+        : undefined;
+
+    return {
+        thresholdTokens,
+        multiplier,
+        currentOverThreshold: safeCurrentTokens > thresholdTokens,
+        crossedTurns,
+        totalObservedTurns,
+        peakInputTokens,
+        ...(estimatedExtraUsd !== undefined ? { estimatedExtraUsd } : {}),
+    };
+}

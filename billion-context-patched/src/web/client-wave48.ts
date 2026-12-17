@@ -1,3 +1,5 @@
+import { GEMINI_LONG_CONTEXT_MULTIPLIER, GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS } from "../billing.js";
+
 /** Wave 4.8 browser-side helpers interpolated into WEB_CLIENT as an expression
  *  so client.ts stays under its line ceiling and tsup's AST minifier handles
  *  the template slot cleanly. Every dynamic label/name/count is HTML-escaped. */
@@ -8,6 +10,8 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
     var t = deps.t;
     var STORAGE_KEY = "bili_ses_group_project";
     var SESS_COLS = 13;
+    var DEFAULT_LONG_CTX_THRESHOLD = ${GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS};
+    var DEFAULT_LONG_CTX_MULTIPLIER = ${GEMINI_LONG_CONTEXT_MULTIPLIER};
     var grouped = false;
     var collapsedProjects = new Set();
 
@@ -35,6 +39,39 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
         return tier === "840k" ? t("det.headroom_tier_840k") : t("det.headroom_tier_512k");
     }
 
+    function fmtExtraUsd(n) {
+        var num = Number(n);
+        if (!isFinite(num) || !(num > 0)) return "";
+        return "+$" + num.toFixed(4);
+    }
+
+    function longTierInfo(hr, cliff) {
+        var lc = hr && hr.longContextTier;
+        if (!lc || typeof lc !== "object") return null;
+        var thr = Number(lc.thresholdTokens);
+        if (!isFinite(thr) || !(thr > 0)) thr = DEFAULT_LONG_CTX_THRESHOLD;
+        var mult = Number(lc.multiplier);
+        if (!isFinite(mult) || !(mult > 1)) mult = DEFAULT_LONG_CTX_MULTIPLIER;
+        var safeCliff = isFinite(cliff) && cliff > 0 ? cliff : 512000;
+        var pct = Math.min(99, Math.max(1, (thr / safeCliff) * 100)).toFixed(1);
+        var crossed = Number(lc.crossedTurns);
+        crossed = isFinite(crossed) && crossed > 0 ? Math.round(crossed) : 0;
+        var total = Number(lc.totalObservedTurns);
+        total = isFinite(total) && total > 0 ? Math.round(total) : 0;
+        var peak = Number(lc.peakInputTokens);
+        peak = isFinite(peak) && peak > 0 ? Math.round(peak) : 0;
+        return {
+            thr: thr,
+            mult: mult,
+            pct: pct,
+            over: Boolean(lc.currentOverThreshold),
+            crossed: crossed,
+            total: Math.max(crossed, total),
+            peak: peak,
+            extra: fmtExtraUsd(lc.estimatedExtraUsd),
+        };
+    }
+
     function projectTagHtml(s) {
         if (!s || typeof s.projectName !== "string" || !s.projectName) return "";
         var tip = escapeHtml(t("ses.project_tag_tip", { name: s.projectName }));
@@ -53,18 +90,32 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
         var over = Number(hr.overflowTokens) || 0;
         var rem = Number(hr.remainingTokens) || 0;
         var cliff = Number(hr.cliffTokens) || 512000;
-        var tip = escapeHtml(t("ses.headroom_tip", {
+        var lcInfo = longTierInfo(hr, cliff);
+        var tipText = t("ses.headroom_tip", {
             cliff: fmtW(cliff),
             tier: tierLabel(hr.tier),
             cur: fmtW(cur),
             pct: pctStr,
             rem: fmtW(rem),
-        }));
+        });
+        var miniTickHtml = "";
+        if (lcInfo) {
+            miniTickHtml = '<span class="hr-mini-tick-200k" style="left:' + lcInfo.pct + '%" aria-hidden="true"></span>';
+            var lcTip = lcInfo.crossed > 0
+                ? (lcInfo.extra
+                    ? t("ses.headroom_200k_tip_crossed_priced", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, crossed: lcInfo.crossed, total: lcInfo.total, extra: lcInfo.extra })
+                    : t("ses.headroom_200k_tip_crossed", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, crossed: lcInfo.crossed, total: lcInfo.total }))
+                : lcInfo.over
+                    ? t("ses.headroom_200k_tip_over", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, over: fmtW(Math.max(0, cur - lcInfo.thr)) })
+                    : t("ses.headroom_200k_tip_below", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, rem: fmtW(Math.max(0, lcInfo.thr - cur)) });
+            tipText += " · " + lcTip;
+        }
+        var tip = escapeHtml(tipText);
         var badge = over > 0
             ? t("ses.headroom_over_badge", { over: fmtW(over) })
             : t("ses.headroom_badge", { rem: fmtW(rem) });
         return '<div class="hr-list-wrap" title="' + tip + '">'
-            + '<span class="hr-mini-track"><span class="hr-mini-fill hr-' + lvl + '" style="width:' + barW + '%"></span></span>'
+            + '<span class="hr-mini-track"><span class="hr-mini-fill hr-' + lvl + '" style="width:' + barW + '%"></span>' + miniTickHtml + "</span>"
             + '<span class="hr-list-pill hr-' + lvl + '">' + escapeHtml(badge) + "</span></div>";
     }
 
@@ -79,6 +130,7 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
         var pctNum = Number(hr.utilizationPct) || 0;
         var pctStr = pctNum.toFixed(1);
         var barW = Math.max(0, Math.min(100, pctNum)).toFixed(1);
+        var lcInfo = longTierInfo(hr, cliff);
         var summary = over > 0
             ? t("det.headroom_over", { over: fmtW(over), cur: fmtW(cur), cliff: fmtW(cliff), pct: pctStr })
             : t("det.headroom_summary", { cur: fmtW(cur), cliff: fmtW(cliff), pct: pctStr, rem: fmtW(rem) });
@@ -87,16 +139,37 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
             : lvl === "warn"
                 ? t("det.headroom_hint_warn")
                 : t("det.headroom_hint_ok");
+        var tierBadgeHtml = "";
+        var tierTickHtml = "";
+        var tierNoteHtml = "";
+        if (lcInfo) {
+            if (lcInfo.over) {
+                tierBadgeHtml = '<span class="hr-badge hr-tier-badge">' + escapeHtml(t("det.headroom_200k_badge", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult })) + "</span>";
+            }
+            var tickTip = t("det.headroom_200k_tick", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult });
+            tierTickHtml = '<span class="hr-tick hr-tick-200k" style="left:' + lcInfo.pct + '%" title="' + escapeHtml(tickTip) + '"></span>';
+            var tierNote = lcInfo.crossed > 0
+                ? (lcInfo.extra
+                    ? t("det.headroom_200k_crossed_priced", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, crossed: lcInfo.crossed, total: lcInfo.total, peak: fmtW(lcInfo.peak), extra: lcInfo.extra })
+                    : t("det.headroom_200k_crossed", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, crossed: lcInfo.crossed, total: lcInfo.total, peak: fmtW(lcInfo.peak) }))
+                : lcInfo.over
+                    ? t("det.headroom_200k_over", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, over: fmtW(Math.max(0, cur - lcInfo.thr)) })
+                    : t("det.headroom_200k_below", { thr: fmtW(lcInfo.thr), mult: lcInfo.mult, rem: fmtW(Math.max(0, lcInfo.thr - cur)) });
+            tierNoteHtml = '<div class="hr-tier-note' + (lcInfo.crossed > 0 || lcInfo.over ? " is-crossed" : "") + '">' + escapeHtml(tierNote) + "</div>";
+        }
         return '<div class="headroom-banner hr-' + lvl + '" id="det-headroom-bar" role="region" aria-label="' + escapeHtml(t("det.headroom_title")) + '">'
             + '<div class="hr-head"><div class="hr-title-group">'
             + '<span class="hr-title">' + escapeHtml(t("det.headroom_title")) + "</span>"
             + '<span class="badge proto">' + escapeHtml(tierLabel(hr.tier)) + "</span>"
             + '<span class="hr-badge hr-' + lvl + '">' + escapeHtml(levelLabel(lvl)) + "</span>"
+            + tierBadgeHtml
             + '</div><span class="hr-summary">' + escapeHtml(summary) + "</span></div>"
             + '<div class="hr-track"><div class="hr-fill hr-' + lvl + '" style="width:' + barW + '%"></div>'
+            + tierTickHtml
             + '<span class="hr-tick hr-tick-warn" aria-hidden="true"></span>'
             + '<span class="hr-tick hr-tick-crit" aria-hidden="true"></span></div>'
-            + '<div class="hr-hint">' + escapeHtml(hint) + "</div></div>";
+            + '<div class="hr-hint">' + escapeHtml(hint) + "</div>"
+            + tierNoteHtml + "</div>";
     }
 
     function syncToggleBtn(btn) {

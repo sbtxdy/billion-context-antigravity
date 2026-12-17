@@ -696,12 +696,17 @@ tr.child-row td:first-child::before { content: "↳"; position: absolute; left: 
 .hr-fill.hr-warn { background: var(--amber); }
 .hr-fill.hr-critical { background: var(--red); }
 .hr-tick { position: absolute; top: 0; bottom: 0; width: 1.5px; pointer-events: none; opacity: 0.55; }
+.hr-tick-200k { width: 2px; background: var(--accent); opacity: 0.85; pointer-events: auto; cursor: help; }
 .hr-tick-warn { left: 75%; background: var(--amber); }
 .hr-tick-crit { left: 90%; background: var(--red); }
+.hr-tier-badge { background: var(--amber-soft); color: var(--amber); border-color: var(--amber); font-family: var(--mono); }
 .hr-hint { margin-top: 6px; font-size: 11.5px; color: var(--text-muted); }
 .headroom-banner.hr-critical .hr-hint { color: var(--red); font-weight: 500; }
+.hr-tier-note { margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--border); font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
+.hr-tier-note.is-crossed { color: var(--amber); }
 .hr-list-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; margin-top: 3px; max-width: 100%; overflow: hidden; }
-.hr-mini-track { display: block; width: 100%; max-width: 56px; height: 4px; border-radius: 999px; background: var(--bg-muted); border: 1px solid var(--border-soft); overflow: hidden; flex: none; }
+.hr-mini-track { position: relative; display: block; width: 100%; max-width: 56px; height: 4px; border-radius: 999px; background: var(--bg-muted); border: 1px solid var(--border-soft); overflow: hidden; flex: none; }
+.hr-mini-tick-200k { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); opacity: 0.85; pointer-events: none; }
 .hr-mini-fill { display: block; height: 100%; border-radius: 999px; }
 .hr-mini-fill.hr-ok { background: var(--green); }
 .hr-mini-fill.hr-warn { background: var(--amber); }

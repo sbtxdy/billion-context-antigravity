@@ -1,5 +1,10 @@
 import os from "node:os";
 import path from "node:path";
+import {
+    estimateGeminiLongContextObservation,
+    isGeminiLongContextModel,
+    type GeminiLongContextTierObservation,
+} from "../billing.js";
 import { redactForPublish } from "../log-mask.js";
 import { redactSecretsInText } from "../secret-redact.js";
 
@@ -24,12 +29,15 @@ export interface NativeHeadroom {
     utilizationPct: number;
     level: NativeHeadroomLevel;
     tier: NativeHeadroomTier;
+    longContextTier?: GeminiLongContextTierObservation;
 }
 
 interface NativeHeadroomInput {
     currentTokens: number;
     model?: string;
     contextWindow?: number;
+    ledgerLines?: ReadonlyArray<{ input?: number; cached?: number; model?: string }>;
+    price?: { input: number; cacheRead: number };
 }
 
 function resolveNativeCliff(model?: string, contextWindow?: number): { cliffTokens: number; tier: NativeHeadroomTier } {
@@ -38,7 +46,7 @@ function resolveNativeCliff(model?: string, contextWindow?: number): { cliffToke
         if (/(?:^|[/:_-])claude(?:$|[-_/.])/i.test(m) || m.startsWith("claude")) {
             return { cliffTokens: ANTIGRAVITY_CLAUDE_CLIFF_TOKENS, tier: "840k" };
         }
-        if (/(?:^|[/:_-])gemini-4(?:$|[-_/.])/i.test(m) || /(?:^|[/:_-])gemini-pro-orchestrator/i.test(m)) {
+        if (isGeminiLongContextModel(m)) {
             return { cliffTokens: ANTIGRAVITY_GEMINI4_CLIFF_TOKENS, tier: "512k" };
         }
     }
@@ -66,6 +74,15 @@ export function computeNativeHeadroom(input: NativeHeadroomInput): NativeHeadroo
     if (level === "ok" && utilizationPct >= WARN_PCT) utilizationPct = WARN_PCT - 0.1;
     if (level === "warn" && utilizationPct >= CRITICAL_PCT) utilizationPct = CRITICAL_PCT - 0.1;
 
+    const longContextTier = tier === "512k" && isGeminiLongContextModel(input.model)
+        ? estimateGeminiLongContextObservation({
+              currentTokens: rawTokens,
+              model: input.model,
+              ledgerLines: input.ledgerLines,
+              price: input.price,
+          })
+        : undefined;
+
     return {
         currentTokens: rawTokens,
         cliffTokens,
@@ -74,6 +91,7 @@ export function computeNativeHeadroom(input: NativeHeadroomInput): NativeHeadroo
         utilizationPct,
         level,
         tier,
+        ...(longContextTier ? { longContextTier } : {}),
     };
 }
 

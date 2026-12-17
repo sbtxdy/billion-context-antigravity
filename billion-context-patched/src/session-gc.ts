@@ -12,7 +12,8 @@ import { stateDir } from "./paths.js";
 import { sweepDecompressExports } from "./decompress-export.js";
 import { restoreExportDir, restoreExportDirName } from "./image-restore.js";
 import { gcSettings as knobGcSettings } from "./knobs.js";
-import { clampSubagentGcMaxAgeHours, subagentGcMaxAgeMs as knobSubagentGcMaxAgeMs } from "./knobs/storage-diag.js";
+import { archivedGcMaxAgeMs as knobArchivedGcMaxAgeMs, clampArchivedGcMaxAgeHours, clampSubagentGcMaxAgeHours, subagentGcMaxAgeMs as knobSubagentGcMaxAgeMs } from "./knobs/storage-diag.js";
+import { createAntigravityArchivedLookup, type AntigravityArchivedLookup } from "./antigravity-annotations.js";
 import { isEphemeralSubagentSession } from "./session-title.js";
 import { shouldSkipGcForBackgroundIntegrity, type GcIntegrityGateOptions } from "./storage/integrity-check.js";
 
@@ -34,6 +35,7 @@ interface GcConfig {
     maxAgeMs: number;
     maxAgeWithBlocksMs: number | null;
     subagentMaxAgeMs: number | null;
+    archivedMaxAgeMs: number | null;
     maxTokens: number;
     intervalMs: number;
 }
@@ -43,7 +45,7 @@ const DAY_MS = 86_400_000;
 
 /** Opt-in only (owner requirement #1082): unset means disabled. */
 export function gcConfigFromEnv(): GcConfig {
-    return { ...knobGcSettings(), subagentMaxAgeMs: knobSubagentGcMaxAgeMs() };
+    return { ...knobGcSettings(), subagentMaxAgeMs: knobSubagentGcMaxAgeMs(), archivedMaxAgeMs: knobArchivedGcMaxAgeMs() };
 }
 
 interface FileView {
@@ -75,11 +77,16 @@ function isRetentionEligible(
     rawInputTokens: number | null,
     contextTokens: number,
     storedTokens: number,
-    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs">,
+    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs" | "archivedMaxAgeMs">,
     isSubagent = false,
+    isNativeArchived = false,
 ): boolean {
     if (isSubagent && cfg.subagentMaxAgeMs !== null) {
         return ageMs >= Math.min(cfg.maxAgeMs, cfg.subagentMaxAgeMs);
+    }
+    if (isNativeArchived && cfg.archivedMaxAgeMs !== null) {
+        if (hasBlocks) return cfg.maxAgeWithBlocksMs !== null && ageMs >= Math.min(cfg.maxAgeWithBlocksMs, cfg.archivedMaxAgeMs);
+        return ageMs >= Math.min(cfg.maxAgeMs, cfg.archivedMaxAgeMs);
     }
     if (hasBlocks) return cfg.maxAgeWithBlocksMs !== null && ageMs >= cfg.maxAgeWithBlocksMs;
     if (ageMs < cfg.maxAgeMs) return false;
@@ -88,11 +95,11 @@ function isRetentionEligible(
     return cfg.maxAgeWithBlocksMs !== null && ageMs >= Math.max(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs);
 }
 
-function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: number, cfg: GcConfig): "eligible" | "keep" | "unreadable" {
+function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: number, cfg: GcConfig, archivedLookup: AntigravityArchivedLookup): "eligible" | "keep" | "unreadable" {
     const ageMs = now - c.updatedAt;
     const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
     const normalMin = hasBlocks ? (cfg.maxAgeWithBlocksMs ?? Infinity) : cfg.maxAgeMs;
-    const minPossible = cfg.subagentMaxAgeMs !== null ? Math.min(normalMin, cfg.subagentMaxAgeMs) : normalMin;
+    const minPossible = Math.min(normalMin, cfg.subagentMaxAgeMs ?? Infinity, !hasBlocks || cfg.maxAgeWithBlocksMs !== null ? (cfg.archivedMaxAgeMs ?? Infinity) : Infinity);
     if (ageMs < minPossible) return "keep";
     let statsObj: Record<string, unknown> | null = null;
     let metaObj: Record<string, unknown> | null = null;
@@ -114,7 +121,7 @@ function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: numb
         metadata: metaObj,
     });
     const ccrTokens = Math.ceil(Math.max(0, c.ccrBytes) / 4);
-    return isRetentionEligible(ageMs, hasBlocks, num(metaObj.rawInputTokens), num(statsObj.contextTokens) ?? 0, ccrTokens, cfg, isSubagent)
+    return isRetentionEligible(ageMs, hasBlocks, num(metaObj.rawInputTokens), num(statsObj.contextTokens) ?? 0, ccrTokens, cfg, isSubagent, archivedLookup.isArchived(c.sessionId))
         ? "eligible"
         : "keep";
 }
@@ -178,8 +185,8 @@ function contentStoreTokens(parsed: unknown): number | null {
     return tokens;
 }
 
-function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs">): boolean {
-    return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg, view.isSubagent);
+function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs" | "archivedMaxAgeMs">, isNativeArchived = false): boolean {
+    return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg, view.isSubagent, isNativeArchived);
 }
 
 async function walkSessionFiles(dir: string): Promise<string[]> {
@@ -294,6 +301,8 @@ interface GcRunOptions {
     maxAgeDays?: number;
     maxAgeDaysWithBlocks?: number | null;
     subagentMaxAgeHours?: number | null;
+    archivedMaxAgeHours?: number | null;
+    antigravityAnnotationsDir?: string;
     reconcileOrphanAffinities?: boolean;
     allowDuringStorageMaint?: boolean;
 }
@@ -357,12 +366,11 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             : typeof opts?.maxAgeDaysWithBlocks === "number" && Number.isFinite(opts.maxAgeDaysWithBlocks) && Math.floor(opts.maxAgeDaysWithBlocks) >= 1
                 ? Math.floor(opts.maxAgeDaysWithBlocks) * DAY_MS
                 : envCfg.maxAgeWithBlocksMs;
-    const subagentMaxAgeMs =
-        opts?.subagentMaxAgeHours === null || (typeof opts?.subagentMaxAgeHours === "number" && opts.subagentMaxAgeHours <= 0)
-            ? null
-            : typeof opts?.subagentMaxAgeHours === "number" && Number.isFinite(opts.subagentMaxAgeHours)
-                ? Math.round(clampSubagentGcMaxAgeHours(opts.subagentMaxAgeHours) * HOUR_MS)
-                : envCfg.subagentMaxAgeMs;
+    const resolveHoursOpt = (opt: number | null | undefined, fallback: number | null, clamp: (h: number) => number): number | null =>
+        opt === null || (typeof opt === "number" && opt <= 0) ? null
+            : typeof opt === "number" && Number.isFinite(opt) ? Math.round(clamp(opt) * HOUR_MS) : fallback;
+    const subagentMaxAgeMs = resolveHoursOpt(opts?.subagentMaxAgeHours, envCfg.subagentMaxAgeMs, clampSubagentGcMaxAgeHours);
+    const archivedMaxAgeMs = resolveHoursOpt(opts?.archivedMaxAgeHours, envCfg.archivedMaxAgeMs, clampArchivedGcMaxAgeHours);
     const cfg: GcConfig = {
         ...envCfg,
         enabled: opts?.forceEnabled === true ? true : envCfg.enabled,
@@ -371,6 +379,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             : envCfg.maxAgeMs,
         maxAgeWithBlocksMs,
         subagentMaxAgeMs,
+        archivedMaxAgeMs,
     };
     if (!cfg.enabled) return result;
     const store = opts?.store ?? getStore();
@@ -406,8 +415,8 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     const coDeleted = new Set<string>();
     const fileBackedSessionIds = new Set<string>();
     const fileBackedStems = new Set<string>();
-    let minFileAgeMs = cfg.maxAgeWithBlocksMs !== null ? Math.min(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs) : cfg.maxAgeMs;
-    if (cfg.subagentMaxAgeMs !== null) minFileAgeMs = Math.min(minFileAgeMs, cfg.subagentMaxAgeMs);
+    const minFileAgeMs = Math.min(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs ?? Infinity, cfg.subagentMaxAgeMs ?? Infinity, cfg.archivedMaxAgeMs ?? Infinity);
+    const archivedLookup: AntigravityArchivedLookup = createAntigravityArchivedLookup({ annotationsDir: opts?.antigravityAnnotationsDir, enabled: cfg.archivedMaxAgeMs !== null });
     const pruneStaleLegacyJson = async (file: string, size: number, id: string, reason: string): Promise<void> => {
         try {
             await rm(file, { force: true });
@@ -499,7 +508,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             }
             view.storedTokens = stored;
         }
-        if (!isGcEligible(view, now, cfg)) {
+        if (!isGcEligible(view, now, cfg, archivedLookup.isArchived(view.id))) {
             result.kept++;
             continue;
         }
@@ -516,7 +525,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                 continue;
             }
             if (dbCandidate !== null) {
-                const verdict = isUnifiedCandidateEligible(dbCandidate, now, cfg);
+                const verdict = isUnifiedCandidateEligible(dbCandidate, now, cfg, archivedLookup);
                 if (verdict === "unreadable") {
                     result.unreadable++;
                     continue;
@@ -551,7 +560,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             result.kept++;
             continue;
         }
-        loggerLog("info", `[gc] removed ${path.relative(dir, file)} (${st.size} B, age ${formatGcAge(now - view.savedAt)}${view.isSubagent ? ", subagent" : ""})`);
+        loggerLog("info", `[gc] removed ${path.relative(dir, file)} (${st.size} B, age ${formatGcAge(now - view.savedAt)}${view.isSubagent ? ", subagent" : ""}${archivedLookup.isArchived(view.id) ? ", archived" : ""})`);
         result.removed++;
         result.bytesFreed += st.size;
         deletedSessions.add(file);
@@ -743,16 +752,13 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     // never shadow-only) and skips any session backed by a legacy .json file on disk so
     // Loop 1's disk safety guards (companion/mtime/unreadable checks) can never be bypassed.
     if (store.isUnifiedAuthoritative()) {
-        let queryCutoffMs = cfg.maxAgeWithBlocksMs !== null
-            ? Math.max(now - cfg.maxAgeMs, now - cfg.maxAgeWithBlocksMs)
-            : now - cfg.maxAgeMs;
-        if (cfg.subagentMaxAgeMs !== null) queryCutoffMs = Math.max(queryCutoffMs, now - cfg.subagentMaxAgeMs);
+        const queryCutoffMs = now - minFileAgeMs;
         const candidates = store.unifiedListGcCandidates(queryCutoffMs) as UnifiedGcCandidateWithSubagent[];
         for (const c of candidates) {
             if (fileBackedSessionIds.has(c.sessionId) || fileBackedStems.has(c.sessionId)) {
                 continue;
             }
-            const verdict = isUnifiedCandidateEligible(c, now, cfg);
+            const verdict = isUnifiedCandidateEligible(c, now, cfg, archivedLookup);
             if (verdict === "unreadable") {
                 result.unreadable++;
                 continue;
@@ -780,7 +786,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
                 result.removed++;
                 result.unifiedRemoved++;
                 result.bytesFreed += freed;
-                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${formatGcAge(now - c.updatedAt)}, blocks=${c.blockCount}${c.orphanCount > 0 ? `, orphans=${c.orphanCount}` : ""})`);
+                loggerLog("info", `[gc] removed unified session ${c.sessionId} (${freed} B, age ${formatGcAge(now - c.updatedAt)}, blocks=${c.blockCount}${c.orphanCount > 0 ? `, orphans=${c.orphanCount}` : ""}${archivedLookup.isArchived(c.sessionId) ? ", archived" : ""})`);
                 const imgDir = opts?.imgRoot !== undefined
                     ? path.join(opts.imgRoot, restoreExportDirName(c.sessionId))
                     : restoreExportDir(c.sessionId);
@@ -817,8 +823,9 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     if (result.removed > 0 || result.unreadable > 0 || result.companionsRemoved > 0 || result.imgDirsRemoved > 0 || result.textDirsRemoved > 0 || result.legacyRetrieveFilesRemoved > 0 || result.decompressFilesRemoved > 0 || result.zeroRefDeleted > 0) {
         const withBlocksNote = cfg.maxAgeWithBlocksMs !== null ? `, withBlocks>${Math.round(cfg.maxAgeWithBlocksMs / DAY_MS)}d` : "";
         const subagentNote = cfg.subagentMaxAgeMs !== null ? `, subagent>${Math.round(cfg.subagentMaxAgeMs / HOUR_MS)}h` : "";
+        const archivedNote = cfg.archivedMaxAgeMs !== null ? `, archived>${Math.round(cfg.archivedMaxAgeMs / HOUR_MS)}h` : "";
         loggerLog(result.unreadable > 0 ? "warn" : "info",
-            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.decompressFilesRemoved > 0 ? ` + ${result.decompressFilesRemoved} decompress export file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}${subagentNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
+            `[gc] removed ${result.removed} stale session(s) (${result.unifiedRemoved} sqlite)${result.companionsRemoved > 0 ? ` + ${result.companionsRemoved} content store file(s)` : ""}${result.imgDirsRemoved > 0 ? ` + ${result.imgDirsRemoved} image spill dir(s)` : ""}${result.textDirsRemoved > 0 ? ` + ${result.textDirsRemoved} text export dir(s)` : ""}${result.legacyRetrieveFilesRemoved > 0 ? ` + ${result.legacyRetrieveFilesRemoved} legacy retrieve file(s)` : ""}${result.decompressFilesRemoved > 0 ? ` + ${result.decompressFilesRemoved} decompress export file(s)` : ""}${result.zeroRefDeleted > 0 ? ` + ${result.zeroRefDeleted} zero-ref blob(s)` : ""} (age>${Math.round(cfg.maxAgeMs / DAY_MS)}d, ≤${cfg.maxTokens}tok${withBlocksNote}${subagentNote}${archivedNote}), freed ${(result.bytesFreed / 1024).toFixed(1)} KB${result.unreadable > 0 ? `; left ${result.unreadable} unreadable entry(ies) in place` : ""}`);
     }
     return result;
 }

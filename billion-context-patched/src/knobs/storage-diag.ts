@@ -259,6 +259,59 @@ export function subagentGcMaxAgeMs(
     return hours === null ? null : Math.round(hours * 3_600_000);
 }
 
+/** Default independent short-cycle GC TTL (hours) for Antigravity natively archived sessions. */
+const DEFAULT_ARCHIVED_GC_MAX_AGE_HOURS = 24;
+const MIN_ARCHIVED_GC_MAX_AGE_HOURS = 1;
+const MAX_ARCHIVED_GC_MAX_AGE_HOURS = 720;
+
+export function clampArchivedGcMaxAgeHours(hours: number): number {
+    return Math.min(MAX_ARCHIVED_GC_MAX_AGE_HOURS, Math.max(MIN_ARCHIVED_GC_MAX_AGE_HOURS, hours));
+}
+
+function fileArchivedGcMaxAgeHours(): number | null | undefined {
+    const gc = loadConfigFile().sessions?.gc as Record<string, unknown> | undefined;
+    if (!gc || !Object.prototype.hasOwnProperty.call(gc, "archivedMaxAgeHours")) return undefined;
+    const v = gc.archivedMaxAgeHours;
+    if (v === null || v === false) return null;
+    if (typeof v === "number" && Number.isFinite(v)) {
+        return v > 0 ? clampArchivedGcMaxAgeHours(v) : null;
+    }
+    return undefined;
+}
+
+/** BILI_SESSION_GC_ARCHIVED_MAX_AGE_HOURS > sessions.gc.archivedMaxAgeHours > 24h.
+ *  Positive finite values are safely clamped to [1, 720] hours; 0 / negative /
+ *  "off" / "false" / "disabled" / null disables the independent short-cycle archived tier. */
+function resolveArchivedGcMaxAgeHours(
+    env: NodeJS.ProcessEnv = process.env,
+    fileHours?: number | null,
+): number | null {
+    const raw = env.BILI_SESSION_GC_ARCHIVED_MAX_AGE_HOURS;
+    if (raw !== undefined) {
+        const trimmed = raw.trim().toLowerCase();
+        if (trimmed !== "") {
+            if (trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "disabled") return null;
+            const n = Number(trimmed);
+            if (!Number.isFinite(n)) return DEFAULT_ARCHIVED_GC_MAX_AGE_HOURS;
+            return n > 0 ? clampArchivedGcMaxAgeHours(n) : null;
+        }
+    }
+    if (fileHours === null) return null;
+    if (typeof fileHours === "number" && Number.isFinite(fileHours)) {
+        return fileHours > 0 ? clampArchivedGcMaxAgeHours(fileHours) : null;
+    }
+    return DEFAULT_ARCHIVED_GC_MAX_AGE_HOURS;
+}
+
+/** Resolved short-cycle GC max age in ms for Antigravity natively archived sessions, or null when disabled. */
+export function archivedGcMaxAgeMs(
+    env: NodeJS.ProcessEnv = process.env,
+    fileHours: number | null | undefined = fileArchivedGcMaxAgeHours(),
+): number | null {
+    const hours = resolveArchivedGcMaxAgeHours(env, fileHours);
+    return hours === null ? null : Math.round(hours * 3_600_000);
+}
+
 
 /** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED

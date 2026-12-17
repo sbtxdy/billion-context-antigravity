@@ -851,7 +851,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // getCacheLedger() would bootstrap/mutate session.metadata instead.
     const led = s.metadata["cacheLedger"] as {
         agg?: { requests?: number; input?: number; cached?: number; output?: number; nc?: number; cr?: number; tr?: number; switches?: number; switchMissed?: number; keySwitches?: number; keySwitchMissed?: number };
-        folds?: Array<{ S?: number; sigma?: number; T?: number; requestsAfter?: number; bid?: string }>;
+        folds?: Array<{ S?: number; sigma?: number; T?: number; requestsAfter?: number; bid?: string }>; lines?: Array<{ input?: number; cached?: number; model?: string }>;
     } | undefined;
     // #2202: per-block coverage evidence (reconcileFoldCoverage's record) — a
     // fold is coverage-lost iff it was VERIFIED present at least once and its
@@ -1078,7 +1078,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
-        nativeHeadroom: computeNativeHeadroom({ currentTokens: best?.tokens ?? s.stats.contextTokens, model: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined, contextWindow: typeof s.metadata.effectiveContextLimit === "number" ? s.metadata.effectiveContextLimit : undefined }), ...(projectName ? { projectName } : {}),
+        nativeHeadroom: computeNativeHeadroom({ currentTokens: best?.tokens ?? s.stats.contextTokens, model: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined, contextWindow: typeof s.metadata.effectiveContextLimit === "number" ? s.metadata.effectiveContextLimit : undefined, ledgerLines: Array.isArray(led?.lines) ? led.lines : undefined, price: livePrice }), ...(projectName ? { projectName } : {}),
     };
 }
 
