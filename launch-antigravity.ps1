@@ -1330,36 +1330,218 @@ function Start-SupervisedProxyChild {
     }
 }
 
+function Initialize-BiliDesktopLauncher {
+    if ('BiliDesktopLauncher' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class BiliDesktopProcess : IDisposable {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private IntPtr _hProcess;
+    private int _exitCode;
+    private bool _hasExitCode;
+
+    public int Id { get; private set; }
+    public int ExitCode { get { return _exitCode; } }
+
+    public BiliDesktopProcess(IntPtr hProcess, int pid) {
+        _hProcess = hProcess;
+        Id = pid;
+    }
+
+    public bool WaitForExit(int timeoutMs) {
+        if (_hProcess == IntPtr.Zero) return _hasExitCode;
+        uint wait = timeoutMs < 0 ? 0xFFFFFFFFu : (uint)timeoutMs;
+        if (WaitForSingleObject(_hProcess, wait) == 0u) {
+            uint code;
+            if (GetExitCodeProcess(_hProcess, out code)) {
+                _exitCode = unchecked((int)code);
+                _hasExitCode = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public void Dispose() {
+        if (_hProcess != IntPtr.Zero) {
+            CloseHandle(_hProcess);
+            _hProcess = IntPtr.Zero;
+        }
+    }
+}
+
+public static class BiliDesktopLauncher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static BiliDesktopProcess Start(string fileName, string arguments, string workingDirectory, string cloudCodeUrl) {
+        if (string.IsNullOrEmpty(fileName)) {
+            throw new ArgumentException("fileName is required", "fileName");
+        }
+        string fullFileName = Path.GetFullPath(fileName);
+
+        var envMap = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables()) {
+            string k = de.Key == null ? null : de.Key.ToString();
+            if (string.IsNullOrEmpty(k)) continue;
+            envMap[k] = de.Value == null ? "" : de.Value.ToString();
+        }
+        envMap["CLOUD_CODE_URL"] = cloudCodeUrl ?? "";
+
+        var sbEnv = new StringBuilder();
+        foreach (var kv in envMap) {
+            sbEnv.Append(kv.Key).Append('=').Append(kv.Value).Append('\0');
+        }
+        sbEnv.Append('\0');
+
+        string ext = Path.GetExtension(fullFileName) ?? "";
+        bool isBatch = ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase);
+
+        string appName;
+        string cmdText;
+        if (isBatch) {
+            string comSpec = Environment.GetEnvironmentVariable("ComSpec");
+            if (string.IsNullOrEmpty(comSpec) || !File.Exists(comSpec)) {
+                comSpec = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+            }
+            appName = comSpec;
+            string inner = "\"" + fullFileName + "\"" + (string.IsNullOrEmpty(arguments) ? "" : (" " + arguments));
+            cmdText = "\"" + comSpec + "\" /d /s /c \"" + inner + "\"";
+        } else {
+            appName = fullFileName;
+            cmdText = "\"" + fullFileName + "\"" + (string.IsNullOrEmpty(arguments) ? "" : (" " + arguments));
+        }
+
+        var si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        // .NET Core (pwsh) Process.Start still passes parent stdio pipes via STARTF_USESTDHANDLES even with
+        // CreateNoWindow=true; calling CreateProcessW directly with bInheritHandles=false + CREATE_NO_WINDOW
+        // keeps GUI apps (Antigravity.exe) at null stdio like Explorer and gives CUI/batch stubs a detached
+        // headless console, preventing post-exit Electron EPIPE on both pwsh and Windows PowerShell.
+        const uint flags = 0x00000400u | 0x08000000u; // CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+
+        IntPtr envPtr = Marshal.StringToHGlobalUni(sbEnv.ToString());
+        try {
+            var cmdBuf = new StringBuilder(cmdText);
+            PROCESS_INFORMATION pi;
+            bool ok = CreateProcessW(
+                appName,
+                cmdBuf,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                flags,
+                envPtr,
+                string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory,
+                ref si,
+                out pi);
+            if (!ok) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            CloseHandle(pi.hThread);
+            return new BiliDesktopProcess(pi.hProcess, pi.dwProcessId);
+        } finally {
+            Marshal.FreeHGlobal(envPtr);
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
+
 function Start-AntigravityDesktopProcess {
     # Launch Antigravity desktop with isolated process-scoped CLOUD_CODE_URL
     Write-Host "[2/2] 正在以隔离环境变量启动 Antigravity 桌面版..." -ForegroundColor Cyan
     Write-Host "      CLOUD_CODE_URL=$CloudCodeUrl" -ForegroundColor DarkGray
 
-    $agyPsi = [System.Diagnostics.ProcessStartInfo]::new()
-    $agyPsi.FileName = $AntigravityExe
-    $agyPsi.Arguments = '--remote-debugging-port=0'
-    $agyPsi.WorkingDirectory = Split-Path -Parent $AntigravityExe
-    $agyPsi.UseShellExecute = $false
-    $agyPsi.Environment['CLOUD_CODE_URL'] = $CloudCodeUrl
-
-    $agyProc = [System.Diagnostics.Process]::Start($agyPsi)
+    $agyProc = $null
+    try {
+        Initialize-BiliDesktopLauncher
+        $agyWorkDir = Split-Path -Parent $AntigravityExe
+        $agyProc = [BiliDesktopLauncher]::Start(
+            $AntigravityExe,
+            '--remote-debugging-port=0',
+            $agyWorkDir,
+            $CloudCodeUrl
+        )
+    } catch {
+        Fail-Exit "启动 Antigravity 失败: $($_.Exception.Message)"
+    }
     if (-not $agyProc) {
         Fail-Exit "启动 Antigravity 失败。"
     }
-    if ($env:BILI_SKIP_QUICK_EXIT_CHECK -ne '1') {
-        try { $null = $agyProc.Handle } catch {}
-        $exitedQuickly = $false
-        try { $exitedQuickly = $agyProc.WaitForExit(1000) } catch {}
-        if ($exitedQuickly) {
-            $agyExitCode = 0
-            try { $agyExitCode = [int]$agyProc.ExitCode } catch {}
-            if ($agyExitCode -ne 0) {
-                $aliveAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
-                if ($aliveAgy.Count -eq 0) {
-                    Fail-Exit "Antigravity 启动后立即异常退出 (ExitCode=$agyExitCode)，请检查安装目录或手动运行诊断: $AntigravityExe"
+    try {
+        if ($env:BILI_SKIP_QUICK_EXIT_CHECK -ne '1') {
+            $exitedQuickly = $false
+            try { $exitedQuickly = $agyProc.WaitForExit(1000) } catch {}
+            if ($exitedQuickly) {
+                $agyExitCode = 0
+                try { $agyExitCode = [int]$agyProc.ExitCode } catch {}
+                if ($agyExitCode -ne 0) {
+                    $aliveAgy = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+                    if ($aliveAgy.Count -eq 0) {
+                        Fail-Exit "Antigravity 启动后立即异常退出 (ExitCode=$agyExitCode)，请检查安装目录或手动运行诊断: $AntigravityExe"
+                    }
                 }
             }
         }
+    } finally {
+        try { $agyProc.Dispose() } catch {}
     }
 
     Write-Host ""

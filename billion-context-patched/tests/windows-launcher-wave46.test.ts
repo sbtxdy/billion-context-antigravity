@@ -1024,7 +1024,14 @@ try {
                 const fakeAgyCmd = path.join(sandbox, "fake-agy.cmd");
                 writeFileSync(
                     fakeAgyCmd,
-                    `@echo off\r\necho %CLOUD_CODE_URL%> "${agyMarker}"\r\nexit /b 0\r\n`,
+                    [
+                        "@echo off",
+                        "echo agy-stub-stdout",
+                        "echo agy-stub-stderr 1>&2",
+                        `echo %CLOUD_CODE_URL%> "${agyMarker}.tmp"`,
+                        `move /y "${agyMarker}.tmp" "${agyMarker}" >nul`,
+                        "exit /b 0",
+                    ].join("\r\n"),
                     "utf8",
                 );
                 const desktopWrapper = `
@@ -1041,7 +1048,13 @@ exit $LASTEXITCODE
                 });
                 assert.equal(desktopRes.status, 0, `desktop -Supervised launch must succeed while supervisor mutex is held:\n${desktopRes.stdout}\n${desktopRes.stderr}`);
                 assert.match(desktopRes.stdout, /\[INFO\].*-Supervised/);
+                // With independent stdio the launcher can close before the desktop stub finishes.
+                const markerDeadline = Date.now() + 5_000;
+                while (!existsSync(agyMarker) && Date.now() < markerDeadline) {
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+                }
                 assert.equal(existsSync(agyMarker), true, "Antigravity stub must be launched when supervisor already runs");
+                assert.doesNotMatch(desktopRes.stdout + desktopRes.stderr, /agy-stub-(stdout|stderr)/);
                 assert.equal(
                     readFileSync(agyMarker, "utf8").trim(),
                     `http://127.0.0.1:${port}/bili/https://daily-cloudcode-pa.googleapis.com`,
@@ -1591,6 +1604,203 @@ $dwellDeltaMs = if ($cbErrorBalloon.Count -gt 0 -and $cbTray._state.DisposedAtMs
                 assert.ok(typeof out.resolvedPs === "string" && out.resolvedPs.length > 0, `Resolve-BiliPowerShellExe must return fallback exe, got ${JSON.stringify(out.resolvedPs)}`);
             } finally {
                 rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+            }
+        });
+    }
+});
+
+test("Desktop launch stdio isolation: zero inherited pipes & no post-exit EPIPE (GUI .exe + delayed Node write)", async (t) => {
+    const shells = availablePowerShells();
+    if (shells.length === 0) {
+        t.skip("Windows PowerShell / pwsh not available");
+        return;
+    }
+
+    const cscExe = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
+    const hasCsc = existsSync(cscExe);
+
+    for (const exe of shells) {
+        await t.test(`${exe}: GUI .exe gets null stdio and delayed Node stdout/stderr writes avoid EPIPE`, async () => {
+            const sandbox = mkdtempSync(path.join(os.tmpdir(), "bili-stdio-iso-"));
+            const port = await getFreeLoopbackPort();
+            const healthSrv = http.createServer((req, res) => {
+                if (req.url === "/__bili/health") {
+                    res.writeHead(200, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: true }));
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+            await new Promise<void>((resolve, reject) => {
+                healthSrv.once("error", reject);
+                healthSrv.listen(port, "127.0.0.1", () => resolve());
+            });
+            try {
+                const launchPath = copySandboxLauncher(sandbox);
+                const distFile = path.join(sandbox, "billion-context-patched", "dist", "index.js");
+                mkdirSync(path.dirname(distFile), { recursive: true });
+                writeFileSync(distFile, "// stub\n", "utf8");
+                const cfgPath = path.join(sandbox, "bili-antigravity.json");
+                writeFileSync(cfgPath, JSON.stringify({ host: "127.0.0.1", port }), "utf8");
+                const tOld = new Date(Date.now() - 120_000);
+                utimesSync(distFile, tOld, tOld);
+                utimesSync(cfgPath, tOld, tOld);
+                const expectedCloudUrl = `http://127.0.0.1:${port}/bili/https://daily-cloudcode-pa.googleapis.com`;
+
+                // 1. Delayed Node.js child via .cmd stub: writes to stdout/stderr AFTER launcher exits and pipes close.
+                const nodeReport = path.join(sandbox, "node-epipe-report.json");
+                const nodeProbe = path.join(sandbox, "node-epipe-probe.cjs");
+                writeFileSync(
+                    nodeProbe,
+                    [
+                        "const fs = require('node:fs');",
+                        "const reportPath = process.env.BILI_NODE_REPORT;",
+                        "const errs = [];",
+                        "process.stdout.on('error', (e) => errs.push('STDOUT:' + (e && e.code ? e.code : String(e))));",
+                        "process.stderr.on('error', (e) => errs.push('STDERR:' + (e && e.code ? e.code : String(e))));",
+                        "setTimeout(() => {",
+                        "  try { process.stdout.write('node-delayed-stdout\\n'); } catch (e) { errs.push('WOUT:' + (e && e.code ? e.code : String(e))); }",
+                        "  try { process.stderr.write('node-delayed-stderr\\n'); } catch (e) { errs.push('WERR:' + (e && e.code ? e.code : String(e))); }",
+                        "  setTimeout(() => {",
+                        "    const tmpPath = reportPath + '.tmp';",
+                        "    fs.writeFileSync(tmpPath, JSON.stringify({",
+                        "      cloudCodeUrl: process.env.CLOUD_CODE_URL || '',",
+                        "      args: process.argv.slice(2),",
+                        "      errs,",
+                        "    }), 'utf8');",
+                        "    fs.renameSync(tmpPath, reportPath);",
+                        "  }, 150);",
+                        "}, 450);",
+                    ].join("\n"),
+                    "utf8",
+                );
+                const nodeStubCmd = path.join(sandbox, "node-agy stub.cmd");
+                writeFileSync(
+                    nodeStubCmd,
+                    [
+                        "@echo off",
+                        `"${process.execPath}" "${nodeProbe}" %*`,
+                        "exit /b %ERRORLEVEL%",
+                    ].join("\r\n"),
+                    "utf8",
+                );
+
+                const makeDesktopWrapper = (targetExe: string) => `
+function Get-Process { [CmdletBinding()] param([int[]]$Id, [string[]]$Name) return @() }
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position=0)][string]$ClassName, [string]$Filter) return @() }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$LocalAddress, [int]$LocalPort, [string]$State) return @() }
+& ${psQuote(launchPath)} -NoTray -Port ${port} -AntigravityExe ${psQuote(targetExe)}
+exit $LASTEXITCODE
+`;
+
+                const nodeLaunchStart = Date.now();
+                const nodeRes = await runPsInlineAsync(exe, makeDesktopWrapper(nodeStubCmd), {
+                    cwd: sandbox,
+                    env: cleanProxyEnv({
+                        BILI_SKIP_QUICK_EXIT_CHECK: "1",
+                        BILI_NODE_REPORT: nodeReport,
+                    }),
+                    timeoutMs: 15_000,
+                });
+                assert.equal(nodeRes.status, 0, `node stub desktop launch must exit 0:\n${nodeRes.stdout}\n${nodeRes.stderr}`);
+                assert.doesNotMatch(nodeRes.stdout + nodeRes.stderr, /node-delayed-(stdout|stderr)/);
+
+                const nodeDeadline = Date.now() + 6_000;
+                while (!existsSync(nodeReport) && Date.now() < nodeDeadline) {
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+                }
+                assert.equal(existsSync(nodeReport), true, `delayed Node probe must finish writing report (elapsed=${Date.now() - nodeLaunchStart}ms)`);
+                const parsedNode = JSON.parse(readFileSync(nodeReport, "utf8")) as {
+                    cloudCodeUrl: string;
+                    args: string[];
+                    errs: string[];
+                };
+                assert.equal(parsedNode.cloudCodeUrl, expectedCloudUrl);
+                assert.ok(parsedNode.args.includes("--remote-debugging-port=0"), `expected --remote-debugging-port=0, got ${JSON.stringify(parsedNode.args)}`);
+                assert.deepEqual(parsedNode.errs, [], `delayed writes after launcher exit must not raise EPIPE: ${JSON.stringify(parsedNode.errs)}`);
+
+                // 2. Real Windows GUI subsystem .exe (/target:winexe, Subsystem=2 like Antigravity.exe)
+                if (hasCsc) {
+                    const guiDir = path.join(sandbox, "gui app dir");
+                    mkdirSync(guiDir, { recursive: true });
+                    const guiCs = path.join(guiDir, "gui-probe.cs");
+                    const guiExe = path.join(guiDir, "gui-probe.exe");
+                    const guiReport = path.join(guiDir, "gui-report.json");
+                    writeFileSync(
+                        guiCs,
+                        [
+                            "using System;",
+                            "using System.IO;",
+                            "using System.Runtime.InteropServices;",
+                            "using System.Threading;",
+                            "static class GuiProbe {",
+                            "    [DllImport(\"kernel32.dll\")] static extern IntPtr GetStdHandle(int n);",
+                            "    [DllImport(\"kernel32.dll\")] static extern uint GetFileType(IntPtr h);",
+                            "    static string Classify(IntPtr h) {",
+                            "        if (h == IntPtr.Zero || h == new IntPtr(-1)) return \"NONE\";",
+                            "        uint t = GetFileType(h);",
+                            "        return t == 1 ? \"DISK\" : t == 2 ? \"CHAR\" : t == 3 ? \"PIPE\" : (\"T\" + t);",
+                            "    }",
+                            "    static string Esc(string s) {",
+                            "        return (s ?? \"\").Replace(\"\\\\\", \"\\\\\\\\\").Replace(\"\\\"\", \"\\\\\\\"\");",
+                            "    }",
+                            "    static void Main(string[] args) {",
+                            "        string rep = Environment.GetEnvironmentVariable(\"BILI_GUI_REPORT\");",
+                            "        string hi = Classify(GetStdHandle(-10));",
+                            "        string ho = Classify(GetStdHandle(-11));",
+                            "        string he = Classify(GetStdHandle(-12));",
+                            "        Thread.Sleep(450);",
+                            "        string json = \"{\\\"in\\\":\\\"\" + hi + \"\\\",\\\"out\\\":\\\"\" + ho + \"\\\",\\\"err\\\":\\\"\" + he",
+                            "            + \"\\\",\\\"cloudCodeUrl\\\":\\\"\" + Esc(Environment.GetEnvironmentVariable(\"CLOUD_CODE_URL\"))",
+                            "            + \"\\\",\\\"args\\\":\\\"\" + Esc(string.Join(\" \", args)) + \"\\\"}\";",
+                            "        string tmp = rep + \".tmp\";",
+                            "        File.WriteAllText(tmp, json);",
+                            "        File.Move(tmp, rep);",
+                            "    }",
+                            "}",
+                        ].join("\n"),
+                        "utf8",
+                    );
+                    const buildRes = spawnSync(cscExe, ["/nologo", "/target:winexe", `/out:${guiExe}`, guiCs], {
+                        encoding: "utf8",
+                        timeout: 15_000,
+                    });
+                    assert.equal(buildRes.status, 0, `csc.exe failed compiling winexe probe: ${buildRes.stdout}\n${buildRes.stderr}`);
+
+                    const guiRes = await runPsInlineAsync(exe, makeDesktopWrapper(guiExe), {
+                        cwd: sandbox,
+                        env: cleanProxyEnv({
+                            BILI_SKIP_QUICK_EXIT_CHECK: "1",
+                            BILI_GUI_REPORT: guiReport,
+                        }),
+                        timeoutMs: 15_000,
+                    });
+                    assert.equal(guiRes.status, 0, `GUI .exe desktop launch must exit 0:\n${guiRes.stdout}\n${guiRes.stderr}`);
+
+                    const guiDeadline = Date.now() + 6_000;
+                    while (!existsSync(guiReport) && Date.now() < guiDeadline) {
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                    }
+                    assert.equal(existsSync(guiReport), true, "GUI .exe probe must finish writing report");
+                    const parsedGui = JSON.parse(readFileSync(guiReport, "utf8")) as {
+                        in: string;
+                        out: string;
+                        err: string;
+                        cloudCodeUrl: string;
+                        args: string;
+                    };
+                    assert.equal(parsedGui.in, "NONE", `GUI .exe stdin must not inherit launcher handle, got ${parsedGui.in}`);
+                    assert.equal(parsedGui.out, "NONE", `GUI .exe stdout must not inherit launcher pipe, got ${parsedGui.out}`);
+                    assert.equal(parsedGui.err, "NONE", `GUI .exe stderr must not inherit launcher pipe, got ${parsedGui.err}`);
+                    assert.equal(parsedGui.cloudCodeUrl, expectedCloudUrl);
+                    assert.equal(parsedGui.args, "--remote-debugging-port=0");
+                }
+                // Let short-lived probe processes fully release files before sandbox cleanup
+                await new Promise((resolve) => setTimeout(resolve, 150));
+            } finally {
+                await new Promise<void>((resolve) => healthSrv.close(() => resolve()));
+                rmSync(sandbox, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
             }
         });
     }

@@ -152,7 +152,10 @@ test("root Windows launcher entry scripts and isolation invariants hold", () => 
     }
 
     assert.match(launchPs1, /bili-launcher-common\.ps1/);
-    assert.match(launchPs1, /\$agyPsi\.Environment\['CLOUD_CODE_URL'\]\s*=\s*\$CloudCodeUrl/);
+    assert.match(launchPs1, /envMap\["CLOUD_CODE_URL"\]\s*=\s*cloudCodeUrl\s*\?\?\s*""/);
+    assert.match(launchPs1, /\[BiliDesktopLauncher\]::Start\([\s\S]*?\$CloudCodeUrl/);
+    assert.match(launchPs1, /CreateProcessW\([\s\S]*?false,\s*flags,\s*envPtr/);
+    assert.match(launchPs1, /0x00000400u\s*\|\s*0x08000000u/);
     assert.match(launchPs1, /--no-auto-update/);
     assert.match(launchPs1, /\$env:ACP_AUTO_UPDATE\s*=\s*'0'/);
     assert.match(launchPs1, /\$env:BILI_AUTO_UPDATE\s*=\s*'0'/);
