@@ -8,8 +8,38 @@ import { fileURLToPath } from "node:url";
 
 interface CycleViolation {
     kind: string;
+    rule?: string;
     files: string[];
+    target?: string;
+    forbidden?: string;
     message: string;
+    reason?: string;
+    rejected?: string;
+    fix?: string;
+}
+
+interface LayerBoundaryRule {
+    id: string;
+    from: string;
+    forbids: string[];
+    reason: string;
+    rejected: string;
+    fix: string;
+    verifiedBy: string[];
+}
+
+interface ContractVerifierResult {
+    ok: boolean;
+    checkedVerifiers: number;
+    violations: CycleViolation[];
+}
+
+interface FileContract {
+    file: string;
+    packageBoundaries: string[];
+    outgoingRules: LayerBoundaryRule[];
+    incomingProtectedBy: Array<{ id: string; from: string; reason: string }>;
+    verifiedBy: string[];
 }
 
 interface CheckCyclesResult {
@@ -35,9 +65,20 @@ interface CheckFileSizeResult {
 }
 
 const cyclesSpec = "../scripts/check-cycles.mjs";
-const { checkCycles, BASELINE_RUNTIME_CYCLES } = (await import(cyclesSpec)) as {
+const {
+    checkCycles,
+    checkContractVerifiers,
+    getFileContract,
+    formatFileContract,
+    BASELINE_RUNTIME_CYCLES,
+    LAYER_BOUNDARY_RULES,
+} = (await import(cyclesSpec)) as {
     BASELINE_RUNTIME_CYCLES: string[][];
-    checkCycles: (patchedRoot: string, baseline?: string[][]) => CheckCyclesResult;
+    LAYER_BOUNDARY_RULES: LayerBoundaryRule[];
+    checkCycles: (patchedRoot: string, baseline?: string[][], rules?: LayerBoundaryRule[]) => CheckCyclesResult;
+    checkContractVerifiers: (patchedRoot: string, rules?: LayerBoundaryRule[]) => ContractVerifierResult;
+    getFileContract: (inputPath: string, rules?: LayerBoundaryRule[], patchedRoot?: string | null) => FileContract;
+    formatFileContract: (contract: FileContract) => string;
 };
 
 const sizeSpec = "../scripts/check-file-size.mjs";
@@ -449,4 +490,117 @@ test("checkArchitectureBoundaries recursively blocks plans/, archives/, and spec
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
+});
+
+test("real repository layer boundary rules have complete metadata and live verifier tests", () => {
+    assert.ok(LAYER_BOUNDARY_RULES.length >= 10);
+    const ids = new Set<string>();
+    for (const rule of LAYER_BOUNDARY_RULES) {
+        assert.ok(rule.id.length > 0 && !ids.has(rule.id), `duplicate or empty rule id: ${rule.id}`);
+        ids.add(rule.id);
+        assert.ok(rule.from.length > 0, `empty from on ${rule.id}`);
+        assert.ok(rule.forbids.length > 0, `empty forbids on ${rule.id}`);
+        assert.ok(rule.reason.length > 10, `missing rationale on ${rule.id}`);
+        assert.ok(rule.rejected.length > 10, `missing rejected alternative on ${rule.id}`);
+        assert.ok(rule.fix.length > 10, `missing fix hint on ${rule.id}`);
+        assert.ok(rule.verifiedBy.length > 0, `missing verifiedBy tests on ${rule.id}`);
+    }
+
+    const verifiers = checkContractVerifiers(PATCHED_DIR);
+    assert.equal(verifiers.ok, true, `Missing contract verifiers: ${JSON.stringify(verifiers.violations, null, 2)}`);
+    assert.ok(verifiers.checkedVerifiers >= 15);
+});
+
+test("checkCycles enforces internal layer boundaries with rationale and allows valid downward edges", () => {
+    const tmp = makeTempPatchedDir("bili-layer-bounds-");
+    try {
+        // Valid downward imports must pass cleanly.
+        writeSource(tmp, "src/secret-redact.ts", "export const redact = (s: string) => s;\n");
+        writeSource(tmp, "src/config/file.ts", "export const cfg = { port: 8787 };\n");
+        writeSource(tmp, "src/storage/store.ts", "export const readDb = () => 1;\n");
+        writeSource(tmp, "src/persist/load.ts", 'import { readDb } from "../storage/store.js";\nexport const load = () => readDb();\n');
+        writeSource(tmp, "src/web/index.ts", 'import { readDb } from "../storage/store.js";\nexport const render = () => readDb();\n');
+        writeSource(
+            tmp,
+            "src/server/admin.ts",
+            'import { render } from "../web/index.js";\nimport { load } from "../persist/load.js";\nexport const serve = () => render() + load();\n',
+        );
+
+        const clean = checkCycles(tmp, []);
+        assert.equal(clean.ok, true, `Valid downward edges failed: ${JSON.stringify(clean.violations, null, 2)}`);
+
+        // Forbidden upward/cross-layer imports (runtime, type-only, inline import(), barrel, and kernel subsystem cross-import).
+        writeSource(tmp, "src/storage/bad-web.ts", 'import "../web";\nimport type { X } from "../server/admin.js";\nexport type Y = X;\n');
+        writeSource(tmp, "src/web/bad-server.ts", 'export type A = import("../server/admin.js").Serve;\n');
+        writeSource(tmp, "src/config/bad-storage.ts", 'import { readDb } from "../storage/store.js";\nexport const x = readDb();\n');
+        writeSource(tmp, "src/persist/bad-server.ts", 'import { serve } from "../server/admin.js";\nexport const p = serve;\n');
+        writeSource(tmp, "src/secret-redact.ts", 'import { serve } from "./server/admin.js";\nexport const redact = () => serve();\n');
+        writeSource(tmp, "kernel/src/search/bm25.ts", "export const score = () => 1;\n");
+        writeSource(tmp, "kernel/src/wire/bad-cross.ts", 'import { score } from "../search/bm25.js";\nexport const s = score();\n');
+
+        const bad = checkCycles(tmp, []);
+        assert.equal(bad.ok, false);
+
+        const hasRule = (file: string, rule: string, forbidden: string) =>
+            bad.violations.some(
+                (v) =>
+                    v.kind === "layer-boundary" &&
+                    v.files.includes(file) &&
+                    v.rule === rule &&
+                    v.forbidden === forbidden &&
+                    Boolean(v.reason) &&
+                    Boolean(v.rejected) &&
+                    Boolean(v.fix),
+            );
+
+        assert.ok(hasRule("src/storage/bad-web.ts", "storage-below-persist-and-http", "src/web/"));
+        assert.ok(hasRule("src/storage/bad-web.ts", "storage-below-persist-and-http", "src/server/"));
+        assert.ok(hasRule("src/web/bad-server.ts", "web-decoupled-from-server-and-loop", "src/server/"));
+        assert.ok(hasRule("src/config/bad-storage.ts", "config-below-runtime", "src/storage/"));
+        assert.ok(hasRule("src/persist/bad-server.ts", "persist-below-http-and-loop", "src/server/"));
+        assert.ok(hasRule("src/secret-redact.ts", "secret-redact-pure-leaf", "src/server/"));
+        assert.ok(hasRule("kernel/src/wire/bad-cross.ts", "kernel-wire-isolated", "kernel/src/search/"));
+
+        // Missing contract verifier detection.
+        const missingVerifiers = checkContractVerifiers(tmp, [
+            {
+                id: "synthetic-rule",
+                from: "src/storage/",
+                forbids: ["src/web/"],
+                reason: "synthetic reason",
+                rejected: "synthetic rejected",
+                fix: "synthetic fix",
+                verifiedBy: ["tests/does-not-exist.test.ts"],
+            },
+        ]);
+        assert.equal(missingVerifiers.ok, false);
+        assert.equal(missingVerifiers.violations[0]?.kind, "missing-contract-verifier");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("getFileContract and CLI --contract normalize paths and print governing boundaries", () => {
+    const storageContract = getFileContract("billion-context-patched\\src\\storage\\store.ts");
+    assert.equal(storageContract.file, "src/storage/store.ts");
+    assert.ok(storageContract.outgoingRules.some((r) => r.id === "storage-below-persist-and-http"));
+    assert.ok(storageContract.verifiedBy.includes("tests/storage-durability.test.ts"));
+    const formattedStorage = formatFileContract(storageContract);
+    assert.ok(formattedStorage.includes("storage-below-persist-and-http"));
+    assert.ok(formattedStorage.includes("why:"));
+    assert.ok(formattedStorage.includes("rejected:"));
+
+    const serverContract = getFileContract("src/server/admin.ts");
+    assert.equal(serverContract.outgoingRules.length, 0);
+    assert.ok(serverContract.incomingProtectedBy.some((r) => r.id === "web-decoupled-from-server-and-loop"));
+    assert.ok(serverContract.incomingProtectedBy.some((r) => r.id === "storage-below-persist-and-http"));
+
+    const cliOut = execFileSync(
+        process.execPath,
+        [path.join(PATCHED_DIR, "scripts/check-cycles.mjs"), "--contract", "src/web/diagnostics.ts"],
+        { cwd: PATCHED_DIR, encoding: "utf8" },
+    );
+    assert.ok(cliOut.includes("# File contract: src/web/diagnostics.ts"));
+    assert.ok(cliOut.includes("web-decoupled-from-server-and-loop"));
+    assert.ok(cliOut.includes("tests/web-storage-diagnostics-redaction.test.ts"));
 });
