@@ -77,12 +77,14 @@ export function normalizeModelCacheIdentity(model: string | undefined): string |
     return base.toLowerCase();
 }
 
-/** True for Gemini 4 / orchestrator-neon models that use 2048-token implicit
+/** True for Gemini 4 / Gemini Helium / orchestrator-neon models that use 2048-token implicit
  *  cache blocks (false for Vertex Claude, GPT, legacy Gemini, or unknown). */
 export function isGemini4Model(model: string | undefined): boolean {
     const base = normalizeModelCacheIdentity(model);
     if (!base) return false;
-    return /^gemini-4(?:[-_]|$)/i.test(base) || /^gemini-pro-orchestrator-neon(?:[-_]|$)/i.test(base);
+    return /^gemini-4(?:[-_]|$)/i.test(base)
+        || /^gemini-helium(?:[-_]|$)/i.test(base)
+        || /^gemini-pro-orchestrator-neon(?:[-_]|$)/i.test(base);
 }
 
 export const HOT_TAIL_DEFAULT_SAFETY_MARGIN_TOKENS = 256;

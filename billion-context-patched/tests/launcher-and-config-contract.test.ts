@@ -262,13 +262,24 @@ test("bili-antigravity.json enforces loopback, redaction, error exemption, safe 
             assert.ok(parseCompressSettings(mCfg.compress), `${mName}.compress must pass parseCompressSettings`);
         }
     }
-    for (const mName of ["gemini-4-neon-xhigh", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh", "gemini-pro-orchestrator-neon"]) {
+    for (const mName of [
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-helium",
+        "gemini-helium-high",
+        "gemini-helium-xhigh",
+        "gemini-helium-tiered-xhigh",
+        "gemini-pro-orchestrator-neon",
+    ]) {
         const resolved: ModelEntry | undefined = resolveModelEntryOnRoute(parsedAgy, mName).entry;
         assert.equal(resolved?.context, 512_000, `${mName} must enforce 512k context`);
         assert.equal(resolved?.output, 262_144, `${mName} must enforce 262144 output`);
     }
     assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-4-hydrogen").entry?.compress?.nudgeMinUsage, "60%");
     assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-4-hydrogen-xhigh").entry?.compress?.nudgeMinUsage, "60%");
+    assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-helium").entry?.compress?.nudgeMinUsage, "60%");
+    assert.equal(resolveModelEntryOnRoute(parsedAgy, "gemini-helium-tiered-xhigh").entry?.compress?.nudgeMinUsage, "60%");
     for (const [mName, expectedOut] of [
         ["claude-opus-5-5-high", 128_000],
         ["claude-opus-4-6", 128_000],

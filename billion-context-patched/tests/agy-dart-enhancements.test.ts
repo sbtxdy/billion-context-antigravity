@@ -129,6 +129,14 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
         const helixRow = peekRegistryCostRow("gemini-4-helix-high", "daily-cloudcode-pa.googleapis.com");
         assert.ok(helixRow);
         assert.equal(helixRow!.input, 1.25);
+        for (const hm of ["gemini-helium-high", "gemini-helium-xhigh", "gemini-helium-tiered-xhigh"]) {
+            const heliumRow = peekRegistryCostRow(hm, "daily-cloudcode-pa.googleapis.com");
+            assert.ok(heliumRow, `${hm} resolves via built-in fallback`);
+            assert.equal(heliumRow!.input, 1.5);
+            assert.equal(heliumRow!.output, 7.5);
+            assert.equal(heliumRow!.cache_read, 0.075, `${hm} preserves 95% cache read discount`);
+            assert.deepEqual(peekRegistryPriceProfile(hm, "daily-cloudcode-pa.googleapis.com"), { w: 1.5, r: 0.075, q: 7.5 });
+        }
         const sonnet55 = peekRegistryCostRow("claude-sonnet-5-5-high", "daily-cloudcode-pa.googleapis.com");
         assert.ok(sonnet55);
         assert.equal(sonnet55!.input, 2.0);
@@ -160,7 +168,16 @@ test("AC-2: Antigravity pricing fallback honors priority, bili-antigravity.json 
         assert.equal(ag.compress?.priceProfile?.r, 0.05, "Gemini 4 default cache read factor is 0.05");
         const parsedAg = parseRouteEntry(ag);
         assert.ok(parsedAg, "Antigravity route entry parses");
-        for (const m of ["gemini-4-neon-xhigh", "gemini-4-carbon-xhigh", "gemini-4-argon-xhigh", "gemini-4-helix-xhigh", "gemini-4-hydrogen-xhigh"]) {
+        for (const m of [
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-xhigh",
+            "gemini-4-argon-xhigh",
+            "gemini-4-helix-xhigh",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-helium-tiered-xhigh",
+        ]) {
             assert.ok(resolveModelEntryOnRoute(parsedAg, m).entry, `bili-antigravity.json resolves ${m}`);
         }
 

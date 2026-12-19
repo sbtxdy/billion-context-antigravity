@@ -31,6 +31,7 @@ const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
     // all carry the 1M window (#6963) — the 200K fallback clamped
     // maxOutputTokens to the 4K floor at ~168K input and stranded turns at ~227K.
     { match: /^gemini-4/i, limit: 1_048_576 },
+    { match: /^gemini-helium/i, limit: 1_048_576 },
     { match: /^gemini-(?:pro|flash)-(?:orchestrator|worker|agent|latest|lite)/i, limit: 1_048_576 },
     { match: /^gemini-3/i, limit: 1_048_576 },
     { match: /^gemini-2\.5/i, limit: 1_000_000 },

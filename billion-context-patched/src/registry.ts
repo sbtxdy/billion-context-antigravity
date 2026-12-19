@@ -47,6 +47,7 @@ const ANTIGRAVITY_BUILTIN_COST_FALLBACKS: CostsShape = {
     "google/gemini-4-carbon": { input: 2.0, output: 12.0, cache_read: 0.1 },
     "google/gemini-4-argon": { input: 0.15, output: 0.6, cache_read: 0.0075 },
     "google/gemini-4-hydrogen": { input: 2.0, output: 12.0, cache_read: 0.1 },
+    "google/gemini-helium": { input: 1.5, output: 7.5, cache_read: 0.075 },
     "google/gemini-4-helix": { input: 1.25, output: 10.0, cache_read: 0.0625 },
     "anthropic/claude-opus-5-5": { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 },
     "anthropic/claude-sonnet-5-5": { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 },

@@ -268,7 +268,9 @@ export function isGeminiLongContextModel(model: string | undefined): boolean {
     const m = typeof model === "string" ? model.trim().toLowerCase() : "";
     if (!m) return false;
     if (/(?:^|[/:_-])claude(?:$|[-_/.])/i.test(m) || m.startsWith("claude")) return false;
-    return /(?:^|[/:_-])gemini-4(?:$|[-_/.])/i.test(m) || /(?:^|[/:_-])gemini-pro-orchestrator/i.test(m);
+    return /(?:^|[/:_-])gemini-4(?:$|[-_/.])/i.test(m)
+        || /(?:^|[/:_-])gemini-helium(?:$|[-_/.])/i.test(m)
+        || /(?:^|[/:_-])gemini-pro-orchestrator/i.test(m);
 }
 
 export function estimateGeminiLongContextObservation(input: {

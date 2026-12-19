@@ -12,7 +12,13 @@ import {
     setBillingOverrides,
 } from "../src/billing.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import {
+    _setForTest as setRegistryForTest,
+    bundledSnapshotLookup,
+    bundledSnapshotOutputLimit,
+} from "../src/registry.ts";
+import { isGemini4Model } from "../src/cache-ledger-shared.ts";
+import { lookupContextLimit } from "../src/config/routes.ts";
 import { _resetSessionsForTest, getSession } from "../src/session.ts";
 import { WEB_CLIENT_WAVE48_HELPER } from "../src/web/client-wave48.ts";
 import { MESSAGES, translate } from "../src/web/i18n.ts";
@@ -75,16 +81,23 @@ test("Gemini 4 200K tier observation: threshold boundaries, multi-turn extra USD
     assert.equal(GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS, 200_000);
     assert.equal(GEMINI_LONG_CONTEXT_MULTIPLIER, 2);
 
-    // Model classifier parity: Gemini 4 & orchestrator match, Claude / non-Gemini-4 / missing never match
+    // Model classifier parity: Gemini 4, Gemini Helium & orchestrator match, Claude / non-Gemini-4 / missing never match
     for (const m of [
         "gemini-4-neon-xhigh",
         "gemini-4-carbon-xhigh",
         "gemini-4-hydrogen",
         "models/gemini-4-helix",
+        "gemini-helium",
+        "gemini-helium-high",
+        "gemini-helium-xhigh",
+        "gemini-helium-tiered-xhigh",
+        "models/gemini-helium-xhigh",
+        "google/gemini-helium",
         "google/gemini-pro-orchestrator-neon",
         "GEMINI-4-NEON",
+        "GEMINI-HELIUM-XHIGH",
     ]) {
-        assert.equal(isGeminiLongContextModel(m), true, `expected Gemini 4 match for ${m}`);
+        assert.equal(isGeminiLongContextModel(m), true, `expected Gemini 4/Helium match for ${m}`);
     }
     for (const m of [
         undefined,
@@ -94,6 +107,7 @@ test("Gemini 4 200K tier observation: threshold boundaries, multi-turn extra USD
         "claude-sonnet-4-6",
         "vertex/claude-haiku-5-5",
         "claude-gemini-4-proxy",
+        "claude-gemini-helium-proxy",
         "gemini-2.5-pro",
         "gemini-40-pro",
         "gpt-4o",
@@ -427,4 +441,29 @@ test("i18n & CSS parity for Gemini 4 200K tier observation keys and styles", () 
         assert.ok(w48Css.includes(sel), `WEB_STYLES defines ${sel}`);
     }
     assert.match(w48Css, /\.hr-mini-track\s*\{[^}]*position:\s*relative/, ".hr-mini-track must be position: relative for 200K mini tick");
+});
+
+test("Gemini Helium parity: 200K tier observation, 2048 cache-block classifier, offline snapshot limits, and built-in fallback window", () => {
+    for (const m of ["gemini-helium", "gemini-helium-high", "gemini-helium-xhigh", "gemini-helium-tiered-xhigh"]) {
+        assert.equal(isGemini4Model(m), true, `${m} must match 2048-token implicit cache classifier`);
+        assert.equal(bundledSnapshotLookup(m, "daily-cloudcode-pa.googleapis.com"), 512_000, `${m} offline snapshot context`);
+        assert.equal(bundledSnapshotOutputLimit(m, "daily-cloudcode-pa.googleapis.com"), 262_144, `${m} offline snapshot output`);
+        assert.equal(lookupContextLimit(m), 1_048_576, `${m} built-in context fallback`);
+    }
+    const heliumHeadroom = computeNativeHeadroom({
+        currentTokens: 277_080,
+        model: "gemini-helium-tiered-xhigh",
+        ledgerLines: [
+            { input: 150_000, cached: 120_000, model: "gemini-helium-tiered-xhigh" },
+            { input: 277_080, cached: 240_000, model: "gemini-helium-tiered-xhigh" },
+        ],
+        price: { input: 1.5, cacheRead: 0.075 },
+    });
+    assert.equal(heliumHeadroom.tier, "512k");
+    assert.equal(heliumHeadroom.longContextTier?.currentOverThreshold, true);
+    assert.equal(heliumHeadroom.longContextTier?.crossedTurns, 1);
+    assert.equal(heliumHeadroom.longContextTier?.totalObservedTurns, 2);
+    assert.equal(heliumHeadroom.longContextTier?.peakInputTokens, 277_080);
+    // extra = ((37_080 * 1.5) + (240_000 * 0.075)) / 1e6 = (55620 + 18000) / 1e6 = 0.07362 -> 0.0736
+    assert.equal(heliumHeadroom.longContextTier?.estimatedExtraUsd, 0.0736);
 });
