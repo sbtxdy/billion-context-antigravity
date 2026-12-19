@@ -6,7 +6,7 @@ import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
-import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing.js";
+import { parseGeminiLongContextAggregate, resolveBillingPrice, savedUsdFromFolds, validCostUsd, type GeminiLongContextAggregate } from "../billing.js";
 
 /** Shape of a resolved price row — taken via ReturnType so this module never
  *  couples to billing.ts's internal export surface (see #4916 unused-export
@@ -687,7 +687,7 @@ interface SummarySource {
     metadata: Record<string, unknown>;
     state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }> };
     lastSeen: number;
-    restored?: boolean;
+    restored?: boolean; longContextAggregate?: GeminiLongContextAggregate;
 }
 
 function num(v: unknown, fallback = 0): number {
@@ -769,7 +769,7 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
             inputTokens: num(stats.inputTokens, num(r.inputTokens)),
             cachedTokens: num(stats.cachedTokens, num(r.cachedTokens)),
             outputTokens: num(stats.outputTokens, num(r.outputTokens)),
-            contextTokens: Math.max(0, num(stats.contextTokens, num(r.contextTokens))),
+            contextTokens: Math.max(0, Math.round(num(stats.contextTokens, num(r.contextTokens)))),
             // #1839: mirror buildSession's narrowing (persist.ts) — grouped stats
             // only, so list rows always agree with detail rows; legacy files lack it.
             contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
@@ -822,7 +822,7 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
             inputTokens: num(stats.inputTokens),
             cachedTokens: num(stats.cachedTokens),
             outputTokens: num(stats.outputTokens),
-            contextTokens: Math.max(0, num(stats.contextTokens)),
+            contextTokens: Math.max(0, Math.round(num(stats.contextTokens))),
             contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
             lastUsageGradeTokens: num(stats.lastUsageGradeTokens) > 0 ? num(stats.lastUsageGradeTokens) : undefined,
             lastInputTokensSource: stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "estimate" || stats.lastInputTokensSource === "overflow-arm" ? stats.lastInputTokensSource : undefined,
@@ -833,7 +833,7 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
         metadata,
         state: { blocks },
         lastSeen: row.updatedAt,
-        restored: true,
+        restored: true, longContextAggregate: row.geminiLongContext,
     };
     const s = summaryOf(source, false);
     if ((row.egressRecords ?? 0) > 0) s.hasEgress = true;
@@ -850,7 +850,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // Per-field MAX (the sources overlap, never sum). Read-only on purpose:
     // getCacheLedger() would bootstrap/mutate session.metadata instead.
     const led = s.metadata["cacheLedger"] as {
-        agg?: { requests?: number; input?: number; cached?: number; output?: number; nc?: number; cr?: number; tr?: number; switches?: number; switchMissed?: number; keySwitches?: number; keySwitchMissed?: number };
+        agg?: { requests?: number; input?: number; cached?: number; output?: number; nc?: number; cr?: number; tr?: number; switches?: number; switchMissed?: number; keySwitches?: number; keySwitchMissed?: number; geminiLongContext?: unknown };
         folds?: Array<{ S?: number; sigma?: number; T?: number; requestsAfter?: number; bid?: string }>; lines?: Array<{ input?: number; cached?: number; model?: string }>;
     } | undefined;
     // #2202: per-block coverage evidence (reconcileFoldCoverage's record) — a
@@ -1035,7 +1035,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         live,
         requests,
         ...(requests >= SLOW_SESSION_REQUESTS_WARN ? { slowSession: { requests } } : {}),
-        contextTokens: s.stats.contextTokens,
+        contextTokens: Math.max(0, Math.round(s.stats.contextTokens)),
         ...(s.stats.contextTokensSource ? { contextTokensSource: s.stats.contextTokensSource } : {}),
         tokensSaved,
         inputTokens,
@@ -1078,7 +1078,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
-        nativeHeadroom: computeNativeHeadroom({ currentTokens: best?.tokens ?? s.stats.contextTokens, model: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined, contextWindow: typeof s.metadata.effectiveContextLimit === "number" ? s.metadata.effectiveContextLimit : undefined, ledgerLines: Array.isArray(led?.lines) ? led.lines : undefined, price: livePrice }), ...(projectName ? { projectName } : {}),
+        nativeHeadroom: computeNativeHeadroom({ currentTokens: best?.tokens ?? s.stats.contextTokens, model: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined, contextWindow: typeof s.metadata.effectiveContextLimit === "number" ? s.metadata.effectiveContextLimit : undefined, ledgerLines: Array.isArray(led?.lines) ? led.lines : undefined, longContextAggregate: parseGeminiLongContextAggregate(led?.agg?.geminiLongContext) ?? s.longContextAggregate, price: livePrice }), ...(projectName ? { projectName } : {}),
     };
 }
 
@@ -1666,7 +1666,7 @@ function renderDetail(session: Session, live: boolean, includeHandoffHtml = fals
             : {}),
         ...(sysPrompt > 0 ? { systemPromptTokens: sysPrompt } : {}),
         ...(typeof session.stats.localInputEstimate === "number" && session.stats.localInputEstimate > 0
-            ? { contextUpperTokens: session.stats.localInputEstimate } : {}),
+            ? { contextUpperTokens: Math.round(session.stats.localInputEstimate) } : {}),
         ...(session.stats.lastInputTokensOrigin ? { lastInputTokensOrigin: session.stats.lastInputTokensOrigin } : {}),
         ...(typeof session.metadata["contextTokensAt"] === "number" ? { contextMeasuredAt: session.metadata["contextTokensAt"] as number } : {}),
         ...(typeof session.stats.calibratedEstimate === "number" && session.stats.calibratedEstimate > 0 && (session.stats.calibrationRing?.values.length ?? 0) > 0

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { GeminiLongContextAggregate } from "../billing.js";
 import type { SqliteDatabase, SqliteEngineName, SqliteEngineSource } from "./driver.js";
 
 /** #3901/#3463: single append-only archive log — one JSON line per
@@ -291,6 +292,10 @@ export interface WebSummaryRow {
      *  empty stub. Always 0 on legacy instances (their block/ledger signals
      *  already cover it). */
     egressRecords: number;
+    /** Compact Gemini >200K tier aggregate backfilled once for legacy cold rows
+     *  whose `cacheLedger.lines` live in `session_cold_blobs` and predate
+     *  `cacheLedger.agg.geminiLongContext`. */
+    geminiLongContext?: GeminiLongContextAggregate;
 }
 
 /** #3928: per-session footprint inside index.db, backing `bili sessions ls`.

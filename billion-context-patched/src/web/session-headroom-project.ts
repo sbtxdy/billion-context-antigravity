@@ -3,6 +3,7 @@ import path from "node:path";
 import {
     estimateGeminiLongContextObservation,
     isGeminiLongContextModel,
+    type GeminiLongContextAggregate,
     type GeminiLongContextTierObservation,
 } from "../billing.js";
 import { redactForPublish } from "../log-mask.js";
@@ -37,6 +38,7 @@ interface NativeHeadroomInput {
     model?: string;
     contextWindow?: number;
     ledgerLines?: ReadonlyArray<{ input?: number; cached?: number; model?: string }>;
+    longContextAggregate?: GeminiLongContextAggregate;
     price?: { input: number; cacheRead: number };
 }
 
@@ -79,6 +81,7 @@ export function computeNativeHeadroom(input: NativeHeadroomInput): NativeHeadroo
               currentTokens: rawTokens,
               model: input.model,
               ledgerLines: input.ledgerLines,
+              aggregate: input.longContextAggregate,
               price: input.price,
           })
         : undefined;

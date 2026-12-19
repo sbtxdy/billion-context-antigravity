@@ -871,13 +871,13 @@ export function displayContextBest(session: {
     const st = session.stats;
     if (st.contextTokensSource === "usage" && st.contextTokens > 0) {
         const at = typeof session.metadata?.contextTokensAt === "number" ? session.metadata.contextTokensAt : undefined;
-        return { tokens: st.contextTokens, kind: "usage", ...(at !== undefined ? { at } : {}) };
+        return { tokens: Math.round(st.contextTokens), kind: "usage", ...(at !== undefined ? { at } : {}) };
     }
     const anchored = (st.lastUsageGradeTokens ?? 0) > 0 || st.lastInputTokensSource === "usage";
     if (anchored && typeof st.contextEstimateTokens === "number" && st.contextEstimateTokens > 0) {
         return { tokens: st.contextEstimateTokens, kind: "estimate", ...(st.contextEstimateCalibrated ? { calibrated: true } : {}) };
     }
-    if (st.contextTokens > 0) return { tokens: st.contextTokens, kind: "upper" };
+    if (st.contextTokens > 0) return { tokens: Math.round(st.contextTokens), kind: "upper" };
     return null;
 }
 

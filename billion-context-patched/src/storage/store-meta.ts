@@ -1,8 +1,15 @@
 import type { CheckpointRow, SessionSummaryRow, StoreHost, WebSummaryRow } from "./store-types.js";
 import { decodeContentBytes, likeEscape, serializeExtValue, validateExtKey } from "./store-codec.js";
 import { collectZeroRefIn, putContent, releaseContent } from "./store-cas.js";
+import { COLD_CACHE_LEDGER_LINES_KEY, hasColdBlobsTable } from "./cold-blobs.js";
 import { getBlocks, getMessages, getRefs, getSessionRow } from "./store-reads.js";
 import { RETIRED_TEXT_GC_PLACEHOLDER } from "./store-gc.js";
+import {
+    isGeminiLongContextModel,
+    parseGeminiLongContextAggregate,
+    summarizeGeminiLongContextLines,
+    type GeminiLongContextAggregate,
+} from "../billing.js";
 
 /** Freezes one session record as a checkpoint row + CAS blob. The row
  *  owns exactly one refcount on the blob; identical consecutive states
@@ -408,6 +415,48 @@ export function sessionSummaries(host: StoreHost): SessionSummaryRow[] {
  *  SQL (payload json_extract for the first-block lead and active-block
  *  compressed-token sum). Replaces the bounded envelope-file decode the
  *  disk index performs per refresh. */
+function loadLegacyGeminiLongContextMap(
+    host: StoreHost,
+    sessionIds: string[],
+): Map<string, GeminiLongContextAggregate> {
+    const out = new Map<string, GeminiLongContextAggregate>();
+    if (sessionIds.length === 0) return out;
+    const placeholders = sessionIds.map(() => "?").join(", ");
+    const hasCold = hasColdBlobsTable(host);
+    const sql = hasCold
+        ? `SELECT s.session_id AS sessionId,
+                  COALESCE(
+                      b.value_json,
+                      CASE WHEN json_valid(s.metadata_json) AND json_type(s.metadata_json) = 'object'
+                           THEN json_extract(s.metadata_json, '$.cacheLedger.lines')
+                      END
+                  ) AS linesJson
+             FROM sessions s
+             LEFT JOIN session_cold_blobs b
+               ON b.session_id = s.session_id AND b.blob_key = ?
+            WHERE s.session_id IN (${placeholders})`
+        : `SELECT s.session_id AS sessionId,
+                  CASE WHEN json_valid(s.metadata_json) AND json_type(s.metadata_json) = 'object'
+                       THEN json_extract(s.metadata_json, '$.cacheLedger.lines')
+                  END AS linesJson
+             FROM sessions s
+            WHERE s.session_id IN (${placeholders})`;
+    const params = hasCold ? [COLD_CACHE_LEDGER_LINES_KEY, ...sessionIds] : sessionIds;
+    const rows = host.db.prepare(sql).all(...params) as Array<{ sessionId: string; linesJson: string | null }>;
+    for (const r of rows) {
+        if (typeof r.linesJson !== "string" || r.linesJson.length < 2) continue;
+        try {
+            const parsed = JSON.parse(r.linesJson);
+            if (!Array.isArray(parsed)) continue;
+            const agg = summarizeGeminiLongContextLines(parsed);
+            if (agg) out.set(r.sessionId, agg);
+        } catch {
+            // Malformed lines JSON degrades cleanly to omitted fallback.
+        }
+    }
+    return out;
+}
+
 export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
     // #7156: a corrupt/empty payload_json (e.g. left by an interrupted
     // .recover) made json_extract throw "malformed JSON" and fail the WHOLE
@@ -542,7 +591,25 @@ export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
             firstSummary: string | null;
             activeCompressed: number | null;
         }>;
+        const legacyGeminiIds: string[] = [];
         for (const r of rows) {
+            try {
+                const m = JSON.parse(r.metadataJson) as {
+                    lastModel?: unknown;
+                    cacheLedger?: { agg?: { geminiLongContext?: unknown } };
+                };
+                if (
+                    typeof m?.lastModel === "string" &&
+                    isGeminiLongContextModel(m.lastModel) &&
+                    !parseGeminiLongContextAggregate(m.cacheLedger?.agg?.geminiLongContext)
+                ) {
+                    legacyGeminiIds.push(r.sessionId);
+                }
+            } catch { /* malformed metadataJson degrades cleanly */ }
+        }
+        const legacyGeminiMap = loadLegacyGeminiLongContextMap(host, legacyGeminiIds);
+        for (const r of rows) {
+            const geminiLongContext = legacyGeminiMap.get(r.sessionId);
             const row: WebSummaryRow = {
                 sessionId: r.sessionId,
                 title: r.title ?? undefined,
@@ -559,6 +626,7 @@ export function webSummaryRows(host: StoreHost): WebSummaryRow[] {
                 firstSummary: r.firstSummary,
                 activeCompressedTokens: r.activeCompressed ?? 0,
                 egressRecords: 0,
+                ...(geminiLongContext ? { geminiLongContext } : {}),
             };
             rowById.set(r.sessionId, row);
             const sig = sigById.get(r.sessionId);

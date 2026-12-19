@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 import {
     GEMINI_LONG_CONTEXT_MULTIPLIER,
@@ -18,6 +19,7 @@ import {
     bundledSnapshotOutputLimit,
 } from "../src/registry.ts";
 import { isGemini4Model } from "../src/cache-ledger-shared.ts";
+import { getCacheLedger, recordCacheSample } from "../src/cache-ledger.ts";
 import { lookupContextLimit } from "../src/config/routes.ts";
 import { _resetSessionsForTest, getSession } from "../src/session.ts";
 import { WEB_CLIENT_WAVE48_HELPER } from "../src/web/client-wave48.ts";
@@ -466,4 +468,134 @@ test("Gemini Helium parity: 200K tier observation, 2048 cache-block classifier, 
     assert.equal(heliumHeadroom.longContextTier?.peakInputTokens, 277_080);
     // extra = ((37_080 * 1.5) + (240_000 * 0.075)) / 1e6 = (55620 + 18000) / 1e6 = 0.07362 -> 0.0736
     assert.equal(heliumHeadroom.longContextTier?.estimatedExtraUsd, 0.0736);
+});
+
+test("cold SQLite sessions preserve 200K tier observation (new agg, legacy cold-blob backfill, upgrade seed, and rounded contextTokens)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-gem200k-cold-"));
+    const prevSessionsDir = process.env.BILI_SESSIONS_DIR;
+    const prevConfigFile = process.env.BILI_CONFIG_FILE;
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_SESSIONS_DIR = dir;
+    process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    setRegistryForTest({}, {
+        "google/gemini-4-neon": { input: 2.0, output: 12.0, cache_read: 0.1 },
+    });
+    setBillingOverrides(undefined);
+    _resetSessionsForTest();
+    _resetDiskCacheForTest();
+    let storeA: SessionStore | null = null;
+    let storeB: SessionStore | null = null;
+    let storeC: SessionStore | null = null;
+    try {
+        storeA = new SessionStore({ dir, debounceMs: 0, enabled: true });
+        _setStoreForTest(storeA);
+
+        // 1) New session populated via recordCacheSample (maintains agg.geminiLongContext incrementally)
+        const sNew = getSession("gem200k-cold-new", { protocol: "google", upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com" });
+        sNew.metadata.lastModel = "gemini-4-neon-xhigh";
+        sNew.metadata.effectiveContextLimit = 512_000;
+        const T0 = Date.parse("2026-12-19T12:00:00Z");
+        recordCacheSample(sNew, { at: T0 + 1_000, input: 150_000, cached: 100_000, output: 500, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        recordCacheSample(sNew, { at: T0 + 2_000, input: 300_000, cached: 200_000, output: 500, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        recordCacheSample(sNew, { at: T0 + 3_000, input: 260_000, cached: 240_000, output: 500, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        sNew.stats.requests = 3;
+        sNew.stats.contextTokens = 260_000;
+        sNew.stats.lastUsageGradeTokens = 260_000;
+        sNew.stats.lastInputTokensSource = "usage";
+
+        // 2) Legacy pre-patch session (lines exist, agg.geminiLongContext absent) + upgrade continuity check
+        const sLegacy = getSession("gem200k-cold-legacy", { protocol: "google", upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com" });
+        sLegacy.metadata.lastModel = "gemini-4-neon-xhigh";
+        sLegacy.metadata.effectiveContextLimit = 512_000;
+        recordCacheSample(sLegacy, { at: T0 + 1_000, input: 180_000, cached: 120_000, output: 300, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        recordCacheSample(sLegacy, { at: T0 + 2_000, input: 320_000, cached: 220_000, output: 300, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        // Simulate pre-patch persisted ledger lacking agg.geminiLongContext, then one post-upgrade turn:
+        delete getCacheLedger(sLegacy).agg.geminiLongContext;
+        recordCacheSample(sLegacy, { at: T0 + 3_000, input: 250_000, cached: 200_000, output: 300, protocol: "google", upstream: "https://daily-cloudcode-pa.googleapis.com" });
+        assert.equal(getCacheLedger(sLegacy).agg.geminiLongContext?.totalObservedTurns, 3, "upgrade turn must seed from pre-existing lines");
+        assert.equal(getCacheLedger(sLegacy).agg.geminiLongContext?.crossedTurns, 2);
+        assert.equal(getCacheLedger(sLegacy).agg.geminiLongContext?.peakInputTokens, 320_000);
+        sLegacy.stats.requests = 3;
+        sLegacy.stats.contextTokens = 250_000.3749; // legacy unrounded float in stats_json
+        sLegacy.stats.lastUsageGradeTokens = 250_000;
+        sLegacy.stats.lastInputTokensSource = "usage";
+
+        await storeA.writeNow(sNew);
+        await storeA.writeNow(sLegacy);
+        storeA.closeQuietly();
+        storeA = null;
+
+        // Verify cold-blob split and strip agg.geminiLongContext on sLegacy directly in SQLite to simulate a pre-patch cold DB row
+        const db = new DatabaseSync(path.join(dir, "index.db"));
+        try {
+            const blobCount = db.prepare(
+                "SELECT COUNT(*) AS n FROM session_cold_blobs WHERE blob_key = 'cacheLedger.lines' AND session_id IN ('gem200k-cold-new', 'gem200k-cold-legacy')",
+            ).get() as { n: number };
+            assert.equal(blobCount.n, 2, "both sessions must store cacheLedger.lines in session_cold_blobs");
+            db.prepare(
+                "UPDATE sessions SET metadata_json = json_remove(metadata_json, '$.cacheLedger.agg.geminiLongContext') WHERE session_id = 'gem200k-cold-legacy'",
+            ).run();
+        } finally {
+            db.close();
+        }
+
+        // Evict all live sessions so buildSessionList reads strictly cold SQLite rows
+        _resetSessionsForTest();
+        _resetDiskCacheForTest();
+        storeB = new SessionStore({ dir, debounceMs: 0, enabled: true });
+        _setStoreForTest(storeB);
+
+        const list = await buildSessionList();
+        const rowNew = list.find((r) => r.id === "gem200k-cold-new");
+        const rowLegacy = list.find((r) => r.id === "gem200k-cold-legacy");
+        assert.ok(rowNew && rowNew.live === false, "new session row must be cold");
+        assert.ok(rowLegacy && rowLegacy.live === false, "legacy session row must be cold");
+        assert.deepEqual(rowNew.nativeHeadroom?.longContextTier, {
+            thresholdTokens: 200_000,
+            multiplier: 2,
+            currentOverThreshold: true,
+            crossedTurns: 2,
+            totalObservedTurns: 3,
+            peakInputTokens: 300_000,
+            estimatedExtraUsd: 0.284,
+        });
+        // Legacy cold row: crossed turns are (320K, 220K cached => 100K*2 + 220K*0.1 = 0.222) + (250K, 200K cached => 50K*2 + 200K*0.1 = 0.12) = 0.342
+        assert.deepEqual(rowLegacy.nativeHeadroom?.longContextTier, {
+            thresholdTokens: 200_000,
+            multiplier: 2,
+            currentOverThreshold: true,
+            crossedTurns: 2,
+            totalObservedTurns: 3,
+            peakInputTokens: 320_000,
+            estimatedExtraUsd: 0.342,
+        });
+        assert.equal(rowLegacy.contextTokens, 250_000, "cold summary rounds legacy float contextTokens to integer");
+
+        // Detail matches list row for both cold sessions
+        const detNew = await buildSessionDetail("gem200k-cold-new");
+        const detLegacy = await buildSessionDetail("gem200k-cold-legacy");
+        assert.deepEqual(detNew?.nativeHeadroom?.longContextTier, rowNew.nativeHeadroom?.longContextTier);
+        assert.deepEqual(detLegacy?.nativeHeadroom?.longContextTier, rowLegacy.nativeHeadroom?.longContextTier);
+
+        storeB.closeQuietly();
+        storeB = null;
+        storeC = new SessionStore({ enabled: false });
+        _setStoreForTest(storeC);
+    } finally {
+        storeA?.closeQuietly();
+        storeB?.closeQuietly();
+        storeC?.closeQuietly();
+        setBillingOverrides(undefined);
+        _resetSessionsForTest();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        _resetDiskCacheForTest();
+        if (prevSessionsDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = prevSessionsDir;
+        if (prevConfigFile === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = prevConfigFile;
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        rmrf(dir);
+    }
 });

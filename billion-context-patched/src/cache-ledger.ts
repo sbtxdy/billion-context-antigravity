@@ -21,7 +21,7 @@ import { log as loggerLog } from "./logger.js";
 import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "./fold-reconcile.js";
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
-import { billInputUsage } from "./billing.js";
+import { billInputUsage, isGeminiLongContextModel, recordGeminiLongContextTurn, summarizeGeminiLongContextLines, type GeminiLongContextAggregate } from "./billing.js";
 import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
@@ -393,6 +393,9 @@ interface CacheLedger {
          *  switch cause). Sparse: omitted when 0 to keep goldens byte-identical. */
         tailGranularityHits?: number;
         tailGranularityMissed?: number;
+        /** Compact Gemini >200K long-context tier summary kept in metadata_json
+         *  so cold-blob offload of `lines` preserves 200K observation on list rows. */
+        geminiLongContext?: GeminiLongContextAggregate;
     };
     /** #1592-family: bounded forensic log of suspected mid-history cache-seam
      *  breaks (consecutive outbound bodies diverged with no structural
@@ -1609,7 +1612,7 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
     if (
         line.sw === 1 || line.pw === 1 || line.uw === 1 || line.kw === 1 ||
         line.sf === 1 || line.pf === 1 || line.ef === 1 ||
-        line.rs === 1 || line.sdtr === 1 || line.abortedNear === 1 ||
+        line.rs === 1 || line.abortedNear === 1 ||
         // Seam suspects (including system/tools changes that classify as bs="tail"
         // when Google serializes tools after contents) are prefix breaks, not TTL expiry.
         line.seam === 1 ||
@@ -1627,6 +1630,7 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
     } else if (
         !suppressCold &&
+        line.sdtr !== 1 &&
         gapMs >= 60_000 &&
         gapMs <= MAX_OBSERVED_COLD_GAP_MS &&
         // Partial prefix hits (>20%) are NOT full TTL expiry; non-TTL short-gap
@@ -1906,6 +1910,7 @@ function detectEmergencyTruncateCommits(session: Session, led: CacheLedger): voi
 }
 
 const GEMINI4_TAIL_GRANULARITY_MAX_TOKENS = 2050;
+const RESTART_OR_KEY_WARM_DUST_MAX = 64;
 const INVALIDATION_WARN_MIN_REMAINING_TOKENS = 1000;
 
 /** Record one provider usage report into the session ledger. `input` must be
@@ -2194,12 +2199,11 @@ export function recordCacheSample(
         !noBaseline &&
         prevLine !== undefined &&
         isGemini4Model(model) &&
-        gapSincePrevMs < 300_000 &&
+        (gapSincePrevMs < 300_000 || isWarm) &&
         ((deltaInput > 0 && deltaInput < 2050) || hotTailShrink) &&
         dec.missed > 0 &&
         dec.ttlRepay > 0 &&
         dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
-    const RESTART_OR_KEY_WARM_DUST_MAX = 64;
     const restartExpiredByIdle =
         restarted &&
         prevLine !== undefined &&
@@ -2283,6 +2287,10 @@ export function recordCacheSample(
     const agg = led.agg;
     agg.requests += 1;
     agg.output += s.output ?? 0;
+    if (isGeminiLongContextModel(model) && s.input > 0) {
+        const base = agg.geminiLongContext ?? (led.lines.length > 1 ? summarizeGeminiLongContextLines(led.lines.slice(0, -1)) : undefined);
+        agg.geminiLongContext = recordGeminiLongContextTurn(base, { input: s.input, cached: effCached, model });
+    }
     if (!known) {
         // Unmeasurable: quarantine the whole billed prefix out of the closure.
         agg.unknownInput += s.input;
@@ -2594,10 +2602,11 @@ export function noteOutboundContextEstimates(
     session: Session,
     est: { upperBound: number; scaledText: number; imageTokens: number; calibrated: boolean },
 ): void {
-    session.stats.localInputEstimate = est.upperBound;
+    const roundedUpper = Number.isFinite(est.upperBound) ? Math.max(0, Math.round(est.upperBound)) : 0;
+    session.stats.localInputEstimate = roundedUpper;
     session.stats.contextEstimateTokens = Math.round(est.scaledText + est.imageTokens);
     session.stats.contextEstimateCalibrated = est.calibrated;
-    session.stats.contextTokens = est.upperBound;
+    session.stats.contextTokens = roundedUpper;
     session.stats.contextTokensSource = "estimate";
 }
 
@@ -3106,7 +3115,11 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
             // shadowed by a higher-priority cause on the same line stays on the line itself (flag + value),
             // not in the narrative list. Lines persisted pre-#1847 have no `cause` field: keep their
             // historical display so old ledgers render as before.
-            if (l.cause !== undefined && l.cause !== dim) continue;
+            if (dim === "key") {
+                if (l.cause !== "key") continue;
+            } else if (l.cause !== undefined && l.cause !== dim) {
+                continue;
+            }
             // #1847: from = the last KNOWN line strictly before this one (its value is the pre-switch
             // identity) — scanning past intervening unmeasured lines keeps the pair intact when a
             // switch straddles an unknown-cache boundary.
@@ -3135,6 +3148,8 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
     const restartEvents: ModelSwitchEvent[] = [];
     for (const l of led.lines) {
         if (l.rs !== 1 || l.unk === 1) continue;
+        if (l.cause !== undefined && l.cause !== "restart") continue;
+        if (l.cause === undefined && (a.restartDrops === 0 || l.prov === "ttl" || l.sdtr === 1 || ((l.hitPct ?? 0) >= WARM_HIT_PCT && l.tr <= RESTART_OR_KEY_WARM_DUST_MAX))) continue;
         restartEvents.push({ seq: l.seq, at: l.at, from: null, to: "(restart)", input: l.input, cached: l.cached, hitPct: l.hitPct ?? 0, attributed: l.cause === "restart" || l.cause === undefined ? l.tr : 0 });
     }
     const batchPruneMissed = a.batchPruneMissed ?? 0;

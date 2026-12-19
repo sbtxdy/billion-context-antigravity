@@ -273,10 +273,93 @@ export function isGeminiLongContextModel(model: string | undefined): boolean {
         || /(?:^|[/:_-])gemini-pro-orchestrator/i.test(m);
 }
 
+export interface GeminiLongContextAggregate {
+    crossedTurns: number;
+    totalObservedTurns: number;
+    peakInputTokens: number;
+    crossedFreshTokens: number;
+    crossedCachedTokens: number;
+}
+
+export function parseGeminiLongContextAggregate(raw: unknown): GeminiLongContextAggregate | undefined {
+    if (!raw || typeof raw !== "object") return undefined;
+    const o = raw as Record<string, unknown>;
+    const crossedTurns = typeof o.crossedTurns === "number" && Number.isFinite(o.crossedTurns) && o.crossedTurns >= 0 ? Math.trunc(o.crossedTurns) : null;
+    const totalObservedTurns = typeof o.totalObservedTurns === "number" && Number.isFinite(o.totalObservedTurns) && o.totalObservedTurns >= 0 ? Math.trunc(o.totalObservedTurns) : null;
+    const peakInputTokens = typeof o.peakInputTokens === "number" && Number.isFinite(o.peakInputTokens) && o.peakInputTokens >= 0 ? Math.round(o.peakInputTokens) : null;
+    const crossedFreshTokens = typeof o.crossedFreshTokens === "number" && Number.isFinite(o.crossedFreshTokens) && o.crossedFreshTokens >= 0 ? o.crossedFreshTokens : null;
+    const crossedCachedTokens = typeof o.crossedCachedTokens === "number" && Number.isFinite(o.crossedCachedTokens) && o.crossedCachedTokens >= 0 ? o.crossedCachedTokens : null;
+    if (crossedTurns === null || totalObservedTurns === null || peakInputTokens === null || crossedFreshTokens === null || crossedCachedTokens === null) {
+        return undefined;
+    }
+    return { crossedTurns, totalObservedTurns, peakInputTokens, crossedFreshTokens, crossedCachedTokens };
+}
+
+export function recordGeminiLongContextTurn(
+    agg: GeminiLongContextAggregate | undefined,
+    turn: { input?: number; cached?: number; model?: string },
+): GeminiLongContextAggregate | undefined {
+    if (!isGeminiLongContextModel(turn.model)) return agg;
+    if (typeof turn.input !== "number" || !Number.isFinite(turn.input) || !(turn.input > 0)) return agg;
+    const next: GeminiLongContextAggregate = agg ?? {
+        crossedTurns: 0,
+        totalObservedTurns: 0,
+        peakInputTokens: 0,
+        crossedFreshTokens: 0,
+        crossedCachedTokens: 0,
+    };
+    next.totalObservedTurns += 1;
+    const roundedInput = Math.round(turn.input);
+    if (roundedInput > next.peakInputTokens) next.peakInputTokens = roundedInput;
+    if (turn.input > GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS) {
+        next.crossedTurns += 1;
+        const rawCached = typeof turn.cached === "number" && Number.isFinite(turn.cached) ? turn.cached : 0;
+        const cachedPart = Math.min(Math.max(0, rawCached), turn.input);
+        const fresh = Math.max(0, turn.input - cachedPart);
+        next.crossedFreshTokens += fresh;
+        next.crossedCachedTokens += cachedPart;
+    }
+    return next;
+}
+
+export function summarizeGeminiLongContextLines(
+    ledgerLines?: ReadonlyArray<{ input?: number; cached?: number; model?: string }>,
+): GeminiLongContextAggregate | undefined {
+    if (!Array.isArray(ledgerLines) || ledgerLines.length === 0) return undefined;
+    let crossedTurns = 0;
+    let totalObservedTurns = 0;
+    let peakInputTokens = 0;
+    let crossedFreshTokens = 0;
+    let crossedCachedTokens = 0;
+    for (const line of ledgerLines) {
+        if (!line || typeof line !== "object") continue;
+        if (typeof line.model === "string" && line.model.trim().length > 0 && !isGeminiLongContextModel(line.model)) {
+            continue;
+        }
+        if (typeof line.input !== "number" || !Number.isFinite(line.input) || !(line.input > 0)) {
+            continue;
+        }
+        totalObservedTurns += 1;
+        const roundedInput = Math.round(line.input);
+        if (roundedInput > peakInputTokens) peakInputTokens = roundedInput;
+        if (line.input > GEMINI_LONG_CONTEXT_THRESHOLD_TOKENS) {
+            crossedTurns += 1;
+            const rawCached = typeof line.cached === "number" && Number.isFinite(line.cached) ? line.cached : 0;
+            const cachedPart = Math.min(Math.max(0, rawCached), line.input);
+            const fresh = Math.max(0, line.input - cachedPart);
+            crossedFreshTokens += fresh;
+            crossedCachedTokens += cachedPart;
+        }
+    }
+    if (totalObservedTurns === 0) return undefined;
+    return { crossedTurns, totalObservedTurns, peakInputTokens, crossedFreshTokens, crossedCachedTokens };
+}
+
 export function estimateGeminiLongContextObservation(input: {
     currentTokens: number;
     model?: string;
     ledgerLines?: ReadonlyArray<{ input?: number; cached?: number; model?: string }>;
+    aggregate?: GeminiLongContextAggregate;
     price?: { input: number; cacheRead: number };
 }): GeminiLongContextTierObservation | undefined {
     if (!isGeminiLongContextModel(input.model)) return undefined;
@@ -292,36 +375,15 @@ export function estimateGeminiLongContextObservation(input: {
         ? input.price
         : undefined;
 
-    let crossedTurns = 0;
-    let totalObservedTurns = 0;
-    let peakInputTokens = 0;
-    let extraUsd = 0;
-
-    if (Array.isArray(input.ledgerLines)) {
-        for (const line of input.ledgerLines) {
-            if (!line || typeof line !== "object") continue;
-            if (typeof line.model === "string" && line.model.trim().length > 0 && !isGeminiLongContextModel(line.model)) {
-                continue;
-            }
-            if (typeof line.input !== "number" || !Number.isFinite(line.input) || !(line.input > 0)) {
-                continue;
-            }
-            totalObservedTurns += 1;
-            const roundedInput = Math.round(line.input);
-            if (roundedInput > peakInputTokens) peakInputTokens = roundedInput;
-            if (line.input > thresholdTokens) {
-                crossedTurns += 1;
-                if (validPrice) {
-                    const rawCached = typeof line.cached === "number" && Number.isFinite(line.cached) ? line.cached : 0;
-                    const cachedPart = Math.min(Math.max(0, rawCached), line.input);
-                    const fresh = Math.max(0, line.input - cachedPart);
-                    extraUsd += ((fresh * validPrice.input + cachedPart * validPrice.cacheRead) * (multiplier - 1)) / 1e6;
-                }
-            }
-        }
-    }
-
-    peakInputTokens = Math.max(peakInputTokens, safeCurrentTokens);
+    const stats = input.aggregate && input.aggregate.totalObservedTurns > 0
+        ? input.aggregate
+        : summarizeGeminiLongContextLines(input.ledgerLines);
+    const crossedTurns = stats?.crossedTurns ?? 0;
+    const totalObservedTurns = stats?.totalObservedTurns ?? 0;
+    const peakInputTokens = Math.max(stats?.peakInputTokens ?? 0, safeCurrentTokens);
+    const extraUsd = validPrice && stats && crossedTurns > 0
+        ? ((stats.crossedFreshTokens * validPrice.input + stats.crossedCachedTokens * validPrice.cacheRead) * (multiplier - 1)) / 1e6
+        : 0;
     const estimatedExtraUsd = crossedTurns > 0 && validPrice && extraUsd > 0
         ? Math.round(extraUsd * 1e4) / 1e4
         : undefined;

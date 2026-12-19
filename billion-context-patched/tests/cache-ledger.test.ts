@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCacheReport, type CacheSample, type CoreMessage, type FoldEvent, type CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, noteInboundMessages, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
+import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, noteForwardedBody, noteInboundMessages, noteOutboundContextEstimates, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
 import { METADATA_CANONICAL_SYS_FP } from "../src/fold-reconcile.ts";
-import type { Session } from "../src/session.ts";
+import { displayContextBest, type Session } from "../src/session.ts";
+import { _resetTtlCalibrationForTest, getTtlStatus } from "../src/ttl-calibration.ts";
 
 let seq = 0;
 function makeSession(): Session {
@@ -1298,18 +1299,26 @@ test("warm key/restart dust and Gemini-4 sdtr stay out of key/restart drop bucke
     let rep = buildSessionCacheReport(keySess);
     assert.equal(rep.keySwitches.count, 0, "warm key dust / sdtr must not count as key drop");
     assert.equal(rep.keySwitches.missedTokens, 0);
+    assert.deepEqual(rep.keySwitches.events, [], "suppressed warm key rotations must not appear in keySwitches.events");
     const ledgerKey = getCacheLedger(keySess);
     assert.equal(ledgerKey.lines[1]!.kw, 1, "raw forensic kw flag still preserved on line 2");
     assert.equal(ledgerKey.lines[2]!.kw, 1, "raw forensic kw flag still preserved on line 3");
     assert.equal(ledgerKey.agg.tailGranularityHits, 2, "Gemini-4 sdtr still claims tailGranularityHits on both warm small-delta turns");
 
-    // Cold key switch still attributes to key
+    // Cold key switch still attributes to key — events list matches count (1, not 3)
     recordCacheSample(keySess, { at: T0 + 15_000, input: 102_000, cached: 0, keyFp: "k4", upstream: "https://key-test.local" });
     rep = buildSessionCacheReport(keySess);
     assert.equal(rep.keySwitches.count, 1, "cold key flip still counts as key drop");
+    assert.equal(rep.keySwitches.events.length, 1, "keySwitches.events lists only attributed cold switch");
+    assert.equal(rep.keySwitches.events[0]!.to, "k4");
     assert.ok(rep.invalidation.key > 0);
+    const fullText = handleAcpCache(keySess, { detail: "full" }).text;
+    assert.match(fullText, /1 switch\(es\)/);
+    assert.ok(!fullText.includes("k1 → k2"), "warm dust OAuth rotation omitted from KEY SWITCHES narrative");
+    assert.ok(!fullText.includes("k2 → k3"), "warm sdtr OAuth rotation omitted from KEY SWITCHES narrative");
+    assert.ok(fullText.includes("k3 → k4"), "real cold key rotation rendered in KEY SWITCHES narrative");
 
-    // 2. Warm restart with Gemini-4 sdtr does NOT increment restartDrops
+    // 2. Warm restart with Gemini-4 sdtr does NOT increment restartDrops or list restartEvents
     const warmRs = makeSession();
     warmRs.metadata.lastModel = "gemini-4-neon-xhigh";
     recordCacheSample(warmRs, { at: T0 + 1_000, input: 100_000, cached: 98_000, upstream: "https://rs-warm.local" });
@@ -1317,6 +1326,7 @@ test("warm key/restart dust and Gemini-4 sdtr stay out of key/restart drop bucke
     recordCacheSample(warmRs, { at: T0 + 5_000, input: 101_000, cached: 98_500, upstream: "https://rs-warm.local" });
     const repWarmRs = buildSessionCacheReport(warmRs);
     assert.equal(repWarmRs.restartDrops.count, 0, "warm restart sdtr must not increment restartDrops");
+    assert.deepEqual(repWarmRs.restartDrops.events, [], "warm restart sdtr must not appear in restartDrops.events");
     assert.equal(getCacheLedger(warmRs).lines[1]!.rs, 1, "raw forensic rs flag preserved");
     assert.equal(getCacheLedger(warmRs).agg.tailGranularityHits, 1);
 
@@ -1334,6 +1344,7 @@ test("warm key/restart dust and Gemini-4 sdtr stay out of key/restart drop bucke
     settleUsageReport(idleRs, { total: 100_000, reportedCached: 0, output: 10, protocol: "google", upstream: "https://rs-idle.local" });
     const repIdleRs = buildSessionCacheReport(idleRs);
     assert.equal(repIdleRs.restartDrops.count, 0, "long-idle restart past TTL must not blame restartDrops");
+    assert.deepEqual(repIdleRs.restartDrops.events, [], "long-idle restart must not appear in restartDrops.events");
     assert.equal(repIdleRs.seam.suspects, 0, "long-idle restart must not trigger seamSuspects");
     assert.equal(repIdleRs.seam.providerTtl.count, 1, "long-idle restart books providerTtl");
     assert.equal(idleLed.lines[1]!.prov, "ttl");
@@ -1571,4 +1582,78 @@ test("midExplained includes ttl-attributed batch-prune seams and CACHE INVALIDAT
     assert.match(rendered, /batch prune:/);
     assert.match(rendered, /ephemeral loop:/);
     assert.doesNotMatch(rendered, /no observable cause/i);
+});
+
+test("long-gap warm Gemini-4 2049 tail-block miss classifies as tailGranularity AND preserves warm TTL calibration (while long-gap cold tiny prompt stays TTL)", () => {
+    _resetTtlCalibrationForTest();
+    try {
+        const up = "https://sdtr-long-gap.local";
+        const model = "gemini-4-neon-xhigh";
+        const body = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "a".repeat(200) }] }] });
+        const bodyNext = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "a".repeat(200) }] }, { role: "model", parts: [{ text: "ok" }] }] });
+
+        // 1. Warm turn after 322s (>300s) with deltaInput=+280, tr=2049, hit=97.8%
+        const warmSess = makeSession();
+        warmSess.metadata.lastModel = model;
+        const t1 = Date.now() - 400_000;
+        noteForwardedBody(warmSess, body, 1);
+        settleUsageReport(warmSess, { total: 107_320, reportedCached: 105_200, output: 20, protocol: "google", upstream: up });
+        getCacheLedger(warmSess).lines[0]!.at = t1;
+
+        noteForwardedBody(warmSess, bodyNext, 2);
+        settleUsageReport(warmSess, { total: 107_600, reportedCached: 105_271, output: 20, protocol: "google", upstream: up });
+        const warmLed = getCacheLedger(warmSess);
+        assert.equal(warmLed.lines[1]!.tr, 2049);
+        assert.equal(warmLed.lines[1]!.sdtr, 1, "warm >300s turn with tr=2049 must stamp sdtr=1");
+        const warmRep = buildSessionCacheReport(warmSess);
+        assert.equal(warmRep.tailGranularity.count, 1);
+        assert.equal(warmRep.invalidation.tailGranularity, 2049);
+        assert.equal(warmRep.invalidation.remaining, 0);
+
+        const ttlAfterWarm = getTtlStatus(up, model);
+        assert.equal(ttlAfterWarm.warmSamples, 1, "warm long-gap sdtr=1 turn must still record warm TTL survival");
+        assert.equal(ttlAfterWarm.coldSamples, 0);
+
+        // 2. Short-gap (<300s) non-warm tiny prompt with sdtr=1 must NOT record a false cold TTL observation
+        const tinyShort = makeSession();
+        tinyShort.metadata.lastModel = model;
+        noteForwardedBody(tinyShort, body, 1);
+        settleUsageReport(tinyShort, { total: 2_000, reportedCached: 1_500, output: 10, protocol: "google", upstream: up });
+        getCacheLedger(tinyShort).lines[0]!.at = Date.now() - 120_000;
+        noteForwardedBody(tinyShort, bodyNext, 2);
+        settleUsageReport(tinyShort, { total: 2_500, reportedCached: 0, output: 10, protocol: "google", upstream: up });
+        assert.equal(getCacheLedger(tinyShort).lines[1]!.sdtr, 1);
+        assert.equal(getTtlStatus(up, model).coldSamples, 0, "sdtr=1 must never poison cold TTL calibration");
+
+        // 3. Long-gap (45m) COLD tiny prompt (hit=0%, !isWarm) must NOT stamp sdtr=1
+        const tinyCold = makeSession();
+        tinyCold.metadata.lastModel = model;
+        const tOld = Date.now() - 45 * 60_000;
+        recordCacheSample(tinyCold, { at: tOld, input: 2_000, cached: 1_800, protocol: "google", upstream: up });
+        recordCacheSample(tinyCold, { at: tOld + 45 * 60_000, input: 2_500, cached: 0, protocol: "google", upstream: up });
+        assert.equal(getCacheLedger(tinyCold).lines[1]!.sdtr, undefined, "long-gap cold tiny prompt must remain TTL expiry, not sdtr");
+        assert.equal(buildSessionCacheReport(tinyCold).tailGranularity.count, 0);
+    } finally {
+        _resetTtlCalibrationForTest();
+    }
+});
+
+test("noteOutboundContextEstimates and displayContextBest round fractional EMA upperBound to integers", () => {
+    const sess = makeSession();
+    noteOutboundContextEstimates(sess, {
+        upperBound: 125_266.37499113564,
+        scaledText: 90_000.4,
+        imageTokens: 12_000.3,
+        calibrated: true,
+    });
+    assert.equal(sess.stats.localInputEstimate, 125_266);
+    assert.equal(sess.stats.contextTokens, 125_266);
+    assert.equal(sess.stats.contextEstimateTokens, 102_001);
+    assert.equal(Number.isInteger(sess.stats.localInputEstimate), true);
+    assert.equal(Number.isInteger(sess.stats.contextTokens), true);
+    assert.equal(displayContextBest(sess)?.tokens, 125_266);
+
+    // Even if a pre-patch float was restored directly into stats.contextTokens, displayContextBest rounds it
+    sess.stats.contextTokens = 105_336.6663830072;
+    assert.equal(displayContextBest(sess)?.tokens, 105_337);
 });
