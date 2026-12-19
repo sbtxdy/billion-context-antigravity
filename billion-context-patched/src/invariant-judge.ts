@@ -190,6 +190,9 @@ interface JudgeOptions {
   /** Producer-proven SHA-256 fingerprints of latched deferred media tails
    *  replayed from session.transient.latchedMediaTails (count-budgeted). */
   sanctionedLatchedMediaFingerprints?: readonly string[];
+  /** Loop-lane Round 2+ flag when `deferInLoopFoldRefresh` skipped fold materialization:
+   *  newly appended compress receipts at the tail do not mark an I2 fold boundary. */
+  deferredLoopFold?: boolean;
 }
 
 const BILI_RESIZED_LINE_RE = /^\[bili\]\[resized\] 本图已降采样\/downsampled: now \d+×\d+ \(\d+KB\), original \d+×\d+ \(\d+KB\)/;
@@ -649,8 +652,9 @@ export function judgeInboundOutbound(
   let covered = 0;
 
   // The fold point is the first summary carrier; everything before it is the
-  // frozen prefix (must match), everything from it on is the fold/tail (free).
-  const sumIdx = exit.findIndex(isSummaryCarrier);
+  // frozen prefix (must match). Under `deferredLoopFold`, ignore tail compress
+  // receipts so deferred loop rounds stay under full I1 prefix checks.
+  const sumIdx = exit.findIndex((m) => isSummaryCarrier(m) && !(opts.deferredLoopFold === true && isCompressReceipt(m)));
   const folded = sumIdx !== -1;
   const freezeEnd = folded ? sumIdx : exit.length;
   let foldStart = -1;
@@ -1148,16 +1152,8 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
   }
 }
 
-// Loop rounds 2+ rebuild the body from bili's OWN accumulated state, not from
-// the client's inbound — the entry ground truth for them is the PREVIOUS
-// outbound (I1: only tail appends + named exemptions may differ). `prev` is
-// the last sent body's retained full copy (clipped/oversized bodies are
-// absent and the check silently skips — no false positives from partial
-// forensics). Same-wire by construction; a mid-session wire switch fails the
-// parse/pair loudly, which is exactly the #3849 signal.
-// Returns the exit-core indexes proven bili-owned in `body` — computed even
-// when `prev` is absent — for the caller to hand back as `prevSeparatorProvenance`
-// with the next round.
+// Loop rounds 2+ reconcile previous outbound vs next outbound (I1: tail appends + named exemptions).
+// Clipped/oversized bodies have no `prev` and silently skip.
 export function maybeJudgeContinuity(
   prev: string | Buffer | null | undefined,
   body: string | Buffer,
@@ -1169,6 +1165,7 @@ export function maybeJudgeContinuity(
   sanctionedAbsorbedToolCallIds?: ReadonlySet<string>,
   sanctionedRewrittenIds?: ReadonlySet<string>,
   storedCcrRefs?: ReadonlySet<string>,
+  deferredLoopFold?: boolean,
 ): ReadonlySet<number> | undefined {
   if (!armed() || !prev) return undefined;
   try {
@@ -1182,6 +1179,7 @@ export function maybeJudgeContinuity(
       ...(sanctionedAbsorbedToolCallIds !== undefined && sanctionedAbsorbedToolCallIds.size > 0 ? { sanctionedAbsorbedToolCallIds } : {}),
       ...(sanctionedRewrittenIds !== undefined && sanctionedRewrittenIds.size > 0 ? { sanctionedRewrittenIds } : {}),
       ...(storedCcrRefs !== undefined && storedCcrRefs.size > 0 ? { storedCcrRefs } : {}),
+      ...(deferredLoopFold === true ? { deferredLoopFold: true } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
     return undefined;

@@ -851,6 +851,38 @@ test("AC-4b: invariant-judge eliminates false positives while keeping real defec
     assert.equal(driftVerdict.ok, false);
     assert.ok(driftVerdict.violations.some((v) => v.kind === "carrier-drift"));
 
+    // 3b. Deferred in-loop fold (deferInLoopFoldRefresh): newly appended assistant text +
+    //     compress tool-call/receipt at the loop tail is NOT an I2 fold boundary -> GREEN,
+    //     while omitting deferredLoopFold, mid-history insertion, or rogue before explicit
+    //     acp_summary anchor MUST stay RED!
+    const exitDeferredLoopTail = [
+        ...entryFoldPrefixOnly,
+        mk("r1_text", "assistant", "text", "文件见上方卡片。"),
+        mk("r1_tc", "assistant", "tool-call", "{\"content\":\"m00001-m00002 Summary\"}", { toolName: "compress", toolCallId: "cmp_defer_1" }),
+        mk("r1_tr", "tool", "tool-result", "[Compressed m00001–m00002 → b1 (2 msgs)]", { toolName: "compress", toolCallId: "cmp_defer_1" }),
+    ];
+    const deferredLoopVerdict = judgeInboundOutbound(entryFoldPrefixOnly, exitDeferredLoopTail, { deferredLoopFold: true });
+    assert.equal(deferredLoopVerdict.ok, true, `deferred loop compress tail must not trigger false carrier-drift: ${JSON.stringify(deferredLoopVerdict.violations)}`);
+    assert.equal(deferredLoopVerdict.folded, false, "deferred loop tail without explicit summary anchor stays in I1 growth regime");
+
+    const nonDeferredVerdict = judgeInboundOutbound(entryFoldPrefixOnly, exitDeferredLoopTail);
+    assert.equal(nonDeferredVerdict.ok, false, "without deferredLoopFold, element before compress receipt must still flag carrier-drift");
+    assert.ok(nonDeferredVerdict.violations.some((v) => v.kind === "carrier-drift"));
+
+    const deferredMidRogue = [
+        entryFoldPrefixOnly[0]!,
+        mk("mid_rogue", "assistant", "text", "corrupted mid-history insertion"),
+        ...entryFoldPrefixOnly.slice(1),
+        ...exitDeferredLoopTail.slice(entryFoldPrefixOnly.length),
+    ];
+    const deferredMidVerdict = judgeInboundOutbound(entryFoldPrefixOnly, deferredMidRogue, { deferredLoopFold: true });
+    assert.equal(deferredMidVerdict.ok, false, "deferredLoopFold must keep I1 mid-insertion check armed");
+    assert.ok(deferredMidVerdict.violations.some((v) => v.kind === "mid-insertion"));
+
+    const deferredExplicitAnchorDrift = judgeInboundOutbound(entryFoldPrefixOnly, exitFoldDrift, { deferredLoopFold: true });
+    assert.equal(deferredExplicitAnchorDrift.ok, false, "deferredLoopFold must still flag carrier-drift before explicit acp_summary anchor");
+    assert.ok(deferredExplicitAnchorDrift.violations.some((v) => v.kind === "carrier-drift"));
+
     // 4. P1 #3: sanctionedTailTexts normalizes <acp> tags identically to normText,
     //    AND must NEVER exempt a misplaced tail injection sitting BEFORE sumIdx!
     const rawTail = "<acp tokens=\"10\" type=\"text\">m00099</acp>\n[bili · acp_retrieve result]\nrestored secret";

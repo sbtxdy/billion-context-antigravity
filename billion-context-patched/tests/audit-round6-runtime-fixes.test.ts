@@ -15,7 +15,7 @@ import {
     type Config,
     type CoreMessage,
 } from "acp-kernel";
-import { type BiliMessage } from "acp-kernel/wire";
+import { coreToGoogle, type BiliMessage } from "acp-kernel/wire";
 import {
     _resetAffinityPersistForTest,
     flushPrefixAffinity,
@@ -34,6 +34,7 @@ import {
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { parseCompressInput, withMarkerIntegrityNote } from "../src/compress-tool.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
+import { _setInvariantJudgeForTest, type JudgeVerdict } from "../src/invariant-judge.ts";
 import {
     runCompressLoop,
     type CompressLoopAdapter,
@@ -927,4 +928,103 @@ test("Fix 6: compact marker-integrity anchor satisfies isNudgeEchoText and slim 
         false,
         "[compress-audit] must not be embedded inside [acp-proxy: ...]",
     );
+});
+
+test("Fix 1 regression: deferInLoopFoldRefresh with assistant text before compress passes loop invariant-judge without carrier-drift", async () => {
+    const core = createCore();
+    const limit = 512_000;
+    const cfg = defaultConfig(limit);
+    const session = createSession("fix1-defer-fold-loop-judge");
+    const baseMsgs: CoreMessage[] = [];
+    for (let i = 1; i <= 10; i++) {
+        baseMsgs.push({
+            id: `msg_${i}`,
+            role: i % 2 === 1 ? "user" : "assistant",
+            contentType: "text",
+            text: makeText(`turn-${i}`, 2_000),
+        });
+    }
+    const assigned = assignRefs(baseMsgs, { existing: emptyRefMap(), nextIndex: 1 });
+    session.state.messageRefs = assigned.map;
+    session.stats.lastInputTokens = 260_000;
+    session.stats.lastInputTokensSource = "usage";
+
+    const r1Wire = { contents: coreToGoogle(baseMsgs) };
+    noteForwardedBody(session, JSON.stringify(r1Wire), r1Wire.contents.length);
+
+    const rounds: ParsedStreamEvent[][] = [
+        [
+            { kind: "usage", inputTokens: 260_000, cachedTokens: 255_000, outputTokens: 180 },
+            { kind: "text", delta: "文件见上方卡片。" },
+            {
+                kind: "tool_call",
+                callId: "cmp_r1",
+                name: "compress",
+                arguments: JSON.stringify({
+                    content: "m00001–m00006 Early turns\nSummarized early turns with exact path src/invariant-judge.ts:886.",
+                }),
+            },
+            { kind: "done", finishReason: "tool_calls" },
+        ],
+        [
+            { kind: "usage", inputTokens: 262_000, cachedTokens: 260_000, outputTokens: 80 },
+            { kind: "text", delta: "继续执行下一步。" },
+            { kind: "done", finishReason: "stop" },
+        ],
+    ];
+    let parseIdx = 0;
+    const adapter: CompressLoopAdapter = {
+        buildRequest(coreMessages, _systemPrompt, requestBody) {
+            return { ...requestBody, contents: coreToGoogle(coreMessages) };
+        },
+        async *parseStream(_upstream, _round) {
+            for (const ev of rounds[parseIdx++] ?? []) yield ev;
+        },
+        emitText: (delta) => Buffer.from(`TEXT:${delta}\n`),
+        emitToolCall: (call) => Buffer.from(`TC:${call.name}:${call.callId}\n`),
+        emitMarker: (toolName, result) => Buffer.from(`MARKER:${toolName}:${result}\n`),
+        emitCompletion: () => Buffer.from("DONE\n"),
+        emitError: (msg) => Buffer.from(`ERR:${msg}\n`),
+    };
+
+    const verdicts: JudgeVerdict[] = [];
+    _setInvariantJudgeForTest(true, (v) => verdicts.push(v));
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(emptyStream(), { status: 200 })) as typeof fetch;
+    try {
+        const ctx: LoopCtx = {
+            core,
+            config: cfg,
+            messages: baseMsgs,
+            compressMessages: baseMsgs,
+            session,
+            log: () => {},
+            protocol: "google",
+            upstreamOrigin: "https://daily-cloudcode-pa.googleapis.com",
+            deferInLoopFoldRefresh: true,
+            refreshFolded: async (cur) => cur.slice(-3),
+        };
+        for await (const _chunk of runCompressLoop(
+            emptyStream(),
+            ctx,
+            r1Wire,
+            { url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", headers: {} },
+            adapter,
+            "sys",
+        )) {
+            // drain
+        }
+
+        assert.equal(verdicts.length, 1, "Round 2 loop continuity check must fire once");
+        assert.equal(verdicts[0]!.lane, "loop");
+        assert.equal(
+            verdicts[0]!.ok,
+            true,
+            `deferred in-loop compress after assistant text must not report carrier-drift: ${JSON.stringify(verdicts[0]!.violations)}`,
+        );
+        assert.equal(verdicts[0]!.folded, false, "deferred loop round must be evaluated under I1 growth continuity");
+    } finally {
+        _setInvariantJudgeForTest(false);
+        globalThis.fetch = origFetch;
+    }
 });

@@ -761,7 +761,7 @@ export async function* runCompressLoop(
         const forensicsBodyStr = getForensicsBodyStr();
         noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
         const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
-        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore));
+        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore), deferredFoldForNextTurn && !inLoopFoldMaterialized);
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
         if (ctx.imageLearn && ctx.protocol) {
