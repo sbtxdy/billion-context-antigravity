@@ -3623,3 +3623,144 @@ test("emergency-snip suppresses stale pre-snip nudge on first non-excluded relie
     assert.ok(partial.prep.body.includes("[acp-stored"), "partial emergency-snip must still archive");
     assert.equal(partial.prep.nudgeOutcome, "injected", "when post-snip remains >= maxContextLimitPct, compress nudge must still be injected");
 });
+
+test("shed-old-media preserves leading <acp> render tag so commit turn and replay turns serialize byte-identically on Google wire", () => {
+    const core = createCore({ countTokens });
+    const cfg: Config = defaultConfig(512_000);
+    const t0 = 1_797_838_865_000;
+    const bigB64 = "A".repeat(24_000);
+    const bpCfg = {
+        enabled: true,
+        dedupReads: false,
+        purgeErrorInputs: false,
+        shedOldMedia: true,
+        keepRecentMediaTurns: 2,
+        preserveRecentMessages: 1,
+        minSavingsTokens: 100,
+    };
+
+    const mkHistory = (extraUserText?: string): BiliMessage[] => {
+        const msgs: BiliMessage[] = [
+            makeUserMsg("u1", "turn 1 system context"),
+            // 1. Pure-image user message with rawGoogleParts (exact 045d337c m00040 shape)
+            {
+                id: "img_pure_google",
+                role: "user",
+                contentType: "text",
+                text: "[image]",
+                imagePart: true,
+                imageBase64: bigB64,
+                imageMediaType: "image/jpeg",
+                rawGoogleParts: [{ inlineData: { mimeType: "image/jpeg", data: bigB64 } }],
+            },
+            // 2. Mixed text + image user message with rawGoogleParts
+            {
+                id: "img_mixed_google",
+                role: "user",
+                contentType: "text",
+                text: "look at this screenshot",
+                imageBase64: bigB64,
+                imageMediaType: "image/png",
+                rawGoogleParts: [
+                    { text: "look at this screenshot" },
+                    { inlineData: { mimeType: "image/png", data: bigB64 } },
+                ],
+            },
+            // 3. Pure-image message without rawGoogleParts (non-Google / rebased shape)
+            {
+                id: "img_no_raw",
+                role: "user",
+                contentType: "text",
+                text: "[image]",
+                imageBase64: bigB64,
+                imageMediaType: "image/png",
+            },
+            makeUserMsg("u2", "turn 2"),
+            makeUserMsg("u3", "turn 3"),
+            makeUserMsg("u4", "turn 4"),
+            makeUserMsg("u5", "turn 5"),
+        ];
+        if (extraUserText) msgs.push(makeUserMsg("u6", extraUserText));
+        return msgs;
+    };
+
+    // Warm turn before shed: assigns refs and freezes tokenSnapshot for the image messages
+    const initState = createSession("shed-old-media-tag-parity").state;
+    _resetSessionsForTest();
+    const warmTurn = core.processTurn({
+        messages: mkHistory(),
+        state: initState,
+        config: cfg,
+        tokenCount: 10_000,
+        renderTags: "text-only",
+    });
+    let state = warmTurn.state;
+    const refByRaw = state.messageRefs.byRaw;
+    const recoverableRefs = new Set([
+        refByRaw["img_pure_google"]!,
+        refByRaw["img_mixed_google"]!,
+        refByRaw["img_no_raw"]!,
+    ]);
+
+    // Commit turn (#45): core.processTurn runs BEFORE applyBatchPrunePass commits shed-old-media
+    const commitProc = core.processTurn({
+        messages: mkHistory(),
+        state,
+        config: cfg,
+        tokenCount: 10_000,
+        renderTags: "text-only",
+    });
+    state = commitProc.state;
+    const commitBp = applyBatchPrunePass(commitProc.messages as BiliMessage[], {
+        config: bpCfg,
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        refByRawId: state.messageRefs.byRaw,
+        recoverableRefs,
+        countTokens,
+    });
+    assert.equal(commitBp.committedNow, 3, "all three aged recoverable images should commit");
+    const commitWire = coreToGoogle(commitBp.messages);
+
+    // Replay turn (#46): prepare-google pre-replays BEFORE core.processTurn, then runs applyBatchPrunePass
+    const replayInput = mkHistory("next user message");
+    const preReplay = replayBatchPruneCommitted(replayInput, commitBp.ledger, {
+        refByRawId: state.messageRefs.byRaw,
+    });
+    assert.equal(preReplay.replayedCount, 3);
+    const replayProc = core.processTurn({
+        messages: preReplay.messages,
+        state,
+        config: cfg,
+        tokenCount: 10_500,
+        renderTags: "text-only",
+    });
+    state = replayProc.state;
+    const replayBp = applyBatchPrunePass(replayProc.messages as BiliMessage[], {
+        config: bpCfg,
+        ledger: commitBp.ledger,
+        foldJustCommitted: false,
+        nowMs: t0 + 6_000,
+        refByRawId: state.messageRefs.byRaw,
+        recoverableRefs,
+        countTokens,
+    });
+    const replayWire = coreToGoogle(replayBp.messages.slice(0, commitBp.messages.length));
+
+    // Prefix messages through commitBp.messages.length MUST match byte-for-byte on both message and wire level
+    for (const idx of [1, 2, 3]) {
+        assert.equal(
+            commitBp.messages[idx]!.text,
+            replayBp.messages[idx]!.text,
+            `shed-old-media message[${idx}] text must match between commit turn and replay turn`,
+        );
+        assert.match(commitBp.messages[idx]!.text!, /^<acp\b[^>]*>m\d+<\/acp>\n/, `commit message[${idx}] keeps <acp> tag`);
+        assert.ok(!commitBp.messages[idx]!.text!.includes("[image]"), `commit message[${idx}] must not leak [image] marker`);
+    }
+    assert.equal(
+        JSON.stringify(commitWire),
+        JSON.stringify(replayWire),
+        "Google wire contents must stay byte-identical between shed-old-media commit turn and subsequent replay turn",
+    );
+});

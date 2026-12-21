@@ -2278,12 +2278,22 @@ function applyPurgeErrorInputEntry<T extends BiliMessage>(m: T, entry: Committed
     return m;
 }
 
+const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>m\d+<\/acp>\r?\n?/;
+
 function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): T {
     const existingText = readMessageText(m);
     if (!m.imageBase64 && !m.imagePart && collectMediaInfos(m).length === 0 && existingText.includes(stubText)) {
         return m;
     }
-    const isCcrPlaceholder = isStoredPlaceholderText(existingText);
+    // Preserve any leading <acp> tag stamped by core.processTurn on the commit
+    // turn so the commit turn matches subsequent replay turns (where preReplay
+    // runs before processTurn and processTurn stamps the tag onto stubText).
+    const leadingTagMatch = LEADING_ACP_TAG_RE.exec(existingText);
+    const leadingTag = leadingTagMatch
+        ? (leadingTagMatch[0].endsWith("\n") ? leadingTagMatch[0] : `${leadingTagMatch[0]}\n`)
+        : "";
+    const bodyExistingText = leadingTagMatch ? existingText.slice(leadingTagMatch[0].length) : existingText;
+    const isCcrPlaceholder = isStoredPlaceholderText(bodyExistingText);
     const stubLines = stubText.split("\n");
     let stubCursor = 0;
     const nextStub = (): string => {
@@ -2331,7 +2341,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
                     // unarchived multi-KB payload) — keep the placeholder and append the
                     // aged-media stub so raw text is never resurrected on egress or replay.
                     const nextResp = isCcrPlaceholder
-                        ? { output: `${existingText}\n${mergedStub}` }
+                        ? { output: `${bodyExistingText}\n${mergedStub}` }
                         : attachMediaStubToFunctionResponse(fr.response, mergedStub);
                     lastProjectedFrText = projectSingleResponseText(nextResp);
                     const nextFr: PlainRecord = { ...fr, response: nextResp };
@@ -2351,8 +2361,8 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
         });
 
         if (!modifiedFunctionResponse && !modifiedTopImage) {
-            if (isCcrPlaceholder && !existingText.includes(stubText) && m.rawGoogleParts.some((raw) => isPlainRecord(raw) && isPlainRecord(raw.functionResponse))) {
-                const nextText = `${existingText}\n${stubText}`;
+            if (isCcrPlaceholder && !bodyExistingText.includes(stubText) && m.rawGoogleParts.some((raw) => isPlainRecord(raw) && isPlainRecord(raw.functionResponse))) {
+                const nextBodyText = `${bodyExistingText}\n${stubText}`;
                 const updatedParts = m.rawGoogleParts.map((raw) => {
                     if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) return raw;
                     const fr = raw.functionResponse;
@@ -2360,11 +2370,11 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
                         ...(raw as GooglePart),
                         functionResponse: {
                             ...(fr as NonNullable<GooglePart["functionResponse"]>),
-                            response: { output: nextText },
+                            response: { output: nextBodyText },
                         },
                     };
                 });
-                const copy = withUpdatedText(m, nextText, { rawGoogleParts: updatedParts });
+                const copy = withUpdatedText(m, leadingTag ? `${leadingTag}${nextBodyText}` : nextBodyText, { rawGoogleParts: updatedParts });
                 delete copy.imagePart;
                 delete copy.imageBase64;
                 delete copy.imageMediaType;
@@ -2378,17 +2388,18 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
             return copy;
         }
 
-        let nextText: string;
+        let bodyNextText: string;
         if (modifiedFunctionResponse && lastProjectedFrText !== undefined) {
-            nextText = lastProjectedFrText;
+            bodyNextText = lastProjectedFrText;
         } else if (isCcrPlaceholder) {
-            nextText = `${existingText}\n${stubText}`;
+            bodyNextText = `${bodyExistingText}\n${stubText}`;
         } else {
             const visibleTexts = nextParts
                 .filter((p): p is GooglePart => isPlainRecord(p) && typeof p.text === "string" && p.thought !== true)
                 .map((p) => p.text!);
-            nextText = visibleTexts.length > 0 ? visibleTexts.join("\n") : stubText;
+            bodyNextText = visibleTexts.length > 0 ? visibleTexts.join("\n") : stubText;
         }
+        const nextText = leadingTag ? `${leadingTag}${bodyNextText}` : bodyNextText;
 
         const copy = withUpdatedText(m, nextText, { rawGoogleParts: nextParts });
         delete copy.imagePart;
@@ -2397,7 +2408,8 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
         return copy;
     }
 
-    const nextText = !existingText || existingText === "[image]" ? stubText : `${existingText}\n${stubText}`;
+    const bodyNextText = !bodyExistingText || bodyExistingText === "[image]" ? stubText : `${bodyExistingText}\n${stubText}`;
+    const nextText = leadingTag ? `${leadingTag}${bodyNextText}` : bodyNextText;
     const copy = withUpdatedText(m, nextText);
     delete copy.imagePart;
     delete copy.imageBase64;
