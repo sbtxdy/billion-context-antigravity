@@ -393,12 +393,34 @@ export function formatSysToolsLabel(fields?: readonly string[]): string {
     return fields && fields.length > 0 ? `system/tools[${fields.join(",")}]` : "system/tools";
 }
 
+/** Part class for tail-message append detection:
+ *  - "t": movable plain text part (matches kernel normalizeGoogleUserPartOrder #3159)
+ *  - "f": functionResponse part (triggers #3159 text-before-response reorder on Google wire)
+ *  - "o": any other non-movable part (inlineData, thought, signed text, functionCall, etc.) */
+export type WirePartKind = "t" | "f" | "o";
+
+function classifyWirePart(part: unknown): WirePartKind {
+    if (part === null || typeof part !== "object" || Array.isArray(part)) return "o";
+    const rec = part as Record<string, unknown>;
+    if (rec.functionResponse !== undefined) return "f";
+    if (
+        typeof rec.text === "string" &&
+        rec.thought !== true &&
+        typeof rec.thoughtSignature !== "string" &&
+        typeof rec.thought_signature !== "string"
+    ) {
+        return "t";
+    }
+    return "o";
+}
+
 interface WireFingerprintPair {
     msgFps?: string[];
     sysToolsFp?: string;
     sysToolsFieldFps?: SysToolsFieldFps;
     lastMsgShellFp?: string;
     lastMsgPartFps?: string[];
+    lastMsgPartKinds?: WirePartKind[];
 }
 
 export function captureWireFingerprints(
@@ -414,6 +436,7 @@ export function captureWireFingerprints(
     );
     let lastMsgShellFp: string | undefined;
     let lastMsgPartFps: string[] | undefined;
+    let lastMsgPartKinds: WirePartKind[] | undefined;
     const last = arr[arr.length - 1];
     if (last !== null && typeof last === "object" && !Array.isArray(last)) {
         const rec = last as Record<string, unknown>;
@@ -429,6 +452,7 @@ export function captureWireFingerprints(
                 lastMsgPartFps = parts.map((part) =>
                     createHash("sha256").update(JSON.stringify(part) ?? "null", "utf8").digest("hex").slice(0, 16),
                 );
+                lastMsgPartKinds = parts.map(classifyWirePart);
             }
         }
     }
@@ -445,14 +469,19 @@ export function captureWireFingerprints(
         msgFps,
         sysToolsFp,
         sysToolsFieldFps,
-        ...(lastMsgShellFp !== undefined && lastMsgPartFps !== undefined ? { lastMsgShellFp, lastMsgPartFps } : {}),
+        ...(lastMsgShellFp !== undefined && lastMsgPartFps !== undefined
+            ? { lastMsgShellFp, lastMsgPartFps, ...(lastMsgPartKinds !== undefined ? { lastMsgPartKinds } : {}) }
+            : {}),
     };
 }
 
 /** True iff two equal-length message arrays kept system/tools, messages[0..N-2],
  *  the last message's role/shell, and all previous parts of messages[N-1]
- *  byte-identical while strictly appending new part(s) to messages[N-1]
- *  (e.g. Google wire merging consecutive user turns after an upstream stream drop). */
+ *  byte-identical while either:
+ *   1. strictly appending new part(s) to the end of messages[N-1], or
+ *   2. inserting new movable plain-text part(s) right before a retained suffix
+ *      containing functionResponse (Google #3159 normalizeGoogleUserPartOrder
+ *      placing retry/user text ahead of existing functionResponse parts). */
 export function isTailMessagePartAppend(
     prev: WireFingerprintPair | undefined,
     cur: WireFingerprintPair | undefined,
@@ -479,10 +508,29 @@ export function isTailMessagePartAppend(
     ) {
         return false;
     }
-    for (let i = 0; i < pParts.length; i++) {
-        if (pParts[i] !== cParts[i]) return false;
+    let prefix = 0;
+    while (prefix < pParts.length && pParts[prefix] === cParts[prefix]) prefix += 1;
+    if (prefix === pParts.length) return true;
+
+    // #3159 reorder check: existing non-text suffix (carrying functionResponse)
+    // stays byte-identical while only movable plain-text part(s) are inserted at
+    // the exact movable/non-movable partition boundary.
+    const pKinds = prev.lastMsgPartKinds;
+    const cKinds = cur.lastMsgPartKinds;
+    if (!pKinds || !cKinds || pKinds.length !== pParts.length || cKinds.length !== cParts.length) {
+        return false;
     }
-    return true;
+    if (pKinds[prefix] === "t") return false;
+    const insertedCount = cParts.length - pParts.length;
+    for (let i = prefix; i < prefix + insertedCount; i++) {
+        if (cKinds[i] !== "t") return false;
+    }
+    let suffixHasFnResp = false;
+    for (let i = prefix; i < pParts.length; i++) {
+        if (pParts[i] !== cParts[i + insertedCount]) return false;
+        if (pKinds[i] === "f") suffixHasFnResp = true;
+    }
+    return suffixHasFnResp;
 }
 
 export function isRawPairTailMessagePartAppend(prevHead: Buffer, curHead: Buffer, maxMsgs: number): boolean {
@@ -493,6 +541,22 @@ export function isRawPairTailMessagePartAppend(prevHead: Buffer, curHead: Buffer
     } catch {
         return false;
     }
+}
+
+/** True iff cache retention against either total input (`hitPct`) or the retained
+ *  prior prefix (`min(prevInput, input)`) meets `warmHitPct`, preventing a large
+ *  new-content append from diluting a warm prefix hit below threshold. */
+export function isRetainedPrefixWarm(
+    hitPct: number | null | undefined,
+    cached: number,
+    input: number,
+    prevInput: number | undefined,
+    warmHitPct: number,
+): boolean {
+    if (input <= 0) return false;
+    if ((hitPct ?? 0) >= warmHitPct) return true;
+    const base = prevInput !== undefined && prevInput > 0 ? Math.min(prevInput, input) : input;
+    return base > 0 && (cached / base) * 100 >= warmHitPct;
 }
 
 /** #2982: byte bounds `[open, close]` of the top-level messages/input/contents

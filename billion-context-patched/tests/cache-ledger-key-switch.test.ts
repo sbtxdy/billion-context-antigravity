@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
     buildSessionCacheReport,
     credentialFingerprint,
+    getCacheLedger,
     handleAcpCache,
     noteForwardedBody,
     settleUsageReport,
@@ -264,4 +265,73 @@ test("warm Gemini-4 key rotation with large deltaInput and single-block tail res
     assert.equal(r.keySwitches.count, 1);
     assert.equal(r.keySwitches.events.length, 1);
     assert.equal(r.keySwitches.events[0]!.to, keyC);
+});
+
+test("OAuth key refresh or restart coinciding with large new-content append stays warm via retained-prefix hit rate", () => {
+    const keyA = fp("ya29-prefix-warm-a");
+    const keyB = fp("ya29-prefix-warm-b");
+    const keyC = fp("ya29-prefix-warm-c");
+
+    // 1. Live 44ff3cb4 / 80356bd7 shape: 99.998% prior-prefix hit (tr=2) diluted below 85% by large append
+    const s1 = makeSession();
+    s1.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(s1, "d1", keyA, T0 + 1000, 144_166, 97_676);
+    turn(s1, "d2", keyB, T0 + 39_000, 177_269, 144_164); // hitPct=81.3% < 85%, prefixHit=99.999%, tr=2
+    // Large append + Gemini-4 single-block tail granularity (<=2050) during another OAuth refresh
+    turn(s1, "d3", keyC, T0 + 60_000, 220_000, 175_269); // hitPct=79.7% < 85%, prefixHit=98.9%, tr=2000
+    // Subsequent genuine non-key provider eviction must NOT inherit a phantom invKey window
+    turn(s1, "d4", keyC, T0 + 80_000, 221_000, 0);
+    const r1 = buildSessionCacheReport(s1);
+    assert.equal(r1.keySwitches.count, 0, "diluted 99.999% prefix hit on OAuth refresh must not count as keySwitches");
+    assert.deepEqual(r1.keySwitches.events, []);
+    assert.equal(r1.invalidation.key, 0, "must not open invKey cold window for subsequent unrelated miss");
+
+    // 2. Restart coinciding with large new-content append and 99.998% prefix hit must not count as restart drop
+    const s2 = makeSession();
+    s2.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(s2, "r1", keyA, T0 + 1000, 104_349, 87_425);
+    getCacheLedger(s2).lastBoot = "prior-daemon-boot-id";
+    turn(s2, "r2", keyA, T0 + 25_000, 125_000, 104_347); // hitPct=83.5% < 85%, prefixHit=99.998%, tr=2
+    const r2 = buildSessionCacheReport(s2);
+    assert.equal(getCacheLedger(s2).lines[1]!.rs, 1, "raw rs forensic flag must record the daemon restart");
+    assert.equal(r2.restartDrops.count, 0, "diluted 99.998% prefix hit across daemon restart must not count as restart drop");
+    assert.deepEqual(r2.restartDrops.events, []);
+    assert.equal(r2.invalidation.restart, 0);
+
+    // 2b. Cold restart with actual cache loss still counts as restart drop
+    const s2Cold = makeSession();
+    s2Cold.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(s2Cold, "rc1", keyA, T0 + 1000, 104_349, 87_425);
+    getCacheLedger(s2Cold).lastBoot = "prior-daemon-boot-id";
+    turn(s2Cold, "rc2", keyA, T0 + 25_000, 125_000, 0);
+    const r2Cold = buildSessionCacheReport(s2Cold);
+    assert.equal(r2Cold.restartDrops.count, 1, "true cold restart drop must still count");
+    assert.equal(r2Cold.invalidation.restart, 104_349);
+
+    // 3. Genuine cold key switch retires invKey once the next turn re-caches 99.99% of prior prefix despite large append
+    const s3 = makeSession();
+    s3.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(s3, "c1", keyA, T0 + 1000, 100_000, 98_000);
+    turn(s3, "c2", keyB, T0 + 5000, 101_000, 0); // real cold key switch -> opens invKey
+    turn(s3, "c3", keyB, T0 + 10_000, 130_000, 100_998); // hitPct=77.7%, prefixHit=99.998% -> retires invKey
+    turn(s3, "c4", keyB, T0 + 15_000, 131_000, 0); // later unrelated miss after warm re-cache
+    const r3 = buildSessionCacheReport(s3);
+    assert.equal(r3.keySwitches.count, 1);
+    assert.equal(r3.invalidation.key, 100_000, "retired invKey must not charge post-recache miss to key switch");
+
+    // 4. Adversarial negatives: true partial/cold prefix drops MUST still attribute to keySwitches
+    const sSmallCold = makeSession();
+    sSmallCold.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(sSmallCold, "sc1", keyA, T0 + 1000, 4_000, 3_900);
+    turn(sSmallCold, "sc2", keyB, T0 + 5000, 4_500, 2_000); // prefixHit=50% < 85%, even though tr=2000 <= 2050
+    const rSmallCold = buildSessionCacheReport(sSmallCold);
+    assert.equal(rSmallCold.keySwitches.count, 1, "50% prefix drop on small session must still count as key switch");
+
+    const sPartialBig = makeSession();
+    sPartialBig.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(sPartialBig, "pb1", keyA, T0 + 1000, 100_000, 98_000);
+    turn(sPartialBig, "pb2", keyB, T0 + 5000, 130_000, 70_000); // prefixHit=70% < 85%, tr=30_000
+    const rPartialBig = buildSessionCacheReport(sPartialBig);
+    assert.equal(rPartialBig.keySwitches.count, 1, "30K prefix loss on key switch must still count");
+    assert.equal(rPartialBig.invalidation.key, 30_000);
 });

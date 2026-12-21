@@ -26,7 +26,7 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, isRawPairTailMessagePartAppend, isTailMessagePartAppend, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
+import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, isRawPairTailMessagePartAppend, isRetainedPrefixWarm, isTailMessagePartAppend, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps, type WirePartKind } from "./cache-ledger-shared.js";
 export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
 export type { ContextObservation, FreeWindowPruneSummary };
 
@@ -547,6 +547,7 @@ export interface SeamSlot {
     sysToolsFieldFps?: SysToolsFieldFps;
     lastMsgShellFp?: string;
     lastMsgPartFps?: string[];
+    lastMsgPartKinds?: WirePartKind[];
     /** True when this settled body came from an in-loop Round 2+ re-request
      *  carrying ephemeral acp_loop_* tail frames past the Round-1 prefix. */
     endedWithLoopFrames?: boolean;
@@ -925,7 +926,7 @@ export function noteForwardedBody(
     const digest = sameBytes ? prior.digest : createHash("sha256").update(buf).digest("hex");
     const samePayload = prior !== undefined && prior.digest === digest;
     const wireFps = samePayload && prior.msgFps !== undefined
-        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp, sysToolsFieldFps: prior.sysToolsFieldFps, lastMsgShellFp: prior.lastMsgShellFp, lastMsgPartFps: prior.lastMsgPartFps }
+        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp, sysToolsFieldFps: prior.sysToolsFieldFps, lastMsgShellFp: prior.lastMsgShellFp, lastMsgPartFps: prior.lastMsgPartFps, lastMsgPartKinds: prior.lastMsgPartKinds }
         : parsed !== undefined
           ? captureWireFingerprints(parsed, INBOUND_MSG_CAP)
           : {};
@@ -991,6 +992,7 @@ export function noteForwardedBody(
         ...(wireFps.sysToolsFieldFps !== undefined ? { sysToolsFieldFps: wireFps.sysToolsFieldFps } : {}),
         ...(wireFps.lastMsgShellFp !== undefined ? { lastMsgShellFp: wireFps.lastMsgShellFp } : {}),
         ...(wireFps.lastMsgPartFps !== undefined ? { lastMsgPartFps: wireFps.lastMsgPartFps } : {}),
+        ...(wireFps.lastMsgPartKinds !== undefined ? { lastMsgPartKinds: wireFps.lastMsgPartKinds } : {}),
         ...(endedWithLoopFrames ? { endedWithLoopFrames: true } : {}),
         ...(preLoopMsgs !== undefined ? { preLoopMsgs } : {}),
     };
@@ -2194,27 +2196,27 @@ export function recordCacheSample(
     // identity changes (model recomputes everything, wire/upstream re-route); plain TTL expiry is the
     // unattributed remainder. A changed dimension also claims the bounded post-switch cold tail until a
     // warm line proves re-cache — so a switch that cools several rounds is fully charged to it.
-    const isWarm = known && s.input > 0 && (hitPct ?? 0) >= WARM_HIT_PCT;
+    const isPrefixWarm = known && isRetainedPrefixWarm(hitPct, effCached, s.input, prevLine?.input, WARM_HIT_PCT);
     const seq = led.sampleSeq;
     const deltaInput = prevLine ? s.input - prevLine.input : 0;
     const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
     const expiredByIdle = prevLine !== undefined && gapSincePrevMs > getEffectiveTtlThresholdMs(up, model);
     const contWithin = (inv: { seq: number } | undefined): boolean =>
-        inv !== undefined && !isWarm && !expiredByIdle && seq - inv.seq <= SWITCH_COLD_ROUNDS;
+        inv !== undefined && !isPrefixWarm && !expiredByIdle && seq - inv.seq <= SWITCH_COLD_ROUNDS;
     const hotTailShrink =
-        (led.batchPruneThisSample ?? 0) > 0 && isWarm && deltaInput <= 0 && deltaInput > -GEMINI4_CACHE_BLOCK_TOKENS;
+        (led.batchPruneThisSample ?? 0) > 0 && isPrefixWarm && deltaInput <= 0 && deltaInput > -GEMINI4_CACHE_BLOCK_TOKENS;
     const smallDeltaTailReprocess =
         known &&
         !noBaseline &&
         prevLine !== undefined &&
         isGemini4Model(model) &&
-        (gapSincePrevMs < 300_000 || isWarm) &&
+        (gapSincePrevMs < 300_000 || isPrefixWarm) &&
         ((deltaInput > 0 && deltaInput < 2050) || hotTailShrink) &&
         dec.missed > 0 &&
         dec.ttlRepay > 0 &&
         dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
     const warmNonDropResidual =
-        isWarm &&
+        isPrefixWarm &&
         (dec.ttlRepay <= RESTART_OR_KEY_WARM_DUST_MAX ||
             smallDeltaTailReprocess ||
             (isGemini4Model(model) && dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS));
@@ -2336,7 +2338,7 @@ export function recordCacheSample(
     }
     // Advance the trackers (measured samples only): a warm line retires every open cold-window, an expired
     // window drops out, and a fresh change opens/replaces it only when the turn itself was cold.
-    if (isWarm) {
+    if (isPrefixWarm) {
         led.invModel = undefined;
         led.invEff = undefined;
         led.invWire = undefined;
@@ -3148,7 +3150,8 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
     for (const l of led.lines) {
         if (l.rs !== 1 || l.unk === 1) continue;
         if (l.cause !== undefined && l.cause !== "restart") continue;
-        if (l.cause === undefined && (a.restartDrops === 0 || l.prov === "ttl" || l.sdtr === 1 || ((l.hitPct ?? 0) >= WARM_HIT_PCT && l.tr <= RESTART_OR_KEY_WARM_DUST_MAX))) continue;
+        const legacyPrefixWarm = isRetainedPrefixWarm(l.hitPct, l.cached, l.input, Math.max(0, l.input - l.nc), WARM_HIT_PCT);
+        if (l.cause === undefined && (a.restartDrops === 0 || l.prov === "ttl" || l.sdtr === 1 || (legacyPrefixWarm && l.tr <= RESTART_OR_KEY_WARM_DUST_MAX))) continue;
         restartEvents.push({ seq: l.seq, at: l.at, from: null, to: "(restart)", input: l.input, cached: l.cached, hitPct: l.hitPct ?? 0, attributed: l.cause === "restart" || l.cause === undefined ? l.tr : 0 });
     }
     const batchPruneMissed = a.batchPruneMissed ?? 0;

@@ -579,3 +579,103 @@ test("seam detector: Google tail-message parts append (consecutive user merge af
         assert.equal(ledNeg.agg.providerSideMisses, 0, `${neg.name} must not book providerSide`);
     }
 });
+
+test("seam detector: Google #3159 normalizeGoogleUserPartOrder prepending retry text before functionResponse parts attributes provider-side, not a seam", () => {
+    const mkFnEnvelope = (parts: Array<Record<string, unknown>>, reqId: string, opts?: { firstText?: string; lastRole?: string; toolsExtra?: boolean }) => ({
+        project: "p",
+        model: "gemini-helium-tiered-xhigh",
+        request: {
+            contents: [
+                { role: "user", parts: [{ text: opts?.firstText ?? "u0-" + "a".repeat(2000) }] },
+                { role: "model", parts: [{ functionCall: { id: "c1", name: "read_file", args: { path: "a.rs" } } }] },
+                { role: opts?.lastRole ?? "user", parts },
+            ],
+            systemInstruction: { parts: [{ text: "stable-sys" }] },
+            tools: opts?.toolsExtra
+                ? [{ functionDeclarations: [{ name: "read_file" }, { name: "write_file" }] }]
+                : [{ functionDeclarations: [{ name: "read_file" }] }],
+        },
+        requestId: reqId,
+    });
+
+    const fr1 = { functionResponse: { id: "c1", name: "read_file", response: { output: "file-1-" + "x".repeat(1500) } } };
+    const fr2 = { functionResponse: { id: "c2", name: "read_file", response: { output: "file-2-" + "y".repeat(1500) } } };
+    const retryText = { text: "Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again" };
+
+    // 1. Live af382ec0 / b6570be9 shape: [FR1, FR2] -> [retryText, FR1, FR2] (under-cap, both passParsed=true and false)
+    for (const passParsed of [true, false]) {
+        const s = makeSession();
+        const v1 = mkFnEnvelope([fr1, fr2], "fn-1");
+        const v2 = mkFnEnvelope([retryText, fr1, fr2], "fn-2");
+        noteForwardedBody(s, JSON.stringify(v1), 3, undefined, undefined, passParsed ? v1 : undefined);
+        settle(s, T0, 104_241, 88_902);
+        noteForwardedBody(s, JSON.stringify(v2), 3, undefined, undefined, passParsed ? v2 : undefined);
+        settle(s, T0 + 36_000, 104_298, 19_037);
+
+        const led = getCacheLedger(s);
+        assert.equal(led.agg.seamSuspects, 0, `#3159 prepended retry text must not cry seam (parsed=${passParsed})`);
+        assert.equal(led.agg.providerSideMisses, 1, `#3159 prepended retry text books providerSide (parsed=${passParsed})`);
+        assert.equal(led.lines[1]!.prov, "side");
+        if (passParsed) {
+            assert.equal(led.lines[1]!.bs, "tail", "bodyStability classifies #3159 tail part reorder as tail, not mid");
+        }
+    }
+
+    // 2. Mixed [existingText, FR1] -> [existingText, retryText, FR1] and >512 KiB capped payload
+    const bigFr = { functionResponse: { id: "c1", name: "read_file", response: { output: "big-" + "z".repeat(550 * 1024) } } };
+    const sBig = makeSession();
+    const b1 = mkFnEnvelope([{ text: "existing-note" }, bigFr], "big-fn-1");
+    const b2 = mkFnEnvelope([{ text: "existing-note" }, retryText, bigFr], "big-fn-2");
+    noteForwardedBody(sBig, JSON.stringify(b1), 3, undefined, undefined, b1);
+    settle(sBig, T0, 174_525, 159_105);
+    noteForwardedBody(sBig, JSON.stringify(b2), 3, undefined, undefined, b2);
+    settle(sBig, T0 + 54_000, 174_582, 18_987);
+    const ledBig = getCacheLedger(sBig);
+    assert.equal(ledBig.agg.seamSuspects, 0, ">512 KiB #3159 text-before-functionResponse reorder must not cry seam");
+    assert.equal(ledBig.agg.providerSideMisses, 1);
+    assert.equal(ledBig.lines[1]!.bs, "tail");
+
+    // 3. Adversarial negatives: must stay seam-suspect
+    const negatives: Array<{ name: string; base: Record<string, unknown>; next: Record<string, unknown> }> = [
+        {
+            name: "mid-insertion between plain text parts without functionResponse",
+            base: mkFnEnvelope([{ text: "part-a" }, { text: "part-b" }], "n1a"),
+            next: mkFnEnvelope([{ text: "part-a" }, { text: "INJECTED" }, { text: "part-b" }], "n1b"),
+        },
+        {
+            name: "prepended non-text inlineData before functionResponse",
+            base: mkFnEnvelope([fr1, fr2], "n2a"),
+            next: mkFnEnvelope([{ inlineData: { mimeType: "image/png", data: "AAAA" } }, fr1, fr2], "n2b"),
+        },
+        {
+            name: "prepended signed text before functionResponse",
+            base: mkFnEnvelope([fr1, fr2], "n3a"),
+            next: mkFnEnvelope([{ text: "signed", thoughtSignature: "sig123" }, fr1, fr2], "n3b"),
+        },
+        {
+            name: "prepended thought part before functionResponse",
+            base: mkFnEnvelope([fr1, fr2], "n4a"),
+            next: mkFnEnvelope([{ text: "thinking", thought: true }, fr1, fr2], "n4b"),
+        },
+        {
+            name: "prepended retry text while mutating retained functionResponse",
+            base: mkFnEnvelope([fr1, fr2], "n5a"),
+            next: mkFnEnvelope([retryText, { functionResponse: { id: "c1", name: "read_file", response: { output: "TAMPERED" } } }, fr2], "n5b"),
+        },
+        {
+            name: "prepended retry text with tools mutated",
+            base: mkFnEnvelope([fr1, fr2], "n6a"),
+            next: mkFnEnvelope([retryText, fr1, fr2], "n6b", { toolsExtra: true }),
+        },
+    ];
+    for (const neg of negatives) {
+        const sNeg = makeSession();
+        noteForwardedBody(sNeg, JSON.stringify(neg.base), 3, undefined, undefined, neg.base);
+        settle(sNeg, T0, 100_000, 98_000);
+        noteForwardedBody(sNeg, JSON.stringify(neg.next), 3, undefined, undefined, neg.next);
+        settle(sNeg, T0 + 2_000, 100_100, 0);
+        const ledNeg = getCacheLedger(sNeg);
+        assert.equal(ledNeg.agg.seamSuspects, 1, `${neg.name} must remain a seam-suspect`);
+        assert.equal(ledNeg.agg.providerSideMisses, 0, `${neg.name} must not book providerSide`);
+    }
+});
