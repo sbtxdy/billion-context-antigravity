@@ -48,9 +48,7 @@ function send(
     const bodyStr = JSON.stringify(bodyObj);
     const arr = bodyObj.messages ?? bodyObj.input ?? bodyObj.contents;
     noteForwardedBody(session, bodyStr, Array.isArray(arr) ? arr.length : null, KEY, generationParamFp(bodyObj));
-    settleUsageReport(session, { total, reportedCached: cached, protocol, upstream: "https://relay.example" }, undefined);
-    const led = (session.metadata as Record<string, { lines: Array<{ at: number }> }> & object)["cacheLedger"]!;
-    led.lines[led.lines.length - 1]!.at = at;
+    settleUsageReport(session, { total, reportedCached: cached, protocol, upstream: "https://relay.example", at }, undefined);
 }
 
 test("generationParamFp extracts the effort surface per wire, canonical under reorder, and ignores cache-neutral params (#3803)", () => {

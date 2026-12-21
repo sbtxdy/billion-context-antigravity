@@ -393,10 +393,18 @@ export function formatSysToolsLabel(fields?: readonly string[]): string {
     return fields && fields.length > 0 ? `system/tools[${fields.join(",")}]` : "system/tools";
 }
 
+interface WireFingerprintPair {
+    msgFps?: string[];
+    sysToolsFp?: string;
+    sysToolsFieldFps?: SysToolsFieldFps;
+    lastMsgShellFp?: string;
+    lastMsgPartFps?: string[];
+}
+
 export function captureWireFingerprints(
     parsed: Record<string, unknown> | null | undefined,
     maxMsgs: number,
-): { msgFps?: string[]; sysToolsFp?: string; sysToolsFieldFps?: SysToolsFieldFps } {
+): WireFingerprintPair {
     const env = extractWireEnvelope(parsed);
     if (!env) return {};
     const arr = [env.messages, env.input, env.contents].find((v): v is unknown[] => Array.isArray(v));
@@ -404,6 +412,26 @@ export function captureWireFingerprints(
     const msgFps = arr.map((item) =>
         createHash("sha256").update(JSON.stringify(item) ?? "null", "utf8").digest("hex").slice(0, 16),
     );
+    let lastMsgShellFp: string | undefined;
+    let lastMsgPartFps: string[] | undefined;
+    const last = arr[arr.length - 1];
+    if (last !== null && typeof last === "object" && !Array.isArray(last)) {
+        const rec = last as Record<string, unknown>;
+        const partsKey = Array.isArray(rec.parts) ? "parts" : Array.isArray(rec.content) ? "content" : null;
+        if (partsKey !== null) {
+            const parts = rec[partsKey] as unknown[];
+            if (parts.length > 0 && parts.length <= maxMsgs) {
+                const shell: Record<string, unknown> = { __arrayKey: partsKey };
+                for (const k of Object.keys(rec)) {
+                    if (k !== partsKey) shell[k] = rec[k];
+                }
+                lastMsgShellFp = createHash("sha256").update(canonicalJson(shell), "utf8").digest("hex").slice(0, 16);
+                lastMsgPartFps = parts.map((part) =>
+                    createHash("sha256").update(JSON.stringify(part) ?? "null", "utf8").digest("hex").slice(0, 16),
+                );
+            }
+        }
+    }
     const sysTools: Record<string, unknown> = {};
     const sysToolsFieldFps: SysToolsFieldFps = {};
     for (const k of SYS_TOOLS_KEYS) {
@@ -413,7 +441,58 @@ export function captureWireFingerprints(
         }
     }
     const sysToolsFp = createHash("sha256").update(canonicalJson(sysTools), "utf8").digest("hex").slice(0, 16);
-    return { msgFps, sysToolsFp, sysToolsFieldFps };
+    return {
+        msgFps,
+        sysToolsFp,
+        sysToolsFieldFps,
+        ...(lastMsgShellFp !== undefined && lastMsgPartFps !== undefined ? { lastMsgShellFp, lastMsgPartFps } : {}),
+    };
+}
+
+/** True iff two equal-length message arrays kept system/tools, messages[0..N-2],
+ *  the last message's role/shell, and all previous parts of messages[N-1]
+ *  byte-identical while strictly appending new part(s) to messages[N-1]
+ *  (e.g. Google wire merging consecutive user turns after an upstream stream drop). */
+export function isTailMessagePartAppend(
+    prev: WireFingerprintPair | undefined,
+    cur: WireFingerprintPair | undefined,
+): boolean {
+    const pMsgs = prev?.msgFps;
+    const cMsgs = cur?.msgFps;
+    if (!pMsgs || !cMsgs || pMsgs.length === 0 || pMsgs.length !== cMsgs.length) return false;
+    if (prev.sysToolsFp !== undefined && cur.sysToolsFp !== undefined && prev.sysToolsFp !== cur.sysToolsFp) return false;
+    const lastIdx = pMsgs.length - 1;
+    for (let i = 0; i < lastIdx; i++) {
+        if (pMsgs[i] !== cMsgs[i]) return false;
+    }
+    if (pMsgs[lastIdx] === cMsgs[lastIdx]) return false;
+    const pParts = prev.lastMsgPartFps;
+    const cParts = cur.lastMsgPartFps;
+    if (
+        prev.lastMsgShellFp === undefined ||
+        cur.lastMsgShellFp === undefined ||
+        prev.lastMsgShellFp !== cur.lastMsgShellFp ||
+        !pParts ||
+        !cParts ||
+        pParts.length === 0 ||
+        cParts.length <= pParts.length
+    ) {
+        return false;
+    }
+    for (let i = 0; i < pParts.length; i++) {
+        if (pParts[i] !== cParts[i]) return false;
+    }
+    return true;
+}
+
+export function isRawPairTailMessagePartAppend(prevHead: Buffer, curHead: Buffer, maxMsgs: number): boolean {
+    try {
+        const pFp = captureWireFingerprints(JSON.parse(prevHead.toString("utf8")) as Record<string, unknown>, maxMsgs);
+        const cFp = captureWireFingerprints(JSON.parse(curHead.toString("utf8")) as Record<string, unknown>, maxMsgs);
+        return isTailMessagePartAppend(pFp, cFp);
+    } catch {
+        return false;
+    }
 }
 
 /** #2982: byte bounds `[open, close]` of the top-level messages/input/contents

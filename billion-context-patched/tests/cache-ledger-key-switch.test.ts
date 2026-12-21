@@ -30,11 +30,7 @@ function fp(secret: string): string {
 
 function turn(session: Session, body: string, keyFp: string | undefined, at: number, total: number, cached: number | null): void {
     noteForwardedBody(session, body, 4, keyFp);
-    settleUsageReport(session, { total, reportedCached: cached, protocol: "openai", upstream: "https://relay.example" }, undefined);
-    // settleUsageReport stamps Date.now() — nothing here depends on wall clock,
-    // but keep the ledger ordering deterministic for readers.
-    const led = (session.metadata as Record<string, { lines: Array<{ at: number }> }> & object)["cacheLedger"]!;
-    led.lines[led.lines.length - 1]!.at = at;
+    settleUsageReport(session, { total, reportedCached: cached, protocol: "openai", upstream: "https://relay.example", at }, undefined);
 }
 
 test("credentialFingerprint hashes recognized headers, never stores the raw key (#2131)", () => {
@@ -178,4 +174,94 @@ test("handleAcpCache surfaces a KEY SWITCHES section and never the raw credentia
     turn(quiet, "b1", fp("sk-single-account"), T0 + 1000, 10_000, 9_000);
     const text2 = handleAcpCache(quiet).text;
     assert.ok(!text2.includes("KEY SWITCHES"), "no rotation → no section");
+});
+
+test("long-idle OAuth key rotation past TTL books providerTtl, suppresses keySwitches, and retires prior invKey windows", () => {
+    const keyA = fp("ya29-oauth-token-1");
+    const keyB = fp("ya29-oauth-token-2");
+    const keyC = fp("ya29-oauth-token-3");
+
+    // 1. With forwarded body pair (Google tail append after 2h idle)
+    const sBody = makeSession();
+    sBody.metadata.lastModel = "gemini-4-neon-xhigh";
+    const b1 = { contents: [{ role: "user", parts: [{ text: "hello " + "a".repeat(500) }] }] };
+    const b2 = { contents: [...b1.contents, { role: "model", parts: [{ text: "hi" }] }, { role: "user", parts: [{ text: "back after 2h" }] }] };
+    const now = Date.now();
+    noteForwardedBody(sBody, JSON.stringify(b1), 1, keyA, undefined, b1);
+    settleUsageReport(sBody, { total: 100_000, reportedCached: 98_000, protocol: "google", upstream: "https://oauth-idle.local" }, undefined);
+    const ledBody = (sBody.metadata as Record<string, { lines: Array<{ at: number; kw?: number; prov?: string }> }>)["cacheLedger"]!;
+    ledBody.lines[0]!.at = now - 7_200_000;
+    noteForwardedBody(sBody, JSON.stringify(b2), 3, keyB, undefined, b2);
+    settleUsageReport(sBody, { total: 100_500, reportedCached: 0, protocol: "google", upstream: "https://oauth-idle.local" }, undefined);
+
+    const rBody = buildSessionCacheReport(sBody);
+    assert.equal(rBody.keySwitches.count, 0, "idle-expired OAuth refresh must not count as key switch");
+    assert.deepEqual(rBody.keySwitches.events, []);
+    assert.equal(rBody.invalidation.key, 0);
+    assert.equal(rBody.seam.suspects, 0);
+    assert.equal(rBody.seam.providerTtl.count, 1);
+    assert.equal(ledBody.lines[1]!.kw, 1, "raw kw forensic flag preserved");
+    assert.equal(ledBody.lines[1]!.prov, "ttl");
+
+    // 2. Without body capture + back-to-back key flip straddling an idle gap keeps count/events parity
+    const sIdleChain = makeSession();
+    sIdleChain.metadata.lastModel = "gemini-4-neon-xhigh";
+    turn(sIdleChain, "c1", keyA, now - 7_210_000, 100_000, 98_000);
+    // Short-gap real cold key switch opens invKey
+    turn(sIdleChain, "c2", keyB, now - 7_200_000, 100_500, 0);
+    // 2h idle + another key flip: must retire stale invKey and NOT claim continuation or break count/events parity
+    noteForwardedBody(sIdleChain, "c3", 4, keyC);
+    settleUsageReport(sIdleChain, { total: 101_000, reportedCached: 0, protocol: "google", upstream: "https://relay.example", at: now }, undefined);
+    const rChain = buildSessionCacheReport(sIdleChain);
+    assert.equal(rChain.keySwitches.count, 1);
+    assert.equal(rChain.keySwitches.events.length, 1);
+    assert.equal(rChain.keySwitches.events[0]!.to, keyB);
+    assert.equal(rChain.keySwitches.missedTokens, 100_000);
+});
+
+test("co-occurring prompt rewrite outranks key rotation (including cold continuation rounds)", () => {
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-xhigh";
+    const keyA = fp("ya29-token-a");
+    const keyB = fp("ya29-token-b");
+    session.metadata.systemFp = { fp: "sys-fp-1", size: 1234 };
+    turn(session, "p1", keyA, T0 + 1000, 100_000, 98_000);
+    turn(session, "p2", keyA, T0 + 2000, 101_000, 99_500);
+    // Both system prompt and OAuth token flip on the same turn
+    session.metadata.systemFp = { fp: "sys-fp-2", size: 1234 };
+    turn(session, "p3", keyB, T0 + 3000, 102_000, 0);
+    // Follow-up cold round on the same prompt/key continues charging prompt, not key
+    turn(session, "p4", keyB, T0 + 4000, 102_500, 0);
+
+    const r = buildSessionCacheReport(session);
+    assert.equal(r.promptSwitches.count, 1);
+    assert.equal(r.promptSwitches.events.length, 1);
+    assert.equal(r.keySwitches.count, 0);
+    assert.deepEqual(r.keySwitches.events, []);
+    assert.equal(r.invalidation.key, 0);
+    assert.equal(r.invalidation.prompt, r.promptSwitches.missedTokens);
+    assert.ok(r.invalidation.prompt >= 203_000);
+    assert.equal(r.totals.residual, 0);
+});
+
+test("warm Gemini-4 key rotation with large deltaInput and single-block tail residual (<=2050) stays out of keySwitches", () => {
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-xhigh";
+    const keyA = fp("ya29-warm-1");
+    const keyB = fp("ya29-warm-2");
+    const keyC = fp("ya29-warm-3");
+    turn(session, "w1", keyA, T0 + 1000, 188_889, 186_528);
+    // Large new-content delta (8159 >= 2050) + warm 95.7% hit + 219-tok tail residual <= 2050
+    turn(session, "w2", keyB, T0 + 15_000, 197_048, 188_670);
+    let r = buildSessionCacheReport(session);
+    assert.equal(r.keySwitches.count, 0, "warm Gemini-4 single-block residual must not blame keySwitches");
+    assert.deepEqual(r.keySwitches.events, []);
+    assert.equal(r.invalidation.key, 0);
+
+    // Genuine cold key rotation still counts
+    turn(session, "w3", keyC, T0 + 30_000, 198_000, 0);
+    r = buildSessionCacheReport(session);
+    assert.equal(r.keySwitches.count, 1);
+    assert.equal(r.keySwitches.events.length, 1);
+    assert.equal(r.keySwitches.events[0]!.to, keyC);
 });

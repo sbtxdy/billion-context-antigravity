@@ -26,7 +26,7 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
+import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, isRawPairTailMessagePartAppend, isTailMessagePartAppend, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps } from "./cache-ledger-shared.js";
 export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
 export type { ContextObservation, FreeWindowPruneSummary };
 
@@ -545,6 +545,8 @@ export interface SeamSlot {
     /** Short SHA-256 (16 hex) of outbound system + tools prefix surface. */
     sysToolsFp?: string;
     sysToolsFieldFps?: SysToolsFieldFps;
+    lastMsgShellFp?: string;
+    lastMsgPartFps?: string[];
     /** True when this settled body came from an in-loop Round 2+ re-request
      *  carrying ephemeral acp_loop_* tail frames past the Round-1 prefix. */
     endedWithLoopFrames?: boolean;
@@ -923,7 +925,7 @@ export function noteForwardedBody(
     const digest = sameBytes ? prior.digest : createHash("sha256").update(buf).digest("hex");
     const samePayload = prior !== undefined && prior.digest === digest;
     const wireFps = samePayload && prior.msgFps !== undefined
-        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp, sysToolsFieldFps: prior.sysToolsFieldFps }
+        ? { msgFps: prior.msgFps, sysToolsFp: prior.sysToolsFp, sysToolsFieldFps: prior.sysToolsFieldFps, lastMsgShellFp: prior.lastMsgShellFp, lastMsgPartFps: prior.lastMsgPartFps }
         : parsed !== undefined
           ? captureWireFingerprints(parsed, INBOUND_MSG_CAP)
           : {};
@@ -987,6 +989,8 @@ export function noteForwardedBody(
         ...(wireFps.msgFps !== undefined ? { msgFps: wireFps.msgFps } : {}),
         ...(wireFps.sysToolsFp !== undefined ? { sysToolsFp: wireFps.sysToolsFp } : {}),
         ...(wireFps.sysToolsFieldFps !== undefined ? { sysToolsFieldFps: wireFps.sysToolsFieldFps } : {}),
+        ...(wireFps.lastMsgShellFp !== undefined ? { lastMsgShellFp: wireFps.lastMsgShellFp } : {}),
+        ...(wireFps.lastMsgPartFps !== undefined ? { lastMsgPartFps: wireFps.lastMsgPartFps } : {}),
         ...(endedWithLoopFrames ? { endedWithLoopFrames: true } : {}),
         ...(preLoopMsgs !== undefined ? { preLoopMsgs } : {}),
     };
@@ -1303,7 +1307,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
     const idleGapMs = Math.max(0, gapRefAt - prevSampleAt);
     const ttlExpired = idleGapMs > getEffectiveTtlThresholdMs(line.up, line.model);
     if (
-        line.rs === 1 &&
+        (line.rs === 1 || (line.kw === 1 && (cur === undefined || prev === undefined))) &&
         line.cause === undefined &&
         line.foldSeq === null &&
         line.sdtr !== 1 &&
@@ -1412,7 +1416,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
                 agg.rewindMissed += line.tr;
                 return;
             }
-            if (!sysToolsChanged && fpDivIdx === pLen && cLen >= pLen) {
+            if (!sysToolsChanged && ((fpDivIdx === pLen && cLen >= pLen) || isTailMessagePartAppend(prev, cur))) {
                 bookProvider();
                 return;
             }
@@ -1484,6 +1488,10 @@ function detectSeam(session: Session, led: CacheLedger): void {
                     }
                     if (!sysChanged) { bookProvider(); return; }
                 }
+            }
+            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.curMsgs === f.prevMsgs && f.msgIndex === f.prevMsgs - 1 && (hasFpPair ? isTailMessagePartAppend(prev, cur) : isRawPairTailMessagePartAppend(prev.head, cur.head, INBOUND_MSG_CAP))) {
+                bookProvider();
+                return;
             }
             if (prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4) {
                 // #2131: the WHOLE previous payload survives inside the longer
@@ -2188,10 +2196,11 @@ export function recordCacheSample(
     // warm line proves re-cache — so a switch that cools several rounds is fully charged to it.
     const isWarm = known && s.input > 0 && (hitPct ?? 0) >= WARM_HIT_PCT;
     const seq = led.sampleSeq;
-    const contWithin = (inv: { seq: number } | undefined): boolean =>
-        inv !== undefined && !isWarm && seq - inv.seq <= SWITCH_COLD_ROUNDS;
     const deltaInput = prevLine ? s.input - prevLine.input : 0;
     const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
+    const expiredByIdle = prevLine !== undefined && gapSincePrevMs > getEffectiveTtlThresholdMs(up, model);
+    const contWithin = (inv: { seq: number } | undefined): boolean =>
+        inv !== undefined && !isWarm && !expiredByIdle && seq - inv.seq <= SWITCH_COLD_ROUNDS;
     const hotTailShrink =
         (led.batchPruneThisSample ?? 0) > 0 && isWarm && deltaInput <= 0 && deltaInput > -GEMINI4_CACHE_BLOCK_TOKENS;
     const smallDeltaTailReprocess =
@@ -2204,34 +2213,24 @@ export function recordCacheSample(
         dec.missed > 0 &&
         dec.ttlRepay > 0 &&
         dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
-    const restartExpiredByIdle =
-        restarted &&
-        prevLine !== undefined &&
-        gapSincePrevMs > getEffectiveTtlThresholdMs(up, model);
     const warmNonDropResidual =
         isWarm &&
         (dec.ttlRepay <= RESTART_OR_KEY_WARM_DUST_MAX ||
-            smallDeltaTailReprocess);
-    const restartCausedDrop = restarted && !restartExpiredByIdle && !warmNonDropResidual;
-    const keyCausedDrop = keySwitched && !warmNonDropResidual;
+            smallDeltaTailReprocess ||
+            (isGemini4Model(model) && dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS));
+    const restartCausedDrop = restarted && !expiredByIdle && !warmNonDropResidual;
+    const keyCausedDrop = keySwitched && !expiredByIdle && !warmNonDropResidual;
     // A fresh change on THIS line outranks any prior-line continuation; among fresh changes use the fixed
     // priority; with none, fall to the highest-priority dimension whose cold window is still open.
-    // #2131: `key` sits between model and wire — a rotated account on the same
-    // URL/model is more specific than a wire change and produces the same
-    // full-cold re-bill a model change does.
-    // #2350: `prompt` sits between key and wire — a host system-prompt rewrite
-    // is more specific than a wire/upstream re-route and drops every downstream
-    // prefix cache entry just like a key rotation does.
-    // #2867: `projection` sits behind prompt — a forwarded-system flip whose
-    // canonical incoming view stayed stable is bili's own mode/projection
-    // switch (self-heal degrade-to-proxy), same full-cold shape, different actor.
+    // Deterministic wire-prefix mutations (`prompt` / `projection`) outrank `key` so routine OAuth token
+    // refreshes coinciding with a system-prompt rewrite never steal attribution from the prompt change.
     const freshCause: "restart" | "model" | "effort" | "key" | "prompt" | "projection" | "wire" | "upstream" | null =
         restartCausedDrop ? "restart"
             : modelSwitched ? "model"
             : effortSwitched ? "effort"
-            : keyCausedDrop ? "key"
             : (promptSwitched && !projFlip) ? "prompt"
             : projFlip ? "projection"
+            : keyCausedDrop ? "key"
             : wireSwitched ? "wire"
             : upstreamSwitched ? "upstream"
             : null;
@@ -2239,9 +2238,9 @@ export function recordCacheSample(
         freshCause !== null ? freshCause
             : contWithin(led.invModel) ? "model"
             : contWithin(led.invEff) ? "effort"
-            : contWithin(led.invKey) ? "key"
             : contWithin(led.invSp) ? "prompt"
             : contWithin(led.invProj) ? "projection"
+            : contWithin(led.invKey) ? "key"
             : contWithin(led.invWire) ? "wire"
             : contWithin(led.invUp) ? "upstream"
             : null;
@@ -2346,18 +2345,18 @@ export function recordCacheSample(
         led.invSp = undefined;
         led.invProj = undefined;
     } else {
-        if (led.invModel && seq - led.invModel.seq > SWITCH_COLD_ROUNDS) led.invModel = undefined;
-        if (led.invEff && seq - led.invEff.seq > SWITCH_COLD_ROUNDS) led.invEff = undefined;
-        if (led.invWire && seq - led.invWire.seq > SWITCH_COLD_ROUNDS) led.invWire = undefined;
-        if (led.invUp && seq - led.invUp.seq > SWITCH_COLD_ROUNDS) led.invUp = undefined;
-        if (led.invKey && seq - led.invKey.seq > SWITCH_COLD_ROUNDS) led.invKey = undefined;
-        if (led.invSp && seq - led.invSp.seq > SWITCH_COLD_ROUNDS) led.invSp = undefined;
-        if (led.invProj && seq - led.invProj.seq > SWITCH_COLD_ROUNDS) led.invProj = undefined;
+        if (led.invModel && (expiredByIdle || seq - led.invModel.seq > SWITCH_COLD_ROUNDS)) led.invModel = undefined;
+        if (led.invEff && (expiredByIdle || seq - led.invEff.seq > SWITCH_COLD_ROUNDS)) led.invEff = undefined;
+        if (led.invWire && (expiredByIdle || seq - led.invWire.seq > SWITCH_COLD_ROUNDS)) led.invWire = undefined;
+        if (led.invUp && (expiredByIdle || seq - led.invUp.seq > SWITCH_COLD_ROUNDS)) led.invUp = undefined;
+        if (led.invKey && (expiredByIdle || seq - led.invKey.seq > SWITCH_COLD_ROUNDS)) led.invKey = undefined;
+        if (led.invSp && (expiredByIdle || seq - led.invSp.seq > SWITCH_COLD_ROUNDS)) led.invSp = undefined;
+        if (led.invProj && (expiredByIdle || seq - led.invProj.seq > SWITCH_COLD_ROUNDS)) led.invProj = undefined;
         if (modelSwitched) led.invModel = { seq, at: s.at, from: led.lastKnownModel ?? null, to: model! };
         if (effortSwitched) led.invEff = { seq, at: s.at, from: led.lastKnownEff ?? null, to: eff! };
         if (wireSwitched) led.invWire = { seq, at: s.at, from: led.lastKnownProto ?? null, to: proto! };
         if (upstreamSwitched) led.invUp = { seq, at: s.at, from: led.lastKnownUp ?? null, to: up! };
-        if (keySwitched) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
+        if (keyCausedDrop) led.invKey = { seq, at: s.at, from: led.lastKnownKey ?? null, to: key! };
         // #2867: a pure projection flip also sets promptSwitched (the
         // forwarded bytes did change) — opening invSp as well would let
         // the cold tail re-charge "prompt" for the proxy's own mode
@@ -2612,7 +2611,7 @@ export function noteOutboundContextEstimates(
 
 export function settleUsageReport(
     session: Session,
-    s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number; deferFoldClaim?: boolean },
+    s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number; deferFoldClaim?: boolean; at?: number },
     localTextEstimate?: number,
 ): void {
     // #793: a zero-total sample carries no information (gateway placeholder or
@@ -2777,7 +2776,7 @@ export function settleUsageReport(
     // prepare-responses, so on a non-responses settle it would leak the last
     // responses request's label into an inert-but-misleading line field.
     const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
-    const usageSample: UsageSample = { at: Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
+    const usageSample: UsageSample = { at: s.at ?? Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
     recordCacheSample(session, usageSample);
     const capture = captures.getStore();
     const sample = led.lines[led.lines.length - 1];
@@ -2834,7 +2833,7 @@ export function settleUsageReport(
                                 // Divergence is physically inside messages/contents/input[] (e.g.
                                 // Google v1internal folding m00001 at byte ~600) — never a head-region
                                 // host parameter change.
-                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : "mid";
+                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : isTailMessagePartAppend(prevSlot, curSlot) ? "tail" : "mid";
                             } else if (lcp < 1024) {
                                 curLine.bs = "head";
                             } else {

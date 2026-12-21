@@ -56,9 +56,7 @@ function turn(
     if (canonFp !== undefined) session.metadata.canonicalSysFp = { fp: canonFp, size: 1234 };
     if (mode !== undefined) session.metadata.lastResponsesMode = mode;
     noteForwardedBody(session, body, 4);
-    settleUsageReport(session, { total, reportedCached: cached, protocol: proto, upstream: "https://relay.example" }, undefined);
-    const led = (session.metadata as Record<string, { lines: Array<{ at: number }> }> & object)["cacheLedger"]!;
-    led.lines[led.lines.length - 1]!.at = at;
+    settleUsageReport(session, { total, reportedCached: cached, protocol: proto, upstream: "https://relay.example", at }, undefined);
 }
 
 type Line = { seq: number; cause?: string; sf?: number; pf?: number; cf?: number; pw?: number; pm?: string };

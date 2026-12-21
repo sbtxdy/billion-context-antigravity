@@ -509,3 +509,73 @@ test("seam detector: system/tools-only change marks sysToolsChanged + changed fi
     assert.deepEqual(evBig?.sysToolsFields, ["tools"]);
     assert.match(handleAcpCache(sBig).text, /system\/tools\[tools\] \(messages 1→2 intact\)/);
 });
+
+test("seam detector: Google tail-message parts append (consecutive user merge after stream drop) attributes provider-side, not a seam", () => {
+    const mkEnvelope = (parts: Array<{ text: string }>, reqId: string, opts?: { firstText?: string; lastRole?: string; toolsExtra?: boolean }) => ({
+        project: "p",
+        model: "gemini-4-neon-high",
+        request: {
+            contents: [
+                { role: "user", parts: [{ text: opts?.firstText ?? "u0-" + "a".repeat(2000) }] },
+                { role: "model", parts: [{ text: "m1-" + "b".repeat(2000) }] },
+                { role: opts?.lastRole ?? "user", parts },
+            ],
+            systemInstruction: { parts: [{ text: "stable-sys" }] },
+            tools: opts?.toolsExtra
+                ? [{ functionDeclarations: [{ name: "read_file" }, { name: "write_file" }] }]
+                : [{ functionDeclarations: [{ name: "read_file" }] }],
+        },
+        requestId: reqId,
+    });
+
+    // 1. Under-cap payload (both passParsed=true and passParsed=false): tail part appended to contents[N-1]
+    for (const passParsed of [true, false]) {
+        const s = makeSession();
+        const v1 = mkEnvelope([{ text: "original user prompt" }], "req-1");
+        const v2 = mkEnvelope([{ text: "original user prompt" }, { text: "continue after UND_ERR_SOCKET" }], "req-2");
+        noteForwardedBody(s, JSON.stringify(v1), 3, undefined, undefined, passParsed ? v1 : undefined);
+        settle(s, T0, 81_222, 78_353);
+        noteForwardedBody(s, JSON.stringify(v2), 3, undefined, undefined, passParsed ? v2 : undefined);
+        settle(s, T0 + 2_000, 81_279, 30_887);
+
+        const led = getCacheLedger(s);
+        assert.equal(led.agg.seamSuspects, 0, `tail part append must not cry seam (parsed=${passParsed})`);
+        assert.equal(led.agg.providerSideMisses, 1, `tail part append books providerSide (parsed=${passParsed})`);
+        assert.equal(led.lines[1]!.prov, "side");
+        if (passParsed) {
+            assert.equal(led.lines[1]!.bs, "tail", "bodyStability marks tail part append as tail, not mid");
+        }
+    }
+
+    // 2. >512 KiB capped payload with send-time fingerprints: still recognized as tail part append
+    const sBig = makeSession();
+    const big1 = mkEnvelope([{ text: "big-" + "x".repeat(550 * 1024) }], "big-1");
+    const big2 = mkEnvelope([{ text: "big-" + "x".repeat(550 * 1024) }, { text: "retry continuation" }], "big-2");
+    noteForwardedBody(sBig, JSON.stringify(big1), 3, undefined, undefined, big1);
+    settle(sBig, T0, 208_198, 203_341);
+    noteForwardedBody(sBig, JSON.stringify(big2), 3, undefined, undefined, big2);
+    settle(sBig, T0 + 2_000, 208_255, 19_921);
+    const ledBig = getCacheLedger(sBig);
+    assert.equal(ledBig.agg.seamSuspects, 0, ">512 KiB tail part append must not cry seam");
+    assert.equal(ledBig.agg.providerSideMisses, 1);
+    assert.equal(ledBig.lines[1]!.bs, "tail");
+
+    // 3. Adversarial negative cases: any edit to existing part, role flip, earlier msg rewrite, or tools change MUST stay seam-suspect
+    const negatives: Array<{ name: string; v2: Record<string, unknown> }> = [
+        { name: "edited existing part", v2: mkEnvelope([{ text: "EDITED user prompt" }, { text: "extra" }], "neg-1") },
+        { name: "role flip on last msg", v2: mkEnvelope([{ text: "original user prompt" }, { text: "extra" }], "neg-2", { lastRole: "model" }) },
+        { name: "earlier message mutated", v2: mkEnvelope([{ text: "original user prompt" }, { text: "extra" }], "neg-3", { firstText: "MUTATED-u0-" + "a".repeat(2000) }) },
+        { name: "tools mutated alongside tail part append", v2: mkEnvelope([{ text: "original user prompt" }, { text: "extra" }], "neg-4", { toolsExtra: true }) },
+    ];
+    for (const neg of negatives) {
+        const sNeg = makeSession();
+        const v1 = mkEnvelope([{ text: "original user prompt" }], "base-1");
+        noteForwardedBody(sNeg, JSON.stringify(v1), 3, undefined, undefined, v1);
+        settle(sNeg, T0, 100_000, 98_000);
+        noteForwardedBody(sNeg, JSON.stringify(neg.v2), 3, undefined, undefined, neg.v2);
+        settle(sNeg, T0 + 2_000, 100_100, 0);
+        const ledNeg = getCacheLedger(sNeg);
+        assert.equal(ledNeg.agg.seamSuspects, 1, `${neg.name} must remain a seam-suspect`);
+        assert.equal(ledNeg.agg.providerSideMisses, 0, `${neg.name} must not book providerSide`);
+    }
+});

@@ -2177,6 +2177,7 @@ export async function* runCompressLoop(
                 // indistinguishable from network noise mid-stream.
                 if (!sawDone) {
                     loopRoundFailed = true;
+                    noteUpstreamErrorForTtl(ctx.session);
                     const partialText = assistantText.length;
                     const partialReasoning = assistantReasoning.length;
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";

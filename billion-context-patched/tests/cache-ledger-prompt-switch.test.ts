@@ -36,10 +36,7 @@ function turn(session: Session, body: string, sysFp: string | undefined, at: num
     // noteSystemPromptFingerprint); the settle reads it back under the lock.
     if (sysFp !== undefined) session.metadata.systemFp = { fp: sysFp, size: 1234 };
     noteForwardedBody(session, body, 4);
-    settleUsageReport(session, { total, reportedCached: cached, protocol: proto, upstream: "https://relay.example" }, undefined);
-    // settleUsageReport stamps Date.now() — keep ledger ordering deterministic.
-    const led = (session.metadata as Record<string, { lines: Array<{ at: number }> }> & object)["cacheLedger"]!;
-    led.lines[led.lines.length - 1]!.at = at;
+    settleUsageReport(session, { total, reportedCached: cached, protocol: proto, upstream: "https://relay.example", at }, undefined);
 }
 
 function causeOf(session: Session, n: number): string | undefined {
