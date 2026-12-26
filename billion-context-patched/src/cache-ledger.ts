@@ -26,7 +26,7 @@ import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCali
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
-import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, isRawPairTailMessagePartAppend, isRetainedPrefixWarm, isTailMessagePartAppend, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps, type WirePartKind } from "./cache-ledger-shared.js";
+import { canonicalJson, captureWireFingerprints, diffSysToolsFields, extractWireEnvelope, formatSysToolsLabel, classifyRawPairTailMessagePartAppend, isRetainedPrefixWarm, classifyTailMessagePartAppend, messagesArrayBounds, messagesArrayCloseOffset, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, currentContextObservation, formatFreeWindowPruneLine, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, type ContextObservation, type FreeWindowPruneSummary, type SysToolsFieldFps, type WirePartKind } from "./cache-ledger-shared.js";
 export { currentContextObservation, canonicalJson, GEMINI4_CACHE_BLOCK_TOKENS, isGemini4Model, normalizeModelCacheIdentity, readFreeWindowPruneSummary, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_CLAMP_MAX, CALIBRATION_SAMPLE_WINDOW };
 export type { ContextObservation, FreeWindowPruneSummary };
 
@@ -209,6 +209,8 @@ interface LedgerLine {
     pm?: "plugin" | "proxy";
     /** #1536: 1 on the first KNOWN sample under a NEW daemon boot (#499 restart/refork). */
     rs?: 1;
+    /** Boot changed but the prior prefix stayed warm or had already expired. */
+    rsNoDrop?: 1;
     /** #1536: 1 when the provider reported NO cache tokens — unmeasurable, quarantined out of closure totals. */
     unk?: 1;
     /** #1891: 1 iff this sample had NO previous ledger baseline (the session's
@@ -907,18 +909,9 @@ export function noteForwardedBody(
     // Caps are BYTES (the old code-unit caps overshot them up to 3× on CJK).
     // The buffer is a fresh allocation and nothing below retains `body` itself
     // (#2923: the request string releases once this returns).
-    // #2131: hash the FULL body — the capped head alone cannot tell two payloads
-    // sharing a 512 KiB prefix apart. Re-noting a byte-identical payload (the
-    // non-streaming settle path) reuses the prior slot's count/full instead of
-    // re-deriving them.
-    // #7149 batch3-1 (delta anchoring): the byte-identical re-note inherits the
-    // prior digest via a pure byte compare — ZERO hashing on the common path.
-    // Changed/new bodies keep the full-body digest: `bd` is the ground-truth
-    // equality proof (#2131) and the ONLY equality proof once the payload
-    // exceeds BODY_FULL_CAP (nothing is retained), so a delta descriptor cannot
-    // replace it without breaking settle's be decision. View-ID anchoring is
-    // not available here — the send chokepoints hold the wire string, not the
-    // stored canonical views (those live in the storage layer).
+    // #2131/#7149: only the full bytes prove equality. Reuse the digest
+    // for an identical re-note, but share send time only in the same capture.
+    // A fallback send may be a later retry of an unsettled request.
     const buf = Buffer.from(body, "utf8");
     const transient = pendingCapture(session);
     const prior = transient.sentBody;
@@ -978,7 +971,7 @@ export function noteForwardedBody(
         order: ++captureOrder,
         requestId: "requestId" in transient ? transient.requestId : undefined,
         round: nextRound,
-        sentAt: samePayload && prior?.sentAt !== undefined ? prior.sentAt : Date.now(),
+        sentAt: samePayload && "requestId" in transient && prior?.sentAt !== undefined ? prior.sentAt : Date.now(),
         head: buf.byteLength > SEAM_BODY_CAP ? Buffer.from(buf.subarray(0, SEAM_BODY_CAP)) : buf,
         bytes: buf.byteLength,
         msgs: resolvedMsgs,
@@ -1288,7 +1281,13 @@ function isEphemeralLoopReplacement(
     );
 }
 
-function detectSeam(session: Session, led: CacheLedger): void {
+// Only the idle interval before dispatch can expire the previous prefix.
+function ledgerIdleMs(previous: number, settled: number, sent?: number): number {
+    const end = sent !== undefined && Number.isFinite(sent) ? Math.min(sent, settled) : settled;
+    return Math.max(0, end - previous);
+}
+
+function detectSeam(session: Session, led: CacheLedger, tailChange: () => ReturnType<typeof classifyTailMessagePartAppend>): void {
     const line = led.lines[led.lines.length - 1];
     if (!line || line.unk === 1 || line.missed <= 0) return;
     // #1891: a no-baseline first bill has no prior prefix to break — its miss is
@@ -1305,8 +1304,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
     const cur = pendingCapture(session).sentBody;
     const prev = session.transient?.settledBody;
     const prevSampleAt = led.lines.length >= 2 ? led.lines[led.lines.length - 2].at : line.at;
-    const gapRefAt = cur?.sentAt !== undefined && Number.isFinite(cur.sentAt) ? Math.min(cur.sentAt, line.at) : line.at;
-    const idleGapMs = Math.max(0, gapRefAt - prevSampleAt);
+    const idleGapMs = ledgerIdleMs(prevSampleAt, line.at, cur?.sentAt);
     const ttlExpired = idleGapMs > getEffectiveTtlThresholdMs(line.up, line.model);
     if (
         (line.rs === 1 || (line.kw === 1 && (cur === undefined || prev === undefined))) &&
@@ -1418,7 +1416,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
                 agg.rewindMissed += line.tr;
                 return;
             }
-            if (!sysToolsChanged && ((fpDivIdx === pLen && cLen >= pLen) || isTailMessagePartAppend(prev, cur))) {
+            if (!sysToolsChanged && ((fpDivIdx === pLen && cLen >= pLen) || tailChange())) {
                 bookProvider();
                 return;
             }
@@ -1491,7 +1489,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
                     if (!sysChanged) { bookProvider(); return; }
                 }
             }
-            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.curMsgs === f.prevMsgs && f.msgIndex === f.prevMsgs - 1 && (hasFpPair ? isTailMessagePartAppend(prev, cur) : isRawPairTailMessagePartAppend(prev.head, cur.head, INBOUND_MSG_CAP))) {
+            if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.curMsgs === f.prevMsgs && f.msgIndex === f.prevMsgs - 1 && tailChange()) {
                 bookProvider();
                 return;
             }
@@ -1614,7 +1612,7 @@ const MIN_PREFIX_RETAINED_WARM_RATIO = 0.85;
 const MIN_SIDE_COLD_GAP_MS = 180_000;
 const MAX_OBSERVED_COLD_GAP_MS = 45 * 60_000;
 
-function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = false): void {
+function observeTtlOutcome(led: CacheLedger, sentAt: number | undefined, suppressCold: () => boolean): void {
     if (led.lines.length < 2) return;
     const line = led.lines[led.lines.length - 1]!;
     const prev = led.lines[led.lines.length - 2]!;
@@ -1629,8 +1627,7 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         line.cause !== undefined || line.foldSeq !== null
     ) return;
     if (line.prov === "rewind" || line.prov === "client" || line.prov === "batch-prune" || line.prov === "emergency-truncate" || line.prov === "orphan-sweep" || line.prov === "ephemeral-loop") return;
-    const gapRefAt = sentAt !== undefined && Number.isFinite(sentAt) ? Math.min(sentAt, line.at) : line.at;
-    const gapMs = Math.max(0, gapRefAt - prev.at);
+    const gapMs = ledgerIdleMs(prev.at, line.at, sentAt);
     if (!Number.isFinite(gapMs) || gapMs < 30_000) return;
     const prefixRetainedWarm =
         prev.input > 0 &&
@@ -1639,7 +1636,6 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
     if ((line.hitPct ?? 0) >= 75 || prefixRetainedWarm) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "warm", ts: line.at });
     } else if (
-        !suppressCold &&
         line.sdtr !== 1 &&
         gapMs >= 60_000 &&
         gapMs <= MAX_OBSERVED_COLD_GAP_MS &&
@@ -1648,7 +1644,8 @@ function observeTtlOutcome(led: CacheLedger, sentAt?: number, suppressCold = fal
         // evictions and must not poison the TTL bucket.
         (line.hitPct ?? 100) <= 20 &&
         !(gapMs < MIN_SIDE_COLD_GAP_MS && line.prov !== "ttl") &&
-        (line.prov === "ttl" || line.prov === "side" || (line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail")))
+        (line.prov === "ttl" || line.prov === "side" || (line.tr > 8192 && (line.be === 1 || line.bs === "append" || line.bs === "tail"))) &&
+        !suppressCold()
     ) {
         recordTtlObservation({ upstream: line.up, model: line.model, gapMs, outcome: "cold", ts: line.at });
     }
@@ -1690,7 +1687,7 @@ export function getCacheLedger(session: Session): CacheLedger {
     return led;
 }
 
-type UsageSample = { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string; deferFoldClaim?: boolean };
+type UsageSample = { at: number; sentAt?: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string; deferFoldClaim?: boolean };
 type UsageForkRow = { at: number; S: number; sigma: number; X?: number; V?: number; Vp?: number; bid: string };
 
 function pushFold(led: CacheLedger, f: Omit<LedgerFold, "seq" | "T" | "hPct" | "requestsAfter" | "k">, closeFrom: number): void {
@@ -1921,6 +1918,9 @@ function detectEmergencyTruncateCommits(session: Session, led: CacheLedger): voi
 
 const GEMINI4_TAIL_GRANULARITY_MAX_TOKENS = 2050;
 const RESTART_OR_KEY_WARM_DUST_MAX = 64;
+function isWarmTail(model: string | undefined, residual: number): boolean {
+    return residual <= (isGemini4Model(model) ? GEMINI4_TAIL_GRANULARITY_MAX_TOKENS : RESTART_OR_KEY_WARM_DUST_MAX);
+}
 const INVALIDATION_WARN_MIN_REMAINING_TOKENS = 1000;
 
 /** Record one provider usage report into the session ledger. `input` must be
@@ -2191,15 +2191,12 @@ export function recordCacheSample(
         if (owner) owner.T += dec.compRepay;
     }
     led.sampleSeq += 1;
-    // #1847: attribute this sample's stable-prefix residual to AT MOST ONE named cause — a partition,
-    // not overlapping charges. Priority: restart drops every KV entry regardless of identity; then
-    // identity changes (model recomputes everything, wire/upstream re-route); plain TTL expiry is the
-    // unattributed remainder. A changed dimension also claims the bounded post-switch cold tail until a
-    // warm line proves re-cache — so a switch that cools several rounds is fully charged to it.
+    // #1847: claim each residual once. A switch can own the cold tail
+    // until a retained warm prefix proves re-caching or the idle TTL expires.
     const isPrefixWarm = known && isRetainedPrefixWarm(hitPct, effCached, s.input, prevLine?.input, WARM_HIT_PCT);
     const seq = led.sampleSeq;
     const deltaInput = prevLine ? s.input - prevLine.input : 0;
-    const gapSincePrevMs = prevLine ? Math.max(0, s.at - prevLine.at) : 0;
+    const gapSincePrevMs = prevLine ? ledgerIdleMs(prevLine.at, s.at, s.sentAt) : 0;
     const expiredByIdle = prevLine !== undefined && gapSincePrevMs > getEffectiveTtlThresholdMs(up, model);
     const contWithin = (inv: { seq: number } | undefined): boolean =>
         inv !== undefined && !isPrefixWarm && !expiredByIdle && seq - inv.seq <= SWITCH_COLD_ROUNDS;
@@ -2215,11 +2212,7 @@ export function recordCacheSample(
         dec.missed > 0 &&
         dec.ttlRepay > 0 &&
         dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS;
-    const warmNonDropResidual =
-        isPrefixWarm &&
-        (dec.ttlRepay <= RESTART_OR_KEY_WARM_DUST_MAX ||
-            smallDeltaTailReprocess ||
-            (isGemini4Model(model) && dec.ttlRepay <= GEMINI4_TAIL_GRANULARITY_MAX_TOKENS));
+    const warmNonDropResidual = isPrefixWarm && isWarmTail(model, dec.ttlRepay);
     const restartCausedDrop = restarted && !expiredByIdle && !warmNonDropResidual;
     const keyCausedDrop = keySwitched && !expiredByIdle && !warmNonDropResidual;
     // A fresh change on THIS line outranks any prior-line continuation; among fresh changes use the fixed
@@ -2246,6 +2239,15 @@ export function recordCacheSample(
             : contWithin(led.invWire) ? "wire"
             : contWithin(led.invUp) ? "upstream"
             : null;
+    // Bootstrap a legacy aggregate before eviction, even on a model switch.
+    // A Claude-only window need not be rescanned on every append.
+    const agg = led.agg;
+    const retiring = LEDGER_LINES_CAP > 0 ? led.lines.length + 1 - LEDGER_LINES_CAP : 0;
+    if ((isGeminiLongContextModel(model) && s.input > 0) || (!agg.geminiLongContext && retiring > 0 &&
+        led.lines.slice(0, retiring).some(l => !l.model || isGeminiLongContextModel(l.model)))) {
+        const base = agg.geminiLongContext ?? summarizeGeminiLongContextLines(led.lines);
+        agg.geminiLongContext = recordGeminiLongContextTurn(base, { input: s.input, cached: effCached, model });
+    }
     led.lines.push({
         seq: led.sampleSeq,
         at: s.at,
@@ -2274,24 +2276,17 @@ export function recordCacheSample(
         cf: !promptSwitched && canonSwitched ? 1 : undefined,
         pm: s.mode,
         rs: restarted ? 1 : undefined,
+        rsNoDrop: restarted && !restartCausedDrop ? 1 : undefined,
         unk: known ? undefined : 1,
         nb: noBaseline ? 1 : undefined,
         ...(smallDeltaTailReprocess ? { sdtr: 1 as const } : {}),
         cause: known && cause !== null ? cause : undefined,
     });
-    // Bound the metadata-resident history (see LEDGER_LINES_CAP).
-    if (LEDGER_LINES_CAP > 0 && led.lines.length > LEDGER_LINES_CAP) {
-        led.lines.splice(0, led.lines.length - LEDGER_LINES_CAP);
-    }
+    if (retiring > 0) led.lines.splice(0, retiring);
     pruneOldLineForensics(led.lines);
     led.lastBoot = BOOT_ID;
-    const agg = led.agg;
     agg.requests += 1;
     agg.output += s.output ?? 0;
-    if (isGeminiLongContextModel(model) && s.input > 0) {
-        const base = agg.geminiLongContext ?? (led.lines.length > 1 ? summarizeGeminiLongContextLines(led.lines.slice(0, -1)) : undefined);
-        agg.geminiLongContext = recordGeminiLongContextTurn(base, { input: s.input, cached: effCached, model });
-    }
     if (!known) {
         // Unmeasurable: quarantine the whole billed prefix out of the closure.
         agg.unknownInput += s.input;
@@ -2774,11 +2769,10 @@ export function settleUsageReport(
     // recordCacheSample can tell a host-side prompt rewrite from bili's own
     // projection/mode switch (responses lane only; other lanes omit both).
     const curCanonFp = canonicalSysFpForSettle(session, s.protocol);
-    // Same lane-gate as the canon slot above: the mode stamp is written only by
-    // prepare-responses, so on a non-responses settle it would leak the last
-    // responses request's label into an inert-but-misleading line field.
+    // Only the responses lane stamps the mode. Other lanes may hold a stale value.
     const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
-    const usageSample: UsageSample = { at: s.at ?? Date.now(), input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
+    const curSlot = pendingCapture(session).sentBody;
+    const usageSample: UsageSample = { at: s.at ?? Date.now(), sentAt: curSlot?.sentAt, input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
     recordCacheSample(session, usageSample);
     const capture = captures.getStore();
     const sample = led.lines[led.lines.length - 1];
@@ -2787,14 +2781,20 @@ export function settleUsageReport(
         sample.captureRound = capture.round;
     }
     pruneOldLineForensics(led.lines);
-    // #2131: per-call body-stability proof on the just-recorded line — the same
-    // pairing detectSeam uses (this request's forwarded body vs the previous
-    // settled one), so "prefix unchanged between calls" is stored data, not an
-    // interpretation. Digest equality decides; the LCP offset localizes where
-    // a divergence started when both full bodies were retained.
-    const curSlot = pendingCapture(session).sentBody;
+    // Compare the exact sent pair used by detectSeam. A digest proves
+    // equality even beyond the full-body cap, where no LCP is available.
     let curLine: LedgerLine | undefined;
     let prevSlot: SeamSlot | undefined;
+    // Share #3159 evidence across forensics and TTL. Never parse a clipped
+    // head or pay for raw fingerprints unless a seam or cold sample needs it.
+    let tailKind: ReturnType<typeof classifyTailMessagePartAppend> | null = null;
+    const tailChange = () => {
+        if (tailKind !== null) return tailKind;
+        if (!prevSlot || !curSlot || prevSlot.digest === curSlot.digest) return undefined;
+        if (prevSlot.msgFps?.length && curSlot.msgFps?.length) tailKind = classifyTailMessagePartAppend(prevSlot, curSlot);
+        else if (prevSlot.full && curSlot.full) tailKind = classifyRawPairTailMessagePartAppend(prevSlot.full, curSlot.full, INBOUND_MSG_CAP);
+        return tailKind ?? undefined;
+    };
     if (curSlot !== undefined) {
         curLine = led.lines[led.lines.length - 1];
         if (curLine !== undefined) {
@@ -2835,7 +2835,7 @@ export function settleUsageReport(
                                 // Divergence is physically inside messages/contents/input[] (e.g.
                                 // Google v1internal folding m00001 at byte ~600) — never a head-region
                                 // host parameter change.
-                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : isTailMessagePartAppend(prevSlot, curSlot) ? "tail" : "mid";
+                                curLine.bs = isMidInsertionAppend(prevSlot.full, curSlot.full, lcp) ? "append" : prevSlot.msgFps?.length && curSlot.msgFps?.length && tailChange() ? "tail" : "mid";
                             } else if (lcp < 1024) {
                                 curLine.bs = "head";
                             } else {
@@ -2865,7 +2865,7 @@ export function settleUsageReport(
     // #1592-family seam forensics: pair this settle with the body that was
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.
-    detectSeam(session, led);
+    detectSeam(session, led, tailChange);
     if (
         curLine !== undefined &&
         curLine.bs === "mid" &&
@@ -2890,7 +2890,9 @@ export function settleUsageReport(
     if (hadUpstreamError && s.total > 0 && session.transient) {
         delete session.transient.upstreamErrorSinceLastSettle;
     }
-    observeTtlOutcome(led, curSlot?.sentAt, hadUpstreamError);
+    observeTtlOutcome(led, curSlot?.sentAt, () => hadUpstreamError || tailChange() === "reorder" ||
+        (!!prevSlot && !!curSlot && prevSlot.digest !== curSlot.digest && (!prevSlot.full || !curSlot.full) &&
+         !(prevSlot.msgFps?.length && curSlot.msgFps?.length)));
     const pending = pendingCapture(session);
     const settled = session.transient ??= {};
     const seamBody = pending.sentBody;
@@ -3147,12 +3149,23 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         return evs;
     };
     const restartEvents: ModelSwitchEvent[] = [];
-    for (const l of led.lines) {
-        if (l.rs !== 1 || l.unk === 1) continue;
+    // Only pre-attribution rows can consume the balance left by explicit drops.
+    let legacyDrops = a.restartDrops;
+    for (const l of led.lines) if (l.cause === "restart") legacyDrops--;
+    for (const [i, l] of led.lines.entries()) {
+        if (l.cause !== undefined) legacyDrops = 0;
+        if (l.rs !== 1 || l.rsNoDrop === 1 || l.unk === 1) continue;
         if (l.cause !== undefined && l.cause !== "restart") continue;
-        const legacyPrefixWarm = isRetainedPrefixWarm(l.hitPct, l.cached, l.input, Math.max(0, l.input - l.nc), WARM_HIT_PCT);
-        if (l.cause === undefined && (a.restartDrops === 0 || l.prov === "ttl" || l.sdtr === 1 || (legacyPrefixWarm && l.tr <= RESTART_OR_KEY_WARM_DUST_MAX))) continue;
-        restartEvents.push({ seq: l.seq, at: l.at, from: null, to: "(restart)", input: l.input, cached: l.cached, hitPct: l.hitPct ?? 0, attributed: l.cause === "restart" || l.cause === undefined ? l.tr : 0 });
+        if (l.cause === undefined) {
+            const prev = led.lines[i - 1];
+            if (!prev || legacyDrops <= 0 || l.prov === "ttl" || l.sdtr === 1) continue;
+            // Legacy attribution used settlement times. A clipped predecessor
+            // cannot prove that the restart occurred inside the idle window.
+            if (l.at - prev.at > getEffectiveTtlThresholdMs(l.up, l.model)) continue;
+            if (isRetainedPrefixWarm(l.hitPct, l.cached, l.input, prev.input, WARM_HIT_PCT) && isWarmTail(l.model, l.tr)) continue;
+            legacyDrops--;
+        }
+        restartEvents.push({ seq: l.seq, at: l.at, from: null, to: "(restart)", input: l.input, cached: l.cached, hitPct: l.hitPct ?? 0, attributed: l.tr });
     }
     const batchPruneMissed = a.batchPruneMissed ?? 0;
     const ephemeralLoopMissed = a.ephemeralLoopMissed ?? 0;
@@ -3718,11 +3731,3 @@ function formatInvalidation(r: BiliCacheReport): string {
     }
     return out.join("\n");
 }
-
-// ── Egress usage replay: reconstruct the ledger from the event stream ──
-// Called on session load for egress-on sessions whose in-memory ledger is
-// empty (fresh process). Re-applies the stream verbatim:
-//   M — arm the boot sentinel (any value ≠ BOOT_ID) so the following sample
-//       fires rs=1 exactly as it did live;
-//   F — re-push the fold via pushFold with closeFrom=0 (processing in
-//       op_seq order keeps "only the last push stays open", which is the

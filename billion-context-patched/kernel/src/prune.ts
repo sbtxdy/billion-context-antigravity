@@ -1,4 +1,5 @@
 import { activeBlocks, coveredMessageIds } from "./state.js";
+import { needsGoogleToolCall } from "./media-refs.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 import {
   findStaleLineFormCallIds,
@@ -173,10 +174,39 @@ export function prune(
     }
   }
 
+  // Replacing an attachment changes the result ID, but the same arguments
+  // keep the call ID. Keep its actual partner in this view only, otherwise
+  // orphan removal would silently discard the replacement. Never unhide a
+  // whole duplicate family or mutate durable coverage.
+  const seqIntervals = coveredSeqIntervals(state);
+  const hiddenCalls = new Map<string, number>();
+  const pairedCalls = new Set<number>();
   const baseIndexById = new Map<string, number>();
   const summaryIndexById = new Map<string, number>();
   messages.forEach((message, index) => {
     const base = baseIdOf(message.id);
+    const callId = message.toolCallId;
+    // Google emits a group of calls followed by a group of results. Never
+    // reopen a folded call for an orphan reusing its ID in another turn.
+    if (hiddenCalls.size && message.contentType !== "tool-result" &&
+        (message.contentType !== "tool-call" || messages[index - 1]?.contentType === "tool-result")) {
+      hiddenCalls.clear();
+    }
+    if (callId && message.contentType === "tool-call") {
+      if ((coveredBases.has(base) || isCoveredBySeq(message.ledgerSeq, seqIntervals)) &&
+          !isCompressTool(message.toolName ?? "")) hiddenCalls.set(callId, index);
+      else hiddenCalls.delete(callId);
+    } else if (callId && message.contentType === "tool-result" && hiddenCalls.size) {
+      const callIndex = hiddenCalls.get(callId);
+      if (callIndex !== undefined && messages[callIndex]!.toolName === message.toolName &&
+          !coveredBases.has(base) && !isCoveredBySeq(message.ledgerSeq, seqIntervals) &&
+          needsGoogleToolCall(message)) {
+        // #3046: an earlier, folded result can be a progress update.
+        // Only consume this pairing once the call is actually visible.
+        pairedCalls.add(callIndex);
+        hiddenCalls.delete(callId);
+      }
+    }
     const existing = baseIndexById.get(base);
     if (existing === undefined || index < existing)
       baseIndexById.set(base, index);
@@ -248,7 +278,8 @@ export function prune(
           messages,
           coveredBases,
           // #4316 layer 3: positional claims, built once per prune pass.
-          coveredSeqIntervals(state),
+          seqIntervals,
+          pairedCalls,
           firstUserIndex,
           anchors,
           knownSummaryIds,
@@ -471,6 +502,7 @@ function rebuildMessages(
   // #4316 layer 3: exact ledger-interval claims of active blocks (positional
   // coverage, immune to id churn), threaded from prune().
   seqIntervals: Array<{ start: number; end: number }>,
+  pairedCalls: ReadonlySet<number>,
   firstUserIndex: number,
   anchors: SummaryAnchor[],
   knownSummaryIds: Set<string>,
@@ -547,6 +579,10 @@ function rebuildMessages(
         result.push(messages[k]!);
       }
       index = firstUserPinEnd - 1;
+      continue;
+    }
+    if (pairedCalls.has(index)) {
+      result.push(messages[index]!);
       continue;
     }
     if (isCovered(messages[index]!.id, coveredBases)) continue;

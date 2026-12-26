@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { googleToCore, type GoogleRequestBody } from "../src/wire/google.js";
-import { CANONICAL_IMAGE_TEXT } from "../src/wire/identity.js";
+import { coreToGoogle, googleToCore, type GooglePart, type GoogleRequestBody } from "../src/wire/google.js";
+import { CANONICAL_IMAGE_TEXT, deriveCanonicalMessageId } from "../src/wire/identity.js";
 
 /**
  * #3642 canonical core identity (Google wire): identity is derived from
@@ -156,4 +156,184 @@ test("#3751: byte-identical images share the base id and split via the _N ordina
   assert.equal(msgs.length, 2);
   assert.match(msgs[0]!.id, /^h_[0-9a-f]+$/, "first duplicate: bare base");
   assert.match(msgs[1]!.id, /^h_[0-9a-f]+_1$/, "second duplicate: _1 ordinal");
+});
+
+test("#3751: functionResponse.parts media content-addresses each tool result so evicting earlier images never shifts sibling ids", () => {
+  const mkResp = (id: string, part: object) => ({
+    role: "user" as const,
+    parts: [
+      {
+        functionResponse: {
+          id,
+          name: "read_file",
+          response: { output: "Showing binary file of type image/png" },
+          parts: [part],
+        },
+      },
+    ],
+  });
+
+  const full = googleToCore({
+    contents: [
+      mkResp("c1", { inlineData: { mimeType: "image/png", data: "SU1HX0E=" } }),
+      mkResp("c2", { inlineData: { mimeType: "image/png", data: "SU1HX0I=" } }),
+      mkResp("c3", { inline_data: { mime_type: "image/jpeg", data: "SU1HX0M=" } }),
+      mkResp("c4", { fileData: { mimeType: "image/png", fileUri: "gs://bucket/a.png" } }),
+      mkResp("c5", { file_data: { mime_type: "image/png", file_uri: "gs://bucket/b.png" } }),
+    ],
+  }).msgs;
+
+  assert.equal(full.length, 5);
+  assert.equal(new Set(full.map((m) => m.id)).size, 5, "all 5 distinct media tool results must have distinct ids");
+  for (const m of full) assert.match(m.id, /^h_[0-9a-f]{16}$/, "no positional _N collision suffix");
+
+  // Evicting the first two tool results must leave siblings 3..5 byte-identical
+  const afterEvict = googleToCore({
+    contents: [
+      { role: "user", parts: [{ functionResponse: { id: "c1", name: "read_file", response: { output: "[evicted]" } } }] },
+      mkResp("c3", { inlineData: { mimeType: "image/jpeg", data: "SU1HX0M=" } }),
+      mkResp("c4", { fileData: { mimeType: "image/png", fileUri: "gs://bucket/a.png" } }),
+      mkResp("c5", { file_data: { mime_type: "image/png", file_uri: "gs://bucket/b.png" } }),
+    ],
+  }).msgs;
+
+  assert.equal(afterEvict[1]!.id, full[2]!.id, "inlineData and inline_data match and stay immune to earlier evictions");
+  assert.equal(afterEvict[2]!.id, full[3]!.id, "fileData id stays identical after earlier evictions");
+  assert.equal(afterEvict[3]!.id, full[4]!.id, "file_data id stays identical after earlier evictions");
+});
+
+test("#3751: functionResponse.parts duplicates split via _N, multi-part order matters, and text-only tool results keep legacy ids", () => {
+  const dupMsgs = googleToCore({
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "c1",
+              name: "read_file",
+              response: { output: "Showing binary file of type image/png" },
+              parts: [{ inlineData: { mimeType: "image/png", data: IMG_DATA } }],
+            },
+          },
+          {
+            functionResponse: {
+              id: "c2",
+              name: "read_file",
+              response: { output: "Showing binary file of type image/png" },
+              parts: [{ inlineData: { mimeType: "image/png", data: IMG_DATA } }],
+            },
+          },
+        ],
+      },
+    ],
+  }).msgs;
+  assert.match(dupMsgs[0]!.id, /^h_[0-9a-f]{16}$/);
+  assert.equal(dupMsgs[1]!.id, `${dupMsgs[0]!.id}_1`, "true duplicate media tool results still split via _1");
+
+  const multiAB = googleToCore({
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "m1",
+              name: "read_file",
+              response: { output: "two images" },
+              parts: [
+                { inlineData: { mimeType: "image/png", data: "QUFB" } },
+                { inlineData: { mimeType: "image/png", data: "QkJC" } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  }).msgs[0]!;
+  const multiBA = googleToCore({
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "m2",
+              name: "read_file",
+              response: { output: "two images" },
+              parts: [
+                { inlineData: { mimeType: "image/png", data: "QkJC" } },
+                { inlineData: { mimeType: "image/png", data: "QUFB" } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  }).msgs[0]!;
+  assert.notEqual(multiAB.id, multiBA.id, "multi-part media fingerprint preserves part order");
+
+  // Text-only functionResponse (no parts or pure text parts) must keep exact pre-existing id
+  const expectedLegacy = deriveCanonicalMessageId("tool", "tool-result", "ok", { toolName: "bash" });
+  const plainFr = googleToCore({
+    contents: [{ role: "user", parts: [{ functionResponse: { id: "t1", name: "bash", response: { output: "ok" } } }] }],
+  }).msgs[0]!;
+  const textPartsFr = googleToCore({
+    contents: [
+      {
+        role: "user",
+        parts: [{ functionResponse: { id: "t2", name: "bash", response: { output: "ok" }, parts: [{ text: "extra" }] } }],
+      },
+    ],
+  }).msgs[0]!;
+  assert.equal(plainFr.id, expectedLegacy);
+  assert.equal(textPartsFr.id, expectedLegacy);
+});
+
+test("#3751: standalone non-image leftover media (PDF inlineData / fileData) gets content-addressed ids without sibling shift", () => {
+  const twoPdfs = googleToCore({
+    contents: [
+      { role: "user", parts: [{ inlineData: { mimeType: "application/pdf", data: "JVBERi0xLjQKX0E=" } }] },
+      { role: "model", parts: [{ text: "ack" }] },
+      { role: "user", parts: [{ inlineData: { mimeType: "application/pdf", data: "JVBERi0xLjQKX0I=" } }] },
+    ],
+  }).msgs;
+  const pdfA = twoPdfs[0]!;
+  const pdfB = twoPdfs[2]!;
+  assert.notEqual(pdfA.id, pdfB.id);
+  assert.match(pdfB.id, /^h_[0-9a-f]{16}$/);
+
+  const onlySecond = googleToCore({
+    contents: [
+      { role: "user", parts: [{ inlineData: { mimeType: "application/pdf", data: "JVBERi0xLjQKX0I=" } }] },
+    ],
+  }).msgs[0]!;
+  assert.equal(onlySecond.id, pdfB.id, "deleting earlier standalone PDF must not shift later PDF id");
+});
+
+test("#3751: mixed attachment ids follow payloads across signed text and images without moving parts", () => {
+  const text = { text: "compare", thoughtSignature: "signed" };
+  const image = { inlineData: { mimeType: "image/png", data: IMG_DATA } };
+  const pdf = { fileData: { mimeType: "application/pdf", fileUri: "gs://bucket/a.pdf" } };
+  const replacement = { file_data: { mime_type: "application/pdf", file_uri: "gs://bucket/b.pdf" } };
+  const decode = (parts: GooglePart[]) => googleToCore({ contents: [{ role: "user", parts }] }).msgs;
+  const id = (part: GooglePart) => decode([part])[0]!.id;
+  const before = decode([text, pdf]);
+  const after = decode([text, replacement]);
+  assert.notDeepEqual(before.map((m) => m.id), after.map((m) => m.id), "replacing a PDF invalidates its old fold identity");
+  assert.equal(before.length, 1, "trailing PDF remains on the text sidecar");
+  assert.equal(after.length, 1);
+  for (const [messages, file] of [[before, pdf], [after, replacement]] as const) {
+    assert.notEqual(messages[0]!.id, id(text));
+    assert.notEqual(messages[0]!.id, id(file));
+    assert.deepEqual(coreToGoogle(messages), [{ role: "user", parts: [text, file] }]);
+  }
+  for (const parts of [[pdf, text, image, replacement], [text, image, pdf], [image, pdf, text]]) {
+    const msgs = decode(parts);
+    assert.deepEqual(msgs.map((m) => m.id), parts.map(id));
+    assert.deepEqual(coreToGoogle(msgs), [{ role: "user", parts }]);
+  }
+  const combined = before[0]!.id;
+  assert.deepEqual(decode([pdf, text, pdf, text, pdf, text]).map((m) => m.id),
+    [id(pdf), combined, `${combined}_1`, id(text)]);
 });

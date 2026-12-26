@@ -51,6 +51,30 @@ function asObj(v: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+export function isGoogleMediaPart(part: Record<string, unknown>): boolean {
+  return (
+    part.inlineData != null ||
+    part.inline_data != null ||
+    part.fileData != null ||
+    part.file_data != null ||
+    part.videoMetadata != null
+  );
+}
+
+/** A changed result with its own media identity, or a result paired by
+ *  position after a trim, cannot be matched by text or call ID alone. */
+export function needsGoogleToolCall(message: CoreMessage): boolean {
+  if (message.contentType !== "tool-result") return false;
+  const part = asObj((message as MediaSidecar).rawGoogleParts?.[0]);
+  const fr = asObj(part?.functionResponse);
+  if (!fr) return false;
+  if (!fr.id && /^h_[0-9a-f]{16}(?:_\d+)?$/.test(message.toolCallId ?? "")) return true;
+  return Array.isArray(fr.parts) && fr.parts.some((p) => {
+    const sub = asObj(p);
+    return sub !== undefined && isGoogleMediaPart(sub);
+  });
+}
+
 /** Inline-bytes test mirroring protected.ts / parseDataUrl's shape: only
  *  data: URLs hold recoverable bytes — everything else is a REFERENCE. */
 function isInlineDataUrl(u: unknown): boolean {

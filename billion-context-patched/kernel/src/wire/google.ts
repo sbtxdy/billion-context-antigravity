@@ -4,6 +4,7 @@ import {
   CANONICAL_IMAGE_TEXT,
   canonicalToolArgs,
   deriveCanonicalMessageId,
+  googlePartsMediaFingerprint,
   imageMediaFingerprint,
 } from "./identity.js";
 import type { BiliMessage } from "./bili-message.js";
@@ -130,11 +131,12 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       } else if (queue && queue.length > 0) {
         paired = queue.shift();
       }
-      // #3642: canonical result identity = toolName + text. The wire id /
-      // pairing id stays on the toolCallId FIELD (pairing is untouched) but
-      // is out of the seed — it is transport plumbing, not content.
+      // #3642/#3751: canonical result identity = toolName + text (+ nested media
+      // fingerprint when fr.parts carries inlineData/fileData); wire id stays on toolCallId only.
+      const mediaFingerprint = googlePartsMediaFingerprint(fr.parts);
       const base = deriveCanonicalMessageId("tool", "tool-result", text, {
         toolName: fr.name,
+        ...(mediaFingerprint !== undefined ? { mediaFingerprint } : {}),
       });
       const id = clusters.next(base);
       msgs.push({
@@ -173,37 +175,34 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
     }
 
     const rest = parts.filter(isContentPart);
-    // 3. The content's own text/media cores — #3642 canonical granularity:
-    //    every part is its own core (the anthropic codec's model), so the
-    //    same logical conversation yields the same core array in every
-    //    protocol. Each text part is a text core seeded on its own bytes;
-    //    each media part (inlineData/fileData) is an image core carrying the
-    //    canonical "[image]" marker with the raw part as its byte-fidelity
-    //    sidecar. coreToGoogle's role-alternation accumulator merges the
-    //    same-side run back into one content whose parts array preserves the
-    //    part objects verbatim. A content made only of functionResponse
-    //    parts yields none (its parts ride on the tool cores).
-    let lastTextCore: BiliMessage | null = null;
-    let leftover: GooglePart[] = [];
+    // 3. Keep contiguous sidecars with the preceding text (#3939).
+    // Flush before the next text/image, so an attachment never crosses a
+    // sibling. Derive the ID only once the whole run's payloads are known.
+    let run: GooglePart[] = [];
+    const flushRun = () => {
+      if (run.length === 0) return;
+      const first = run[0]!;
+      const text = typeof first.text === "string" ? first.text : "";
+      const role = isModel ? "assistant" : "user";
+      const mediaFingerprint = googlePartsMediaFingerprint(run);
+      const base = deriveCanonicalMessageId(role, "text", text, { mediaFingerprint });
+      msgs.push({
+        id: clusters.next(base),
+        role,
+        contentType: "text",
+        text,
+        rawGoogleParts: run,
+        ...signatureField(
+          "googleThoughtSignature",
+          typeof first.text === "string" ? googleThoughtSignatureOf(first) : undefined,
+        ),
+      });
+      run = [];
+    };
     for (const part of rest) {
       if (typeof part.text === "string" && part.thought !== true) {
-        const base = deriveCanonicalMessageId(
-          isModel ? "assistant" : "user",
-          "text",
-          part.text,
-        );
-        lastTextCore = {
-          id: clusters.next(base),
-          role: isModel ? "assistant" : "user",
-          contentType: "text",
-          text: part.text,
-          rawGoogleParts: [part],
-          ...signatureField(
-            "googleThoughtSignature",
-            googleThoughtSignatureOf(part),
-          ),
-        };
-        msgs.push(lastTextCore);
+        flushRun();
+        run.push(part);
         continue;
       }
       const inlineCamel = part.inlineData;
@@ -227,6 +226,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
         inlineMime.trim().toLowerCase().startsWith("image/") &&
         inlineData !== undefined
       ) {
+        flushRun();
         const base = deriveCanonicalMessageId(
           isModel ? "assistant" : "user",
           "text",
@@ -248,37 +248,9 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
         });
         continue;
       }
-      // Other opaque content parts (fileData, executableCode, …) attach to
-      // the PRECEDING text core's raw sidecar so the verbatim rebuild keeps
-      // them in place; with no text core to host them they wait, and a
-      // message with leftovers but no text core keeps the legacy fallback
-      // shape (one core, joined text — possibly "" — all leftovers raw).
-      if (lastTextCore) {
-        lastTextCore.rawGoogleParts = [
-          ...(lastTextCore.rawGoogleParts ?? []),
-          part,
-        ];
-      } else {
-        leftover = [...leftover, part];
-      }
+      run.push(part);
     }
-    if (leftover.length > 0) {
-      const text = textPartsOf(leftover)
-        .map((p) => p.text ?? "")
-        .join("\n");
-      const base = deriveCanonicalMessageId(
-        isModel ? "assistant" : "user",
-        "text",
-        text,
-      );
-      msgs.push({
-        id: clusters.next(base),
-        role: isModel ? "assistant" : "user",
-        contentType: "text",
-        text,
-        rawGoogleParts: leftover,
-      });
-    }
+    flushRun();
 
     // 4. Function calls last, so a call core sits immediately before the
     //    tool-result cores that answer it. Without a wire id the

@@ -15,11 +15,12 @@ import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { excludeDeadRefRanges } from "../live-ranges.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
+import { googleMediaSnapshot, stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { clearNudgeIdleSuppression, nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, rollbackBreakerRescued, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, evaluateV1CheckpointWitnessPreTurn, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
-import { getStore } from "../persist.js";
+import { getStore, SessionStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, absorbToolsFor, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
@@ -28,7 +29,6 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
-import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { redactSecretsInText } from "../secret-redact.js";
@@ -277,9 +277,7 @@ export async function prepareGoogle(
     // in processTurn, Prepared and countTokens) — the knob was dead config on /v1beta.
     const renderStrategy = knobRenderNone() ? "none" : "text-only";
 
-    // #2798: google previously only stripped chain carriers — panels, status
-    // marker lines and report bodies rode the rebuild unseen (the old generic
-    // walk cannot read content.parts). stripRawStage owns the google walk.
+    // Strip marker artifacts before deriving content IDs (#2798).
     const markerCounts = stripRawStage(parsed, "google");
     logRawStripCounts(markerCounts, log, sessionId);
 
@@ -295,20 +293,23 @@ export async function prepareGoogle(
     let bpRollback: BatchPruneRollbackSnapshot | undefined;
     try {
         const coreOut = googleToCore(parsed);
-        let msgs = coreOut.msgs;
+        let media = stabilizeGoogleStrippedMediaToolResults(session, coreOut.msgs, { readonly: isTitleGen });
+        let msgs = media.messages;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;
         originalMessages = msgs;
-        const rawInboundMessages = msgs;
+        let rawInboundMessages = msgs;
         let renderMsgs = msgs;
-        judgeBaseline = undefined;
-        // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
-        // previously-unknown id, which would make rewrite detection read 1.0.
+        // Capture before processTurn assigns refs, or the rewrite detector always sees 100%.
         let knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const inboundImageTokens = imageReserveFor(session, "google", parsed, opts, upstreamOrigin, model);
         let { tokens: tokenCount, source: tokenCountSource, postRebuildAnchor, reflectsReplay } = effectiveTokenCountDetailed(session, renderMsgs, inboundImageTokens);
         const refreshPostRebaseState = (): void => {
             knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
+            media = stabilizeGoogleStrippedMediaToolResults(session, coreOut.msgs);
+            msgs = media.messages;
+            rawInboundMessages = msgs;
+            originalMessages = msgs;
             renderMsgs = msgs;
             judgeBaseline = undefined;
             ({ tokens: tokenCount, source: tokenCountSource, postRebuildAnchor, reflectsReplay } = effectiveTokenCountDetailed(session, renderMsgs, inboundImageTokens));
@@ -456,16 +457,16 @@ export async function prepareGoogle(
         const prevCcrRawIds = deferTruncateToPostSnip
             ? new Set<string>(Object.values(contentStoreOf(session)?.byRef ?? {}).map((e) => e.rawId))
             : null;
-        // Replay previously committed batch-prune stubs onto renderMsgs BEFORE
-        // core.processTurn (while preserving originalMessages verbatim) so
-        // recommendation ranges and pendingT1 reflect live wire sizes instead of
-        // already-snipped excludeTools (e.g. read_file) or dedup-read stubs.
+        // Project receipts before processTurn so recommendations use live wire
+        // sizes while originalMessages retains the actual client resend.
+        const recoverableRefs = new Set(session.incomingImageIndex?.keys());
         let preReplayedSavingsTokens = 0;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true && session.metadata.batchPrune) {
             const preBpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             if (Object.keys(preBpLedger.committed).length > 0) {
                 const preReplay = replayBatchPruneCommitted(renderMsgs as BiliMessage[], preBpLedger, {
                     refByRawId: session.state.messageRefs.byRaw,
+                    recoverableRefs,
                     contentStore: contentStoreOf(session),
                     retrieveToolName: retrieveToolName(session),
                     maxHeadChars: resolvedCfg.ccr?.maxHeadChars,
@@ -672,8 +673,8 @@ export async function prepareGoogle(
         // snapshotMessages first: the persist build reads session.lastMessages
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message).
-        snapshotMessages(session, originalMessages);
-        if (ingestCleanDirty) markDirty(session);
+        snapshotMessages(session, googleMediaSnapshot(rawInboundMessages, originalMessages));
+        if (ingestCleanDirty || media.dirty) markDirty(session);
         snapFlush = await SessionStore.flushOrSkip(session);
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -930,7 +931,6 @@ export async function prepareGoogle(
         bpRollback = !isTitleGen ? captureBatchPruneRollback(session, internalRebuild === true) : undefined;
         if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true) {
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
-            const recoverableRefs = session.incomingImageIndex ? new Set(session.incomingImageIndex.keys()) : new Set<string>();
             const imageBilling = imageBillingFor(opts, upstreamOrigin);
             const imageCap = imageTokenCapFor(opts, upstreamOrigin);
             const latchedForPrune = readAllLatchedEntries(session.metadata, session.transient);
@@ -1600,7 +1600,7 @@ export function prepareGoogleCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
-        const { msgs } = googleToCore(parsed);
+        const msgs = stabilizeGoogleStrippedMediaToolResults(session, googleToCore(parsed).msgs, { readonly: true }).messages;
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
         const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session), absorbViewMode: "inline-summary" });

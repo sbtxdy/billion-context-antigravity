@@ -2,7 +2,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { IngestSessionInput, MessageRow, StoreHost } from "./store-types.js";
 import { putContent, releaseContent } from "./store-cas.js";
-import { probeIngestBoundary, remapPlanToAbsolute } from "./store-ingest-remap.js";
+import { forgetMediaProof, probeIngestBoundary, remapPlanToAbsolute } from "./store-ingest-remap.js";
 
 /** #3248 lane-ownership probe for the message sweep (#3285): every ext
  *  key the incremental lane persists is "inc:"-prefixed, so any such key
@@ -26,6 +26,14 @@ export function resolveAndRetireMessages(
     let messages: MessageRow[];
     let watermark: number | null;
     let existingActiveSeqs: Set<number> | undefined;
+    // A host can resend a result without media after it slid out of the
+    // window. Any same-id tool result needs the full path to distinguish
+    // a tombstone, a safe in-place media repair and a different call.
+    let knownResult: ReturnType<SqliteDatabase["prepare"]> | undefined;
+    const hasToolResultId = (id: string) => {
+        knownResult ??= host.db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ?");
+        return knownResult.get(s.sessionId, id) !== undefined;
+    };
     if (reanchor) {
         // #7474 window re-anchor: the pf-window lane persists a
         // SLIDING tail window, so the delta planner's strict-append
@@ -86,6 +94,7 @@ export function resolveAndRetireMessages(
                 anchoredSeqs.add(row.seq);
                 anchored++;
             } else {
+                if (m.kind === "tool-result" && hasToolResultId(m.msgId)) return null;
                 mapped.push({ m, abs: ++nextSeq });
             }
         }
@@ -123,7 +132,9 @@ export function resolveAndRetireMessages(
             // #4390: join on identity (position-independent). Retired
             // rows count as existing — a rewind-redo falls back to the
             // full path, which reactivates the tombstone in place.
-            if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return null;
+            if (m.kind === "tool-result") {
+                if (hasToolResultId(m.msgId)) return null;
+            } else if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return null;
         }
         // Placeholder→absolute renumber: the plan emitted
         // watermark+1.. under the aligned assumption; anchoring at
@@ -181,8 +192,8 @@ export function resolveAndRetireMessages(
                 incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
             }
             const staleRows = host.db
-                .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")
-                .all(s.sessionId) as { seq: number; msg_id: string; identity: string; retired_at: number | null }[];
+                .prepare("SELECT seq, msg_id, kind, identity, retired_at FROM messages WHERE session_id = ?")
+                .all(s.sessionId) as { seq: number; msg_id: string; kind: string; identity: string; retired_at: number | null }[];
             for (const row of staleRows) {
                 if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
                     // #4390 rewind-redo: the identity came back —
@@ -224,6 +235,7 @@ export function resolveAndRetireMessages(
                 host.db
                     .prepare("UPDATE messages SET retired_at = ? WHERE session_id = ? AND seq = ? AND retired_at IS NULL")
                     .run(Date.now(), s.sessionId, row.seq);
+                if (row.kind === "tool-result") forgetMediaProof(host, s.sessionId, row.seq);
                 const retiredMedia = host.db
                     .prepare("SELECT media_hash FROM message_media WHERE session_id = ? AND seq = ?")
                     .all(s.sessionId, row.seq) as { media_hash: string }[];

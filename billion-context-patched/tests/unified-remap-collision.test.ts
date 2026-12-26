@@ -217,3 +217,145 @@ test("#4793 regression guard: plain repair (no sibling holder) converges and re-
         fx.closeAll();
     }
 });
+
+test("stripped Google functionResponse.parts adopts in-place at original seq without stretching block end_seq or leaking old blob", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-stripped-fr-remap-"));
+    const dbPath = path.join(dir, "index.db");
+    const sid = "sess-stripped-fr-remap";
+    const idUser = "h_user_0001";
+    const idFr = "h_read_file_img_1";
+    const idReply = "h_reply_0001";
+    const idLater = "h_later_0002";
+
+    const msgUser = JSON.stringify({ id: idUser, role: "user", contentType: "text", text: "open img" });
+    const msgFrWithMedia = JSON.stringify({
+        id: idFr,
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "read_file",
+        toolCallId: "call_img_1",
+        text: "Showing binary file of type image/png (MediaResolution=high)",
+        rawGoogleParts: [{
+            functionResponse: {
+                id: "call_img_1",
+                name: "read_file",
+                response: { output: "Showing binary file of type image/png (MediaResolution=high)" },
+                parts: [{ inlineData: { mimeType: "image/png", data: "A".repeat(4096) } }],
+            },
+        }],
+    });
+    const msgFrStripped = JSON.stringify({
+        id: idFr,
+        role: "tool",
+        contentType: "tool-result",
+        toolName: "read_file",
+        toolCallId: "call_img_1",
+        text: "Showing binary file of type image/png (MediaResolution=high)",
+        rawGoogleParts: [{
+            functionResponse: {
+                id: "call_img_1",
+                name: "read_file",
+                response: { output: "Showing binary file of type image/png (MediaResolution=high)" },
+            },
+        }],
+    });
+    const msgReply = JSON.stringify({ id: idReply, role: "assistant", contentType: "text", text: "looks good" });
+    const msgLater = JSON.stringify({ id: idLater, role: "user", contentType: "text", text: "next task" });
+
+    const blockPayload = JSON.stringify({
+        blockId: "b1",
+        tier: 1,
+        active: true,
+        summary: "folded turn 1",
+        directMessageIds: [idUser, idFr, idReply],
+        effectiveMessageIds: [idUser, idFr, idReply],
+        createdAt: 1_700_000_000_000,
+    });
+    const blockSummary = JSON.stringify({ text: "folded turn 1", count: 3 });
+
+    const mkRow = (seq: number, msgId: string, role: string, kind: string, content: string) => ({
+        seq,
+        msgId,
+        ref: `m${String(seq + 1).padStart(5, "0")}`,
+        refNum: seq + 1,
+        role,
+        kind,
+        content,
+        contentHash: sha256Hex(content),
+        identity: identityOfStoredContent(content),
+    });
+
+    const mkPlan = (frContent: string, includeLater: boolean): IngestSessionInput => {
+        const rows = [
+            mkRow(0, idUser, "user", "text", msgUser),
+            mkRow(1, idFr, "tool", "tool-result", frContent),
+            mkRow(2, idReply, "assistant", "text", msgReply),
+            ...(includeLater ? [mkRow(3, idLater, "user", "text", msgLater)] : []),
+        ];
+        return {
+            session: mkSessionRow(sid),
+            messages: rows,
+            blocks: [{
+                blockId: "b1",
+                ord: 0,
+                startSeq: 0,
+                endSeq: 2,
+                startRef: 1,
+                endRef: 3,
+                tier: 1,
+                summary: blockSummary,
+                one: null,
+                summaryHash: sha256Hex(blockSummary),
+                oneHash: null,
+                supersedesBlockId: null,
+                active: true,
+                createdAt: 1_700_000_000_000,
+                coveredHash: sha256Hex(JSON.stringify({ effectiveMessageIds: [idUser, idFr, idReply], directMessageIds: [idUser, idFr, idReply] })),
+                payloadJson: blockPayload,
+            }],
+            deadRefs: [],
+            refs: [],
+            ccrEntries: [],
+            pluginSnapshotSeqs: rows.map((r) => r.seq),
+            tailSeqs: rows.map((r) => r.seq),
+        };
+    };
+
+    const store = UnifiedStore.open(dbPath);
+    const raw = openSqliteDatabase(dbPath).db as unknown as {
+        prepare(sql: string): { get(...args: unknown[]): unknown; all(...args: unknown[]): unknown[] };
+        close?(): void;
+    };
+    try {
+        // Save 1: full media-bearing functionResponse folded inside b1 [0..2], plus later message at seq 3.
+        assert.equal(store.ingestSession(mkPlan(msgFrWithMedia, true), undefined, { completeLog: true }), true);
+        let b1 = raw.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = 'b1'").get(sid) as { start_seq: number; end_seq: number };
+        assert.deepEqual({ start_seq: b1.start_seq, end_seq: b1.end_seq }, { start_seq: 0, end_seq: 2 });
+
+        // Save 2: host stripped fr.parts while session stabilization preserved msgId=idFr; full ingest runs.
+        assert.equal(store.ingestSession(mkPlan(msgFrStripped, true), undefined, { completeLog: true }), true);
+
+        const allRows = raw.prepare("SELECT seq, msg_id, retired_at, content_hash FROM messages WHERE session_id = ? ORDER BY seq").all(sid) as Array<{ seq: number; msg_id: string; retired_at: number | null; content_hash: string }>;
+        assert.equal(allRows.length, 4, "no new trailing seq allocated for stripped functionResponse");
+        assert.equal(allRows.filter((r) => r.retired_at !== null).length, 0, "no retired row churn");
+        const frRow = allRows.find((r) => r.msg_id === idFr)!;
+        assert.equal(frRow.seq, 1, "stripped functionResponse keeps original seq 1 in place");
+        assert.equal(frRow.content_hash, sha256Hex(msgFrStripped));
+
+        b1 = raw.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = 'b1'").get(sid) as { start_seq: number; end_seq: number };
+        assert.deepEqual({ start_seq: b1.start_seq, end_seq: b1.end_seq }, { start_seq: 0, end_seq: 2 }, "b1 [start_seq, end_seq] stays compact and never stretches past later rows");
+
+        const oldBlob = raw.prepare("SELECT refcount FROM content WHERE hash = ?").get(sha256Hex(msgFrWithMedia)) as { refcount: number } | undefined;
+        assert.equal(oldBlob?.refcount ?? 0, 0, "old heavy inlineData blob refcount drops to 0 and is reclaimed");
+
+        // Save 3: repeating the stripped full ingest is strictly idempotent.
+        assert.equal(store.ingestSession(mkPlan(msgFrStripped, true), undefined, { completeLog: true }), true);
+        const rowsAfterRepeat = store.getMessages(sid);
+        assert.equal(rowsAfterRepeat.length, 4);
+        assert.equal(rowsAfterRepeat[1]!.seq, 1);
+    } finally {
+        raw.close?.();
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

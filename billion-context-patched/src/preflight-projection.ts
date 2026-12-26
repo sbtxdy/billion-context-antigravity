@@ -10,6 +10,7 @@ export function preflightProjection(session: Session, config: Config, messages: 
     if (!settings.batchPrune?.enabled || !session.metadata.batchPrune) return messages;
     return replayBatchPruneCommitted(messages as BiliMessage[], normalizeBatchPruneLedger(session.metadata.batchPrune), {
         refByRawId: session.state.messageRefs.byRaw,
+        recoverableRefs: new Set(session.incomingImageIndex?.keys()),
         contentStore: contentStoreOf(session),
         retrieveToolName: retrieveToolName(session),
         maxHeadChars: settings.ccr?.maxHeadChars,

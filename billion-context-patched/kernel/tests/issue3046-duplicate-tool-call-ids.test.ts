@@ -106,6 +106,41 @@ function assertWireValid(messages: CoreMessage[], label: string): void {
   }
 }
 
+test("a changed Google attachment keeps just its own call; covered results and actual orphans stay hidden", () => {
+  const pair = (id: string, label: string) => ({
+    ...result(id, "same", "read_file"),
+    rawGoogleParts: [{ functionResponse: { id: "same", name: "read_file", response: { output: "ok" },
+      parts: [{ fileData: { fileUri: "gs://test/" + label, mimeType: "application/pdf" } }] } }],
+  });
+  const first = call("a1", "same", "read_file");
+  const second = call("a2", "same", "read_file");
+  const old = pair("a1r", "old");
+  const updated = pair("new", "new");
+  const state = stateWith([makeBlock({ effectiveMessageIds: ["a1", "a1r", "a2", "a2r"], startSeq: 5, endSeq: 9 })]);
+  const before = JSON.stringify(state.blocks);
+  const view = (messages: CoreMessage[]) => prune([text("u0"), ...messages], state, { injectSummaries: false });
+  const visible = view([first, old, second, updated]);
+  assert.deepEqual(visible.map(m => m.id), ["u0", "a2", "new"]);
+  assertWireValid(visible, "replacement");
+  const multiple = view([first, old, updated]);
+  assert.deepEqual(multiple.map(m => m.id), ["u0", "a1", "new"]);
+  assertWireValid(multiple, "changed second result from the same call");
+  const boundary = text("u1");
+  assert.deepEqual(view([first, old, boundary, updated]).map(m => m.id), ["u0", "u1"]);
+  assert.deepEqual(view([first, boundary, updated]).map(m => m.id), ["u0", "u1"]);
+  const sibling = call("a2", "parallel", "read_file");
+  const parallel = view([first, sibling, result("a2r", "parallel", "read_file"), updated]);
+  assert.deepEqual(parallel.map(m => m.id), ["u0", "a1", "new"]);
+  assertWireValid(parallel, "parallel declarations with out-of-order replies");
+  const fresh = view([first, old, boundary, second, updated]);
+  assert.deepEqual(fresh.map(m => m.id), ["u0", "u1", "a2", "new"]);
+  assertWireValid(fresh, "the next turn redeclared the same call ID");
+  assert.deepEqual(view([first, old, second, { ...updated, ledgerSeq: 7 }]).map(m => m.id), ["u0"]);
+  assert.deepEqual(view([updated]).map(m => m.id), ["u0"]);
+  assert.deepEqual(view([first, old, call("a2", "same", "other"), updated]).map(m => m.id), ["u0"]);
+  assert.equal(JSON.stringify(state.blocks), before);
+});
+
 test("primary shape: folding the CALL leaves the stray result orphaned -> stripped", () => {
   // Two send_message:0 calls (host re-issues the id). The fold covers the first
   // call only; its result survives at the earlier position, before the second

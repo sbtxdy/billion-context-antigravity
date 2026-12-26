@@ -96,14 +96,15 @@ export function getContent(host: StoreHost, hash: string): string | null {
  *  parse/stringify so the result is byte-identical to the pre-split
  *  serialization. A missing CAS row (corruption / manual surgery) falls
  *  back to the split form rather than throwing — visible, not silent. */
-export function hydrateMedia(host: StoreHost, content: string): string {
+export function hydrateMedia(host: StoreHost, content: string, pending?: ReadonlyMap<string, string>): string {
     let out = content;
     if (out.includes("\"$media\"")) {
         try {
             const parsed = JSON.parse(out) as { imageBase64?: unknown };
             const slot = parsed.imageBase64;
             if (slot !== null && typeof slot === "object" && typeof (slot as { $media?: unknown }).$media === "string") {
-                const bytes = getContent(host, (slot as { $media: string }).$media);
+                const hash = (slot as { $media: string }).$media;
+                const bytes = pending?.get(hash) ?? getContent(host, hash);
                 if (typeof bytes === "string" && bytes.length > 0) {
                     parsed.imageBase64 = bytes;
                     out = JSON.stringify(parsed);
@@ -118,7 +119,7 @@ export function hydrateMedia(host: StoreHost, content: string): string {
         out = out.replace(
             /data:([a-zA-Z0-9.+\/\-]+);base64,\{\$media:([0-9a-f]{64})\}/g,
             (all: string, mime: string, hash: string) => {
-                const bytes = getContent(host, hash);
+                const bytes = pending?.get(hash) ?? getContent(host, hash);
                 return typeof bytes === "string" && bytes.length > 0 ? `data:${mime};base64,${bytes}` : all;
             },
         );

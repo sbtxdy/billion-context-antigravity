@@ -309,7 +309,7 @@ export class UnifiedStore {
         return walDiagnosticsSuffix(this.host);
     }
 
-    ingestWatermark(sessionId: string): { seq: number; tailSeqs: number[] } | null {
+    ingestWatermark(sessionId: string): ReturnType<typeof ingestWatermark> {
         return ingestWatermark(this.host, sessionId);
     }
 

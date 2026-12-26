@@ -26,7 +26,7 @@ import {
     type BiliMessage,
     type GoogleRequestBody,
 } from "acp-kernel/wire";
-import type { CompressionState, CoreMessage } from "acp-kernel";
+import { indexToRef, refToIndex, type CompressionState, type CoreMessage } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
 import { decodeImageDims } from "./image-tokens.js";
@@ -329,8 +329,13 @@ export function buildIncomingImageIndex(
     protocol: WireProtocol,
     state: CompressionState,
     sessionId: string,
+    project?: (messages: BiliMessage[]) => BiliMessage[],
+    existing?: ReadonlyMap<string, IndexedImage[]>,
 ): Map<string, IndexedImage[]> {
     const index = new Map<string, IndexedImage[]>();
+    if (existing) {
+        for (const [ref, entries] of existing) if (isBaseImageRef(ref)) index.set(ref, entries);
+    }
     const byRaw = state?.messageRefs?.byRaw;
     if (!byRaw) return index;
     let result: unknown;
@@ -352,61 +357,63 @@ export function buildIncomingImageIndex(
         }
         return index;
     }
-    const msgs = coreMsgsOf(result);
-    if (!msgs) return index;
+    const raw = coreMsgsOf(result);
+    if (!raw) return index;
+    // Image slots must use the same per-call IDs as prepareGoogle, including
+    // when an identical image is read again after an earlier one was stripped.
+    const msgs = project ? project(raw) : raw;
     for (const m of msgs) {
         const ref = m.id ? byRaw[m.id] : undefined;
         if (!ref) continue;
-        const imgs = messageImageBytes(m);
-        if (imgs.length === 0) continue;
-        const arr = index.get(ref) ?? [];
-        if (!index.has(ref)) index.set(ref, arr);
-        imgs.forEach((im, i) => {
-            // #1995 review: spill at index-time so the session retains only
-            // metadata + path (never base64). Skip-if-exists keeps the steady
-            // state to one stat per image per turn, not a full decode + write.
-            const path = writeRestoredImage(ref, i, im, sessionId);
-            if (!path) return;
-            let width: number | undefined;
-            let height: number | undefined;
-            try {
-                const d = decodeImageDims(im.b64);
-                if (d) { width = d.w; height = d.h; }
-            } catch {}
-            arr.push({ mediaType: im.mediaType, bytes: im.bytes, width, height, path });
-        });
+        archiveImageGroup(index, ref, m, sessionId);
     }
     return index;
 }
 
-/** #2607: post-prepare refresh of the incoming-image index. prepare assigns
- *  numeric refs to this turn's NEW messages — and archivable media now folds by
- *  default — so their pixels must be archived BEFORE preflight or the model can
- *  fold them away unrecoverably. Re-indexes the same raw body against the
- *  post-prepare state and MERGES into the existing index (union by on-disk
- *  path): the entry-time pass already spilled files, and merging guards against
- *  any future ref pruning inside prepare. writeRestoredImage's skip-if-exists
- *  keeps the second pass to one stat per known image. */
+/** Only the kernel's canonical message number identifies a group. BLOCKED
+ *  is shared by protected messages; a suffix identifies an image within it. */
+export function isBaseImageRef(ref: unknown): ref is string {
+    const number = typeof ref === "string" ? refToIndex(ref) : null;
+    return number !== null && indexToRef(number) === ref;
+}
+
+/** A numeric suffix is a wire position. Never publish a partial group,
+ *  including when re-checking a formerly valid path that became unwritable. */
+export function archiveImageGroup(index: Map<string, IndexedImage[]>, ref: string, message: CoreMessage, sessionId: string): boolean {
+    if (!isBaseImageRef(ref)) return false;
+    const images = messageImageBytes(message);
+    if (!images.length) return false;
+    const entries: IndexedImage[] = [];
+    for (const [i, im] of images.entries()) {
+        const path = writeRestoredImage(ref, i, im, sessionId);
+        if (!path) {
+            index.delete(ref);
+            return false;
+        }
+        let width: number | undefined;
+        let height: number | undefined;
+        try {
+            const d = decodeImageDims(im.b64);
+            if (d) { width = d.w; height = d.h; }
+        } catch {}
+        entries.push({ mediaType: im.mediaType, bytes: im.bytes, width, height, path });
+    }
+    index.set(ref, entries);
+    return true;
+}
+
+/** #2607: archive refs assigned during prepare before preflight folds
+ *  them away. Keep refs no longer present after prepare, but replace each
+ *  observed group in wire order (even after a partial failure). */
 export function refreshIncomingImageIndex(
     parsed: unknown,
     protocol: WireProtocol,
     state: CompressionState,
     sessionId: string,
     existing: Map<string, IndexedImage[]> | undefined,
+    project?: (messages: BiliMessage[]) => BiliMessage[],
 ): Map<string, IndexedImage[]> {
-    const fresh = buildIncomingImageIndex(parsed, protocol, state, sessionId);
-    if (fresh.size === 0) return existing ?? new Map();
-    const merged = existing ? new Map(existing) : new Map<string, IndexedImage[]>();
-    const seen = new Set<string>();
-    for (const imgs of merged.values()) for (const im of imgs) seen.add(im.path);
-    for (const [ref, imgs] of fresh) {
-        const kept = imgs.filter((im) => !seen.has(im.path));
-        if (kept.length === 0) continue;
-        for (const im of kept) seen.add(im.path);
-        const prev = merged.get(ref);
-        merged.set(ref, prev ? [...prev, ...kept] : kept);
-    }
-    return merged;
+    return buildIncomingImageIndex(parsed, protocol, state, sessionId, project, existing);
 }
 
 /** Best-effort expiry for spilled restore files (#1995): `decompress imageRef`
@@ -564,7 +571,7 @@ export function writeRestoredImage(ref: string, idx: number, img: RestorableImag
         writeFileSync(path, body, { mode: 0o600 });
         return path;
     } catch (e) {
-        loggerLog("warn", `[image-restore] write failed (${path}): ${String(e)}`);
+        loggerLog("warn", `[image-restore] write failed (${(e as NodeJS.ErrnoException)?.code ?? "unknown"})`);
         return null;
     }
 }

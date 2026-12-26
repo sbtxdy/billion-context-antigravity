@@ -1698,6 +1698,7 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.latchedTails;
     delete session.metadata.pressureNudgeGate;
     delete session.metadata.foldAnchors;
+    delete session.metadata.mediaToolResultIds;
     delete session.metadata.foldAnchorOrder;
     delete session.metadata.foldPositions;
     delete session.metadata.foldCoverageByBlock;

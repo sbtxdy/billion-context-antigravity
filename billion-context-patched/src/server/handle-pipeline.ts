@@ -3,7 +3,8 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import type { GoogleRequestBody } from "acp-kernel/wire";
+import type { BiliMessage, GoogleRequestBody } from "acp-kernel/wire";
+import { stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
 import { resolveCompress, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { findRoute } from "../config.js";
@@ -114,6 +115,7 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
         headroomOrigin,
         skipForV1Internal,
     } = headroom;
+    const imageIds = (msgs: BiliMessage[]) => stabilizeGoogleStrippedMediaToolResults(session, msgs, { readonly: true }).messages;
     let activeReqConfig = headroom.reqConfig;
     // #2155: self-heal evaluates once per HTTP request — the refold
     // re-runs prepare below but must not double-count a round.
@@ -267,13 +269,14 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             // result, minus the wasted wire→core pass).
             // Eviction rides along (best-effort, throttled to once a minute).
             if (protocol && !countTokens) {
-                session.incomingImageIndex = bodyMayCarryImages
-                    ? buildIncomingImageIndex(inbound.parsed, protocol, session.state, session.id)
-                    : new Map<string, IndexedImage[]>();
+                // Expire first so an old but freshly verified path remains valid through this request.
                 if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                     session.lastImgPrune = Date.now();
                     pruneRetrieveImgExports(session.id);
                 }
+                session.incomingImageIndex = bodyMayCarryImages
+                    ? buildIncomingImageIndex(inbound.parsed, protocol, session.state, session.id, imageIds)
+                    : new Map<string, IndexedImage[]>();
             } else if (!countTokens && session.incomingImageIndex) {
                 session.incomingImageIndex = undefined;
             }
@@ -328,7 +331,7 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
         // would find nothing regardless of which refs prepare just
         // assigned (refs gate indexing; they cannot create images).
         if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
-            session.incomingImageIndex = refreshIncomingImageIndex(inbound.parsed, protocol, session.state, session.id, session.incomingImageIndex);
+            session.incomingImageIndex = refreshIncomingImageIndex(inbound.parsed, protocol, session.state, session.id, session.incomingImageIndex, imageIds);
         }
         // #2155/#3004 self-heal round: one evaluation per request, on
         // the nudge-carrying prepared result (bypass lanes have nudge

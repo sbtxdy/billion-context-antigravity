@@ -98,7 +98,7 @@ function ingestDeltaShadow(host: ShadowHost, legacy: LegacySessionLike, hasRawTa
             if (headMsgId === null) return false;
             head = { msgId: headMsgId };
         }
-        const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
+        const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head, mark.googleMediaSlots);
         if (plan) {
             const applied = host.sync.ingestSession(plan, {
                 trustedSeq: mark.seq,

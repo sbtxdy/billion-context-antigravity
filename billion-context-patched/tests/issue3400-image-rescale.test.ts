@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
@@ -21,9 +21,9 @@ const { applyImageRescalePass, applyImageRescaleItems, executeReadOriginalImage,
     buildRescaleNote, clearRescaleEncodeCache,
 } = await import("../src/image-rescale.js");
 const { executeProxyToolAsync } = await import("../src/loop/core.js");
-const { buildIncomingImageIndex, messageImageBytes, writeRestoredImage } = await import("../src/image-restore.js");
+const { buildIncomingImageIndex, messageImageBytes, refreshIncomingImageIndex, restoreExportDir, writeRestoredImage } = await import("../src/image-restore.js");
 const { storeEffectiveImageRescale, imageRescaleToolArmed } = await import("../src/ccr-store.js");
-const { assignRefs, defaultConfig } = await import("acp-kernel");
+const { assignRefs, createCore, defaultConfig } = await import("acp-kernel");
 const { judgeInboundOutbound } = await import("../src/invariant-judge.js");
 const { startServer } = await import("../src/server.js");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.js");
@@ -73,6 +73,59 @@ const BMP = await makeBmp(1601, 400);
 function anthropicImageMsg(id: string, b64: string, mediaType = "image/png"): BiliMessage {
     return { id, role: "user", contentType: "text", text: "[image]", rawAnthropicBlock: { type: "image", source: { type: "base64", media_type: mediaType, data: b64 } } };
 }
+
+test("Google protected and mixed PDF results keep original images without sharing a BLOCKED restore handle", async () => {
+    const { session, ctx } = ctxFor("blocked-image-handles");
+    const body: GoogleRequestBody = { contents: [] };
+    const ordinary = await makePng(640, 480);
+    for (const [name, data] of [["report", BIG.b64], ["private", SMALL.b64], ["ordinary", ordinary.b64]] as const) {
+        const parts = [{ inlineData: { mimeType: "image/png", data } }];
+        if (name === "report") parts.unshift({ inlineData: { mimeType: "application/pdf", data: "JVBERi0xLjQ=" } });
+        body.contents!.push(
+            { role: "model", parts: [{ functionCall: { id: name, name, args: {} } }] },
+            { role: "user", parts: [{ functionResponse: { id: name, name, response: { output: name }, parts } }] },
+        );
+    }
+    const { msgs } = googleToCore(body);
+    const turn = createCore().processTurn({ messages: msgs, state: session.state,
+        config: { ...defaultConfig(200_000), protectedTools: ["private"] }, tokenCount: 1000, renderTags: "text-only" });
+    session.state = turn.state;
+    const results = msgs.filter(m => m.contentType === "tool-result");
+    const [mixed, protectedRef, valid] = results.map(m => session.state.messageRefs.byRaw[m.id]);
+    assert.deepEqual([mixed, protectedRef], ["BLOCKED", "BLOCKED"]);
+    assert.match(valid, /^m\d{5,}$/);
+    const index = buildIncomingImageIndex(body, "google", session.state, session.id);
+    session.incomingImageIndex = refreshIncomingImageIndex(body, "google", session.state, session.id, index);
+    const out = await applyImageRescalePass(results, { ...ctx, maxDim: 128 });
+    assert.equal(out[0] === results[0] && out[1] === results[1], true, "both protected originals must pass through unchanged");
+    assert.deepEqual([...index.keys()], [valid]);
+    assert.deepEqual([...session.incomingImageIndex.keys()], [valid]);
+    assert.equal(readdirSync(restoreExportDir(session.id)).length, 1, "only the numbered image may be written");
+    const notes = out.filter(m => m.id.startsWith("acp_imgnote_"));
+    assert.equal(notes.length, 1);
+    assert.ok(notes[0].text?.includes(`acp_read_original_image("${valid}")`));
+    const restored = await executeReadOriginalImage({ ref: valid }, session, log);
+    assert.equal(restored.image?.base64 === ordinary.b64, true);
+});
+
+test("Google rescale keeps original pixels when a newly assigned handle cannot be archived", async () => {
+    const { session, ctx } = ctxFor("new-spill-failure");
+    const body: GoogleRequestBody = { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: BIG.b64 } }] }] };
+    const { msgs } = googleToCore(body);
+    session.incomingImageIndex = buildIncomingImageIndex(body, "google", session.state, session.id);
+    session.state.messageRefs = assignRefs(msgs, { existing: session.state.messageRefs, nextIndex: 1 }).map;
+    const ref = session.state.messageRefs.byRaw[msgs[0]!.id]!;
+    const dir = restoreExportDir(session.id);
+    mkdirSync(path.dirname(dir), { recursive: true });
+    writeFileSync(dir, "closed");
+    assert.equal(await applyImageRescalePass(msgs, ctx) === msgs, true, "do not advertise an unavailable original");
+    assert.equal(session.incomingImageIndex.has(ref), false);
+    renameSync(dir, dir + ".aside");
+    const retried = await applyImageRescalePass(msgs, ctx);
+    assert.ok(messageImageBytes(retried[0]!)[0]!.bytes < BIG.bytes, "retry should now downscale");
+    const restored = await executeReadOriginalImage({ ref }, session, () => {});
+    assert.equal(restored.image?.base64 === BIG.b64, true);
+});
 
 test("big image shrunk: anthropic standalone gets copied block + adjacent note message", async () => {
     const { session, ctx } = ctxFor("s-anth");
@@ -898,4 +951,73 @@ test("executeProxyToolAsync forwards acp_read_original_image log without double 
     assert.match(line, /^\[info\] \[s-log-prefix\] \[image-rescale\] acp_read_original_image /);
     assert.equal(line.split("[info]").length - 1, 1, `must not duplicate [info]: ${line}`);
     assert.equal(line.split(`[${session.id}]`).length - 1, 1, `must not duplicate [sessionId]: ${line}`);
+});
+
+function makeSyntheticJpegWithSize(width: number, height: number, targetBytes: number): string {
+    // Valid minimal JPEG header with SOF0 marker declaring width x height, padded to targetBytes.
+    const buf = Buffer.alloc(Math.max(32, targetBytes), 0x42);
+    buf[0] = 0xff; buf[1] = 0xd8; // SOI
+    buf[2] = 0xff; buf[3] = 0xc0; // SOF0
+    buf[4] = 0x00; buf[5] = 0x11; // segment length 17
+    buf[6] = 0x08; // precision
+    buf.writeUInt16BE(height, 7);
+    buf.writeUInt16BE(width, 9);
+    buf[11] = 0x03; // components
+    buf[buf.length - 2] = 0xff; buf[buf.length - 1] = 0xd9; // EOI
+    return buf.toString("base64");
+}
+
+test("same-dimension already-compact JPEG (<=0.20 B/px) skips Jimp decode at 0ms while high-bpp or oversized JPEGs still run", async (t) => {
+    const { ctx } = ctxFor("s-jpeg-bpp-skip", true);
+    let jimpReads = 0;
+    const pixels = new Jimp({ width: 1024, height: 1018 });
+    t.mock.method(pixels, "resize", () => pixels);
+    t.mock.method(pixels, "getBuffer", async () => Buffer.alloc(30 * 1024));
+    t.mock.method(Jimp, "read", async () => { jimpReads++; return pixels; });
+
+    // 1024x1018 at 157KB (~0.154 B/px <= 0.20) with maxDim=1600 -> fast-skip without touching Jimp.
+    const compactScreenshot = makeSyntheticJpegWithSize(1024, 1018, 157 * 1024);
+    const compactMsg = anthropicImageMsg("msg_compact_jpg", compactScreenshot, "image/jpeg");
+    const compactOut = await applyImageRescalePass([compactMsg], ctx);
+    assert.equal(compactOut.length, 1);
+    assert.equal(compactOut[0], compactMsg, "compact same-dim JPEG must pass through untouched");
+    assert.equal(jimpReads, 0, "compact same-dim JPEG must not invoke Jimp decode");
+
+    // 1024x1018 at 320KB (~0.314 B/px > 0.20) -> still enters Jimp re-encode.
+    const heavySameDim = makeSyntheticJpegWithSize(1024, 1018, 320 * 1024);
+    const heavyOut = await applyImageRescalePass([anthropicImageMsg("msg_heavy_jpg", heavySameDim, "image/jpeg")], ctx);
+    assert.equal(jimpReads, 1, "high-bpp same-dim JPEG must still rescale");
+    assert.equal(heavyOut.length, 2, "high-bpp same-dim JPEG rescaled + note attached");
+
+    // 2048x1018 at 157KB (~0.077 B/px, but exceeds maxDim=1600) -> still enters Jimp resize.
+    const oversizedCompact = makeSyntheticJpegWithSize(2048, 1018, 157 * 1024);
+    const oversizedOut = await applyImageRescalePass([anthropicImageMsg("msg_big_jpg", oversizedCompact, "image/jpeg")], ctx);
+    assert.equal(jimpReads, 2, "oversized JPEG exceeding maxDim must still rescale regardless of B/px");
+    assert.equal(oversizedOut.length, 2);
+});
+
+test("applyImageRescalePass preserves deterministic message and log order across concurrent multi-image batches", async () => {
+    const img1 = await makePng(2000, 1400);
+    const img2 = await makePng(1950, 1350);
+    const img3 = await makePng(1900, 1300);
+    const { session, ctx } = ctxFor("s-concurrent-batch", true);
+    session.state.messageRefs.byRaw["m_1"] = "m00001";
+    session.state.messageRefs.byRaw["m_2"] = "m00002";
+    session.state.messageRefs.byRaw["m_3"] = "m00003";
+    const input = [
+        anthropicImageMsg("m_1", img1.b64),
+        anthropicImageMsg("m_2", img2.b64),
+        anthropicImageMsg("m_3", img3.b64),
+    ];
+    const out = await applyImageRescalePass(input, ctx);
+    assert.equal(out.length, 6);
+    assert.deepEqual(
+        out.map((m) => m.id),
+        ["m_1", "acp_imgnote_m_1", "m_2", "acp_imgnote_m_2", "m_3", "acp_imgnote_m_3"],
+    );
+    const rescaleLogs = logLines.filter((l) => l.includes("[image-rescale]"));
+    assert.equal(rescaleLogs.length, 3);
+    assert.match(rescaleLogs[0]!, /m00001/);
+    assert.match(rescaleLogs[1]!, /m00002/);
+    assert.match(rescaleLogs[2]!, /m00003/);
 });

@@ -171,6 +171,29 @@ test("tool calls and reasoning stash with canonical ids matching Google v1intern
     assert.equal(resentTool.id, tool.id, "tool-call msgId must match googleToCore re-send (canonical args join)");
 });
 
+test("captureHandoffJson numbers repeated mixed attachments like a full re-send without stashing their payloads", () => {
+    const session = createSession("wb-google-mixed-attachments");
+    const parts = [
+        { text: "inspect" },
+        { fileData: { mimeType: "application/pdf", fileUri: "gs://sample/report.pdf" } },
+        { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+    ];
+    const history = [textTurn("user", "start"), { role: "model", parts }, textTurn("user", "repeat twice")];
+    session.lastMessages = convo(history);
+    const content = { role: "model", parts: [...parts, ...parts] };
+    const reply = createHandoffReply(session, () => true, "google");
+    captureHandoffJson(reply, "google", { candidates: [{ content }] });
+    reply.save();
+
+    const rows = stashCores(session);
+    assert.equal(rows.length, 4, "each text + PDF pair stays together, each PNG is distinct");
+    assert.deepEqual(rows.map(m => m.text), ["inspect", "[image]", "inspect", "[image]"]);
+    const resent = convo([...history, content]).slice(session.lastMessages.length);
+    assert.deepEqual(rows.map((m) => m.id), resent.map((m) => m.id));
+    const stored = JSON.stringify([session.metadata.handoffReply, session.metadata.handoffResponse]);
+    assert.doesNotMatch(stored, /gs:\/\/sample\/report\.pdf|iVBORw0KGgo=/);
+});
+
 test("captureHandoffJson captures Google candidate parts and discards error payloads", () => {
     const session = createSession("wb-google-json");
     session.lastMessages = convo([textTurn("user", "status?")]);

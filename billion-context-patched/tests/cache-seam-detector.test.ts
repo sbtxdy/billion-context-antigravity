@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { noteForwardedBody, noteClientAbort, settleUsageReport, getCacheLedger, buildSessionCacheReport, handleAcpCache } from "../src/cache-ledger.ts";
 import type { Session } from "../src/session.ts";
+import { _resetTtlCalibrationForTest, getTtlStatus } from "../src/ttl-calibration.ts";
 
 let seq = 0;
 function makeSession(): Session {
@@ -579,6 +580,39 @@ test("seam detector: Google tail-message parts append (consecutive user merge af
         assert.equal(ledNeg.agg.providerSideMisses, 0, `${neg.name} must not book providerSide`);
     }
 });
+
+for (const lane of ["raw", "parsed", "capped", "raw-capped"] as const) {
+    test(`Google #3159: retry before a tool result must not teach cold TTL, genuine suffix growth still can (${lane})`, (t) => {
+        _resetTtlCalibrationForTest();
+        t.after(_resetTtlCalibrationForTest);
+        const s = makeSession();
+        const model = "gemini-4-neon";
+        const upstream = "https://ttl.example";
+        s.metadata.lastModel = model;
+        const output = "x".repeat(lane === "capped" ? 550 * 1024 : 120_000);
+        const result = { functionResponse: { id: "c1", name: "read_file", response: { output } } };
+        const retry = { text: "Please try again" };
+        const start = Date.now() - 10 * 60_000;
+        function send(parts: object[], turn: number) {
+            const envelope = { request: { contents: [
+                { role: "user", parts: [{ text: lane === "raw-capped" ? "x".repeat(550 * 1024) : "read file" }] },
+                { role: "model", parts: [{ functionCall: { name: "read_file", id: "c1", args: {} } }] },
+                { role: "user", parts },
+            ] } };
+            noteForwardedBody(s, JSON.stringify(envelope), 3, undefined, undefined, lane.startsWith("raw") ? undefined : envelope);
+            settleUsageReport(s, { at: start + turn * 240_000, protocol: "google", upstream, total: 40_000 + turn * 10, reportedCached: 4096 });
+        }
+        send([result], 0);
+        send([retry, result], 1);
+        const led = getCacheLedger(s);
+        assert.equal(led.agg.seamSuspects, 0);
+        assert.equal(led.lines[1]!.prov, "side");
+        assert.equal(getTtlStatus(upstream, model).coldSamples, 0);
+        send([retry, result, { fileData: { mimeType: "image/png", fileUri: "gs://test/screenshot.png" } }], 2);
+        assert.equal(led.lines[2]!.prov, "side");
+        assert.equal(getTtlStatus(upstream, model).coldSamples, 1);
+    });
+}
 
 test("seam detector: Google #3159 normalizeGoogleUserPartOrder prepending retry text before functionResponse parts attributes provider-side, not a seam", () => {
     const mkFnEnvelope = (parts: Array<Record<string, unknown>>, reqId: string, opts?: { firstText?: string; lastRole?: string; toolsExtra?: boolean }) => ({

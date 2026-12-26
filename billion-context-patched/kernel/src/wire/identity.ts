@@ -110,6 +110,54 @@ export function imageMediaFingerprint(base64OrUrl: string): string {
   return hashId(base64OrUrl);
 }
 
+function googlePartMediaPayload(part: unknown): string | undefined {
+  if (part === null || typeof part !== "object" || Array.isArray(part)) return undefined;
+  const rec = part as Record<string, unknown>;
+  const inlineCamel = rec.inlineData as Record<string, unknown> | undefined;
+  const inlineSnake = rec.inline_data as Record<string, unknown> | undefined;
+  const inlineData =
+    typeof inlineCamel?.data === "string" && inlineCamel.data.length > 0
+      ? inlineCamel.data
+      : typeof inlineSnake?.data === "string" && inlineSnake.data.length > 0
+        ? inlineSnake.data
+        : undefined;
+  if (inlineData !== undefined) return inlineData;
+  const fdCamel = rec.fileData as Record<string, unknown> | undefined;
+  const fdSnake = rec.file_data as Record<string, unknown> | undefined;
+  const fileUri =
+    typeof fdCamel?.fileUri === "string" && fdCamel.fileUri.length > 0
+      ? fdCamel.fileUri
+      : typeof fdCamel?.file_uri === "string" && fdCamel.file_uri.length > 0
+        ? fdCamel.file_uri
+        : typeof fdSnake?.file_uri === "string" && fdSnake.file_uri.length > 0
+          ? fdSnake.file_uri
+          : typeof fdSnake?.fileUri === "string" && fdSnake.fileUri.length > 0
+            ? fdSnake.fileUri
+            : undefined;
+  return fileUri;
+}
+
+/** #3751 extension for Google multimodal parts (e.g. `functionResponse.parts[]`
+ *  from `read_file` on images/PDFs, or standalone non-image media leftovers):
+ *  hashes every embedded `inlineData`/`inline_data` base64 payload or
+ *  `fileData`/`file_data` URI in part order so distinct media tool results
+ *  sharing a constant text response (e.g. "Showing binary file of type
+ *  image/png") never collapse onto one positional ClusterCounter family.
+ *  Returns undefined when no media payload is present so text-only messages
+ *  keep their pre-existing canonical ids verbatim. */
+export function googlePartsMediaFingerprint(
+  parts: readonly unknown[] | undefined,
+): string | undefined {
+  if (!Array.isArray(parts) || parts.length === 0) return undefined;
+  const fps: string[] = [];
+  for (const part of parts) {
+    const payload = googlePartMediaPayload(part);
+    if (payload !== undefined) fps.push(imageMediaFingerprint(payload));
+  }
+  if (fps.length === 0) return undefined;
+  return fps.length === 1 ? fps[0] : imageMediaFingerprint(fps.join("|"));
+}
+
 /** Stable seed for opaque wire items (responses reasoning items without
  *  text, computer/file/web/image/code/mcp call items): hash the item with
  *  volatile lifecycle fields stripped — `id` (provider-minted, changes on

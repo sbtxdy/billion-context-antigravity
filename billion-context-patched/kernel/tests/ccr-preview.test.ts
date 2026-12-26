@@ -663,21 +663,20 @@ test("AC-R3-K1: googleToCore keeps non-image top-level inlineData (PDF/audio) op
   const pngPart = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
   const jpgPart = { inline_data: { mime_type: "IMAGE/JPEG", data: "/9j/4AAQSkZJRg==" } };
 
-  // Non-image inlineData beside text stays in rawGoogleParts and never becomes imagePart
-  const mixed = googleToCore({
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: "check attachments" }, pdfPart, pngPart, audioPart, jpgPart],
-      },
-    ],
-  });
+  const parts = [{ text: "check attachments" }, pdfPart, pngPart, audioPart, jpgPart];
+  const mixed = googleToCore({ contents: [{ role: "user", parts }] });
   const textCore = mixed.msgs.find((m) => m.text === "check attachments") as BiliMessage | undefined;
   assert.ok(textCore, "text core must exist");
   assert.equal(textCore.imagePart, undefined);
   assert.equal(textCore.imageBase64, undefined);
   assert.equal(textCore.imageMediaType, undefined);
-  assert.deepEqual(textCore.rawGoogleParts, [{ text: "check attachments" }, pdfPart, audioPart]);
+  assert.deepEqual(textCore.rawGoogleParts, [parts[0], pdfPart]);
+  assert.deepEqual(mixed.msgs.map((m) => m.rawGoogleParts), [[parts[0], pdfPart], [pngPart], [audioPart], [jpgPart]]);
+  for (const idx of [0, 2]) {
+    assert.equal(mixed.msgs[idx]!.imagePart, undefined);
+    assert.equal(mixed.msgs[idx]!.imageBase64, undefined);
+    assert.equal(mixed.msgs[idx]!.imageMediaType, undefined);
+  }
 
   const imgCores = mixed.msgs.filter((m) => (m as BiliMessage).imagePart === true) as BiliMessage[];
   assert.equal(imgCores.length, 2, "only image/* top-level inlineData/inline_data split into image cores");
@@ -688,9 +687,9 @@ test("AC-R3-K1: googleToCore keeps non-image top-level inlineData (PDF/audio) op
 
   const rebuiltMixed = coreToGoogle(mixed.msgs);
   assert.equal(rebuiltMixed.length, 1);
-  assert.deepEqual(rebuiltMixed[0]!.parts, [{ text: "check attachments" }, pdfPart, audioPart, pngPart, jpgPart]);
+  assert.deepEqual(rebuiltMixed[0]!.parts, parts);
 
-  // Standalone non-image inlineData without text stays opaque in leftover and round-trips byte-exact
+  // Adjacent non-image attachments keep their original combined identity and raw sidecar.
   const pdfOnly = googleToCore({
     contents: [{ role: "user", parts: [pdfPart, audioPart] }],
   });

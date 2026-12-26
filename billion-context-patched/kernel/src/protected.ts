@@ -1,6 +1,6 @@
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
-import { hasRefRecoverableMediaPayload } from "./media-refs.js";
+import { hasRefRecoverableMediaPayload, isGoogleMediaPart } from "./media-refs.js";
 
 /** Tools that are ALWAYS protected, regardless of user config. These are ACP's
  *  own metadata tools whose records must remain in context: compress calls
@@ -622,16 +622,6 @@ function isUnrecoverableGoogleInlineData(
         : undefined;
   if (rawMime === undefined) return false;
   return !rawMime.trim().toLowerCase().startsWith("image/");
-}
-
-function isGoogleMediaPart(part: Record<string, unknown>): boolean {
-  return (
-    part.inlineData != null ||
-    part.inline_data != null ||
-    part.fileData != null ||
-    part.file_data != null ||
-    part.videoMetadata != null
-  );
 }
 
 /** True when msg carries state that CANNOT survive folding:

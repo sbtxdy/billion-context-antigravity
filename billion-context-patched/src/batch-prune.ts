@@ -613,6 +613,14 @@ function effectiveToolResultName(m: BiliMessage): string | undefined {
     return undefined;
 }
 
+// Google may reuse a synthesized call ID after the host trims an earlier identical read.
+function lacksGoogleMediaOwner(m: BiliMessage): boolean {
+    return m.rawGoogleParts?.some((part) => {
+        const fr = isPlainRecord(part) ? part.functionResponse : undefined;
+        return isPlainRecord(fr) && (typeof fr.id !== "string" || !fr.id.trim() || (m.toolCallId && m.toolCallId !== fr.id));
+    }) ?? false;
+}
+
 function effectiveToolResultCallId(m: BiliMessage): string | undefined {
     if (typeof m.toolCallId === "string" && m.toolCallId.length > 0) return m.toolCallId;
     if (Array.isArray(m.rawGoogleParts)) {
@@ -2037,7 +2045,7 @@ function scanBatchPruneCandidates(
             if (age < cfg.keepRecentMediaTurns) continue;
 
             const mediaInfos = collectMediaInfos(msg);
-            if (mediaInfos.length === 0) continue;
+            if (mediaInfos.length === 0 || lacksGoogleMediaOwner(msg)) continue;
 
             const ref = opts.refByRawId[msg.id];
             if (typeof ref !== "string" || ref.length === 0 || !opts.recoverableRefs.has(ref)) {
@@ -2062,6 +2070,7 @@ function scanBatchPruneCandidates(
                 savedTokens,
                 entry: {
                     kind: "shed-old-media",
+                    toolCallId: effectiveToolResultCallId(msg),
                     stubText,
                     savedTokens,
                 },
@@ -2280,11 +2289,9 @@ function applyPurgeErrorInputEntry<T extends BiliMessage>(m: T, entry: Committed
 
 const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>m\d+<\/acp>\r?\n?/;
 
-function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): T {
+function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string, stripped = false): T {
     const existingText = readMessageText(m);
-    if (!m.imageBase64 && !m.imagePart && collectMediaInfos(m).length === 0 && existingText.includes(stubText)) {
-        return m;
-    }
+    if (stripped && existingText.includes(stubText)) return m;
     // Preserve any leading <acp> tag stamped by core.processTurn on the commit
     // turn so the commit turn matches subsequent replay turns (where preReplay
     // runs before processTurn and processTurn stamps the tag onto stubText).
@@ -2323,15 +2330,26 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
 
             // Nested functionResponse.parts[] image part(s)
             const fr = raw.functionResponse;
-            if (isPlainRecord(fr) && Array.isArray(fr.parts)) {
+            if (isPlainRecord(fr)) {
                 const keptParts: unknown[] = [];
                 const removedStubs: string[] = [];
-                for (const sub of fr.parts) {
+                for (const sub of Array.isArray(fr.parts) ? fr.parts : []) {
                     if (isPlainRecord(sub) && extractGoogleInlineImage(sub)) {
                         removedStubs.push(nextStub());
                         continue;
                     }
                     keptParts.push(sub);
+                }
+                // A host-stripped response and a CCR sidecar have no nested pixels.
+                const ccrSidecar = isCcrPlaceholder && m.imageBase64 && !removedStubs.length && m.rawGoogleParts?.length === 1;
+                if (stripped || ccrSidecar) {
+                    if (!isCcrPlaceholder) {
+                        const resp = fr.response;
+                        if (!isPlainRecord(resp) || projectSingleResponseText(resp) !== bodyExistingText) return raw;
+                        // Structured text escapes quotes in imageRef, so check the original field too.
+                        if (resp.acp_pruned_media === stubText || (typeof resp.output === "string" && resp.output.includes(stubText))) return raw;
+                    }
+                    removedStubs.push(stubText);
                 }
                 if (removedStubs.length > 0) {
                     modifiedFunctionResponse = true;
@@ -2361,26 +2379,7 @@ function applyShedOldMediaEntry<T extends BiliMessage>(m: T, stubText: string): 
         });
 
         if (!modifiedFunctionResponse && !modifiedTopImage) {
-            if (isCcrPlaceholder && !bodyExistingText.includes(stubText) && m.rawGoogleParts.some((raw) => isPlainRecord(raw) && isPlainRecord(raw.functionResponse))) {
-                const nextBodyText = `${bodyExistingText}\n${stubText}`;
-                const updatedParts = m.rawGoogleParts.map((raw) => {
-                    if (!isPlainRecord(raw) || !isPlainRecord(raw.functionResponse)) return raw;
-                    const fr = raw.functionResponse;
-                    return {
-                        ...(raw as GooglePart),
-                        functionResponse: {
-                            ...(fr as NonNullable<GooglePart["functionResponse"]>),
-                            response: { output: nextBodyText },
-                        },
-                    };
-                });
-                const copy = withUpdatedText(m, leadingTag ? `${leadingTag}${nextBodyText}` : nextBodyText, { rawGoogleParts: updatedParts });
-                delete copy.imagePart;
-                delete copy.imageBase64;
-                delete copy.imageMediaType;
-                return copy;
-            }
-            if (!m.imageBase64 && !m.imagePart) return m;
+            if (stripped || (!m.imageBase64 && !m.imagePart)) return m;
             const copy = { ...m };
             delete copy.imagePart;
             delete copy.imageBase64;
@@ -2501,6 +2500,7 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
     ledger: BatchPruneLedger,
     opts?: {
         refByRawId?: Readonly<Record<string, string>>;
+        recoverableRefs?: ReadonlySet<string>;
         contentStore?: MessageContentStore;
         retrieveToolName?: string;
         maxHeadChars?: number;
@@ -2565,20 +2565,29 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
                         .replace(`("${oldRef}")`, `("${liveRef}")`);
                     entry = { ...entry, stubText: updatedStub };
                 }
-            } else if (
-                entry.kind === "shed-old-media" &&
-                typeof entry.stubText === "string" &&
-                opts?.refByRawId
-            ) {
-                const liveRef = opts.refByRawId[m.id];
-                const refMatch = /imageRef:\s*"(m\d{5,})(?:\[-\d+\])?"/.exec(entry.stubText);
+            } else if (entry.kind === "shed-old-media") {
+                out[i] = m;
+                let stubText = entry.stubText;
+                if (!stubText || lacksGoogleMediaOwner(m) || (entry.toolCallId !== undefined && entry.toolCallId !== effectiveToolResultCallId(m))) continue;
+                const liveRef = opts?.refByRawId?.[m.id];
+                const restorable = isValidArchiveRef(liveRef) && opts?.recoverableRefs?.has(liveRef);
+                if (opts?.recoverableRefs && !restorable) continue;
+                const refMatch = /imageRef:\s*"(m\d{5,})(?:\[-\d+\])?"/.exec(stubText);
                 const oldRef = refMatch?.[1];
                 if (isValidArchiveRef(liveRef) && oldRef && oldRef !== liveRef) {
-                    const updatedStub = entry.stubText.replace(
+                    stubText = stubText.replace(
                         new RegExp(`(imageRef:\\s*")${oldRef}((?:\\[-\\d+\\])?")`, "g"),
                         `$1${liveRef}$2`,
                     );
-                    entry = { ...entry, stubText: updatedStub };
+                    entry = { ...entry, stubText };
+                }
+                // Re-projecting a hint onto a shell never removes image tokens.
+                if (!messageCarriesInlineImage(m)) {
+                    // Legacy non-wire projections restamp plain text without an index.
+                    if (m.rawGoogleParts && (!restorable || m.rawGoogleParts.length !== 1)) continue;
+                    out[i] = applyShedOldMediaEntry(m, stubText, true);
+                    if (out[i] !== m) replayedCount++;
+                    continue;
                 }
             }
             out[i] = applyCommittedEntry(m, entry);
@@ -2713,6 +2722,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     // 1. Deterministic replay of all previously committed entries.
     const replayed = replayBatchPruneCommitted(messages, baseLedger, {
         refByRawId: opts.refByRawId,
+        recoverableRefs: opts.recoverableRefs,
         contentStore: opts.contentStore,
         retrieveToolName: toolNameForRetrieve,
         maxHeadChars: opts.ccrPreview?.maxHeadChars,

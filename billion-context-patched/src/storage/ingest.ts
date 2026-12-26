@@ -31,6 +31,7 @@ import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, ty
 import { slimCcrEnvelope, splitKstate } from "./slim.js";
 import { splitMetadataObject } from "./cold-blobs.js";
 import { splitMediaContent } from "./identity.js";
+import { mediaSlotsMatch, mediaSlotsOf, type GoogleMediaSlot } from "./google-tool-media.js";
 import { completeBlockContents, identityForStore, serializeForStore } from "./ingest-view.js";
 
 export {
@@ -270,6 +271,7 @@ export function planIngestDelta(
     boundary: { msgId: string; contentHash: string },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
+    trustedMediaSlots?: GoogleMediaSlot[],
 ): IngestPlan | null {
     if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
     // #3301: an import payload would be skipped as "trusted prefix" here — force
@@ -316,6 +318,7 @@ export function planIngestDelta(
     // soft to the exact full path. Deeper same-id byte drift below the
     // boundary stays the sampled backstop's job (trade-off unchanged).
     if (head !== undefined && head !== null && trustedLen > 1 && tail[0].id !== head.msgId) return null;
+    if (trustedMediaSlots && !mediaSlotsMatch(tail, trustedMediaSlots)) return null;
     const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];
     const appended: number[] = [];
@@ -351,7 +354,7 @@ export function planIngestDelta(
     // holes included — folding removes log positions from the middle); the
     // delta path skips remapPlanToAbsolute by construction.
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs, mediaSlotsOf(tail, trustedLen, trustedMediaSlots));
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the
@@ -449,6 +452,7 @@ function finishPlan(
     log: LogEntry[],
     pluginSnapshotSeqs: number[] | null,
     tailSeqs: number[] | null,
+    googleMediaSlots = mediaSlotsOf(session.lastMessages),
 ): IngestPlan {
     // Ref ledger: verbatim, ordered by the persisted map's key order.
     // Ghost ids (dead refs) have rows here and nowhere else — by design.
@@ -645,7 +649,10 @@ function finishPlan(
         statsJson: JSON.stringify(session.stats),
         metadataJson: hotMetadataJson,
         kstateJson: JSON.stringify(kstateColumn),
-        tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
+        tailJson: JSON.stringify({
+            pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true,
+            googleMediaSlots: googleMediaSlots.length ? googleMediaSlots : undefined,
+        }),
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
         // original bytes live in the CAS behind ccr_entries and are re-fetched
         // on read (byte-identical by construction).

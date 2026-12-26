@@ -278,6 +278,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                             }
                         } else if (Object.keys(bpLedger.committed).length > 0) {
                             out = replayBatchPruneCommitted(out, bpLedger, {
+                                recoverableRefs: new Set(prepared.session.incomingImageIndex?.keys()),
                                 refByRawId: prepared.session.state.messageRefs.byRaw,
                                 contentStore: contentStoreOf(prepared.session),
                                 retrieveToolName: retrieveToolName(prepared.session),

@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
 import { classifyImagePixels, isValidJpegBuffer, type PerceptualImageKind } from "./image-perceptual.js";
 import { log } from "./logger.js";
@@ -29,8 +30,9 @@ interface WorkerRescaleResult {
 }
 
 const JIMP_SPEC = "jimp";
-const WORKER_IDLE_TIMEOUT_MS = 30_000;
+const WORKER_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_TASK_TIMEOUT_MS = 10_000;
+const MAX_WORKER_POOL_SIZE = Math.min(4, Math.max(1, availableParallelism() - 1));
 
 const RESCALE_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -190,16 +192,32 @@ parentPort.on("message", async (msg) => {
 });
 `;
 
+// null is a completed no-op (e.g. insufficient savings). undefined means
+// the worker never finished this encode and a later request may retry it.
+type WorkerAttempt = WorkerRescaleResult | null | undefined;
+
+interface QueuedTask {
+    req: WorkerRescaleRequest;
+    timeout: number;
+    resolve: (result: WorkerAttempt) => void;
+}
+
 interface PendingTask {
-    resolve: (result: WorkerRescaleResult | null) => void;
+    id: number;
+    resolve: QueuedTask["resolve"];
     timer: ReturnType<typeof setTimeout>;
 }
 
+interface WorkerSlot {
+    worker: Worker;
+    pending: PendingTask | null;
+    idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
 let resolvedJimpPath: string | null | undefined;
-let workerInstance: Worker | null = null;
-let idleTimer: ReturnType<typeof setTimeout> | null = null;
+const workerPool: WorkerSlot[] = [];
+const queue: QueuedTask[] = [];
 let nextTaskId = 1;
-const pendingTasks = new Map<number, PendingTask>();
 
 /** Lazily resolve the filesystem absolute path to the optional jimp module.
  *  Returns null on thin installs (no node_modules), triggering graceful pass-through. */
@@ -218,93 +236,121 @@ export function resolveJimpModulePath(): string | null {
     return resolvedJimpPath;
 }
 
-function clearIdleTimer(): void {
-    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+function clearSlotIdleTimer(slot: WorkerSlot): void {
+    if (slot.idleTimer !== null) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }
 }
 
-function scheduleIdleShutdown(): void {
-    clearIdleTimer();
-    if (pendingTasks.size > 0 || workerInstance === null) return;
-    idleTimer = setTimeout(() => {
-        idleTimer = null;
-        if (pendingTasks.size === 0 && workerInstance !== null) {
-            const w = workerInstance;
-            workerInstance = null;
-            void w.terminate().catch(() => {});
+function removeSlotFromPool(slot: WorkerSlot): boolean {
+    const idx = workerPool.indexOf(slot);
+    if (idx < 0) return false;
+    workerPool.splice(idx, 1);
+    return true;
+}
+
+function scheduleSlotIdleShutdown(slot: WorkerSlot): void {
+    clearSlotIdleTimer(slot);
+    if (slot.pending || !workerPool.includes(slot)) return;
+    // Allow the parent process (including short-lived test runners) to exit
+    // cleanly without waiting for the 5-minute idle worker recycle timer.
+    slot.worker.unref();
+    slot.idleTimer = setTimeout(() => {
+        slot.idleTimer = null;
+        if (!slot.pending && removeSlotFromPool(slot)) {
+            void slot.worker.terminate().catch(() => {});
         }
     }, WORKER_IDLE_TIMEOUT_MS);
-    idleTimer.unref?.();
+    slot.idleTimer.unref?.();
 }
 
-function dropWorkerAndFailPending(target?: Worker): void {
-    clearIdleTimer();
-    if (target && workerInstance !== target) return;
-    const w = workerInstance;
-    workerInstance = null;
-    for (const [id, task] of pendingTasks) {
+function dropSlotAndFailPending(slot: WorkerSlot): void {
+    if (!removeSlotFromPool(slot)) return;
+    clearSlotIdleTimer(slot);
+    const task = slot.pending;
+    if (task) {
         clearTimeout(task.timer);
-        pendingTasks.delete(id);
-        task.resolve(null);
+        slot.pending = null;
+        task.resolve(undefined);
     }
-    if (w !== null) void w.terminate().catch(() => {});
+    void slot.worker.terminate().catch(() => {});
+    if (queue.length) queueMicrotask(dispatchQueuedTasks);
 }
 
-function getOrSpawnWorker(jimpPath: string): Worker | null {
-    if (workerInstance !== null) return workerInstance;
+function spawnWorkerSlot(jimpPath: string): WorkerSlot | null {
     try {
         const w = new Worker(RESCALE_WORKER_SOURCE, { eval: true, workerData: { jimpPath } });
-        w.unref();
+        const slot: WorkerSlot = { worker: w, pending: null, idleTimer: null };
         w.on("message", (msg: { id?: number; result?: WorkerRescaleResult | null }) => {
-            if (typeof msg?.id !== "number") return;
-            const task = pendingTasks.get(msg.id);
-            if (!task) return;
+            const task = slot.pending;
+            if (!task || task.id !== msg?.id) return;
             clearTimeout(task.timer);
-            pendingTasks.delete(msg.id);
-            task.resolve(msg.result ?? null);
-            scheduleIdleShutdown();
+            slot.pending = null;
+            task.resolve(msg.result);
+            if (queue.length) dispatchQueuedTasks();
+            else scheduleSlotIdleShutdown(slot);
         });
         w.on("error", (err) => {
             log("warn", `[image-rescale] rescale worker error (${err instanceof Error ? err.message : String(err)}) — falling back to pass-through`);
-            dropWorkerAndFailPending(w);
+            dropSlotAndFailPending(slot);
         });
-        w.on("exit", () => { if (workerInstance === w) dropWorkerAndFailPending(w); });
-        workerInstance = w;
-        return w;
+        w.on("exit", () => dropSlotAndFailPending(slot));
+        // Call unref() AFTER attaching the "message" listener — registering a
+        // message listener on Worker/MessagePort implicitly calls ref().
+        w.unref();
+        workerPool.push(slot);
+        return slot;
     } catch (err) {
         log("warn", `[image-rescale] failed to spawn rescale worker (${err instanceof Error ? err.message : String(err)}) — originals pass through`);
         return null;
     }
 }
 
-/** Execute heavy Jimp decode/resize/re-encode inside a reusable background
- *  Worker thread. Returns null on thin installs, worker crash, timeout, or
- *  low-benefit encodes so the caller forwards the original untouched. */
-export function rescaleImageInWorker(req: WorkerRescaleRequest, taskTimeoutMs: number = DEFAULT_TASK_TIMEOUT_MS): Promise<WorkerRescaleResult | null> {
-    const jimpPath = resolveJimpModulePath();
-    if (jimpPath === null) return Promise.resolve(null);
-    const worker = getOrSpawnWorker(jimpPath);
-    if (worker === null) return Promise.resolve(null);
-    clearIdleTimer();
-    const id = nextTaskId++;
-    const timeout = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0 ? Math.floor(taskTimeoutMs) : DEFAULT_TASK_TIMEOUT_MS;
-    return new Promise<WorkerRescaleResult | null>((resolve) => {
+// Never post a second image to a busy worker: recycling that worker would
+// discard unrelated images, and time spent waiting would use their timeout.
+function dispatchQueuedTasks(): void {
+    while (queue.length > 0) {
+        let slot = workerPool.find(s => !s.pending);
+        if (!slot) {
+            if (workerPool.length >= MAX_WORKER_POOL_SIZE) return;
+            const path = resolveJimpModulePath();
+            const created = path && spawnWorkerSlot(path);
+            if (!created) {
+                // A surviving busy worker can drain the queue on completion.
+                if (workerPool.length === 0) {
+                    for (const task of queue.splice(0)) task.resolve(undefined);
+                }
+                return;
+            }
+            slot = created;
+        }
+        clearSlotIdleTimer(slot);
+        const { req, timeout, resolve } = queue.shift()!;
+        const id = nextTaskId++;
         const timer = setTimeout(() => {
-            const task = pendingTasks.get(id);
-            if (!task) return;
-            pendingTasks.delete(id);
+            if (slot.pending?.id !== id) return;
             log("warn", `[image-rescale] rescale worker timed out after ${timeout}ms — recycling worker and passing original through`);
-            dropWorkerAndFailPending(worker);
-            task.resolve(null);
+            dropSlotAndFailPending(slot);
         }, timeout);
         timer.unref?.();
-        pendingTasks.set(id, { resolve, timer });
+        slot.pending = { id, resolve, timer };
+        slot.worker.ref();
         try {
-            worker.postMessage({ id, ...req });
+            slot.worker.postMessage({ id, ...req });
         } catch {
-            clearTimeout(timer);
-            pendingTasks.delete(id);
-            dropWorkerAndFailPending(worker);
-            resolve(null);
+            dropSlotAndFailPending(slot);
+            return;
         }
+    }
+}
+
+export function tryRescaleImageInWorker(req: WorkerRescaleRequest, taskTimeoutMs = DEFAULT_TASK_TIMEOUT_MS): Promise<WorkerAttempt> {
+    const timeout = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0 ? Math.floor(taskTimeoutMs) : DEFAULT_TASK_TIMEOUT_MS;
+    return new Promise(resolve => {
+        queue.push({ req, timeout, resolve });
+        dispatchQueuedTasks();
     });
+}
+
+/** Direct callers forward the original for both no-op and unavailable encodes. */
+export async function rescaleImageInWorker(req: WorkerRescaleRequest, taskTimeoutMs = DEFAULT_TASK_TIMEOUT_MS): Promise<WorkerRescaleResult | null> {
+    return (await tryRescaleImageInWorker(req, taskTimeoutMs)) ?? null;
 }

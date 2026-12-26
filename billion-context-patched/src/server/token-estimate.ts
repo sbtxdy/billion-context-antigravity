@@ -1,6 +1,7 @@
 import { isRetiredCompressCallStub, type CompressionCore, type Config, type CompressionState, type CoreMessage } from "acp-kernel";
 import { googleToCore, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
 import { preflightProjection } from "../preflight-projection.js";
+import { stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
 import { ccrLoopConfig, contentStoreOf } from "../ccr-store.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
@@ -363,7 +364,7 @@ export function usageGradeInputBaseline(session: Session): number {
 
 /** Measure a rebuild without adopting kernel state, issuing a nudge or pruning new content. */
 export function measureGoogleRebuild(parsed: GoogleRequestBody, core: CompressionCore, config: Config, session: Session): number {
-    const { msgs } = googleToCore(parsed);
+    const msgs = stabilizeGoogleStrippedMediaToolResults(session, googleToCore(parsed).msgs, { readonly: true }).messages;
     const settings = config as ResolvedKernelConfig;
     const clean = settings.ingestClean?.enabled ? applyLiveZoneIngestClean(msgs, {
         config: settings.ingestClean,

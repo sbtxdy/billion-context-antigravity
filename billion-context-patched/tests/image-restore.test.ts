@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import { createCore, defaultConfig, resolvePrompts, type Config } from "acp-kernel";
 import { loadOptions } from "../src/config.js";
@@ -9,7 +9,7 @@ import { prepareGoogle } from "../src/server/prepare-google.js";
 import { _resetSessionsForTest, getSession } from "../src/session.js";
 import { renderRetrievalNotes } from "../src/ccr-store.js";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { createInitialState } from "acp-kernel";
 import {
@@ -17,6 +17,7 @@ import {
     describeRestorable,
     messageImageBytes,
     parseImageRef,
+    refreshIncomingImageIndex,
     restoreExportDir,
     writeRestoredImage,
     type IndexedImage,
@@ -119,6 +120,20 @@ test("buildIncomingImageIndex: indexes carried images by mNNNNN ref (google)", (
     assert.ok(!("b64" in imgs[0]), "index retains metadata + path only, never base64 (#1995 memory bound)");
 });
 
+test("image indexing rejects sentinels, malformed refs and sub-image handles as base refs", () => {
+    const body = { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] }] };
+    const [msg] = googleToCore(body).msgs;
+    const state = createInitialState();
+    const id = "invalid-image-base-refs";
+    for (const ref of ["BLOCKED", "other", "m00001[-1]", " m00001 ", "m00000", "m1"]) {
+        state.messageRefs.byRaw[msg.id] = ref;
+        const index = buildIncomingImageIndex(body, "google", state, id);
+        assert.equal(index.size, 0, ref);
+        assert.equal(refreshIncomingImageIndex(body, "google", state, id, new Map([[ref, []]])).size, 0, ref);
+        assert.equal(existsSync(restoreExportDir(id)), false, ref);
+    }
+});
+
 test("buildIncomingImageIndex: skips unref'd tail messages and image-free bodies", () => {
     const body = { contents: [
         { role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }] },
@@ -128,6 +143,37 @@ test("buildIncomingImageIndex: skips unref'd tail messages and image-free bodies
     assert.equal(buildIndex("google", body, true).size, 0);
     // No images at all -> empty.
     assert.equal(buildIndex("google", { contents: [{ role: "user", parts: [{ text: "plain" }] }] }).size, 0);
+});
+
+test("a failed spill cannot publish a partial index, shift a sibling, or leave stale paths after refresh", async () => {
+    const ref = "m00001";
+    const images = [RED_PNG, BLUE_PNG];
+    const body = { contents: [{ role: "user", parts: [{ functionResponse: {
+        id: "screens", name: "capture", response: { output: "two images" },
+        parts: images.map(data => ({ inlineData: { mimeType: "image/png", data } })),
+    } }] }] };
+    const sessionId = "index-spill-failure";
+    const state = createInitialState();
+    const id = coreMsgs(googleToCore(body))[0]!.id!;
+    state.messageRefs.byRaw[id] = ref;
+    const sample = buildIndex("google", body, false, "unblocked").get(ref)!;
+    const blocked = join(restoreExportDir(sessionId), basename(sample[0]!.path));
+    mkdirSync(blocked, { recursive: true }); // a directory at this file path rejects the first write on every platform
+    const incomplete = buildIncomingImageIndex(body, "google", state, sessionId);
+    assert.equal(incomplete.has(ref), false, "no recoverable handle until every slot is on disk");
+    renameSync(blocked, blocked + ".aside");
+    const repaired = refreshIncomingImageIndex(body, "google", state, sessionId, incomplete);
+    const session = { id: sessionId, incomingImageIndex: repaired, metadata: {} } as unknown as import("../src/session.js").Session;
+    for (const [i, label] of [ref, ref + "[-1]"].entries()) {
+        const result = await executeReadOriginalImage({ ref: label }, session, () => {});
+        assert.equal(result.image?.base64, images[i]);
+    }
+    const second = repaired.get(ref)![1]!.path;
+    renameSync(second, second + ".aside");
+    mkdirSync(second);
+    const refreshed = refreshIncomingImageIndex(body, "google", state, sessionId, repaired);
+    assert.equal(refreshed.has(ref), false, "a subsequent failure invalidates the entire old group");
+    assert.equal(repaired.get(ref)!.length, 2, "refresh must not mutate the input index");
 });
 
 test("describeRestorable: one line per image, sorted, capped", () => {

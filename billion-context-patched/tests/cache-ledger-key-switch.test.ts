@@ -6,7 +6,9 @@ import {
     getCacheLedger,
     handleAcpCache,
     noteForwardedBody,
+    recordCacheSample,
     settleUsageReport,
+    withCacheCapture,
 } from "../src/cache-ledger.ts";
 import type { Session } from "../src/session.ts";
 
@@ -33,6 +35,125 @@ function turn(session: Session, body: string, keyFp: string | undefined, at: num
     noteForwardedBody(session, body, 4, keyFp);
     settleUsageReport(session, { total, reportedCached: cached, protocol: "openai", upstream: "https://relay.example", at }, undefined);
 }
+
+test("key rotation attribution depends on send-time idle, not on the duration of the new generation", t => {
+    let now = T0;
+    t.mock.method(Date, "now", () => now);
+    for (const idle of [9, 11]) {
+        for (const latency of [10, 90]) {
+            const session = makeSession();
+            session.metadata.lastModel = "gemini-4-neon-high";
+            const send = (key: string, total: number, cached: number, seconds: number) => {
+                const body = { contents: [{ role: "user", parts: [{ text: "read" }] }] };
+                noteForwardedBody(session, JSON.stringify(body), 1, fp(key), undefined, body);
+                now += seconds * 1000;
+                settleUsageReport(session, { total, reportedCached: cached, protocol: "google", upstream: "https://latency.example", at: now }, undefined);
+            };
+            send("first", 100_000, 98_000, 1);
+            now += idle * 60_000;
+            send("second", 100_500, 0, latency);
+            const r = buildSessionCacheReport(session);
+            assert.equal(r.keySwitches.missedTokens, idle === 9 ? 100_000 : 0, "idle " + idle + ", latency " + latency);
+            assert.equal(r.seam.providerTtl.count, idle === 9 ? 0 : 1);
+            assert.equal(r.totals.balanced, true);
+        }
+    }
+});
+
+test("an unsettled send outside a capture cannot donate its timestamp to an identical retry", async t => {
+    let now = T0;
+    t.mock.method(Date, "now", () => now);
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-high";
+    const body = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "unchanged" }] }] });
+    const settle = () => settleUsageReport(session, { at: now, total: 100_000, reportedCached: 0, protocol: "google" });
+    noteForwardedBody(session, body, 1, fp("first"));
+    settle();
+    now += 10_000;
+    noteForwardedBody(session, body, 1, fp("second")); // failed without settlement
+    now += 15 * 60_000;
+    noteForwardedBody(session, body, 1, fp("second"));
+    settle();
+    assert.equal(buildSessionCacheReport(session).keySwitches.count, 0);
+    assert.equal(getCacheLedger(session).lines.at(-1)?.prov, "ttl");
+    await withCacheCapture(session, async () => {
+        now += 5_000;
+        noteForwardedBody(session, body, 1, fp("third"));
+        now += 15 * 60_000;
+        noteForwardedBody(session, body); // re-note at settlement inside the same request
+        settle();
+    });
+    assert.equal(getCacheLedger(session).lines.at(-1)?.cause, "key");
+});
+
+test("legacy restart details cannot exceed the actual cold drops, in either event order", () => {
+    for (const coldFirst of [true, false]) {
+        const session = makeSession();
+        const ledger = getCacheLedger(session);
+        let at = T0;
+        recordCacheSample(session, { at, input: 5_000, cached: 0 });
+        for (const cold of [coldFirst, !coldFirst]) {
+            ledger.lastBoot = "prior";
+            at += cold ? 10_000 : 3_600_000;
+            recordCacheSample(session, { at, input: 5_000, cached: 0 });
+            delete ledger.lines.at(-1)!.rsNoDrop;
+        }
+        const restart = buildSessionCacheReport(session).restartDrops;
+        assert.equal(restart.count, 1);
+        const expected = [[coldFirst ? 2 : 3, 5_000]];
+        assert.deepEqual(restart.events.map(e => [e.seq, e.attributed]), expected);
+        for (const line of ledger.lines) delete line.cause;
+        assert.deepEqual(buildSessionCacheReport(session).restartDrops.events.map(e => [e.seq, e.attributed]), expected,
+            "legacy time gaps must disambiguate two unlabelled restarts");
+    }
+});
+
+test("a cold restart outside the retained window cannot fund a later legacy idle restart", () => {
+    const session = makeSession();
+    const ledger = getCacheLedger(session);
+    const send = (at: number) => recordCacheSample(session, { at, input: 5_000, cached: 0 });
+    send(T0);
+    ledger.lastBoot = "actual-cold-restart";
+    send(T0 + 1_000);
+    send(T0 + 2_000);
+    ledger.lastBoot = "expired";
+    send(T0 + 3_600_000);
+    delete ledger.lines.at(-1)!.rsNoDrop;
+    ledger.lines.splice(0, 2);
+    const report = buildSessionCacheReport(session);
+    assert.equal(report.restartDrops.count, 1);
+    assert.deepEqual(report.restartDrops.events, [], "only the lifetime counter remembers the old cold restart");
+    ledger.lines.shift();
+    assert.deepEqual(buildSessionCacheReport(session).restartDrops.events, [], "missing predecessor is not evidence for a restart charge");
+});
+
+test("a real cold restart followed by a warm restart does not inflate the restart breakdown", () => {
+    const session = makeSession();
+    session.metadata.lastModel = "gemini-4-neon-high";
+    const ledger = getCacheLedger(session);
+    recordCacheSample(session, { at: T0, input: 100_000, cached: 0 });
+    ledger.lastBoot = "boot-1";
+    recordCacheSample(session, { at: T0 + 1_000, input: 110_000, cached: 0 });
+    ledger.lastBoot = "boot-2";
+    recordCacheSample(session, { at: T0 + 2_000, input: 150_000, cached: 108_000 });
+    const check = () => {
+        const report = buildSessionCacheReport(session);
+        assert.equal(report.restartDrops.count, 1);
+        assert.equal(report.restartDrops.missedTokens, 100_000);
+        assert.deepEqual(report.restartDrops.events.map(e => [e.seq, e.attributed]), [[2, 100_000]]);
+        assert.equal(report.totals.balanced, true);
+    };
+    assert.equal(ledger.lines[2]!.rs, 1);
+    assert.equal(ledger.lines[2]!.tr, 2_000);
+    check();
+    delete ledger.lines[1]!.cause;
+    delete ledger.lines[2]!.rsNoDrop;
+    check(); // Legacy rows have neither an explicit cause nor an exclusion marker.
+    ledger.lastBoot = "boot-3";
+    recordCacheSample(session, { at: T0 + 7_200_000, input: 151_000, cached: 0 });
+    session.metadata = JSON.parse(JSON.stringify(session.metadata));
+    check(); // An idle expiry also has rs=1 but is not a restart charge, even without seam capture.
+});
 
 test("credentialFingerprint hashes recognized headers, never stores the raw key (#2131)", () => {
     assert.equal(credentialFingerprint(undefined), undefined);

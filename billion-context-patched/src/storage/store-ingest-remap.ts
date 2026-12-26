@@ -1,6 +1,39 @@
 import { identityOfStoredContent } from "./identity.js";
 import { sha256Hex, type IngestSessionInput, type MessageRow, type StoreHost } from "./store-types.js";
-import { putContent, releaseContent } from "./store-cas.js";
+import { getContent, hydrateMedia, putContent, releaseContent } from "./store-cas.js";
+import { deleteSessionExt, getSessionExt, setSessionExt } from "./store-meta.js";
+import { googleMediaChange, type GoogleMediaSlot } from "./google-tool-media.js";
+
+const MEDIA_PROOF_PREFIX = "google:evicted-media:";
+// Match the bounded set of stabilized call ids. A proof falling out of
+// this window leaves only the legacy canonical-id check available.
+const MAX_MEDIA_PROOFS = 512;
+
+export function forgetMediaProof(host: StoreHost, sessionId: string, seq: number): void {
+    deleteSessionExt(host, sessionId, MEDIA_PROOF_PREFIX + seq);
+}
+
+function acceptMediaChange(host: StoreHost, sessionId: string, seq: number, storedHash: string, m: MessageRow): boolean {
+    const stored = getContent(host, storedHash);
+    if (!stored) return false;
+    // The canonical media id covers the wire bytes, not CAS markers. The
+    // returning payload isn't in the database until the subsequent insert.
+    const pending = m.media ? new Map(m.media.map(md => [md.hash, md.bytes])) : undefined;
+    const change = googleMediaChange(hydrateMedia(host, stored), hydrateMedia(host, m.content, pending));
+    if (!change) return false;
+    // Keep the evidence in the same transaction as the row replacement,
+    // independent of sliding tail windows and process-local watermark trust.
+    const key = MEDIA_PROOF_PREFIX + seq;
+    if (!change.restoring) {
+        setSessionExt(host, sessionId, key, change.digest);
+        return true;
+    }
+    const digest = getSessionExt(host, sessionId, key);
+    if (digest === undefined) return change.matchesLegacyId();
+    if (digest !== change.digest) return false;
+    forgetMediaProof(host, sessionId, seq);
+    return true;
+}
 
 /** Full-ingest path of ingestSession, extracted for readability: the
  *  absolute-seq remap plus the #3133 watermark alignment decision.
@@ -20,11 +53,12 @@ export function remapPlanToAbsolute(
     // stable absolute seqs: same identity (msgId + content hash)
     // keeps its old seq; new identities continue after max(seq).
     const existing = host.db
-        .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
-        .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
+        .prepare("SELECT seq, msg_id, kind, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
+        .all(s.sessionId) as { seq: number; msg_id: string; kind: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
     const seqByIdentity = new Map<string, number>();
     const hashBySeq = new Map<number, string>();
     const storedRefBySeq = new Map<number, string | null>();
+    const activeToolResultByMsgId = new Map<string, { seq: number; identity: string } | "ambiguous">();
     const retiredSeqs: number[] = [];
     const retiredSeqSet = new Set<number>();
     const existingActiveSeqs = new Set<number>();
@@ -38,11 +72,22 @@ export function remapPlanToAbsolute(
         if (row.retired_at !== null) {
             retiredSeqs.push(row.seq);
             retiredSeqSet.add(row.seq);
+        } else if (row.kind === "tool-result") {
+            activeToolResultByMsgId.set(
+                row.msg_id,
+                activeToolResultByMsgId.has(row.msg_id)
+                    ? "ambiguous"
+                    : { seq: row.seq, identity: row.identity },
+            );
         }
         seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
         hashBySeq.set(row.seq, row.content_hash);
         storedRefBySeq.set(row.seq, row.ref);
         if (row.seq + 1 > nextSeq) nextSeq = row.seq + 1;
+    }
+    const planKeys = new Set<string>();
+    for (const m of input.messages) {
+        planKeys.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
     }
     // #3133 watermark gate (full path): the watermark names the abs seq
     // backing the plan's LAST tail message. It need not be the table's
@@ -51,7 +96,8 @@ export function remapPlanToAbsolute(
     // when the plan carries no tail (envelope-only imports): the next
     // save runs the full ingest.
     const planToAbs = new Map<number, number>();
-    const repairs: { seq: number; msgId: string; from: string; to: string; content: string }[] = [];
+    const repairs: { seq: number; msgId: string; from: string; to: string; content: string; nextIdentity?: string }[] = [];
+    const adoptedMediaSeqs = new Set<number>();
     // #6947: rows written by the turn-final handoff write-back carry
     // ref=NULL — their ref is minted only when a LATER request re-sends
     // the message. This join hit is the first moment the minted ref can
@@ -61,11 +107,34 @@ export function remapPlanToAbsolute(
     const messages = input.messages.map((m) => {
         // #3133: plan rows carry the intern-pass hash; only direct
         // callers without a planner pay the sha256 here.
-        const key = `${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`;
+        const freshIdentity = m.identity ?? identityOfStoredContent(m.content);
+        const key = `${m.msgId}\u0000${freshIdentity}`;
         let abs = seqByIdentity.get(key);
         if (abs === undefined) {
-            abs = nextSeq++;
-            seqByIdentity.set(key, abs);
+            const candidate = m.kind === "tool-result" && m.content.includes('"functionResponse"')
+                ? activeToolResultByMsgId.get(m.msgId)
+                : undefined;
+            const stored = candidate && candidate !== "ambiguous" ? hashBySeq.get(candidate.seq) : undefined;
+            if (
+                candidate !== undefined &&
+                candidate !== "ambiguous" &&
+                stored !== undefined &&
+                !adoptedMediaSeqs.has(candidate.seq) &&
+                !planKeys.has(`${m.msgId}\u0000${candidate.identity}`) &&
+                acceptMediaChange(host, s.sessionId, candidate.seq, stored, m)
+            ) {
+                // Keep the same seq and covering block when the client
+                // strips or restores the original nested media.
+                abs = candidate.seq;
+                adoptedMediaSeqs.add(abs);
+                seqByIdentity.set(key, abs);
+                const fresh = m.contentHash ?? sha256Hex(m.content);
+                existingActiveSeqs.delete(abs);
+                repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content, nextIdentity: freshIdentity });
+            } else {
+                abs = nextSeq++;
+                seqByIdentity.set(key, abs);
+            }
         } else {
             // #4390 review: identity match + changed bytes (a wireIndex
             // re-mint after head truncation, sidecar drift, or external
@@ -134,6 +203,7 @@ export function remapPlanToAbsolute(
                 const leftoverMedia = selMedia.all(s.sessionId, l.seq) as { media_hash: string }[];
                 delMedia.run(s.sessionId, l.seq);
                 delRow.run(s.sessionId, l.seq);
+                forgetMediaProof(host, s.sessionId, l.seq);
                 // Every deleted row owned one refcount on r.to (bumped at
                 // its insert) and each of its mapping rows owned one on
                 // its media hash. Deleting without releasing is a
@@ -144,9 +214,36 @@ export function remapPlanToAbsolute(
                 for (const lm of leftoverMedia) releaseContent(host, lm.media_hash);
             }
         }
+        if (r.nextIdentity !== undefined) {
+            const oldMedia = host.db
+                .prepare("SELECT media_hash FROM message_media WHERE session_id = ? AND seq = ?")
+                .all(s.sessionId, r.seq) as { media_hash: string }[];
+            if (oldMedia.length > 0) {
+                host.db.prepare("DELETE FROM message_media WHERE session_id = ? AND seq = ?").run(s.sessionId, r.seq);
+                for (const om of oldMedia) releaseContent(host, om.media_hash);
+            }
+            if (r.from !== r.to) {
+                putContent(host, r.content, r.to);
+                host.db
+                    .prepare("UPDATE messages SET content_hash = ?, identity = ? WHERE session_id = ? AND seq = ?")
+                    .run(r.to, r.nextIdentity, s.sessionId, r.seq);
+                releaseContent(host, r.from);
+            } else {
+                host.db
+                    .prepare("UPDATE messages SET identity = ? WHERE session_id = ? AND seq = ?")
+                    .run(r.nextIdentity, s.sessionId, r.seq);
+            }
+            continue;
+        }
         putContent(host, r.content, r.to);
         host.db.prepare("UPDATE messages SET content_hash = ? WHERE session_id = ? AND seq = ?").run(r.to, s.sessionId, r.seq);
         releaseContent(host, r.from);
+    }
+    if (adoptedMediaSeqs.size > 0 && existing.length > MAX_MEDIA_PROOFS) {
+        host.db.prepare(`DELETE FROM session_ext WHERE session_id = ? AND key IN (
+            SELECT key FROM session_ext WHERE session_id = ? AND key GLOB ?
+            ORDER BY updated_at DESC, length(key) DESC, key DESC LIMIT -1 OFFSET ?
+        )`).run(s.sessionId, s.sessionId, MEDIA_PROOF_PREFIX + "*", MAX_MEDIA_PROOFS);
     }
     // #4390: a rewound message that comes back reactivates in place —
     // the tombstone clears, the original seq is reused, and the view
@@ -176,17 +273,17 @@ export function remapPlanToAbsolute(
  *  a shape that disagrees with tail_json — foreign write, partial
  *  upgrade) means "no trusted prefix": the next save runs the full
  *  ingest. Point read on the sessions PK. */
-export function ingestWatermark(host: StoreHost, sessionId: string): { seq: number; tailSeqs: number[] } | null {
+export function ingestWatermark(host: StoreHost, sessionId: string): { seq: number; tailSeqs: number[]; googleMediaSlots?: GoogleMediaSlot[] } | null {
     const row = host.db
         .prepare("SELECT last_ingested_seq, tail_json FROM sessions WHERE session_id = ?")
         .get(sessionId) as { last_ingested_seq: number | null; tail_json: string } | undefined;
     if (!row) return null;
     const seq = row.last_ingested_seq;
     if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) return null;
-    const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null };
+    const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null; googleMediaSlots?: GoogleMediaSlot[] };
     const seqs = tail.tailSeqs;
     if (!Array.isArray(seqs) || seqs.length === 0 || seqs[seqs.length - 1] !== seq) return null;
-    return { seq, tailSeqs: seqs };
+    return { seq, tailSeqs: seqs, ...(tail.googleMediaSlots ? { googleMediaSlots: tail.googleMediaSlots } : {}) };
 }
 
 /** #3756 snapshot render: the sessions row's tail_json view — the seq

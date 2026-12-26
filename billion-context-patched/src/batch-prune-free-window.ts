@@ -21,6 +21,8 @@ export type PruneStrategyKind =
 
 export interface CommittedPruneEntry {
     kind: PruneStrategyKind;
+    /** Duplicate image IDs can shift when an earlier tool response loses its media. */
+    toolCallId?: string;
     stubText?: string;
     argFieldPatches?: Record<string, string>;
     googleCallPatches?: Record<string, Record<string, string>>;
@@ -126,6 +128,7 @@ export function normalizeBatchPruneLedger(raw?: unknown): BatchPruneLedger {
             }
             committed[id] = {
                 kind,
+                ...(kind === "shed-old-media" && typeof entry.toolCallId === "string" ? { toolCallId: entry.toolCallId } : {}),
                 ...(typeof entry.stubText === "string" ? { stubText: entry.stubText } : {}),
                 ...(isPlainRecord(entry.argFieldPatches)
                     ? { argFieldPatches: cloneStringMap(entry.argFieldPatches) }

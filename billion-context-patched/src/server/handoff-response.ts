@@ -1,6 +1,6 @@
-import type { CoreMessage } from "acp-kernel";
+import { hasMediaPayload, type CoreMessage } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
-import { canonicalToolArgs, ClusterCounter, deriveCanonicalMessageId, googleToCore } from "acp-kernel/wire";
+import { canonicalToolArgs, ClusterCounter, deriveCanonicalMessageId, googlePartsMediaFingerprint, googleToCore } from "acp-kernel/wire";
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
@@ -8,6 +8,14 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
 export type HandoffReply = ReturnType<typeof createHandoffReply>;
+
+// The Google codec already hashed the payload of each image / opaque run.
+// Keep only its base for duplicate numbering before reply capture drops raw
+// sidecars. A literal "[image]" or an empty text part has its own base.
+function googleAttachmentBaseId(m: BiliMessage): string | undefined {
+    if (m.contentType !== "text" || !m.rawGoogleParts?.length || !hasMediaPayload(m)) return;
+    return /^(h_[0-9a-f]{16})(?:_\d+)?$/.exec(m.id)?.[1];
+}
 
 /**
  * #6947: canonical base id (WITHOUT the ClusterCounter `_N` suffix) re-derived
@@ -19,24 +27,33 @@ export type HandoffReply = ReturnType<typeof createHandoffReply>;
  * retiring + re-ingesting). Host-side on purpose: the kernel boundary (#2092)
  * is human-gated and the kernel already exports both seed helpers.
  *
- * Returns null when the base cannot be derived from core fields alone: image
- * parts (the #3751 payload fingerprint lives in sidecars the handoff capture
- * never sets — unreachable here, null is the honest answer) and unknown
- * content types. Callers skip nulls: an under-count can only shift a cluster
- * SUFFIX for an identical repeated identity, never mint a wrong bare id.
+ * Skip unknown types and images without a recoverable codec identity.
  */
 function baseIdOfCore(m: BiliMessage): string | null {
     const text = m.text ?? "";
     switch (m.contentType) {
-        case "text":
+        case "text": {
+            const attachmentBase = googleAttachmentBaseId(m);
+            if (attachmentBase !== undefined) return attachmentBase;
             if (m.imagePart) return null;
             return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text);
+        }
         case "reasoning":
             return deriveCanonicalMessageId("assistant", "reasoning", text);
         case "tool-call":
             return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { toolName: m.toolName });
-        case "tool-result":
-            return deriveCanonicalMessageId("tool", "tool-result", text, { toolName: m.toolName });
+        case "tool-result": {
+            const rawParts = Array.isArray(m.rawGoogleParts) ? m.rawGoogleParts : undefined;
+            const frParts = rawParts?.flatMap((p) => {
+                const fr = (p as { functionResponse?: { parts?: unknown[] } } | null)?.functionResponse;
+                return Array.isArray(fr?.parts) ? fr.parts : [];
+            });
+            const mediaFingerprint = googlePartsMediaFingerprint(frParts);
+            return deriveCanonicalMessageId("tool", "tool-result", text, {
+                toolName: m.toolName,
+                ...(mediaFingerprint !== undefined ? { mediaFingerprint } : {}),
+            });
+        }
         default:
             return null;
     }
@@ -79,19 +96,19 @@ function restampForJoin(protocol: string | undefined, m: CoreMessage): CoreMessa
 export function createHandoffReply(session: Session, canSave: () => boolean = () => true, protocol?: string) {
     const request = session.stats.requests;
     const snapshot = session.lastMessages;
-    const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
+    const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number; attachmentBase?: string }>();
     let bytes = 0;
     let discarded = false;
     const discard = () => { discarded = true; messages.clear(); };
-    const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
+    const put = (key: string, message: CoreMessage, hints?: { textBytes?: number; lastCodeUnit?: number; attachmentBase?: string }) => {
         if (discarded) return;
         const previous = messages.get(key);
         const text = message.text ?? "";
-        const measuredTextBytes = textBytes ?? Buffer.byteLength(text);
+        const measuredTextBytes = hints?.textBytes ?? Buffer.byteLength(text);
         const size = measuredTextBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
         bytes += size - (previous?.bytes ?? 0);
         if (bytes > HANDOFF_REPLY_MAX_BYTES) { discard(); return; }
-        messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: lastCodeUnit ?? text.charCodeAt(text.length - 1) });
+        messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: hints?.lastCodeUnit ?? text.charCodeAt(text.length - 1), attachmentBase: hints?.attachmentBase });
     };
     return {
         append(key: string, contentType: "text" | "reasoning", text: string) {
@@ -104,7 +121,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // trailing code unit so metering never rescans the growing prefix.
             const joinsPair = last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff;
             const textBytes = (previous?.textBytes ?? 0) + Buffer.byteLength(text) - (joinsPair ? 2 : 0);
-            put(key, { id: `reply_${key}`, role: "assistant", contentType, text: (previous?.message.text ?? "") + text }, textBytes, text.charCodeAt(text.length - 1));
+            put(key, { id: `reply_${key}`, role: "assistant", contentType, text: (previous?.message.text ?? "") + text }, { textBytes, lastCodeUnit: text.charCodeAt(text.length - 1) });
         },
         tool(key: string, toolName: string, toolCallId: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "tool-call", toolName, toolCallId, text });
@@ -112,7 +129,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         replace(next: CoreMessage[]) {
             messages.clear();
             bytes = 0;
-            for (const [i, m] of next.entries()) put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
+            for (const [i, m] of next.entries()) {
+                put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId }, { attachmentBase: googleAttachmentBaseId(m) });
+            }
         },
         discard,
         save() {
@@ -155,13 +174,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 const rows: HandoffReplyStashRow[] = [];
                 for (const entry of messages.values()) {
                     const m = restampForJoin(protocol, entry.message);
-                    const b = baseIdOfCore(m);
-                    // b is null only for image-part cores (the #3751 payload
-                    // fingerprint lives in sidecars the capture never sets —
-                    // it has no imagePart). Skip the row in that unreachable
-                    // case: without a content-derived id the row could never
-                    // join the re-send and would only ever be a duplicate —
-                    // the reply then persists on re-send, as pre-#6947.
+                    const b = entry.attachmentBase ?? baseIdOfCore(m);
                     if (b === null) continue;
                     rows.push(planStoredMessageRow({ ...m, id: clusters.next(b) }));
                 }

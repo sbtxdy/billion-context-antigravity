@@ -131,8 +131,8 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
-import { FORMS as THINKING_MERGE_FORMS } from "acp-kernel/wire";
+import { baseIdOf, defaultCountTokens, hasMediaPayload, needsGoogleToolCall, type CoreMessage } from "acp-kernel";
+import { FORMS as THINKING_MERGE_FORMS, type BiliMessage } from "acp-kernel/wire";
 import { simhashHex, hammingHex } from "./affinity-simhash.js";
 import { rebindClaimedMessageRefs } from "./ccr-store.js";
 import { reapDestroyedSubstrate, type Session } from "./session.js";
@@ -1076,15 +1076,25 @@ export function planReconciliation(
     // #2334: norms are computed LAZILY — pass 1 (toolCallId) never needs them,
     // so a fully tool-claimable churn region pays zero normalizations; pass 2
     // computes each norm once, only for the candidates pass 1 left behind.
+    // Different payloads can have identical text. A synthesized tool ID
+    // can also change owners after a head trim. Require exact IDs for both.
+    const requiresExactId = (m: CoreMessage) => !!(m as BiliMessage).rawGoogleParts &&
+        (m.contentType === "tool-result" ? needsGoogleToolCall(m) : hasMediaPayload(m));
+    const exactOnly = new Set<string>();
     const candidates: { id: string; message: CoreMessage; pos: number; norm?: string }[] = [];
     for (let i = prefix; i < newOrder.length - suffix; i++) {
         const id = newOrder[i];
         if (covered.has(id)) continue;
         const message = byId.get(id);
         if (message === undefined) continue;
+        if (requiresExactId(message)) {
+            exactOnly.add(id);
+            continue;
+        }
         candidates.push({ id, message, pos: i });
     }
     const claimedCandidates = new Set<string>();
+    const unavailable = (id: string) => covered.has(id) || exactOnly.has(id) || claimedCandidates.has(id);
     const evidence = candidateWordEvidence(candidates);
 
     // Missing covered ids inside the churn region, in previous-pass order.
@@ -1095,7 +1105,7 @@ export function planReconciliation(
     }
     const toolMissing = missingMiddle.concat([...displaced].filter((id) => !missingMiddle.includes(id)));
     const toolCandidates = candidates.concat(msgs.flatMap((message, pos) =>
-        message.id !== undefined && displaced.has(message.id) ? [{ id: message.id, message, pos }] : []));
+        message.id !== undefined && displaced.has(message.id) && !requiresExactId(message) ? [{ id: message.id, message, pos }] : []));
 
     // Pass 0 — positional identity (#2480), order-centric since #2915. A
     // codec switch mints new ids for unchanged content, but the array COUNT
@@ -1123,7 +1133,7 @@ export function planReconciliation(
     let minClaimed = Infinity;
     let maxClaimed = -Infinity;
     const recordGap = (oldIdx: number, oldId: string, newId: string): void => {
-        if (oldId !== newId && missingSet.has(oldId) && !covered.has(newId) && !claimedCandidates.has(newId)) {
+        if (oldId !== newId && missingSet.has(oldId) && !unavailable(newId)) {
             gapPairs.push({ oldIdx, oldId, newId });
         }
     };
@@ -1147,7 +1157,7 @@ export function planReconciliation(
             }
             const oldId = oldOrder[i];
             const newId = newOrder[i];
-            if (oldId === newId || !missingSet.has(oldId) || covered.has(newId) || claimedCandidates.has(newId)) { i++; continue; }
+            if (oldId === newId || !missingSet.has(oldId) || unavailable(newId)) { i++; continue; }
             plan.claims.set(oldId, [newId]);
             claimedCandidates.add(newId);
             plan.byPos++;
@@ -1178,7 +1188,7 @@ export function planReconciliation(
             }
             const oldId = oldOrder[iOld];
             const newId = newOrder[iNew];
-            if (oldId === newId || !missingSet.has(oldId) || covered.has(newId) || claimedCandidates.has(newId) || plan.claims.has(oldId)) { j++; continue; }
+            if (oldId === newId || !missingSet.has(oldId) || unavailable(newId) || plan.claims.has(oldId)) { j++; continue; }
             plan.claims.set(oldId, [newId]);
             claimedCandidates.add(newId);
             plan.byPos++;

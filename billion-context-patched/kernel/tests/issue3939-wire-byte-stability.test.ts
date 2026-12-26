@@ -67,16 +67,17 @@ test("google: signed text after a functionResponse stays put (not movable)", () 
   );
 });
 
-test("google: fileData part rides verbatim in place, both input orders emit [text, fileData]", () => {
-  const expected = [
-    { role: "user", parts: [{ text: "after fd" }, FD] },
-  ];
-  assert.deepEqual(gRebuild([{ role: "user", parts: [{ text: "after fd" }, FD] }]), expected);
-  assert.deepEqual(gRebuild([{ role: "user", parts: [FD, { text: "after fd" }] }]), expected);
+test("google: fileData rides verbatim in its original position on both sides of text", () => {
+  const text = { text: "after fd" };
+  for (const parts of [[text, FD], [FD, text]]) {
+    const contents = [{ role: "user", parts }];
+    assert.deepEqual(gRebuild(structuredClone(contents)), contents);
+  }
 });
 
 const G_SHAPES: [string, { role: string; parts: object[] }][] = [
-  ["user-filedata-text", { role: "user", parts: [{ text: "look at" }, FD] }],
+  ["user-text-filedata", { role: "user", parts: [{ text: "look at" }, FD] }],
+  ["user-filedata-text", { role: "user", parts: [FD, { text: "look at" }] }],
   ["model-mixed", { role: "model", parts: [THOUGHT, SIGNED_TEXT, FC] }],
 ];
 for (const [name, first] of G_SHAPES) {

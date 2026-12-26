@@ -14,7 +14,7 @@ import {
     resolvePrompts,
     type Config,
 } from "acp-kernel";
-import { coreToGoogle, type BiliMessage, type GooglePart } from "acp-kernel/wire";
+import { coreToGoogle, googleToCore, type BiliMessage, type GooglePart } from "acp-kernel/wire";
 import {
     applyBatchPrunePass,
     createBatchPruneLedger,
@@ -29,6 +29,8 @@ import { applyCompressSettings, mergeCompress } from "../src/compress-settings.j
 import { contentStoreOf, parseRetrieveSliceArgs, storeEffectiveCcr } from "../src/ccr-store.js";
 import { effectiveTokenCountDetailed } from "../src/server/token-estimate.js";
 import { prepareGoogle } from "../src/server/prepare-google.js";
+import { stabilizeGoogleStrippedMediaToolResults } from "../src/server/google-media-stabilize.js";
+import { reconcileFoldCoverage } from "../src/fold-reconcile.js";
 import { _resetSessionsForTest, acquireInFlight, createSession, getSession, markDirty, releaseInFlight, resetSessionCompression, setPostRebuildAnchor } from "../src/session.js";
 import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 import { applyRanges } from "../src/stream.js";
@@ -418,7 +420,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
     assert.deepEqual(merged.protectedLatestTools, expectedProtectedLatestTools);
     assert.equal(merged.batchPrune?.idleColdMinutes, 30);
     assert.equal(merged.batchPrune?.idleColdUseCalibratedTtl, true);
-    assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.15);
+    assert.equal(merged.batchPrune?.idleColdTtlMultiplier, 1.4);
     assert.equal(merged.batchPrune?.snipEnabled, true);
     assert.equal(merged.batchPrune?.snipTriggerRatio, 0.89);
     assert.equal(merged.batchPrune?.snipTargetRatio, 0.78);
@@ -432,7 +434,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
     assert.equal(kernelCfg.ccr?.maxPreviewLines, 12);
     assert.equal(kernelCfg.batchPrune?.idleColdMinutes, 30);
     assert.equal(kernelCfg.batchPrune?.idleColdUseCalibratedTtl, true);
-    assert.equal(kernelCfg.batchPrune?.idleColdTtlMultiplier, 1.15);
+    assert.equal(kernelCfg.batchPrune?.idleColdTtlMultiplier, 1.4);
     assert.equal(kernelCfg.batchPrune?.snipTriggerRatio, 0.89);
     assert.equal(kernelCfg.batchPrune?.snipTargetRatio, 0.78);
     assert.equal(kernelCfg.ingestClean?.redactSecrets, true);
@@ -449,7 +451,7 @@ test("bili-antigravity.json parses cleanly and merges Antigravity 89%/78% Gemini
     assert.equal(claudeMerged.modelContextLimit, 840_000);
     assert.equal(claudeMerged.batchPrune?.idleColdMinutes, 10);
     assert.equal(claudeMerged.batchPrune?.idleColdUseCalibratedTtl, true);
-    assert.equal(claudeMerged.batchPrune?.idleColdTtlMultiplier, 1.15);
+    assert.equal(claudeMerged.batchPrune?.idleColdTtlMultiplier, 1.4);
     assert.equal(claudeMerged.batchPrune?.snipTriggerRatio, 0.86);
     assert.equal(claudeMerged.batchPrune?.snipTargetRatio, 0.76);
 
@@ -3763,4 +3765,298 @@ test("shed-old-media preserves leading <acp> render tag so commit turn and repla
         JSON.stringify(replayWire),
         "Google wire contents must stay byte-identical between shed-old-media commit turn and subsequent replay turn",
     );
+});
+
+test("multimodal functionResponse.parts content-addressed ids prevent shed-old-media mis-replay and fold drift when host evicts earlier images", () => {
+    const core = createCore({ countTokens });
+    const cfg: Config = defaultConfig(512_000);
+    const t0 = 1_797_920_000_000;
+    const bpCfg = {
+        enabled: true,
+        dedupReads: false,
+        purgeErrorInputs: false,
+        shedOldMedia: true,
+        keepRecentMediaTurns: 2,
+        preserveRecentMessages: 1,
+        minSavingsTokens: 100,
+    };
+
+    const imgA = "A".repeat(24_000);
+    const imgB = "B".repeat(24_000);
+    const imgC = "C".repeat(24_000);
+    const imgNew = "N".repeat(24_000);
+    const constOutput = "Showing binary file of type image/png";
+
+    const readPair = (callId: string, pathArg: string, imgData: string | null) => [
+        { role: "model", parts: [{ functionCall: { id: callId, name: "read_file", args: { Path: pathArg } } }] },
+        {
+            role: "user",
+            parts: [
+                {
+                    functionResponse: imgData !== null
+                        ? {
+                              id: callId,
+                              name: "read_file",
+                              response: { output: constOutput },
+                              parts: [{ inlineData: { mimeType: "image/png", data: imgData } }],
+                          }
+                        : {
+                              id: callId,
+                              name: "read_file",
+                              response: { output: "[image evicted by client]" },
+                          },
+                },
+            ],
+        },
+    ];
+
+    const turn1Contents = [
+        { role: "user", parts: [{ text: "inspect screenshots" }] },
+        ...readPair("c1", "img1.png", imgA),
+        ...readPair("c2", "img2.png", imgB),
+        ...readPair("c3", "img3.png", imgC),
+        { role: "model", parts: [{ text: "reviewed 1" }] },
+        { role: "user", parts: [{ text: "turn 2" }] },
+        { role: "model", parts: [{ text: "ok 2" }] },
+        { role: "user", parts: [{ text: "turn 3" }] },
+        { role: "model", parts: [{ text: "ok 3" }] },
+        { role: "user", parts: [{ text: "turn 4" }] },
+    ];
+
+    const turn1Msgs = googleToCore({ contents: turn1Contents }).msgs;
+    const t1Results = turn1Msgs.filter((m) => m.contentType === "tool-result");
+    assert.equal(t1Results.length, 3);
+    assert.equal(new Set(t1Results.map((m) => m.id)).size, 3, "distinct read_file images must have distinct bare ids");
+    for (const r of t1Results) assert.match(r.id, /^h_[0-9a-f]{16}$/, "no positional _N collision suffix");
+
+    const idA = t1Results[0]!.id;
+    const idB = t1Results[1]!.id;
+    const idC = t1Results[2]!.id;
+
+    // Warm turn registers refs; commit turn sheds imgA & imgB & imgC at fold boundary
+    const initState = createSession("fr-media-fp-repro").state;
+    _resetSessionsForTest();
+    let state = core.processTurn({
+        messages: turn1Msgs,
+        state: initState,
+        config: cfg,
+        tokenCount: 10_000,
+        renderTags: "text-only",
+    }).state;
+    const refA = state.messageRefs.byRaw[idA]!;
+    const refB = state.messageRefs.byRaw[idB]!;
+    const refC = state.messageRefs.byRaw[idC]!;
+    assert.ok(refA && refB && refC);
+
+    const commitProc = core.processTurn({
+        messages: turn1Msgs,
+        state,
+        config: cfg,
+        tokenCount: 10_000,
+        renderTags: "text-only",
+    });
+    state = commitProc.state;
+    const commitBp = applyBatchPrunePass(commitProc.messages as BiliMessage[], {
+        config: bpCfg,
+        ledger: createBatchPruneLedger(),
+        foldJustCommitted: true,
+        nowMs: t0,
+        refByRawId: state.messageRefs.byRaw,
+        recoverableRefs: new Set([refA, refB, refC]),
+        countTokens,
+    });
+    assert.equal(commitBp.committedNow, 3);
+    assert.ok(commitBp.ledger.committed[idA] && commitBp.ledger.committed[idB] && commitBp.ledger.committed[idC]);
+
+    // Later turn (61cea4d3 + bab9e677 repro): host evicts imgA & imgB from raw history,
+    // keeps imgC, and appends a brand-new read_file image imgNew with the SAME constant output text.
+    const turn2Contents = [
+        { role: "user", parts: [{ text: "inspect screenshots" }] },
+        ...readPair("c1", "img1.png", null),
+        ...readPair("c2", "img2.png", null),
+        ...readPair("c3", "img3.png", imgC),
+        { role: "model", parts: [{ text: "reviewed 1" }] },
+        { role: "user", parts: [{ text: "turn 2" }] },
+        { role: "model", parts: [{ text: "ok 2" }] },
+        { role: "user", parts: [{ text: "turn 3" }] },
+        { role: "model", parts: [{ text: "ok 3" }] },
+        { role: "user", parts: [{ text: "turn 4" }] },
+        ...readPair("c4", "img_new.png", imgNew),
+    ];
+
+    const turn2Msgs = googleToCore({ contents: turn2Contents }).msgs;
+    const t2Results = turn2Msgs.filter((m) => m.contentType === "tool-result");
+    assert.equal(t2Results.length, 4);
+    assert.equal(t2Results[2]!.id, idC, "surviving imgC keeps its exact id (no shift onto imgA/imgB)");
+    const idNew = t2Results[3]!.id;
+    assert.notEqual(idNew, idA, "brand-new imgNew must never inherit evicted imgA id");
+    assert.notEqual(idNew, idB, "brand-new imgNew must never inherit evicted imgB id");
+    assert.notEqual(idNew, idC, "brand-new imgNew must never collide with imgC id");
+
+    const preReplay = replayBatchPruneCommitted(turn2Msgs, commitBp.ledger, {
+        refByRawId: state.messageRefs.byRaw,
+    });
+    assert.equal(preReplay.replayedCount, 1, "only surviving imgC replays its shed-old-media stub");
+    const replayProc = core.processTurn({
+        messages: preReplay.messages,
+        state,
+        config: cfg,
+        tokenCount: 11_000,
+        renderTags: "text-only",
+    });
+    const replayBp = applyBatchPrunePass(replayProc.messages as BiliMessage[], {
+        config: bpCfg,
+        ledger: commitBp.ledger,
+        foldJustCommitted: false,
+        nowMs: t0 + 6_000,
+        refByRawId: replayProc.state.messageRefs.byRaw,
+        recoverableRefs: new Set([refA, refB, refC]),
+        countTokens,
+    });
+
+    const outC = replayBp.messages.find((m) => m.id === idC)!;
+    const outNew = replayBp.messages.find((m) => m.id === idNew)!;
+    assert.ok(outC.text!.includes("[acp-pruned: aged image"), "surviving imgC keeps its aged-media stub");
+    assert.ok(outC.text!.includes(`imageRef: "${refC}"`), "surviving imgC keeps its own refC (not refA)");
+    assert.ok(!outNew.text!.includes("[acp-pruned:"), "brand-new imgNew must NOT be wiped by old shed-old-media entries");
+    const wireNewJson = JSON.stringify(coreToGoogle([outNew]));
+    assert.ok(wireNewJson.includes(imgNew), "brand-new imgNew inlineData bytes must survive intact on outbound wire");
+});
+
+test("stabilizeGoogleStrippedMediaToolResults prevents fold drift and preserves shed-old-media stubs when host strips fr.parts with unchanged text", () => {
+    const core = createCore({ countTokens });
+    const cfg: Config = defaultConfig(512_000);
+    const constOutput = "Showing binary file of type image/png (MediaResolution=high)";
+    const imgA = "A".repeat(24_000);
+    const imgB = "B".repeat(24_000);
+    const imgC = "C".repeat(24_000);
+    const imgNew = "N".repeat(24_000);
+
+    const readPair = (callId: string, pathArg: string, mode: { kind: "img"; data: string } | { kind: "stripped" } | { kind: "evicted-text" }) => [
+        { role: "model", parts: [{ functionCall: { id: callId, name: "read_file", args: { Path: pathArg } } }] },
+        {
+            role: "user",
+            parts: [
+                {
+                    functionResponse: mode.kind === "img"
+                        ? {
+                              id: callId,
+                              name: "read_file",
+                              response: { output: constOutput },
+                              parts: [{ inlineData: { mimeType: "image/png", data: mode.data } }],
+                          }
+                        : mode.kind === "stripped"
+                            ? {
+                                  id: callId,
+                                  name: "read_file",
+                                  response: { output: constOutput },
+                              }
+                            : {
+                                  id: callId,
+                                  name: "read_file",
+                                  response: { output: "[image evicted by client]" },
+                              },
+                },
+            ],
+        },
+    ];
+
+    const session = createSession("fr-stripped-media-stabilize");
+    const turn1Raw = googleToCore({
+        contents: [
+            { role: "user", parts: [{ text: "inspect screenshots" }] },
+            ...readPair("call_1", "img1.png", { kind: "img", data: imgA }),
+            ...readPair("call_2", "img2.png", { kind: "img", data: imgB }),
+            ...readPair("call_3", "img3.png", { kind: "img", data: imgC }),
+            { role: "model", parts: [{ text: "reviewed" }] },
+            { role: "user", parts: [{ text: "continue" }] },
+        ],
+    }).msgs;
+
+    const stab1 = stabilizeGoogleStrippedMediaToolResults(session, turn1Raw);
+    assert.equal(stab1.stabilized, 0);
+    assert.equal(stab1.dirty, true, "first sighting of media tool-results records toolCallId -> id");
+    const t1Results = stab1.messages.filter((m) => m.contentType === "tool-result");
+    const [idA, idB, idC] = t1Results.map((m) => m.id) as [string, string, string];
+    assert.equal(new Set([idA, idB, idC]).size, 3);
+
+    // Fold messages covering call_1 and call_2 into b1 and seed foldAnchors via reconcileFoldCoverage.
+    const t1Proc = core.processTurn({
+        messages: stab1.messages,
+        state: session.state,
+        config: cfg,
+        tokenCount: 10_000,
+        renderTags: "text-only",
+    });
+    session.state = t1Proc.state;
+    const coveredIds = stab1.messages.slice(0, 5).map((m) => m.id); // user + call_1 pair + call_2 pair
+    assert.ok(coveredIds.includes(idA) && coveredIds.includes(idB));
+    session.state.blocks.push({
+        blockId: "b1",
+        tier: 1,
+        active: true,
+        summary: "folded images 1-2",
+        directMessageIds: coveredIds,
+        effectiveMessageIds: coveredIds,
+        createdAt: Date.now(),
+        startRef: session.state.messageRefs.byRaw[coveredIds[0]!],
+        endRef: session.state.messageRefs.byRaw[coveredIds[coveredIds.length - 1]!],
+    } as never);
+    const seedOutcome = reconcileFoldCoverage(session, stab1.messages, { mode: "repair", sessionId: session.id, log: () => {} });
+    assert.equal(seedOutcome.kind, "noop");
+
+    // Turn 2: Antigravity host strips fr.parts from call_1 and call_2 while keeping toolCallId & identical text,
+    // keeps call_3 intact, and appends brand-new call_4 (imgNew).
+    const turn2Raw = googleToCore({
+        contents: [
+            { role: "user", parts: [{ text: "inspect screenshots" }] },
+            ...readPair("call_1", "img1.png", { kind: "stripped" }),
+            ...readPair("call_2", "img2.png", { kind: "stripped" }),
+            ...readPair("call_3", "img3.png", { kind: "img", data: imgC }),
+            { role: "model", parts: [{ text: "reviewed" }] },
+            { role: "user", parts: [{ text: "continue" }] },
+            ...readPair("call_4", "img4.png", { kind: "img", data: imgNew }),
+        ],
+    }).msgs;
+
+    // Raw googleToCore without stabilization would re-mint call_1 and call_2.
+    const rawT2Results = turn2Raw.filter((m) => m.contentType === "tool-result");
+    assert.notEqual(rawT2Results[0]!.id, idA);
+    assert.notEqual(rawT2Results[1]!.id, idB);
+
+    // Session stabilization restores exact idA & idB, keeps idC, and gives imgNew a distinct id.
+    const stab2 = stabilizeGoogleStrippedMediaToolResults(session, turn2Raw);
+    assert.equal(stab2.stabilized, 2);
+    const s2Results = stab2.messages.filter((m) => m.contentType === "tool-result");
+    assert.equal(s2Results[0]!.id, idA, "stripped call_1 keeps original idA");
+    assert.equal(s2Results[1]!.id, idB, "stripped call_2 keeps original idB");
+    assert.equal(s2Results[2]!.id, idC, "intact call_3 keeps original idC");
+    assert.ok(![idA, idB, idC].includes(s2Results[3]!.id), "new imgNew keeps distinct content-addressed id");
+
+    // Zero fold drift: reconcileFoldCoverage stays clean resend (0 reanchored, 0 unmatched).
+    const rec2 = reconcileFoldCoverage(session, stab2.messages, { mode: "repair", sessionId: session.id, log: () => {} });
+    assert.equal(rec2.kind, "resend", "stabilized stripped media must produce zero fold-reconcile drift");
+    assert.equal(rec2.unmatched, 0);
+
+    // Pre-upgrade fallback: clearing mediaToolResultIds still recovers via persisted foldAnchors.
+    delete session.metadata.mediaToolResultIds;
+    const stabFallback = stabilizeGoogleStrippedMediaToolResults(session, turn2Raw);
+    assert.equal(stabFallback.stabilized, 2, "pre-upgrade folded blocks recover via foldAnchors fallback");
+    const fbResults = stabFallback.messages.filter((m) => m.contentType === "tool-result");
+    assert.equal(fbResults[0]!.id, idA);
+    assert.equal(fbResults[1]!.id, idB);
+
+    // Genuine text rewrite (e.g. "[image evicted by client]") must NOT reuse the old id.
+    const turn3Raw = googleToCore({
+        contents: [
+            { role: "user", parts: [{ text: "inspect screenshots" }] },
+            ...readPair("call_1", "img1.png", { kind: "evicted-text" }),
+            ...readPair("call_3", "img3.png", { kind: "img", data: imgC }),
+        ],
+    }).msgs;
+    const stab3 = stabilizeGoogleStrippedMediaToolResults(session, turn3Raw);
+    assert.equal(stab3.stabilized, 0, "rewritten output text must not reuse media-bearing id");
+    const s3Results = stab3.messages.filter((m) => m.contentType === "tool-result");
+    assert.notEqual(s3Results[0]!.id, idA);
+    assert.equal(s3Results[1]!.id, idC);
 });

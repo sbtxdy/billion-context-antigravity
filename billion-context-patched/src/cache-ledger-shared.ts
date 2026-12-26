@@ -475,26 +475,24 @@ export function captureWireFingerprints(
     };
 }
 
-/** True iff two equal-length message arrays kept system/tools, messages[0..N-2],
- *  the last message's role/shell, and all previous parts of messages[N-1]
- *  byte-identical while either:
- *   1. strictly appending new part(s) to the end of messages[N-1], or
- *   2. inserting new movable plain-text part(s) right before a retained suffix
- *      containing functionResponse (Google #3159 normalizeGoogleUserPartOrder
- *      placing retry/user text ahead of existing functionResponse parts). */
-export function isTailMessagePartAppend(
+type TailPartChange = "append" | "reorder";
+
+/** Both cases preserve the logical history, but only a strict append preserves
+ *  the cached prefix. Google #3159 moves retry text ahead of a retained tool
+ *  result, so its cache miss cannot establish that the old prefix expired. */
+export function classifyTailMessagePartAppend(
     prev: WireFingerprintPair | undefined,
     cur: WireFingerprintPair | undefined,
-): boolean {
+): TailPartChange | undefined {
     const pMsgs = prev?.msgFps;
     const cMsgs = cur?.msgFps;
-    if (!pMsgs || !cMsgs || pMsgs.length === 0 || pMsgs.length !== cMsgs.length) return false;
-    if (prev.sysToolsFp !== undefined && cur.sysToolsFp !== undefined && prev.sysToolsFp !== cur.sysToolsFp) return false;
+    if (!pMsgs || !cMsgs || pMsgs.length === 0 || pMsgs.length !== cMsgs.length) return undefined;
+    if (prev.sysToolsFp !== undefined && cur.sysToolsFp !== undefined && prev.sysToolsFp !== cur.sysToolsFp) return undefined;
     const lastIdx = pMsgs.length - 1;
     for (let i = 0; i < lastIdx; i++) {
-        if (pMsgs[i] !== cMsgs[i]) return false;
+        if (pMsgs[i] !== cMsgs[i]) return undefined;
     }
-    if (pMsgs[lastIdx] === cMsgs[lastIdx]) return false;
+    if (pMsgs[lastIdx] === cMsgs[lastIdx]) return undefined;
     const pParts = prev.lastMsgPartFps;
     const cParts = cur.lastMsgPartFps;
     if (
@@ -506,11 +504,11 @@ export function isTailMessagePartAppend(
         pParts.length === 0 ||
         cParts.length <= pParts.length
     ) {
-        return false;
+        return undefined;
     }
     let prefix = 0;
     while (prefix < pParts.length && pParts[prefix] === cParts[prefix]) prefix += 1;
-    if (prefix === pParts.length) return true;
+    if (prefix === pParts.length) return "append";
 
     // #3159 reorder check: existing non-text suffix (carrying functionResponse)
     // stays byte-identical while only movable plain-text part(s) are inserted at
@@ -518,28 +516,28 @@ export function isTailMessagePartAppend(
     const pKinds = prev.lastMsgPartKinds;
     const cKinds = cur.lastMsgPartKinds;
     if (!pKinds || !cKinds || pKinds.length !== pParts.length || cKinds.length !== cParts.length) {
-        return false;
+        return undefined;
     }
-    if (pKinds[prefix] === "t") return false;
+    if (pKinds[prefix] === "t") return undefined;
     const insertedCount = cParts.length - pParts.length;
     for (let i = prefix; i < prefix + insertedCount; i++) {
-        if (cKinds[i] !== "t") return false;
+        if (cKinds[i] !== "t") return undefined;
     }
     let suffixHasFnResp = false;
     for (let i = prefix; i < pParts.length; i++) {
-        if (pParts[i] !== cParts[i + insertedCount]) return false;
+        if (pParts[i] !== cParts[i + insertedCount]) return undefined;
         if (pKinds[i] === "f") suffixHasFnResp = true;
     }
-    return suffixHasFnResp;
+    return suffixHasFnResp ? "reorder" : undefined;
 }
 
-export function isRawPairTailMessagePartAppend(prevHead: Buffer, curHead: Buffer, maxMsgs: number): boolean {
+export function classifyRawPairTailMessagePartAppend(prevHead: Buffer, curHead: Buffer, maxMsgs: number): TailPartChange | undefined {
     try {
         const pFp = captureWireFingerprints(JSON.parse(prevHead.toString("utf8")) as Record<string, unknown>, maxMsgs);
         const cFp = captureWireFingerprints(JSON.parse(curHead.toString("utf8")) as Record<string, unknown>, maxMsgs);
-        return isTailMessagePartAppend(pFp, cFp);
+        return classifyTailMessagePartAppend(pFp, cFp);
     } catch {
-        return false;
+        return undefined;
     }
 }
 

@@ -348,4 +348,5 @@ export {
   type NodeIO,
   type NodeEffects,
 } from "./pipeline.js";
+export { needsGoogleToolCall } from "./media-refs.js";
 export { VIABLE_RANGE_MIN_TOKENS, viableRanges } from "./viable.js";
