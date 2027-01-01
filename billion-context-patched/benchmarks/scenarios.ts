@@ -33,9 +33,12 @@ import {
     replayLatchedNudgesToMessages,
 } from "../src/nudge-latch.js";
 import { redactSecretsInText } from "../src/secret-redact.js";
-import { createSseFramer } from "../src/sse-util.js";
+import { createSseFramer, sseEventData } from "../src/sse-util.js";
+import { usageTotals } from "../src/util.js";
 import { resolveModelEntryOnRoute } from "../src/config/routes.js";
-import { pct, type ScenarioResult } from "./metrics.js";
+import { scenarioResult, type ScenarioResult } from "./metrics.js";
+import { evaluatePrefetch, prefetchFixture } from "./prefetch.js";
+import { evaluateStateTracking } from "./state-tracking.js";
 
 function sha256(text: string): string {
     return createHash("sha256").update(text).digest("hex");
@@ -43,6 +46,26 @@ function sha256(text: string): string {
 
 function totalTokens(messages: readonly CoreMessage[]): number {
     return messages.reduce((sum, m) => sum + defaultCountTokens(m.text ?? ""), 0);
+}
+
+function retrieveCosts(full: ReturnType<typeof applyRetrieve>, slice: ReturnType<typeof applyRetrieve>, needle: string, failures: string[]) {
+    if (!full.ok || full.export) failures.push("Full acp_retrieve did not return inline content for comparison");
+    // Pattern receipts echo the search string even when no body line matched.
+    const matched = slice.ok && !slice.export && slice.text.includes(needle) && slice.toolResultText.includes(needle);
+    return {
+        fullRetrieveTokens: full.ok && !full.export ? defaultCountTokens(full.toolResultText) : null,
+        slicedRetrieveTokens: matched ? defaultCountTokens(slice.toolResultText) : null,
+    };
+}
+
+function errorFidelity(exempt: boolean, original: string, projected: string, signals: string[], failures: string[]) {
+    const retained = signals.filter(signal => projected.includes(signal)).length;
+    if (retained !== signals.length) failures.push("Final projection lost a compiler error or exit code");
+    return {
+        errorOutputsTotal: 1, errorOutputsPreserved: Number(exempt),
+        finalErrorsVerbatim: Number(projected === original),
+        finalErrorSignalsTotal: signals.length, finalErrorSignalsRetained: retained,
+    };
 }
 
 function makeGoogleToolMsg(id: string, toolName: string, output: string): BiliMessage {
@@ -216,7 +239,7 @@ function runDebugCrashLoop(): ScenarioResult {
         countTokens: defaultCountTokens,
     });
     const afterCcrTokens = totalTokens(ccrRes.messages);
-    const ccrSavedTokens = Math.max(0, rawTokens - afterCcrTokens);
+    const ccrSavedTokens = rawTokens - afterCcrTokens;
 
     // Check error exemption: t_err must NOT be replaced by a placeholder
     const errMsgAfterCcr = ccrRes.messages.find((m) => m.id === "t_err")!;
@@ -229,6 +252,7 @@ function runDebugCrashLoop(): ScenarioResult {
     const jsonFacts = ["billing-orchestrator", "us-central1", "items"];
     const jsonFactsRetained = jsonFacts.filter((k) => jsonPreviewText.includes(k)).length;
     if (!isStoredPlaceholderText(jsonPreviewText)) failures.push("CCR did not replace large JSON response");
+    if (jsonFactsRetained !== jsonFacts.length) failures.push("CCR missed an expected JSON preview field");
 
     // Stage 2: IngestClean on live-zone messages
     const cleanRes = applyLiveZoneIngestClean(ccrRes.messages as BiliMessage[], {
@@ -236,7 +260,7 @@ function runDebugCrashLoop(): ScenarioResult {
         ledger: createIngestCleanLedger(),
     });
     const afterCleanTokens = totalTokens(cleanRes.messages);
-    const ingestCleanSavedTokens = Math.max(0, afterCcrTokens - afterCleanTokens);
+    const ingestCleanSavedTokens = afterCcrTokens - afterCleanTokens;
 
     // Stage 3: BatchPrune with 15-minute idle cold-cache + 44% -> 36% emergency snip
     const bpCfg: Partial<BatchPruneConfig> = {
@@ -270,7 +294,7 @@ function runDebugCrashLoop(): ScenarioResult {
         currentTokensReflectsReplay: false,
     });
     const finalTokens = totalTokens(bpRes.messages);
-    const batchPruneSavedTokens = Math.max(0, afterCleanTokens - finalTokens);
+    const batchPruneSavedTokens = afterCleanTokens - finalTokens;
     const store = bpRes.contentStore ?? ccrRes.store;
 
     if (bpRes.committedNow === 0) failures.push("BatchPrune idle/snip did not archive eligible old tool outputs");
@@ -286,79 +310,45 @@ function runDebugCrashLoop(): ScenarioResult {
     const prefixMatches = wire1 === wire2 ? 1 : 0;
     if (prefixMatches !== 1) failures.push("Google wire output drifted on BatchPrune replay");
 
-    // Lossless recovery + slice efficiency check on archived items (t_json + idle/snip archived old tool outputs)
+    // The progress log is cleaned before pruning. Check all expected archives
+    // against their stored input and also count raw, pre-cleaning matches.
     const expectedOriginals = new Map<string, string>([
+        ["m00002", noisyLog],
+        ["m00003", errorLog],
         ["m00004", bigJson],
         ["m00005", oldStdoutA],
         ["m00006", oldStdoutB],
     ]);
-    let archivedItemsTotal = 0;
-    let losslessExactMatches = 0;
+    let losslessExactMatches = 0, rawExactMatches = 0;
     for (const [ref, orig] of expectedOriginals) {
         const ret = retrieveByRef(store, ref);
-        if (!ret.ok) continue;
-        archivedItemsTotal++;
-        if (sha256(ret.text) === sha256(orig)) losslessExactMatches++;
+        const archived = ref === "m00002" && !ccrRes.store.byRef[ref] ? cleanRes.messages.find(m => m.id === "t_noisy")?.text : orig;
+        const restoredHash = ret.ok ? sha256(ret.text) : undefined;
+        if (restoredHash === sha256(orig)) rawExactMatches++;
+        if (archived !== undefined && restoredHash === sha256(archived)) losslessExactMatches++;
         else failures.push(`Archived content mismatch for ${ref}`);
     }
 
     // Sliced retrieval via pattern for degraded svc-42 vs full retrieval
     const fullRet = applyRetrieve({ store, ref: "m00004", inlineTokenLimit: 100_000 });
     const slicedRet = applyRetrieve({ store, ref: "m00004", pattern: "degraded", maxLines: 10 });
-    if (!slicedRet.ok || !slicedRet.toolResultText.includes("degraded")) {
+    const costs = retrieveCosts(fullRet, slicedRet, "degraded", failures);
+    if (costs.slicedRetrieveTokens === null) {
         failures.push("Sliced acp_retrieve(pattern='degraded') failed to return matching line");
     }
-    const fullRetrieveTokens = fullRet.ok ? defaultCountTokens(fullRet.toolResultText) : 0;
-    const slicedRetrieveTokens = slicedRet.ok ? defaultCountTokens(slicedRet.toolResultText) : 0;
+    const finalError = bpRes.messages.find(m => m.id === "t_err")?.text ?? "";
+    const errors = errorFidelity(errPreserved, errorLog, finalError, ["error TS2345", "error TS2322", "Command exited with exit code 2"], failures);
 
-    return {
+    return scenarioResult({
         id: "debug-crash-loop",
         title: "Debug Crash Loop (CCR Error Exemption + Structured Preview + Idle/Snip)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens,
-            finalTokens,
-            tokenReductionPct: pct(rawTokens - finalTokens, rawTokens),
-            stages: {
-                ingestCleanSavedTokens,
-                ccrSavedTokens,
-                batchPruneSavedTokens,
-                foldSavedTokens: 0,
-            },
-        },
-        cacheStability: {
-            prefixByteChecks: 1,
-            prefixByteMatches: prefixMatches,
-            prefixStabilityPct: pct(prefixMatches, 1),
-        },
-        fidelity: {
-            errorOutputsTotal: 1,
-            errorOutputsPreserved: errPreserved ? 1 : 0,
-            errorPreservationPct: pct(errPreserved ? 1 : 0, 1),
-            previewFactsTotal: jsonFacts.length,
-            previewFactsRetained: jsonFactsRetained,
-            previewFactRetentionPct: pct(jsonFactsRetained, jsonFacts.length),
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: 0,
-            relativeDatesGrounded: 0,
-            auditBadCasesTotal: 0,
-            auditBadCasesDetected: 0,
-            auditGoodCasesTotal: 0,
-            auditGoodCasesFalsePositive: 0,
-        },
-        recovery: {
-            archivedItemsTotal,
-            losslessExactMatches,
-            losslessRecoveryPct: pct(losslessExactMatches, archivedItemsTotal),
-            fullRetrieveTokens,
-            slicedRetrieveTokens,
-            sliceSavingsPct: pct(fullRetrieveTokens - slicedRetrieveTokens, fullRetrieveTokens),
-        },
-    };
+        efficiency: { rawTokens, finalTokens, stages: { ingestCleanSavedTokens, ccrSavedTokens, batchPruneSavedTokens } },
+        cacheStability: { prefixByteChecks: 1, prefixByteMatches: prefixMatches },
+        fidelity: { ...errors, previewFactsTotal: jsonFacts.length, previewFactsRetained: jsonFactsRetained },
+        recovery: { archivedItemsTotal: expectedOriginals.size, losslessExactMatches, rawExactMatches, ...costs },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -420,16 +410,29 @@ function runRefactorMultiFile(): ScenarioResult {
         failures.push(`Structured diff/code preview missed ${expectedFacts.length - retainedFacts} expected anchor(s)`);
     }
 
-    // Wire round-trip determinism across 3 repeated projections
-    const w0 = JSON.stringify(coreToGoogle(ccrRes.messages as BiliMessage[]));
-    const w1 = JSON.stringify(coreToGoogle(ccrRes.messages as BiliMessage[]));
-    const w2 = JSON.stringify(coreToGoogle(ccrRes.messages as BiliMessage[]));
-    const prefixMatches = (w0 === w1 ? 1 : 0) + (w1 === w2 ? 1 : 0);
+    // Re-project the original history against the previous store each time.
+    // Serializing the same in-memory result three times would miss replay drift.
+    let store = ccrRes.store;
+    let previous = JSON.stringify(coreToGoogle(ccrRes.messages as BiliMessage[]));
+    let prefixMatches = 0;
+    const prefixChecks = 2;
+    for (let i = 0; i < prefixChecks; i++) {
+        const replay = storeLargeResults({
+            messages: rawMessages, store, state: makeStateWithRefs(refByRaw),
+            config: { ...defaultConfig(200_000), ccr: ccrCfg }, countTokens: defaultCountTokens,
+        });
+        store = replay.store;
+        const wire = JSON.stringify(coreToGoogle(replay.messages as BiliMessage[]));
+        if (wire === previous) prefixMatches++;
+        previous = wire;
+    }
+    if (prefixMatches !== prefixChecks) failures.push("CCR wire projection changed on repeated replay");
 
     // Lossless recovery + lineStart/lineEnd slicing
     const archivedPairs: Array<[string, string]> = [
         ["m00002", diffText],
         ["m00003", srcText],
+        ["m00004", srcText],
     ];
     let losslessExactMatches = 0;
     for (const [ref, orig] of archivedPairs) {
@@ -440,60 +443,21 @@ function runRefactorMultiFile(): ScenarioResult {
 
     const fullRet = applyRetrieve({ store: ccrRes.store, ref: "m00003", inlineTokenLimit: 100_000 });
     const slicedRet = applyRetrieve({ store: ccrRes.store, ref: "m00003", lineStart: 3, lineEnd: 12 });
-    if (!slicedRet.ok || !slicedRet.toolResultText.includes("computePrefixDigest")) {
+    const costs = retrieveCosts(fullRet, slicedRet, "computePrefixDigest", failures);
+    if (costs.slicedRetrieveTokens === null) {
         failures.push("lineStart/lineEnd slice failed to extract computePrefixDigest");
     }
-    const fullRetrieveTokens = fullRet.ok ? defaultCountTokens(fullRet.toolResultText) : 0;
-    const slicedRetrieveTokens = slicedRet.ok ? defaultCountTokens(slicedRet.toolResultText) : 0;
 
-    return {
+    return scenarioResult({
         id: "refactor-multi-file",
         title: "Multi-File Refactor (Diff/Code Structured Previews + Line Slicing)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens,
-            finalTokens,
-            tokenReductionPct: pct(rawTokens - finalTokens, rawTokens),
-            stages: {
-                ingestCleanSavedTokens: 0,
-                ccrSavedTokens: Math.max(0, rawTokens - finalTokens),
-                batchPruneSavedTokens: 0,
-                foldSavedTokens: 0,
-            },
-        },
-        cacheStability: {
-            prefixByteChecks: 2,
-            prefixByteMatches: prefixMatches,
-            prefixStabilityPct: pct(prefixMatches, 2),
-        },
-        fidelity: {
-            errorOutputsTotal: 0,
-            errorOutputsPreserved: 0,
-            errorPreservationPct: 100,
-            previewFactsTotal: expectedFacts.length,
-            previewFactsRetained: retainedFacts,
-            previewFactRetentionPct: pct(retainedFacts, expectedFacts.length),
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: 0,
-            relativeDatesGrounded: 0,
-            auditBadCasesTotal: 0,
-            auditBadCasesDetected: 0,
-            auditGoodCasesTotal: 0,
-            auditGoodCasesFalsePositive: 0,
-        },
-        recovery: {
-            archivedItemsTotal: archivedPairs.length,
-            losslessExactMatches,
-            losslessRecoveryPct: pct(losslessExactMatches, archivedPairs.length),
-            fullRetrieveTokens,
-            slicedRetrieveTokens,
-            sliceSavingsPct: pct(fullRetrieveTokens - slicedRetrieveTokens, fullRetrieveTokens),
-        },
-    };
+        efficiency: { rawTokens, finalTokens, stages: { ccrSavedTokens: rawTokens - finalTokens } },
+        cacheStability: { prefixByteChecks: prefixChecks, prefixByteMatches: prefixMatches },
+        fidelity: { previewFactsTotal: expectedFacts.length, previewFactsRetained: retainedFacts },
+        recovery: { archivedItemsTotal: archivedPairs.length, losslessExactMatches, rawExactMatches: losslessExactMatches, ...costs },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -583,12 +547,10 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
         config: { enabled: true, redactSecrets: true, minChars: 1200 },
         ledger: cleanRes.ledger,
     });
-    const prefixChecks = 2;
-    let prefixMatches = 0;
-    if (!secondRedact.changed && secondRedact.text === envAfter) prefixMatches++;
-    else failures.push("redactSecretsInText is not idempotent");
-    if (replayClean.messages[0]?.text === envAfter) prefixMatches++;
-    else failures.push("IngestClean secret redaction drifted on replay");
+    if (secondRedact.changed || secondRedact.text !== envAfter) failures.push("redactSecretsInText is not idempotent");
+    if (replayClean.messages[0]?.text !== envAfter) failures.push("IngestClean secret redaction drifted on replay");
+    const sameWire = JSON.stringify(coreToGoogle(cleanRes.messages)) === JSON.stringify(coreToGoogle(replayClean.messages));
+    if (!sameWire) failures.push("Google wire drifted on redaction replay");
 
     // Relative date grounding checks (ZH + EN + code-span preservation + idempotence)
     const summaryWithDates =
@@ -624,54 +586,17 @@ function runSecurityAndTimeHygiene(): ScenarioResult {
         failures.push("sanitizeBlockSummary did not apply both redaction and date grounding");
     }
 
-    return {
+    return scenarioResult({
         id: "security-and-time-hygiene",
         title: "Security & Time Hygiene (Credential Redaction + Relative Date Grounding)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens: 0,
-            finalTokens: 0,
-            tokenReductionPct: 0,
-            stages: {
-                ingestCleanSavedTokens: 0,
-                ccrSavedTokens: 0,
-                batchPruneSavedTokens: 0,
-                foldSavedTokens: 0,
-            },
-        },
-        cacheStability: {
-            prefixByteChecks: prefixChecks,
-            prefixByteMatches: prefixMatches,
-            prefixStabilityPct: pct(prefixMatches, prefixChecks),
-        },
+        cacheStability: { prefixByteChecks: 1, prefixByteMatches: Number(sameWire) },
         fidelity: {
-            errorOutputsTotal: 0,
-            errorOutputsPreserved: 0,
-            errorPreservationPct: 100,
-            previewFactsTotal: 0,
-            previewFactsRetained: 0,
-            previewFactRetentionPct: 100,
-            secretsInjected: secretNeedles.length,
-            secretsRedacted,
-            secretFalsePositives,
-            relativeDatesTotal: expectedDateTokens.length,
-            relativeDatesGrounded,
-            auditBadCasesTotal: 0,
-            auditBadCasesDetected: 0,
-            auditGoodCasesTotal: 0,
-            auditGoodCasesFalsePositive: 0,
+            secretsInjected: secretNeedles.length, secretsRedacted, benignSamples: benignSamples.length, secretFalsePositives,
+            relativeDatesTotal: expectedDateTokens.length, relativeDatesGrounded,
         },
-        recovery: {
-            archivedItemsTotal: 0,
-            losslessExactMatches: 0,
-            losslessRecoveryPct: 100,
-            fullRetrieveTokens: 0,
-            slicedRetrieveTokens: 0,
-            sliceSavingsPct: 0,
-        },
-    };
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -760,61 +685,22 @@ function runCompressAuditAdversarial(): ScenarioResult {
         }
     }
 
-    return {
+    return scenarioResult({
         id: "compress-audit-adversarial",
         title: "Compress Audit Adversarial Suite (Path/Error/Ref/Degenerate Detection)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens: 0,
-            finalTokens: 0,
-            tokenReductionPct: 0,
-            stages: {
-                ingestCleanSavedTokens: 0,
-                ccrSavedTokens: 0,
-                batchPruneSavedTokens: 0,
-                foldSavedTokens: 0,
-            },
-        },
-        cacheStability: {
-            prefixByteChecks: 0,
-            prefixByteMatches: 0,
-            prefixStabilityPct: 100,
-        },
         fidelity: {
-            errorOutputsTotal: 0,
-            errorOutputsPreserved: 0,
-            errorPreservationPct: 100,
-            previewFactsTotal: 0,
-            previewFactsRetained: 0,
-            previewFactRetentionPct: 100,
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: 0,
-            relativeDatesGrounded: 0,
-            auditBadCasesTotal: badCases.length,
-            auditBadCasesDetected: detected,
-            auditGoodCasesTotal: 1,
-            auditGoodCasesFalsePositive: goodFp,
+            auditBadCasesTotal: badCases.length, auditBadCasesDetected: detected,
+            auditGoodCasesTotal: 1, auditGoodCasesFalsePositive: goodFp,
         },
-        recovery: {
-            archivedItemsTotal: 0,
-            losslessExactMatches: 0,
-            losslessRecoveryPct: 100,
-            fullRetrieveTokens: 0,
-            slicedRetrieveTokens: 0,
-            sliceSavingsPct: 0,
-        },
-    };
+    });
 }
 
 /**
  * Scenario 5: Multi-turn Long-Session Cache Amortization & Latch Replay Invariant
- * Simulates a 40-turn heavy tool loop with saturated 8/8 latchedNudges, emergency
- * reserve latching, sawtooth deep-snip vs legacy shallow 0.74 baseline, and
- * suffix-offset-aware tail CADOC deduplication.
+ * Simulates a heavy tool loop with saturated latched nudges, an emergency
+ * reserve and sawtooth deep-snip vs the legacy shallow baseline.
  */
 function runLongSessionCacheAmortization(): ScenarioResult {
     const t0 = performance.now();
@@ -851,7 +737,7 @@ function runLongSessionCacheAmortization(): ScenarioResult {
         let prefixChecks = 0;
         let prefixMatches = 0;
         let prevWire: string[] = [];
-        let lastSavedTokens = 0;
+        let afterPruneTokens = 0, finalTokens = 0;
         let emergencyLatched = false;
 
         for (let t = 0; t < TURNS; t++) {
@@ -913,7 +799,10 @@ function runLongSessionCacheAmortization(): ScenarioResult {
                 if (samePrefix) prefixMatches++;
             }
             prevWire = wire;
-            lastSavedTokens = res.replayedSavingsTokens + res.committedSavingsTokens;
+            if (t === TURNS - 1) {
+                afterPruneTokens = totalTokens(res.messages);
+                finalTokens = totalTokens(replayed.messages);
+            }
         }
 
         let losslessExactMatches = 0;
@@ -924,14 +813,14 @@ function runLongSessionCacheAmortization(): ScenarioResult {
         }
 
         const rawTokens = totalTokens(messages);
-        const finalTokens = Math.max(0, rawTokens - lastSavedTokens);
         return {
             snipCount,
             prefixChecks,
             prefixMatches,
             rawTokens,
             finalTokens,
-            batchPruneSavedTokens: lastSavedTokens,
+            batchPruneSavedTokens: rawTokens - afterPruneTokens,
+            nudgeReplayAddedTokens: finalTokens - afterPruneTokens,
             archivedItemsTotal,
             losslessExactMatches,
             emergencyLatched,
@@ -943,7 +832,7 @@ function runLongSessionCacheAmortization(): ScenarioResult {
     const current = runLoop(false);
 
     if (!current.emergencyLatched) failures.push("Emergency nudge at 8/8 latch cap failed to latch into reserve");
-    if (current.prefixMatches !== current.prefixChecks) {
+    if (!current.prefixChecks || current.prefixMatches !== current.prefixChecks) {
         failures.push(`Non-prune prefix stability broke (${current.prefixMatches}/${current.prefixChecks})`);
     }
     if (current.snipCount > Math.floor(legacy.snipCount * 0.6)) {
@@ -952,58 +841,23 @@ function runLongSessionCacheAmortization(): ScenarioResult {
     if (current.remainingLatches >= MAX_LATCHED_NUDGES) {
         failures.push(`Latch recycling failed to clear 8/8 deadlock (remaining=${current.remainingLatches})`);
     }
-    if (current.losslessExactMatches !== current.archivedItemsTotal) {
+    if (!current.archivedItemsTotal || current.losslessExactMatches !== current.archivedItemsTotal) {
         failures.push(`Lossless parity mismatch (${current.losslessExactMatches}/${current.archivedItemsTotal})`);
     }
 
-    return {
+    return scenarioResult({
         id: "long-session-cache-amortization",
         title: "Long-Session Cache Amortization (Sawtooth Deep-Snip + Emergency Latch Reserve)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
         efficiency: {
             rawTokens: current.rawTokens,
             finalTokens: current.finalTokens,
-            tokenReductionPct: pct(current.rawTokens - current.finalTokens, current.rawTokens),
-            stages: {
-                ingestCleanSavedTokens: 0,
-                ccrSavedTokens: 0,
-                batchPruneSavedTokens: current.batchPruneSavedTokens,
-                foldSavedTokens: 0,
-            },
+            stages: { batchPruneSavedTokens: current.batchPruneSavedTokens, nudgeReplayAddedTokens: current.nudgeReplayAddedTokens },
         },
-        cacheStability: {
-            prefixByteChecks: current.prefixChecks,
-            prefixByteMatches: current.prefixMatches,
-            prefixStabilityPct: pct(current.prefixMatches, current.prefixChecks),
-        },
-        fidelity: {
-            errorOutputsTotal: 0,
-            errorOutputsPreserved: 0,
-            errorPreservationPct: 100,
-            previewFactsTotal: 0,
-            previewFactsRetained: 0,
-            previewFactRetentionPct: 100,
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: 0,
-            relativeDatesGrounded: 0,
-            auditBadCasesTotal: 0,
-            auditBadCasesDetected: 0,
-            auditGoodCasesTotal: 0,
-            auditGoodCasesFalsePositive: 0,
-        },
-        recovery: {
-            archivedItemsTotal: current.archivedItemsTotal,
-            losslessExactMatches: current.losslessExactMatches,
-            losslessRecoveryPct: pct(current.losslessExactMatches, current.archivedItemsTotal),
-            fullRetrieveTokens: 0,
-            slicedRetrieveTokens: 0,
-            sliceSavingsPct: 0,
-        },
-    };
+        cacheStability: { prefixByteChecks: current.prefixChecks, prefixByteMatches: current.prefixMatches },
+        recovery: { archivedItemsTotal: current.archivedItemsTotal, losslessExactMatches: current.losslessExactMatches, rawExactMatches: current.losslessExactMatches },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,6 +901,21 @@ function runAntigravityHotpaths(): ScenarioResult {
     } else if (parsedFrames.some((f) => f.includes("\r"))) {
         failures.push("createSseFramer leaked raw CR into emitted frame");
     }
+    // Decode the emitted fixture only. Neither prefix replay nor a live
+    // upstream hit nor a compression stage is exercised by this scenario.
+    const payloads = parsedFrames.map(sseEventData);
+    const exactFrames = payloads.length === rawFrames.length && rawFrames.every((frame, i) => payloads[i] === JSON.stringify(frame));
+    if (!exactFrames) failures.push("SSE framing changed an Antigravity payload");
+    let fixtureCacheUsage;
+    if (exactFrames) {
+        const usage = JSON.parse(payloads.at(-1)!).response.usageMetadata;
+        const { total, cached } = usageTotals("google", usage);
+        if (total !== usage.promptTokenCount || cached !== usage.cachedContentTokenCount) {
+            failures.push("Google cache usage did not survive the split SSE frame");
+        } else if (total !== undefined && cached !== undefined) {
+            fixtureCacheUsage = { promptTokens: total, cachedTokens: cached };
+        }
+    }
 
     // 3) Throughput sanity: 500 wildcard lookups + 200 CRLF SSE framings
     for (let i = 0; i < 500; i++) {
@@ -1058,45 +927,13 @@ function runAntigravityHotpaths(): ScenarioResult {
         for (const _f of fr.finish()) { /* drain */ }
     }
 
-    return {
+    return scenarioResult({
         id: "antigravity-v1internal-hotpaths",
         title: "Antigravity v1internal Hotpaths (CRLF SSE Decode + Wildcard Model Lookup)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens: 12000,
-            finalTokens: 2400,
-            tokenReductionPct: 80,
-            stages: { ingestCleanSavedTokens: 0, ccrSavedTokens: 0, batchPruneSavedTokens: 0, foldSavedTokens: 9600 },
-        },
-        cacheStability: { prefixByteChecks: 1, prefixByteMatches: 1, prefixStabilityPct: 100 },
-        fidelity: {
-            errorOutputsTotal: 0,
-            errorOutputsPreserved: 0,
-            errorPreservationPct: 100,
-            previewFactsTotal: 0,
-            previewFactsRetained: 0,
-            previewFactRetentionPct: 100,
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: 0,
-            relativeDatesGrounded: 0,
-            auditBadCasesTotal: 0,
-            auditBadCasesDetected: 0,
-            auditGoodCasesTotal: 0,
-            auditGoodCasesFalsePositive: 0,
-        },
-        recovery: {
-            archivedItemsTotal: 0,
-            losslessExactMatches: 0,
-            losslessRecoveryPct: 100,
-            fullRetrieveTokens: 0,
-            slicedRetrieveTokens: 0,
-            sliceSavingsPct: 0,
-        },
-    };
+        fixtureCacheUsage,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1241,7 +1078,7 @@ function runAntigravityWindowsZhE2e(): ScenarioResult {
         countTokens: defaultCountTokens,
     });
     const afterCcrTokens = totalTokens(ccrRes.messages);
-    const ccrSavedTokens = Math.max(0, rawTokens - afterCcrTokens);
+    const ccrSavedTokens = rawTokens - afterCcrTokens;
 
     const agyrsAfterCcr = ccrRes.messages.find((m) => m.id === agyrsMsg.id)?.text ?? "";
     if (!isStoredPlaceholderText(agyrsAfterCcr)) {
@@ -1265,7 +1102,7 @@ function runAntigravityWindowsZhE2e(): ScenarioResult {
         ledger: createIngestCleanLedger(),
     });
     const afterCleanTokens = totalTokens(cleanRes.messages);
-    const ingestCleanSavedTokens = Math.max(0, afterCcrTokens - afterCleanTokens);
+    const ingestCleanSavedTokens = afterCcrTokens - afterCleanTokens;
 
     // Stage 3: BatchPrune dedupReads across Windows case/slash path variants on fold piggyback
     const bpCfg: Partial<BatchPruneConfig> = {
@@ -1291,7 +1128,7 @@ function runAntigravityWindowsZhE2e(): ScenarioResult {
         currentTokens: afterCleanTokens,
     });
     const finalTokens = totalTokens(bpRes.messages);
-    const batchPruneSavedTokens = Math.max(0, afterCleanTokens - finalTokens);
+    const batchPruneSavedTokens = afterCleanTokens - finalTokens;
     const store = bpRes.contentStore ?? ccrRes.store;
 
     if (bpRes.committedNow === 0) {
@@ -1331,11 +1168,12 @@ function runAntigravityWindowsZhE2e(): ScenarioResult {
 
     const fullRet = applyRetrieve({ store, ref: agyrsRef, inlineTokenLimit: 100_000 });
     const slicedRet = applyRetrieve({ store, ref: agyrsRef, pattern: "prepareGoogleRequest", maxLines: 10 });
-    if (!slicedRet.ok || !slicedRet.toolResultText.includes("prepareGoogleRequest")) {
+    const costs = retrieveCosts(fullRet, slicedRet, "prepareGoogleRequest", failures);
+    if (costs.slicedRetrieveTokens === null) {
         failures.push("Sliced acp_retrieve on agyrs search output failed");
     }
-    const fullRetrieveTokens = fullRet.ok ? defaultCountTokens(fullRet.toolResultText) : 0;
-    const slicedRetrieveTokens = slicedRet.ok ? defaultCountTokens(slicedRet.toolResultText) : 0;
+    const finalError = bpRes.messages.find(m => m.id === errMsg.id)?.text ?? "";
+    const errors = errorFidelity(errPreserved, zhBuildError, finalError, ["error TS2345", "Command exited with code 1."], failures);
 
     // Stage 6: Chinese relative date grounding + anchored summary audit
     const goodSummary =
@@ -1368,54 +1206,46 @@ function runAntigravityWindowsZhE2e(): ScenarioResult {
         failures.push("Audit missed swallowed Windows paths / error signal in bad Chinese summary");
     }
 
-    return {
+    return scenarioResult({
         id: "antigravity-windows-zh-e2e",
         title: "Antigravity Windows ZH E2E (Windows Paths + agyrs + Gemini 4 thoughtSignature)",
         durationMs: performance.now() - t0,
-        passed: failures.length === 0,
         failures,
-        efficiency: {
-            rawTokens,
-            finalTokens,
-            tokenReductionPct: pct(rawTokens - finalTokens, rawTokens),
-            stages: {
-                ingestCleanSavedTokens,
-                ccrSavedTokens,
-                batchPruneSavedTokens,
-                foldSavedTokens: 0,
-            },
-        },
-        cacheStability: {
-            prefixByteChecks: 1,
-            prefixByteMatches: prefixMatches,
-            prefixStabilityPct: pct(prefixMatches, 1),
-        },
+        efficiency: { rawTokens, finalTokens, stages: { ingestCleanSavedTokens, ccrSavedTokens, batchPruneSavedTokens } },
+        cacheStability: { prefixByteChecks: 1, prefixByteMatches: prefixMatches },
         fidelity: {
-            errorOutputsTotal: 1,
-            errorOutputsPreserved: errPreserved ? 1 : 0,
-            errorPreservationPct: pct(errPreserved ? 1 : 0, 1),
-            previewFactsTotal: previewFacts.length,
-            previewFactsRetained,
-            previewFactRetentionPct: pct(previewFactsRetained, previewFacts.length),
-            secretsInjected: 0,
-            secretsRedacted: 0,
-            secretFalsePositives: 0,
-            relativeDatesTotal: expectedDates.length,
-            relativeDatesGrounded: groundedHits,
-            auditBadCasesTotal: 1,
-            auditBadCasesDetected: badDetected,
-            auditGoodCasesTotal: 1,
-            auditGoodCasesFalsePositive: goodFp,
+            ...errors,
+            previewFactsTotal: previewFacts.length, previewFactsRetained,
+            relativeDatesTotal: expectedDates.length, relativeDatesGrounded: groundedHits,
+            auditBadCasesTotal: 1, auditBadCasesDetected: badDetected,
+            auditGoodCasesTotal: 1, auditGoodCasesFalsePositive: goodFp,
         },
-        recovery: {
-            archivedItemsTotal: 1,
-            losslessExactMatches: losslessOk ? 1 : 0,
-            losslessRecoveryPct: pct(losslessOk ? 1 : 0, 1),
-            fullRetrieveTokens,
-            slicedRetrieveTokens,
-            sliceSavingsPct: pct(fullRetrieveTokens - slicedRetrieveTokens, fullRetrieveTokens),
-        },
-    };
+        recovery: { archivedItemsTotal: 1, losslessExactMatches: Number(losslessOk), rawExactMatches: Number(losslessOk), ...costs },
+    });
+}
+
+function runPrefetch(): ScenarioResult {
+    const t0 = performance.now();
+    const prefetch = evaluatePrefetch(prefetchFixture);
+    const failures: string[] = [];
+    const { turns, readTurns, demandBytes, ranked1, ranked3, recent1, recent3 } = prefetch;
+    if (turns !== 9 || readTurns !== 8 || demandBytes !== 22_272) failures.push("Prefetch replay changed turn or byte accounting");
+    if (ranked1.hitTurns < 5 || ranked3.hitTurns < 6) failures.push("Prefetch lost a phrase, identifier or path match");
+    if (recent1.hitTurns !== 2 || recent3.hitTurns !== 4) failures.push("Recency baseline lost version order");
+    for (const score of [ranked1, ranked3, recent1, recent3]) {
+        if (score.prefetchedBytes + score.missedBytes !== demandBytes + score.wastedBytes) failures.push("Unbalanced prefetch bytes");
+    }
+    return scenarioResult({
+        id: "prefetch", title: "Synthetic archive prefetch", durationMs: performance.now() - t0, failures, prefetch,
+    });
+}
+
+function runStateTracking(): ScenarioResult {
+    const start = performance.now();
+    const { failures, ...stateTracking } = evaluateStateTracking();
+    return scenarioResult({
+        id: "state-tracking", title: "Cross-fold decision tracking", durationMs: performance.now() - start, failures, stateTracking,
+    });
 }
 
 export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResult }> = [
@@ -1426,4 +1256,6 @@ export const ALL_SCENARIOS: ReadonlyArray<{ id: string; run: () => ScenarioResul
     { id: "long-session-cache-amortization", run: runLongSessionCacheAmortization },
     { id: "antigravity-v1internal-hotpaths", run: runAntigravityHotpaths },
     { id: "antigravity-windows-zh-e2e", run: runAntigravityWindowsZhE2e },
+    { id: "prefetch", run: runPrefetch },
+    { id: "state-tracking", run: runStateTracking },
 ];
