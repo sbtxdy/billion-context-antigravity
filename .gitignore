@@ -11,6 +11,9 @@ bili-proxy.pid
 # Local reports (never committed)
 体检报告/
 
+# Workspace hook commands contain absolute paths to this machine's Node and build.
+/.agents/hooks.json
+
 # Dependencies & build outputs
 node_modules/
 dist/

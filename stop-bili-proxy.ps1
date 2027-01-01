@@ -1,5 +1,6 @@
 ﻿param(
     [int]$Port = 8787,
+    # 等待优雅退出的上限（毫秒）。超时后会强停仍存活的目标进程，可能中断长请求。
     [int]$GracefulTimeoutMs = 25000,
     [switch]$CompactDb
 )
@@ -25,22 +26,13 @@ if (-not $PSBoundParameters.ContainsKey('Port')) {
 }
 $ShutdownUrl = "http://${UrlHost}:$Port/__bili/shutdown"
 
-function Test-IsBiliCommandLine {
-    param([string]$CommandLine)
-    return ($CommandLine -and ($CommandLine -like '*billion-context*' -or $CommandLine -like '*bili*'))
-}
+$EntryJs = Join-Path $LauncherDir 'billion-context-patched\dist\index.js'
 
 function Get-BiliProxyPids {
     $pidSet = [System.Collections.Generic.HashSet[int]]::new()
 
     # Build a node.exe CIM table first so all three discovery branches verify CommandLine
     # and never force-kill an unrelated node.exe process on stale PID reuse.
-    $cimFn = Get-Item -Path 'Function:\Get-CimInstance' -ErrorAction SilentlyContinue
-    $isCimMocked = ($null -ne $cimFn -and [string]::IsNullOrEmpty($cimFn.ModuleName))
-    $normalizedLauncherDir = ''
-    try {
-        $normalizedLauncherDir = [System.IO.Path]::GetFullPath($LauncherDir).TrimEnd('\', '/').ToLowerInvariant()
-    } catch {}
     $nodeCimByPid = @{}
     try {
         $nodeCimProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
@@ -48,24 +40,14 @@ function Get-BiliProxyPids {
             $procId = [int]$p.ProcessId
             if ($procId -gt 0) {
                 $nodeCimByPid[$procId] = $p
-                # 2. node.exe processes whose command line matches *billion-context-patched*dist*index.js*
-                #    When running unmocked, scope strictly to this launcher directory so a sandbox/secondary copy
-                #    can never shut down or kill a live proxy running from another workspace (e.g. port 8787).
-                if ($p.CommandLine -and $p.CommandLine -like '*billion-context-patched*dist*index.js*') {
-                    $belongsToThisDir = $true
-                    if (-not $isCimMocked -and $normalizedLauncherDir) {
-                        $normCmd = ([string]$p.CommandLine).Replace('/', '\').ToLowerInvariant()
-                        $belongsToThisDir = $normCmd.Contains("$normalizedLauncherDir\billion-context-patched")
-                    }
-                    if ($belongsToThisDir) {
-                        $null = $pidSet.Add($procId)
-                    }
+                if (Test-IsBiliCommandLine -CommandLine $p.CommandLine -EntryJs $EntryJs) {
+                    $null = $pidSet.Add($procId)
                 }
             }
         }
     } catch {}
 
-    # 1. PID recorded in pid file (node only AND command line must belong to billion-context/bili)
+    # Check the recorded PID against the same entrypoint.
     if (Test-Path $PidFile) {
         $rawPid = Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -ne $rawPid) {
@@ -83,7 +65,7 @@ function Get-BiliProxyPids {
                             if ($cimOne) { $cmdLine = $cimOne.CommandLine }
                         } catch {}
                     }
-                    if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
+                    if (Test-IsBiliCommandLine -CommandLine $cmdLine -EntryJs $EntryJs) {
                         $null = $pidSet.Add($parsedPid)
                     }
                 }
@@ -91,7 +73,7 @@ function Get-BiliProxyPids {
         }
     }
 
-    # 3. Processes listening on loopback:$Port (node only, command line must contain billion-context or bili)
+    # A listener on the requested port alone cannot establish ownership.
     $netTcpFn = Get-Item -Path 'Function:\Get-NetTCPConnection' -ErrorAction SilentlyContinue
     $useFastNet = (-not ($null -ne $netTcpFn -and [string]::IsNullOrEmpty($netTcpFn.ModuleName))) -and ($null -ne (Get-Command Get-LoopbackPortListeners -ErrorAction SilentlyContinue))
     $portListeners = [System.Collections.Generic.List[object]]::new()
@@ -122,7 +104,7 @@ function Get-BiliProxyPids {
             if ($cimOne) { $cmdLine = $cimOne.CommandLine }
         }
 
-        if (Test-IsBiliCommandLine -CommandLine $cmdLine) {
+        if (Test-IsBiliCommandLine -CommandLine $cmdLine -EntryJs $EntryJs) {
             $null = $pidSet.Add($ownerPid)
         }
     }
@@ -466,6 +448,7 @@ if ($shutdownRequested -or $initialPids.Count -gt 0) {
 # 3. Force-stop any lingering target PIDs, then poll up to 2s to confirm exit and port release
 $remaining = @(Get-BiliProxyPids)
 if ($remaining.Count -gt 0) {
+    Write-Host "[WARN] 代理在等待期内未退出，正在强制停止残留进程，未完成的请求可能中断。" -ForegroundColor Yellow
     foreach ($targetPid in $remaining) {
         Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
         $stopped = $true

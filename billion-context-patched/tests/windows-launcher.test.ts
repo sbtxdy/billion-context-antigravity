@@ -321,7 +321,7 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
-        return @([PSCustomObject]@{ ProcessId = 99101; CommandLine = 'node C:\\sandbox\\billion-context-patched\\dist\\index.js start' })
+        return @([PSCustomObject]@{ ProcessId = 99101; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
     }
     return @()
 }
@@ -402,10 +402,10 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     $all = @(
-        [PSCustomObject]@{ ProcessId = 99201; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' },
-        [PSCustomObject]@{ ProcessId = 99202; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start --port 8787' },
+        [PSCustomObject]@{ ProcessId = 99201; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' },
+        [PSCustomObject]@{ ProcessId = 99202; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start --port 8787' },
         [PSCustomObject]@{ ProcessId = 99203; CommandLine = 'node C:\\other-app\\vite.js' },
-        [PSCustomObject]@{ ProcessId = 99205; CommandLine = 'node C:\\unrelated\\dev-server.js' }
+        [PSCustomObject]@{ ProcessId = 99205; CommandLine = 'node C:\\other\\billion-context-patched\\dist\\index.js start' }
     )
     return @($all | Where-Object { $global:MockAlive[$_.ProcessId] })
 }
@@ -642,7 +642,7 @@ function Get-Process {
 function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
-    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node C:\\projects\\my-web-app\\node_modules\\vite\\bin\\vite.js' })
+    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node C:\\projects\\mobility\\node_modules\\vite\\bin\\vite.js' })
 }
 function Get-NetTCPConnection {
     [CmdletBinding()]
@@ -666,15 +666,8 @@ function Stop-Process {
                     writeFileSync(path.join(tmpDir, "bili-proxy.pid"), "99301\n", "utf8");
                     const launchHelperCheck = `
 $ErrorActionPreference = 'Stop'
-$tokens = $null; $errs = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(${psQuote(LAUNCH_PS1)}, [ref]$tokens, [ref]$errs)
-$fnAsts = $ast.FindAll({
-    param($n)
-    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -in @('Get-PidFromFile','Test-IsBiliNodeProcess','Get-PortListenerNodeProcess','Get-ActiveProxyProcess','Test-HasResidualProxy')
-}, $true)
-foreach ($fn in $fnAsts) { Invoke-Expression $fn.Extent.Text }
-
+${psLoadFunctions([COMMON_PS1, LAUNCH_PS1], ["Test-IsBiliCommandLine", "Get-PidFromFile", "Test-IsBiliNodeProcess", "Get-PortListenerNodeProcess", "Get-ActiveProxyProcess", "Test-HasResidualProxy"])}
+$EntryJs = ${psQuote(path.join(tmpDir, "billion-context-patched", "dist", "index.js"))}
 $PidFile = ${psQuote(path.join(tmpDir, "bili-proxy.pid"))}
 $Port = ${srv.port}
 function Get-Process {
@@ -686,7 +679,7 @@ function Get-Process {
 function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
-    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node C:\\projects\\my-web-app\\vite.js' })
+    return @([PSCustomObject]@{ ProcessId = 99301; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\antigravity-post-tool.js"' })
 }
 function Get-NetTCPConnection {
     [CmdletBinding()]
@@ -774,7 +767,7 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     if ((Get-Content $global:SlowAlive -Raw).Trim() -eq '1') {
-        return @([PSCustomObject]@{ ProcessId = 99401; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+        return @([PSCustomObject]@{ ProcessId = 99401; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
     }
     return @()
 }
@@ -814,7 +807,7 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     if ($global:HungAlive) {
-        return @([PSCustomObject]@{ ProcessId = 99402; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+        return @([PSCustomObject]@{ ProcessId = 99402; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
     }
     return @()
 }
@@ -984,7 +977,7 @@ function Get-Process {
 function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
-    return @([PSCustomObject]@{ ProcessId = 99501; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+    return @([PSCustomObject]@{ ProcessId = 99501; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
 }
 function Get-NetTCPConnection {
     [CmdletBinding()]
@@ -1213,7 +1206,7 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     if ((Get-Content $global:MockStateFile -Raw).Trim() -eq '1') {
-        return @([PSCustomObject]@{ ProcessId = 99601; CommandLine = 'node C:\\sandbox\\billion-context-patched\\dist\\index.js start' })
+        return @([PSCustomObject]@{ ProcessId = 99601; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
     }
     return @()
 }
@@ -1251,8 +1244,9 @@ function Stop-Process {
 
                 const helperCheck = `
 $ErrorActionPreference = 'Stop'
-${psLoadFunctions([COMMON_PS1, LAUNCH_PS1], ["Resolve-BiliConfigEndpoint", "Get-PidFromFile", "Test-IsBiliNodeProcess", "Get-PortListenerNodeProcess", "Test-HasResidualProxy"])}
+${psLoadFunctions([COMMON_PS1, LAUNCH_PS1], ["Resolve-BiliConfigEndpoint", "Test-IsBiliCommandLine", "Get-PidFromFile", "Test-IsBiliNodeProcess", "Get-PortListenerNodeProcess", "Test-HasResidualProxy"])}
 
+$EntryJs = ${psQuote(fakeEntryJs)}
 $epV6 = Resolve-BiliConfigEndpoint -Path ${psQuote(cfgV6)}
 $epLh = Resolve-BiliConfigEndpoint -Path ${psQuote(cfgLocalhost)}
 $epBadHost = Resolve-BiliConfigEndpoint -Path ${psQuote(cfgBadHost)}
@@ -1270,7 +1264,7 @@ function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     if ($Filter -like '*99602*') {
-        return @([PSCustomObject]@{ ProcessId = 99602; CommandLine = 'node C:\\fake\\billion-context-patched\\dist\\index.js start' })
+        return @([PSCustomObject]@{ ProcessId = 99602; CommandLine = 'node "${tmpDir}\\billion-context-patched\\dist\\index.js" start' })
     }
     return @()
 }
@@ -1633,9 +1627,10 @@ function Stop-Process {
                 writeFileSync(pidFile, "99802\n", "utf8");
                 const launchCleanScript = `
 $ErrorActionPreference = 'Stop'
-${psLoadFunctions([COMMON_PS1, sandboxLaunch], ["Invoke-DirectLoopbackRequest", "Fail-Exit", "Get-PidFromFile", "Test-IsBiliNodeProcess", "Test-ProxyHealthy", "Test-HasResidualProxy", "Stop-ProxyClean"])}
+${psLoadFunctions([COMMON_PS1, sandboxLaunch], ["Invoke-DirectLoopbackRequest", "Fail-Exit", "Test-IsBiliCommandLine", "Get-PidFromFile", "Test-IsBiliNodeProcess", "Test-ProxyHealthy", "Test-HasResidualProxy", "Stop-ProxyClean"])}
 
 $Gui = $false
+$EntryJs = ${psQuote(fakeEntryJs)}
 $StopScript = ${psQuote(sandboxStop)}
 $PidFile = ${psQuote(pidFile)}
 $Port = ${newPortP2}
@@ -2354,14 +2349,15 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
         return;
     }
 
-    let reloadMode: "ok" | "restartReq" | "bad" = "ok";
+    let reloadMode: "ok" | "restartReq" | "bad" | "unhealthy" = "ok";
     let reloadCalls = 0;
     let statusCalls = 0;
-    let statusQueue: Array<number | "unavailable"> = [];
+    let statusQueue: Array<number | "unavailable" | "missing"> = [];
     let staticInFlight = 0;
 
     const srv = await startMockLoopbackServer((req, res) => {
         if (req.url === "/__bili/health") {
+            if (reloadMode === "unhealthy") { res.writeHead(503); res.end(); return; }
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, configRestartRequired: false }));
             return;
@@ -2371,7 +2367,7 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
             const val = statusQueue.length > 0 ? statusQueue.shift()! : staticInFlight;
             if (val === "unavailable") { res.writeHead(503); res.end(); return; }
             res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ inFlight: val }));
+            res.end(JSON.stringify(val === "missing" ? { ok: true } : { inFlight: val }));
             return;
         }
         if (req.url === "/__bili/config/reload" && req.method === "POST") {
@@ -2446,6 +2442,29 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
                     assert.equal(existsSync(tripwireFile), false);
                     assert.match(r3.stdout + r3.stderr, /invalid json/);
 
+                    // The configured address is not serving the existing proxy. Neither
+                    // reload nor dashboard auto-start may stop that other instance.
+                    reloadMode = "unhealthy";
+                    reloadCalls = 0;
+                    writeFileSync(fakeConfig, JSON.stringify({ host: "127.0.0.1", port: srv.port }), "utf8");
+                    for (const flags of ["-ProxyOnly -ReloadConfig", "-ProxyOnly"]) {
+                        const result = await runPsInlineAsync(exe, `
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($Filter -eq "Name='node.exe'") {
+        [PSCustomObject]@{ CommandLine = 'node "${fakeEntryJs.replaceAll("\\", "/")}" start --port ${srv.port === 30001 ? 30002 : 30001}' }
+    }
+}
+& ${psQuote(sandboxLaunch)} ${flags}
+exit $LASTEXITCODE
+`, { cwd: tmpDir });
+                        assert.equal(result.status, 1, result.stderr || result.stdout);
+                        assert.match(result.stdout, /未停止或替换/);
+                        assert.equal(existsSync(tripwireFile), false, flags);
+                    }
+                    assert.equal(reloadCalls, 0);
+                    reloadMode = "ok";
+
                     // 4. -ProxyOnly -RestartProxy -IdleWaitTimeoutSec 1 while inFlight=2 -> abort before stopping proxy
                     statusCalls = 0;
                     statusQueue = [];
@@ -2455,13 +2474,20 @@ test("launch-antigravity.ps1 -ReloadConfig hot-reloads without shutdown and -Res
                     assert.equal(existsSync(tripwireFile), false, "timeout while inFlight>0 must cancel before invoking stop-bili-proxy.ps1");
                     assert.match(r4.stdout + r4.stderr, /仍有 2 个在途请求/);
 
-                    // 5. -ProxyOnly -RestartProxy -IdleWaitTimeoutSec 5 while inFlight transitions 1 -> 1 -> 0
+                    // A successful status response without a count cannot prove the proxy is idle.
+                    statusQueue = ["missing"];
+                    const missing = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-IdleWaitTimeoutSec", "0", "-Port", String(srv.port)], { cwd: tmpDir });
+                    assert.equal(missing.status, 1, missing.stderr || missing.stdout);
+                    assert.match(missing.stdout + missing.stderr, /无法确认空闲/);
+                    assert.equal(existsSync(tripwireFile), false, "missing inFlight must cancel before stopping the proxy");
+
+                    // 5. A transient missing count must not bypass the final zero check.
                     statusCalls = 0;
-                    statusQueue = ["unavailable", 1, "unavailable", 0];
+                    statusQueue = ["unavailable", 1, "missing", "unavailable", 0];
                     staticInFlight = 0;
                     const r5 = await runPsFileAsync(exe, sandboxLaunch, ["-ProxyOnly", "-RestartProxy", "-IdleWaitTimeoutSec", "5", "-Port", String(srv.port)], { cwd: tmpDir });
                     assert.notEqual(r5.status, 0, "tripwire exits before Start-BiliProxy so Stop-ProxyClean fails safely once mock stays healthy");
-                    assert.ok(statusCalls >= 4, `expected all status polls despite failed reads, got ${statusCalls}`);
+                    assert.ok(statusCalls >= 5, `expected all status polls despite failed reads, got ${statusCalls}`);
                     assert.equal(existsSync(tripwireFile), true, "once inFlight reaches 0, restart must proceed to stop-bili-proxy.ps1");
                     rmSync(tripwireFile, { force: true });
 
@@ -3057,7 +3083,7 @@ function Get-CimInstance {
     param([Parameter(Position=0)][string]$ClassName, [string]$Filter)
     $proc = Get-Process -Id $global:SandboxRealPid -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return @() }
-    return @([PSCustomObject]@{ ProcessId = $global:SandboxRealPid; CommandLine = 'node ' + ${psQuote(fakeEntry)} + ' start' })
+    return @([PSCustomObject]@{ ProcessId = $global:SandboxRealPid; CommandLine = 'node "' + ${psQuote(fakeEntry)} + '" start' })
 }
 & ${psQuote(sandboxStop)} -Port ${childPort} -GracefulTimeoutMs 5000
 exit $LASTEXITCODE

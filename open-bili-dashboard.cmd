@@ -40,7 +40,7 @@ echo [INFO] Local proxy is not running; starting via launch-antigravity.ps1 -Pro
 %PS_EXE% -NoProfile -ExecutionPolicy Bypass -File "%~dp0launch-antigravity.ps1" -ProxyOnly
 set "START_EXIT=%errorlevel%"
 if %START_EXIT% equ 0 goto open_browser
-echo [ERROR] Failed to auto-start proxy ^(ExitCode=%START_EXIT%^). Check bili.log and retry.
+echo [ERROR] Failed to auto-start proxy ^(ExitCode=%START_EXIT%^). If using -Port, open the dashboard URL printed by the launcher.
 setlocal EnableDelayedExpansion
 set "CMDLINE=!cmdcmdline:"=!"
 if /i not "!CMDLINE:/c=!"=="!CMDLINE!" pause

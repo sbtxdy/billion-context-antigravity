@@ -5,9 +5,14 @@
   "log": true,
   "logFile": "./bili.log",
   "compress": {
+    "search": {
+      "prefetch": true,
+      "proactiveRecall": true
+    },
     "maxContextLimit": "75%",
     "emergencyThresholdPercent": "95%",
     "cacheLedgerLinesMax": 2048,
+    "adaptiveContext": "active",
     "messageTimestamps": false,
     "anchoredSummary": true,
     "selfCompactRubric": true,
@@ -22,6 +27,9 @@
       "enabled": true,
       "minToolTokens": 10000,
       "exemptErrors": true,
+      "compactCommands": true,
+      "incrementalReads": true,
+      "taskFocus": true,
       "previewMode": "structured",
       "maxPreviewChars": 600,
       "maxPreviewLines": 12,
@@ -119,7 +127,7 @@
         "batchPrune": {
           "idleColdMinutes": 30,
           "idleColdUseCalibratedTtl": true,
-          "idleColdTtlMultiplier": 1.15,
+          "idleColdTtlMultiplier": 1.4,
           "snipTriggerRatio": 0.89,
           "snipTargetRatio": 0.78
         }

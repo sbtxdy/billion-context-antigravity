@@ -52,6 +52,16 @@
     return [PSCustomObject]@{ Host = $bindHost; UrlHost = $urlHost; Port = $resolvedPort }
 }
 
+# Callers already check node.exe. Match the script argument and subcommand so a
+# reused PID, another checkout or the PostToolUse hook cannot be stopped as a proxy.
+function Test-IsBiliCommandLine {
+    param([string]$CommandLine, [string]$EntryJs)
+    if (-not $EntryJs -or $CommandLine -notmatch '^\s*(?:"[^"]+"|[^\s"]+)\s+(?:"(?<entry>[^"]+)"|(?<entry>[^\s"]+))\s+(?:start|"start")(?:\s|$)') {
+        return $false
+    }
+    return [string]::Equals($Matches.entry.Replace('/', '\'), $EntryJs.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase)
+}
+
 function ConvertTo-LoopbackUrlHost {
     param([string]$Address)
     if (-not $Address) { return $null }
@@ -701,6 +711,17 @@ function Test-BiliSessionsReadOnly {
     return [PSCustomObject]@{ Status = 'PASS'; Detail = $summary }
 }
 
+function Get-BiliBuildCommands {
+    param([string]$RepoDir)
+    # A clean checkout lacks dist/. Skip npm's prepare gate until the explicit build.
+    if (-not $RepoDir -or -not (Test-Path -LiteralPath (Join-Path $RepoDir 'node_modules') -PathType Container) -or
+        -not (Test-Path -LiteralPath (Join-Path $RepoDir 'kernel\node_modules') -PathType Container)) {
+        'npm install --ignore-scripts --no-fund --no-audit'
+        'npm --prefix kernel install --ignore-scripts --no-fund --no-audit'
+    }
+    'npm run build'
+}
+
 function Invoke-BiliDiagnose {
     param(
         [string]$LauncherDir,
@@ -758,20 +779,7 @@ function Invoke-BiliDiagnose {
 
     # 2. dist/index.js existence & freshness vs src/
     $distIsRealBundle = $false
-    $needsDepsHint = $false
-    if ($RepoDir -and (Test-Path -LiteralPath $RepoDir -PathType Container)) {
-        $hasRootModules = Test-Path -LiteralPath (Join-Path $RepoDir 'node_modules') -PathType Container
-        $hasKernelDir = Test-Path -LiteralPath (Join-Path $RepoDir 'kernel') -PathType Container
-        $hasKernelModules = (-not $hasKernelDir) -or (Test-Path -LiteralPath (Join-Path $RepoDir 'kernel\node_modules') -PathType Container)
-        if (-not $hasRootModules -or -not $hasKernelModules) {
-            $needsDepsHint = $true
-        }
-    }
-    $buildRepairHint = if ($needsDepsHint) {
-        'run npm install && npm --prefix kernel install && npm run build in billion-context-patched'
-    } else {
-        'run npm run build in billion-context-patched'
-    }
+    $buildRepairHint = "run in billion-context-patched, one command at a time:`n  " + ((Get-BiliBuildCommands -RepoDir $RepoDir) -join "`n  ")
     if (-not $EntryJs -or -not (Test-Path -LiteralPath $EntryJs -PathType Leaf)) {
         & $addCheck 'Build' 'FAIL' "dist/index.js missing ($EntryJs); $buildRepairHint"
     } else {
@@ -955,7 +963,7 @@ function Invoke-BiliDiagnose {
                 $cim = $null
                 try { $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
                 if ($cim -and $cim.CommandLine) {
-                    if ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*') {
+                    if (Test-IsBiliCommandLine -CommandLine $cim.CommandLine -EntryJs $EntryJs) {
                         $biliPids.Add($ownerPid)
                     } else {
                         $otherDesc.Add("$procName(PID=$ownerPid)")

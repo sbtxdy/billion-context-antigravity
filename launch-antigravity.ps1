@@ -2,6 +2,7 @@
     [switch]$Restart,
     [switch]$ProxyOnly,
     [switch]$RestartProxy,
+    # 热重载支持动态更新的字段。迁移监听地址前，请先确认旧代理空闲并优雅停止。
     [switch]$ReloadConfig,
     [switch]$ForceRestart,
     [int]$IdleWaitTimeoutSec = 60,
@@ -442,11 +443,8 @@ function Wait-ProxyIdle {
             $status = Get-ProxyStatus
             if ($status -is [PSCustomObject] -or $status -is [System.Collections.IDictionary]) {
                 $hasCount = if ($status -is [System.Collections.IDictionary]) { $status.Contains('inFlight') } else { $null -ne $status.PSObject.Properties['inFlight'] }
-                if (-not $hasCount) {
-                    return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $true; WaitedMs = $watch.ElapsedMilliseconds }
-                }
                 $count = 0
-                if ([int]::TryParse([string]$status.inFlight, [ref]$count) -and $count -ge 0) {
+                if ($hasCount -and [int]::TryParse([string]$status.inFlight, [ref]$count) -and $count -ge 0) {
                     $lastInFlight = $count
                     if ($count -eq 0) {
                         return [PSCustomObject]@{ Idle = $true; InFlight = 0; Unknown = $false; WaitedMs = $watch.ElapsedMilliseconds }
@@ -554,7 +552,7 @@ function Test-IsBiliNodeProcess {
         $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
         if (-not $proc -or $proc.ProcessName -ne 'node') { return $false }
         $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
-        return ($null -ne $cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*'))
+        return ($null -ne $cimOne -and (Test-IsBiliCommandLine -CommandLine $cimOne.CommandLine -EntryJs $EntryJs))
     } catch {
         return $false
     }
@@ -586,7 +584,7 @@ function Get-PortListenerNodeProcess {
             # If CIM returns no record (e.g. restricted WMI or synthetic mock PID after /__bili/health passed),
             # still allow returning the listener process.
             $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($cim -and $cim.CommandLine -and (-not ($cim.CommandLine -like '*billion-context*' -or $cim.CommandLine -like '*bili*'))) {
+            if ($cim -and $cim.CommandLine -and -not (Test-IsBiliCommandLine -CommandLine $cim.CommandLine -EntryJs $EntryJs)) {
                 continue
             }
             return $ownerProc
@@ -750,23 +748,8 @@ function Test-HasResidualProxy {
         return $true
     }
     try {
-        $cimFn = Get-Item -Path 'Function:\Get-CimInstance' -ErrorAction SilentlyContinue
-        $isCimMocked = ($null -ne $cimFn -and [string]::IsNullOrEmpty($cimFn.ModuleName))
-        $normalizedLauncherDir = ''
-        if ($LauncherDir) {
-            try { $normalizedLauncherDir = [System.IO.Path]::GetFullPath($LauncherDir).TrimEnd('\', '/').ToLowerInvariant() } catch {}
-        }
         $lingering = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-            Where-Object {
-                if (-not ($_.CommandLine -and $_.CommandLine -like '*billion-context-patched*dist*index.js*')) {
-                    return $false
-                }
-                if (-not $isCimMocked -and $normalizedLauncherDir) {
-                    $normCmd = ([string]$_.CommandLine).Replace('/', '\').ToLowerInvariant()
-                    return $normCmd.Contains("$normalizedLauncherDir\billion-context-patched")
-                }
-                return $true
-            })
+            Where-Object { Test-IsBiliCommandLine -CommandLine $_.CommandLine -EntryJs $EntryJs })
         if ($lingering.Count -gt 0) {
             return $true
         }
@@ -793,7 +776,7 @@ function Test-HasResidualProxy {
         $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
         if (-not $ownerProc -or $ownerProc.ProcessName -ne 'node') { continue }
         $cimOne = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-        if ($cimOne -and $cimOne.CommandLine -and ($cimOne.CommandLine -like '*billion-context*' -or $cimOne.CommandLine -like '*bili*')) {
+        if ($cimOne -and (Test-IsBiliCommandLine -CommandLine $cimOne.CommandLine -EntryJs $EntryJs)) {
             return $true
         }
     }
@@ -1652,12 +1635,8 @@ if ($Supervised -and -not (Enter-SupervisorMutex -TargetPort $Port)) {
 
 try {
 if (-not (Test-Path $EntryJs)) {
-    $needsRootInstall = -not (Test-Path -LiteralPath (Join-Path $RepoDir 'node_modules') -PathType Container)
-    $needsKernelInstall = -not (Test-Path -LiteralPath (Join-Path $RepoDir 'kernel\node_modules') -PathType Container)
-    if ($needsRootInstall -or $needsKernelInstall) {
-        Fail-Exit "未找到编译产物: $EntryJs`n首次使用请先在 $RepoDir 依次运行：`n  npm install && npm --prefix kernel install && npm run build"
-    }
-    Fail-Exit "未找到编译产物: $EntryJs`n请先在 $RepoDir 运行 npm run build（若依赖未装，先运行 npm install && npm --prefix kernel install）。"
+    $commands = (Get-BiliBuildCommands -RepoDir $RepoDir) -join "`n  "
+    Fail-Exit "未找到编译产物: $EntryJs`n请在 $RepoDir 逐行运行，确认每步成功后再继续。`n  $commands"
 }
 
 if (-not $ProxyOnly) {
@@ -1703,7 +1682,7 @@ if (-not $ProxyOnly -and $agyRunning) {
                 $onlyConfigStale = ($staleReasons.Count -eq 1 -and $staleReasons[0] -eq 'bili-antigravity.json')
                 Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但 Antigravity 仍在运行且未重启，当前代理保持运行。" -ForegroundColor Yellow
                 if ($onlyConfigStale) {
-                    Write-Host "       仅修改配置可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig 零中断热重载；如需重启代理请加 -RestartProxy。" -ForegroundColor Yellow
+                    Write-Host "       监听地址未变时可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig，按返回提示决定是否重启代理。" -ForegroundColor Yellow
                 } else {
                     Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
                 }
@@ -1777,7 +1756,7 @@ if ($null -ne $healthInfo) {
 
     $proxyStale = $false
     $staleReasons = @()
-    if (-not $RestartProxy) {
+    if (-not $RestartProxy -and -not $ReloadConfig) {
         $staleReasons = @(Get-ProxyStaleReasons -ProxyProcess (Get-ActiveProxyProcess) -Health $healthInfo)
         $proxyStale = ($staleReasons.Count -gt 0)
     }
@@ -1806,23 +1785,27 @@ if ($null -ne $healthInfo) {
             $onlyConfigStale = ($staleReasons.Count -eq 1 -and $staleReasons[0] -eq 'bili-antigravity.json')
             Write-Host "[WARN] 检测到 $($staleReasons -join '、') 已更新，但当前仍有 Antigravity 在运行，未强杀正在服役的代理。" -ForegroundColor Yellow
             if ($onlyConfigStale) {
-                Write-Host "       仅修改配置可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig 零中断热重载；如需重启代理请加 -RestartProxy。" -ForegroundColor Yellow
+                Write-Host "       监听地址未变时可执行 .\launch-antigravity.ps1 -ProxyOnly -ReloadConfig，按返回提示决定是否重启代理。" -ForegroundColor Yellow
             } else {
                 Write-Host "       下次带 -RestartProxy 参数运行，或重启 Antigravity 后即可生效。" -ForegroundColor Yellow
             }
         }
     }
 } else {
-    if ($ReloadConfig) {
-        Write-Host "[INFO] 未检测到运行中的本地代理，将直接按最新配置启动代理..." -ForegroundColor Cyan
-    }
     if (Test-HasResidualProxy) {
+        # Health probes use the NEW config. A live proxy may still be serving on the
+        # previous endpoint or a temporary -Port, including during dashboard auto-start.
+        if (-not $RestartProxy -and ($ReloadConfig -or $ProxyOnly)) {
+            Fail-Exit "目标地址 ${UrlHost}:$Port 未就绪，但检测到已有代理，未停止或替换它。请核对 host、port 和启动时的 -Port。临时端口请直接打开启动器显示的面板地址。迁移时请先确认旧代理空闲，退出桌面端，运行 stop-bili-proxy.cmd 优雅停机，再按新配置启动。"
+        }
         Write-Host "[WARN] 检测到残留或异常的 billion-context 代理进程，先执行清理以防 split-brain..." -ForegroundColor Yellow
         if ($RestartProxy -and -not $ForceRestart) {
             $idleRes = Wait-ProxyIdle -TimeoutSec $IdleWaitTimeoutSec
             if (-not $idleRes.Idle) { Fail-Exit "检测到代理进程仍在运行，无法确认空闲，已取消重启。" }
         }
         Stop-ProxyClean
+    } elseif ($ReloadConfig) {
+        Write-Host "[INFO] 未检测到运行中的本地代理，将直接按最新配置启动代理..." -ForegroundColor Cyan
     }
     $needStartProxy = $true
 }
