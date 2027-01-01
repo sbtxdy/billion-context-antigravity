@@ -14,7 +14,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-export const ENTRY_FILES = new Set(["src/index.ts"]);
+// Both standalone executables are built by tsup and exercised in verify:e2e.
+export const ENTRY_FILES = new Set(["src/index.ts", "src/antigravity-post-tool.ts"]);
 
 // Intentionally-unreachable modules allowed without a retired-module pin.
 const WHITELIST = new Map();
@@ -180,7 +181,7 @@ if (isMain) {
         if (res.orphanSources.length > 0) {
             console.error("\nFAIL: orphan src modules unreachable from production entry points:");
             for (const o of res.orphanSources) console.error(`  ${o}`);
-            console.error("\nFix: wire the module into src/index.ts, delete the dead file, or add a reasoned WHITELIST entry.");
+            console.error("\nFix: wire the module into a production entry, delete the dead file, or add a reasoned WHITELIST entry.");
         }
         process.exit(1);
     }

@@ -351,6 +351,7 @@ export function decaySnipSawtoothStreak(
 }
 
 interface SuffixPruneCandidate {
+    readonly kind?: string;
     readonly messageIndex: number;
     readonly savedTokens: number;
 }
@@ -358,21 +359,26 @@ interface SuffixPruneCandidate {
 interface SuffixGateDecision {
     readonly allow: boolean;
     readonly reason: string;
+    readonly rewriteCostUnits?: number;
 }
 
 interface SuffixPruneInput<C extends SuffixPruneCandidate, D extends SuffixGateDecision> {
     readonly candidates: readonly C[];
+    /** Price each economic suffix before bounding the affected prefix. Free rewrites retain their raw floors. */
+    readonly scaleSavings?: (raw: number, media: number) => number;
     readonly messageTokens: readonly number[];
     readonly cachedPrefixTokens: number;
     readonly freeRewrite: boolean;
     readonly freeRewriteFromIndex?: number;
-    readonly evaluateGate: (pendingSavingsTokens: number, affectedPrefixTokens: number) => D;
+    readonly horizonTrial?: { turns: number; observe: boolean };
+    readonly evaluateGate: (pendingSavingsTokens: number, affectedPrefixTokens: number, horizonTurns?: number) => D;
 }
 
 interface SuffixPruneSelection<C extends SuffixPruneCandidate, D extends SuffixGateDecision> {
     readonly gate: D;
     readonly selected: C[];
     readonly deferred: C[];
+    readonly horizonComparison?: { baseline: number; proposed: number };
 }
 
 /**
@@ -401,10 +407,7 @@ export function selectProfitablePruneSuffix<C extends SuffixPruneCandidate, D ex
             Number.isFinite(input.freeRewriteFromIndex) &&
             input.freeRewriteFromIndex >= 0
         ) {
-            const ordered = candidates
-                .map((c, idx) => ({ c, idx }))
-                .sort((a, b) => (a.c.messageIndex !== b.c.messageIndex ? a.c.messageIndex - b.c.messageIndex : a.idx - b.idx))
-                .map((x) => x.c);
+            const ordered = candidates.toSorted((a, b) => a.messageIndex - b.messageIndex);
             const floorIdx = input.freeRewriteFromIndex;
             const afterFold: C[] = [];
             const beforeFold: C[] = [];
@@ -447,46 +450,50 @@ export function selectProfitablePruneSuffix<C extends SuffixPruneCandidate, D ex
         return Math.min(cachedPrefix, Math.max(subsetSavings, Math.round(cachedPrefix * affectedFrac)));
     };
 
-    const ordered = candidates
-        .map((c, idx) => ({ c, idx }))
-        .sort((a, b) => (a.c.messageIndex !== b.c.messageIndex ? a.c.messageIndex - b.c.messageIndex : a.idx - b.idx))
-        .map((x) => x.c);
-
+    const ordered = candidates.toSorted((a, b) => a.messageIndex - b.messageIndex);
     const suffixSavings = new Array<number>(ordered.length);
     let running = 0;
+    let media = 0;
     for (let i = ordered.length - 1; i >= 0; i--) {
-        running += ordered[i]!.savedTokens;
-        suffixSavings[i] = running;
+        const c = ordered[i]!;
+        running += c.savedTokens;
+        if (c.kind === "shed-old-media") media += c.savedTokens;
+        suffixSavings[i] = input.scaleSavings?.(running, media) ?? running;
     }
 
-    const fullSavings = suffixSavings[0]!;
-    const fullAffected = affectedPrefixFor(ordered[0]!.messageIndex, fullSavings);
-    const fullGate = evaluateGate(fullSavings, fullAffected);
-    if (fullGate.allow) {
-        return { gate: fullGate, selected: ordered, deferred: [] };
-    }
-    if (fullGate.reason !== "cadoc-unprofitable") {
+    // Both horizons price the exact same suffixes. Neither evaluation mutates the ledger.
+    const gateAt = (k: number, turns?: number) => {
+        const savings = suffixSavings[k]!;
+        return evaluateGate(savings, affectedPrefixFor(ordered[k]!.messageIndex, savings), turns);
+    };
+    const choose = (fullGate: D, turns?: number): SuffixPruneSelection<C, D> => {
+        if (fullGate.allow) return { gate: fullGate, selected: ordered, deferred: [] };
+        if (fullGate.reason === "cadoc-unprofitable") {
+            for (let k = 1; k < ordered.length; k++) {
+                if (ordered[k]!.messageIndex === ordered[k - 1]!.messageIndex) continue;
+                const gate = gateAt(k, turns);
+                if (gate.allow) return { gate, selected: ordered.slice(k), deferred: ordered.slice(0, k) };
+                if (gate.reason === "below-min-savings") break;
+            }
+        }
         return { gate: fullGate, selected: [], deferred: ordered };
-    }
+    };
 
-    for (let k = 1; k < ordered.length; k++) {
-        if (ordered[k]!.messageIndex === ordered[k - 1]!.messageIndex) continue;
-        const subSavings = suffixSavings[k]!;
-        const subAffected = affectedPrefixFor(ordered[k]!.messageIndex, subSavings);
-        const subGate = evaluateGate(subSavings, subAffected);
-        if (subGate.allow) {
-            return {
-                gate: subGate,
-                selected: ordered.slice(k),
-                deferred: ordered.slice(0, k),
-            };
-        }
-        if (subGate.reason === "below-min-savings") {
-            break;
-        }
+    const fullGate = gateAt(0);
+    const baseline = choose(fullGate);
+    const trial = input.horizonTrial;
+    if (!trial || !Number.isSafeInteger(trial.turns) || trial.turns < 1 || typeof trial.observe !== "boolean" ||
+        fullGate.rewriteCostUnits === 0 ||
+        (fullGate.reason !== "cadoc-profitable" && fullGate.reason !== "cadoc-unprofitable")) {
+        return baseline;
     }
-
-    return { gate: fullGate, selected: [], deferred: ordered };
+    const proposed = choose(gateAt(0, trial.turns), trial.turns);
+    const sum = (selection: SuffixPruneSelection<C, D>) =>
+        selection.selected.reduce((total, c) => total + c.savedTokens, 0);
+    return {
+        ...(trial.observe ? baseline : proposed),
+        horizonComparison: { baseline: sum(baseline), proposed: sum(proposed) },
+    };
 }
 
 /** Locate the earliest materialized fold-summary index (`acp_summary_<bid>`)

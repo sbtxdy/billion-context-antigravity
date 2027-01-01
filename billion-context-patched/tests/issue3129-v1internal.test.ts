@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { closeServers } from "./server-close-guard.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -110,7 +111,7 @@ function makeUpstream(calls: Call[], encodeFrame: (data: unknown) => string = ss
     });
 }
 
-function startProxy(upstreamPort: number): Promise<http.Server> {
+function startProxy(upstreamPort: number, redactTools = false): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     return startServer({
@@ -120,7 +121,7 @@ function startProxy(upstreamPort: number): Promise<http.Server> {
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { [MODEL]: { context: 10_000 } } } },
         modelContextLimit: 10_000,
         kernelConfig: defaultConfig(10_000),
-        compress: { injectTool: true, injectNudge: true },
+        compress: { injectTool: true, injectNudge: true, ...(redactTools ? { ingestClean: { enabled: true, redactSecrets: true } } : {}) },
         sessionHeader: "x-acp-session",
         log: false,
         debug: false,
@@ -306,7 +307,7 @@ test("#3129 A: an enveloped Antigravity turn round-trips the envelope end-to-end
         }
         assert.match(text, /hello from cloudcode/);
     } finally {
-        proxy.close(); upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -324,7 +325,7 @@ test("#3129 B: a CLI-style request with no Conversation ID still resolves identi
         assert.equal(status, 200, `no-conv-id turn must resolve via content affinity, got HTTP ${status}: ${text.slice(0, 300)}`);
         assert.match(text, /hello from cloudcode/);
     } finally {
-        proxy.close(); upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -349,8 +350,7 @@ test("multiline CloudCode SSE preserves the model reply through the real proxy",
         assert.equal(calls.length, 1, "a complete reply must not trigger a continuation request");
         assert.doesNotMatch(text, /upstream_stream_truncated/);
     } finally {
-        proxy.close();
-        upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -374,7 +374,7 @@ test("#3129 C: background side requests bypass the pipeline and pass through ver
         const frames = ssePayloads(text);
         assert.ok(frames.length >= 1 && (frames[0] as Record<string, unknown>).response !== undefined, "already-enveloped response streams back verbatim");
     } finally {
-        proxy.close(); upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -399,7 +399,53 @@ test("#3129 E: a non-streaming countTokens response is re-wrapped into the envel
         assert.ok(parsed.response !== undefined, `client JSON must be enveloped, got: ${text.slice(0, 200)}`);
         assert.deepEqual((parsed.response as Record<string, unknown>).totalTokens, 42);
     } finally {
-        proxy.close(); upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
+    }
+});
+
+test("countTokens before and after generation and a checkpoint never forward unredacted tool results", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort, true);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const secret = ["fixture", "Only", "87213", "QwErTy", "678912"].join("");
+        const token = "Bearer " + secret;
+        const body = v1Request({ convId: CONV_ID, tools: true });
+        const id = "c-test";
+        const name = "run_command";
+        const nested = { details: [{ text: token }], output: "repeat-me\n".repeat(400) + token };
+        (body.request as Record<string, unknown>).contents = [
+            { role: "user", parts: [{ text: "inspect log" }] },
+            { role: "model", parts: [{ functionCall: { id, name, args: { CommandLine: "check" } }, thoughtSignature: "mock-sig" }] },
+            { role: "user", parts: [{ functionResponse: { id, name, response: nested, parts: [{ text: token }] } }] },
+        ];
+        const results: string[] = [];
+        for (const [path, requestType] of [
+            ["countTokens", "agent"], ["streamGenerateContent", "agent"], ["countTokens", "agent"],
+            ["streamGenerateContent", "checkpoint"], ["countTokens", "background"],
+            ["streamGenerateContent", "background"],
+        ]) {
+            const result = await drive(proxyPort, upstreamPort, `/v1internal:${path}`, { ...body, requestType });
+            assert.equal(result.status, 200);
+            const raw = calls.at(-1)!.raw;
+            assert.ok(!raw.includes(secret));
+            assert.match(raw, /REDACTED/);
+            assert.match(raw, /mock-sig/);
+            const fr = JSON.parse(raw).request.contents.at(-1).parts.find((p: { functionResponse?: unknown }) => p.functionResponse)?.functionResponse;
+            assert.equal(fr.id, id);
+            results.push(JSON.stringify(fr));
+        }
+        assert.equal(calls.length, 6);
+        assert.equal(results[0], results[1]);
+        assert.equal(results[2], results[1]);
+        assert.match(results[0]!, /repeated 399 more times/);
+    } finally {
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -424,7 +470,7 @@ test("#3129 D: v1internal control-plane paths are exempt from unrecognized-path 
         // The control-plane endpoint must never be recorded as an unrecognized path.
         assert.equal(countOf("fetchUserInfo"), beforeFetch, "fetchUserInfo leaked into unrecognized-path stats");
     } finally {
-        proxy.close(); upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -560,8 +606,7 @@ test("v1internal preflight summarization wraps the summary request in the v1inte
         assert.equal(stdSumParsed.request, undefined, "standard Google summary call must not carry v1internal .request wrapper");
         assert.ok(Array.isArray(stdSumParsed.contents), "standard Google summary call must keep top-level contents");
     } finally {
-        proxy.close();
-        upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });
 
@@ -721,7 +766,6 @@ test("AC-R3-P3: bare /v1internal: direct route hits visibilityMarkers=false, str
         );
     } finally {
         setLogCapture(null);
-        proxy.close();
-        upstream.close();
+        await closeServers([proxy, upstream], "v1internal");
     }
 });

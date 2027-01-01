@@ -30,6 +30,8 @@ import {
   unquoteDiffPath,
 } from "./ccr-preview-patterns.js";
 import { buildSymbolOutline, DEFAULT_OUTLINE_MAX_CHARS } from "./ccr-symbol-outline.js";
+import { renderSlicePage, type SliceStoredTextResult } from "./ccr-slice.js";
+export type { SliceStoredTextResult } from "./ccr-slice.js";
 
 export type CcrPreviewTier = "json" | "diff" | "code" | "log" | "prose";
 
@@ -62,18 +64,6 @@ export interface SliceStoredTextOptions {
   /** Optional character budget enforced while assembling lines so lineEnd
    *  always reflects the last emitted line (exact pagination without skips). */
   maxChars?: number;
-}
-
-export interface SliceStoredTextResult {
-  text: string;
-  totalLines: number;
-  matchedLines: number;
-  lineStart: number;
-  lineEnd: number;
-  truncated: boolean;
-  /** True when requested lineStart exceeds totalLines. */
-  outOfRange?: boolean;
-  error?: string;
 }
 
 /** Fixed scan caps to guarantee O(1) bounded work with byte determinism. */
@@ -163,17 +153,6 @@ function isUnsafeRegexPattern(pattern: string): boolean {
         return true;
       }
     }
-  }
-  return false;
-}
-
-function testLineSafe(re: RegExp, line: string): boolean {
-  if (line.length <= 8_192) return re.test(line);
-  // Windowed scan for huge single lines (e.g. minified JSON) to bound CPU.
-  const step = 4_096;
-  const overlap = 256;
-  for (let offset = 0; offset < line.length; offset += step) {
-    if (re.test(line.slice(offset, offset + step + overlap))) return true;
   }
   return false;
 }
@@ -1308,6 +1287,8 @@ export function buildStructuredPreview(
 export function sliceStoredText(
   text: string,
   options: SliceStoredTextOptions,
+  /** Optional additional limit on the complete model-facing receipt. */
+  fits?: (page: SliceStoredTextResult) => boolean,
 ): SliceStoredTextResult {
   const allLines = text.length === 0 ? [] : text.split(/\r?\n/);
   const totalLines = allLines.length;
@@ -1355,6 +1336,7 @@ export function sliceStoredText(
       ? Math.floor(options.maxChars)
       : Number.POSITIVE_INFINITY;
 
+  let re: RegExp | undefined;
   if (options.pattern !== undefined && options.pattern.length > 0) {
     if (options.pattern.length > MAX_PATTERN_LENGTH) {
       return {
@@ -1383,9 +1365,8 @@ export function sliceStoredText(
     const flags =
       (patternHasLiteralUppercase(options.pattern) ? "" : "i") +
       (hasUnicodeProp ? "u" : "");
-    let re: RegExp;
     try {
-      re = new RegExp(options.pattern, flags);
+      re = new RegExp(options.pattern, flags + "g");
     } catch (err) {
       return {
         text: "",
@@ -1397,108 +1378,6 @@ export function sliceStoredText(
         error: `invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-
-    const matchIndices: number[] = [];
-    for (let i = start - 1; i < requestedEnd; i++) {
-      if (testLineSafe(re, allLines[i] ?? "")) matchIndices.push(i);
-    }
-
-    if (matchIndices.length === 0) {
-      return {
-        text: "",
-        totalLines,
-        matchedLines: 0,
-        lineStart: start,
-        lineEnd: requestedEnd,
-        truncated: false,
-      };
-    }
-
-    // Expand each match by ±1 line of context and merge overlapping spans.
-    const included: number[] = [];
-    let lastAdded = -1;
-    let truncated = false;
-    for (const idx of matchIndices) {
-      const lo = Math.max(start - 1, idx - 1);
-      const hi = Math.min(requestedEnd - 1, idx + 1);
-      for (let j = lo; j <= hi; j++) {
-        if (j <= lastAdded) continue;
-        if (included.length >= maxLines) {
-          truncated = true;
-          break;
-        }
-        included.push(j);
-        lastAdded = j;
-      }
-      if (truncated) break;
-    }
-
-    const rendered: string[] = [];
-    const emittedIndices: number[] = [];
-    let chars = 0;
-    for (let k = 0; k < included.length; k++) {
-      const idx = included[k];
-      if (idx === undefined) continue;
-      const prev = emittedIndices.length > 0 ? emittedIndices[emittedIndices.length - 1] : undefined;
-      const needSep = prev !== undefined && idx > prev + 1;
-      const entry = `L${idx + 1}: ${allLines[idx] ?? ""}`;
-      const extraChars =
-        (rendered.length > 0 ? 1 : 0) +
-        (needSep ? 4 : 0) +
-        entry.length;
-      if (chars + extraChars > maxChars) {
-        if (rendered.length === 0) {
-          rendered.push(safeSlice(entry, Math.max(40, maxChars - 1)) + "…");
-          emittedIndices.push(idx);
-        }
-        truncated = true;
-        break;
-      }
-      if (needSep) rendered.push("---");
-      rendered.push(entry);
-      emittedIndices.push(idx);
-      chars += extraChars;
-    }
-
-    const firstIncluded = emittedIndices[0] ?? start - 1;
-    const lastIncluded = emittedIndices[emittedIndices.length - 1] ?? firstIncluded;
-    return {
-      text: rendered.join("\n"),
-      totalLines,
-      matchedLines: matchIndices.length,
-      lineStart: firstIncluded + 1,
-      lineEnd: lastIncluded + 1,
-      truncated,
-    };
   }
-
-  // Pure line-range slice with exact char-budget tracking so lineEnd never skips lines
-  const cappedEnd = Math.min(requestedEnd, start + maxLines - 1);
-  let truncated = cappedEnd < requestedEnd;
-  const rendered: string[] = [];
-  let lastEmittedLine = start - 1;
-  let chars = 0;
-  for (let i = start - 1; i < cappedEnd; i++) {
-    const entry = `L${i + 1}: ${allLines[i] ?? ""}`;
-    const extraChars = (rendered.length > 0 ? 1 : 0) + entry.length;
-    if (chars + extraChars > maxChars) {
-      if (rendered.length === 0) {
-        rendered.push(safeSlice(entry, Math.max(40, maxChars - 1)) + "…");
-        lastEmittedLine = i + 1;
-      }
-      truncated = true;
-      break;
-    }
-    rendered.push(entry);
-    lastEmittedLine = i + 1;
-    chars += extraChars;
-  }
-  return {
-    text: rendered.join("\n"),
-    totalLines,
-    matchedLines: rendered.length,
-    lineStart: start,
-    lineEnd: Math.max(start, lastEmittedLine),
-    truncated,
-  };
+  return renderSlicePage(allLines, start, requestedEnd, maxLines, maxChars, re, fits);
 }

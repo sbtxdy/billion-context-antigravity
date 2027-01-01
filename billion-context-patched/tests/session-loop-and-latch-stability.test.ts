@@ -16,7 +16,7 @@ import {
 } from "acp-kernel";
 import { type BiliMessage, type GoogleContent } from "acp-kernel/wire";
 import { applyBatchPrunePass, createBatchPruneLedger } from "../src/batch-prune.ts";
-import { withCacheCapture, settleUsageReport } from "../src/cache-ledger.ts";
+import { currentContextObservation, withCacheCapture, settleUsageReport } from "../src/cache-ledger.ts";
 import { applyCompressSettings, mergeCompress, resolveCompressSurfaceDetailed } from "../src/compress-settings.ts";
 import { loadOptions, parseCompressSettings, type ProxyOptions } from "../src/config.ts";
 import {
@@ -54,6 +54,7 @@ import {
     closeSessionStorage,
     createSession,
     getSession,
+    nextSendSeq,
     resetSessionCompression,
 } from "../src/session.ts";
 import {
@@ -966,6 +967,7 @@ test("Fix 3a: runCompressLoop isolates ephemeral acp_retrieve rounds from persis
             assert.equal(session.stats.inputTokens, 280_000 + 320_000 + 390_000);
             assert.equal(session.stats.lastInputTokens, 280_000);
             assert.equal(session.stats.contextTokens, 280_000);
+            assert.equal(currentContextObservation(session)?.tokens, 280_000);
         } finally {
             upstream.closeAllConnections?.();
             upstream.close();
@@ -1058,6 +1060,7 @@ test("Fix 3a: runCompressLoop isolates ephemeral acp_retrieve rounds from persis
             assert.equal(session.stats.inputTokens, 350_000 + 150_000 + 185_000);
             assert.equal(session.stats.lastInputTokens, 150_000);
             assert.equal(session.stats.contextTokens, 150_000);
+            assert.equal(currentContextObservation(session)?.tokens, 150_000);
         } finally {
             upstream.closeAllConnections?.();
             upstream.close();
@@ -1112,6 +1115,7 @@ test("Fix 3a: runCompressLoop isolates ephemeral acp_retrieve rounds from persis
             });
             assert.equal(session.stats.lastInputTokens, 280_000);
             assert.equal(session.stats.contextTokens, 280_000);
+            assert.equal(currentContextObservation(session)?.tokens, 280_000);
         } finally {
             upstream.closeAllConnections?.();
             upstream.close();
@@ -1781,7 +1785,8 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
     const t = core.processTurn({ messages: msgs, state: createInitialState(), config: cfg, tokenCount: 10_000, renderTags: "text-only" });
     const ref0 = t.state.messageRefs.byRaw["t0"]!;
 
-    const runScenario = async (r1Prompt: number, r2Prompt: number): Promise<string[]> => {
+    const runScenario = async (r1Prompt: number, r2Prompt: number, mode: "normal" | "missing" | "overtaken" = "normal"): Promise<string[]> => {
+        const newer = mode === "overtaken" ? 345_000 : 0;
         const session = createSession(`baseline-log-${r2Prompt - r1Prompt}`);
         session.state = t.state;
         session.contentStore = t.contentStore;
@@ -1791,7 +1796,7 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
             res.writeHead(200, { "content-type": "text/event-stream" });
             const frame = {
                 candidates: [{ content: { role: "model", parts: [{ text: "done" }] }, finishReason: "STOP" }],
-                usageMetadata: { promptTokenCount: r2Prompt, candidatesTokenCount: 20, cachedContentTokenCount: r1Prompt },
+                usageMetadata: mode === "missing" ? undefined : { promptTokenCount: r2Prompt, candidatesTokenCount: 20, cachedContentTokenCount: r1Prompt },
             };
             res.write(`data: ${JSON.stringify(frame)}\n\n`);
             res.end();
@@ -1811,6 +1816,11 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
                     sseStreamFromChunks([`data: ${JSON.stringify(r1Frame)}\n\n`]),
                     {
                         core, config: cfg, messages: t.messages, compressMessages: t.messages, session, log: (m) => logs.push(m),
+                        onTurnCleanComplete: () => {
+                            if (!newer) return;
+                            nextSendSeq(session);
+                            settleUsageReport(session, { total: newer, reportedCached: 100_000 });
+                        },
                         upstreamOrigin: `http://127.0.0.1:${port}`, protocol: "google", textProtocol: false, debug: false, visibilityMarkers: false,
                     },
                     reqBody,
@@ -1820,7 +1830,11 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
                 );
                 for await (const _ of loop) { /* drain */ }
             });
-            assert.equal(session.stats.lastInputTokens, r1Prompt);
+            assert.equal(session.stats.lastInputTokens, newer || r1Prompt);
+            assert.equal(session.stats.contextTokensSource, "usage");
+            assert.equal(currentContextObservation(session)?.source, "usage");
+            assert.equal(currentContextObservation(session)?.tokens, newer || r1Prompt);
+            assert.equal(session.stats.inputTokens, r1Prompt + (mode === "missing" ? 0 : r2Prompt) + newer);
             return logs;
         } finally {
             upstream.closeAllConnections?.();
@@ -1828,6 +1842,8 @@ test("ephemeral baseline restore log: routes >=10K delta to ctx.log once and kee
         }
     };
 
+    await runScenario(300_000, 0, "missing");
+    await runScenario(300_000, 320_000, "overtaken");
     const bigDeltaLogs = await runScenario(300_000, 325_000);
     assert.equal(
         bigDeltaLogs.filter((l) => l.includes("restored persistent baseline")).length,
@@ -1860,11 +1876,14 @@ test("computePressureGrowthStep: caps large growthFloor to half the maxContextLi
 test("resetSessionCompression clears stale foldAnchors, foldAnchorOrder, and foldPositions", async () => {
     const { createSession, resetSessionCompression } = await import("../src/session.ts");
     const s = createSession("fold-anchor-reset-test");
+    settleUsageReport(s, { total: 135_000, reportedCached: 80_000 });
     s.metadata.foldAnchors = { m1: { r: "user", b: 10 } };
     s.metadata.foldAnchorOrder = ["m1"];
     s.metadata.foldPositions = { ids: ["m1"], canon: ["x"] };
     resetSessionCompression(s);
     assert.equal(s.metadata.foldAnchors, undefined);
+    assert.equal(currentContextObservation(s), undefined, "saving a reset session must not revive the old context");
+    assert.equal(s.metadata.contextTokensAt, undefined);
     assert.equal(s.metadata.foldAnchorOrder, undefined);
     assert.equal(s.metadata.foldPositions, undefined);
 });

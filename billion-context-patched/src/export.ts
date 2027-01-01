@@ -63,7 +63,7 @@ function blockLedgerLine(s: Session, b: CompressionBlock): string {
             }
         }
     }
-    const orig = blockContentSnapshot(s.blockContents, b)?.full.text.length;
+    const orig = blockContentSnapshot(s.blockContents, b, "bulk")?.full.text.length;
     const status = !b.active ? "consumed" : b.retired ? "retired" : "active";
     return `messages ${range} · original ${orig !== undefined ? `${orig} chars` : "not cached"} · summary ${b.summary.length} chars · ${status}`;
 }
@@ -203,7 +203,7 @@ export function renderHandoff(s: Session, full: boolean): string {
         lines.push("");
         lines.push(b.summary.trim());
         lines.push("");
-        const content = blockContentSnapshot(s.blockContents, b);
+        const content = blockContentSnapshot(s.blockContents, b, "bulk");
         if (full && content) {
             lines.push(`### Original messages (${content.full.count})`);
             lines.push("");
@@ -249,7 +249,7 @@ function blockSummariesSection(s: Session, includeOriginals: boolean, priorDoc: 
             lines.push(summary);
         }
         lines.push("");
-        const content = includeOriginals ? blockContentSnapshot(s.blockContents, b) : undefined;
+        const content = includeOriginals ? blockContentSnapshot(s.blockContents, b, "bulk") : undefined;
         if (content) {
             lines.push(`#### Original messages (${content.full.count})`);
             lines.push("");
@@ -396,7 +396,7 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
         lines.push(JSON.stringify({ type: "message", seq: i, rawId: m.id, role: m.role, message: out }));
     }
     for (const [i, b] of s.state.blocks.entries()) {
-        const orig = blockContentSnapshot(s.blockContents, b)?.full.text.length;
+        const orig = blockContentSnapshot(s.blockContents, b, "bulk")?.full.text.length;
         lines.push(
             JSON.stringify({
                 type: "block",

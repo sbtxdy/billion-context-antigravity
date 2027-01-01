@@ -383,12 +383,14 @@ test("P1 e2e: Antigravity checkpoint 2xx records witness and forces pre-turn reb
         return { status: resp.status, text: await resp.text() };
     };
 
-    const seedSessionWithFold = (convId: string) => {
+    const seedSessionWithFold = (convId: string, objective?: string) => {
         const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
         for (let i = 0; i < 6; i++) {
             contents.push({
                 role: i % 2 === 0 ? "user" : "model",
-                parts: [{ text: `SEED-${i} ` + makeText(`seed-${i}`, 1600) }],
+                // A folded copy of the same resume request causes pre-rebase ID stabilization.
+                parts: [{ text: objective && i === 0 ? objective : objective && i === 2
+                    ? "<USER_REQUEST>继续</USER_REQUEST>" : `SEED-${i} ` + makeText(`seed-${i}`, objective && i < 4 ? 2700 : 1600) }],
             });
         }
         const sys = { parts: [{ text: `<user_information>\nConversation ID: ${convId}\n</user_information>` }] };
@@ -534,6 +536,39 @@ test("P1 e2e: Antigravity checkpoint 2xx records witness and forces pre-turn reb
         assert.equal(s2.sess.state.blocks.filter((b) => b.active).length, 1, "active block must survive non-landing turn 2");
         assert.equal(readV1CheckpointWitness(s2.sess), undefined, "witness cleared after 2 non-shrinking turns");
         assert.equal(s2.sess.metadata.conflictEvents, undefined, "no false conflict recorded on non-landing checkpoint");
+        assert.doesNotMatch(upstreamCalls.at(-1)!.raw, /Prior checkpoint history/);
+
+        // A verified open user objective survives only as a bounded historical
+        // note in the new user turn, never as a tool, system rule or old ref.
+        const id = "548a2ad7-9a71-44bf-afe8-d1aed691de07";
+        const goal = "修复缓存统计的归档重复计数";
+        const s3 = seedSessionWithFold(id, goal);
+        s3.sess.state.blocks[0]!.summary = "Open objectives: " + goal + " (m00001)\nDecisions: never-copy-this (b1)";
+        const cpC = await drive({ project: "test", requestId: "checkpoint/" + id, model: MODEL, requestType: "checkpoint",
+            request: { contents: [{ role: "user", parts: [{ text: "checkpoint" }] }] } });
+        assert.equal(cpC.status, 200);
+        assert.equal(readV1CheckpointWitness(s3.sess)?.sameOrigin, true);
+        const resume = { project: "test", requestId: "agent/" + id, model: MODEL, requestType: "agent", request: {
+            systemInstruction: s3.sys,
+            contents: [{ role: "model", parts: [{ text: "Prior conversation compacted." }] },
+                { role: "user", parts: [{ text: "<USER_REQUEST>继续</USER_REQUEST>" }] }],
+            generationConfig: { maxOutputTokens: 4096 },
+        } };
+        for (let i = 0; i < 2; ++i) {
+            assert.equal((await drive(resume)).status, 200);
+            const raw = upstreamCalls.at(-1)!.raw;
+            const request = JSON.parse(raw).request;
+            assert.equal(raw.split(goal).length - 1, 1);
+            assert.doesNotMatch(JSON.stringify(request.systemInstruction), /Prior checkpoint history|重复计数/);
+            const turn = request.contents.at(-1);
+            assert.equal(turn.role, "user");
+            assert.match(JSON.stringify(turn), /Prior checkpoint history only/);
+            assert.doesNotMatch(raw, /never-copy-this/);
+            // The fixed tool instructions have their own m00001 example.
+            assert.doesNotMatch(JSON.stringify(request.contents), /m0000[1-6]\b/);
+            assert.equal(s3.sess.state.blocks.length, 0);
+            assert.equal(readV1CheckpointWitness(s3.sess), undefined);
+        }
     } finally {
         proxy.close();
         upstream.close();

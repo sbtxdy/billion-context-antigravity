@@ -60,6 +60,7 @@ const COMPRESS_SETTING_KEYS_MAP = {
     cjkWeightedGates: true,
     partialPrefixCommit: true,
     ingestClean: true,
+    adaptiveContext: true,
     batchPrune: true,
     compressAudit: true,
     summaryModel: true,
@@ -328,6 +329,9 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 "toolName",
                 "maxHeadChars",
                 "exemptErrors",
+                "compactCommands",
+                "incrementalReads",
+                "taskFocus",
                 "previewMode",
                 "maxPreviewChars",
                 "maxPreviewLines",
@@ -337,7 +341,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 if (!allowedCcrKeys.has(key)) { ok = false; continue; }
                 const v = co[key];
                 if (v === undefined) continue;
-                if (key === "enabled" || key === "exemptErrors") {
+                if (key === "enabled" || key === "exemptErrors" || key === "compactCommands" || key === "incrementalReads" || key === "taskFocus") {
                     if (typeof v !== "boolean") { ok = false; continue; }
                     cleaned[key] = v;
                 } else if (key === "minToolTokens" || key === "maxHeadChars") {
@@ -373,11 +377,11 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const co = c as Record<string, unknown>;
             const cleaned: NonNullable<CompressSettings["search"]> = {};
-            for (const key of ["planAware"] as const) {
+            for (const key of ["planAware", "prefetch", "proactiveRecall", "foldBoundaryRecall"] as const) {
                 if (!(key in co)) continue;
                 const v = co[key];
                 if (typeof v !== "boolean") { ok = false; continue; }
-                cleaned.planAware = v;
+                cleaned[key] = v;
             }
             if (ok) out.search = cleaned;
         }
@@ -409,8 +413,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (!os || typeof os !== "object" || Array.isArray(os)) {
             ok = false;
         } else {
-            // Shape-guard only: sub-field validation is the kernel resolver's job at
-            // resolution time, so one out-of-range value can't nuke the whole block.
+            // The retired object is inert. Only its outer shape is validated.
             out.outputSteering = os as Record<string, unknown>;
         }
     }
@@ -490,6 +493,11 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
             }
             if (ok) out.ingestClean = cleaned;
         }
+    }
+    if (obj.adaptiveContext !== undefined) {
+        const mode = obj.adaptiveContext;
+        if (mode === "off" || mode === "observe" || mode === "active") out.adaptiveContext = mode;
+        else ok = false;
     }
     if ("batchPrune" in obj && obj.batchPrune !== undefined) {
         const bp = obj.batchPrune;

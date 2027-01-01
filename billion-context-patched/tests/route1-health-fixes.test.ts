@@ -76,7 +76,7 @@ test("Route1-1: POST /__bili/storage/gc mode=safe preserves compressed sessions 
         writeFileSync(cfgPath, JSON.stringify({
             host: "127.0.0.1",
             port: 18787,
-            sessions: { gc: { enabled: false, maxAgeDays: 4, maxAgeDaysWithBlocks: 7 } },
+            sessions: { gc: { enabled: false, maxAgeDays: 4, maxAgeDaysWithBlocks: 7, subagentMaxAgeHours: 18 } },
         }, null, 2), "utf8");
         process.env.BILI_CONFIG_FILE = cfgPath;
         process.env.BILI_SESSIONS_DIR = sessDir;
@@ -91,12 +91,22 @@ test("Route1-1: POST /__bili/storage/gc mode=safe preserves compressed sessions 
         await store.writeNow(oldUncomp);
         await store.writeNow(oldComp);
         await store.writeNow(fresh);
+        const orphan = { one: null, full: { text: "retained orphan", count: 1 } };
+        const protectedChildren = ["s-child-folded", "s-child-orphan", "s-child-legacy"];
+        for (const id of [...protectedChildren, "s-child-empty"]) {
+            const child = makeStoredSession(id, { blocks: id === "s-child-folded" ? 1 : 0, lastSeen: expiredTs });
+            child.metadata.antigravitySubagent = true;
+            if (id === "s-child-orphan") child.blockContents.set("b2", orphan);
+            await store.writeNow(child);
+        }
         store.closeQuietly();
         store = null;
 
         const db = new DatabaseSync(path.join(sessDir, "index.db"));
         try {
             db.prepare("UPDATE sessions SET updated_at = ? WHERE session_id IN ('s-old-uncomp', 's-old-comp')").run(expiredTs);
+            db.prepare("UPDATE sessions SET updated_at = ? WHERE session_id LIKE 's-child-%'").run(now - 20 * 3_600_000);
+            db.prepare("UPDATE sessions SET orphans_json = ? WHERE session_id = 's-child-legacy'").run(JSON.stringify({ b2: orphan }));
         } finally {
             db.close();
         }
@@ -124,8 +134,10 @@ test("Route1-1: POST /__bili/storage/gc mode=safe preserves compressed sessions 
         assert.equal(res.status, 200);
         const json = await res.json() as { ok: boolean; removedSessions: number };
         assert.equal(json.ok, true);
-        assert.equal(json.removedSessions, 1, "only expired uncompressed session should be deleted by safe GC");
+        assert.equal(json.removedSessions, 2, "safe GC removes only the expired uncompressed parent and child");
         assert.equal(store.loadSync("s-old-uncomp", oldUncomp.meta), null, "expired uncompressed session removed");
+        assert.equal(store.loadSync("s-child-empty"), null, "uncompressed subagent still uses the short TTL");
+        for (const id of protectedChildren) assert.ok(store.loadSync(id), `safe GC must keep ${id}`);
         assert.notEqual(store.loadSync("s-old-comp", oldComp.meta), null, "compressed session MUST be preserved by safe GC");
         assert.notEqual(store.loadSync("s-fresh", fresh.meta), null, "fresh session preserved");
 
@@ -138,8 +150,9 @@ test("Route1-1: POST /__bili/storage/gc mode=safe preserves compressed sessions 
         assert.equal(resExplicit.status, 200);
         const jsonExplicit = await resExplicit.json() as { ok: boolean; removedSessions: number };
         assert.equal(jsonExplicit.ok, true);
-        assert.equal(jsonExplicit.removedSessions, 1, "explicit maxAgeDaysWithBlocks cleans old compressed session");
+        assert.equal(jsonExplicit.removedSessions, 4, "explicit maxAgeDaysWithBlocks allows regular and short-cycle block expiry");
         assert.equal(store.loadSync("s-old-comp", oldComp.meta), null);
+        for (const id of protectedChildren) assert.equal(store.loadSync(id), null);
 
         // Settings copy must not falsely claim background sessions.gc never deletes compressed sessions
         const gcLabel = translate("zh-CN", "cfg.q_session_gc");
@@ -194,6 +207,10 @@ test("Route1-2: secret-redact scrubs Google OAuth2 ya29 tokens, x-goog-api-key h
     ].join("\n");
     const benignRes = redactSecretsInText(benign);
     assert.equal(benignRes.changed, false, `benign text must not be redacted: ${benignRes.text}`);
+    for (const token of ["your_access_token_here_extra", "test_42", "your_live_42"]) {
+        const result = redactSecretsInText("Authorization: Bearer " + token);
+        assert.ok(result.changed && !result.text.includes(token));
+    }
 });
 
 test("Route1-3: bili-antigravity.json caps compress.cacheLedgerLinesMax to prevent unbounded metadata bloat", () => {

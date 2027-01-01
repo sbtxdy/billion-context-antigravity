@@ -90,10 +90,12 @@ export function resolveStoredDecompositions(
     if (needed.length === 0) return undefined;
     const rows = source.rows(sessionId, needed);
     if (rows === null) return undefined; // index unavailable: retry next pass
-    for (const id of needed) tried[id] = 1;
+    // A count probe owns its metadata envelope but can share the old memo.
+    const updated = { ...tried };
+    for (const id of needed) updated[id] = 1;
     const pruned: Record<string, number> = {};
     let n = 0;
-    for (const [id, v] of Object.entries(tried)) {
+    for (const [id, v] of Object.entries(updated)) {
         if (!anchors[id]) continue;
         pruned[id] = v;
         if (++n >= MAX_TRIED) break;

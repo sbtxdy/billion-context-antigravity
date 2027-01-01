@@ -81,6 +81,7 @@ import {
     loadAsync,
     loadEnvelope,
     loadResidentFields,
+    readBlockSnapshot,
     loadStateForSearch,
     loadSync,
     loadUnified,
@@ -439,6 +440,8 @@ export class SessionStore {
     private maybeRestampToLedger(session: Session): void { maybeRestampToLedger(this.host, session); }
     private buildRecordForSave(session: Session, storageMode: "legacy" | "shadow" | "full" = this.liveStorageStamp): PersistedSession { return buildRecordForSave(this.host, session, storageMode); }
     loadStateForSearch(id: string): CompressionState | null { return loadStateForSearch(this.host, id); }
+    /** Cold read only. Live Session maps take precedence, including unsaved edits. */
+    readBlockSnapshot(id: string, blockId: string): BlockContent | undefined { return readBlockSnapshot(this.host, id, blockId); }
 
     // Raw file I/O
     async loadSessionFromFile(file: string, expectId?: string): Promise<Session | null> { return loadSessionFromFile(this.host, file, expectId); }

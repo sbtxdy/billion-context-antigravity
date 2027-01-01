@@ -18,14 +18,19 @@ import {
     acquireInFlight,
     armV1ContinuationReplayExpiry,
     createSession,
+    discardUnconfirmedV1Replay,
     getSession,
     markDirty,
     memoryReport,
+    nextSendSeq,
     peekSession,
     readLiveV1ContinuationReplay,
     releaseInFlight,
+    resetSessionCompression,
     sessionWeight,
+    storeV1ContinuationReplay,
 } from "../src/session.ts";
+import { v1ReplayDigest, v1ReplayIdentity } from "../src/v1internal.ts";
 
 const MODEL = "gemini-4-neon-xhigh";
 
@@ -96,6 +101,209 @@ test("v1internal egress reuses the prepared object until the wire changes and is
         assert.equal(v1Helpers.finalizeEgress(JSON.stringify(retry)), JSON.stringify({ model: MODEL, request: retry }));
         assert.equal(session.transient?.v1ContinuationReplay?.body, JSON.stringify(retry));
     }
+});
+
+test("v1 replay history binds identical client inputs by token and accounts for expiry, eviction and reset", () => {
+    const { maxSessions, budgetBytes } = memoryReport().pool;
+    _resetSessionsForTest(10, 1_000_000);
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const session = getSession("replay-history");
+        const meta = { model: MODEL, project: "fixture" };
+        const identity = v1ReplayIdentity("http://127.0.0.1", meta, { contents: [{ text: "same question" }] });
+        const now = Date.now();
+        const lookup = (token: string, at = now) =>
+            readLiveV1ContinuationReplay(session, at, { ...identity, token: v1ReplayDigest(token) }).replay;
+        const send = (text: string, token: string, completedAt = now) => {
+            const inner = { contents: [{ role: "user", parts: [{ text }] }] };
+            const prepared: Prepared = {
+                session, body: JSON.stringify(inner), protocol: "google", stream: true, compressInjected: true,
+                processedMessages: [], originalMessages: [], model: MODEL, v1ReplayIdentity: identity,
+            };
+            const seq = nextSendSeq(session);
+            const helper = createV1EgressHelpers({
+                v1Active: true, v1Meta: meta, v1CountTokensEgress: false, isCountTokensReq: false,
+                mySendSeq: seq, getPrepared: () => prepared,
+            });
+            helper.v1Wrap(prepared.body, inner);
+            helper.observeResponse!({ response: { continuationToken: token } });
+            assert.equal(armV1ContinuationReplayExpiry(session, "truncated", seq, completedAt), true);
+            return prepared.body as string;
+        };
+        send("evicted", "token-0");
+        const a = send("FIRST", "token-1", now - 10_000);
+        const b = send("SECOND", "token-2");
+        const c = send("THIRD", "token-3");
+        assert.equal(lookup("token-0"), undefined);
+        assert.equal(lookup("token-1")?.body, a);
+        assert.equal(lookup("token-2")?.body, b);
+        assert.equal(lookup("token-3")?.body, c);
+        assert.equal(lookup("unobserved"), undefined);
+        const report = memoryReport();
+        assert.equal(report.replay.replayCount, 3);
+        assert.equal(report.replay.replayBodyBytes, Buffer.byteLength(a + b + c));
+        assert.doesNotMatch(JSON.stringify(report), /FIRST|SECOND|THIRD|token-1/);
+        const later = now + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS - 5_000;
+        assert.equal(lookup("token-1", later), undefined);
+        assert.equal(lookup("token-2", later)?.body, b);
+        assert.equal(memoryReport().replay.replayExpired, 1);
+        send("X".repeat(300_000), "large");
+        send("next", "next");
+        assert.equal(lookup("large"), undefined, "oversize displaced bodies must not exhaust the resident pool");
+        resetSessionCompression(session);
+        assert.equal(memoryReport().replay.replayCount, 0);
+    } finally {
+        _resetSessionsForTest(maxSessions, budgetBytes);
+        _resetStoreForTest();
+    }
+});
+
+test("a v1 loop resend still owns latest after a newer request aborts before first egress", () => {
+    const session = createSession("v1-abort-before-egress");
+    const identity = { scope: "model", input: "same-input" };
+    const prepared: Prepared = {
+        session, body: "{}", protocol: "google", stream: true, compressInjected: false,
+        processedMessages: [], originalMessages: [], model: MODEL, v1ReplayIdentity: identity,
+    };
+    const seq = nextSendSeq(session);
+    const helper = createV1EgressHelpers({
+        v1Active: true, v1Meta: { model: MODEL }, v1CountTokensEgress: false, isCountTokensReq: false,
+        mySendSeq: seq, getPrepared: () => prepared,
+    });
+    helper.v1Wrap('{"round":1}');
+    discardUnconfirmedV1Replay(session, nextSendSeq(session));
+    helper.v1Wrap('{"round":2}');
+    helper.observeResponse!({ continuationToken: "round-two" });
+    assert.ok(armV1ContinuationReplayExpiry(session, "truncated", seq));
+    const match = { ...identity, token: v1ReplayDigest("round-two") };
+    assert.equal(readLiveV1ContinuationReplay(session, Date.now(), match).replay?.body, '{"round":2}');
+});
+
+test("a pending v1 response survives three later failed sends within the bounded history", () => {
+    const session = createSession("v1-oldest-in-flight");
+    const identity = { scope: "model", input: "original" };
+    const now = Date.now();
+    for (const body of ["original", "fail-1", "fail-2", "fail-3"]) {
+        acquireInFlight(session);
+        storeV1ContinuationReplay(session, { body, at: now, identity, sendSeq: nextSendSeq(session) });
+    }
+    assert.equal(session.transient?.v1ContinuationHistory?.length, 2);
+    for (const seq of [2, 3, 4]) {
+        discardUnconfirmedV1Replay(session, seq);
+        releaseInFlight(session);
+    }
+    const armed = armV1ContinuationReplayExpiry(session, "truncated", 1, now);
+    releaseInFlight(session);
+    assert.ok(armed, "the oldest in-flight request must still own its slot when the late response arrives");
+    assert.equal(readLiveV1ContinuationReplay(session, now, { ...identity, token: "late" }).replay?.body, "original");
+});
+
+test("expired truncated v1 sends cannot redirect implicit tokens to a different clean body after a TTL sweep", (context) => {
+    context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        const identity = { scope: "model", input: "same-input" };
+        const match = { ...identity, token: "unobserved" };
+        const stage = (id: string) => {
+            const session = getSession(id);
+            storeV1ContinuationReplay(session, { body: "original", at: Date.now(), identity, sendSeq: nextSendSeq(session) });
+            assert.ok(armV1ContinuationReplayExpiry(session, "truncated", 1));
+            return session;
+        };
+        const swept = stage("v1-swept");
+        const retry = stage("v1-identical");
+        const lazy = stage("v1-lazy");
+        const loop = stage("v1-loop");
+        const continuation = stage("v1-continuation");
+        context.mock.timers.tick(V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS - 50);
+        for (const session of [swept, retry, lazy]) {
+            const body = session === retry ? "original" : "different";
+            storeV1ContinuationReplay(session, { body, at: Date.now(), identity, sendSeq: nextSendSeq(session) });
+            assert.ok(armV1ContinuationReplayExpiry(session, "clean", 2));
+            assert.equal(readLiveV1ContinuationReplay(session, Date.now(), match).replay?.body, "original");
+        }
+        for (const session of [loop, continuation]) {
+            acquireInFlight(session);
+            const sourceSeq = session === continuation ? 1 : undefined;
+            storeV1ContinuationReplay(session, { body: "first round", at: Date.now(), identity, sourceSeq, sendSeq: nextSendSeq(session) });
+        }
+        acquireInFlight(lazy);
+        context.mock.timers.tick(50);
+        assert.equal(swept.transient?.v1ContinuationHistory?.length, 0, "timer removed the old response before lookup");
+        assert.equal(readLiveV1ContinuationReplay(swept, Date.now(), match).replay, undefined);
+        assert.equal(readLiveV1ContinuationReplay(retry, Date.now(), match).replay?.body, "original", "byte-identical resends remain safe");
+        const result = readLiveV1ContinuationReplay(lazy, Date.now(), match);
+        releaseInFlight(lazy);
+        assert.equal(result.replay, undefined);
+        assert.equal(result.expiredAgeMs, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS);
+        for (const session of [loop, continuation]) {
+            assert.equal(readLiveV1ContinuationReplay(session, Date.now(), match).replay, undefined);
+            const sourceSeq = session === continuation ? 1 : undefined;
+            storeV1ContinuationReplay(session, { body: "second round", at: Date.now(), identity, sourceSeq, sendSeq: 2 });
+            assert.ok(armV1ContinuationReplayExpiry(session, "clean", 2));
+            releaseInFlight(session);
+            const replay = readLiveV1ContinuationReplay(session, Date.now(), match).replay;
+            assert.equal(replay?.body, sourceSeq ? "second round" : undefined, "a loop resend must preserve its relationship to the expired turn");
+        }
+        context.mock.timers.tick(30_000);
+        assert.equal(memoryReport().replay.replayCount, 0);
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+    }
+});
+
+test("eviction cannot redirect an old token to a different overlapping body for the same input", () => {
+    const identity = { scope: "model", input: "same-input" };
+    const now = Date.now();
+    for (const outcome of ["clean", "truncated"] as const) {
+        const s = createSession("v1-eviction-" + outcome);
+        for (const input of ["same-input", "b", "c"]) {
+            const seq = nextSendSeq(s);
+            storeV1ContinuationReplay(s, { body: "body-" + input, at: now, identity: { ...identity, input }, tokenDigest: "token-" + input, sendSeq: seq });
+            assert.ok(armV1ContinuationReplayExpiry(s, "truncated", seq, now));
+        }
+        const seq = nextSendSeq(s);
+        storeV1ContinuationReplay(s, { body: "different", at: now, identity, sendSeq: seq });
+        assert.ok(armV1ContinuationReplayExpiry(s, outcome, seq, now));
+        assert.equal(readLiveV1ContinuationReplay(s, now, { ...identity, token: "token-same-input" }).replay, undefined);
+        assert.equal(readLiveV1ContinuationReplay(s, now, { ...identity, input: "b", token: "token-b" }).replay?.body, "body-b");
+    }
+});
+
+test("implicit v1 replay prefers a live truncated send over a later clean send of the same input", () => {
+    const session = createSession("implicit-v1-replay");
+    const identity = { scope: "model", input: "same-input" };
+    const match = { ...identity, token: "new-token" };
+    const now = Date.now();
+    const original = { body: "original", at: now, identity, completion: "truncated" as const, sendSeq: 1 };
+    const newer = { body: "different", at: now, identity, completion: "clean" as const, sendSeq: 2 };
+    session.transient = { v1ContinuationReplay: newer, v1ContinuationHistory: [original] };
+    assert.equal(readLiveV1ContinuationReplay(session, now, match).replay, original);
+    session.transient.v1ContinuationReplay = { ...newer, completion: "truncated" };
+    assert.equal(readLiveV1ContinuationReplay(session, now, match).replay, undefined, "two different truncated payloads are ambiguous");
+    session.transient.v1ContinuationReplay = { ...newer, tokenDigest: match.token };
+    assert.equal(readLiveV1ContinuationReplay(session, now, match).replay?.body, newer.body, "exact token wins");
+    session.transient.v1ContinuationReplay = newer;
+    delete session.transient.v1ContinuationHistory;
+    assert.equal(readLiveV1ContinuationReplay(session, now, match).replay, newer, "single clean legacy response still replays");
+});
+
+test("expired implicit v1 candidates cannot shadow a live matching turn", () => {
+    const session = createSession("expired-v1-candidate");
+    const identity = { scope: "model", input: "same-input" };
+    const match = { ...identity, token: "fresh" };
+    const now = Date.now();
+    const live = { body: "original", at: now, identity, completion: "truncated" as const };
+    const expired = { body: "later clean turn", at: now - 35_000, expiresAt: now - 5_000, identity, completion: "clean" as const };
+    session.transient = { v1ContinuationReplay: expired, v1ContinuationHistory: [live] };
+    const result = readLiveV1ContinuationReplay(session, now, match);
+    assert.equal(result.replay, live);
+    assert.equal(result.expiredAgeMs, undefined);
+    assert.equal(session.transient.v1ContinuationReplay, undefined);
+    assert.equal(readLiveV1ContinuationReplay(session, now + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS, match).expiredAgeMs, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS);
+    assert.equal(readLiveV1ContinuationReplay(session, now, match).replay, undefined);
 });
 
 test("v1ContinuationReplay TTL: clean vs truncated expiry, sendSeq guard, and inFlight protection", () => {
@@ -295,6 +503,9 @@ test("v1ContinuationReplay TTL E2E: completion windows, concurrent sends, side/c
             const finishReason = mode === "max-tokens" ? "MAX_TOKENS" : "STOP";
             await beforeReply?.();
             const respObj = {
+                // The next leg deliberately uses placeholder text. Only an
+                // observed token can identify this minting send in that case.
+                ...(raw.includes("tok-expired-1") ? { continuationToken: "leg-next" } : {}),
                 response: {
                     candidates: [{ index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason }],
                     usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5, totalTokenCount: 105 },

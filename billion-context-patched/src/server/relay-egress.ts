@@ -14,9 +14,9 @@ import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskUrlForLog } from "../log-mask.js";
 import { dumpsDir } from "../paths.js";
 import { describeCoreTextDuplication, estimateCoreMessages, estimateCoreMessagesUpperBytes, formatForwardFieldSizes } from "../preflight.js";
-import { markDirty, restoreNudgeStamps, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS } from "../session.js";
+import { markDirty, ownedV1ContinuationReplay, restoreNudgeStamps, storeV1ContinuationReplay, V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS } from "../session.js";
 import { emitStreamError } from "../stream-error.js";
-import { stripV1ContinuationTokens, wrapV1Internal } from "../v1internal.js";
+import { stripV1ContinuationTokens, v1ResponseTokenDigest, wrapV1Internal } from "../v1internal.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { proxyDispatcher } from "../upstream-proxy.js";
@@ -54,6 +54,7 @@ export interface RelayState {
     prepared: Prepared | null;
     wireBody: Buffer | string;
     foldEpochAtStart: number;
+    cancelPrefetch?: () => void;
     clientDisconnected: boolean;
     preSendEstimateSnapshot: OutboundEstimateSnapshot | undefined;
     overflowArmed: boolean;
@@ -127,6 +128,7 @@ export function createNudgeBookingTracker(): NudgeBookingTracker {
 }
 
 export interface V1EgressHelpers {
+    observeResponse?: (frame: Record<string, unknown>) => void;
     v1Wrap: (body: string | Buffer, parsed?: Record<string, unknown> | null) => string | Buffer;
     finalizeEgress: (variant: string | Buffer) => string | Buffer;
     wireTransform?: (
@@ -158,11 +160,7 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
         if (v1CountTokensEgress || isCountTokensReq) return;
         const s = getPrepared();
         if (s === null || s.sidePassthrough) return;
-        const t = s.session.transient ??= {};
-        const prev = t.v1ContinuationReplay;
-        if (mySendSeq > 0 && ((t.sendSeq ?? 0) > mySendSeq || (prev?.sendSeq ?? 0) > mySendSeq)) {
-            return;
-        }
+        const prev = ownedV1ContinuationReplay(s.session, mySendSeq);
         const nextProcessed =
             updatedCoreMessages && updatedCoreMessages.length > 0
                 ? [...updatedCoreMessages]
@@ -171,8 +169,10 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
                     : prev?.processedMessages;
         const hasMsgs = (nextProcessed !== undefined && nextProcessed.length > 0) || s.originalMessages.length > 0;
         const now = Date.now();
-        t.v1ContinuationReplay = {
+        storeV1ContinuationReplay(s.session, {
             body: innerJson,
+            identity: s.v1ReplayIdentity,
+            sourceSeq: s.v1ReplaySourceSeq,
             at: now,
             expiresAt: now + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS,
             ...(mySendSeq > 0 ? { sendSeq: mySendSeq } : {}),
@@ -228,8 +228,15 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
                     : hasMsgs && !s.continuationReplay
                         ? undefined
                         : prev?.pendingMediaTailLatches,
-        };
+        });
     };
+    const observeResponse = v1Active && mySendSeq > 0 ? (frame: Record<string, unknown>) => {
+        const digest = v1ResponseTokenDigest(frame);
+        if (!digest) return;
+        const prepared = getPrepared();
+        const replay = prepared && ownedV1ContinuationReplay(prepared.session, mySendSeq);
+        if (replay) replay.tokenDigest = digest;
+    } : undefined;
     const v1Wrap = (body: string | Buffer, parsed?: Record<string, unknown> | null): string | Buffer => {
         if (!v1Active || v1Meta === undefined || typeof body !== "string" || parsed === null) return body;
         try {
@@ -281,7 +288,7 @@ export function createV1EgressHelpers(input: CreateV1EgressHelpersInput): V1Egre
             return wrapV1Internal(b, v1Meta);
         }
         : undefined;
-    return { v1Wrap, finalizeEgress, wireTransform };
+    return { v1Wrap, finalizeEgress, wireTransform, observeResponse };
 }
 
 interface PrepareOutboundEgressInput {
@@ -640,7 +647,7 @@ export function recordMainSendForensics(input: RecordMainSendForensicsInput): Ou
     // #4383: the write itself lives in noteOutboundContextEstimates so the
     // stamp contract (and its "estimate" freshness mark, which
     // usageAnchorCycleStale reads) is testable.
-    const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
+    const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.billing?.model ?? prepared.model ?? prepared.google?.model);
     const scaledText = applyEstimateCalibration(est.textOverhead, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(upstreamUrl));
     const preSendEstimateSnapshot = snapshotOutboundContextEstimates(prepared.session, mySendSeq > 0 ? mySendSeq : undefined);
     noteOutboundContextEstimates(prepared.session, {

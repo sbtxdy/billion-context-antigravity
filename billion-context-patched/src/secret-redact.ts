@@ -168,6 +168,9 @@ function redactPemPrivateKeys(input: string): { text: string; count: number; kin
     return { text: out, count, kinds: [...kinds] };
 }
 
+// A tool can return an HTTP trace directly or as a JSON-escaped string.
+const COOKIE_PAIR = String.raw`[\w!#$%&'*+.^|~-]+=(?:\\"[^"\\,;\r\n]*\\"|"[^",;\r\n]*"|[^\s;,"\\]*)`;
+
 const SECRET_RULES: readonly SecretRule[] = [
     // Anthropic API keys (sk-ant-api03-... or sk-ant-...)
     {
@@ -296,6 +299,28 @@ const SECRET_RULES: readonly SecretRule[] = [
             return `${prefix}${tokenTag("bearer_token", tok)}`;
         },
     },
+    // Explicit HTTP headers also identify short credentials that are too
+    // ambiguous in prose. Keep more specific vendor/JWT tags from above.
+    {
+        kind: "http_auth",
+        re: /(\b(?:proxy-)?authorization["']?[ \t]*:[ \t]*["']?(?:Basic|Bearer)[ \t]+)([A-Za-z0-9._~+\/-]+=*)(?![A-Za-z0-9._~+\/=-])/gi,
+        // A complete documentation placeholder is safe. A "your_" or
+        // "test_" prefix alone cannot excuse an explicit HTTP credential.
+        format: (_match, prefix, value) => value === "your_access_token_here" && /Bearer[ \t]+$/i.test(prefix)
+            ? null : prefix + "[REDACTED:http_auth]",
+    },
+    // Require a cookie pair. Quoted JSON fields can contain escaped quotes,
+    // and an empty value must not consume the closing quote and next key.
+    {
+        kind: "http_cookie",
+        re: /(\b(?:set-)?cookie["']?[ \t]*:[ \t]*)(["'])(?=[\w!#$%&'*+.^|~-]+=)(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2/gi,
+        format: (_match, prefix, quote) => prefix + quote + "[REDACTED:http_cookie]" + quote,
+    },
+    {
+        kind: "http_cookie",
+        re: new RegExp(String.raw`(\b(?:set-)?cookie[ \t]*:[ \t]*)${COOKIE_PAIR}(?:;[ \t]*${COOKIE_PAIR})*`, "gi"),
+        format: (_match, prefix) => prefix + "[REDACTED:http_cookie]",
+    },
     // PowerShell $env:* secret assignments (keep variable name, mask value only)
     {
         kind: "powershell_env_secret",
@@ -358,7 +383,7 @@ const SECRET_RULES: readonly SecretRule[] = [
  * Returns `{ text, changed, redactedCount, kinds }`.
  */
 export function redactSecretsInText(input: string): SecretRedactResult {
-    if (typeof input !== "string" || input.length < 16) {
+    if (typeof input !== "string" || input.length < 9) {
         return { text: input, changed: false, redactedCount: 0, kinds: [] };
     }
 

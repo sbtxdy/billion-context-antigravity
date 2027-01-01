@@ -19,12 +19,13 @@ import { shouldSkipGcForBackgroundIntegrity, type GcIntegrityGateOptions } from 
 
 /**
  * Session-file & unified SQLite garbage collection (#1082, #1180).
- * Opt-in unless BILI_SESSION_GC is enabled (or forceEnabled=true).
- * - Normal sessions require age >= maxAgeDays and either never-compressed +
- *   bounded token footprint (<= maxTokens) or age >= maxAgeDaysWithBlocks.
- * - Ephemeral Antigravity subagent / `/swarm` sessions use an independent
- *   short-cycle TTL tier (default 18h via BILI_SESSION_GC_SUBAGENT_MAX_AGE_HOURS),
- *   strictly protecting active/live sessions, archived tombstones, and parents.
+ * Automatic sweeps follow sessions.gc.enabled with a BILI_SESSION_GC override.
+ * - Ordinary sessions use maxAgeDays and maxTokens. The optional
+ *   maxAgeDaysWithBlocks tier also covers folds and oversized sessions.
+ * - Automatic sweeps can expire subagents with folds on their own short
+ *   schedule. Native archives can also have a shorter retention period.
+ * - Dashboard safe cleanup forces a sweep with maxAgeDaysWithBlocks=null.
+ *   It preserves folded and orphaned blocks across all retention tiers.
  * - Co-deletes companion CCR content stores (with surviving-twin fallback guard),
  *   image spill dirs, text export dirs, and SQLite rows + zero-ref CAS blobs.
  * - Corrupt/unreadable session or companion files are always left in place.
@@ -39,6 +40,8 @@ interface GcConfig {
     maxTokens: number;
     intervalMs: number;
 }
+
+type GcPolicy = GcConfig & { preserveBlocks: boolean };
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -77,10 +80,12 @@ function isRetentionEligible(
     rawInputTokens: number | null,
     contextTokens: number,
     storedTokens: number,
-    cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs" | "archivedMaxAgeMs">,
+    cfg: GcPolicy,
     isSubagent = false,
     isNativeArchived = false,
 ): boolean {
+    // The dashboard's explicit opt-out applies before either short-cycle TTL.
+    if (hasBlocks && cfg.preserveBlocks) return false;
     if (isSubagent && cfg.subagentMaxAgeMs !== null) {
         return ageMs >= Math.min(cfg.maxAgeMs, cfg.subagentMaxAgeMs);
     }
@@ -95,9 +100,9 @@ function isRetentionEligible(
     return cfg.maxAgeWithBlocksMs !== null && ageMs >= Math.max(cfg.maxAgeMs, cfg.maxAgeWithBlocksMs);
 }
 
-function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: number, cfg: GcConfig, archivedLookup: AntigravityArchivedLookup): "eligible" | "keep" | "unreadable" {
+function isUnifiedCandidateEligible(c: UnifiedGcCandidateWithSubagent, now: number, cfg: GcPolicy, archivedLookup: AntigravityArchivedLookup): "eligible" | "keep" | "unreadable" {
     const ageMs = now - c.updatedAt;
-    const hasBlocks = c.blockCount > 0 || c.orphanCount > 0;
+    const hasBlocks = c.blockCount > 0 || c.orphanCount > 0 || c.hasLegacyOrphans === true;
     const normalMin = hasBlocks ? (cfg.maxAgeWithBlocksMs ?? Infinity) : cfg.maxAgeMs;
     const minPossible = Math.min(normalMin, cfg.subagentMaxAgeMs ?? Infinity, !hasBlocks || cfg.maxAgeWithBlocksMs !== null ? (cfg.archivedMaxAgeMs ?? Infinity) : Infinity);
     if (ageMs < minPossible) return "keep";
@@ -139,9 +144,8 @@ function viewFromParsed(parsed: unknown): FileView | null {
     if (rec.state !== undefined && state === null) return null;
     if (state?.blocks !== undefined && !Array.isArray(state.blocks)) return null;
     const blocks = Array.isArray(state?.blocks) ? (state!.blocks as unknown[]) : [];
-    // Any block — active OR inactive — or any stored fold content means the
-    // session was compressed at some point: its summaries cannot be rebuilt
-    // losslessly from a client re-send, so the file is never GC-eligible.
+    // Active and inactive blocks and orphaned fold contents all count as
+    // compressed for retention, including the manual safe sweep.
     const blockContents = asRecord(rec.blockContents);
     if (rec.blockContents !== undefined && blockContents === null) return null;
     const everCompressed = blocks.length > 0 || (blockContents !== null && Object.keys(blockContents).length > 0);
@@ -185,7 +189,7 @@ function contentStoreTokens(parsed: unknown): number | null {
     return tokens;
 }
 
-function isGcEligible(view: FileView, now: number, cfg: Pick<GcConfig, "maxAgeMs" | "maxAgeWithBlocksMs" | "maxTokens" | "subagentMaxAgeMs" | "archivedMaxAgeMs">, isNativeArchived = false): boolean {
+function isGcEligible(view: FileView, now: number, cfg: GcPolicy, isNativeArchived = false): boolean {
     return isRetentionEligible(now - view.savedAt, view.everCompressed, view.rawInputTokens, view.contextTokens, view.storedTokens ?? 0, cfg, view.isSubagent, isNativeArchived);
 }
 
@@ -243,7 +247,7 @@ interface GcResult {
     legacyRetrieveFilesRemoved: number;
     /** Decompress export files removed from `<stateDir>/retrieve/decompress/` */
     decompressFilesRemoved: number;
-    /** Pure-SQLite expired never-compressed sessions removed. */
+    /** Expired sessions removed by the SQLite-only pass. */
     unifiedRemoved: number;
     /** Orphan zero-ref CAS rows swept during unified maintenance. */
     zeroRefDeleted: number;
@@ -360,19 +364,21 @@ export async function gcSessionFiles(opts?: GcRunOptions & GcIntegrityGateOption
 async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
     const result = emptyGcResult();
     const envCfg = gcConfigFromEnv();
-    const maxAgeWithBlocksMs =
-        opts?.maxAgeDaysWithBlocks === null || opts?.maxAgeDaysWithBlocks === 0
-            ? null
-            : typeof opts?.maxAgeDaysWithBlocks === "number" && Number.isFinite(opts.maxAgeDaysWithBlocks) && Math.floor(opts.maxAgeDaysWithBlocks) >= 1
-                ? Math.floor(opts.maxAgeDaysWithBlocks) * DAY_MS
-                : envCfg.maxAgeWithBlocksMs;
+    // Omission keeps the automatic subagent TTL independent of the normal block tier.
+    const preserveBlocks = opts?.maxAgeDaysWithBlocks === null || opts?.maxAgeDaysWithBlocks === 0;
+    const maxAgeWithBlocksMs = preserveBlocks
+        ? null
+        : typeof opts?.maxAgeDaysWithBlocks === "number" && Number.isFinite(opts.maxAgeDaysWithBlocks) && Math.floor(opts.maxAgeDaysWithBlocks) >= 1
+            ? Math.floor(opts.maxAgeDaysWithBlocks) * DAY_MS
+            : envCfg.maxAgeWithBlocksMs;
     const resolveHoursOpt = (opt: number | null | undefined, fallback: number | null, clamp: (h: number) => number): number | null =>
         opt === null || (typeof opt === "number" && opt <= 0) ? null
             : typeof opt === "number" && Number.isFinite(opt) ? Math.round(clamp(opt) * HOUR_MS) : fallback;
     const subagentMaxAgeMs = resolveHoursOpt(opts?.subagentMaxAgeHours, envCfg.subagentMaxAgeMs, clampSubagentGcMaxAgeHours);
     const archivedMaxAgeMs = resolveHoursOpt(opts?.archivedMaxAgeHours, envCfg.archivedMaxAgeMs, clampArchivedGcMaxAgeHours);
-    const cfg: GcConfig = {
+    const cfg: GcPolicy = {
         ...envCfg,
+        preserveBlocks,
         enabled: opts?.forceEnabled === true ? true : envCfg.enabled,
         maxAgeMs: typeof opts?.maxAgeDays === "number" && Number.isFinite(opts.maxAgeDays) && opts.maxAgeDays > 0
             ? Math.floor(opts.maxAgeDays) * DAY_MS
@@ -513,7 +519,7 @@ async function runGcSessionFiles(opts?: GcRunOptions): Promise<GcResult> {
             continue;
         }
         let dbCandidate: UnifiedGcCandidateWithSubagent | null = null;
-        if (view.id !== null && store.isUnifiedAuthoritative()) {
+        if (view.id !== null && (store.isUnifiedAuthoritative() || (cfg.preserveBlocks && store.replicasAvailable()))) {
             dbCandidate = typeof store.unifiedGetGcCandidate === "function"
                 ? store.unifiedGetGcCandidate(view.id)
                 : null;

@@ -3,6 +3,7 @@ import type {
   Config,
   CompressionState,
   CoreMessage,
+  ProcessTurnResult,
 } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
 import { applyStickyRemints } from "./instance-reid.js";
@@ -11,7 +12,7 @@ import {
   collectFailedCompressCallIds,
   collectProtectedToolCallIds,
   isMessageProtectedWithPairing,
-  matchToolPattern,
+  matchesToolName,
 } from "./protected.js";
 import { retrieveByRef, storeOriginal } from "./content-store.js";
 import type {
@@ -21,15 +22,14 @@ import type {
 } from "./content-store.js";
 import type { NodeIO, PipelineContext, PipelineNode } from "./pipeline.js";
 import {
-  buildStructuredPreview,
   countLinesFast,
-  DEFAULT_MAX_PREVIEW_CHARS,
-  DEFAULT_MAX_PREVIEW_LINES,
   detectErrorToolResult,
   sliceStoredText,
-  type CcrPreviewTier,
 } from "./ccr-preview.js";
+import { arrivalPreview, readPreview } from "./ccr-ingress.js";
 import { normalizeBareToolName } from "./ccr-preview-patterns.js";
+import { defaultCountTokens } from "./tokenize.js";
+import { clampPrefix } from "./truncate.js";
 import { join } from "node:path";
 
 function isGooglePureTextFrPart(sub: unknown): sub is { text: string } {
@@ -148,7 +148,10 @@ export const DEFAULT_CCR_CONFIG: CcrConfig = {
 };
 
 export function resolveCcrConfig(config: Config): CcrConfig {
-  return { ...DEFAULT_CCR_CONFIG, ...config.ccr };
+  // The view-latch digest uses these settings. Per-request trials must never
+  // release historical latches or persist their candidate set in state.
+  const { ingressTrial: _trial, ingressPreviews: _views, ingressFocus: _focus, ...settings } = config.ccr ?? {};
+  return { ...DEFAULT_CCR_CONFIG, ...settings };
 }
 
 /** Marker embedded in every placeholder. Exclusion signal for absorb
@@ -283,7 +286,7 @@ export interface StoredPlaceholderInput {
   retrieveToolName: string;
   lines?: number;
   preview?: string;
-  previewTier?: CcrPreviewTier;
+  previewTier?: StoredEntry["previewTier"];
 }
 
 const PREVIEW_LINE_PREFIX = "   │ ";
@@ -542,6 +545,8 @@ export interface ApplyRetrieveInput {
    *  resolveCcrConfig(config).retrieveInlineTokens; defaults to
    *  RETRIEVE_INLINE_TOKENS_DEFAULT (4000). */
   inlineTokenLimit?: number;
+  /** Remaining token budget for the complete sliced receipt, including notices. */
+  sliceTokenBudget?: number;
   /** Optional 1-based starting line for sliced retrieval. */
   lineStart?: number;
   /** Optional 1-based inclusive ending line for sliced retrieval. */
@@ -583,7 +588,7 @@ export type ApplyRetrieveResult =
     }
   | {
       ok: false;
-      reason: "not-found" | "invalid-slice";
+      reason: "not-found" | "invalid-slice" | "slice-budget";
       toolResultText: string;
     };
 
@@ -592,7 +597,7 @@ function sanitizePatternForHeader(pattern: string): string {
     .replace(/[\r\n\x00-\x1f\x7f]/g, " ")
     .replace(/[<>]/g, "_")
     .trim();
-  return cleaned.length > 80 ? cleaned.slice(0, 79) + "…" : cleaned;
+  return cleaned.length > 80 ? clampPrefix(cleaned, 79) + "…" : cleaned;
 }
 
 function frameRetrievedSlice(
@@ -612,9 +617,13 @@ function frameRetrievedSlice(
   const patternNote = safePat
     ? ` · ${groupThousands(slice.matchedLines)} match(es) for /${safePat}/`
     : "";
-  const truncNote = slice.truncated
-    ? ` · truncated (pass lineStart=${slice.lineEnd + 1} for next page)`
-    : "";
+  const hints: string[] = [];
+  if (slice.lineClipped) {
+    const at = slice.matchColumn ? `, match at column ${slice.matchColumn}` : "";
+    hints.push(`line excerpt${at}, omit slice arguments for full text`);
+  }
+  if (slice.nextLineStart) hints.push(`pass lineStart=${slice.nextLineStart} for next page`);
+  const truncNote = hints.length ? ` · truncated (${hints.join("; ")})` : "";
   const header = `[acp-retrieved #${ref} · ${entry.kind} · lines ${slice.lineStart}-${slice.lineEnd} of ${groupThousands(slice.totalLines)}${patternNote}${truncNote}] ${RETRIEVED_DATA_NOTICE}`;
   return `${header}\n<acp-retrieved ref="${ref}" lines="${slice.lineStart}-${slice.lineEnd}">\n${safeBody}\n</acp-retrieved>`;
 }
@@ -706,14 +715,33 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
     input.lineEnd !== undefined ||
     (input.pattern !== undefined && input.pattern.length > 0);
   if (hasSlice) {
-    const maxSliceChars = Math.max(8_000, limit * 4);
+    // Retain the former 8,000-character slice floor for low file-export
+    // thresholds. A host's remaining turn budget always takes precedence.
+    const budget = Math.floor(Math.min(Math.max(2_000, limit), input.sliceTokenBudget ?? Infinity));
+    const exhausted: ApplyRetrieveResult = {
+      ok: false, reason: "slice-budget",
+      toolResultText: `retrieve ${ref}: insufficient token budget for a slice`,
+    };
+    if (!(budget > 0)) return exhausted;
+    const path = input.exportAlongsideSlice && input.exportDir !== undefined && found.entry.tokens >= limit
+      ? join(input.exportDir, `${ref}.txt`)
+      : undefined;
+    const smallNote = input.exportAlongsideSlice && found.entry.tokens < limit
+      ? buildSmallRepeatSliceNotice(ref, found.entry.tokens, input.repeatCount)
+      : "";
+    const footer = path === undefined
+      ? smallNote + repeatNotice
+      : buildRepeatSliceExportFooter(ref, found.entry, path, countLines(found.text), input.repeatCount);
+    const render = (page: ReturnType<typeof sliceStoredText>) =>
+      frameRetrievedSlice(ref, found.entry, page, input.pattern) + (page.outOfRange ? "" : footer);
     const sliced = sliceStoredText(found.text, {
       lineStart: input.lineStart,
       lineEnd: input.lineEnd,
       pattern: input.pattern,
       maxLines: input.maxLines,
-      maxChars: maxSliceChars,
-    });
+      maxChars: budget * 4,
+    }, page => defaultCountTokens(render(page)) <= budget);
+    if (sliced.budgetExceeded) return exhausted;
     if (sliced.error) {
       return {
         ok: false,
@@ -721,45 +749,14 @@ export function applyRetrieve(input: ApplyRetrieveInput): ApplyRetrieveResult {
         toolResultText: `retrieve ${ref}: ${sliced.error}`,
       };
     }
-    const sliceText = frameRetrievedSlice(ref, found.entry, sliced, input.pattern);
-    if (
-      !sliced.outOfRange &&
-      input.exportAlongsideSlice === true &&
-      input.exportDir !== undefined &&
-      found.entry.tokens >= limit
-    ) {
-      const path = join(input.exportDir, `${ref}.txt`);
-      const totalLines = countLines(found.text);
-      return {
-        ok: true,
-        text: sliced.text,
-        toolResultText:
-          sliceText +
-          buildRepeatSliceExportFooter(
-            ref,
-            found.entry,
-            path,
-            totalLines,
-            input.repeatCount,
-          ),
-        entry: found.entry,
-        export: { path, text: found.text },
-      };
-    }
-    const smallSliceNotice =
-      !sliced.outOfRange &&
-      input.exportAlongsideSlice === true &&
-      found.entry.tokens < limit
-        ? buildSmallRepeatSliceNotice(ref, found.entry.tokens, input.repeatCount)
-        : "";
+    const toolResultText = render(sliced);
+    if (defaultCountTokens(toolResultText) > budget) return exhausted;
     return {
       ok: true,
       text: sliced.text,
-      toolResultText:
-        sliceText +
-        smallSliceNotice +
-        (!sliced.outOfRange ? repeatNotice : ""),
+      toolResultText,
       entry: found.entry,
+      ...(path !== undefined && !sliced.outOfRange ? { export: { path, text: found.text } } : {}),
     };
   }
   if (input.exportDir !== undefined && found.entry.tokens >= limit) {
@@ -794,10 +791,8 @@ export interface StoreLargeResultsInput {
   countTokens: (text: string) => number;
 }
 
-export interface StoreLargeResultsResult {
+export interface StoreLargeResultsResult extends CcrEffect {
   messages: CoreMessage[];
-  store: MessageContentStore;
-  storedCount: number;
 }
 
 /** Core transform: store oversized tool-result originals and replace their
@@ -813,6 +808,7 @@ export function storeLargeResults(
 
   let current = input.store;
   let storedCount = 0;
+  let ccrTrial: ProcessTurnResult["ccrTrial"];
   const callById = new Map<string, CoreMessage>();
   for (const message of input.messages) {
     if (message.contentType === "tool-call" && message.toolCallId) {
@@ -865,9 +861,7 @@ export function storeLargeResults(
     )
       return message;
     if (!ref || ref === BLOCKED_REF) return message;
-    const isExcluded =
-      Boolean(toolName) &&
-      cfg.excludeTools.some((pattern) => matchToolPattern(toolName!, pattern));
+    const isExcluded = cfg.excludeTools.some((pattern) => matchesToolName(message, pattern));
     // Re-project existing CCR placeholders BEFORE cfg.excludeTools ONLY when
     // the entry was explicitly archived into a placeholder (reprojectExcluded)
     // and NEVER when it is merely a fold-only storeCoveredOriginals backup
@@ -892,9 +886,8 @@ export function storeLargeResults(
         ),
       };
     }
-    if (isExcluded) {
-      return message;
-    }
+    const read = !existing && !frTexts.length ? readPreview(input.config.ccr, message) : undefined;
+    if (isExcluded && !read) return message;
     const archiveText =
       frTexts.length > 0
         ? text.length > 0
@@ -902,12 +895,19 @@ export function storeLargeResults(
           : frTexts.join("\n\n")
         : text;
     const tokens = input.countTokens(archiveText);
-    if (tokens < cfg.minToolTokens) return message;
-    const kind = classifyKind(toolName);
+    const belowThreshold = tokens < cfg.minToolTokens;
+    const compact = read ?? (belowThreshold && cfg.compactCommands && toolName === "run_command" && !frTexts.length
+      ? input.config.ccr?.ingressPreviews?.get(message.id) : undefined);
+    const trial = belowThreshold && !compact ? input.config.ccr?.ingressTrial : undefined;
+    // Existing refs (including fold-only backups) are never new arrivals.
+    const eligible = compact || (trial?.ids.has(message.id) && tokens >= trial.floor);
+    if (belowThreshold && (existing || !eligible)) return message;
+    const policyName = message.toolPolicy?.name ?? toolName;
+    const kind = classifyKind(policyName);
     if (
-      cfg.exemptErrors === true &&
+      (read || belowThreshold || cfg.exemptErrors === true) &&
       (hasStructuredGoogleResponseError(message) ||
-        detectErrorToolResult(archiveText, toolName, kind).isError)
+        detectErrorToolResult(archiveText, policyName, kind).isError)
     ) {
       return message;
     }
@@ -923,26 +923,17 @@ export function storeLargeResults(
       current = { ...current, byRef: nextByRef };
     }
     const head = normalizeHead(archiveText, cfg.maxHeadChars);
-    const command = extractCommand(
+    const command = compact?.title ?? extractCommand(
       callById.get(message.toolCallId)?.text,
       cfg.maxHeadChars,
     );
-    const useStructured = cfg.previewMode === "structured";
-    const structured = useStructured
-      ? buildStructuredPreview(archiveText, {
-          toolName,
-          kind,
-          maxChars: cfg.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS,
-          maxLines: cfg.maxPreviewLines ?? DEFAULT_MAX_PREVIEW_LINES,
-        })
-      : undefined;
+    const structured = compact
+      ? { preview: compact.preview, tier: read ? "diff" as const : "command" as const, totalLines: countLinesFast(archiveText) }
+      : arrivalPreview(cfg, input.config.ccr?.ingressFocus, message.id, archiveText, policyName, kind);
     const lines = structured ? structured.totalLines : countLinesFast(archiveText);
-    current = storeOriginal(current, {
+    const metadata = {
       ref,
-      rawId: message.id,
-      text: archiveText,
       kind,
-      toolName,
       tokens,
       head,
       command,
@@ -950,35 +941,46 @@ export function storeLargeResults(
       ...(structured
         ? { preview: structured.preview, previewTier: structured.tier }
         : {}),
+    };
+    const stub = buildStoredPlaceholder({
+      ...metadata,
+      retrieveToolName: cfg.toolName,
+    });
+    // Include line prefixes and the recovery hint in the price. Small or
+    // ambiguous gains don't justify storing a second copy of this command.
+    if (compact && tokens - input.countTokens(stub) < Math.max(32, tokens * (read ? 0.35 : 0.05))) return message;
+    if (trial) {
+      const saved = tokens - input.countTokens(stub);
+      if (saved <= 0 || saved < tokens / 2) return message;
+      ccrTrial ??= { count: 0, saved: 0 };
+      ccrTrial.count++;
+      ccrTrial.saved += saved;
+      if (trial.observe) return message;
+    }
+    current = storeOriginal(current, {
+      ...metadata,
+      ...(read && { baseId: read.baseId, reprojectExcluded: true as const }),
+      rawId: message.id,
+      text: archiveText,
+      toolName,
     });
     storedCount += 1;
-    return {
-      ...message,
-      text: buildStoredPlaceholder({
-        ref,
-        kind,
-        tokens,
-        head,
-        command,
-        retrieveToolName: cfg.toolName,
-        ...(structured
-          ? {
-              lines: structured.totalLines,
-              preview: structured.preview,
-              previewTier: structured.tier,
-            }
-          : {}),
-      }),
-    };
+    return { ...message, text: stub };
   });
 
-  return { messages: updated, store: current, storedCount };
+  return {
+    messages: updated,
+    store: current,
+    storedCount,
+    ...(ccrTrial ? { ccrTrial } : {}),
+  };
 }
 
 /** Effect shape carried in NodeIO.effects.ccr by ccrStoreNode. */
 export interface CcrEffect {
   store: MessageContentStore;
   storedCount: number;
+  ccrTrial?: ProcessTurnResult["ccrTrial"];
 }
 
 /** Pipeline node: runs after prune (new results live in the preserved tail,
@@ -988,28 +990,24 @@ export const ccrStoreNode: PipelineNode = {
   name: "ccr-store",
   enabled: (_io, ctx) => resolveCcrConfig(ctx.config).enabled,
   run(io: NodeIO, ctx: PipelineContext): NodeIO {
-    const applied = storeLargeResults({
+    const { messages, ...effect } = storeLargeResults({
       messages: io.messages,
       state: io.state,
       store: ctx.contentStore,
       config: ctx.config,
       countTokens: ctx.countTokens,
     });
-    const effect: CcrEffect = {
-      store: applied.store,
-      storedCount: applied.storedCount,
-    };
     const stats =
-      applied.storedCount > 0
+      effect.storedCount > 0
         ? {
             ...io.state.stats,
             storedCount:
-              (io.state.stats.storedCount ?? 0) + applied.storedCount,
+              (io.state.stats.storedCount ?? 0) + effect.storedCount,
           }
         : io.state.stats;
     return {
       ...io,
-      messages: applied.messages,
+      messages,
       state: stats === io.state.stats ? io.state : { ...io.state, stats },
       effects: { ...io.effects, ccr: effect },
     };
@@ -1073,7 +1071,7 @@ export function storeCoveredOriginals(
       ref,
       rawId: message.id,
       text: archiveText,
-      kind: classifyKind(message.toolName),
+      kind: classifyKind(message.toolPolicy?.name ?? message.toolName),
       toolName: message.toolName,
       tokens: countTokens(archiveText),
       head: normalizeHead(archiveText, maxHeadChars),

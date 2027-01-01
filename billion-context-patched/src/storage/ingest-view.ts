@@ -53,9 +53,12 @@ export function toLegacyLike(s: {
  *  ts is appended last by its producers (stamper node, row hydration), so
  *  deleting it restores the pre-feature key order exactly. */
 export function serializeForStore(m: CoreMessage): string {
-    if (m.ts === undefined) return stringifyForStore(m);
+    if (m.ts === undefined && m.toolPolicy === undefined) return stringifyForStore(m);
     const copy = { ...m };
     delete copy.ts;
+    // The policy view comes from paired wire calls. Never persist it, duplicate
+    // call arguments on result rows or change the content hash of old sessions.
+    delete copy.toolPolicy;
     return stringifyForStore(copy);
 }
 

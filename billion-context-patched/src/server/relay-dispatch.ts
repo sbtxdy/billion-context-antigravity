@@ -4,7 +4,7 @@ import { noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, rollba
 import { type ProxyOptions } from "../config.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
-import { markDirty } from "../session.js";
+import { markDirty, ownedV1ContinuationReplay, storeV1ContinuationReplay } from "../session.js";
 import { dropRetrievals } from "../ccr-store.js";
 import { rollbackBreakerRescued } from "../stream.js";
 import { scrubLoneSurrogatesOnWire } from "../text-safe.js";
@@ -13,6 +13,7 @@ import { describeUpstreamFailure, recordUpstreamConnection } from "../upstream-p
 import { markExpectedFailFast, skippedProxySuffix, withUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { inspectContextOverflow, type ContextOverflowInfo } from "../util.js";
 import { restorePressureNudgeGate } from "./budget.js";
+import { scheduleContextPrefetch } from "./context-prefetch.js";
 import { readStreamToBuffer } from "./stream-io.js";
 import type { resolveUpstream } from "./routing.js";
 import { outboundPayloadBreakdown } from "./token-estimate.js";
@@ -171,9 +172,15 @@ export async function dispatchUpstreamRequest(
             if (prepared?.session && !isCountTokensReq) noteUpstreamErrorForTtl(prepared.session);
             log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
         });
+        if (prepared?.prefetchContext && !isCountTokensReq && !state.cancelPrefetch) {
+            state.cancelPrefetch = scheduleContextPrefetch(prepared, clientAbort.signal, state.foldEpochAtStart);
+        }
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
         try {
             upstreamResult = await fetchPromise;
+            // Error recovery (including overflow refold) and body-less
+            // responses can exit before the streaming relay's finally.
+            if (!upstreamResult.response.ok || !upstreamResult.response.body) state.cancelPrefetch?.();
         } finally {
             clearTimeout(firstByteTimer);
         }
@@ -181,6 +188,7 @@ export async function dispatchUpstreamRequest(
         clearUpstreamAlertsForHost(upstreamUrl);
         recordUpstreamCircuitSuccess(upstreamUrl);
     } catch (error) {
+        state.cancelPrefetch?.();
         if (state.clientDisconnected) {
             if (circuitPermit.isProbe) releaseUpstreamCircuitProbe(upstreamUrl);
             nudgeTracker.rollback(prepared);
@@ -357,7 +365,7 @@ export async function retryOnContextOverflow(
             if (refolded) {
                 const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
                 const prevPrepared = state.prepared;
-                const prevReplay = prevPrepared?.session.transient?.v1ContinuationReplay;
+                const prevReplay = ownedV1ContinuationReplay(s, mySendSeq);
                 state.prepared = refolded.prepared;
                 nudgeTracker.book(state.prepared);
                 try {
@@ -373,16 +381,10 @@ export async function retryOnContextOverflow(
                             rollbackSysPrompt: false,
                         });
                         state.prepared = prevPrepared;
-                        if (prevPrepared?.session.transient) {
-                            const curReplay = prevPrepared.session.transient.v1ContinuationReplay;
-                            const ownsReplay =
-                                mySendSeq === 0 ||
-                                ((prevPrepared.session.transient.sendSeq ?? 0) === mySendSeq &&
-                                    (curReplay === undefined || curReplay.sendSeq === undefined || curReplay.sendSeq === mySendSeq));
-                            if (ownsReplay) {
-                                if (prevReplay !== undefined) prevPrepared.session.transient.v1ContinuationReplay = prevReplay;
-                                else delete prevPrepared.session.transient.v1ContinuationReplay;
-                            }
+                        // A newer send may have moved this round into history
+                        // while its retry was in flight. Never revive an evicted slot.
+                        if (prevReplay && ownedV1ContinuationReplay(s, mySendSeq)) {
+                            storeV1ContinuationReplay(s, prevReplay);
                         }
                     } else {
                         nudgeTracker.rollback(prevPrepared, { restoreStamps: false, rollbackSysPrompt: false, rollbackPressureGate: false });

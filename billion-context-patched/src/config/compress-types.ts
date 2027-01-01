@@ -297,15 +297,11 @@ export type CompressSettings = {
     /** Tool-name patterns EXCLUDED from the soft-protected recent zone —
      *  matching tool results inside the recent zone become compressible
      *  immediately instead of aging out first (kernel
-     *  `neverPreserveRecentTools`, acp-kernel >= 0.0.92). The kernel default
-     *  is `["decompress", "search_context", "read", "bash"]`: read/bash are
-     *  the largest reclaimable mass, so fresh results SHOULD re-enter the
-     *  foldable pool right away. Removing a pattern (recommended: only
-     *  `read`, → `["decompress", "search_context", "bash"]`) keeps freshly
-     *  read files inside the recent zone so batch-read workflows stop hitting
-     *  the fold→re-read death loop (#1198/#1277) — the results age out of the
-     *  zone by position later instead of being pinned forever (unlike
-     *  `protectedLatestTools`). Keep `decompress`/`search_context` excluded:
+     *  `neverPreserveRecentTools`, acp-kernel >= 0.0.92). The kernel's
+     *  NEVER_PRESERVE_RECENT_TOOLS includes file reads, commands, searches
+     *  and retrieval tools. To protect selected reads until they age out,
+     *  use `preserveRecentTools` with their actual names (e.g. `read_file`
+     *  and `view_file`). Keep `decompress`/`search_context` excluded:
      *  re-including them pins just-restored blocks in the recent zone where
      *  they become unreclaimable — a different disease (#1277 owner note).
      *  ⚠ Empty array `[]` is VALID and excludes nothing (max-protection
@@ -445,8 +441,7 @@ export type CompressSettings = {
         /** Tool results smaller than this many tokens stay verbatim
          *  (kernel default 4000). */
         minToolTokens?: number;
-        /** Tool-name patterns (glob suffix allowed) never CCR-stored
-         *  (kernel default: none). */
+        /** Exclude from ordinary size-based storage. Explicit incremental reads are independent. */
         excludeTools?: string[];
         /** Rename the retrieve tool (default "acp_retrieve"). Must stay unique
          *  against the client's own tool names. */
@@ -457,6 +452,12 @@ export type CompressSettings = {
         /** Exempt error/failed tool results from placeholder replacement
          *  (kernel default false). */
         exemptErrors?: boolean;
+        /** Keep a compact view of recognized, successful commands with their full CCR original. */
+        compactCommands?: boolean;
+        /** Show a recoverable diff only against a visible, verified complete file read. */
+        incrementalReads?: boolean;
+        /** Use the latest human request to select lines within structured preview budgets. */
+        taskFocus?: boolean;
         /** Placeholder preview format: "head" or "structured" (kernel default "head"). */
         previewMode?: "head" | "structured";
         /** Max characters for structured preview body (kernel default 600). */
@@ -480,6 +481,12 @@ export type CompressSettings = {
         /** Enable plan-aware re-ranking + steering for search_context.
          *  Absent/false = off (byte-identical output). */
         planAware?: boolean;
+        /** Warm one likely archive after dispatch. No prompt changes. Off by default. */
+        prefetch?: boolean;
+        /** Reintroduce a verified prior user setting when the user asks for it. Off by default. */
+        proactiveRecall?: boolean;
+        /** With proactiveRecall, allow one recent folded setting for explicit latest-value questions. */
+        foldBoundaryRecall?: boolean;
     };
     /** Persistent rule reminders (kernel `Config.rules`, acp-kernel >= 0.0.70).
      *  When `enabled`, an `acp_rule` tool is injected (or advertised in the
@@ -494,22 +501,16 @@ export type CompressSettings = {
      *  enabled at some level. Deepest-wins like every other scalar field. */
     rules?: boolean;
 
-    /** Legacy `outputSteering` slot retired in the Antigravity single-line
-     *  streamline; retained only for silent backward compatibility with older
-     *  config files (unused at runtime). */
+    /** Retired object accepted for compatibility. Non-empty values under
+     *  top-level `compress` trigger a warning and have no runtime effect. */
     outputSteering?: Record<string, unknown>;
-    /** [#1279] Price profile for the session cache-economics report
-     *  (`acp_cache` / `/acp-cache` / `GET /__bili/cache-report`). Normalized
-     *  multipliers over the input-token unit (p_in = 1): `w` = cacheWrite/input,
-     *  `r` = cacheRead/input, `q` = output/input — e.g. Anthropic ≈ {w:1, r:0.1,
-     *  q:4}, DeepSeek-V3 ≈ {w:1, r:0.1, q:1.5}. Drives ONLY the per-fold
-     *  one-time-cost / breakeven-turns / paid-back verdicts in the report — it
-     *  never affects compression triggers, cadence, or any wire behavior. Each
-     *  unset field falls back to the kernel default (w=1, r=0.1, q=4); a fully
-     *  unset profile yields byte-identical reports to pre-#1279 behavior. The
-     *  last request's effective value is stamped onto the session and used by
-     *  every report face. Merged sub-field-wise across the three levels like
-     *  `absorb`. */
+    /** Cache economics relative to one input token. `w` is cache write cost,
+     *  `r` cache read cost and `q` output cost. The cache report uses these
+     *  ratios for per-fold payback estimates. Batch Prune also compares
+     *  expected read savings (`r`) against prefix rewrite cost (`w`).
+     *  Fields merge across global, provider and model settings. Without
+     *  configured ratios the proxy looks up the model's registry profile.
+     *  Configure billing prices separately in `billing.prices`. */
     priceProfile?: { w?: number; r?: number; q?: number };
     /** [#1921] Fold-state reconciliation — how the proxy reacts when the
      *  resent history no longer contains a folded message's content-hash id
@@ -540,6 +541,8 @@ export type CompressSettings = {
     partialPrefixCommit?: boolean;
     /** Live-zone deterministic tool-output cleaning with prefix-cache-safe replay freeze. */
     ingestClean?: Partial<IngestCleanConfig>;
+    /** Antigravity main turns only. Observe compares decisions without changing the payload. */
+    adaptiveContext?: "off" | "observe" | "active";
     /** Batch-boundary zero-LLM pruning (duplicate reads, aged failed tool inputs, recoverable old images) gated by fold piggyback or CADOC breakeven. */
     batchPrune?: Partial<BatchPruneConfig>;
     /** Lightweight zero-LLM compress-side quality audit, relative date grounding, and summary credential redaction. */

@@ -208,6 +208,61 @@ test("PBT: truncateV1ContentsForBudget preserves anchor/role alternation/no orph
     assert.ok(geminiSignedFcHits >= 10, `expected >=10 signed Gemini truncated functionCall checks, got ${geminiSignedFcHits}`);
 });
 
+test("PBT: a fitting last user turn keeps all its parts when the preceding model turn is oversized", () => {
+    const rng = makePrng(0x711b0003);
+    const anchor = { role: "user", parts: [{ text: "Initial request" }] };
+    const signed = { thought: true, text: "keep intact", thoughtSignature: "original" };
+    const image = { inlineData: { mimeType: "image/png", data: "AA==" } };
+    for (const model of ["gemini-4-argon", "claude-opus-4-6-thinking"]) {
+        for (let trial = 0; trial < 12; trial++) {
+            const budget = 400 + Math.floor(rng() * 800);
+            // Alternate between a reply that fits alone and one that exceeds the entire budget.
+            const bridge = { role: "model", parts: [signed, { text: "x".repeat(budget * (trial % 2 ? 3 : 4)) + "model end" }] };
+            const latestSize = budget + Math.floor(rng() * budget * 2);
+            const latest = { role: "user", parts: [{ text: "Revised request " + "y".repeat(latestSize) }, image] };
+            const contents = [anchor, bridge, latest];
+            const original = structuredClone(contents);
+            const result = truncateV1ContentsForBudget(contents, budget, { model });
+            assert.ok(result.truncated && result.fits);
+            assert.deepEqual(result.contents.map(c => c.role), ["user", "model", "user"]);
+            assert.deepEqual(result.contents[0], original[0]);
+            assert.deepEqual(result.contents[2], original[2]);
+            const parts = result.contents[1]!.parts as Array<{ text: string }>;
+            assert.deepEqual(parts[0], signed);
+            assert.ok(parts[1]!.text.endsWith("model end"));
+            assert.deepEqual(contents, original);
+            assert.equal(truncateV1ContentsForBudget(result.contents, budget, { model }).truncated, false);
+        }
+    }
+});
+
+test("checkpoint tail recovery never uses an unpaired call or a signed text fragment as a bridge", () => {
+    const anchor = { role: "user", parts: [{ text: "Initial request" }] };
+    const text = "x".repeat(4000);
+    const latest = { role: "user", parts: [{ text: "Next request" }] };
+    const call = { functionCall: { id: "one", name: "read_file", args: {} }, thoughtSignature: "sig" };
+    const response = { functionResponse: { id: "one", name: "read_file", response: { output: "ok" } } };
+    for (const [bridge, last] of [
+        [{ role: "model", parts: [{ text, thought_signature: "signed" }] }, latest],
+        [{ role: "model", parts: [{ text }, call] }, latest],
+        [{ role: "model", parts: [call] }, { role: "user", parts: [response, { text }] }],
+    ]) {
+        const result = truncateV1ContentsForBudget([anchor, bridge, last], 300, { model: "gemini-4-argon" });
+        assert.deepEqual(result.contents, [anchor]);
+    }
+});
+
+test("CHECKPOINT fallback never restores an orphaned mixed response after dropping its call", () => {
+    const anchor = { role: "user", parts: [{ text: "initial" }] };
+    const call = { role: "model", parts: [{ functionCall: { id: "c", name: "read", args: { data: "x".repeat(8000) } } }] };
+    const parts = [{ functionResponse: { id: "c", name: "read", response: { output: "ok" } } }, { text: "y".repeat(4000) }];
+    for (const prefix of [[], [anchor]]) {
+        const result = truncateV1ContentsForBudget([...prefix, call, { role: "function", parts }], 300);
+        assert.deepEqual(result.contents, prefix);
+        assert.equal(result.fits, prefix.length > 0);
+    }
+});
+
 test("PBT: spliceV1ContinuationInner keeps single continuation token and strips stale tokens across locations", () => {
     const rng = makePrng(0x711c0003);
     const locs = ["meta", "inner", "generationConfig"] as const;

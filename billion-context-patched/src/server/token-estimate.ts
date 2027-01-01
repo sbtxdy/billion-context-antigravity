@@ -1,7 +1,7 @@
-import { isRetiredCompressCallStub, type CompressionCore, type Config, type CompressionState, type CoreMessage } from "acp-kernel";
+import { isRetiredCompressCallStub, isStoredPlaceholderText, type CompressionCore, type Config, type CompressionState, type CoreMessage } from "acp-kernel";
 import { googleToCore, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
 import { preflightProjection } from "../preflight-projection.js";
-import { stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
+import { googleReplayState, stabilizeGoogleMessageIds } from "./google-media-stabilize.js";
 import { ccrLoopConfig, contentStoreOf } from "../ccr-store.js";
 import type { ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
@@ -18,6 +18,31 @@ import type { Prepared } from "./prepared.js";
 import type { resolveUpstream } from "./routing.js";
 
 const LEADING_ACP_TAG_RE = /^(?:\[image\])?\s*\x3cacp\s+[^>]*>m\d+<\/acp>(?:\r?\n|$)/;
+
+// Only prior-turn outputs that were present in the usage baseline qualify.
+// Newly arrived outputs must never be subtracted from that baseline.
+export function priorArchiveSavings(
+    before: readonly CoreMessage[], after: readonly CoreMessage[], known: ReadonlySet<string>,
+    archived: ReadonlySet<string> | null, scale: number, unsettled?: Session,
+): number {
+    if (!archived) return 0;
+    const rawById = new Map<string, string>();
+    for (const m of before) {
+        if (typeof m.text === "string" && !isStoredPlaceholderText(m.text)) rawById.set(m.id, m.text);
+    }
+    let saved = 0;
+    for (const m of after) {
+        if (!known.has(m.id) || archived.has(m.id)) continue;
+        if (typeof m.text !== "string" || !isStoredPlaceholderText(m.text)) continue;
+        const original = rawById.get(m.id);
+        if (!original) continue;
+        const delta = Math.floor((original.length - m.text.length) / 4);
+        if (delta <= 0) continue;
+        saved += delta;
+        if (unsettled) ((unsettled.transient ??= {}).unsettledArchiveSavingsByRawId ??= new Map()).set(m.id, delta);
+    }
+    return Math.round(saved * scale);
+}
 
 // acp-kernel injects an in-place `acp_summary_*` at the compressed range as a
 // generic-library fallback. This host strips it ONLY when it is redundant: the
@@ -364,7 +389,8 @@ export function usageGradeInputBaseline(session: Session): number {
 
 /** Measure a rebuild without adopting kernel state, issuing a nudge or pruning new content. */
 export function measureGoogleRebuild(parsed: GoogleRequestBody, core: CompressionCore, config: Config, session: Session): number {
-    const msgs = stabilizeGoogleStrippedMediaToolResults(session, googleToCore(parsed).msgs, { readonly: true }).messages;
+    const ids = stabilizeGoogleMessageIds(session, googleToCore(parsed).msgs, { readonly: true });
+    const msgs = ids.messages;
     const settings = config as ResolvedKernelConfig;
     const clean = settings.ingestClean?.enabled ? applyLiveZoneIngestClean(msgs, {
         config: settings.ingestClean,
@@ -375,7 +401,7 @@ export function measureGoogleRebuild(parsed: GoogleRequestBody, core: Compressio
     const tokenCount = usageGradeInputBaseline(session);
     const loopConfig = ccrLoopConfig(session, config);
     const turn = core.processTurn({
-        messages: preflightProjection(session, config, clean), state: session.state, config: loopConfig,
+        messages: preflightProjection(session, config, clean), state: googleReplayState(session, ids), config: loopConfig,
         tokenCount, renderTags: knobRenderNone() ? "none" : "text-only",
         contentStore: contentStoreOf(session), absorbViewMode: "inline-summary", deferNewEmergencyTruncate: true,
     });

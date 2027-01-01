@@ -22,6 +22,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Keep in sync with tsup.config.ts and kernel/tsup.config.ts `entry`.
 const ENTRY_FILES = new Set([
     "src/index.ts",
+    "src/antigravity-post-tool.ts",
     "kernel/src/index.ts",
     "kernel/src/wire/index.ts",
     "kernel/src/persist/index.ts",

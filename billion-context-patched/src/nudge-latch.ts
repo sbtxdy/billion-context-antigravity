@@ -24,6 +24,8 @@ interface LatchedNudgeEntry {
     text: string;
     /** Epoch ms when this latch was committed after upstream settlement. */
     latchedAt: number;
+    /** Version proof for a proactive historical fact. Absent on ordinary tails. */
+    recallStamp?: string;
     /** Optional intra-turn attachment sequence when mixed text+media tails share one timestamp. */
     batchOrder?: number;
 }
@@ -31,6 +33,7 @@ interface LatchedNudgeEntry {
 export interface PendingNudgeLatch {
     anchorId: string;
     text: string;
+    recallStamp?: string;
     batchOrder?: number;
     /** True for true-emergency (>= emergencyThresholdPct) nudges that are
      *  allowed to use the dedicated emergency reserve above `MAX_LATCHED_NUDGES`
@@ -202,6 +205,7 @@ function commitEntryForKey(
             anchorId: pending.anchorId,
             text: pending.text,
             latchedAt: nowMs,
+            ...(pending.recallStamp ? { recallStamp: pending.recallStamp } : {}),
             ...(typeof pending.batchOrder === "number" && Number.isFinite(pending.batchOrder)
                 ? { batchOrder: pending.batchOrder }
                 : {}),
@@ -478,6 +482,15 @@ export function pruneLatchedTails(
     liveIds: ReadonlySet<string>,
 ): number {
     return pruneEntriesByPredicate(metadata, LATCHED_TAILS_KEY, (e) => liveIds.has(e.anchorId));
+}
+
+/** Filtering for a send stays read-only. Only a full, same-origin main turn
+ *  may discard superseded facts. readAllLatchedEntries retains entry identity. */
+export function pruneUnverifiedRecallTails(
+    metadata: Record<string, unknown>,
+    verified: readonly (LatchedNudgeEntry | LatchedMediaTailEntry)[],
+): number {
+    return pruneEntriesByPredicate(metadata, LATCHED_TAILS_KEY, (e) => !e.recallStamp || verified.includes(e));
 }
 
 /** Prune latched nudges whose `anchorId` is now covered by an active fold block. */

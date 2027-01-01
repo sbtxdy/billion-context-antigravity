@@ -5,7 +5,7 @@ import { noteEmergencyTruncateCommit } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { applyEstimateCalibration, currentCalibrationFactor, normalizeUpstreamOrigin, provenCompletionReserve, resolveOutputHeadroomCap } from "../util.js";
-import { diagNudge, diagTagSummary, effectiveTokenCountDetailed, stripKernelSummaries, usageGradeInputBaseline } from "./token-estimate.js";
+import { diagNudge, diagTagSummary, effectiveTokenCountDetailed, priorArchiveSavings, stripKernelSummaries, usageGradeInputBaseline } from "./token-estimate.js";
 import { imageBillingFor, imageReserveFor, imageTokenCapFor, resolveKnownOutputCeiling } from "./image-budget.js";
 import { type Prepared } from "./prepared.js";
 import { base64ImageCost } from "../image-tokens.js";
@@ -14,9 +14,8 @@ import { reapOrphansLogged } from "../orphan-gc.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { excludeDeadRefRanges } from "../live-ranges.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type SysPromptRollback } from "../fold-reconcile.js";
-import { googleMediaSnapshot, stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
-import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
+import { noteSystemPromptFingerprint, type SysPromptRollback } from "../fold-reconcile.js";
+import { googleMediaSnapshot, googleReplayState, stabilizeGoogleMessageIds } from "./google-media-stabilize.js";
 import { clearNudgeIdleSuppression, nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueAvailable, breakerRescueGrant, compressBreakerArmed, rollbackBreakerRescued, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, applyPreTurnRewriteRebase, coveredRealHistoryIds, detectPreTurnHistoryRewrite, detectUnannouncedHistoryRewrite, evaluateV1CheckpointWitnessPreTurn, foldCoverage, gcRedundantRefFloor, markCompactionBoundary, markDirty, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
@@ -24,25 +23,31 @@ import { getStore, SessionStore } from "../persist.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, absorbToolsFor, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { planAdaptiveContext } from "../adaptive-context.js";
+import { checkpointTail, rebaseGoogleCheckpoint } from "./google-checkpoint.js";
+import { appendGoogleNudge, googleHistoryLatches, historicalTail } from "./google-history.js";
+import { projectedIngress, recordAdaptiveAssessment, type RecallSample } from "../context-feedback.js";
 import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../ccr-store.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { applyImageRescalePass } from "../image-rescale.js";
-import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
+import { normalizeIngestCleanLedger } from "../ingest-clean.js";
+import { countPreviews, googlePreviews } from "./google-previews.js";
+import { cleanGoogleIngress, fallbackGoogleContents, googleSavingsScale, previewGoogleIngress, reconcileGoogleHistory, redactGoogleContents, replayGooglePrunes } from "./google-ingress.js";
 import { redactSecretsInText } from "../secret-redact.js";
-import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
+import { applyBatchPrunePass, normalizeBatchPruneLedger, scaleBatchPruneSavings } from "../batch-prune.js";
 import { stampPendingHotTailAnchor } from "../batch-prune-free-window.js";
 import { attachBatchPruneRollback, captureBatchPruneRollback, findFoldFreeRewriteFromIndex, formatBatchPruneCommitDetail, resolveCachedPrefixForPrune, resolveSessionPruneContext, rollbackBatchPruneSnapshot, type BatchPruneRollbackSnapshot } from "../batch-prune-policy.js";
 import { normalizeModelCacheIdentity } from "../cache-ledger-shared.js";
 import { resolveIdleColdTtlOptions } from "../ttl-calibration.js";
-import { GOOGLE_SLIM_NUDGE_DEFAULTS, resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
+import { GOOGLE_SLIM_NUDGE_DEFAULTS, resolveCompress, type CompressSettings, type ResolvedKernelConfig } from "../compress-settings.js";
 import { canArmEmergencyNudge, canArmPressureNudge, canGrantSnipYieldNudge, clampOutgoingOutput, clearPressureNudgeGate, computePressureGrowthStep, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, estimateWireOverhead, snapshotPressureNudgeGate, stampPressureNudgeGate } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { injectGoogleTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { canLatchNudge, canLatchTail, compressFoldSignature, effectiveNudgeLatchCap, findGoogleNudgeAnchorId, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedNudgesAtOrAfter, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages, type PendingMediaTailLatch, type PendingNudgeLatch } from "../nudge-latch.js";
+import { canLatchNudge, canLatchTail, compressFoldSignature, effectiveNudgeLatchCap, findGoogleNudgeAnchorId, hasLatchedMediaTailAt, hasLatchedNudgeAt, hasLatchedTailAt, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedNudgesAtOrAfter, pruneLatchedTails, pruneUnverifiedRecallTails, replayLatchedNudgesToMessages, type PendingMediaTailLatch, type PendingNudgeLatch } from "../nudge-latch.js";
 import { analyzeCrossFoldRereads, findCrossFoldRereadMatches, readCrossFoldRereadStats, writeCrossFoldRereadStats } from "../cross-fold-reread.js";
 
 function hasGoogleFunctionResponseTextParts(msg: BiliMessage): boolean {
@@ -182,20 +187,6 @@ function recoverDroppedGoogleTrailingTurn(
     return [...nextContents, inboundLast];
 }
 
-function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
-    const last = contents[contents.length - 1];
-    if (last && (last.role ?? "user") !== "model") {
-        const parts = Array.isArray(last.parts) ? last.parts : [];
-        // #3159: a plain-text tail after a functionResponse part 400s on
-        // Vertex — normalize so the new text leads (#5390: skipped for Claude
-        // targets, whose Anthropic-behind-Google backend wants tool_result first).
-        return [
-            ...contents.slice(0, -1),
-            { ...last, parts: normalizeGoogleUserPartOrder([...parts, { text }], { model }) },
-        ];
-    }
-    return [...contents, { role: "user", parts: [{ text }] }];
-}
 
 /** Gemini native wire (`POST /v1beta/models/<model>:generateContent|
  *  :streamGenerateContent`): the OpenAI branch's twin — hoist the system
@@ -228,6 +219,8 @@ export async function prepareGoogle(
     req: http.IncomingMessage,
     internalRebuild?: boolean,
     separateOutputBudget?: boolean,
+    mainAgentTurn = false,
+    { proactiveRecall, foldBoundaryRecall }: NonNullable<CompressSettings["search"]> = {},
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -237,6 +230,7 @@ export async function prepareGoogle(
     let sysNotes: string[] = [];
     let attachedRetrievals: PendingRetrieval[] | undefined;
     let attachedRetrievalNoteIds: string[] | undefined;
+    const recallSample: RecallSample = {};
     const sanctionedTailTexts: string[] = [];
     const sanctionedLatchedTexts: string[] = [];
     const sanctionedLatchedMediaFingerprints: string[] = [];
@@ -273,6 +267,7 @@ export async function prepareGoogle(
     // #3417: surface gating lives in lane-decisions (observed reachability
     // overrides the dsh default, #3401); alias kept for the remaining reads.
     const laneDecisions = resolveLaneDecisions({ protocol: "google", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: false });
+    const recallOrigin = proactiveRecall === true && mainAgentTurn && injectTools && laneDecisions.compressSurfaceOn ? upstreamOrigin : undefined;
     // #2483: this lane used to ignore renderNone entirely (hardcoded "text-only"
     // in processTurn, Prepared and countTokens) — the knob was dead config on /v1beta.
     const renderStrategy = knobRenderNone() ? "none" : "text-only";
@@ -291,9 +286,10 @@ export async function prepareGoogle(
     let recoveredTrailingTurn = false;
     let preparedModelNorm: string | undefined;
     let bpRollback: BatchPruneRollbackSnapshot | undefined;
+    let ingressOnFailure: { before: BiliMessage[]; after: BiliMessage[] } | undefined;
     try {
         const coreOut = googleToCore(parsed);
-        let media = stabilizeGoogleStrippedMediaToolResults(session, coreOut.msgs, { readonly: isTitleGen });
+        let media = stabilizeGoogleMessageIds(session, coreOut.msgs, { readonly: isTitleGen });
         let msgs = media.messages;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;
@@ -306,7 +302,7 @@ export async function prepareGoogle(
         let { tokens: tokenCount, source: tokenCountSource, postRebuildAnchor, reflectsReplay } = effectiveTokenCountDetailed(session, renderMsgs, inboundImageTokens);
         const refreshPostRebaseState = (): void => {
             knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-            media = stabilizeGoogleStrippedMediaToolResults(session, coreOut.msgs);
+            media = stabilizeGoogleMessageIds(session, coreOut.msgs);
             msgs = media.messages;
             rawInboundMessages = msgs;
             originalMessages = msgs;
@@ -328,28 +324,18 @@ export async function prepareGoogle(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
-        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-        const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        const reconcileOutcome = reconcileGoogleHistory(session, msgs, {
+            mode: opts.compress.reconcile, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount,
+        });
         if (!isTitleGen && !preTurnRewriteHandled) {
             const cpCheck = evaluateV1CheckpointWitnessPreTurn(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (cpCheck.action === "rebase") {
-                if (!session.metadata.clientHint) {
-                    session.metadata.clientHint = "antigravity";
-                }
-                applyPreTurnRewriteRebase(session, new Set(msgs.map((m) => m.id)), log);
-                session.metadata.nativeCompactionBoundary = {
-                    at: cpCheck.witness.at,
-                    pendingRebase: false,
-                    rebasedAt: Date.now(),
-                };
-                markDirty(session);
-                recordConflict(
-                    session,
-                    "native-compaction",
-                    `Antigravity v1internal checkpoint landed (${cpCheck.knownIncoming}/${cpCheck.incomingTotal} incoming message(s) carry pre-turn refs of ${cpCheck.knownBefore} known) — rebased ACP state cleanly pre-turn`,
-                );
-                log("info", `[${sessionId}] Antigravity v1internal checkpoint landed (${cpCheck.knownIncoming}/${cpCheck.incomingTotal} incoming refs of ${cpCheck.knownBefore} known) — rebased ACP state pre-turn`);
+                rebaseGoogleCheckpoint(session, cpCheck, msgs, log, mainAgentTurn && !internalRebuild ? upstreamOrigin : undefined);
                 refreshPostRebaseState();
+                // An earlier folded copy of "continue" can temporarily remint this same inbound turn.
+                const hint = session.transient?.checkpointHint;
+                const anchor = msgs.at(-1);
+                if (hint && anchor) hint.anchorId = anchor.id;
                 preTurnRewriteHandled = true;
             }
         }
@@ -401,19 +387,13 @@ export async function prepareGoogle(
             const prevSeenCount = prevLedger.seenIds.length;
             const prevCleanedKeys = new Set(Object.keys(prevLedger.cleanedById));
             const prevRedactedCount = prevLedger.redactedIds?.length ?? 0;
-            const activeCoveredIds = coveredRealHistoryIds(session.state.blocks);
-            const cleanRes = applyLiveZoneIngestClean(renderMsgs as BiliMessage[], {
-                config: resolvedCfg.ingestClean,
-                ledger: prevLedger,
-                alreadySentIds: knownRefsBefore,
-                coveredIds: activeCoveredIds,
-                pruneAbsent: renderMsgs.length >= REWRITE_MIN_INCOMING_TOTAL,
-            });
+            const cleanRes = cleanGoogleIngress(renderMsgs, session, resolvedCfg.ingestClean, knownRefsBefore, prevLedger);
             renderMsgs = cleanRes.messages;
             msgs = cleanRes.messages;
             originalMessages = cleanRes.messages;
             if (cleanRes.cleanedCount > 0 || cleanRes.replayedCount > 0) {
                 judgeBaseline = rawInboundMessages;
+                ingressOnFailure = { before: rawInboundMessages, after: cleanRes.messages };
             }
             for (const id of Object.keys(cleanRes.ledger.cleanedById)) {
                 sanctionedRewrittenIds.push(id);
@@ -460,33 +440,11 @@ export async function prepareGoogle(
         // Project receipts before processTurn so recommendations use live wire
         // sizes while originalMessages retains the actual client resend.
         const recoverableRefs = new Set(session.incomingImageIndex?.keys());
-        let preReplayedSavingsTokens = 0;
-        if (!isTitleGen && resolvedCfg.batchPrune?.enabled === true && session.metadata.batchPrune) {
-            const preBpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
-            if (Object.keys(preBpLedger.committed).length > 0) {
-                const preReplay = replayBatchPruneCommitted(renderMsgs as BiliMessage[], preBpLedger, {
-                    refByRawId: session.state.messageRefs.byRaw,
-                    recoverableRefs,
-                    contentStore: contentStoreOf(session),
-                    retrieveToolName: retrieveToolName(session),
-                    maxHeadChars: resolvedCfg.ccr?.maxHeadChars,
-                });
-                if (preReplay.replayedCount > 0) {
-                    renderMsgs = preReplay.messages;
-                    preReplayedSavingsTokens = preReplay.replayedSavingsTokens;
-                }
-            }
-        }
-        const rawKFactor = currentCalibrationFactor(session.stats, model ?? session.metadata?.lastModel);
-        const normCalOrigin = normalizeUpstreamOrigin(session.stats.calibratedEstimateOrigin);
-        const normReqOrigin = normalizeUpstreamOrigin(upstreamOrigin);
-        const kOriginMatches =
-            rawKFactor !== undefined &&
-            normCalOrigin !== undefined &&
-            normReqOrigin !== undefined &&
-            normCalOrigin === normReqOrigin;
-        const calibratedScale = kOriginMatches ? Math.min(2.5, Math.max(0.5, rawKFactor)) : 1;
-        const archiveSavingsScale = calibratedScale;
+        const preReplay = isTitleGen ? undefined : replayGooglePrunes(renderMsgs, session, resolvedCfg, recoverableRefs);
+        if (preReplay?.replayedCount) renderMsgs = preReplay.messages;
+        const calibratedScale = googleSavingsScale(session, model, upstreamOrigin);
+        const preReplayedSavings = scaleBatchPruneSavings(preReplay?.replayedSavingsTokens ?? 0,
+            calibratedScale, preReplay?.replayedMediaSavingsTokens);
         // Account for prior-turn lossless archives already active on the wire
         // whose usage report has not settled yet (e.g. 503/abort retries after
         // emergency-snip or CCR), or unreplayed raw estimates after cold start.
@@ -501,18 +459,22 @@ export async function prepareGoogle(
             session.transient.unsettledArchiveSavingsByRawId.size > 0
         ) {
             const presentRawIds = new Set(renderMsgs.map((m) => m.id));
+            const committed = normalizeBatchPruneLedger(session.metadata.batchPrune).committed;
             let rawSum = 0;
+            let mediaSum = 0;
             for (const [rawId, saved] of session.transient.unsettledArchiveSavingsByRawId) {
-                if (presentRawIds.has(rawId) && saved > 0) rawSum += saved;
+                if (!presentRawIds.has(rawId) || !(saved > 0)) continue;
+                rawSum += saved;
+                if (committed[rawId]?.kind === "shed-old-media") mediaSum += saved;
             }
-            unsettledReplaySavings = Math.round(rawSum * archiveSavingsScale);
+            unsettledReplaySavings = scaleBatchPruneSavings(rawSum, calibratedScale, mediaSum);
         } else if (
             !isTitleGen &&
             !postRebuildAnchor &&
             !reflectsReplay &&
-            preReplayedSavingsTokens > 0
+            preReplayedSavings > 0
         ) {
-            unsettledReplaySavings = Math.round(preReplayedSavingsTokens * archiveSavingsScale);
+            unsettledReplaySavings = preReplayedSavings;
         }
         const baseTokenCountForTurn = Math.max(0, tokenCount - unsettledReplaySavings);
         const truncateTokenCountForProcessTurn = ((): number | undefined => {
@@ -535,10 +497,17 @@ export async function prepareGoogle(
             (session.stats.compressCreditTokens ?? 0) === 0 &&
             session.stats.pendingFoldUsage !== true &&
             knownRefsBefore.size > 0;
+        const adaptive = mainAgentTurn && injectTools && !internalRebuild && !preTurnRewriteHandled
+            ? planAdaptiveContext(session, loopConfig, model, upstreamOrigin, renderMsgs, knownRefsBefore,
+                canProjectInboundDelta ? { tokens: baseTokenCountForTurn, scale: calibratedScale, images: inboundImageTokens } : undefined)
+            : undefined;
+        const assessment = adaptive?.assessment;
+        const turnConfig = adaptive?.config ?? loopConfig;
         const turn = core.processTurn({
             messages: renderMsgs,
-            state: session.state,
-            config: loopConfig,
+            state: googleReplayState(session, media),
+            config: mainAgentTurn && injectTools && !internalRebuild && !preTurnRewriteHandled
+                ? googlePreviews(turnConfig, renderMsgs, knownRefsBefore, session, adaptive?.suppressCommandPreviews) : turnConfig,
             tokenCount: baseTokenCountForTurn,
             tokenCountSource,
             renderTags: renderStrategy,
@@ -554,35 +523,9 @@ export async function prepareGoogle(
         if ((turn.projectedInboundDelta ?? 0) > 0) {
             log("debug", `[${sessionId}] [inbound-delta] +${turn.projectedInboundDelta} tok (base=${baseTokenCountForTurn} -> effective=${effectiveTokenCount}, scale=${calibratedScale.toFixed(2)})`);
         }
-        // Conservative lower-bound tokens saved by PRIOR-TURN tool outputs newly
-        // archived into CCR on THIS turn. Restrict to `knownRefsBefore.has(tm.id)`
-        // so newly arrived messages on this turn (absent from the prior usage
-        // report) are never subtracted from the prior-turn usage baseline.
-        let ccrNewSavedTokens = 0;
-        if (prevCcrRawIds && turn.contentStore) {
-            const rawById = new Map<string, string>();
-            for (const rm of renderMsgs) {
-                if (typeof rm.text === "string" && !isStoredPlaceholderText(rm.text)) {
-                    rawById.set(rm.id, rm.text);
-                }
-            }
-            for (const tm of turn.messages) {
-                if (!knownRefsBefore.has(tm.id) || prevCcrRawIds.has(tm.id)) continue;
-                if (typeof tm.text !== "string" || !isStoredPlaceholderText(tm.text)) continue;
-                const origText = rawById.get(tm.id);
-                if (!origText || origText.length <= tm.text.length) continue;
-                const rawSaved = Math.max(0, Math.floor((origText.length - tm.text.length) / 4));
-                if (rawSaved > 0) {
-                    ccrNewSavedTokens += rawSaved;
-                    if (tokenCountSource === "usage" && !isTitleGen && !internalRebuild && !postRebuildAnchor) {
-                        ((session.transient ??= {}).unsettledArchiveSavingsByRawId ??= new Map()).set(tm.id, rawSaved);
-                    }
-                }
-            }
-            if (archiveSavingsScale !== 1 && ccrNewSavedTokens > 0) {
-                ccrNewSavedTokens = Math.round(ccrNewSavedTokens * archiveSavingsScale);
-            }
-        }
+        const ccrNewSavedTokens = priorArchiveSavings(renderMsgs, turn.messages, knownRefsBefore,
+            turn.contentStore ? prevCcrRawIds : null, calibratedScale,
+            tokenCountSource === "usage" && !isTitleGen && !internalRebuild && !postRebuildAnchor ? session : undefined);
         if (!deferTruncateToPostSnip && (turn.truncatedCount ?? 0) > 0) {
             noteEmergencyTruncateCommit(session, turn.truncatedCount!);
             markDirty(session);
@@ -590,7 +533,11 @@ export async function prepareGoogle(
         if (preTurnRewriteHandled) gcRedundantRefFloor(session);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-        adoptContentStore(session, turn.contentStore);
+        adoptContentStore(session, turn.contentStore, isTitleGen || internalRebuild ? undefined : "ingress", adaptive?.scope);
+        if (assessment && turn.ccrTrial) {
+            assessment.extraArchives = turn.ccrTrial.count;
+            assessment.extraSaved = turn.ccrTrial.saved;
+        }
         // Avoid session.metadata bloat: once CCR has archived a newly cleaned
         // tool result into contentStore, drop its large body from cleanedById
         // (keeping it in seenIds) while retaining non-CCR cleaned items (e.g.
@@ -933,7 +880,7 @@ export async function prepareGoogle(
             const bpLedger = normalizeBatchPruneLedger(session.metadata.batchPrune);
             const imageBilling = imageBillingFor(opts, upstreamOrigin);
             const imageCap = imageTokenCapFor(opts, upstreamOrigin);
-            const latchedForPrune = readAllLatchedEntries(session.metadata, session.transient);
+            const latchedForPrune = googleHistoryLatches(session, originalMessages, recallOrigin, undefined, undefined, foldBoundaryRecall);
             const snipSizing = ((): { currentTokens: number; currentTokensReflectsReplay: boolean } => {
                 if (tokenCountSource === "usage" || postRebuildAnchor === true) {
                     return {
@@ -968,7 +915,7 @@ export async function prepareGoogle(
                         : applyEstimateCalibration(sizingTextOverhead, kFactor, session.stats.calibratedEstimateOrigin, originNorm);
                 const latchedScaledDelta = Math.max(0, Math.round(scaledSizingText - scaledBaseText));
                 const postFoldPostReplay = Math.round(scaledSizingText + inboundImageTokens);
-                const postFoldPreReplayApprox = postFoldPostReplay + Math.round(preReplayedSavingsTokens * archiveSavingsScale);
+                const postFoldPreReplayApprox = postFoldPostReplay + preReplayedSavings;
                 if (reflectsReplay === true && tokenCount <= postFoldPreReplayApprox) {
                     return {
                         currentTokens: Math.max(0, tokenCount - ccrNewSavedTokens),
@@ -978,7 +925,7 @@ export async function prepareGoogle(
                 const adjustedTokenCount =
                     reflectsReplay === true
                         ? tokenCount
-                        : Math.max(0, tokenCount - Math.round(preReplayedSavingsTokens * archiveSavingsScale));
+                        : Math.max(0, tokenCount - preReplayedSavings);
                 const adjustedAfterCcr =
                     Math.max(0, adjustedTokenCount - ccrNewSavedTokens) + (reflectsReplay === true ? 0 : latchedScaledDelta);
                 // postFoldPostReplay is computed from sizingMessages AFTER ccrStoreNode
@@ -1010,10 +957,11 @@ export async function prepareGoogle(
             const rawCachedPrefix = session.stats.lastInputTokensSource === "usage" && session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : tokenCount;
             const bpRes = applyBatchPrunePass(egressMessages, {
                 config: effectiveBpConfig,
+                horizonTrial: adaptive?.horizonTrial,
                 ledger: bpLedger,
                 foldJustCommitted: hasPendingFoldPrune && foldFreeRewriteFromIndex !== undefined,
                 ...(foldFreeRewriteFromIndex !== undefined ? { freeRewriteFromIndex: foldFreeRewriteFromIndex } : {}),
-                savingsScale: archiveSavingsScale,
+                savingsScale: calibratedScale,
                 snipExcludeToolsOnlyAtHardCliff: true,
                 advanceTurn: internalRebuild !== true,
                 ...idleColdOpt,
@@ -1043,11 +991,14 @@ export async function prepareGoogle(
                 ...(crossFoldRereads && crossFoldRereads.size > 0 ? { crossFoldRereads } : {}),
                 estimateImageTokens: (info) => base64ImageCost(info.base64, imageBilling, imageCap),
             });
+            if (assessment && bpRes.horizonComparison) assessment.prune = bpRes.horizonComparison;
             if (bpRes.gateReason === "awaiting-compress") snipYieldedThisTurn = true;
+            const postSnipSaved = scaleBatchPruneSavings(bpRes.committedSavingsTokens, calibratedScale, bpRes.committedMediaSavingsTokens);
+            const postSnipUnreplayed = snipSizing.currentTokensReflectsReplay ? 0
+                : scaleBatchPruneSavings(bpRes.replayedSavingsTokens, calibratedScale, bpRes.replayedMediaSavingsTokens);
+            const postSnipTokens = Math.max(0, snipCurrentTokens - postSnipUnreplayed - postSnipSaved);
             if (bpRes.snipCommittedCount > 0 && bpRes.committedSavingsTokens > 0 && config.modelContextLimit > 0) {
-                const postSnipSaved = Math.round(bpRes.committedSavingsTokens * archiveSavingsScale);
-                const postSnipUnreplayed = snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale);
-                const postSnipUsageRatio = Math.max(0, snipCurrentTokens - postSnipUnreplayed - postSnipSaved) / config.modelContextLimit;
+                const postSnipUsageRatio = postSnipTokens / config.modelContextLimit;
                 const isSawtoothStreak = (bpRes.snipSawtoothStreak ?? 0) >= 2;
                 const clearGateWithRollback = () => {
                     const gateSnap = snapshotPressureNudgeGate(session);
@@ -1110,12 +1061,6 @@ export async function prepareGoogle(
                 delete session.transient.lastBatchPruneDeferredSig;
             }
             if (deferTruncateToPostSnip && !snipYieldedThisTurn) {
-                const postSnipTokens = Math.max(
-                    0,
-                    snipCurrentTokens
-                        - (snipSizing.currentTokensReflectsReplay ? 0 : Math.round(bpRes.replayedSavingsTokens * archiveSavingsScale))
-                        - Math.round(bpRes.committedSavingsTokens * archiveSavingsScale),
-                );
                 const prevTruncState = session.state;
                 const defTrunc = core.applyDeferredEmergencyTruncate({
                     messages: egressMessages,
@@ -1152,7 +1097,11 @@ export async function prepareGoogle(
         // drops the anchor), keeping ignored-nudge prefixes byte-identical.
         wireMessages = egressMessages;
         if (!isTitleGen) {
-            const latched = readAllLatchedEntries(session.metadata, session.transient);
+            const authoritative = recallOrigin && recallOrigin === session.meta.upstreamOrigin && !internalRebuild && session.inFlight <= 1;
+            const latched = googleHistoryLatches(session, originalMessages, recallOrigin, undefined,
+                authoritative && !preTurnRewriteHandled ? recallSample : undefined, foldBoundaryRecall);
+            // Invalidated facts no longer reach replay's missing-anchor check. Free their slots here.
+            if (authoritative && pruneUnverifiedRecallTails(session.metadata, latched) > 0) markDirty(session);
             if (latched.length > 0) {
                 const replay = replayLatchedNudgesToMessages(egressMessages, latched);
                 wireMessages = replay.messages as BiliMessage[];
@@ -1177,6 +1126,11 @@ export async function prepareGoogle(
         const coreGoogle = coreToGoogle(wireMessages, { model });
         rebuiltContents = recoverDroppedGoogleTrailingTurn(Array.isArray(parsed.contents) ? parsed.contents : [], coreGoogle, sessionId, log);
         recoveredTrailingTurn = rebuiltContents !== coreGoogle;
+        if (recoveredTrailingTurn) {
+            const last = rebuiltContents.length - 1;
+            rebuiltContents[last] = redactGoogleContents([rebuiltContents[last]!], resolvedCfg.ingestClean)[0]!;
+        }
+        if (isTitleGen) rebuiltContents = redactGoogleContents(rebuiltContents, resolvedCfg.ingestClean);
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
@@ -1230,6 +1184,13 @@ export async function prepareGoogle(
         if (!isTitleGen) {
             pruneExpiredRetrievals(session);
             const tailAnchorId = findGoogleNudgeAnchorId(egressMessages);
+            const appendHistory = (id: string, note: PendingNudgeLatch | undefined) => {
+                if (!note) return;
+                appendSanctionedTail(note.text);
+                pendingTailLatches.push(note);
+                attachedTailMessages.push({ id, role: "user", contentType: "text", text: note.text });
+            };
+            if (mainAgentTurn) appendHistory("acp_tail_checkpoint", checkpointTail(session, tailAnchorId, upstreamOrigin));
             const pending = snapshotPendingRetrievals(session);
             const shouldRedactTail =
                 resolvedCfg.compressAudit?.redactSecrets === true ||
@@ -1453,6 +1414,11 @@ export async function prepareGoogle(
                     }
                 }
             }
+            if (recallOrigin && !internalRebuild && !preTurnRewriteHandled && !recoveredTrailingTurn && !willInjectNudge &&
+                !pending.length && !dropNotes.length && !sanctionedTailTexts.length && !pendingMediaTailLatches.length) {
+                appendHistory("acp_tail_recall", historicalTail(session, originalMessages, egressMessages, tailAnchorId, recallOrigin,
+                    config.modelContextLimit * pressureExitPct - effectiveTokenCount, recallSample, foldBoundaryRecall));
+            }
         }
         if (willInjectNudge && !nudgeSuppressedBySameTurnSnip && turn.nudge) {
             const deliverNudgeText = (finalText: string): void => {
@@ -1533,10 +1499,22 @@ export async function prepareGoogle(
                 restoreNudgeStamps(session, nudgeStampsBefore);
             }
         }
-    } catch (err) {
+        if (assessment && session.state.lastPassIds === turn.state.lastPassIds) {
+            recordAdaptiveAssessment(session.metadata, assessment);
+            markDirty(session);
+        }
+    } catch {
         if (breakerRescueRollback && rollbackBreakerRescued(session)) breakerRescueRollback = false;
         if (bpRollback && rollbackBatchPruneSnapshot(session, bpRollback)) markDirty(session);
-        log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        log("warn", `[${sessionId}] kernel transform failed, using fallback with configured tool redaction`);
+        rebuiltContents = fallbackGoogleContents(Array.isArray(parsed.contents) ? parsed.contents : [],
+            (config as ResolvedKernelConfig).ingestClean, ingressOnFailure);
+        toolsOut = parsed.tools;
+        systemInstruction = parsed.systemInstruction;
+        wireMessages = [];
+        attachedRetrievals = attachedRetrievalNoteIds = undefined;
+        pendingNudgeLatch = undefined;
+        pendingTailLatches.length = pendingMediaTailLatches.length = attachedTailMessages.length = 0;
         processedMessages = [];
     }
 
@@ -1583,7 +1561,10 @@ export async function prepareGoogle(
     const willMarkDirty = !snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch;
     getStore().ingestRowsNow(session, { armSkip: willMarkDirty });
     if (willMarkDirty) markDirty(session);
-    return attachBatchPruneRollback({ body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, ...(snipYieldGrantedThisTurn ? { snipYieldGranted: true } : {}), nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared, bpRollback);
+    const ingressReceipt = isTitleGen ? undefined : projectedIngress(session.metadata, session.contentStore, processedMessages,
+        processedMessages.length && !recoveredTrailingTurn && recallOrigin
+            ? { ...recallSample, origin: recallOrigin, original: originalMessages } : undefined);
+    return attachBatchPruneRollback({ body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, ingressReceipt, originalMessages, judgeBaseline, protocol: "google", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, ...(snipYieldGrantedThisTurn ? { snipYieldGranted: true } : {}), nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, ...(sysPromptRollback ? { sysPromptRollback } : {}), ...(pressureNudgeGateRollback ? { pressureNudgeGateRollback } : {}), ...(breakerRescueRollback ? { breakerRescueRollback: true } : {}), prompts, surface, google: { system: googleClientSystem, model, ...(googleSystemParts ? { systemParts: googleSystemParts } : {}) }, systemNotes: sysNotes, ...(attachedRetrievals ? { attachedRetrievals } : {}), ...(attachedRetrievalNoteIds ? { attachedRetrievalNoteIds } : {}), ...(sanctionedRewrittenIds.length > 0 ? { sanctionedRewrittenIds } : {}), ...(sanctionedTailTexts.length > 0 ? { sanctionedTailTexts } : {}), ...(sanctionedLatchedTexts.length > 0 ? { sanctionedLatchedTexts } : {}), ...(sanctionedLatchedMediaFingerprints.length > 0 ? { sanctionedLatchedMediaFingerprints } : {}), ...(pendingNudgeLatch ? { pendingNudgeLatch } : {}), ...(pendingTailLatches.length > 0 ? { pendingTailLatches } : {}), ...(pendingMediaTailLatches.length > 0 ? { pendingMediaTailLatches } : {}), ...(attachedTailMessages.length > 0 ? { attachedTailMessages } : {}), renderTags: renderStrategy, ...(imageRescaleMs > 0 ? { imageRescaleMs } : {}) } as Prepared, bpRollback);
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
@@ -1597,15 +1578,34 @@ export function prepareGoogleCountTokens(
     log: (level: string, msg: string) => void,
     session: Session,
     model?: string,
+    mainAgent = true,
+    reconcileMode?: ProxyOptions["compress"]["reconcile"],
+    upstreamOrigin?: string,
+    opts?: ProxyOptions,
 ): Prepared {
     const sessionId = session.id;
+    const cfg = config as ResolvedKernelConfig;
     try {
-        const msgs = stabilizeGoogleStrippedMediaToolResults(session, googleToCore(parsed).msgs, { readonly: true }).messages;
-        // Read-only preview: the store rides in so placeholder substitution is
-        // counted, but nothing is adopted (state is discarded here too).
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session), absorbViewMode: "inline-summary" });
+        const declaredMax = parsed.generationConfig?.maxOutputTokens;
+        const title = typeof declaredMax === "number" && declaredMax <= 200;
+        const { ids, known, preview, rewrite } = previewGoogleIngress(
+            session, googleToCore(parsed).msgs, title, parsed.contents.length, reconcileMode);
+        const msgs = cfg.ingestClean?.enabled
+            ? cleanGoogleIngress(ids.messages, preview, cfg.ingestClean, known).messages
+            : ids.messages;
+        const replay = replayGooglePrunes(msgs, preview, cfg, new Set(preview.incomingImageIndex?.keys()));
+        // Preview includes placeholder substitution but discards the returned state.
+        const projected = replay?.messages ?? msgs;
+        const loop = ccrLoopConfig(session, config);
+        const allow = mainAgent && !title && rewrite === "none";
+        const images = allow && opts && loop.ccr?.compactCommands && cfg.adaptiveContext === "active"
+            ? imageReserveFor(preview, "google", parsed, opts, upstreamOrigin, model) : 0;
+        const turn = core.processTurn({ messages: projected, state: googleReplayState(preview, ids),
+            config: allow ? countPreviews(loop, projected, known, preview, model, upstreamOrigin, images) : loop, tokenCount: usageGradeInputBaseline(preview),
+            renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(preview), absorbViewMode: "inline-summary" });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
-        const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
+        const contents = redactGoogleContents(coreToGoogle(stripped as BiliMessage[], { model }), cfg.ingestClean);
+        const rebuilt: GoogleRequestBody = { ...parsed, contents };
         log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),
@@ -1617,10 +1617,10 @@ export function prepareGoogleCountTokens(
             compressInjected: false,
             countTokensProbe: true,
         };
-    } catch (err) {
-        log("warn", `[${sessionId}] countTokens prune failed, forwarding unchanged: ${String(err)}`);
+    } catch {
+        log("warn", `[${sessionId}] countTokens prune failed, using fallback with configured tool redaction`);
         return {
-            body: JSON.stringify({ ...parsed }),
+            body: JSON.stringify({ ...parsed, contents: redactGoogleContents(parsed.contents, cfg.ingestClean) }),
             session,
             processedMessages: [],
             originalMessages: [],

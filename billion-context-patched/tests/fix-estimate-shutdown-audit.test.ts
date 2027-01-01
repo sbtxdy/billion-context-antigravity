@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import {
+    currentContextObservation,
     noteOutboundContextEstimates,
     restoreOutboundContextEstimatesOnAbort,
     settleUsageReport,
@@ -255,6 +256,8 @@ test("AC-F1: in-loop Round 2 compress refreshes outbound estimate so post-fold t
         });
         assert.ok(r2Calls >= 2, `expected >=2 Round-2 fetchUpstream calls before abort, got ${r2Calls}`);
         assert.equal(sRetry.stats.contextTokensSource, "usage", "abort after Round-2 retry must still restore Round-1 usage snapshot");
+        assert.equal(currentContextObservation(sRetry)?.source, "usage");
+        assert.equal(currentContextObservation(sRetry)?.tokens, 180_000);
         assert.equal(usageAnchorCycleStale(sRetry.stats), false);
     } finally {
         await new Promise<void>((resolve) => retryUpstream.close(() => resolve()));
@@ -355,6 +358,8 @@ test("AC-F2: client mid-stream abort preserves prior usage anchor and estimate-g
         assert.ok(sess, "session created");
         assert.equal(sess.stats.lastInputTokens, 200_000);
         assert.equal(usageAnchorCycleStale(sess.stats), false);
+        const prior = currentContextObservation(sess);
+        assert.equal(prior?.source, "usage");
 
         // Turn 2 disconnects mid-stream right after first SSE bytes arrive.
         await new Promise<void>((resolve, reject) => {
@@ -379,6 +384,7 @@ test("AC-F2: client mid-stream abort preserves prior usage anchor and estimate-g
 
         assert.equal(usageAnchorCycleStale(sess.stats), false, "mid-stream client disconnect must not poison usageAnchorCycleStale");
         assert.equal(sess.stats.contextTokensSource, "usage");
+        assert.deepEqual(currentContextObservation(sess), prior, "save must see the original measurement including its generation");
         const nextVerdict = effectiveTokenCount(sess, makeLargeRawHistory(5, 2_000), 0);
         assert.equal(nextVerdict.source, "usage");
         assert.equal(nextVerdict.tokens, 200_000);

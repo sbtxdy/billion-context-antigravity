@@ -4,6 +4,7 @@ import {
     contentStoreStats,
     createContentStore,
     DEFAULT_CCR_CONFIG,
+    defaultCountTokens,
     noteRetrieval,
     RETRIEVE_TOOL_NAME,
     type Config as KernelConfig,
@@ -17,6 +18,7 @@ import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
 import { stateDir } from "./paths.js";
 import { restoreExportDirName } from "./image-restore.js";
+import { confirmReturns, rebindFeedbackSource, recordFoldReturn, recordIngressArchive, recordRetrieveResponse, type ReturnFeedback } from "./context-feedback.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
@@ -176,9 +178,23 @@ export function rebindClaimedMessageRefs(session: Session, claims: ReadonlyMap<s
         if (entry) {
             nextStore ??= { ...store, byRef: { ...store.byRef } };
             nextStore.byRef[ref] = { ...entry, rawId: newId };
+            rebindFeedbackSource(session.metadata, entry, newId);
         }
     }
-    if (nextRefs) session.state.messageRefs = nextRefs;
+    if (nextRefs) {
+        // The baseline may itself have no archive. Follow the surviving ref
+        // only on a verified one-to-one claim, without mutating prior snapshots.
+        const store = contentStoreOf(session);
+        for (const [ref, delta] of Object.entries(store.byRef)) {
+            if (!delta.baseId || nextRefs.byRaw[delta.baseId]) continue;
+            const baseRef = refs.byRaw[delta.baseId];
+            const rebound = baseRef && nextRefs.byRef[baseRef];
+            if (!rebound || rebound === delta.baseId) continue;
+            nextStore ??= { ...store, byRef: { ...store.byRef } };
+            nextStore.byRef[ref] = { ...nextStore.byRef[ref]!, baseId: rebound };
+        }
+        session.state.messageRefs = nextRefs;
+    }
     if (nextStore) {
         session.contentStore = nextStore;
         session.contentStoreDirty = true;
@@ -187,8 +203,9 @@ export function rebindClaimedMessageRefs(session: Session, claims: ReadonlyMap<s
 
 /** Adopt the store returned by kernel processTurn (append-only, first write
  *  wins — refs are never rewritten). Stats and the persist dirty flag move
- *  only when new entries appeared, so a no-growth turn costs nothing. */
-export function adoptContentStore(session: Session, store: MessageContentStore): void {
+ *  only when new entries appeared, so a no-growth turn costs nothing.
+ *  Stage ingress metrics until an upstream accepts these placeholders. */
+export function adoptContentStore(session: Session, store: MessageContentStore, source?: "ingress", scope?: string): void {
     const prev = session.contentStore;
     // #4788 phase-2 dropped prev can be a lazy re-materialize proxy whose disk
     // proof vanished after the drop (envelope lost/corrupted). Touching it
@@ -207,23 +224,17 @@ export function adoptContentStore(session: Session, store: MessageContentStore):
     }
     const added = !prev || prevRefs === null
         ? Object.entries(store.byRef)
-        : Object.entries(store.byRef).filter(([ref]) => !prevRefs!.has(ref));
+        : Object.entries(store.byRef).filter(([ref, entry]) => !prevRefs!.has(ref) ||
+            (prev.byRef[ref]?.foldBackupOnly && !entry.foldBackupOnly));
     session.contentStore = store;
     if (added.length === 0) return;
     let saved = 0;
     for (const [ref, entry] of added) {
-        const placeholder = buildStoredPlaceholder({
-            ref,
-            kind: entry.kind,
-            tokens: entry.tokens,
-            head: entry.head,
-            command: entry.command,
-            lines: entry.lines,
-            preview: entry.preview,
-            previewTier: entry.previewTier,
-            retrieveToolName: retrieveToolName(session),
-        });
-        saved += Math.max(0, entry.chars - Buffer.byteLength(placeholder, "utf8"));
+        const placeholder = buildStoredPlaceholder({ ...entry, ref, retrieveToolName: retrieveToolName(session) });
+        if (!prevRefs?.has(ref)) saved += Math.max(0, entry.chars - Buffer.byteLength(placeholder, "utf8"));
+        if (source === "ingress" && (!prev || prevRefs)) {
+            recordIngressArchive(session.metadata, entry, placeholder, { scope });
+        }
     }
     session.stats.storedBytes = contentStoreStats(store).totalChars;
     session.stats.storeBytesSaved = (session.stats.storeBytesSaved ?? 0) + saved;
@@ -264,7 +275,10 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
  *  resets. */
 const REPEAT_SLICE_EXPORT_THRESHOLD = 3;
 
-export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
+export function executeRetrieve(
+    args: Record<string, unknown>, session: Session, messages = session.lastMessages ?? [],
+    pending?: ReturnFeedback[], replyTokens?: number,
+): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const ref = normalizeRetrieveRef(args.ref);
     if (!ref) {
@@ -324,17 +338,25 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
             ...(exportedPath !== undefined ? { exportedPath } : {}),
         };
     }
+    // Keep the same budget on export failure. A plain retry must not restore
+    // the full slice or charge a read for a result we had to pause.
+    const request = {
+        store, ref: effectiveRef, inlineTokenLimit, ...sliceArgs,
+        sliceTokenBudget: replyTokens === undefined ? undefined : Math.max(0, replyTokens - defaultCountTokens(redirectNote)),
+    };
     const result = applyRetrieve({
-        store,
-        ref: effectiveRef,
-        exportDir: retrievalExportDir(session.id),
-        ...(inlineTokenLimit !== undefined ? { inlineTokenLimit } : {}),
+        ...request, exportDir: retrievalExportDir(session.id),
         ...(hasSlice && nextSliceCount >= REPEAT_SLICE_EXPORT_THRESHOLD
             ? { exportAlongsideSlice: true, repeatCount: nextSliceCount }
             : {}),
         ...(nextExactCount >= 2 ? { exactRepeatCount: nextExactCount, retrieveToolName: toolName } : {}),
-        ...sliceArgs,
     });
+    // Whole originals and file receipts are indivisible. Never truncate a
+    // path, untrusted-data frame or diagnostic to fit the remainder.
+    if ((!result.ok && result.reason === "slice-budget") ||
+        (result.ok && replyTokens !== undefined && defaultCountTokens(redirectNote + result.toolResultText) > replyTokens)) {
+        return toolOk(`[${toolName} PAUSED: result exceeds the remaining inline retrieval budget. Use a smaller slice or the information already returned.]`);
+    }
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${effectiveRef}: miss (${result.reason})`);
@@ -343,19 +365,24 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     session.stats.retrieveHits = (session.stats.retrieveHits ?? 0) + 1;
     session.state = noteRetrieval(session.state);
     recordRetrieveHit(session, effectiveRef);
+    const delivered = (text: string, inlineBody: string | null) => {
+        const receipt = redirectNote + text;
+        recordRetrieveResponse(session.metadata, messages, result.entry, receipt, inlineBody, pending);
+        return toolOk(receipt);
+    };
     const isOutOfRangeSlice =
         hasSlice
         && result.text === ""
         && result.toolResultText.includes("· out of range:");
     if (isOutOfRangeSlice) {
         const plain = result.export !== undefined
-            ? applyRetrieve({ store, ref: effectiveRef, ...sliceArgs })
+            ? applyRetrieve(request)
             : result;
         const text = plain.ok ? plain.toolResultText : result.toolResultText;
         recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, result.entry.hash);
         session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${effectiveRef} (${result.entry.tokens} tok, ${result.entry.chars} chars, out-of-range slice)`);
-        return toolOk(`${redirectNote}${text}`);
+        return delivered(text, "");
     }
     if (hasSlice) {
         recordSessionHashCount(sliceRetrieveCountsBySession, session, effectiveRef, result.entry.hash);
@@ -363,12 +390,12 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     if (result.export !== undefined && !writeRetrievalExport(result.export)) {
         if (hasSlice) {
             // Degrade cleanly to the requested inline slice without a dead file pointer.
-            const fallback = applyRetrieve({ store, ref: effectiveRef, ...sliceArgs });
+            const fallback = applyRetrieve(request);
             if (fallback.ok) {
                 recordSessionHashCount(exactRetrieveCountsBySession, session, exactKey, fallback.entry.hash);
                 session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
                 loggerLog("info", `[ccr] retrieve ${effectiveRef} (${fallback.entry.tokens} tok, ${fallback.entry.chars} chars, repeat-slice export failed — delivered slice only)`);
-                return toolOk(`${redirectNote}${fallback.toolResultText}`);
+                return delivered(fallback.toolResultText, fallback.text);
             }
         }
         // The pointer names a file we could not write — degrade to a bounded
@@ -385,7 +412,7 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
     loggerLog("info", `[ccr] retrieve ${effectiveRef} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
     return {
-        ...toolOk(`${redirectNote}${result.toolResultText}`),
+        ...delivered(result.toolResultText, result.export && (!hasSlice || !result.text.trim()) ? null : result.text),
         ...(result.export ? { exportedPath: result.export.path } : {}),
     };
 }
@@ -467,6 +494,14 @@ export function snapshotPendingRetrievals(session: Session): PendingRetrieval[] 
     return carrierOf(session).slice();
 }
 
+function rangeReturnTokens(items: readonly PendingRetrieval[], requested?: ReadonlySet<string>): number {
+    let tokens = 0;
+    for (const p of items) {
+        if (!p.ccr && p.ref.startsWith("acp_retrieved_range_") && (!requested || requested.has(p.ref))) tokens += p.tokens;
+    }
+    return tokens;
+}
+
 /** Confirmed upstream success: remove the delivered refs from carrier + ledger
  *  and count them. Idempotent (a concurrent prior removal is a no-op). */
 export function commitRetrievals(session: Session, refs: Iterable<string>): void {
@@ -480,6 +515,7 @@ export function commitRetrievals(session: Session, refs: Iterable<string>): void
     if (inCarrier.length === 0 && inLedger.length === 0) return;
     session.pendingRetrievals = carrier.filter((p) => !reqSet.has(p.ref));
     session.metadata.ccrUndelivered = ledger.filter((e) => !reqSet.has(e.ref));
+    recordFoldReturn(session.metadata, rangeReturnTokens(inCarrier));
     // Only CCR retrieves count as delivered; plain carriers (#1207 range restore) are removed without touching the metric.
     const ccr = new Set<string>([...inCarrier.filter((p) => p.ccr).map((p) => p.ref), ...inLedger.map((e) => e.ref)]);
     if (ccr.size > 0) session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + ccr.size;
@@ -613,6 +649,7 @@ export function commitRetrievalNotes(session: Session, ids: Iterable<string>): v
 }
 
 export interface CommittedRetrievalRollback {
+    rangeReturn?: { epoch: unknown; tokens: number };
     deferredItems: PendingRetrieval[];
     deliveredDeferredKeys: Array<{ callKey: string; hash: string }>;
     ccrRefs: string[];
@@ -659,12 +696,22 @@ export function commitRetrievalsWithRollback(
             recordJustDeliveredDeferredRetrieveKey(session, item.retrieveDedup.callKey, item.retrieveDedup.hash);
         }
     }
+    const rangeTokens = requestedRefs.length > 0 ? rangeReturnTokens(carrier, reqSet) : 0;
     if (requestedRefs.length > 0) commitRetrievals(session, requestedRefs);
     if (requestedNotes.length > 0) commitRetrievalNotes(session, requestedNotes);
-    if (deferredItems.length === 0 && ccrRefs.length === 0 && notes.length === 0) {
+    if (deferredItems.length === 0 && ccrRefs.length === 0 && notes.length === 0 && !rangeTokens) {
         return undefined;
     }
-    return { deferredItems, deliveredDeferredKeys, ccrRefs, ccrTokens, notes };
+    const rb: CommittedRetrievalRollback = { deferredItems, deliveredDeferredKeys, ccrRefs, ccrTokens, notes };
+    if (rangeTokens) rb.rangeReturn = { epoch: session.metadata.contextFeedback, tokens: rangeTokens };
+    return rb;
+}
+
+export function rollbackRangeFeedback(session: Session, rb: CommittedRetrievalRollback): boolean {
+    if (!rb.rangeReturn || rb.rangeReturn.epoch !== session.metadata.contextFeedback) return false;
+    recordFoldReturn(session.metadata, -rb.rangeReturn.tokens);
+    delete rb.rangeReturn;
+    return true;
 }
 
 /** Restore items consumed optimistically at 2xx headers when the response body
@@ -676,7 +723,9 @@ export function rollbackCommittedRetrievals(
     rb: CommittedRetrievalRollback,
     reason: string,
 ): boolean {
-    let mutated = false;
+    // Header success is provisional. A late failure must not debit a new
+    // post-checkpoint epoch or roll back a second delivery of the same range.
+    let mutated = rollbackRangeFeedback(session, rb);
     if (rb.deliveredDeferredKeys.length > 0) {
         rollbackJustDeliveredDeferredRetrieveKeys(session, rb.deliveredDeferredKeys);
     }
@@ -718,11 +767,15 @@ export function rollbackCommittedRetrievals(
 /** Proxy-mode drain: ack + injection are composed within ONE response flow (no
  *  cross-request window), so draining commits delivery immediately. Preserves
  *  the four-wire proxy happy path and ack/injection pairing. */
-export function drainPendingRetrievals(session: Session): CoreMessage[] {
+export function drainPendingRetrievals(session: Session, pending?: ReturnFeedback[]): CoreMessage[] {
     pruneExpiredRetrievals(session);
     const items = carrierOf(session).slice();
     if (items.length === 0) return [];
     session.pendingRetrievals = [];
+    const returns = items.flatMap(i => i.returnFeedback ?? []);
+    if (pending) pending.push(...returns);
+    else confirmReturns(session.metadata, returns);
+    recordFoldReturn(session.metadata, rangeReturnTokens(items), pending);
     commitRetrievals(session, items.map((i) => i.ref));
     return items.map((i) => i.injection);
 }

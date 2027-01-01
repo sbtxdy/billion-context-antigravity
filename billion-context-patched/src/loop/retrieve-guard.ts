@@ -1,4 +1,7 @@
+import { defaultCountTokens } from "acp-kernel";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+import type { Session } from "../session.js";
+import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
 
 export const IN_TURN_PER_REF_RETRIEVE_LIMIT = 5;
 const IN_TURN_MAX_RETRIEVE_HITS = 8;
@@ -10,6 +13,31 @@ function resolveInlineTokenCap(maxInlineTokens?: number): number {
     return typeof maxInlineTokens === "number" && Number.isFinite(maxInlineTokens) && maxInlineTokens > 0
         ? Math.floor(maxInlineTokens)
         : IN_TURN_MAX_INLINE_RETRIEVE_TOKENS;
+}
+
+/** The turn total already includes this round's calls. Convert its remaining
+ *  allowance to local tokens once, then reserve the arguments before slicing. */
+export function planInlineRetrieve(
+    used: number, argumentsText: string, session: Session, model: unknown, origin?: string, maxInlineTokens?: number,
+) {
+    const { stats } = session;
+    const factor = currentCalibrationFactor(stats, model ?? session.metadata?.lastModel);
+    const calFactor = Math.min(2, Math.max(1, applyEstimateCalibration(1, factor, stats.calibratedEstimateOrigin, origin)));
+    const available = Math.floor((resolveInlineTokenCap(maxInlineTokens) - used) / calFactor);
+    return { calFactor, replyTokens: Math.max(0, available - defaultCountTokens(argumentsText)) };
+}
+
+function retrieveControlNotice(toolName: string, result: ProxyToolResult): boolean {
+    return result.text.startsWith(`[${toolName} skipped:`) || result.text.startsWith(`[${toolName} PAUSED`) ||
+        result.text.startsWith(`[${toolName} BLOCKED`);
+}
+
+export function deliveredRetrieve(toolName: string, result: ProxyToolResult): boolean {
+    return result.outcome === "success" && !retrieveControlNotice(toolName, result);
+}
+
+export function inlineRetrieveTokens(argumentsText: string, receipt: string, calFactor: number): number {
+    return Math.ceil((defaultCountTokens(argumentsText) + defaultCountTokens(receipt)) * calFactor);
 }
 
 interface TurnRetrieveBudgetState {
@@ -167,12 +195,12 @@ export function recordExecutedProxyToolOutcome(input: {
     if (isRetrieveCall && rawRetrieveRef && result.exportedPath) {
         state.exportedPathByRef.set(rawRetrieveRef, result.exportedPath);
     }
-    if (isRetrieveCall && result.outcome === "success" && !result.text.startsWith(`[${toolName} skipped:`)) {
+    if (isRetrieveCall && deliveredRetrieve(toolName, result)) {
         state.hits += 1;
         roundState.executedRetrieve = true;
         roundState.executedUsefulWork = true;
         roundState.lastDeliveredRetrieveIdx = input.resultIndex;
-        const estInlineTok = Math.ceil(((result.text.length + input.argumentsText.length) / 4) * input.calFactor);
+        const estInlineTok = inlineRetrieveTokens(input.argumentsText, result.text, input.calFactor);
         roundState.retrievedInlineTokens += estInlineTok;
         state.inlineTokens += estInlineTok;
         if (rawRetrieveRef) {
@@ -180,7 +208,7 @@ export function recordExecutedProxyToolOutcome(input: {
         }
         return;
     }
-    if (isRetrieveCall && (result.text.startsWith(`[${toolName} skipped:`) || result.text.startsWith(`[${toolName} BLOCKED:`))) {
+    if (isRetrieveCall && retrieveControlNotice(toolName, result)) {
         roundState.hadPausedOrSkipped = true;
         return;
     }

@@ -133,6 +133,7 @@ function writeLegacyEnvelope(
         title?: string;
         metadata?: Record<string, unknown>;
         blocks?: unknown[];
+        blockContents?: Record<string, unknown>;
         lastMessages?: unknown[];
         withCompanion?: boolean;
     },
@@ -151,6 +152,7 @@ function writeLegacyEnvelope(
             stats: { requests: 2, contextTokens: 500, lastInputTokens: 500 },
             metadata: { rawInputTokens: 500, ...(opts?.metadata ?? {}) },
             state: { blocks: opts?.blocks ?? [], nextBlockId: (opts?.blocks?.length ?? 0) + 1 },
+            blockContents: opts?.blockContents,
             ...(opts?.lastMessages ? { lastMessages: opts.lastMessages } : {}),
         },
     };
@@ -313,6 +315,31 @@ test("Wave 4.5 detection: identifies Antigravity subagent and /swarm dispatches 
     assert.equal(isEphemeralSubagentSession({ sessionId: parentUuid, lastMessages: systemNoticeThenUserReq.contents }), false);
     assert.equal(isEphemeralSubagentSession({ sessionId: parentUuid, lastMessages: coordTurn2Req.contents }), false);
     assert.equal(isEphemeralSubagentSession({ sessionId: childUuid, lastMessages: subagentReq.contents }), true);
+});
+
+test("Manual safe GC coalesces without deleting legacy subagent blocks or orphan contents", async () => {
+    const dir = makeTempDir("bili-safe-subagent-gc-");
+    const now = Date.now();
+    const old = now - 20 * HOUR_MS;
+    const metadata = { antigravitySubagent: true };
+    const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
+    try {
+        const folded = writeLegacyEnvelope(dir, "safe-folded", old, { metadata, blocks: [{ active: false }], withCompanion: true });
+        const orphan = writeLegacyEnvelope(dir, "safe-orphan", old, {
+            metadata, blockContents: { b1: { one: null, full: { text: "retained", count: 1 } } },
+        });
+        const plain = writeLegacyEnvelope(dir, "safe-plain", old, { metadata });
+        const opts = { dir, store, now, forceEnabled: true, subagentMaxAgeHours: 18, maxAgeDaysWithBlocks: null };
+        const [a, b] = await Promise.all([gcSessionFiles(opts), gcSessionFiles(opts)]);
+        assert.equal(a, b);
+        assert.equal(a.removed, 1);
+        assert.equal(existsSync(plain.file), false);
+        assert.ok(existsSync(folded.file) && existsSync(folded.companion!));
+        assert.ok(existsSync(orphan.file));
+    } finally {
+        store.closeQuietly();
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("Wave 4.5 legacy JSON GC: sweeps 20h subagents + companions/exports while keeping parents, fresh, live, pending, and forked", async () => {

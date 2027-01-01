@@ -201,7 +201,7 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
         return grouped;
     }
 
-    function renderGrouped(tb, rows, childOnly, sessionRow, expandedParents, reRender) {
+    function renderGrouped(tb, rows, childOnly, appendFamily, reRender) {
         var entries = [];
         if (childOnly) {
             rows.forEach(function (s) { entries.push({ root: s, kids: [] }); });
@@ -298,30 +298,7 @@ export const WEB_CLIENT_WAVE48_HELPER = String.raw`function (deps) {
 
             if (collapsed) return;
             grp.entries.forEach(function (entry) {
-                var rtr = sessionRow(entry.root, false);
-                if (entry.kids.length > 0) {
-                    var open = expandedParents.has(entry.root.id);
-                    var btn = document.createElement("button");
-                    btn.type = "button";
-                    btn.className = "child-toggle";
-                    btn.textContent = (open ? "▾ " : "▸ ") + t("ses.children_toggle", { n: entry.kids.length });
-                    btn.addEventListener("click", function (ev) {
-                        if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
-                        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-                        if (open) expandedParents.delete(entry.root.id);
-                        else expandedParents.add(entry.root.id);
-                        reRender();
-                    });
-                    if (rtr.firstElementChild) rtr.firstElementChild.appendChild(btn);
-                }
-                tb.appendChild(rtr);
-                if (entry.kids.length > 0 && expandedParents.has(entry.root.id)) {
-                    entry.kids.forEach(function (c) {
-                        var ctr = sessionRow(c, false);
-                        ctr.classList.add("child-row");
-                        tb.appendChild(ctr);
-                    });
-                }
+                appendFamily(tb, entry.root, entry.kids);
             });
         });
     }

@@ -1,11 +1,12 @@
 import type http from "node:http";
 import { type CompressionCore, type Config, type CoreMessage, type PriceProfile, defaultPrompts } from "acp-kernel";
-import { type BiliMessage } from "acp-kernel/wire";
+import { type BiliMessage, type GooglePart } from "acp-kernel/wire";
 import { captureHandoffJson, type createHandoffReply } from "./handoff-response.js";
 import { activeSanctionedRewriteIds } from "../invariant-judge.js";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
-import { settleUsageReport } from "../cache-ledger.js";
-import { warnCacheCollapse } from "../cache-warn.js";
+import { capturedBilling } from "../cache-ledger.js";
+import { settleAndWarnCacheCollapse } from "../cache-warn.js";
+import { googleSavingsScale } from "./google-ingress.js";
 import { resolveCompress, type ResolvedKernelConfig } from "../compress-settings.js";
 import { applyLiveZoneIngestClean, normalizeIngestCleanLedger } from "../ingest-clean.js";
 import { applyBatchPrunePass, normalizeBatchPruneLedger, replayBatchPruneCommitted } from "../batch-prune.js";
@@ -13,6 +14,7 @@ import { findFoldFreeRewriteFromIndex } from "../batch-prune-policy.js";
 import { buildAbsorbSystemPrompt, buildCompressSystemPrompt, coreMessageTimestamps, messageTimestampSections, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { type ProxyOptions } from "../config.js";
+import { acknowledgesGoogleInput, confirmIngress, confirmReturns, type ReturnFeedback } from "../context-feedback.js";
 import { base64ImageCost, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
 import { createGoogleAdapter, pickAdapter, runCompressLoop, type LoopCtx } from "../loop/index.js";
@@ -28,7 +30,8 @@ import type { SkippedProxyInfo } from "../upstream-fail.js";
 import { usageOutputTotal, usageTotals } from "../util.js";
 import { billOutputUsage } from "../billing.js";
 import { buildForwardHeaders } from "./headers.js";
-import { compressFoldSignature, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, readAllLatchedEntries, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { compressFoldSignature, pruneLatchedMediaTails, pruneLatchedNudges, pruneLatchedTails, replayLatchedNudgesToMessages } from "../nudge-latch.js";
+import { googleHistoryLatches } from "./google-history.js";
 import { findCrossFoldRereadMatches } from "../cross-fold-reread.js";
 import { awaitDrain, dumpStreamToFile } from "./stream-io.js";
 import type { resolveUpstream } from "./routing.js";
@@ -51,6 +54,7 @@ function createRewriteCtx(
         core,
         config,
         messages: prepared.originalMessages,
+        feedbackMessages: prepared.processedMessages,
         session: prepared.session,
         log: (msg: string) => log(msg.startsWith("[warn:") ? "warn" : "info", `[${prepared.session.id}] ${msg}`),
         debug: opts.debug,
@@ -83,7 +87,7 @@ interface RunStreamingCompressLoopInput {
     responseBody: ReadableStream<Uint8Array>;
     clientAbort: AbortController;
     nudgeTracker: NudgeBookingTracker;
-    finalizeAttachedRetrievals: () => void;
+    finalizeAttachedRetrievals: (accepted?: boolean) => void;
     rollbackAttachedRetrievals: (reason: string) => void;
     clearUpstreamTimer: () => void;
     dumpRaw?: Promise<void>;
@@ -238,6 +242,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                                 ...(foldFreeRewriteFromIndex !== undefined ? { freeRewriteFromIndex: foldFreeRewriteFromIndex } : {}),
                                 advanceTurn: false,
                                 cachedPrefixTokens: cachedPrefix,
+                                savingsScale: googleSavingsScale(prepared.session, prepared.model ?? prepared.google?.model, targetOrigin),
                                 priceProfile: prepared.session.metadata.cachePriceProfile as PriceProfile | undefined,
                                 recoverableRefs,
                                 refByRawId: prepared.session.state.messageRefs.byRaw,
@@ -340,7 +345,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                             );
                         }
                     }
-                    const loopLatched = readAllLatchedEntries(prepared.session.metadata, prepared.session.transient);
+                    const loopLatched = googleHistoryLatches(prepared.session, prepared.originalMessages, targetOrigin, prepared.sanctionedLatchedTexts ?? []);
                     if (loopLatched.length > 0) {
                         out = replayLatchedNudgesToMessages(out, loopLatched).messages as BiliMessage[];
                     }
@@ -369,7 +374,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
         let baseLoopMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
         let pendingInitNudgeTail: BiliMessage[] = [];
         if (prepared.protocol === "google") {
-            const initLatched = readAllLatchedEntries(prepared.session.metadata, prepared.session.transient);
+            const initLatched = googleHistoryLatches(prepared.session, prepared.originalMessages, targetOrigin, prepared.sanctionedLatchedTexts ?? []);
             if (initLatched.length > 0) {
                 baseLoopMessages = replayLatchedNudgesToMessages(baseLoopMessages, initLatched).messages as BiliMessage[];
             }
@@ -393,8 +398,8 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             if (!fromMeta || fromMeta.size === 0) return loopSanctionedRewriteIds;
             return new Set([...fromMeta, ...loopSanctionedRewriteIds]);
         };
-        const settleStreamTurn = (outcome: "clean" | "truncated"): void => {
-            finalizeAttachedRetrievals();
+        const settleStreamTurn = (outcome: "clean" | "truncated", accepted = true): void => {
+            finalizeAttachedRetrievals(accepted);
             const foldHappened = foldCommittedInTurn || compressFoldSignature(prepared.session.state) !== foldSigBeforeTurn;
             if (settleGoogleTurn(prepared, { sendSeq: mySendSeq, foldHappened, outcome })) {
                 markDirty(prepared.session);
@@ -420,9 +425,11 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
             ...(resolvedLoopCompress.deferInLoopFoldRefresh === true ? { deferInLoopFoldRefresh: true } : {}),
             ...(prepared.continuationReplay === true ? { continuationReplay: true } : {}),
             sanctionedRewriteIds,
-            onTurnCleanComplete: () => {
+            ingressReceipt: prepared.ingressReceipt,
+            onReplacedInputAccepted: () => finalizeAttachedRetrievals(true),
+            onTurnCleanComplete: (accepted) => {
                 nudgeTracker.settle(prepared);
-                settleStreamTurn("clean");
+                settleStreamTurn("clean", accepted);
             },
             onTurnTruncatedComplete: () => settleStreamTurn("truncated"),
             onTurnDelivered: () => {
@@ -447,7 +454,7 @@ export async function runStreamingCompressLoop(input: RunStreamingCompressLoopIn
                 headers: reqHeaders,
                 model: throttleModel,
                 wireTransform: v1Helpers.wireTransform,
-                responseStreamTransform: v1Active ? v1UnwrapStream : undefined,
+                responseStreamTransform: v1Active ? (stream) => v1UnwrapStream(stream, v1Helpers.observeResponse) : undefined,
                 wrapRunawayGuard,
                 ...(mySendSeq > 0 ? { sendSeq: mySendSeq } : {}),
             },
@@ -511,7 +518,7 @@ interface HandleNonStreamingRewriteInput {
     responseBody: ReadableStream<Uint8Array>;
     clientAbort: AbortController;
     nudgeTracker: NudgeBookingTracker;
-    finalizeAttachedRetrievals: () => void;
+    finalizeAttachedRetrievals: (accepted?: boolean) => void;
     rollbackAttachedRetrievals: (reason: string) => void;
     clearUpstreamTimer: () => void;
 }
@@ -575,6 +582,7 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
             throw err;
         }
         let text = Buffer.from(buf).toString("utf8");
+        const pendingReturns: ReturnFeedback[] = [];
         try {
             let json = JSON.parse(text) as Record<string, unknown>;
             const rawUsage = json.usageMetadata ?? json.usage;
@@ -590,43 +598,46 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
                 u.thoughtsTokenCount > 0
                     ? u.thoughtsTokenCount
                     : 0;
-            const prevInputForWarn = prepared.session.stats.lastInputTokens;
             if (billed > 0 || reportedCached !== null) {
                 const settleModel = typeof prepared.model === "string" && prepared.model !== "" ? prepared.model
                     : typeof prepared.google?.model === "string" && prepared.google.model !== "" ? prepared.google.model
                     : extractModelFromBody(wireBody);
-                settleUsageReport(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
-                if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached, prevInputForWarn);
-                const hitPct = reportedCached !== null && billed > 0 ? Math.round((100 * reportedCached) / billed) : undefined;
-                loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${foldNew ? " fold=new" : ""}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
+                const settledCached = settleAndWarnCacheCollapse(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
+                const hitPct = settledCached !== null && billed > 0 ? Math.round((100 * settledCached) / billed) : undefined;
+                loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${settledCached} (cache hit ${hitPct}%)`}${foldNew ? " fold=new" : ""}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
             } else {
                 diagnoseSuccessWithoutUsage(prepared.session, "proxy-json");
                 releaseNudgeHold(prepared.session);
             }
             if (typeof out === "number") {
                 prepared.session.stats.outputTokens += out;
-                billOutputUsage(prepared.session, out);
+                billOutputUsage(prepared.session, out, capturedBilling(prepared.session));
             }
             if (thoughts > 0) {
                 prepared.session.stats.thinkingTokens = (prepared.session.stats.thinkingTokens ?? 0) + thoughts;
             }
             let nonStreamValidCompletion = false;
+            // The proxy-only rewrite replaces even malformed finishes with STOP.
+            // Only the original candidate can establish a valid tool response.
+            const candidates = Array.isArray(json.candidates) ? json.candidates : [];
+            const first = candidates[0] as { finishReason?: unknown; error?: unknown; content?: { parts?: GooglePart[] } } | undefined;
+            const readFinish = () => typeof first?.finishReason === "string" ? first.finishReason.toUpperCase() : "";
+            const hasErrorPayload = json.error !== undefined || candidates.length === 0;
+            const canReturn = prepared.protocol === "google" && !hasErrorPayload && first?.error === undefined &&
+                acknowledgesGoogleInput(first?.finishReason);
             await withSessionLock(prepared.session, async () => {
+                if (canReturn && !clientAbort.signal.aborted) confirmIngress(prepared.session.metadata, prepared.ingressReceipt);
                 const foldSigBeforeNonStream = compressFoldSignature(prepared.session.state);
-                await rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal);
+                await rewriteGoogleJsonResponseAsync(json, { ...ctx, upstreamOrigin: targetOrigin, model: prepared.model ?? prepared.google?.model }, clientAbort.signal, pendingReturns);
                 if (prepared.protocol === "google" && !clientAbort.signal.aborted) {
                     const foldHappened = compressFoldSignature(prepared.session.state) !== foldSigBeforeNonStream;
-                    const rec = json as Record<string, unknown>;
-                    const candidates = Array.isArray(rec.candidates) ? rec.candidates : [];
-                    const firstCand = candidates[0] as Record<string, unknown> | undefined;
-                    const finishReason = typeof firstCand?.finishReason === "string" ? firstCand.finishReason.toUpperCase() : "";
-                    const hasErrorPayload = rec.error !== undefined || candidates.length === 0;
+                    const finishReason = readFinish();
                     const isErrorFinish = NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS.has(finishReason);
                     const isMaxTokens = !hasErrorPayload && finishReason === "MAX_TOKENS";
                     const cleanJsonCompletion = !hasErrorPayload && !isMaxTokens && !isErrorFinish;
                     nonStreamValidCompletion = foldHappened || cleanJsonCompletion;
                     if (nonStreamValidCompletion || isMaxTokens) {
-                        finalizeAttachedRetrievals();
+                        finalizeAttachedRetrievals(canReturn);
                         settleGoogleTurn(prepared, {
                             sendSeq: mySendSeq,
                             foldHappened,
@@ -644,8 +655,21 @@ export async function handleNonStreamingRewrite(input: HandleNonStreamingRewrite
                 nonStreamSettled = true;
                 nudgeTracker.settle(prepared);
             }
-            res.end(JSON.stringify(json));
+            // In this lane the appended note goes straight to the client. The
+            // v1 framer forwards the end callback after writing the envelope.
+            const note = pendingReturns.length && canReturn ? first?.content?.parts?.at(-1)?.text : undefined;
+            const payload = JSON.stringify(json);
+            if (typeof note === "string" && note.trim() && !clientAbort.signal.aborted && !res.destroyed && !res.writableEnded) {
+                const { session } = prepared;
+                res.end(payload, (err?: Error) => {
+                    if (!err && res.writableFinished && !res.destroyed && !clientAbort.signal.aborted &&
+                        confirmReturns(session.metadata, pendingReturns)) markDirty(session);
+                });
+            } else {
+                res.end(payload);
+            }
         } catch {
+            pendingReturns.length = 0;
             res.end(text);
         }
     } finally {

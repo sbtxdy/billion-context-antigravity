@@ -64,6 +64,10 @@ export function buildRecord(session: Session, storageMode: "legacy" | "shadow" |
             : undefined)
         : boundedFoldedSnapshot(session);
     const observation = currentContextObservation(session);
+    // A compression credit makes the *net size* an estimate, but that send
+    // still settled. Preserve the usage freshness marker for this baseline.
+    const settled = observation && session.stats.contextTokensSource === "usage" && session.stats.lastInputTokensSource === "usage" &&
+        observation.tokens === session.stats.lastInputTokens && observation.tokens === session.stats.contextTokens;
     if (session.pluginSnapshot && session.contentStore) {
         const previous = session.metadata.publicSnapshotStoredRefs;
         session.metadata.publicSnapshotStoredRefs = [...new Set([
@@ -80,7 +84,7 @@ export function buildRecord(session: Session, storageMode: "legacy" | "shadow" |
         id: session.id,
         meta: { ...session.meta },
         // Credits are one-shot and are not restored; persist the effective view instead.
-        stats: { ...session.stats, ...(observation ? { contextTokens: observation.tokens, contextTokensSource: observation.source } : {}) },
+        stats: { ...session.stats, ...(observation ? { contextTokens: observation.tokens, contextTokensSource: settled ? "usage" : observation.source } : {}) },
         messages: snapshot,
         messagesFolded: snapshot ? true : undefined,
         // #2077: the raw snapshot is persisted lazily — only once it becomes an
@@ -231,6 +235,9 @@ export function buildSession(parsed: PersistedSession): Session {
             // EMERGENCY ghosts, #2122 incident). Restored with the same validation
             // discipline as the entries above: corrupt values are rejected outright.
             localInputEstimate: typeof stats.localInputEstimate === "number" && Number.isFinite(stats.localInputEstimate) && stats.localInputEstimate > 0 ? stats.localInputEstimate : undefined,
+            contextEstimateTokens: typeof stats.contextEstimateTokens === "number" && Number.isFinite(stats.contextEstimateTokens) && stats.contextEstimateTokens >= 0 ? stats.contextEstimateTokens : undefined,
+            contextEstimateCalibrated: typeof stats.contextEstimateCalibrated === "boolean" ? stats.contextEstimateCalibrated : undefined,
+            lastUsagePayloadUpper: typeof stats.lastUsagePayloadUpper === "number" && Number.isFinite(stats.lastUsagePayloadUpper) && stats.lastUsagePayloadUpper > 0 ? stats.lastUsagePayloadUpper : undefined,
             lastUsageGradeTokens: typeof stats.lastUsageGradeTokens === "number" && Number.isFinite(stats.lastUsageGradeTokens) && stats.lastUsageGradeTokens >= 0 ? stats.lastUsageGradeTokens : undefined,
             lastInputTokensOrigin: typeof stats.lastInputTokensOrigin === "string" && stats.lastInputTokensOrigin.trim().length > 0 ? stats.lastInputTokensOrigin : undefined,
             lastInputTokensModel: typeof stats.lastInputTokensModel === "string" && stats.lastInputTokensModel.trim().length > 0 ? stats.lastInputTokensModel : undefined,

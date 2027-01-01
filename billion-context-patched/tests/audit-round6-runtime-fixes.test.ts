@@ -27,6 +27,7 @@ import {
     createBatchPruneLedger,
 } from "../src/batch-prune.ts";
 import {
+    currentContextObservation,
     getCacheLedger,
     noteForwardedBody,
     settleUsageReport,
@@ -195,6 +196,8 @@ test("Fix 1: deferInLoopFoldRefresh keeps warm pre-fold prefix on Round 2 and pr
             210_000 - session.stats.compressCreditTokens,
             "persistentBaseline restore must deduct deferred compressCreditTokens instead of overwriting back to pre-fold baseline",
         );
+        assert.equal(currentContextObservation(session)?.tokens, session.stats.lastInputTokens);
+        assert.equal(currentContextObservation(session)?.source, "estimate", "the deferred credit adjusts a real usage report");
         const led = getCacheLedger(session);
         assert.equal(led.folds.length, 1, "fold must be recorded in cache-ledger");
         assert.equal(led.folds[0]!.retired, undefined, "Round 2 pre-fold warm hit must NOT prematurely retire pending fold");

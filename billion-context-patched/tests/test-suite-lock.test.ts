@@ -210,7 +210,7 @@ test("listTestFiles discovers tests/**/*.test.ts recursively", () => {
     }
 });
 
-test("blockedMessage names pid + age + command + override + orphan hint", () => {
+test("blockedMessage names pid + age + command and recommends waiting without bypassing the guard", () => {
     const msg = lck.blockedMessage(
         { pid: 4242, ts: Date.now() - 90_000, cmdline: "npm test" },
         "/x/test-suite.lock",
@@ -219,7 +219,8 @@ test("blockedMessage names pid + age + command + override + orphan hint", () => 
     assert.match(msg, /pid=4242/);
     assert.match(msg, /started 1m 30s ago/);
     assert.match(msg, /npm test/);
-    assert.match(msg, /BILI_TEST_FORCE=1 npm test/);
+    assert.match(msg, /Wait .*retry your original command/);
+    assert.doesNotMatch(msg, /BILI_TEST_FORCE|ps\/ss/);
     assert.match(msg, /orphan/i);
 });
 
@@ -250,7 +251,8 @@ test("CLI gate: live holder → exit 1 with the fail-fast banner", async () => {
         assert.equal(r.status, 1);
         assert.match(r.stderr, /already running/);
         assert.ok(r.stderr.includes(`pid=${f.pid}`));
-        assert.match(r.stderr, /BILI_TEST_FORCE=1 npm test/);
+        assert.match(r.stderr, /retry your original command/);
+        assert.doesNotMatch(r.stderr, /BILI_TEST_FORCE/);
     } finally {
         f.kill();
         rmrf(dir);
@@ -428,13 +430,14 @@ test("diffSnapshots: NEW files fail, mtime/size drift warns, untouched passes, a
     assert.deepEqual(lck.diffSnapshots(before, null), { created: [], changed: [] });
 });
 
-test("leak messages name the tree, list files (capped), and point at the escape hatch", () => {
+test("leak messages name the tree, list files (capped), and keep the guard enabled", () => {
     const fail = lck.leakFailureMessage("/prod/sessions", ["a.json", "b.json", ...Array.from({ length: 20 }, (_, i) => `c${i}.json`)]);
     assert.match(fail, /NEW file\(s\)/);
     assert.ok(fail.includes("/prod/sessions"));
     assert.ok(fail.includes("a.json") && fail.includes("c0.json"));
     assert.match(fail, /…and 12 more/);
-    assert.match(fail, /BILI_TEST_LEAK_GUARD=0 npm test/);
+    assert.match(fail, /retry your original command with the guard enabled/);
+    assert.doesNotMatch(fail, /BILI_TEST_LEAK_GUARD|npm test/);
     const warn = lck.leakWarningMessage(["z.json"]);
     assert.match(warn, /modified during the run/);
     assert.ok(warn.includes("z.json"));
@@ -517,7 +520,8 @@ test("CLI run: suite that creates a file in the production sessions dir FAILS th
         assert.equal(code, 1, "guard must turn a green leaking suite red");
         assert.match(err, /NEW file\(s\)/);
         assert.ok(err.includes("anthropic/leak.json"), `banner must name the leaked file:\n${err}`);
-        assert.match(err, /BILI_TEST_LEAK_GUARD=0 npm test/);
+        assert.match(err, /retry your original command with the guard enabled/);
+        assert.doesNotMatch(err, /BILI_TEST_LEAK_GUARD=0/);
     } finally {
         rmrf(cache);
         rmrf(prod);

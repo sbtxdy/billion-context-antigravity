@@ -49,7 +49,9 @@ export interface StoredEntry {
   /** Deterministic structured preview body frozen at arrival (when previewMode="structured"). */
   preview?: string;
   /** Tier that produced the structured preview ("json"|"diff"|"code"|"log"|"prose"). */
-  previewTier?: "json" | "diff" | "code" | "log" | "prose";
+  previewTier?: "json" | "diff" | "code" | "log" | "prose" | "command";
+  /** Visible complete read used as context for this independent full-file archive. */
+  baseId?: string;
   /** Marked when an explicit pruning pass (emergency-snip / idle-tool-fold)
    *  archived this entry into a CCR placeholder so storeLargeResults keeps
    *  re-projecting it for `excludeTools` after ledger eviction, without turning
@@ -83,7 +85,8 @@ export interface StoreSpec {
   command?: string;
   lines?: number;
   preview?: string;
-  previewTier?: "json" | "diff" | "code" | "log" | "prose";
+  previewTier?: StoredEntry["previewTier"];
+  baseId?: string;
   reprojectExcluded?: true;
   foldBackupOnly?: true;
   /** Durable short projection for commands superseded by a later run. */
@@ -123,6 +126,7 @@ export function storeOriginal(
         if (spec.lines !== undefined) upgraded.lines = spec.lines;
         if (spec.preview !== undefined) upgraded.preview = spec.preview;
         if (spec.previewTier !== undefined) upgraded.previewTier = spec.previewTier;
+        if (spec.baseId !== undefined) upgraded.baseId = spec.baseId;
       }
       if (spec.dedupCommand) upgraded.dedupCommand = true;
       if (spec.reprojectExcluded === true) {
@@ -152,6 +156,7 @@ export function storeOriginal(
   if (spec.lines !== undefined) entry.lines = spec.lines;
   if (spec.preview !== undefined) entry.preview = spec.preview;
   if (spec.previewTier !== undefined) entry.previewTier = spec.previewTier;
+  if (spec.baseId !== undefined) entry.baseId = spec.baseId;
   if (spec.reprojectExcluded === true) entry.reprojectExcluded = true;
   if (spec.foldBackupOnly === true) entry.foldBackupOnly = true;
   if (spec.dedupCommand) entry.dedupCommand = true;

@@ -65,6 +65,11 @@ test("#2489: brush zoom-to-selection with reset paths", async () => {
     assert.equal(chart.children.length, 1, "brush overlay appears during the drag");
     assert.equal(chart.children[0].className, "chart-brush");
     assert.ok(parseFloat(chart.children[0].style.width) > 0, "overlay spans the selection");
+    const clip = /^inset\(0 ([\d.]+)% 0 ([\d.]+)%\)$/.exec(chart.children[0].style.clipPath);
+    assert.ok(clip, "clip the brush without resizing the chart");
+    const chartWidth = chart.getBoundingClientRect().width;
+    assert.ok(Math.abs(Number(clip[2]) * chartWidth / 100 - X_FULL(400)) < 0.01, "fixed edge");
+    assert.ok(Math.abs((100 - Number(clip[1])) * chartWidth / 100 - X_FULL(460)) < 0.01, "moving edge");
     h.document.dispatch("mouseup", { clientX: X_FULL(520), clientY: 100 });
     assert.equal(chart.children.length, 0, "brush overlay removed on release");
 
@@ -85,6 +90,13 @@ test("#2489: brush zoom-to-selection with reset paths", async () => {
 
     // Nested zoom inside the zoomed view maps back to absolute indices.
     const X_Z = (i: number) => 56 + i * (888 / 120);
+    chart.dispatch("mousedown", { clientX: X_Z(10), button: 0 });
+    h.document.dispatch("mousemove", { clientX: X_Z(20) });
+    h.document.dispatch("keydown", { key: "Escape" });
+    h.document.dispatch("mouseup", { clientX: X_Z(30) });
+    assert.deepEqual(range(), [400, 520], "Esc cancels only the unfinished nested selection");
+
+
     chart.dispatch("mousedown", { clientX: X_Z(10), clientY: 100, button: 0 });
     h.document.dispatch("mousemove", { clientX: X_Z(20), clientY: 100 });
     h.document.dispatch("mouseup", { clientX: X_Z(30), clientY: 100 });
@@ -128,6 +140,33 @@ test("#2489: brush zoom-to-selection with reset paths", async () => {
     assert.equal(chart.innerHTML, fullSvg);
     assert.equal(range(), null);
 });
+
+for (const interrupt of ["Escape", "change detail"] as const) {
+    test("an interrupted chart brush cannot commit on a late mouseup: " + interrupt, async () => {
+        const h = runWebClient({ hash: "#/session/big-1", fetchImpl: detailFetch(bigDetailPayload(bigFixture())) });
+        await waitFor(() => Boolean(h.els.get("traj-chart")?.innerHTML.includes("<svg")));
+        const chart = h.els.get("traj-chart");
+        assert.ok(chart);
+        chart.dispatch("mousedown", { clientX: X_FULL(400), button: 0 });
+        h.document.dispatch("mousemove", { clientX: X_FULL(460) });
+        assert.equal(chart.children.length, 1, "a brush is active before interruption");
+        if (interrupt === "Escape") {
+            h.document.dispatch("keydown", { key: "Escape" });
+        } else {
+            h.navigate("#/session/missing");
+            // The harness creates a stub on lookup. No late event may try
+            // to resolve the old chart against the replacement detail.
+            h.els.delete("traj-chart");
+        }
+        assert.equal(chart.children.length, 0, "the overlay disappears before release");
+        h.document.dispatch("mousemove", { clientX: X_FULL(510) });
+        h.document.dispatch("mouseup", { clientX: X_FULL(520) });
+        for (const key of ["bili_trajZoom", "bili_hitZoom", "bili_recZoom"]) {
+            assert.equal((h.window[key] as ZoomApi).range(), null, key + " stayed unzoomed");
+        }
+        if (interrupt === "change detail") assert.ok(!h.els.has("traj-chart"));
+    });
+}
 
 test("#2489: full view passes out-of-sample-range fold/seam marks through unfiltered", async () => {
     const fx = bigFixture();

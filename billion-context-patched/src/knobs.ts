@@ -258,8 +258,8 @@ export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolea
 interface GcSettings {
     enabled: boolean;
     maxAgeMs: number;
-    /** Optional longer age threshold for idle sessions that carry compression blocks.
-     *  `null` preserves the legacy rule (compressed sessions are never auto-GC'd). */
+    /** Automatic age threshold for ordinary idle sessions with blocks.
+     *  `null` disables this tier. The subagent TTL is independent. */
     maxAgeWithBlocksMs: number | null;
     maxTokens: number;
     intervalMs: number;

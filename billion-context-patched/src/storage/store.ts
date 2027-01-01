@@ -34,6 +34,7 @@ import {
     type WebSummaryRow,
 } from "./store-types.js";
 import { isSharedTopologyPath } from "./store-codec.js";
+import { cancelBlockPrefetches, prefetchBlock } from "./block-prefetch.js";
 import {
     getOrphansJson,
     getOrphanViews,
@@ -89,6 +90,7 @@ import {
 import {
     activeBlockCount,
     getBlockContents,
+    getBlockSnapshot,
     getBlocks,
     getCcr,
     getCcrEntries,
@@ -269,6 +271,7 @@ export class UnifiedStore {
     }
 
     close(): void {
+        cancelBlockPrefetches(this.host);
         closeUnifiedStore(this.host);
     }
 
@@ -577,6 +580,14 @@ export class UnifiedStore {
 
     getOrphansJson(sessionId: string): string | null {
         return getOrphansJson(this.host, sessionId);
+    }
+
+    prefetchBlock(sessionId: string, blockId: string, signal: AbortSignal): Promise<boolean> {
+        return prefetchBlock(this.host, sessionId, blockId, signal);
+    }
+
+    getBlockSnapshot(sessionId: string, blockId: string) {
+        return getBlockSnapshot(this.host, sessionId, blockId);
     }
 
     getBlockContents(sessionId: string, opts: { limit: number; offset?: number }): Pick<BlockRow, "blockId" | "summary" | "one">[] {

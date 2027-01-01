@@ -361,7 +361,7 @@ test("checkFileSize enforces MAX_LINES, baseline ceilings, and stale-entry ratch
 });
 
 
-test("checkDistFreshness rejects missing or stale dist/index.js and passes when dist is newest", () => {
+test("checkDistFreshness requires fresh proxy and standalone hook executables", () => {
     const tmp = makeTempPatchedDir("bili-dist-fresh-");
     try {
         writeSource(tmp, "src/index.ts", "export const v = 1;\n");
@@ -370,6 +370,8 @@ test("checkDistFreshness rejects missing or stale dist/index.js and passes when 
         assert.equal(missing.reason, "missing");
 
         writeSource(tmp, "dist/index.js", "// built\n");
+        assert.equal(checkDistFreshness(tmp).reason, "missing");
+        writeSource(tmp, "dist/antigravity-post-tool.js", "// built hook\n");
         const oldDate = new Date(Date.now() - 60_000);
         const newDate = new Date(Date.now() + 60_000);
         utimesSync(path.join(tmp, "dist/index.js"), oldDate, oldDate);
@@ -379,8 +381,11 @@ test("checkDistFreshness rejects missing or stale dist/index.js and passes when 
         assert.equal(stale.reason, "stale");
         assert.equal(stale.newestFile, "src/index.ts");
 
-        utimesSync(path.join(tmp, "src/index.ts"), oldDate, oldDate);
         utimesSync(path.join(tmp, "dist/index.js"), newDate, newDate);
+        utimesSync(path.join(tmp, "dist/antigravity-post-tool.js"), oldDate, oldDate);
+        assert.equal(checkDistFreshness(tmp).reason, "stale");
+        utimesSync(path.join(tmp, "src/index.ts"), oldDate, oldDate);
+        utimesSync(path.join(tmp, "dist/antigravity-post-tool.js"), newDate, newDate);
         const fresh = checkDistFreshness(tmp);
         assert.equal(fresh.ok, true);
         assert.equal(fresh.reason, "fresh");
@@ -589,6 +594,7 @@ test("getFileContract and CLI --contract normalize paths and print governing bou
     assert.ok(formattedStorage.includes("storage-below-persist-and-http"));
     assert.ok(formattedStorage.includes("why:"));
     assert.ok(formattedStorage.includes("rejected:"));
+    assert.ok(formattedStorage.includes('"acp-kernel/persist"'));
 
     const serverContract = getFileContract("src/server/admin.ts");
     assert.equal(serverContract.outgoingRules.length, 0);

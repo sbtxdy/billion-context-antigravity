@@ -16,6 +16,7 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
+import { createHash } from "node:crypto";
 import { defaultCountTokens } from "acp-kernel";
 import { signLeadingFunctionCall, type GooglePart } from "acp-kernel/wire";
 import {
@@ -143,6 +144,37 @@ export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: 
 type V1Continuation = { location: "meta" | "inner" | "generationConfig"; key: string; value: string };
 
 const CONTINUATION_TOKEN_KEYS = ["continuationToken", "continuation_token"] as const;
+const OUTPUT_BUDGET_KEYS = ["maxOutputTokens", "max_output_tokens"] as const;
+
+export interface V1ReplayIdentity { scope: string; input: string }
+
+export function v1ReplayDigest(value: string): string {
+    return createHash("sha256").update(value).digest("base64url");
+}
+
+// Request IDs change between legs. Hash the *client's* input before prepare
+// rewrites it, ignoring just the token and the growing output allowance.
+export function v1ReplayIdentity(origin: string, meta: Record<string, unknown>, inner: Record<string, unknown>): V1ReplayIdentity {
+    const clean = { ...inner };
+    for (const key of CONTINUATION_TOKEN_KEYS) delete clean[key];
+    const gc = clean.generationConfig;
+    if (gc && typeof gc === "object" && !Array.isArray(gc)) {
+        const rest = { ...(gc as Record<string, unknown>) };
+        for (const key of [...CONTINUATION_TOKEN_KEYS, ...OUTPUT_BUDGET_KEYS]) delete rest[key];
+        if (Object.keys(rest).length) clean.generationConfig = rest;
+        else delete clean.generationConfig;
+    }
+    return { scope: v1ReplayDigest(JSON.stringify([origin, meta.project, meta.model])), input: v1ReplayDigest(JSON.stringify(clean)) };
+}
+
+/** Inspect the already parsed frame on both the unwrap and verbatim paths. */
+export function v1ResponseTokenDigest(frame: Record<string, unknown>): string | undefined {
+    const inner = frame.response && typeof frame.response === "object" ? frame.response as Record<string, unknown> : frame;
+    const candidate = Array.isArray(inner.candidates) ? inner.candidates[0] : undefined;
+    const token = readContinuationToken(inner) ?? readContinuationToken(frame)
+        ?? (candidate && typeof candidate === "object" ? readContinuationToken(candidate) : undefined);
+    return token ? v1ReplayDigest(token.value) : undefined;
+}
 
 function readContinuationToken(obj: Record<string, unknown>): { key: string; value: string } | undefined {
     for (const key of CONTINUATION_TOKEN_KEYS) {
@@ -194,9 +226,13 @@ export function spliceV1ContinuationInner(
         delete out[key];
         delete mergedGen[key];
     }
-    for (const key of ["maxOutputTokens", "max_output_tokens"] as const) {
+    for (const key of OUTPUT_BUDGET_KEYS) {
         const v = incomingGen[key];
-        if (typeof v === "number" && Number.isFinite(v) && v > 0) mergedGen[key] = v;
+        if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) continue;
+        // These are aliases of one field, even if the client changed spelling between legs.
+        for (const alias of OUTPUT_BUDGET_KEYS) if (alias !== key) delete mergedGen[alias];
+        mergedGen[key] = v;
+        break;
     }
     if (cont.location === "generationConfig") mergedGen[cont.key] = cont.value;
     if (hasCachedGen || Object.keys(mergedGen).length > 0) out.generationConfig = mergedGen;
@@ -506,6 +542,35 @@ function headTruncateContentEntry(
     return v1ContentTokens(out, billing) <= entryBudget ? out : null;
 }
 
+// Keep the first and last user turns separate without inventing a model
+// reply. Only plain text can be shortened. A tool exchange is indivisible.
+function fitCheckpointPair(
+    bridge: Record<string, unknown>,
+    latest: Record<string, unknown>,
+    budget: number,
+    billing: V1BillingOpts,
+): Array<Record<string, unknown>> {
+    if (bridge.role !== "model" || hasFunctionResponse(bridge) || hasFunctionResponse(latest)) return [];
+    if (Array.isArray(bridge.parts) && bridge.parts.some(p => p?.functionCall !== undefined || p?.function_call !== undefined)) return [];
+
+    // Keep the latest instruction and its attachments intact whenever possible.
+    const roomForBridge = budget - v1ContentTokens(latest, billing);
+    if (roomForBridge > 0) {
+        const shortened = headTruncateContentEntry(bridge, roomForBridge, billing);
+        if (shortened) return [shortened, latest];
+    }
+
+    // Otherwise retain the newest suffix alongside the original reply or,
+    // if that leaves too little room, the existing quarter-budget excerpt.
+    const roomForLatest = budget - v1ContentTokens(bridge, billing);
+    const suffix = headTruncateContentEntry(latest, roomForLatest, billing);
+    if (suffix) return [bridge, suffix];
+    const excerpt = headTruncateContentEntry(bridge, Math.floor(budget * 0.25), billing);
+    if (!excerpt) return [];
+    const last = headTruncateContentEntry(latest, budget - v1ContentTokens(excerpt, billing), billing);
+    return last ? [excerpt, last] : [];
+}
+
 export function truncateV1ContentsForBudget(
     contents: unknown,
     budget: number,
@@ -554,38 +619,20 @@ export function truncateV1ContentsForBudget(
         tail.unshift(all[i]);
         tailTokens += t;
     }
-    // If the newest message alone exceeded tailBudget, head-truncate its text to keep the high-signal tail.
+    // Remove orphaned responses and repeated roles at the join first. A lone
+    // user turn can fit by itself and still need a shortened model turn.
+    while (tail.length > 0 && (hasFunctionResponse(tail[0]) || (anchor && tail[0]!.role === anchor.role))) {
+        tail.shift();
+    }
     if (tail.length === 0 && start < all.length && tailBudget > 0) {
         const lastIdx = all.length - 1;
         const lastEntry = all[lastIdx]!;
-        const collidesWithAnchor = anchor !== undefined && (lastEntry as { role?: unknown }).role === anchor.role;
-        if (!collidesWithAnchor) {
+        if (!anchor || lastEntry.role !== anchor.role) {
             const cutLast = headTruncateContentEntry(lastEntry, tailBudget, billing);
             if (cutLast !== null) tail.push(cutLast);
-        } else if (lastIdx - 1 >= start) {
-            const bridge = all[lastIdx - 1]!;
-            if (!hasFunctionResponse(bridge) && (bridge as { role?: unknown }).role !== anchor.role) {
-                const bridgeTok = v1ContentTokens(bridge, billing);
-                if (bridgeTok < tailBudget) {
-                    const cutLast = headTruncateContentEntry(lastEntry, tailBudget - bridgeTok, billing);
-                    if (cutLast !== null) tail.push(bridge, cutLast);
-                }
-                if (tail.length === 0) {
-                    const bridgeCap = Math.floor(tailBudget * 0.25);
-                    const cutBridge = headTruncateContentEntry(bridge, bridgeCap, billing);
-                    if (cutBridge !== null) {
-                        const cutLast = headTruncateContentEntry(lastEntry, tailBudget - v1ContentTokens(cutBridge, billing), billing);
-                        if (cutLast !== null) tail.push(cutBridge, cutLast);
-                    }
-                }
-            }
+        } else if (lastIdx > start) {
+            tail.push(...fitCheckpointPair(all[lastIdx - 1]!, lastEntry, tailBudget, billing));
         }
-    }
-    // Splice-safe at the join: never leave an orphaned functionResponse whose
-    // matching functionCall was trimmed away, and never leave two consecutive
-    // same-role entries against the anchor (Gemini rejects both with 400).
-    while (tail.length > 0 && (hasFunctionResponse(tail[0]) || (anchor !== undefined && (tail[0] as { role?: unknown }).role === anchor.role))) {
-        tail.shift();
     }
     const result = anchor ? [anchor, ...tail] : tail;
     // Gemini 3+/4+ (or signed conversations) require a thoughtSignature on every
@@ -607,11 +654,12 @@ export function truncateV1ContentsForBudget(
 
 // Inbound unwrap: pull the GenerateContentResponse out of `response`. No-op when
 // not enveloped, so repeated application and non-v1 traffic pass through intact.
-export function unwrapV1ResponseJson(json: string): string {
+export function unwrapV1ResponseJson(json: string, observe?: (obj: Record<string, unknown>) => void): string {
     try {
         const obj = JSON.parse(json) as unknown;
         if (obj && typeof obj === "object" && !Array.isArray(obj)) {
             const o = obj as Record<string, unknown>;
+            observe?.(o);
             const resp = o.response;
             if (resp && typeof resp === "object" && !Array.isArray(resp)) {
                 const inner = resp as Record<string, unknown>;
@@ -686,8 +734,8 @@ function mapDataPayload(frame: string, fn: (payload: string) => string): string 
     return lines.filter((line, index) => index === firstData || !line.startsWith("data:")).join("\n");
 }
 
-export function unwrapV1SseFrame(frame: string): string {
-    return mapDataPayload(frame, unwrapV1ResponseJson);
+export function unwrapV1SseFrame(frame: string, observe?: (obj: Record<string, unknown>) => void): string {
+    return mapDataPayload(frame, json => unwrapV1ResponseJson(json, observe));
 }
 
 export function wrapV1SseFrame(frame: string): string {
@@ -698,7 +746,7 @@ export function wrapV1SseFrame(frame: string): string {
 // whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
 // JSON document, otherwise SSE framed by blank lines), mirroring the google
 // adapter's own heuristic. Pass-through when nothing is enveloped.
-export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+export function v1UnwrapStream(stream: ReadableStream<Uint8Array>, observe?: (obj: Record<string, unknown>) => void): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     const framer = createSseFramer(true);
@@ -706,7 +754,7 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
     let mode: "unknown" | "sse" | "json" = "unknown";
     const flushSse = (text: string, controller: TransformStreamDefaultController<Uint8Array>) => {
         for (const frame of framer.push(text)) {
-            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
+            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame, observe)));
         }
     };
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
@@ -733,8 +781,8 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
                 ? [...framer.push(tail), ...framer.finish()].join("")
                 : finalizeSseLineEndings(pending.join("") + tail);
             if (buf.trim().length === 0) return;
-            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
-            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim(), observe)));
+            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf, observe)));
         },
     }));
 }

@@ -7,7 +7,7 @@ import vm from "node:vm";
 import { collectBlockContent, createInitialState, defaultCountTokens } from "acp-kernel";
 import type { CompressionBlock, CoreMessage } from "acp-kernel";
 import { LazyBlockContents, _resetSessionsForTest, getSession } from "../src/session.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { _resetDiskCacheForTest, buildBlockContent, buildMessageContent, buildSessionDetail, buildSessionTree } from "../src/web/sessions-data.ts";
 import { MESSAGES } from "../src/web/i18n.ts";
 import { WEB_CLIENT } from "../src/web/client.ts";
@@ -102,6 +102,64 @@ test("#3917: buildBlockContent serves one/full views and reports honest misses",
 
     s.state.blocks.push(mkBlock("b2", 1, "no snapshot", [], []));
     assert.deepEqual(await buildBlockContent("tree-content", "b2", "one"), { ok: false, reason: "no-content-snapshot" });
+});
+
+test("a cold block click fetches only its snapshot, while live content wins even on a miss", async (t) => {
+    _resetSessionsForTest();
+    const id = "tree-cold-point";
+    const point = t.mock.method(getStore(), "readBlockSnapshot", () => ({
+        one: { text: "cold-one", count: 1 },
+        full: { text: "cold-full", count: 3 },
+    }));
+    const load = t.mock.method(getStore(), "loadAsync", async () => null);
+    const one = await buildBlockContent(id, "b1", "one");
+    const full = await buildBlockContent(id, "b1", "full");
+    assert.ok(one.ok && full.ok);
+    assert.deepEqual([one.text, one.count, full.text, full.count], ["cold-one", 1, "cold-full", 3]);
+    assert.deepEqual(point.mock.calls.map(c => c.arguments), [[id, "b1"], [id, "b1"]]);
+    assert.equal(load.mock.callCount(), 0);
+
+    const live = seedSession(id, [mkBlock("b1", 1, "summary", [], [])]);
+    assert.deepEqual(await buildBlockContent(id, "b1", "one"), { ok: false, reason: "no-content-snapshot" });
+    live.blockContents.set("b1", { one: null, full: { text: "live", count: 4 } });
+    const active = await buildBlockContent(id, "b1", "one");
+    assert.ok(active.ok);
+    assert.equal(active.text, "live");
+    assert.equal(point.mock.callCount(), 2);
+    assert.equal(load.mock.callCount(), 0);
+});
+
+test("a point miss uses the read-only session cache until expiry or activation", async (t) => {
+    const id = "tree-cold-fallback";
+    const legacy = seedSession(id, [mkBlock("b1", 1, "summary", [], [])]);
+    legacy.blockContents.set("b1", { one: null, full: { text: "legacy", count: 1 } });
+    _resetSessionsForTest();
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    let available = false;
+    const point = t.mock.method(getStore(), "readBlockSnapshot", () => available ? { one: null, full: { text: "newer", count: 2 } } : undefined);
+    const load = t.mock.method(getStore(), "loadAsync", async () => legacy);
+    const first = await buildBlockContent(id, "b1", "one");
+    assert.ok(first.ok);
+    assert.equal(first.text, "legacy");
+    assert.deepEqual(load.mock.calls[0]!.arguments, [id, undefined, { readOnly: true }]);
+    assert.deepEqual(await buildBlockContent(id, "missing", "one"), { ok: false, reason: "unknown-block" });
+    assert.equal(point.mock.callCount(), 1);
+    assert.equal(load.mock.callCount(), 1);
+
+    now += 60_001;
+    await buildBlockContent(id, "b1", "full");
+    assert.equal(point.mock.callCount(), 2);
+    assert.equal(load.mock.callCount(), 2);
+    seedSession(id, []);
+    assert.deepEqual(await buildBlockContent(id, "b1", "one"), { ok: false, reason: "unknown-block" });
+    _resetSessionsForTest();
+    available = true;
+    const newer = await buildBlockContent(id, "b1", "one");
+    assert.ok(newer.ok);
+    assert.equal(newer.text, "newer");
+    assert.equal(point.mock.callCount(), 3);
+    assert.equal(load.mock.callCount(), 2);
 });
 
 test("#3917: an oversized block truncates at the byte cap and still reports the full size", async () => {

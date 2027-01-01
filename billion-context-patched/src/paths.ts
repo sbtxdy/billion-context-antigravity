@@ -81,7 +81,8 @@ export function dataDir(): string {
     return path.join(xdg("XDG_DATA_HOME", ".local/share"), "billion-context");
 }
 
-/** Sessions dir: one JSON file per session. Resolution order: BILI_SESSIONS_DIR
+/** Sessions dir holds index.db by default. Per-session JSON files belong to
+ *  legacy storage or dual-write configurations. Resolution order: BILI_SESSIONS_DIR
  *  env (override tier, #2030 precedence) > the `sessions.dir` config-file key
  *  (relocates index.db + session JSON + CCR stores off a capacity-constrained
  *  drive — e.g. a Windows C: — without touching the shell environment) > the

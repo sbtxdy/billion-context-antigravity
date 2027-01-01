@@ -1,12 +1,12 @@
 import {
     blockDocs,
     collectBlockContent,
+    defaultCountTokens,
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
     retrieveByRef,
     retrievedMessageId,
-    searchBlocks,
     toolPathOf,
     type CompressionBlock,
     type CompressionCore,
@@ -14,14 +14,19 @@ import {
     type Config,
     type CoreMessage,
     type InlineRestoreResult,
-    type SearchDoc,
     type SearchResult,
 } from "acp-kernel";
 import { existsSync } from "node:fs";
 import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { ccrEnabled, contentStoreOf, retrieveToolName } from "./ccr-store.js";
+import { recordFoldReturn, type ReturnFeedback } from "./context-feedback.js";
 import { safePrefix } from "./text-safe.js";
+import { rankHistoryHits, rankSearchCandidates } from "./search-ranking.js";
+import { latestSettingBlock, mentionAt } from "./context-prediction.js";
+import { fileHistoryForQuery } from "./file-history-ranking.js";
+import { rankArchive } from "./archive-search-index.js";
+import { recordSearchDuration } from "./retrieval-metrics.js";
 import { decompressInlineCharLimit, spillDecompressBody, toFilePointer } from "./decompress-export.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { describeRestorable, parseImageRef, type IndexedImage } from "./image-restore.js";
@@ -62,10 +67,17 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
     return start !== "" || end !== "";
 }
 
+/** Whole blocks return the payload directly. A successful export returns
+ *  only a pointer. Ranges travel separately on the ephemeral carrier. */
 export function resolveDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
+    pending?: ReturnFeedback[],
 ): ProxyToolResult {
+    const wholeBlockResult = (result: ProxyToolResult) => {
+        if (result.outcome === "success") recordFoldReturn(ctx.session.metadata, defaultCountTokens(result.text), pending);
+        return result;
+    };
     // #1995: image recovery is a distinct mode selected by a VALID imageRef — a
     // non-blank string (mNNNNN ref or "list"), independent of blockId/range,
     // intercepted first so an image-ref call never trips the blockId gate below.
@@ -97,6 +109,7 @@ export function resolveDecompress(
         if (selfArchived !== undefined) {
             return toolFail(`[decompress FAILED: block ${blockId} is an archived block (${selfArchived.reason}) — it was removed from live state along with its covered substrate and cannot be restored.]`);
         }
+        // A borrowed block belongs to an ancestor, outside this session's fold ledger.
         return resolveDerivedDecompress(args, ctx, blockId);
     }
     const archived = preCompactionArchiveOf(ctx.session);
@@ -139,9 +152,9 @@ export function resolveDecompress(
 
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
     const toFileOut = toFilePointer(args, ctx.log, header, body);
-    if (toFileOut !== null) return toFileOut;
+    if (toFileOut !== null) return wholeBlockResult(toFileOut);
     if (body.length > decompressInlineCharLimit(ctx.session)) {
-        return spillDecompressBody({ blockId, header, body });
+        return wholeBlockResult(spillDecompressBody({ blockId, header, body }));
     }
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
     // whole-block restore hands the block's re-summarization material back to
@@ -153,7 +166,7 @@ export function resolveDecompress(
     // lives in a temp file, not the conversation). Range restores
     // (startId/endId) return partial content and never reach here; inactive
     // blocks can never refold.
-    if (!block.active) return toolOk(`${header}\n${body}`);
+    if (!block.active) return wholeBlockResult(toolOk(`${header}\n${body}`));
     // The kernel result is idempotent — a repeat restore recomputes the same
     // span, so the hint stays byte-identical across repeats (old contract:
     // repeat decompress returns identical content). Only the FIRST restore
@@ -164,7 +177,7 @@ export function resolveDecompress(
         markDirty(ctx.session);
         ctx.log(`[acp-decompress-inline] ${blockId}: flagged restoredInline${marked.result?.restoredStartRef ? ` (${marked.result.restoredStartRef}–${marked.result.restoredEndRef})` : ""}`);
     }
-    return toolOk(`${header}\n${body}\n\n${refoldHint(blockId, marked.result)}`);
+    return wholeBlockResult(toolOk(`${header}\n${body}\n\n${refoldHint(blockId, marked.result)}`));
 }
 
 // #1995: restore the original pixels of a stripped/folded image by ref. Delivery
@@ -387,7 +400,7 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     // duplicate full-text message or inflating rangeRestores.
     const injId = retrievedMessageId(`range_${block.blockId}_${startRaw}-${endRaw}`);
     if (!ctx.session.pendingRetrievals.some((p) => p.ref === injId)) {
-        ctx.session.pendingRetrievals.push({ ref: injId, tokens: 0, chars: body.length, queuedAt: Date.now(), ccr: false, injection: { id: injId, role: "user", contentType: "text", text: injText } });
+        ctx.session.pendingRetrievals.push({ ref: injId, tokens: defaultCountTokens(injText), chars: body.length, queuedAt: Date.now(), ccr: false, injection: { id: injId, role: "user", contentType: "text", text: injText } });
         ctx.session.stats.rangeRestores = (ctx.session.stats.rangeRestores ?? 0) + 1;
     }
     markDirty(ctx.session);
@@ -739,44 +752,64 @@ function highlightTermsForQuery(query: string, baseTerms: readonly string[], use
     return out;
 }
 
+// Only compare plan scores inside the same evidence class. A phrase must
+// occur in one field; joining a topic to a summary cannot make an exact hit.
+function planEvidence(pool: CompressionBlock[], terms: string[], partialOrder?: (a: string, b: string) => number) {
+    const distinct = [...new Set(terms)];
+    const phrase = terms.join(" ");
+    const strength = new Map<string, number>();
+    for (const b of pool) {
+        const text = `${b.topic ?? ""}\n${b.summary}`.toLowerCase();
+        strength.set(b.blockId, text.includes(phrase) ? distinct.length + 1 : distinct.filter(t => text.includes(t)).length);
+    }
+    const complete = (id: string) => strength.get(id)! >= distinct.length;
+    const compare = (a: string, b: string) => {
+        // Preserve BM25-CJK supplemental evidence among partial matches.
+        if (partialOrder && !complete(a) && !complete(b)) return partialOrder(a, b);
+        return strength.get(b)! - strength.get(a)!;
+    };
+    return { compare, complete };
+}
+
 function applyLatestUpdateAnchor(
     ranked: CompressionBlock[],
     limit: number,
     scoreByBlockId: ReadonlyMap<string, number>,
     terms: readonly string[],
+    compareEvidence?: (first: string, second: string) => number,
+    plan?: ReturnType<typeof planEvidence>,
 ): CompressionBlock[] {
     if (ranked.length <= limit || limit < 2) return ranked.slice(0, limit);
     const top = ranked.slice(0, limit);
     const rest = ranked.slice(limit);
-    let maxTopCreatedAt = 0;
-    for (const b of top) {
-        if (b.createdAt > maxTopCreatedAt) maxTopCreatedAt = b.createdAt;
-    }
-    if (maxTopCreatedAt <= 0) return top;
+    const updated = (b: CompressionBlock) => plan ? Math.max(b.createdAt, b.rewrittenAt ?? 0) : b.createdAt;
+    let newest = 0;
+    for (const b of top) newest = Math.max(newest, updated(b));
+    if (newest <= 0) return top;
 
     const cutoffScore = scoreByBlockId.get(top[top.length - 1]!.blockId) ?? 0;
     const minScore = cutoffScore * 0.5;
+    const exactPhrase = terms.length >= 2 ? terms.join(" ") : "";
+    const hasExactPhrase = (b: CompressionBlock): boolean =>
+        exactPhrase.length > 0 && `${b.topic ?? ""}\n${b.summary}`.toLowerCase().includes(exactPhrase);
     let bestNew: CompressionBlock | null = null;
     let bestNewScore = 0;
     for (const b of rest) {
-        if (b.createdAt <= maxTopCreatedAt) continue;
+        if (updated(b) <= newest) continue;
+        if ((compareEvidence?.(b.blockId, top[top.length - 1]!.blockId) ?? 0) > 0) continue;
         const s = scoreByBlockId.get(b.blockId) ?? 0;
-        if (s <= 0 || s < minScore) continue;
-        if (
-            !bestNew ||
-            s > bestNewScore ||
-            (s === bestNewScore && b.createdAt > bestNew.createdAt)
-        ) {
+        // Repetition in an old plan must not suppress a later correction
+        // that states every query term once. Reserve one non-leading slot.
+        if (s <= 0 || (s < minScore && !plan?.complete(b.blockId))) continue;
+        const timeDelta = bestNew ? updated(b) - updated(bestNew) : 0;
+        const scoreDelta = s - bestNewScore;
+        const better = plan ? timeDelta || scoreDelta : scoreDelta || timeDelta;
+        if (!bestNew || better > 0) {
             bestNew = b;
             bestNewScore = s;
         }
     }
     if (!bestNew) return top;
-
-    const exactPhrase = terms.length >= 2 ? terms.join(" ") : "";
-    const hasExactPhrase = (b: CompressionBlock): boolean =>
-        exactPhrase.length > 0 &&
-        `${b.topic ?? ""}\n${b.summary}`.toLowerCase().includes(exactPhrase);
     const bestHasExact = hasExactPhrase(bestNew);
 
     let victimIdx = -1;
@@ -836,25 +869,69 @@ function markFirstMatch(text: string, needle: string): string {
     return text.slice(0, start) + "\u3010" + text.slice(start, end) + "\u3011" + text.slice(end);
 }
 
-function evidenceSnippet(summary: string, terms: string[], freq: Map<string, number>): string {
-    const anchor = pickAnchorTerm(summary, terms, freq);
-    if (!anchor) return summary.length > SNIPPET_TOTAL ? safePrefix(summary, SNIPPET_TOTAL) + "..." : summary;
+// Keep markup separate: highlighting "foo" in "foobar" must not turn a
+// visible "foobar" into a missing term in the search narrowing hint.
+type EvidenceSnippet = { plain: string; display: string };
+
+// A file hit can follow hundreds of occurrences of e.g. main.ts.bak.
+// Highlight the same complete name that qualified the block for promotion.
+function exactHistorySnippet(text: string | undefined, term: string): EvidenceSnippet | undefined {
+    if (!text) return;
+    const lower = text.toLowerCase();
+    let at = mentionAt(lower, term);
+    while (at >= 0 && /[\\/]/.test(lower[at + term.length] ?? "")) at = mentionAt(lower, term, at + 1);
+    if (at < 0) return;
+    const { start } = originalLowercaseSpan(text, at, at + term.length);
+    const from = Math.max(0, start - SNIPPET_AHEAD), end = Math.min(text.length, from + SNIPPET_TOTAL);
+    const before = safeMidSlice(text, from, start), rest = safeMidSlice(text, start, end);
+    const display = (from ? "... " : "") + before + markFirstMatch(rest, term) + (end < text.length ? " ..." : "");
+    return { plain: before + rest, display };
+}
+
+function evidenceSnippet(summary: string, terms: string[], freq: Map<string, number>, phrase?: string): EvidenceSnippet {
+    const exact = phrase ? pickAnchorTerm(summary, [phrase], freq) : null;
+    const anchor = exact ?? pickAnchorTerm(summary, terms, freq);
+    if (!anchor) {
+        const plain = summary.length > SNIPPET_TOTAL ? safePrefix(summary, SNIPPET_TOTAL) + "..." : summary;
+        return { plain, display: plain };
+    }
     const start = Math.max(0, anchor.index - SNIPPET_AHEAD);
     const end = Math.min(summary.length, start + SNIPPET_TOTAL);
-    const win = markFirstMatch(safeMidSlice(summary, start, end), anchor.term);
-    return (start > 0 ? "... " : "") + win + (end < summary.length ? " ..." : "");
+    const plain = safeMidSlice(summary, start, end);
+    const display = (start > 0 ? "... " : "") + markFirstMatch(plain, anchor.term) + (end < summary.length ? " ..." : "");
+    return { plain, display };
+}
+
+// Occurrence counts and BM25 scores are corpus-local. Upgrade a selected
+// snippet only for an exact phrase or more distinct literal terms. Anchor
+// on the new evidence so that earlier generic lines can't hide it.
+function strongerOriginalSnippet(block: CompressionBlock, text: string, terms: string[], freq: Map<string, number>): EvidenceSnippet | undefined {
+    const summary = `${block.topic ?? ""}\n${block.summary}`.toLowerCase();
+    const phrase = terms.join(" ");
+    if (summary.includes(phrase)) return;
+    const original = text.toLowerCase();
+    let anchors = [phrase];
+    if (!original.includes(phrase)) {
+        const distinct = [...new Set(terms)];
+        const matched = distinct.filter(term => original.includes(term));
+        if (matched.length <= distinct.filter(term => summary.includes(term)).length) return;
+        anchors = matched.filter(term => !summary.includes(term));
+    }
+    return evidenceSnippet(text, anchors, freq);
 }
 
 // #2751: for a long multi-term query, if a term is absent from every returned
 // block yet present in lower-ranked candidates, steer the model to narrow to it
 // rather than reading "absent from top-N" as "absent from history". At most once.
-function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: CompressionBlock[]): string {
+function narrowingHint(
+    terms: string[], returned: CompressionBlock[], ranked: CompressionBlock[], originals: ReadonlyMap<string, EvidenceSnippet>,
+): string {
     if (terms.length < 3) return "";
     const returnedSet = new Set(returned);
     const lowerCands = ranked.filter((b) => !returnedSet.has(b));
     if (lowerCands.length === 0) return "";
     const contains = (b: CompressionBlock, tl: string): boolean =>
-        (b.topic ?? "").toLowerCase().includes(tl) || b.summary.toLowerCase().includes(tl);
+        (b.topic ?? "").toLowerCase().includes(tl) || (originals.get(b.blockId)?.plain ?? b.summary).toLowerCase().includes(tl);
     let best: { term: string; count: number } | null = null;
     for (const t of terms) {
         const tl = t.toLowerCase();
@@ -875,24 +952,36 @@ function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: Co
  *  block's content is reachable today only via decompress; search pretended
  *  it did not exist). Providers are an enhancement: failures degrade to
  *  summary-only search, never fail the tool call. */
-type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
+type OriginalTextProvider = () => Array<{ blockId: string; text: string; owner?: object }>;
 
-// Strip rendered acp ref tags from folded originals before indexing: the
-// wrapper (`tokens="506" type="text"`) is protocol chrome, not content —
-// left in, every query containing "token" or "type" would false-positive
-// against every block. The inner message ref (mNNNNN) is kept: it is the
-// anchor the model needs to plan a range decompress.
-const ACP_TAG_RE = /\x3cacp\s[^\x3e]*\x3e([^\x3c]*)\x3c\/acp\x3e/g;
-function stripAcpTags(text: string): string {
-    return text.replace(ACP_TAG_RE, "$1");
+// Rank once before selecting either top-k. A folded write might be an exact
+// hit only in its original, even when its summary has a weak lexical match.
+function rankFoldedOriginals(
+    originals: OriginalTextProvider | undefined, blocks: Map<string, CompressionBlock>, query: string, terms: string[],
+) {
+    if (!originals) return;
+    try {
+        const rows = originals().filter(e => blocks.has(e.blockId));
+        const ranked = rankArchive(rows, query, terms, e => ({
+            kind: "block",
+            ref: e.blockId + "!orig",
+            text: e.text,
+            title: "original content of " + e.blockId,
+            blockId: e.blockId,
+            tier: blocks.get(e.blockId)?.tier ?? 1,
+        }));
+        if (ranked.entries.length) return { ...ranked, byId: new Map(ranked.entries.map(e => [e.blockId, e])) };
+    } catch {
+        // A failed lazy load must leave summary search available.
+    }
 }
 
 function originalTextsOf(session: Session): OriginalTextProvider {
     return () => {
-        const out: Array<{ blockId: string; text: string }> = [];
+        const out: ReturnType<OriginalTextProvider> = [];
         for (const [blockId, content] of session.blockContents) {
             const text = content?.full?.text;
-            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text) });
+            if (typeof text === "string" && text.length > 0) out.push({ blockId, text, owner: content.full });
         }
         return out;
     };
@@ -908,6 +997,7 @@ interface StoredContentEntry {
     lines?: number;
     retrieveToolName: string;
     text: string;
+    owner?: object;
 }
 
 type StoredContentProvider = () => StoredContentEntry[];
@@ -931,7 +1021,8 @@ function storedContentsOf(session: Session): StoredContentProvider {
                 ...(entry.command ? { command: entry.command } : {}),
                 ...(entry.lines !== undefined ? { lines: entry.lines } : {}),
                 retrieveToolName: retName,
-                text: stripAcpTags(raw),
+                text: raw,
+                owner: entry,
             });
         }
         return out;
@@ -946,6 +1037,7 @@ export function executeSearchContext(
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
     stored?: StoredContentProvider,
+    sourceMessages?: readonly CoreMessage[],
 ): ProxyToolResult {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
@@ -958,84 +1050,97 @@ export function executeSearchContext(
     // of the active-only core.search wrapper. A consumed block's summary is
     // real history the model can still act on — it must stay findable, with
     // the render marking it inactive so decompress is the obvious next step.
-    // Algorithm = "substring" first so exact #2751/#2158/#816 semantics stay
-    // unchanged; if zero exact hits exist, fall back to "bm25-cjk" for
-    // unsegmented CJK phrases and compound-token recall (still zero-garbage).
     const blockById = new Map(state.blocks.map((b) => [b.blockId, b]));
-    const allBlockDocs = blockDocs(state);
-    let blockUsedBm25 = false;
-    let blockResults = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "substring", minScore: 1e-9 });
-    if (blockResults.length === 0 && state.blocks.length > 0) {
-        blockResults = searchBlocks(allBlockDocs, query, { limit: state.blocks.length, algorithm: "bm25-cjk", minScore: 1e-9 });
-        blockUsedBm25 = blockResults.length > 0;
-    }
+    const summaryRanking = rankSearchCandidates(blockDocs(state), query, terms);
+    const { hits: blockResults, usedBm25: blockUsedBm25, phrase, compareEvidence } = summaryRanking;
     const scoreByBlockId = new Map(blockResults.map((r) => [r.ref, r.score]));
     const pool = blockResults
         .map((r) => blockById.get(r.ref))
         .filter((b): b is CompressionBlock => b !== undefined);
     const blockHighlightTerms = highlightTermsForQuery(query, terms, blockUsedBm25);
-    const freq = poolTermFrequency(pool, blockHighlightTerms);
+    const freq = summaryRanking.termFrequency ?? poolTermFrequency(pool, blockHighlightTerms);
     let ranked = pool;
-    let scored: Array<{ block: CompressionBlock; score: number }> | null = null;
+    let planned: { evidence: ReturnType<typeof planEvidence>; scores: Map<CompressionBlock, number> } | undefined;
     if (plan && !foreignSessionId && pool.length > limit) {
         const planState = extractPlanState(plan.messages, plan.protectedPatterns);
         if (planState) {
-            const withScores = pool.map((b, i) => ({ b, i, score: planBlockScore(b.topic, b.summary, planState.terms) }));
-            withScores.sort((x, y) => y.score - x.score || x.i - y.i);
-            ranked = withScores.map((s) => s.b);
-            scored = withScores.map((s) => ({ block: s.b, score: s.score }));
-            plan.log(`[acp-search-plan] "${query}": ${withScores.filter((s) => s.score > 0).length}/${pool.length} candidates plan-relevant → ${scored.slice(0, limit).map((s) => `${s.block.blockId}:${s.score}`).join(", ")}`);
+            const scores = new Map(pool.map(b => [b, planBlockScore(b.topic, b.summary, planState.terms)]));
+            const relevant = pool.filter(b => scores.get(b)! > 0).length;
+            if (relevant) {
+                const evidence = planEvidence(pool, terms, compareEvidence);
+                planned = { evidence, scores };
+                ranked = [...pool].sort((a, b) => evidence.compare(a.blockId, b.blockId) || scores.get(b)! - scores.get(a)!);
+                plan.log(`[acp-search-plan] ${relevant}/${pool.length} candidates plan-relevant`);
+            }
         }
     }
-    const blocks = ranked.length > limit && limit >= 2 && !scored
-        ? applyLatestUpdateAnchor(ranked, limit, scoreByBlockId, terms)
-        : ranked.slice(0, limit);
+    const archive = rankFoldedOriginals(originals, blockById, query, terms);
+    const source = !foreignSessionId && terms.length === 1 && state.blocks.length > 1 &&
+        (ranked.length > 1 || archive?.ranking.hits.length) ? sourceMessages : undefined;
+    const setting = source && latestSettingBlock(terms[0]!, source, state);
+    const file = source && !setting ? fileHistoryForQuery(query.trim(), source, state) : undefined;
+    const candidate = setting ?? file?.latest;
+    const summaryHit = candidate && !blockUsedBm25 && ranked.includes(candidate);
+    const summaryPreview = summaryHit ? exactHistorySnippet(candidate.summary, terms[0]!) : undefined;
+    const inSummary = summaryPreview || (summaryHit && exactHistorySnippet(candidate.topic, terms[0]!));
+    const originalPreview = candidate && !inSummary && archive && !archive.ranking.usedBm25 &&
+        archive.ranking.hits.some(r => r.blockId === candidate.blockId)
+        ? exactHistorySnippet(archive.byId.get(candidate.blockId)?.text, terms[0]!) : undefined;
+    const latest = inSummary || originalPreview ? candidate : undefined;
+    // A confirmed modification is stronger evidence than fold timestamps.
+    // Apply the read-frequency cap before truncating the candidate pool.
+    const blocks = latest && file && !blockUsedBm25 && !planned
+        ? rankHistoryHits(ranked, latest.blockId, b => scoreByBlockId.get(b.blockId)!, file.repeated).slice(0, limit)
+        : applyLatestUpdateAnchor(ranked, limit, scoreByBlockId, terms, planned?.evidence.compare ?? compareEvidence, planned?.evidence);
+    if (latest) {
+        // Preserve an active plan's primary fetch target. Otherwise an exact
+        // setting or file query can use the first slot even when limit is one.
+        const slot = planned ? 1 : 0;
+        if (blocks[0] !== latest && slot < blocks.length && ranked.includes(latest)) {
+            const existing = blocks.indexOf(latest);
+            blocks.splice(existing < 0 ? blocks.length - 1 : existing, 1);
+            blocks.splice(slot, 0, latest);
+        }
+    }
     // #4154: second corpus — the verbatim pre-fold text of every block the
-    // host still holds. Capped at `limit` extra lines; blocks already ranked
-    // via their summary are not repeated. Exceptions degrade to nothing:
-    // original-text hits are strictly additive.
+    // host still holds. A stronger original upgrades a selected block in
+    // place, independently of the `limit` additional original-only hits.
+    const originalPreviews = new Map<string, EvidenceSnippet>();
     const origHits: Array<{ r: SearchResult; spanText: string | null; count: number; snippet: string }> = [];
-    if (originals) {
-        try {
-            const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
-            if (entries.length > 0) {
-                const docs = entries.map((e): SearchDoc => ({
-                    kind: "block",
-                    ref: `${e.blockId}!orig`,
-                    text: e.text,
-                    title: `original content of ${e.blockId}`,
-                    blockId: e.blockId,
-                    tier: blockById.get(e.blockId)?.tier ?? 1,
-                }));
-                const textByBlockId = new Map(entries.map((e) => [e.blockId, e.text]));
-                // #4154: skip blocks whose summary already earned a line above —
-                // the original-text corpus only ADDS hits, never repeats them.
-                const already = new Set(blocks.map((b) => b.blockId));
-                let origUsedBm25 = false;
-                let results = searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 });
-                if (results.length === 0) {
-                    results = searchBlocks(docs, query, { limit: entries.length, algorithm: "bm25-cjk", minScore: 1e-9 });
-                    origUsedBm25 = results.length > 0;
-                }
-                const origHighlightTerms = highlightTermsForQuery(query, terms, origUsedBm25);
-                const origFreq = origUsedBm25
-                    ? textTermFrequency(entries.map((e) => e.text), origHighlightTerms)
-                    : undefined;
-                for (const r of results) {
-                    if (!r.blockId || already.has(r.blockId)) continue;
-                    const block = blockById.get(r.blockId);
-                    if (!block) continue;
-                    const span = coveredRefSpan(state, block);
-                    const rawText = textByBlockId.get(r.blockId);
-                    const snippet = origUsedBm25 && rawText && origFreq
-                        ? evidenceSnippet(rawText, origHighlightTerms, origFreq).replace(/[\r\n\t]+/g, " ").trim()
-                        : r.preview;
-                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0, snippet });
-                    if (origHits.length >= limit) break;
-                }
+    if (archive) {
+        const { entries, byId, ranking, returned } = archive;
+        for (const block of blocks) {
+            const entry = byId.get(block.blockId);
+            if (!entry) continue;
+            const snippet = originalPreview && block === latest
+                ? originalPreview : strongerOriginalSnippet(block, entry.text, terms, freq);
+            if (snippet) {
+                originalPreviews.set(block.blockId, snippet);
+                returned(entry);
             }
-        } catch {
-            // originals are best-effort; never fail the search
+        }
+        // #4154: only additional blocks consume the original-only quota.
+        const already = new Set(blocks.map((b) => b.blockId));
+        const { hits, usedBm25, phrase: origPhrase } = ranking;
+        const results = latest && !usedBm25 && (file || originalPreview)
+            ? rankHistoryHits(hits, latest.blockId, r => r.score, file?.repeated) : hits;
+        const origHighlightTerms = highlightTermsForQuery(query, terms, usedBm25);
+        const origFreq = usedBm25
+            ? textTermFrequency(entries.map((e) => e.text), origHighlightTerms)
+            : ranking.termFrequency;
+        for (const r of results) {
+            if (!r.blockId || already.has(r.blockId)) continue;
+            const block = blockById.get(r.blockId);
+            if (!block) continue;
+            const span = coveredRefSpan(state, block);
+            const entry = byId.get(r.blockId);
+            const rawText = entry?.text;
+            const preview = originalPreview && block === latest ? originalPreview
+                : rawText && origFreq ? evidenceSnippet(rawText, origHighlightTerms, origFreq, origPhrase) : undefined;
+            const snippet = preview ? preview.display.replace(/[\r\n\t]+/g, " ").trim() : r.preview;
+            origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0, snippet });
+            returned(entry);
+            if (origHits.length >= limit) break;
         }
     }
     // Third corpus: CCR-archived tool outputs (contentStore.byRef), which may
@@ -1046,32 +1151,18 @@ export function executeSearchContext(
     const ccrLines: string[] = [];
     if (stored) {
         try {
-            const storedEntries = stored().filter((e) => e.text.length > 0);
-            totalStoredCount = storedEntries.length;
+            const { entries: storedEntries, ranking, total, returned } = rankArchive(stored(), query, terms, e => ({
+                kind: "message",
+                ref: e.ref,
+                text: e.command ? `${e.command}\n${e.text}` : e.text,
+                title: e.command || e.kind,
+                tokens: e.tokens,
+            }));
+            totalStoredCount = total;
             if (storedEntries.length > 0) {
                 ccrRetrieveTool = storedEntries[0]!.retrieveToolName;
                 const entryByRef = new Map(storedEntries.map((e) => [e.ref, e]));
-                const ccrDocs: SearchDoc[] = storedEntries.map((e) => ({
-                    kind: "message",
-                    ref: e.ref,
-                    text: e.command ? `${e.command}\n${e.text}` : e.text,
-                    title: e.command ?? e.kind,
-                    tokens: e.tokens,
-                }));
-                let ccrUsedBm25 = false;
-                let allCcrHits = searchBlocks(ccrDocs, query, {
-                    limit: storedEntries.length,
-                    algorithm: "substring",
-                    minScore: 1e-9,
-                });
-                if (allCcrHits.length === 0) {
-                    allCcrHits = searchBlocks(ccrDocs, query, {
-                        limit: storedEntries.length,
-                        algorithm: "bm25-cjk",
-                        minScore: 1e-9,
-                    });
-                    ccrUsedBm25 = allCcrHits.length > 0;
-                }
+                const { hits: allCcrHits, usedBm25: ccrUsedBm25, phrase: ccrPhrase } = ranking;
                 totalCcrMatches = allCcrHits.length;
                 const ccrHits = allCcrHits.slice(0, limit);
                 if (ccrHits.length > 0) {
@@ -1094,10 +1185,11 @@ export function executeSearchContext(
                         const actionNote = foreignSessionId
                             ? ` [read-only in session ${foreignSessionId}]`
                             : ` — call ${entry.retrieveToolName}({ ref: "${entry.ref}", pattern: "..." })`;
-                        const snippet = evidenceSnippet(entry.text, ccrHighlightTerms, ccrFreq)
+                        const snippet = evidenceSnippet(entry.text, ccrHighlightTerms, ccrFreq, ccrPhrase).display
                             .replace(/[\r\n\t]+/g, " ")
                             .trim();
                         ccrLines.push(`#${entry.ref} (${meta})${actionNote}\n  ${snippet}`);
+                        returned(entry);
                     }
                 }
             }
@@ -1117,9 +1209,16 @@ export function executeSearchContext(
         const ccrNote = totalStoredCount > 0 ? ` + ${totalStoredCount} stored CCR payload(s)` : "";
         return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote}${ccrNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
     }
+    // Keep row boundaries unambiguous even if a topic or preview quotes an
+    // older receipt with lines beginning with a block identifier.
+    const oneLine = (text: string) => text.replace(/[\r\n\u2028\u2029]+/g, " ");
     const lines = blocks.map((b) => {
-        const topic = b.topic ?? "(no topic)";
-        const preview = evidenceSnippet(b.summary, blockHighlightTerms, freq);
+        const topic = oneLine(b.topic ?? "(no topic)");
+        const original = originalPreviews.get(b.blockId);
+        const preview = original
+            ? original.display.replace(/[\r\n\t]+/g, " ").trim()
+            : summaryPreview && b === latest ? summaryPreview.display
+            : evidenceSnippet(b.summary, blockHighlightTerms, freq, phrase).display;
         // #1179 CCR v2: covered message-ref span(s) — connect block space to
         // store space so the model can target acp_retrieve / range decompress
         // at individual messages instead of whole blocks.
@@ -1128,20 +1227,25 @@ export function executeSearchContext(
         // #4154: inactive = folded away by a later fold; still findable, and
         // decompress is the documented way back to its full summary.
         const inactiveNote = b.active ? "" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
-        return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
+        return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}${original ? " [original text]" : ""}\n  ${oneLine(preview)}`;
     });
     const origLines = origHits.map(({ r, spanText, count, snippet }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${snippet}`
+        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${oneLine(snippet)}`
     );
+    // An edit can be omitted from its summary. Keep the original label and
+    // independent quota, but put its row ahead of stale summary hits.
+    if (originalPreview && lines.length && origHits[0]?.r.blockId === latest?.blockId && (!planned || limit > 1)) {
+        lines.splice(planned ? 1 : 0, 0, origLines.shift()!);
+    }
     let steering = "";
-    if (scored && plan && !foreignSessionId && blocks.length > 0) {
-        const returned = new Set(blocks);
-        steering = buildSteering(scored.filter((s) => returned.has(s.block)), state, plan.session);
+    if (planned && plan) {
+        const selected = blocks.map(block => ({ block, score: planned.scores.get(block)! }));
+        steering = buildSteering(selected, state, plan.session);
     }
     const truncNote = ranked.length > blocks.length
         ? `\n\n[truncated: showing ${blocks.length} of ${ranked.length} candidates by relevance — pass limit:${ranked.length} to see the rest]`
         : "";
-    const tip = narrowingHint(terms, blocks, ranked);
+    const tip = narrowingHint(terms, blocks, ranked, originalPreviews);
     const tipNote = tip ? `\n\n${tip}` : "";
     const origSection = origLines.length > 0
         ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
@@ -1159,7 +1263,7 @@ export function executeSearchContext(
     }
     const header = blocks.length === 0
         ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
-        : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
+        : `Found ${lines.length} block(s) for "${query}"${scope}:`;
     return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${ccrSection}${note}`);
 }
 
@@ -1172,12 +1276,21 @@ function resolveForeignSessionState(id: string): CompressionState | null {
     return getStore().loadStateForSearch(id);
 }
 
-export function executeSearchContextTarget(
+export function executeSearchContextTarget(...args: Parameters<typeof searchTarget>): ProxyToolResult {
+    // One successful lookup may search the local session and several ancestors.
+    // An empty result still counts, but a missing query or unknown target does not.
+    const start = performance.now();
+    const result = searchTarget(...args);
+    if (result.outcome === "success") recordSearchDuration(performance.now() - start);
+    return result;
+}
+
+function searchTarget(
     args: Record<string, unknown>,
     core: CompressionCore,
     sessionId: string,
     state: CompressionState,
-    ctx?: { messages: CoreMessage[]; config: Config; session: Session; log: (msg: string) => void },
+    ctx?: { messages: CoreMessage[]; compressMessages?: CoreMessage[]; config: Config; session: Session; log: (msg: string) => void },
 ): ProxyToolResult {
     const requested = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
     // #1336: plan-aware re-ranking applies to OWN-session searches only —
@@ -1193,7 +1306,7 @@ export function executeSearchContextTarget(
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored);
+        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored, ctx?.compressMessages);
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".
@@ -1215,7 +1328,7 @@ export function executeSearchContextTarget(
     // A self-reference under an alias form (canonical pfa-* id) keeps plain
     // current-session semantics — no "historical session" framing.
     const self = peekSession(requested) ?? findSessionByCanonicalId(requested);
-    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored);
+    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownStored, ctx?.compressMessages);
     const resident = self ?? undefined;
     const foreign = resolveForeignSessionState(requested);
     if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);

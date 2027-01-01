@@ -1264,6 +1264,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       contentStore: ccrEffect?.store ?? contentStore,
+      ...(ccrEffect?.ccrTrial ? { ccrTrial: ccrEffect.ccrTrial } : {}),
       ...(result.effects.effectiveTokenCount !== undefined
         ? { effectiveTokenCount: result.effects.effectiveTokenCount }
         : {}),

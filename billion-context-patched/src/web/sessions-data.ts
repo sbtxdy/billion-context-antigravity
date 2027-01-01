@@ -6,6 +6,8 @@ import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
+import { sessionCacheRates, CacheRateTotals } from "./cache-rates.js";
+import { contextFeedbackSummary, type ContextFeedbackSummary } from "../context-feedback.js";
 import { parseGeminiLongContextAggregate, resolveBillingPrice, savedUsdFromFolds, validCostUsd, type GeminiLongContextAggregate } from "../billing.js";
 
 /** Shape of a resolved price row — taken via ReturnType so this module never
@@ -76,6 +78,8 @@ interface WebSessionSummary {
     cachedTokens: number;
     outputTokens: number;
     cacheHitPct: number | null;
+    cacheRateInput: number;
+    cacheRateCached: number;
     blocks: number;
     contextWindow?: number;
     lastSeen: string;
@@ -105,8 +109,7 @@ interface WebSessionSummary {
     newContent?: number;
     compRepay?: number;
     ttlRepay?: number;
-    /** Hit-rate cost of each missed-token class, in percentage points of input
-     *  (e.g. ttlRepay/input × 100 — how much the TTL class alone drags the hit rate). */
+    /** Hit-rate cost of each missed-token class, in percentage points of measured input. */
     missDropNew?: number;
     missDropComp?: number;
     missDropTtl?: number;
@@ -243,19 +246,22 @@ interface WebOverview {
     missCompTotal: number;
     /** Σ upstream-TTL-expiry / other-prefix-invalidation missed tokens across ledger sessions. */
     missTtlTotal: number;
-    /** Σ input tokens across ledger sessions (denominator for the per-class hit-rate cost). */
+    /** Σ ledger input with known cache usage (denominator for each miss bucket). */
     missInputTotal: number;
+    cacheRateInput: number;
+    cacheRateCached: number;
     /** Startup/test stub sessions (no requests/context/ledger) filtered out of every list. */
     hiddenEmpty: number;
     hitPct: number | null;
     blocks: number;
-    byProtocol: Array<{ protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; hitPct: number | null; missDropNew?: number; missDropComp?: number; missDropTtl?: number; savedUsd?: number }>;
+    byProtocol: Array<{ protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; cacheRateInput: number; cacheRateCached: number; hitPct: number | null; missDropNew?: number; missDropComp?: number; missDropTtl?: number; savedUsd?: number }>;
     recent: WebSessionSummary[];
 }
 
 interface WebSessionDetail extends WebSessionSummary {
     lastInputTokens: number;
     compressCreditTokens: number;
+    contextFeedback?: ContextFeedbackSummary;
     retrieveCalls: number;
     retrieveHits: number;
     retrieveMisses: number;
@@ -683,7 +689,7 @@ export function _diskScanStatsForTest(): { files: number; decodedTotal: number; 
 interface SummarySource {
     id: string;
     meta: { protocol?: string; upstreamOrigin?: string; label?: string; title?: string; hostTitle?: string };
-    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
+    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; cacheSamples: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
     metadata: Record<string, unknown>;
     state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }> };
     lastSeen: number;
@@ -768,6 +774,7 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
             tokensSaved: num(stats.tokensSaved, num(r.tokensSaved)),
             inputTokens: num(stats.inputTokens, num(r.inputTokens)),
             cachedTokens: num(stats.cachedTokens, num(r.cachedTokens)),
+            cacheSamples: num(stats.cacheSamples, num(r.cacheSamples)),
             outputTokens: num(stats.outputTokens, num(r.outputTokens)),
             contextTokens: Math.max(0, Math.round(num(stats.contextTokens, num(r.contextTokens)))),
             // #1839: mirror buildSession's narrowing (persist.ts) — grouped stats
@@ -821,6 +828,7 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
             tokensSaved: num(stats.tokensSaved),
             inputTokens: num(stats.inputTokens),
             cachedTokens: num(stats.cachedTokens),
+            cacheSamples: num(stats.cacheSamples),
             outputTokens: num(stats.outputTokens),
             contextTokens: Math.max(0, Math.round(num(stats.contextTokens))),
             contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
@@ -840,17 +848,13 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
     return s;
 }
 
-function hitPct(input: number, cached: number): number | null {
-    return input > 0 ? Math.round((cached / input) * 100) : null;
-}
-
 function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // Dual-source token counters: session.stats accumulates upstream-reported
     // usage; metadata.cacheLedger.agg accumulates the ACP/web ledger samples.
     // Per-field MAX (the sources overlap, never sum). Read-only on purpose:
     // getCacheLedger() would bootstrap/mutate session.metadata instead.
     const led = s.metadata["cacheLedger"] as {
-        agg?: { requests?: number; input?: number; cached?: number; output?: number; nc?: number; cr?: number; tr?: number; switches?: number; switchMissed?: number; keySwitches?: number; keySwitchMissed?: number; geminiLongContext?: unknown };
+        agg?: { requests?: number; input?: number; unknownInput?: number; cached?: number; output?: number; nc?: number; cr?: number; tr?: number; switches?: number; switchMissed?: number; keySwitches?: number; keySwitchMissed?: number; geminiLongContext?: unknown };
         folds?: Array<{ S?: number; sigma?: number; T?: number; requestsAfter?: number; bid?: string }>; lines?: Array<{ input?: number; cached?: number; model?: string }>;
     } | undefined;
     // #2202: per-block coverage evidence (reconcileFoldCoverage's record) — a
@@ -862,16 +866,17 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // emitted) — surfaced on the list row so the panel can watch the render
     // engine's health across the fleet before the rollout flip.
     const shadowBlob = s.metadata["snapshotShadow"] as { turns?: number; errors?: number; lastClass?: string; lastReason?: string } | undefined;
-    const agg = led;
+    const usage = led?.agg;
     // #4899 v2: resolve THIS session's price live, once per fetch (see the
     // helpers' docs). Drives every dollar face below — old or new session alike.
     const livePrice = livePriceForSummary(s);
     const usdProf = savedUsdProfileForSummary(s, livePrice);
-    const requests = Math.max(s.stats.requests ?? 0, agg?.agg?.requests ?? 0);
-    const inputTokens = Math.max(s.stats.inputTokens ?? 0, agg?.agg?.input ?? 0);
-    const cachedTokens = Math.max(s.stats.cachedTokens ?? 0, agg?.agg?.cached ?? 0);
-    const outputTokens = Math.max(s.stats.outputTokens ?? 0, agg?.agg?.output ?? 0);
-    const hasLedger = Boolean(agg?.agg && (agg.agg.requests ?? 0) > 0);
+    const requests = Math.max(s.stats.requests ?? 0, usage?.requests ?? 0);
+    const inputTokens = Math.max(s.stats.inputTokens ?? 0, (usage?.input ?? 0) + (usage?.unknownInput ?? 0));
+    const cachedTokens = Math.max(s.stats.cachedTokens ?? 0, usage?.cached ?? 0);
+    const outputTokens = Math.max(s.stats.outputTokens ?? 0, usage?.output ?? 0);
+    const rateFields = sessionCacheRates(s.stats, led);
+    const hasLedger = rateFields.hasLedger;
     // Fold economics straight off the stored ledger (read-only — no report build):
     // mirrors acp-kernel summarizeFoldEconomics() so the dashboard can split
     // "compressed away" (gross) from "net saving after re-pay & summary cost".
@@ -968,8 +973,8 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     }
     // Dollar face of the hit-rate miss buckets: genuinely-new content bills at
     // the input rate; compression/TTL repays are cache reads.
-    const missUsd = hasLedger && livePrice !== undefined && ((agg?.agg?.nc ?? 0) + (agg?.agg?.cr ?? 0) + (agg?.agg?.tr ?? 0)) > 0
-        ? { n: ((agg?.agg?.nc ?? 0) * livePrice.input) / 1e6, c: ((agg?.agg?.cr ?? 0) * livePrice.cacheRead) / 1e6, x: ((agg?.agg?.tr ?? 0) * livePrice.cacheRead) / 1e6 }
+    const missUsd = hasLedger && livePrice !== undefined && ((usage?.nc ?? 0) + (usage?.cr ?? 0) + (usage?.tr ?? 0)) > 0
+        ? { n: ((usage?.nc ?? 0) * livePrice.input) / 1e6, c: ((usage?.cr ?? 0) * livePrice.cacheRead) / 1e6, x: ((usage?.tr ?? 0) * livePrice.cacheRead) / 1e6 }
         : undefined;
     // #4899 v4: publish the unit rates this session's dollars were computed
     // with so the panel can print them INSIDE the formulas (fold math uses
@@ -1041,14 +1046,13 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         inputTokens,
         cachedTokens,
         outputTokens,
-        cacheHitPct: hitPct(inputTokens, cachedTokens),
+        ...rateFields,
         blocks: s.state.blocks.length,
         ...(typeof s.metadata.effectiveContextLimit === "number" ? { contextWindow: s.metadata.effectiveContextLimit } : {}),
         ...(selfHeal ? { selfHeal } : {}),
         ...(autoModeForge ? { autoModeForge } : {}),
         lastSeen: new Date(s.lastSeen).toISOString(),
         ...(s.restored ? { restored: true } : {}),
-        ...(hasLedger ? { hasLedger: true } : {}),
         ...(firstBlockHint ? { firstBlockHint } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(hasFolds ? { grossSaved, netSaved, repayCost, summaryCost, foldCount } : {}),
@@ -1062,19 +1066,12 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             ? { missSplitUsd: { n: Math.round(missUsd.n * 1e4) / 1e4, c: Math.round(missUsd.c * 1e4) / 1e4, x: Math.round(missUsd.x * 1e4) / 1e4 } }
             : {}),
         ...(hasFolds && coverageLostFolds > 0 ? { coverageLostFolds, coverageLostFrozenTokens } : {}),
-        ...(hasLedger ? { newContent: agg?.agg?.nc ?? 0, compRepay: agg?.agg?.cr ?? 0, ttlRepay: agg?.agg?.tr ?? 0 } : {}),
-        ...(typeof agg?.agg?.input === "number" && agg.agg.input > 0
-            ? {
-                  missDropNew: Math.round(((agg.agg.nc ?? 0) / agg.agg.input) * 1000) / 10,
-                  missDropComp: Math.round(((agg.agg.cr ?? 0) / agg.agg.input) * 1000) / 10,
-                  missDropTtl: Math.round(((agg.agg.tr ?? 0) / agg.agg.input) * 1000) / 10,
-              }
+        ...(hasLedger ? { newContent: usage?.nc ?? 0, compRepay: usage?.cr ?? 0, ttlRepay: usage?.tr ?? 0 } : {}),
+        ...(typeof usage?.switches === "number" && usage.switches > 0
+            ? { modelSwitches: usage.switches, switchMissedTokens: usage?.switchMissed ?? 0 }
             : {}),
-        ...(typeof agg?.agg?.switches === "number" && agg.agg.switches > 0
-            ? { modelSwitches: agg?.agg.switches, switchMissedTokens: agg?.agg?.switchMissed ?? 0 }
-            : {}),
-        ...(typeof agg?.agg?.keySwitches === "number" && agg.agg.keySwitches > 0
-            ? { keySwitches: agg.agg.keySwitches, keySwitchMissedTokens: agg?.agg?.keySwitchMissed ?? 0 }
+        ...(typeof usage?.keySwitches === "number" && usage.keySwitches > 0
+            ? { keySwitches: usage.keySwitches, keySwitchMissedTokens: usage?.keySwitchMissed ?? 0 }
             : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
@@ -1207,8 +1204,8 @@ export async function buildOverview(): Promise<WebOverview> {
     let missUsdN = 0, missUsdC = 0, missUsdX = 0, hasMissUsd = false;
     let coverageLostFoldTotal = 0, coverageLostFrozenTotal = 0;
     let pbSpent = 0, pbSaved = 0, pbTurns = 0, hasPayback = false;
-    let missNewTotal = 0, missCompTotal = 0, missTtlTotal = 0, missInputTotal = 0;
-    const protoMap = new Map<string, { protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; missNew: number; missComp: number; missTtl: number; missInput: number; savedUsd: number; hasSavedUsd: boolean }>();
+    const fleetRates = new CacheRateTotals();
+    const protoMap = new Map<string, { protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; rates: CacheRateTotals; savedUsd: number; hasSavedUsd: boolean }>();
     for (const s of all) {
         requests += s.requests;
         input += s.inputTokens;
@@ -1222,7 +1219,7 @@ export async function buildOverview(): Promise<WebOverview> {
         // tokensSaved is a local estimate (upstream never reports it); flag
         // the share coming from sessions without usage samples (ledger).
         const key = s.protocol ?? "unknown";
-        const row = protoMap.get(key) ?? { protocol: key, sessions: 0, requests: 0, inputTokens: 0, cachedTokens: 0, savedNet: 0, folds: 0, missNew: 0, missComp: 0, missTtl: 0, missInput: 0, savedUsd: 0, hasSavedUsd: false };
+        const row = protoMap.get(key) ?? { protocol: key, sessions: 0, requests: 0, inputTokens: 0, cachedTokens: 0, savedNet: 0, folds: 0, rates: new CacheRateTotals(), savedUsd: 0, hasSavedUsd: false };
         row.sessions += 1;
         row.requests += s.requests;
         row.inputTokens += s.inputTokens;
@@ -1231,16 +1228,8 @@ export async function buildOverview(): Promise<WebOverview> {
         row.folds += s.foldCount ?? 0;
         protoMap.set(key, row);
         if (s.tokensSaved > 0 && !s.hasLedger) savedEstimated += s.tokensSaved;
-        if (s.hasLedger) {
-            missNewTotal += s.newContent ?? 0;
-            missCompTotal += s.compRepay ?? 0;
-            missTtlTotal += s.ttlRepay ?? 0;
-            missInputTotal += s.inputTokens;
-            row.missNew += s.newContent ?? 0;
-            row.missComp += s.compRepay ?? 0;
-            row.missTtl += s.ttlRepay ?? 0;
-            row.missInput += s.inputTokens;
-        }
+        fleetRates.add(s);
+        row.rates.add(s);
         if (s.costUsd !== undefined) {
             hasMoneyData = true;
             costUsdTotal += s.costUsd.total;
@@ -1321,15 +1310,9 @@ export async function buildOverview(): Promise<WebOverview> {
             ? { missSplitUsdTotal: { n: Math.round(missUsdN * 1e4) / 1e4, c: Math.round(missUsdC * 1e4) / 1e4, x: Math.round(missUsdX * 1e4) / 1e4 } }
             : {}),
         hasMoneyData,
-        missNewTotal,
-        missCompTotal,
-        missTtlTotal,
-        missInputTotal,
-        hitPct: hitPct(input, cached),
+        ...fleetRates.overview(),
         blocks,
         byProtocol: [...protoMap.values()].map((r) => {
-            const base = r.missInput || 0;
-            const drop = (v: number) => Math.round((v / base) * 1000) / 10;
             return {
                 protocol: r.protocol,
                 sessions: r.sessions,
@@ -1338,8 +1321,7 @@ export async function buildOverview(): Promise<WebOverview> {
                 cachedTokens: r.cachedTokens,
                 savedNet: r.savedNet,
                 folds: r.folds,
-                hitPct: hitPct(r.inputTokens, r.cachedTokens),
-                ...(base > 0 ? { missDropNew: drop(r.missNew), missDropComp: drop(r.missComp), missDropTtl: drop(r.missTtl) } : {}),
+                ...r.rates.summary(),
                 ...(r.hasSavedUsd ? { savedUsd: Math.round(r.savedUsd * 1e4) / 1e4 } : {}),
             };
         }),
@@ -1625,11 +1607,13 @@ function renderDetail(session: Session, live: boolean, includeHandoffHtml = fals
           })()
         : undefined;
     const contextCompositionView = computeContextComposition(session, sysPrompt);
+    const contextFeedback = contextFeedbackSummary(session.metadata);
 
     return {
         ...summaryOf(session, live),
         lastInputTokens: session.stats.lastInputTokens,
         compressCreditTokens: session.stats.compressCreditTokens,
+        ...(contextFeedback ? { contextFeedback } : {}),
         retrieveCalls: session.stats.retrieveCalls,
         retrieveHits: session.stats.retrieveHits,
         retrieveMisses: session.stats.retrieveMisses,
@@ -2024,17 +2008,26 @@ const contentCache = new Map<string, { at: number; session: Session }>();
 const CONTENT_CACHE_MS = 60_000;
 const CONTENT_CACHE_MAX = 2;
 
-async function sessionForContent(id: string): Promise<Session | null> {
+function cachedSessionForContent(id: string): Session | undefined {
     const live = peekSession(id);
     if (live) {
         contentCache.delete(id);
         return live;
     }
     const hit = contentCache.get(id);
-    if (hit && Date.now() - hit.at <= CONTENT_CACHE_MS) return hit.session;
+    if (!hit) return undefined;
+    if (Date.now() - hit.at <= CONTENT_CACHE_MS) return hit.session;
+    contentCache.delete(id);
+    return undefined;
+}
+
+async function loadSessionForContent(id: string): Promise<Session | null> {
     const loaded = await loadSessionById(id);
     const activated = peekSession(id);
-    if (activated) return activated;
+    if (activated) {
+        contentCache.delete(id);
+        return activated;
+    }
     if (!loaded) return null;
     if (!loaded.live) cachedSession(id, loaded.session);
     return loaded.session;
@@ -2059,18 +2052,26 @@ function cachedSession(id: string, session: Session): void {
  *  live message list. Missing snapshot → `no-content-snapshot` (the UI says so;
  *  it never fabricates a view from whatever messages happen to remain). */
 export async function buildBlockContent(id: string, blockId: string, view: BlockContentView): Promise<BlockContentLookup> {
-    const session = await sessionForContent(id);
-    if (!session) return { ok: false, reason: "unknown-session" };
-    const block = session.state.blocks.find((b) => b.blockId === blockId);
-    if (!block) return { ok: false, reason: "unknown-block" };
+    const cached = cachedSessionForContent(id);
     let content: BlockContent | undefined;
-    try {
-        content = blockContentSnapshot(session.blockContents, block);
-    } catch (error) {
-        // #3917: a corrupt/unreadable content store must not 500 the panel —
-        // report it as "no snapshot" and let the UI explain.
-        log("warn", `[acp-web] block content read failed for ${id}/${blockId}: ${String(error)}`);
-        content = undefined;
+    if (!cached) {
+        try {
+            content = getStore().readBlockSnapshot(id, blockId);
+        } catch {
+            log("warn", "[acp-web] single-block read failed, retrying read-only session lookup");
+        }
+    }
+    if (!content) {
+        // The full lookup resolves legacy copies and distinguishes the three miss reasons.
+        const session = cached ?? await loadSessionForContent(id);
+        if (!session) return { ok: false, reason: "unknown-session" };
+        const block = session.state.blocks.find((b) => b.blockId === blockId);
+        if (!block) return { ok: false, reason: "unknown-block" };
+        try {
+            content = blockContentSnapshot(session.blockContents, block);
+        } catch {
+            log("warn", "[acp-web] block content unavailable after read-only session lookup");
+        }
     }
     const picked = content ? (view === "one" ? (content.one ?? content.full) : content.full) : null;
     if (!picked) return { ok: false, reason: "no-content-snapshot" };
@@ -2106,7 +2107,7 @@ export type MessageContentLookup =
  *  falls back to the unified store, which outlives the window — only refs absent
  *  from BOTH report `unknown-message` instead of guessing. */
 export async function buildMessageContent(id: string, ref: string): Promise<MessageContentLookup> {
-    const session = await sessionForContent(id);
+    const session = cachedSessionForContent(id) ?? await loadSessionForContent(id);
     if (!session) return { ok: false, reason: "unknown-session" };
     const raw = session.state.messageRefs.byRef[ref];
     const msg = typeof raw === "string" ? (session.lastMessages || []).find((m) => m.id === raw) : undefined;

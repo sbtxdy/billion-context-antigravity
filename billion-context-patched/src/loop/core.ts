@@ -1,4 +1,5 @@
 import {
+    defaultCountTokens,
     hideConsumedCompressCalls,
     type AbsorbViewMode,
     type CompressionCore,
@@ -8,8 +9,9 @@ import {
 import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
+import { acknowledgesGoogleInput, confirmIngress, confirmReturns, recordRetryUsage, type IngressReceipt, type ReturnFeedback } from "../context-feedback.js";
 import { handleAcpStatus } from "../acp-status.js";
-import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, noteUpstreamErrorForTtl, restoreOutboundContextEstimatesOnAbort, settleUsageReport, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
+import { capturedBilling, credentialFingerprint, currentContextObservation, generationParamFp, handleAcpCache, lastForwardedBody, noteCalibrationPair, noteForwardedBody, noteForwardedImageFacts, noteOutboundContextEstimates, noteUpstreamErrorForTtl, recordContextObservation, restoreContextObservation, restoreOutboundContextEstimatesOnAbort, snapshotOutboundContextEstimates, type OutboundEstimateSnapshot } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { activeAbsorbedToolCallIds, activeCcrStoredRefs, activeSanctionedRewriteIds, maybeJudgeContinuity } from "../invariant-judge.js";
 import { countImagesInParsedBody } from "../image-tokens.js";
@@ -30,7 +32,7 @@ import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js"
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
-import { warnCacheCollapse } from "../cache-warn.js";
+import { settleAndWarnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
@@ -40,7 +42,7 @@ import { applyEstimateCalibration, currentCalibrationFactor, inspectContextOverf
 import { DEGENERATE_RETRY_NUDGE, TAG_ECHO_RETRY_NUDGE, endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 import { readThoughtSignature } from "../v1internal.js";
-import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
+import { createRoundRetrieveTracking, createTurnRetrieveBudgetState, deliveredRetrieve, evaluateInTurnRetrieveOrSearchGate, finishRetrieveRound, noteConsecutivePausedOnlyRound, planInlineRetrieve, recordExecutedProxyToolOutcome } from "./retrieve-guard.js";
 import { buildVisibilityMarker } from "./visibility-marker.js";
 export { buildVisibilityMarker };
 
@@ -276,6 +278,8 @@ export interface LoopCtx {
     // compute the true context total correctly (Anthropic reports
     // input_tokens as NEW-only; OpenAI/Responses report the TOTAL).
     protocol?: WireProtocol;
+    ingressReceipt?: IngressReceipt;
+    onReplacedInputAccepted?: () => void;
     /** #862: when `false`, suppress the 📦/❌ ACP visibility markers emitted
      *  after proxy tool executions — both the marker line streamed to the
      *  client (`emitMarker`) and the orphan marker message re-injected into
@@ -296,7 +300,7 @@ export interface LoopCtx {
     /** Invoked once when the turn terminates cleanly (non-truncated, non-error,
      *  non-aborted) so the host can commit deferred turn-level state such as
      *  latched Google nudges. */
-    onTurnCleanComplete?: () => void;
+    onTurnCleanComplete?: (accepted?: boolean) => void;
     /** Invoked once when a streamed round ends with truncation (`MAX_TOKENS`)
      *  without stream/protocol error or abort, so deferred retrieval tails can
      *  latch without committing clean-only nudges. */
@@ -470,12 +474,14 @@ export async function executeProxyToolAsync(
     toolName: string, args: Record<string, unknown>, ctx: LoopCtx,
     callId?: string, rawArguments?: string, _signal?: AbortSignal,
     turnDeliveredRetrieveKeys?: Set<string>,
+    pending?: ReturnFeedback[],
+    retrieveReplyTokens?: number,
 ): Promise<ProxyToolResult> {
     // #3400: async because it reads the spilled original from disk. The result
     // carries the image bytes; the loop attaches them as an ephemeral carrier
     // message (see proxyResults below).
     if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, forwardImageRescaleLog(ctx));
-    return executeProxyTool(toolName, args, ctx, callId, rawArguments, turnDeliveredRetrieveKeys);
+    return executeProxyTool(toolName, args, ctx, callId, rawArguments, turnDeliveredRetrieveKeys, pending, retrieveReplyTokens);
 }
 
 function searchContextCallKey(args: Record<string, unknown>, foldEpoch: number): string {
@@ -507,6 +513,8 @@ export function executeProxyTool(
     callId?: string,
     rawArguments?: string,
     turnDeliveredRetrieveKeys?: Set<string>,
+    pending?: ReturnFeedback[],
+    retrieveReplyTokens?: number,
 ): ProxyToolResult {
     if (toolName === "compress") {
         // #1502: on strict-JSON.parse failure the caller passes the raw argument
@@ -516,7 +524,7 @@ export function executeProxyTool(
         return applyRanges(parseCompressInput(input, callId), ctx);
     }
     if (toolName === "decompress") {
-        return resolveDecompress(args, ctx);
+        return resolveDecompress(args, ctx, pending);
     }
     if (toolName === "search_context") {
         const foldEpoch = ctx.session.transient?.foldEpoch ?? 0;
@@ -559,8 +567,8 @@ export function executeProxyTool(
         if (callKey && turnDeliveredRetrieveKeys?.has(callKey)) {
             return toolOk(`[${toolName} skipped: #${rawRef} with identical parameters was already returned earlier in this same turn — use the preceding tool result above instead of re-fetching.]`);
         }
-        const res = executeRetrieve(args, ctx.session);
-        if (res.outcome !== "failure" && callKey) {
+        const res = executeRetrieve(args, ctx.session, ctx.compressMessages ?? ctx.messages, pending, retrieveReplyTokens);
+        if (callKey && deliveredRetrieve(toolName, res)) {
             turnDeliveredRetrieveKeys?.add(callKey);
         }
         return res;
@@ -588,24 +596,22 @@ function recordUsage(
     if (typeof out === "number") {
         ctx.session.stats.outputTokens += out;
         // #4899: output USD billed at the stamped price, in lockstep with the token counter.
-        billOutputUsage(ctx.session, out);
+        billOutputUsage(ctx.session, out, capturedBilling(ctx.session));
     }
     if (typeof usage.thinkingTokens === "number" && Number.isFinite(usage.thinkingTokens) && usage.thinkingTokens > 0) {
         ctx.session.stats.thinkingTokens = (ctx.session.stats.thinkingTokens ?? 0) + usage.thinkingTokens;
     }
-    const hitPct =
-        reportedCached !== null && total > 0 ? Math.round((reportedCached / total) * 100) : 0;
     const epochOwnsFold = ownedFoldEpoch === undefined || (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch;
     const foldNew = deferFoldClaim !== true && epochOwnsFold && ctx.session.stats.pendingFoldUsage === true;
     if (foldNew) ctx.session.stats.pendingFoldUsage = false;
-    ctx.log(
-        `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
-    );
-    const prevInputForWarn = ctx.session.stats.lastInputTokens;
+    let settledCached: number | null = null;
     if (total > 0 || reportedCached !== null) {
-        settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens, ...(deferFoldClaim === true ? { deferFoldClaim: true } : {}) });
+        settledCached = settleAndWarnCacheCollapse(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens, ...(deferFoldClaim === true ? { deferFoldClaim: true } : {}) });
     }
-    if (reportedCached !== null) warnCacheCollapse(ctx.session, total, reportedCached, prevInputForWarn);
+    const hitPct = settledCached !== null && total > 0 ? Math.round((settledCached / total) * 100) : 0;
+    ctx.log(
+        `[acp-usage] round ${round} input=${total} ${settledCached !== null ? `cached=${settledCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
+    );
     return total;
 }
 
@@ -657,6 +663,8 @@ export async function* runCompressLoop(
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
     let pendingLoopEstimateSnapshot: OutboundEstimateSnapshot | undefined;
+    const ownedSendSeq = requestOptions.sendSeq ?? ctx.session.transient?.sendSeq;
+    const pendingReturns: ReturnFeedback[] = [];
     let loopRoundFailed = false;
     const hadPendingFoldUsageAtStart = ctx.session.stats.pendingFoldUsage === true;
     const hadPendingFoldPruneAtStart = ctx.session.stats.pendingFoldPrune === true;
@@ -669,6 +677,8 @@ export async function* runCompressLoop(
     let round1ReportedInputTokens = 0;
     let latestRoundInputTokens = 0;
     interface PersistentLoopBaseline {
+        observation: OutboundEstimateSnapshot["observation"];
+        contextTokensAt: unknown;
         lastInputTokens: number;
         lastUsageGradeTokens: number | undefined;
         lastUsagePayloadUpper: number | undefined;
@@ -688,6 +698,8 @@ export async function* runCompressLoop(
         if (round === 1 || awaitingPostFoldBaseline) {
             if (ctx.session.stats.lastInputTokensSource === "usage" && ctx.session.stats.lastInputTokens > 0) {
                 persistentBaseline = {
+                    observation: currentContextObservation(ctx.session),
+                    contextTokensAt: ctx.session.metadata?.contextTokensAt,
                     lastInputTokens: ctx.session.stats.lastInputTokens,
                     lastUsageGradeTokens: ctx.session.stats.lastUsageGradeTokens,
                     lastUsagePayloadUpper: ctx.session.stats.lastUsagePayloadUpper,
@@ -699,8 +711,6 @@ export async function* runCompressLoop(
                 };
                 awaitingPostFoldBaseline = false;
             }
-        } else {
-            ephemeralNonFoldRounds += 1;
         }
     };
 
@@ -759,22 +769,7 @@ export async function* runCompressLoop(
         // #3803: generation-parameter fingerprint from the full wire object (never the capped head) —
         // a host reasoning-effort / thinking-config flip re-partitions the provider cache namespace.
         const forensicsBodyStr = getForensicsBodyStr();
-        noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
-        const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
-        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore), deferredFoldForNextTurn && !inLoopFoldMaterialized);
-        const sentSlot = lastForwardedBody(ctx.session);
-        if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
-        if (ctx.imageLearn && ctx.protocol) {
-            const nImages = countImagesInParsedBody(ctx.protocol, forensicsObj);
-            if (nImages > 0) {
-                noteForwardedImageFacts(ctx.session, {
-                    nImages,
-                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, forensicsObj),
-                    host: ctx.imageLearn.host,
-                    fp: ctx.imageLearn.fp,
-                });
-            }
-        }
+        // Snapshot before noteForwardedBody publishes the new send's estimate.
         // Refresh outbound context estimates for Round 2+ re-requests (e.g. post-compress
         // folded payloads) so localInputEstimate / lastUsagePayloadUpper reflect the actual
         // shrunk wire body instead of Round 1's pre-fold bound, preventing false reportClipped
@@ -792,7 +787,7 @@ export async function* runCompressLoop(
             // Preserve the last valid "usage" snapshot across multi-attempt retries
             // before a new usage report settles; refresh whenever usage has settled again.
             if (!pendingLoopEstimateSnapshot || ctx.session.stats.contextTokensSource === "usage") {
-                pendingLoopEstimateSnapshot = snapshotOutboundContextEstimates(ctx.session, requestOptions.sendSeq);
+                pendingLoopEstimateSnapshot = snapshotOutboundContextEstimates(ctx.session, ownedSendSeq);
             }
             noteOutboundContextEstimates(ctx.session, {
                 upperBound,
@@ -806,6 +801,22 @@ export async function* runCompressLoop(
                 origin: targetOrigin,
                 model: targetModel,
             });
+        }
+        noteForwardedBody(ctx.session, forensicsBodyStr, wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(forensicsObj), forensicsObj);
+        const loopSanctionedRewrites = ctx.sanctionedRewriteIds?.() ?? activeSanctionedRewriteIds(ctx.session.metadata);
+        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, forensicsBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireArr, prevSent?.ownedSeparatorCores, activeAbsorbedToolCallIds(ctx.session.state), loopSanctionedRewrites, activeCcrStoredRefs(ctx.session.contentStore), deferredFoldForNextTurn && !inLoopFoldMaterialized);
+        const sentSlot = lastForwardedBody(ctx.session);
+        if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
+        if (ctx.imageLearn && ctx.protocol) {
+            const nImages = countImagesInParsedBody(ctx.protocol, forensicsObj);
+            if (nImages > 0) {
+                noteForwardedImageFacts(ctx.session, {
+                    nImages,
+                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, forensicsObj),
+                    host: ctx.imageLearn.host,
+                    fp: ctx.imageLearn.fp,
+                });
+            }
         }
         // N3 (PR #4725 round-3 review): the loop lane's own sends (compression
         // re-requests, round-2+ rebuilds) were invisible to the 429 governor —
@@ -928,7 +939,11 @@ export async function* runCompressLoop(
     try {
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
-            if (round > 1) reachedLaterRound = true;
+            if (round > 1) {
+                reachedLaterRound = true;
+                // A temporary round can finish without reporting any usage.
+                if (persistentBaseline && !awaitingPostFoldBaseline) ephemeralNonFoldRounds++;
+            }
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
@@ -979,14 +994,37 @@ export async function* runCompressLoop(
             // double counting. The client-facing completion still carries only the FINAL
             // attempt's usage (emitCompletion reads `usage`, which this never mutates), so the
             // internal ledger and the response's usage representation stay separate.
-            const settleAttemptUsage = (): void => {
+            let isRetry = false;
+            const settleAttemptUsage = (replaced = true) => {
+                let input: number | undefined;
                 if (
                     usage.inputTokens !== undefined ||
                     usage.outputTokens !== undefined ||
                     usage.cachedTokens !== undefined
                 ) {
-                    noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, (round > 1 && deferredFoldForNextTurn) || deferContinuationFold()));
+                    input = recordUsage(ctx, usage, round, ownedFoldEpoch, (round > 1 && deferredFoldForNextTurn) || deferContinuationFold());
+                    noteRoundUsageSettled(round, input);
+                } else if (!replaced && !signal?.aborted) {
+                    diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
+                    releaseNudgeHold(ctx.session);
                 }
+                if (isRetry) {
+                    recordRetryUsage(ctx.session.metadata, usage.inputTokens === undefined ? undefined : input, usage.outputTokens);
+                    markDirty(ctx.session);
+                }
+                isRetry = replaced;
+                const failed = typeof finishReason === "string" && /^(?:failed|incomplete|error|malformed_function_call|unexpected_tool_call)$/i.test(finishReason);
+                const validCompletion = streamError === undefined && !failed && !signal?.aborted;
+                const acceptedInput = ctx.protocol === "google" ? acknowledgesGoogleInput(finishReason) : !truncatedDone;
+                // A thought-only STOP already acknowledged the input, even if
+                // the replacement attempt is blocked. Consume each receipt once.
+                if (sawDone && validCompletion && acceptedInput) {
+                    if (round === 1 && confirmIngress(ctx.session.metadata, ctx.ingressReceipt)) markDirty(ctx.session);
+                    if (pendingReturns.length && confirmReturns(ctx.session.metadata, pendingReturns)) markDirty(ctx.session);
+                    pendingReturns.length = 0;
+                    if (replaced && round === 1 && ctx.protocol === "google") ctx.onReplacedInputAccepted?.();
+                }
+                return { validCompletion, acceptedInput };
             };
 
             for (;;) {
@@ -1448,16 +1486,8 @@ export async function* runCompressLoop(
                 loggerLog("warn", `[acp-loop] degenerate-turn DOUBLE-degenerate: degenerate terminal turn after the per-request retry budget was already spent, round ${round} (session ${ctx.session.id}) — passing through; host nudge is the remaining safety net (#732 follow-up)`);
             }
 
-            if (
-                usage.inputTokens !== undefined ||
-                usage.outputTokens !== undefined ||
-                usage.cachedTokens !== undefined
-            ) {
-                noteRoundUsageSettled(round, recordUsage(ctx, usage, round, ownedFoldEpoch, (round > 1 && deferredFoldForNextTurn) || deferContinuationFold()));
-            } else if (!signal?.aborted) {
-                diagnoseSuccessWithoutUsage(ctx.session, "acp-loop");
-                releaseNudgeHold(ctx.session);
-            }
+            const { validCompletion, acceptedInput } = settleAttemptUsage(false);
+            pendingReturns.length = 0;
             let resolvedText = assistantText;
             let allCalls = calls;
             if (ctx.textProtocol && assistantText.length > 0 && adapter.extractTextTriggers) {
@@ -1480,7 +1510,7 @@ export async function* runCompressLoop(
             let realCalls = 0;
             const roundRetrieve = createRoundRetrieveTracking();
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string }; retrieveDedup?: { callKey: string; ref: string; hash: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string }; retrieveDedup?: { callKey: string; ref: string; hash: string }; returns: ReturnFeedback[] }[] = [];
             type RoundMarkerEntry =
                 | { kind: "immediate"; name: string; text: string }
                 | { kind: "retrieve-group" }
@@ -1534,6 +1564,7 @@ export async function* runCompressLoop(
                         : undefined;
                     const currentLoopTokens = Math.max(latestRoundInputTokens, ctx.session.stats.lastInputTokens ?? 0);
                     let result: ProxyToolResult;
+                    const returns: ReturnFeedback[] = [];
                     const gated = evaluateInTurnRetrieveOrSearchGate({
                         state: retrieveBudget,
                         roundState: roundRetrieve,
@@ -1553,9 +1584,13 @@ export async function* runCompressLoop(
                         roundRetrieve.hadPausedOrSkipped = true;
                         result = gated;
                     } else {
+                        const plan = isRetrieveCall
+                            ? planInlineRetrieve(retrieveBudget.inlineTokens, call.arguments, ctx.session,
+                                requestOptions.model ?? requestBody.model, ctx.upstreamOrigin ?? requestOptions.url)
+                            : undefined;
                         result = await withSessionLock(ctx.session, async () => {
                             const epochBefore = ctx.session.transient?.foldEpoch ?? 0;
-                            const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, retrieveBudget.deliveredKeys);
+                            const r = await executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal, retrieveBudget.deliveredKeys, returns, plan?.replyTokens);
                             const epochAfter = ctx.session.transient?.foldEpoch ?? 0;
                             if (epochAfter > epochBefore) ownedFoldEpoch = epochAfter;
                             return r;
@@ -1569,7 +1604,7 @@ export async function* runCompressLoop(
                             isSearchCall,
                             rawRetrieveRef,
                             result,
-                            calFactor: Math.min(2.0, Math.max(1.0, currentCalibrationFactor(ctx.session.stats) ?? 1.0)),
+                            calFactor: plan?.calFactor ?? 1,
                             resultIndex: proxyResults.length,
                         });
                     }
@@ -1584,13 +1619,10 @@ export async function* runCompressLoop(
                         rawRetrieveRef &&
                         rawRetrieveCallKey &&
                         rawRetrieveEntryHash &&
-                        result.outcome === "success" &&
-                        !result.text.startsWith(`[${call.name} skipped:`) &&
-                        !result.text.startsWith(`[${call.name} PAUSED`) &&
-                        !result.text.startsWith(`[${call.name} BLOCKED`)
+                        deliveredRetrieve(call.name, result)
                             ? { callKey: rawRetrieveCallKey, ref: resolvedRetrieveTarget?.effectiveRef ?? rawRetrieveRef, hash: rawRetrieveEntryHash }
                             : undefined;
-                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}), ...(retrieveDedup ? { retrieveDedup } : {}) });
+                    proxyResults.push({ returns, name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}), ...(retrieveDedup ? { retrieveDedup } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const isBatchableRetrieve =
                             isRetrieveCall &&
@@ -1975,11 +2007,12 @@ export async function* runCompressLoop(
                         };
                         queue.push({
                             ref: injId,
-                            tokens: Math.ceil(text.length / 4),
+                            tokens: defaultCountTokens(text),
                             chars: text.length,
                             queuedAt: Date.now(),
                             ccr: false,
                             deferredProxy: true,
+                            ...(pr.returns.length ? { returnFeedback: pr.returns } : {}),
                             ...(pr.retrieveDedup ? { retrieveDedup: pr.retrieveDedup } : {}),
                             injection,
                         });
@@ -2186,17 +2219,10 @@ export async function* runCompressLoop(
                     yield adapter.emitError(msg);
                     return;
                 }
-                const normFinishReason = typeof finishReason === "string" ? finishReason.toLowerCase() : "";
-                const isErrorFinishReason =
-                    normFinishReason === "failed" ||
-                    normFinishReason === "incomplete" ||
-                    normFinishReason === "error" ||
-                    normFinishReason === "malformed_function_call" ||
-                    normFinishReason === "unexpected_tool_call";
-                if (streamError === undefined && !isErrorFinishReason && !signal?.aborted) {
+                if (validCompletion && !signal?.aborted) {
                     if (!truncatedDone) {
                         ctx.reply?.save();
-                        ctx.onTurnCleanComplete?.();
+                        ctx.onTurnCleanComplete?.(acceptedInput);
                     } else {
                         ctx.onTurnTruncatedComplete?.();
                     }
@@ -2334,7 +2360,8 @@ export async function* runCompressLoop(
             // #1097: retrieval injections ride the same re-request channel — drain
             // queued items only once we are committed to issuing the next round,
             // never before MAX_LOOP_ROUNDS / !receiptable / abort exits.
-            for (const injection of drainPendingRetrievals(ctx.session)) {
+            for (const pr of proxyResults) pendingReturns.push(...pr.returns);
+            for (const injection of drainPendingRetrievals(ctx.session, pendingReturns)) {
                 coreMessages.push(injection);
             }
 
@@ -2474,15 +2501,17 @@ export async function* runCompressLoop(
                 ctx.session.stats.pendingFoldUsage = false;
             }
         }
+        const ownsSend = ownedSendSeq === ctx.session.transient?.sendSeq;
         if (signal?.aborted || loopRoundFailed) {
             ctx.onTurnAbortedOrFailed?.();
-            if (restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
+            if (ownsSend && restoreOutboundContextEstimatesOnAbort(ctx.session, pendingLoopEstimateSnapshot)) {
                 markDirty(ctx.session);
             }
         }
         if (
             ephemeralNonFoldRounds > 0 &&
             persistentBaseline !== undefined &&
+            ownsSend &&
             !awaitingPostFoldBaseline &&
             (ctx.session.transient?.foldEpoch ?? 0) === ownedFoldEpoch &&
             ctx.session.stats.lastInputTokensSource === "usage"
@@ -2491,7 +2520,8 @@ export async function* runCompressLoop(
                 ? Math.max(0, (ctx.session.stats.compressCreditTokens ?? 0) - persistentBaseline.creditAtBaseline)
                 : 0;
             const targetLastInput = Math.max(0, persistentBaseline.lastInputTokens - deltaCredit);
-            if (ctx.session.stats.lastInputTokens > targetLastInput) {
+            if (ctx.session.stats.lastInputTokens > targetLastInput ||
+                (ctx.session.stats.lastInputTokens === targetLastInput && ctx.session.stats.contextTokensSource === "estimate")) {
                 const inflated = ctx.session.stats.lastInputTokens;
                 ctx.session.stats.lastInputTokens = targetLastInput;
                 ctx.session.stats.lastUsageGradeTokens =
@@ -2504,6 +2534,9 @@ export async function* runCompressLoop(
                 ctx.session.stats.localInputEstimate = persistentBaseline.localInputEstimate;
                 ctx.session.stats.contextEstimateTokens = persistentBaseline.contextEstimateTokens;
                 ctx.session.stats.contextEstimateCalibrated = persistentBaseline.contextEstimateCalibrated;
+                ctx.session.metadata.contextTokensAt = persistentBaseline.contextTokensAt;
+                if (deltaCredit > 0) recordContextObservation(ctx.session, ctx.session.stats.contextTokens, "estimate");
+                else restoreContextObservation(ctx.session, persistentBaseline.observation);
                 markDirty(ctx.session);
                 const delta = inflated - targetLastInput;
                 const msg = `[acp-loop] restored persistent baseline after ${ephemeralNonFoldRounds} ephemeral proxy round(s): ${inflated} -> ${targetLastInput} tok`;

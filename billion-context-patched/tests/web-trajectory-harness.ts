@@ -127,14 +127,25 @@ interface RunResult {
     els: Map<string, El>;
     document: Doc;
     window: Record<string, unknown>;
+    navigate: (hash: string) => void;
     poll: () => Promise<void>;
     timers: number[];
 }
 
-export function runWebClient(opts: { hash: string; fetchImpl: (url: string, init?: unknown) => Promise<unknown>; language?: string }): RunResult {
+export function runWebClient(opts: { hash: string; fetchImpl: (url: string, init?: unknown) => Promise<unknown>; language?: string; script?: string; confirm?: (message: string) => boolean }): RunResult {
     const els = new Map<string, El>();
     const document = makeDoc(els, CHART_RECT);
-    const window: Record<string, unknown> = { addEventListener() {}, removeEventListener() {}, innerWidth: 1440, innerHeight: 900 };
+    const location = { hash: opts.hash };
+    const routes = new Set<() => void>();
+    const window: Record<string, unknown> = {
+        addEventListener(type: string, fn: () => void) { if (type === "hashchange") routes.add(fn); },
+        removeEventListener(type: string, fn: () => void) { if (type === "hashchange") routes.delete(fn); },
+        innerWidth: 1440, innerHeight: 900,
+    };
+    const navigate = (hash: string) => {
+        location.hash = hash;
+        for (const fn of routes) fn();
+    };
     let poll = async () => {};
     const timers: number[] = [];
     const sandbox: Record<string, unknown> = {
@@ -148,12 +159,13 @@ export function runWebClient(opts: { hash: string; fetchImpl: (url: string, init
         fetch: opts.fetchImpl,
         document,
         window,
-        location: { hash: opts.hash },
+        location,
+        confirm: opts.confirm,
         navigator: { language: opts.language ?? "en-US" },
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     };
-    vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
-    return { els, document, window, poll, timers };
+    vm.runInNewContext(opts.script ?? WEB_CLIENT, sandbox, { timeout: 5000 });
+    return { els, document, window, poll, timers, navigate };
 }
 
 export async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {

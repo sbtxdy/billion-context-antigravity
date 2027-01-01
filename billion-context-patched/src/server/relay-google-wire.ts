@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import { type BiliMessage } from "acp-kernel/wire";
 import { activeBlockCoveredIds } from "../invariant-judge.js";
 import { type ProxyOptions } from "../config.js";
+import { acknowledgesGoogleInput } from "../context-feedback.js";
 import { log as loggerLog } from "../logger.js";
 import { createTagEchoFilter, stripAcpTags } from "../loop/tag-echo-filter.js";
 import { emitStreamError } from "../stream-error.js";
@@ -46,6 +47,13 @@ export function settleGoogleTurn(
                 }
                 if (hasLatchedTailAt(prepared.session.metadata, entry.anchorId, entry.text)) {
                     latchedTexts.add(entry.text);
+                    // On continuation the attached copy is removed below. Retain
+                    // proof that this send already delivered the historical text.
+                    if (entry.recallStamp && replay && !replay.sanctionedLatchedTexts?.includes(entry.text)) {
+                        replay.sanctionedLatchedTexts = [...(replay.sanctionedLatchedTexts ?? []), entry.text];
+                    }
+                    const t = prepared.session.transient;
+                    if (t?.checkpointHint?.anchorId === entry.anchorId && t.checkpointHint.text === entry.text) delete t.checkpointHint;
                 }
             }
         }
@@ -249,6 +257,7 @@ export const NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS = new Set([
 
 function inspectGooglePayloadCompletion(obj: Record<string, unknown>): {
     hasError: boolean;
+    acceptedInput: boolean;
     validFinish: boolean;
     maxTokens: boolean;
     errorFinish: boolean;
@@ -269,7 +278,9 @@ function inspectGooglePayloadCompletion(obj: Record<string, unknown>): {
         else if (NON_CLEAN_ERROR_GOOGLE_FINISH_REASONS.has(upper)) errorFinish = true;
         else validFinish = true;
     }
-    return { hasError, validFinish, maxTokens, errorFinish };
+    const first = candidates[0];
+    const acceptedInput = !hasError && !errorFinish && first?.error === undefined && acknowledgesGoogleInput(first?.finishReason);
+    return { hasError, acceptedInput, validFinish, maxTokens, errorFinish };
 }
 
 type GoogleStripOutcome = "clean" | "max_tokens" | "failed";
@@ -282,7 +293,7 @@ export async function pipeGoogleWithTagStrip(
     res: http.ServerResponse,
     isStream: boolean,
     logFn: (msg: string) => void,
-    opts?: { clientAborted?: () => boolean; streamErrorShape?: ProxyOptions["streamErrorShape"]; v1Wrapped?: boolean },
+    opts?: { clientAborted?: () => boolean; streamErrorShape?: ProxyOptions["streamErrorShape"]; v1Wrapped?: boolean; observeResponse?: (frame: Record<string, unknown>, acceptedInput: boolean) => void },
 ): Promise<GoogleStripOutcome> {
     if (!isStream) {
         let raw: Buffer;
@@ -307,6 +318,7 @@ export async function pipeGoogleWithTagStrip(
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const rec = parsed as Record<string, unknown>;
                 const status = inspectGooglePayloadCompletion(rec);
+                opts?.observeResponse?.(rec, status.acceptedInput);
                 const inner = rec.response && typeof rec.response === "object" && !Array.isArray(rec.response)
                     ? (rec.response as Record<string, unknown>)
                     : rec;
@@ -371,6 +383,7 @@ export async function pipeGoogleWithTagStrip(
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const rec = parsed as Record<string, unknown>;
                 const status = inspectGooglePayloadCompletion(rec);
+                opts?.observeResponse?.(rec, status.acceptedInput);
                 if (status.hasError) sawError = true;
                 if (status.errorFinish) sawErrorFinish = true;
                 if (status.maxTokens) sawMaxTokens = true;

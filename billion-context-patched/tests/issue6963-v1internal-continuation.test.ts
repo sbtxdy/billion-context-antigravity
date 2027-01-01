@@ -247,6 +247,16 @@ test("spliceV1ContinuationInner: meta location leaves the inner untouched (relay
     assert.deepEqual(out.contents, cached.contents);
 });
 
+test("spliceV1ContinuationInner replaces the cached output budget across spelling changes", () => {
+    for (const [oldKey, newKey] of [["maxOutputTokens", "max_output_tokens"], ["max_output_tokens", "maxOutputTokens"]] as const) {
+        const cached = { generationConfig: { [oldKey]: 4096, temperature: 0.7 } };
+        const incoming = { generationConfig: { [newKey]: 8192, continuation_token: "fresh" } };
+        const out = spliceV1ContinuationInner(cached, incoming, findV1Continuation({}, incoming)!);
+        assert.deepEqual(out.generationConfig, { temperature: 0.7, ...incoming.generationConfig });
+        assert.equal(cached.generationConfig[oldKey], 4096);
+    }
+});
+
 test("spliceV1ContinuationInner: non-finite maxOutputTokens keeps the cached value", () => {
     const cached = { generationConfig: { maxOutputTokens: 4096 } };
     const out = spliceV1ContinuationInner(cached, { generationConfig: { maxOutputTokens: "huge", continuationToken: "t" } }, { location: "generationConfig", key: "continuationToken", value: "t" });
@@ -302,6 +312,98 @@ test("#6963 A: a continuation leg replays the minting leg's egress inner byte-id
         assert.equal(env2.requestId, `agent/${CONV_ID}/2`, "egress envelope carries the incoming leg's meta");
         assert.equal(env2.project, "aicode-consumers");
     } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("interleaved v1 turns replay only the matching request, even after a failed or late reply", async () => {
+    const { peekSession, memoryReport, resetSessionCompression } = await import("../src/session.ts");
+    const convId = "3f9c1a6e-4b2d-4e8a-9c1f-2d5e8b7a69aa";
+    const calls = new Map<string, Record<string, unknown>>();
+    const arrived = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const blocked = new Map(["rejected-1", "rejected-2", "rejected-3"].map(id => [id, Promise.withResolvers<void>()]));
+    const rejectAll = Promise.withResolvers<void>();
+    const upstream = http.createServer(async (req, res) => {
+        let raw = "";
+        for await (const chunk of req) raw += chunk;
+        const env = JSON.parse(raw);
+        calls.set(env.requestId, env.request);
+        if (env.requestId === "first") {
+            arrived.resolve();
+            await resume.promise;
+        }
+        const hold = blocked.get(env.requestId);
+        if (hold) {
+            hold.resolve();
+            await rejectAll.promise;
+        }
+        if (env.requestId.startsWith("rejected")) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { code: 400, message: "invalid input" } }));
+            return;
+        }
+        const result = envelope(gcr("interleaved answer"));
+        const inner = result.response as Record<string, unknown>;
+        const candidate = (inner.candidates as Array<Record<string, unknown>>)[0]!;
+        if (["first", "second", "no-token"].includes(env.requestId)) candidate.finishReason = "MAX_TOKENS";
+        if (env.requestId === "first") result.continuationToken = "token-first";
+        if (env.requestId === "second") candidate.continuation_token = "token-second";
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(sse(result));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const send = async (requestId: string, tag: string, token?: string, model = MODEL) => {
+        const response = await drive(proxyPort, upPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true, requestId, model, contents: contents(tag),
+                ...(token ? { token: { location: "generationConfig" as const, value: token }, maxOutputTokens: 8192 } : {}) }));
+        assert.equal(response.status, requestId.startsWith("rejected") ? 400 : 200);
+        const inner = calls.get(requestId)!;
+        assert.ok(inner);
+        if (token) assert.equal((inner.generationConfig as Record<string, unknown>).continuationToken, token);
+        return normalizeInner(inner);
+    };
+    try {
+        const first = send("first", "ORIGINAL_A");
+        await Promise.race([arrived.promise, first]);
+        const second = await send("second", "ORIGINAL_B");
+        resume.resolve();
+        const original = await first;
+        await send("rejected", "FAILED_C");
+        assert.deepEqual(await send("continue-A", "ORIGINAL_A", "token-first"), original);
+        assert.deepEqual(await send("continue-B", "ORIGINAL_B", "token-second"), second);
+        assert.match(JSON.stringify(await send("unseen", "FRESH_D", "unknown")), /FRESH_D/);
+        assert.match(JSON.stringify(await send("other-model", "FRESH_E", "token-first", "gemini-4-hydrogen")), /FRESH_E/);
+        const unbound = await send("no-token", "NO_TOKEN_F");
+        await send("other", "OTHER_G");
+        assert.deepEqual(await send("continue-F", "NO_TOKEN_F", "late-token"), unbound);
+
+        const session = peekSession(convId)!;
+        const replayBytes = () => memoryReport().sessions.find(row => row.id === convId)?.replayBodyBytes;
+        const outstanding = await send("first", "STILL_OUTSTANDING");
+        const bytes = replayBytes();
+        const failing: Promise<Record<string, unknown>>[] = [];
+        for (const [requestId, hold] of blocked) {
+            const done = send(requestId, requestId);
+            failing.push(done);
+            await Promise.race([hold.promise, done]);
+        }
+        rejectAll.resolve();
+        await Promise.all(failing);
+        assert.equal(replayBytes(), bytes, "failed concurrent sends must release only their own unconfirmed snapshots");
+        assert.deepEqual(await send("rejected-retry", "placeholder", "token-first"), outstanding);
+        assert.equal(replayBytes(), bytes, "a failed continuation retains its source and drops its own attempt");
+        assert.deepEqual(await send("recovered", "placeholder", "token-first"), outstanding);
+        resetSessionCompression(session);
+        assert.equal(memoryReport().sessions.find(row => row.id === convId)?.replayBodyBytes, 0);
+    } finally {
+        resume.resolve();
+        rejectAll.resolve();
         proxy.close(); upstream.close();
     }
 });
@@ -473,6 +575,46 @@ test("#6963 F: continuation leg strips echoed <acp> tags while preserving though
         const visibleText = parts.filter((p) => p.thought !== true).map((p) => String(p.text ?? "")).join("");
         assert.ok(!visibleText.includes("<acp"), `echoed <acp> tag must be stripped, got: ${visibleText}`);
         assert.ok(visibleText.includes("verified!"), `visible prose preserved, got: ${visibleText}`);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 JSON continuation preserves snake_case signed text and promotes the proxy call signature", async () => {
+    const signed = { text: 'signed <acp tokens="5">m00002</acp> kept', thought_signature: "signed-text" };
+    const parts = [
+        signed,
+        { text: 'unsigned <acp tokens="5">m00002</acp> stripped' },
+        { functionCall: { name: "compress", args: {} }, thought_signature: "signed-call" },
+        { functionCall: { name: "read_file", args: { path: "a.ts" } } },
+    ];
+    let round = 0;
+    const upstream = http.createServer((req, res) => {
+        req.resume();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(envelope(++round === 1
+            ? { candidates: [{ content: { role: "model", parts: [{ text: "cut" }] }, finishReason: "MAX_TOKENS" }], continuationToken: "tok-json" }
+            : { candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] })));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const send = (opts: V1Opts) => drive(proxyPort, upstreamPort, "/v1internal:generateContent", v1Request({ convId: CONV_ID, tools: true, ...opts }));
+        const first = await send({});
+        assert.equal(first.status, 200);
+        const token = JSON.parse(first.text).response.continuationToken;
+        assert.equal(token, "tok-json");
+        const second = await send({ maxOutputTokens: 8192, token: { location: "generationConfig", value: token } });
+        assert.equal(second.status, 200);
+        const out = JSON.parse(second.text).response.candidates[0].content.parts;
+        assert.deepEqual(out[0], signed);
+        assert.equal(out[1].text, "unsigned  stripped");
+        assert.equal(out[2].functionCall.name, "read_file");
+        assert.equal(out[2].thoughtSignature, "signed-call");
     } finally {
         proxy.close(); upstream.close();
     }
@@ -850,8 +992,12 @@ test("AC-H1: v1internal continuation leg after Leg 1 in-loop compress rebuilds L
     }
 });
 
-test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy-tool round rebuilds from refolded view", async () => {
-    const convRefold = "7a1d8f40-6963-4000-8000-000000000011";
+test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy-tool round rebuilds from refolded view", () => runRefoldContinuation(false));
+test("a rejected overflow retry releases its own history slot and preserves an interleaved continuation", { timeout: 15_000 }, () => runRefoldContinuation(true));
+
+async function runRefoldContinuation(rejectRetry: boolean) {
+    const convRefold = rejectRetry ? "7a1d8f40-6963-4000-8000-000000000012" : "7a1d8f40-6963-4000-8000-000000000011";
+    const retryStarted = Promise.withResolvers<void>(), releaseRetry = Promise.withResolvers<void>();
     const mainCalls: Call[] = [];
     let preflightSummaryCalls = 0;
     let mainIdx = 0;
@@ -893,7 +1039,21 @@ test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy
                 }));
                 return;
             }
+            if (rejectRetry && mainIdx === 2) {
+                retryStarted.resolve();
+                void releaseRetry.promise.then(() => {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ error: { code: 400, message: "refold rejected" } }));
+                });
+                return;
+            }
             res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+            if (rejectRetry && mainIdx === 3) {
+                const truncated = gcr("other request");
+                (truncated.candidates as Record<string, unknown>[])[0]!.finishReason = "MAX_TOKENS";
+                res.end(sse(envelope({ ...truncated, continuationToken: "survivor" })));
+                return;
+            }
             if (mainIdx === 2) {
                 // Call 2 (same-request overflowRefold retry): upstream accepts refolded body and cuts off at MAX_TOKENS
                 res.write(sse(envelope({
@@ -972,12 +1132,30 @@ test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy
 
     try {
         // Leg 1: initial send 400s -> same-request overflowRefold folds early range -> upstream 200 MAX_TOKENS
-        const leg1 = await drive(
+        const initial = drive(
             proxyPort,
             upstreamPort,
             "/v1internal:streamGenerateContent?alt=sse",
             v1Request({ convId: convRefold, tools: true, contents: convContents, requestId: `agent/${convRefold}/1` }),
         );
+        if (rejectRetry) {
+            await Promise.race([retryStarted.promise, initial]);
+            assert.ok(preflightSummaryCalls > 0 && mainCalls.length === 2);
+            const sendOther = (token?: string) => drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+                v1Request({ convId: convRefold, tools: true, contents: contents("SURVIVOR"),
+                    ...(token ? { token: { location: "inner" as const, value: token } } : {}) }));
+            assert.equal((await sendOther()).status, 200);
+            releaseRetry.resolve();
+            assert.equal((await initial).status, 400);
+            const { peekSession } = await import("../src/session.ts");
+            const transient = peekSession(convRefold)!.transient!;
+            assert.equal(transient.v1ContinuationHistory?.length ?? 0, 0, "failed retry must not resurrect either rejected body");
+            assert.equal(transient.v1ContinuationReplay?.completion, "truncated");
+            assert.equal((await sendOther("survivor")).status, 200);
+            assert.deepEqual(normalizeInner(JSON.parse(mainCalls[3]!.raw).request), normalizeInner(JSON.parse(mainCalls[2]!.raw).request));
+            return;
+        }
+        const leg1 = await initial;
         assert.equal(leg1.status, 200, `Leg 1 must recover via same-request overflowRefold, got HTTP ${leg1.status}: ${leg1.text.slice(0, 300)}`);
         assert.ok(preflightSummaryCalls >= 1, "overflowRefold must invoke preflight summarization");
         assert.equal(mainCalls.length, 2, "Leg 1 must make initial attempt (400) + overflowRefold retry (200 MAX_TOKENS)");
@@ -1024,10 +1202,11 @@ test("AC-R2-5: Leg 1 overflow 400 -> overflowRefold -> MAX_TOKENS -> Leg 2 proxy
         assert.ok(call4Str.includes("REFOLDED_PREFLIGHT_SUMMARY_6963"), "Leg 2 Round 2 must rebuild from refolded.prepared carrying folded summary");
         assert.equal(call4Count, call2Count, `Leg 2 Round 2 must preserve refolded view without resurrecting pre-refold turns (call1=${call1Count}, call2=${call2Count}, call4=${call4Count})`);
     } finally {
+        releaseRetry.resolve();
         proxy.close();
         upstream.close();
     }
-});
+}
 
 test("AC-R3-P4: three-stage continuation (Leg 1 id-less proxy tool ok -> MAX_TOKENS -> Leg 2 id-less failed compress) never drops Leg 1 frames", async () => {
     const conv3 = "7a1d8f40-6963-4000-8000-000000000033";
@@ -1253,3 +1432,76 @@ test("AC-R3-P4: pipeGoogleWithTagStrip flushes buffered trailing '<' before STOP
         upstream.close();
     }
 });
+
+for (const [stream, priced] of [[true, true], [false, true], [true, false], [false, false]] as const) {
+    test(`overlapping v1 requests and continuation bill their own models (stream=${stream}, priced=${priced})`, { timeout: 15_000 }, async () => {
+        const { billingOverrides, setBillingOverrides } = await import("../src/billing.ts");
+        const { getCacheLedger } = await import("../src/cache-ledger.ts");
+        const { peekSession } = await import("../src/session.ts");
+        const priorPrices = billingOverrides();
+        const convId = "7a1d8f40-6963-4000-8000-00000000005" + (Number(stream) + (priced ? 0 : 2));
+        const other = "claude-sonnet-4-6";
+        const arrived = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+        const upstream = http.createServer(async (req, res) => {
+            let raw = "";
+            for await (const chunk of req) raw += chunk;
+            const { requestId } = JSON.parse(raw);
+            if (requestId === "A") {
+                arrived.resolve();
+                await resume.promise;
+            }
+            const total = requestId === "A" ? 245_760 : requestId === "B" ? 122_880 : 131_072;
+            const answer = gcr("ok");
+            answer.usageMetadata = { promptTokenCount: total, candidatesTokenCount: 10, cachedContentTokenCount: total - 1024 };
+            if (requestId === "A") {
+                (answer.candidates as Record<string, unknown>[])[0]!.finishReason = "MAX_TOKENS";
+                answer.continuationToken = "next-A";
+            }
+            res.writeHead(200, { "content-type": stream ? "text/event-stream" : "application/json" });
+            res.end(stream ? sse(envelope(answer)) : JSON.stringify(envelope(answer)));
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const port = (upstream.address() as { port: number }).port;
+        const proxy = await startProxy(port);
+        await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        const path = stream ? "/v1internal:streamGenerateContent?alt=sse" : "/v1internal:generateContent";
+        const send = async (requestId: string, model: string) => {
+            const response = await drive(proxyPort, port, path, v1Request({
+                convId, requestId, model, tools: true, contents: contents(model),
+                ...(requestId === "C" ? { token: { location: "inner" as const, value: "next-A" } } : {}),
+            }));
+            assert.equal(response.status, 200);
+        };
+        try {
+            setBillingOverrides({
+                ...(priced ? { [MODEL]: { input: 2, cacheRead: 1, output: 5 } } : {}),
+                [other]: { input: 8, cacheRead: 3, output: 15 },
+            });
+            const first = send("A", MODEL);
+            await Promise.race([arrived.promise, first]);
+            await send("B", other);
+            resume.resolve();
+            await first;
+            const session = peekSession(convId)!;
+            assert.equal(session.stats.lastInputTokensModel, MODEL);
+            await send("C", MODEL);
+            const ledger = getCacheLedger(session);
+            assert.deepEqual(ledger.lines.map(l => [l.model, l.input]), [[other, 122_880], [MODEL, 245_760], [MODEL, 131_072]]);
+            assert.equal(ledger.agg.geminiLongContext?.crossedTurns, 1);
+            assert.equal(ledger.agg.geminiLongContext?.totalObservedTurns, 2);
+            assert.equal(ledger.agg.switches, 1);
+            const cost = session.stats.costUsd!;
+            if (!priced) assert.equal(session.metadata.billingPrice, undefined);
+            assert.equal(Math.round(cost.input * 1e6), 1024 * (8 + (priced ? 4 : 0)));
+            assert.equal(Math.round(cost.cacheRead * 1e6), 121_856 * 3 + (priced ? 244_736 + 130_048 : 0));
+            assert.equal(Math.round(cost.output * 1e6), 10 * (15 + (priced ? 10 : 0)));
+        } finally {
+            resume.resolve();
+            setBillingOverrides(priorPrices);
+            proxy.close();
+            upstream.close();
+        }
+    });
+}

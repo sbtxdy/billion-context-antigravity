@@ -21,6 +21,11 @@ import ts from "typescript";
 
 export const BASELINE_RUNTIME_CYCLES = [];
 
+const kernelPackage = JSON.parse(readFileSync(new URL("../kernel/package.json", import.meta.url), "utf8"));
+const kernelEntrypoints = Object.keys(kernelPackage.exports)
+    .map((key) => JSON.stringify(kernelPackage.name + key.slice(1)))
+    .join(", ");
+
 export const LAYER_BOUNDARY_RULES = [
     {
         id: "secret-redact-pure-leaf",
@@ -355,10 +360,10 @@ function checkPackageBoundaries(file, allSpecs) {
                         kind: "src-deep-kernel-import",
                         rule: "src-uses-kernel-public-api",
                         files: [file],
-                        message: `${file} imports "${spec}" directly across the kernel boundary — import from "acp-kernel" (or "acp-kernel/wire") instead`,
+                        message: `${file} imports "${spec}" directly across the kernel boundary`,
                         reason: "Host proxy modules must consume acp-kernel exclusively through its built public entrypoints so kernel internals remain encapsulated and build freshness stays deterministic.",
                         rejected: "Relative deep imports into ../kernel/src/* from src/.",
-                        fix: 'Import from "acp-kernel" or "acp-kernel/wire" (and export the symbol from kernel/src/index.ts if genuinely part of the public API).',
+                        fix: `Import from one of the public kernel entrypoints (${kernelEntrypoints}). Export new public symbols through the appropriate entrypoint.`,
                     });
                 }
             }
@@ -480,7 +485,7 @@ export function getFileContract(inputPath, rules = LAYER_BOUNDARY_RULES, patched
     const file = normalizeRepoRelativePath(inputPath, patchedRoot);
     const packageBoundaries = [];
     if (file.startsWith("src/")) {
-        packageBoundaries.push('Must not deep-import "../kernel/src/*" — consume "acp-kernel" or "acp-kernel/wire" public entrypoints only.');
+        packageBoundaries.push(`Must not deep-import "../kernel/src/*" — use only public entrypoints (${kernelEntrypoints}).`);
     } else if (file.startsWith("kernel/src/")) {
         packageBoundaries.push("Pure zero-dependency kernel — must not escape kernel/src/ or import non-builtin external packages.");
     }

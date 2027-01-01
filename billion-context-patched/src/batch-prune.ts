@@ -29,6 +29,7 @@ import { posix as posixPath } from "node:path";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { base64ImageCost, decodeImageDims } from "./image-tokens.js";
 import { normalizeFilePath, pathCompareKey } from "./path-normalize.js";
+import { extractLineRange, rangeSubsumes, readSliceRange, tryParseJsonObject, type LineRange } from "./read-coverage.js";
 import { ANTIGRAVITY_READ_TOOLS, extractAntigravityMutationPaths, isAntigravityMutationTool, isAntigravityShellTool, normalizeAntigravityToolName } from "./antigravity-tools.js";
 import type { CrossFoldRereadTarget } from "./cross-fold-reread.js";
 import { isGemini4Model, normalizeModelCacheIdentity } from "./cache-ledger-shared.js";
@@ -110,6 +111,7 @@ interface ScanBatchPruneOptions {
 }
 
 interface ApplyBatchPruneOptions {
+    horizonTrial?: { turns: number; observe: boolean; pressureLimit?: number };
     config?: Partial<BatchPruneConfig>;
     ledger?: BatchPruneLedger;
     foldJustCommitted?: boolean;
@@ -117,7 +119,7 @@ interface ApplyBatchPruneOptions {
      *  (protects the hot prefix ahead of the newly materialized fold summary). */
     freeRewriteFromIndex?: number;
     /** Optional calibrated scale factor (`[0.5, 2.5]`, default `1`) converting
-     *  raw chars/4 savings estimates into billing-grade token units for snip sizing. */
+     *  raw text estimates into upstream token units for CADOC and snip sizing. */
     savingsScale?: number;
     /** When true, soft-excluded `excludeTools` (passC/passD) are only scanned by
      *  emergency-snip once usage reaches `hardCliffRatio` (defaults to false). */
@@ -201,12 +203,17 @@ interface ApplyBatchPruneOptions {
 }
 
 interface ApplyBatchPruneResult<T extends BiliMessage = BiliMessage> {
+    /** Raw candidate savings before commit. Both horizons use calibrated prices. */
+    horizonComparison?: { baseline: number; proposed: number };
     messages: T[];
     ledger: BatchPruneLedger;
     committedNow: number;
     committedSavingsTokens: number;
+    /** Image savings included in each raw total, already net of the recovery hint. */
+    committedMediaSavingsTokens?: number;
     replayedCount: number;
     replayedSavingsTokens: number;
+    replayedMediaSavingsTokens?: number;
     pendingCount: number;
     pendingSavingsTokens: number;
     gateReason: BatchCommitGateReason;
@@ -256,11 +263,6 @@ const PATH_ARG_KEYS = [
 
 const PROTECTED_PATH_KEYS_LOWER = new Set(PATH_ARG_KEYS.map((k) => k.toLowerCase()));
 
-const START_LINE_KEYS = ["startLine", "StartLine", "start_line", "offset", "fromLine", "line_start"] as const;
-const END_LINE_KEYS = ["endLine", "EndLine", "end_line", "toLine", "line_end"] as const;
-const LIMIT_LINE_KEYS = ["limit", "Limit", "numLines", "line_count"] as const;
-const BYTE_OFFSET_KEYS = ["byteOffset", "ByteOffset", "byte_offset"] as const;
-
 const DEDUP_READ_MIN_CHARS = 600;
 const DEDUP_COMMAND_MIN_CHARS = 600;
 const ERROR_SCAN_HEAD_CHARS = 400;
@@ -271,7 +273,7 @@ const HOT_TAIL_ERROR_MIN_AGE_TURNS = 1;
 const FULL_WRITE_TOOL_BASENAMES = new Set(["write_file", "write_to_file", "write"]);
 const CONTENT_ARG_KEYS = ["Content", "content", "CodeContent", "codeContent"] as const;
 const CMD_ARG_KEYS = ["CommandLine", "commandLine", "command", "cmd"] as const;
-export const CWD_ARG_KEYS = ["Cwd", "cwd", "workdir", "working_directory", "workingDirectory"] as const;
+const CWD_ARG_KEYS = ["Cwd", "cwd", "workdir", "working_directory", "workingDirectory"] as const;
 
 const ASYNC_INCOMPLETE_CMD_RE =
     /\b(?:TaskId|job_id)\b|\b(?:running in the background|backgrounded|still running|handed off|status:\s*running)\b/i;
@@ -484,18 +486,6 @@ interface ToolResultInfo {
     isError: boolean;
 }
 
-function tryParseJsonObject(text: string | undefined): PlainRecord | undefined {
-    if (typeof text !== "string") return undefined;
-    const trimmed = text.trim();
-    if (!trimmed.startsWith("{")) return undefined;
-    try {
-        const parsed: unknown = JSON.parse(trimmed);
-        return isPlainRecord(parsed) ? parsed : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
 function extractCallsFromMessage(m: BiliMessage, messageIndex: number): ExtractedCall[] {
     if (m.role !== "assistant") return [];
     const calls: ExtractedCall[] = [];
@@ -518,9 +508,9 @@ function extractCallsFromMessage(m: BiliMessage, messageIndex: number): Extracte
                 messageId: m.id,
                 source: "google-part",
                 subIndex: idx,
-                toolName: fc.name,
+                toolName: m.toolPolicy?.name ?? fc.name,
                 callId,
-                args,
+                args: m.toolPolicy?.args ?? args,
             });
         }
         if (calls.length > 0) return calls;
@@ -601,6 +591,7 @@ function isToolResultError(m: BiliMessage, text: string, toolName?: string): boo
 }
 
 function effectiveToolResultName(m: BiliMessage): string | undefined {
+    if (m.toolPolicy) return m.toolPolicy.name;
     if (typeof m.toolName === "string" && m.toolName.trim().length > 0) return m.toolName;
     if (Array.isArray(m.rawGoogleParts)) {
         for (const raw of m.rawGoogleParts) {
@@ -706,7 +697,7 @@ export function pairToolCallsAndResults(messages: readonly BiliMessage[]): {
     return { calls, resultByCall };
 }
 
-export function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
+function extractPathArg(args: PlainRecord): { rawPath: string; normPath: string } | undefined {
     for (const key of PATH_ARG_KEYS) {
         const val = args[key];
         if (typeof val === "string" && val.trim().length > 0) {
@@ -717,200 +708,24 @@ export function extractPathArg(args: PlainRecord): { rawPath: string; normPath: 
     return undefined;
 }
 
-function extractFiniteInt(args: PlainRecord, keys: readonly string[]): number | undefined {
-    for (const k of keys) {
-        const v = args[k];
-        if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
-            return Math.floor(v);
-        }
-        if (typeof v === "string" && /^\d+$/.test(v.trim())) {
-            return Number.parseInt(v.trim(), 10);
-        }
+/** Shared by ordinary pruning and cross-fold matching. A placeholder or
+ *  unsuccessful read cannot establish coverage of the requested file. */
+export function resolveReadTarget(call: ExtractedCall, result: ToolResultInfo) {
+    if (result.isError || !isArchivableToolResultText(result.text)) return;
+    if (toolBasename(call.toolName) !== "read_slices") {
+        const path = extractPathArg(call.args);
+        return path && { normPath: path.normPath, range: extractLineRange(call.args) };
     }
-    return undefined;
-}
-
-interface LineRange {
-    start: number | null;
-    end: number | null;
-    byteOffset: number | null;
-    label: string;
-}
-
-function extractLineRange(args: PlainRecord): LineRange {
-    const startRaw = extractFiniteInt(args, START_LINE_KEYS);
-    const endRaw = extractFiniteInt(args, END_LINE_KEYS);
-    const limitRaw = extractFiniteInt(args, LIMIT_LINE_KEYS);
-    const byteOffsetRaw = extractFiniteInt(args, BYTE_OFFSET_KEYS);
-    const byteOffset = byteOffsetRaw !== undefined && byteOffsetRaw > 0 ? byteOffsetRaw : null;
-
-    let start: number | null = startRaw !== undefined ? startRaw : null;
-    let end: number | null = endRaw !== undefined ? endRaw : null;
-
-    if (end === null && limitRaw !== undefined && limitRaw > 0) {
-        const effectiveStart = start ?? 1;
-        start = effectiveStart;
-        end = effectiveStart + limitRaw - 1;
-    }
-
-    if (start !== null && end !== null && end < start) {
-        end = start;
-    }
-
-    let label = "";
-    if (start !== null && end !== null) {
-        label = ` (L${start}-L${end})`;
-    } else if (start !== null) {
-        label = ` (L${start}-EOF)`;
-    } else if (end !== null) {
-        label = ` (L1-L${end})`;
-    }
-    if (byteOffset !== null) {
-        label += ` @byte=${byteOffset}`;
-    }
-    return { start, end, byteOffset, label };
-}
-
-interface ReadResultCoverage {
-    shownStart?: number;
-    shownEnd?: number;
-    totalLines?: number;
-    hasTruncationNotice: boolean;
-}
-
-const READ_COVERAGE_RE = /(?:Showing\s+|Partial\s+read\s*\(\s*)?lines?\s+(\d+)\s*(?:-|–|to)\s*(\d+)(?:\s+of\s+(\d+))?/i;
-const READ_BYTE_COVERAGE_RE = /Showing\s+bytes?\s+(\d+)\s*(?:-|–|to)\s*(\d+)\s+of\s+(\d+)/i;
-const READ_TRUNCATION_META_RE =
-    /^\s*truncated\b|\bpartial\s+read\b|\btruncated\s+at\b|\b(?:output|file|content|read)\s+(?:was\s+)?truncated\b|[\[(….,]\s*truncated\b|\bbyteoffset\s*=|\bbyte_offset\s*=|does\s+not\s+show\s+the\s+entire\s+file|more\s+lines?\s+(?:omitted|not\s+shown|remaining)/i;
-
-function parseReadResultCoverage(rawText: string | undefined): ReadResultCoverage {
-    if (typeof rawText !== "string" || rawText.length === 0) {
-        return { hasTruncationNotice: false };
-    }
-    let text = rawText;
-    let hasTruncationNotice = false;
-    const trimmedStart = rawText.trimStart();
-    if (trimmedStart.startsWith("{")) {
-        const obj = tryParseJsonObject(trimmedStart);
-        if (obj) {
-            if (obj.truncated === true || obj.isTruncated === true || obj.partial === true) {
-                hasTruncationNotice = true;
-            }
-            for (const key of ["output", "content", "result", "text"] as const) {
-                if (typeof obj[key] === "string") {
-                    text = obj[key] as string;
-                    break;
-                }
-            }
-        }
-    }
-
-    const head = text.slice(0, 600);
-    const tail = text.length > 600 ? text.slice(-400) : "";
-    const metaLines: string[] = [];
-    for (const line of head.split(/\r?\n/).slice(0, 4)) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0) continue;
-        if (/^\d+\s*[:|\t]/.test(trimmed)) break;
-        metaLines.push(trimmed);
-    }
-    if (tail) {
-        for (const line of tail.split(/\r?\n/).slice(-3)) {
-            const trimmed = line.trim();
-            if (trimmed.length === 0) continue;
-            if (/^\d+\s*[:|\t]/.test(trimmed)) continue;
-            metaLines.push(trimmed);
-        }
-    }
-
-    let shownStart: number | undefined;
-    let shownEnd: number | undefined;
-    let totalLines: number | undefined;
-
-    for (const line of metaLines) {
-        if (shownStart === undefined) {
-            const m = READ_COVERAGE_RE.exec(line);
-            if (m) {
-                const s = Number.parseInt(m[1]!, 10);
-                const e = Number.parseInt(m[2]!, 10);
-                const t = m[3] !== undefined ? Number.parseInt(m[3]!, 10) : undefined;
-                if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
-                    shownStart = s;
-                    shownEnd = e;
-                    if (t !== undefined && Number.isFinite(t) && t >= 0) {
-                        totalLines = t;
-                    }
-                }
-            }
-        }
-        const byteMatch = READ_BYTE_COVERAGE_RE.exec(line);
-        if (byteMatch) {
-            const endByte = Number.parseInt(byteMatch[2]!, 10);
-            const totalBytes = Number.parseInt(byteMatch[3]!, 10);
-            if (Number.isFinite(endByte) && Number.isFinite(totalBytes) && endByte < totalBytes) {
-                hasTruncationNotice = true;
-            }
-        }
-        if (READ_TRUNCATION_META_RE.test(line)) {
-            hasTruncationNotice = true;
-        }
-    }
-
-    return { shownStart, shownEnd, totalLines, hasTruncationNotice };
-}
-
-function rangeSubsumes(newer: LineRange, older: LineRange, newerText?: string): boolean {
-    // Different ByteOffset pages cover disjoint byte slices of a large file and
-    // must never supersede one another (e.g. read_file L1-L800 + ByteOffset=46080).
-    if ((newer.byteOffset ?? 0) !== (older.byteOffset ?? 0)) {
-        return false;
-    }
-
-    const cov = parseReadResultCoverage(newerText);
-    if (cov.hasTruncationNotice) {
-        return false;
-    }
-
-    // Identical open-ended reads at the same ByteOffset (e.g. two bare read_file({ Path })
-    // calls) supersede one another only when the newer read is not truncated or partial.
-    if (newer.end === null && older.end === null && newer.start === older.start) {
-        if (cov.shownEnd !== undefined && cov.totalLines !== undefined && cov.shownEnd < cov.totalLines) {
-            return false;
-        }
-        if (cov.shownStart !== undefined && cov.shownStart > (older.start ?? 1)) {
-            return false;
-        }
-        return true;
-    }
-
-    // When `newer` omitted EndLine, read tools may silently cap at 800 lines or 46KB.
-    // Never supersede an older explicit range unless `newer`'s result header proves
-    // complete untruncated coverage of `[oldStart, oldEnd]`.
-    if (newer.end === null) {
-        if (cov.shownStart === undefined || cov.shownEnd === undefined || cov.totalLines === undefined) {
-            return false;
-        }
-        if (cov.shownEnd < cov.totalLines) {
-            return false;
-        }
-        const oldStart = older.start ?? 1;
-        if (cov.shownStart > oldStart) {
-            return false;
-        }
-        if (older.end !== null && cov.shownEnd < older.end) {
-            return false;
-        }
-        return true;
-    }
-
-    if (older.end === null) {
-        return false;
-    }
-
-    const newStart = cov.shownStart !== undefined ? Math.max(newer.start ?? 1, cov.shownStart) : (newer.start ?? 1);
-    const newEnd = cov.shownEnd !== undefined ? Math.min(newer.end, cov.shownEnd) : newer.end;
-    const oldStart = older.start ?? 1;
-    return newStart <= oldStart && newEnd >= older.end;
+    if (messageCarriesInlineImage(result.message) ||
+        (result.toolName && toolBasename(result.toolName) !== "read_slices") ||
+        (result.toolCallId && call.callId && result.toolCallId !== call.callId)) return;
+    const slice = readSliceRange(call.args, result.text);
+    if (!slice) return;
+    const cwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS);
+    const resolve = (path: string) => cwd ? resolveEffectiveCwd(cwd, path) : normalizeFilePath(path);
+    const normPath = resolve(slice.path);
+    if (!normPath || (slice.reportedPath && pathCompareKey(normPath) !== pathCompareKey(resolve(slice.reportedPath)))) return;
+    return { normPath, range: slice.range };
 }
 
 function buildDedupReadStub(displayPath: string, rangeLabel: string, chars: number): string {
@@ -954,7 +769,7 @@ function hasNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): bool
     return false;
 }
 
-export function firstNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): string | undefined {
+function firstNonEmptyStringField(obj: PlainRecord, keys: readonly string[]): string | undefined {
     for (const k of keys) {
         const v = obj[k];
         if (typeof v === "string" && v.trim().length > 0) return v.trim();
@@ -1473,10 +1288,11 @@ function isHardExcludedFromCcrArchive(
 function isSoftExcludedFromCcrArchive(
     toolName: string | undefined,
     excludeTools?: readonly string[],
+    wireName?: string,
 ): boolean {
     if (!toolName || !excludeTools || excludeTools.length === 0) return false;
     for (const pattern of excludeTools) {
-        if (matchToolPattern(toolName, pattern)) return true;
+        if (matchToolPattern(toolName, pattern) || (wireName && wireName !== toolName && matchToolPattern(wireName, pattern))) return true;
     }
     return false;
 }
@@ -1485,10 +1301,11 @@ function isExcludedFromCcrArchive(
     toolName: string | undefined,
     retrieveToolName: string,
     excludeTools?: readonly string[],
+    wireName?: string,
 ): boolean {
     return (
         isHardExcludedFromCcrArchive(toolName, retrieveToolName) ||
-        isSoftExcludedFromCcrArchive(toolName, excludeTools)
+        isSoftExcludedFromCcrArchive(toolName, excludeTools, wireName)
     );
 }
 
@@ -1507,7 +1324,8 @@ function collectProtectedCcrResultIndices(
             const m = messages[i]!;
             if (m.role !== "tool" && m.contentType !== "tool-result") continue;
             const toolName = effectiveToolResultName(m);
-            if (toolName && protectedTools.some((pattern) => matchToolPattern(toolName, pattern))) {
+            if (toolName && protectedTools.some((pattern) => matchToolPattern(toolName, pattern) ||
+                (m.toolPolicy && m.toolName && matchToolPattern(m.toolName, pattern)))) {
                 protectedIndices.add(i);
             }
         }
@@ -1537,7 +1355,8 @@ function collectProtectedCcrResultIndices(
                 const m = messages[i]!;
                 if (m.role !== "tool" && m.contentType !== "tool-result") continue;
                 const toolName = effectiveToolResultName(m);
-                if (toolName && matchToolPattern(toolName, pattern)) {
+                if (toolName && (matchToolPattern(toolName, pattern) ||
+                    (m.toolPolicy && m.toolName && matchToolPattern(m.toolName, pattern)))) {
                     protectedIndices.add(i);
                     break;
                 }
@@ -1582,6 +1401,21 @@ function scanBatchPruneCandidates(
     const candidates: BatchPruneCandidate[] = [];
     const claimedMessageIds = new Set<string>();
 
+    // A visible read delta depends on the earlier full result. Reserve it
+    // for this scan only: a later fold can retire the delta, and emergency
+    // snipping can still archive the base losslessly under pressure.
+    if (opts.contentStore && opts.refByRawId) {
+        for (const m of messages) {
+            if (m.contentType !== "tool-result") continue;
+            const ref = opts.refByRawId[m.id];
+            if (!ref) continue;
+            const entry = opts.contentStore.byRef[ref];
+            if (entry?.baseId && entry.rawId === m.id && parseStoredPlaceholder(readMessageText(m))?.ref === ref) {
+                claimedMessageIds.add(entry.baseId);
+            }
+        }
+    }
+
     const isEligibleTarget = (idx: number, m: BiliMessage): boolean => {
         if (idx >= protectedStartIndex) return false;
         if (!m.id || isSyntheticAcpMessage(m)) return false;
@@ -1617,17 +1451,10 @@ function scanBatchPruneCandidates(
             const base = toolBasename(call.toolName);
             if (READ_FILE_TOOL_BASENAMES.has(base)) {
                 const result = resultByCall.get(call);
-                if (!result || result.isError) continue;
-                // A previously pruned stub, absorbed summary, or CCR stored placeholder carries no verbatim file content and must not supersede or be pruned as a duplicate read.
-                if (
-                    committedIds?.has(result.message.id) ||
-                    result.text.startsWith("[acp-pruned:") ||
-                    result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
-                    isStoredPlaceholderText(result.text)
-                ) continue;
-                const pathInfo = extractPathArg(call.args);
+                if (!result || committedIds?.has(result.message.id)) continue;
+                const pathInfo = resolveReadTarget(call, result);
                 if (!pathInfo) continue;
-                const range = extractLineRange(call.args);
+                const { range } = pathInfo;
                 const pathKey = pathCompareKey(pathInfo.normPath);
                 const list = readsByPath.get(pathKey);
                 const occ: ReadOccurrence = {
@@ -1735,7 +1562,7 @@ function scanBatchPruneCandidates(
                         break;
                     }
                 }
-                if (!supersededBy) {
+                if (!supersededBy && !older.range.slice) {
                     const writeIdx = latestFullWriteIdxByPath.get(older.pathKey);
                     if (writeIdx !== undefined && writeIdx > older.result.messageIndex) {
                         supersededBy = "overwrite";
@@ -1847,7 +1674,7 @@ function scanBatchPruneCandidates(
                     opts.allowCcrArchive !== false &&
                     opts.contentStore !== undefined &&
                     isValidArchiveRef(opts.refByRawId?.[msg.id]) &&
-                    !isExcludedFromCcrArchive(older.call.toolName, toolNameForRetrieve, opts.excludeTools);
+                    !isExcludedFromCcrArchive(older.call.toolName, toolNameForRetrieve, opts.excludeTools, msg.toolName);
                 const ref = canArchive ? opts.refByRawId![msg.id]! : undefined;
                 const stub = buildDedupCommandStub(
                     older.displayCmd,
@@ -1914,6 +1741,9 @@ function scanBatchPruneCandidates(
 
         for (const [msgIdx, msgCalls] of callsByMsgIdx.entries()) {
             const msg = messages[msgIdx]!;
+            // A policy view exposes inner MCP arguments. A patch for those keys
+            // must never be applied to the signed call_mcp_tool wire envelope.
+            if (msg.toolPolicy) continue;
             if (!isEligibleTarget(msgIdx, msg)) continue;
             const age = turnAges[msgIdx]!;
             if (age < cfg.errorMinAgeTurns) continue;
@@ -2005,7 +1835,7 @@ function scanBatchPruneCandidates(
             if (turnAges[i]! < cfg.errorMinAgeTurns) continue;
             if (messageCarriesInlineImage(msg)) continue;
             const toolName = effectiveToolResultName(msg);
-            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools, msg.toolName)) continue;
             const text = readMessageText(msg);
             const frTexts = extractGoogleFrTextParts(msg);
             if (text.length > 0 ? !isArchivableToolResultText(text) : frTexts.length === 0) continue;
@@ -2109,7 +1939,7 @@ function scanBatchPruneCandidates(
             if (!isEligibleTarget(i, msg)) continue;
             if (messageCarriesInlineImage(msg)) continue;
             const toolName = effectiveToolResultName(msg);
-            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools)) continue;
+            if (isExcludedFromCcrArchive(toolName, toolNameForRetrieve, opts.excludeTools, msg.toolName)) continue;
             const text = readMessageText(msg);
             const frTexts = extractGoogleFrTextParts(msg);
             if (text.length > 0 ? !isArchivableToolResultText(text) : frTexts.length === 0) continue;
@@ -2436,19 +2266,10 @@ function applyCommittedEntry<T extends BiliMessage>(m: T, entry: CommittedPruneE
     return m;
 }
 
-function estimatePrefixTokens(
-    messages: readonly BiliMessage[],
-    countTokens: TokenCountFn,
-    estimateImageTokens: (info: ImageTokenEstimateInfo) => number,
-): number {
-    let total = 0;
-    for (const m of messages) {
-        total += countTokens(readMessageText(m));
-        for (const info of collectMediaInfos(m)) {
-            total += estimateImageTokens(info);
-        }
-    }
-    return total;
+/** Convert raw text savings once, preserving the image component in upstream units. */
+export function scaleBatchPruneSavings(raw: number, scale: number, media = 0): number {
+    if (raw <= 0) return 0;
+    return scale === 1 ? raw : media + Math.round((raw - media) * scale);
 }
 
 function boundCommittedEntries(
@@ -2505,10 +2326,11 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
         retrieveToolName?: string;
         maxHeadChars?: number;
     },
-): { messages: T[]; replayedCount: number; replayedSavingsTokens: number } {
+): { messages: T[]; replayedCount: number; replayedSavingsTokens: number; replayedMediaSavingsTokens?: number } {
     const out: T[] = new Array(messages.length);
     let replayedCount = 0;
     let replayedSavingsTokens = 0;
+    let replayedMediaSavingsTokens = 0;
     const toolNameForRetrieve = opts?.retrieveToolName ?? RETRIEVE_TOOL_NAME;
     const maxHeadChars = opts?.maxHeadChars ?? 96;
 
@@ -2593,6 +2415,7 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
             out[i] = applyCommittedEntry(m, entry);
             replayedCount++;
             replayedSavingsTokens += entry.savedTokens;
+            if (entry.kind === "shed-old-media") replayedMediaSavingsTokens += entry.savedTokens;
         } else {
             const ref = opts?.refByRawId?.[m.id];
             const archived = ref && opts?.contentStore?.byRef[ref];
@@ -2607,7 +2430,26 @@ export function replayBatchPruneCommitted<T extends BiliMessage>(
         }
     }
 
-    return { messages: out, replayedCount, replayedSavingsTokens };
+    return { messages: out, replayedCount, replayedSavingsTokens, ...(replayedMediaSavingsTokens > 0 && { replayedMediaSavingsTokens }) };
+}
+
+function isFinitePositive(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/** Shared cold boundary for pruning and adaptive samples. The supplied
+ *  config has already been validated by resolveBatchPruneConfig. */
+export function idleColdThreshold(cfg: BatchPruneConfig, opts: Pick<ApplyBatchPruneOptions, "calibratedIdleColdMs" | "observedWarmFloorMs">) {
+    if (cfg.idleColdUseCalibratedTtl && isFinitePositive(opts.calibratedIdleColdMs)) {
+        return { idleThresholdMs: opts.calibratedIdleColdMs, idleColdSource: "calibrated-ttl" as const };
+    }
+    if (!(cfg.idleColdMinutes > 0)) return { idleThresholdMs: Infinity, idleColdSource: undefined };
+    const idleThresholdMs = cfg.idleColdMinutes * 60_000;
+    if (cfg.idleColdUseCalibratedTtl && isFinitePositive(opts.observedWarmFloorMs)) {
+        const warm = Math.round(opts.observedWarmFloorMs * (cfg.idleColdTtlMultiplier ?? 1.15));
+        if (warm > idleThresholdMs) return { idleThresholdMs: warm, idleColdSource: "warm-floor" as const };
+    }
+    return { idleThresholdMs, idleColdSource: "static-minutes" as const };
 }
 
 /** Replay committed stubs, evaluate savings and archive tool originals before committing a new batch. */
@@ -2645,51 +2487,12 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     const countTokens = opts.countTokens ?? defaultCountTokens;
     const estimateImageTokens = opts.estimateImageTokens ?? defaultEstimateImageTokens;
     const nextTurn = opts.advanceTurn === false ? baseLedger.turnCounter : baseLedger.turnCounter + 1;
-    const nowMs =
-        typeof opts.nowMs === "number" && Number.isFinite(opts.nowMs) && opts.nowMs > 0
-            ? Math.floor(opts.nowMs)
-            : undefined;
+    const nowMs = isFinitePositive(opts.nowMs) ? Math.floor(opts.nowMs) : undefined;
     const nextPassAtMs = nowMs ?? baseLedger.lastPassAtMs;
 
-    let idleThresholdMs = Number.POSITIVE_INFINITY;
-    let idleColdSource: "calibrated-ttl" | "warm-floor" | "static-minutes" | undefined;
-    if (
-        cfg.idleColdUseCalibratedTtl === true &&
-        typeof opts.calibratedIdleColdMs === "number" &&
-        Number.isFinite(opts.calibratedIdleColdMs) &&
-        opts.calibratedIdleColdMs > 0
-    ) {
-        idleThresholdMs = opts.calibratedIdleColdMs;
-        idleColdSource = "calibrated-ttl";
-    } else if (cfg.idleColdMinutes > 0) {
-        idleThresholdMs = cfg.idleColdMinutes * 60_000;
-        idleColdSource = "static-minutes";
-        if (
-            cfg.idleColdUseCalibratedTtl === true &&
-            typeof opts.observedWarmFloorMs === "number" &&
-            Number.isFinite(opts.observedWarmFloorMs) &&
-            opts.observedWarmFloorMs > 0
-        ) {
-            const rawMult =
-                typeof cfg.idleColdTtlMultiplier === "number" && Number.isFinite(cfg.idleColdTtlMultiplier)
-                    ? cfg.idleColdTtlMultiplier
-                    : 1.15;
-            const mult = Math.min(4, Math.max(1, rawMult));
-            const warmFloorThresholdMs = Math.round(opts.observedWarmFloorMs * mult);
-            if (warmFloorThresholdMs > idleThresholdMs) {
-                idleThresholdMs = warmFloorThresholdMs;
-                idleColdSource = "warm-floor";
-            }
-        }
-    }
-    const prevPassAtMs =
-        typeof baseLedger.lastPassAtMs === "number" && Number.isFinite(baseLedger.lastPassAtMs) && baseLedger.lastPassAtMs > 0
-            ? baseLedger.lastPassAtMs
-            : undefined;
-    const prevUpstreamAtMs =
-        typeof opts.lastUpstreamAtMs === "number" && Number.isFinite(opts.lastUpstreamAtMs) && opts.lastUpstreamAtMs > 0
-            ? opts.lastUpstreamAtMs
-            : undefined;
+    const { idleThresholdMs, idleColdSource } = idleColdThreshold(cfg, opts);
+    const prevPassAtMs = isFinitePositive(baseLedger.lastPassAtMs) ? baseLedger.lastPassAtMs : undefined;
+    const prevUpstreamAtMs = isFinitePositive(opts.lastUpstreamAtMs) ? opts.lastUpstreamAtMs : undefined;
     const refActivityAtMs =
         prevPassAtMs !== undefined && prevUpstreamAtMs !== undefined
             ? Math.max(prevPassAtMs, prevUpstreamAtMs)
@@ -2703,9 +2506,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     const effectivePrevModel = opts.previousModel ?? baseLedger.lastModel;
     const switchCheck = detectCrossModelSwitch(effectivePrevModel, opts.currentModel);
     const modelSwitchEligible = cfg.modelSwitchFreePrune !== false && opts.advanceTurn !== false;
-    const isModelSwitch =
-        modelSwitchEligible &&
-        (opts.modelSwitched === true || (opts.modelSwitched !== false && switchCheck.switched));
+    const switching = opts.modelSwitched === true || (opts.modelSwitched !== false && switchCheck.switched);
+    const isModelSwitch = modelSwitchEligible && switching;
     const modelSwitchFrom = isModelSwitch
         ? (switchCheck.fromModel ?? normalizeModelCacheIdentity(effectivePrevModel) ?? "unknown")
         : undefined;
@@ -2757,15 +2559,59 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             ? Number.POSITIVE_INFINITY
             : Math.max(0, nextTurn - baseLedger.lastCommitTurn);
 
+    const savingsScale =
+        typeof opts.savingsScale === "number" && Number.isFinite(opts.savingsScale)
+            ? Math.min(2.5, Math.max(0.5, opts.savingsScale))
+            : 1;
+    const scaleSavings = (raw: number, media = 0) => scaleBatchPruneSavings(raw, savingsScale, media);
+
+    // Use one post-replay, pre-commit snapshot for suffix weights and sizing fallbacks.
+    // Keep fractional text weights until the aggregate is rounded. Images are already priced.
     const messageTokens = out.map((m) => {
-        let tok = countTokens(readMessageText(m));
+        let tok = countTokens(readMessageText(m)) * savingsScale;
         for (const info of collectMediaInfos(m)) tok += estimateImageTokens(info);
         return tok;
     });
+    const estimatedPrefixTokens = Math.round(messageTokens.reduce((sum, n) => sum + n, 0));
     const cachedPrefixTokens =
         typeof opts.cachedPrefixTokens === "number" && Number.isFinite(opts.cachedPrefixTokens)
             ? Math.max(0, opts.cachedPrefixTokens)
-            : messageTokens.reduce((sum, n) => sum + n, 0);
+            : estimatedPrefixTokens;
+
+    // RT-2: snapshot pre-Step-3 conservative message tokens BEFORE Step 3 mutates `out` in place,
+    // so shrinking a large message at `j <= scanEndIdx` cannot pull `hotTailStartIndex` backward
+    // into an already-sealed 2048-token Gemini 4 cache block.
+    let hotTailBoundary: GeminiHotTailBoundary | undefined;
+    if (cfg.hotTailZeroCostPrune !== false && !isModelSwitch && isGemini4Model(opts.currentModel)) {
+        hotTailBoundary = computeGeminiHotTailBoundary({
+            model: opts.currentModel,
+            anchorPromptTokens: opts.hotTailAnchorTokens,
+            anchorCachedTokens: opts.hotTailCachedTokens,
+            messageConservativeTokens: out.map((m) => {
+                let imgTok = 0;
+                for (const info of collectMediaInfos(m)) imgTok += estimateImageTokens(info);
+                return estimateConservativeGeminiMessageTokens(m, readMessageText(m), imgTok, savingsScale);
+            }),
+            messageIds: out.map((m) => m.id),
+            anchorTailMessageId: opts.hotTailAnchorTailId,
+            prevSentIds: opts.hotTailPrevSentIds,
+            trailingOverheadTokens: opts.hotTailTrailingOverheadTokens,
+            safetyMarginTokens: cfg.hotTailSafetyMarginTokens,
+        });
+    }
+
+    // Keep trials out of emergency snips and any batch touching a free Gemini tail.
+    const modelContextLimit = isFinitePositive(opts.modelContextLimit) ? opts.modelContextLimit : 0;
+    const currentTokens = opts.currentTokens ?? NaN;
+    // Re-check against the later, wire-sized estimate including tail latches,
+    // even on routes that leave emergency snipping disabled.
+    const pressureLimit = Math.min(opts.horizonTrial?.pressureLimit ?? Infinity, modelContextLimit > 0
+        ? modelContextLimit * Math.min(1, opts.hardCliffRatio ?? 1, cfg.snipEnabled ? cfg.snipTriggerRatio : 1)
+        : Infinity);
+    const pressure = pressureLimit !== Infinity && !(currentTokens >= 0 && currentTokens < pressureLimit);
+    const hotTailStart = hotTailBoundary?.eligible ? hotTailBoundary.hotTailStartIndex : undefined;
+    const touchesHotTail = opts.horizonTrial && hotTailStart !== undefined &&
+        candidates.some(c => c.messageIndex >= hotTailStart);
 
     // 3. Evaluate suffix-aware CADOC batch commit gate.
     const freeRewriteBase = opts.foldJustCommitted === true || isIdleColdCache || isModelSwitch;
@@ -2773,11 +2619,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         candidates,
         messageTokens,
         cachedPrefixTokens,
+        scaleSavings,
         freeRewrite: freeRewriteBase,
         ...(!isIdleColdCache && !isModelSwitch && opts.foldJustCommitted === true && typeof opts.freeRewriteFromIndex === "number"
             ? { freeRewriteFromIndex: opts.freeRewriteFromIndex }
             : {}),
-        evaluateGate: (subSavings, affectedPrefixTokens) =>
+        horizonTrial: switching || pressure || touchesHotTail || opts.advanceTurn === false || cachedPrefixTokens <= 0
+            ? undefined : opts.horizonTrial,
+        evaluateGate: (subSavings, affectedPrefixTokens, horizonTurns) =>
             evaluateBatchCommitGate({
                 foldJustCommitted: opts.foldJustCommitted === true,
                 modelSwitch: isModelSwitch,
@@ -2786,7 +2635,9 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                 cachedPrefixTokens,
                 affectedPrefixTokens,
                 turnsSinceLastCommit,
-                config: cfg,
+                config: horizonTurns === undefined ? cfg : {
+                    horizonTurns, minSavingsTokens: cfg.minSavingsTokens, minCooldownTurns: cfg.minCooldownTurns,
+                },
                 priceProfile: opts.priceProfile,
             }),
     });
@@ -2796,6 +2647,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let nextStore = opts.contentStore;
     let committedNow = 0;
     let committedSavingsTokens = 0;
+    let committedMediaSavingsTokens = 0;
     let gateReason: BatchCommitGateReason = gate.reason;
     let remainingDeferred = gateSelection.deferred;
     let pendingCount = remainingDeferred.length;
@@ -2803,7 +2655,6 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     let hadNonHotTailCommit = false;
     let hotTailCommittedCount = 0;
     let hotTailSavingsTokens = 0;
-    let hotTailBoundary: GeminiHotTailBoundary | undefined;
     let snipCommittedCount = 0;
     let snipSavingsTokens = 0;
     let snipSoftExcludedCount = 0;
@@ -2829,29 +2680,10 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         out[c.messageIndex] = applyCommittedEntry(out[c.messageIndex]!, committedEntry);
         committedNow += 1;
         committedSavingsTokens += c.savedTokens;
+        if (c.kind === "shed-old-media") committedMediaSavingsTokens += c.savedTokens;
         firstMutatedIndex = firstMutatedIndex === undefined ? c.messageIndex : Math.min(firstMutatedIndex, c.messageIndex);
         newlyCommitted.push({ messageId: c.messageId, savedTokens: c.savedTokens });
     };
-
-    const savingsScale =
-        typeof opts.savingsScale === "number" && Number.isFinite(opts.savingsScale)
-            ? Math.min(2.5, Math.max(0.5, opts.savingsScale))
-            : 1;
-    const scaleSavings = (raw: number): number =>
-        raw <= 0 ? 0 : savingsScale === 1 ? raw : Math.round(raw * savingsScale);
-
-    // RT-2: snapshot pre-Step-3 conservative message tokens BEFORE Step 3 mutates `out` in place,
-    // so shrinking a large message at `j <= scanEndIdx` cannot pull `hotTailStartIndex` backward
-    // into an already-sealed 2048-token Gemini 4 cache block.
-    const evaluateHotTail = cfg.hotTailZeroCostPrune !== false && !isModelSwitch && isGemini4Model(opts.currentModel);
-    const preStep3ConservativeTokens = evaluateHotTail
-        ? out.map((m) => {
-              let imgTok = 0;
-              for (const info of collectMediaInfos(m)) imgTok += estimateImageTokens(info);
-              return estimateConservativeGeminiMessageTokens(m, readMessageText(m), imgTok, savingsScale);
-          })
-        : undefined;
-    const preStep3MessageIds = evaluateHotTail ? out.map((m) => m.id) : undefined;
 
     if (gate.allow) {
         for (const c of gateSelection.selected) {
@@ -2861,18 +2693,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
     }
 
     // 3b. Wave 4.2: Gemini 4 2048-token cache block unsealed hot-tail zero-cost cleanup.
-    if (evaluateHotTail && preStep3ConservativeTokens && preStep3MessageIds) {
-        hotTailBoundary = computeGeminiHotTailBoundary({
-            model: opts.currentModel,
-            anchorPromptTokens: opts.hotTailAnchorTokens,
-            anchorCachedTokens: opts.hotTailCachedTokens,
-            messageConservativeTokens: preStep3ConservativeTokens,
-            messageIds: preStep3MessageIds,
-            anchorTailMessageId: opts.hotTailAnchorTailId,
-            prevSentIds: opts.hotTailPrevSentIds,
-            trailingOverheadTokens: opts.hotTailTrailingOverheadTokens,
-            safetyMarginTokens: cfg.hotTailSafetyMarginTokens,
-        });
+    if (hotTailBoundary) {
         if (hotTailBoundary.eligible) {
             const hotTailCandidates: BatchPruneCandidate[] = [];
             const hotTailCandidateIds = new Set<string>();
@@ -2910,6 +2731,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     },
                     committedIds,
                     refByRawId: opts.refByRawId,
+                    contentStore: opts.contentStore,
                     includeIdleToolFold: false,
                     includeErrorOutputs: false,
                     allowCcrArchive: false,
@@ -2964,21 +2786,17 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         freeRewriteBase && (opts.foldJustCommitted === true || hadNonHotTailCommit),
     );
 
-    const modelContextLimit =
-        typeof opts.modelContextLimit === "number" && Number.isFinite(opts.modelContextLimit) && opts.modelContextLimit > 0
-            ? opts.modelContextLimit
-            : 0;
     if (cfg.snipEnabled && modelContextLimit > 0) {
         let baselineTokens: number;
         if (typeof opts.currentTokens === "number" && Number.isFinite(opts.currentTokens) && opts.currentTokens >= 0) {
             baselineTokens =
                 opts.currentTokensReflectsReplay === true
                     ? opts.currentTokens
-                    : Math.max(0, opts.currentTokens - scaleSavings(replayedSavingsTokens));
+                    : Math.max(0, opts.currentTokens - scaleSavings(replayedSavingsTokens, replayed.replayedMediaSavingsTokens));
         } else {
-            baselineTokens = estimatePrefixTokens(out, countTokens, estimateImageTokens);
+            baselineTokens = estimatedPrefixTokens;
         }
-        const effectiveTokens = Math.max(0, baselineTokens - scaleSavings(committedSavingsTokens));
+        const effectiveTokens = Math.max(0, baselineTokens - scaleSavings(committedSavingsTokens, committedMediaSavingsTokens));
         const triggerTokens = modelContextLimit * cfg.snipTriggerRatio;
         const baseTargetRatio = Math.min(cfg.snipTargetRatio, cfg.snipTriggerRatio);
         const sawtoothPlan = computeSnipSawtoothPlan({
@@ -3012,6 +2830,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
             const plannedIds = new Set<string>(committedIds);
             const plannedSoftExcludedIds = new Set<string>();
             let plannedSnipRawSavings = 0;
+            let plannedSnipMediaSavings = 0;
             let plannedTokens = effectiveTokens;
 
             // 4a. Deferred normal candidates (dedup/error-input/media)
@@ -3021,7 +2840,8 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     plannedSnip.push(c);
                     plannedIds.add(c.messageId);
                     plannedSnipRawSavings += c.savedTokens;
-                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings));
+                    if (c.kind === "shed-old-media") plannedSnipMediaSavings += c.savedTokens;
+                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings, plannedSnipMediaSavings));
                 }
             }
 
@@ -3055,7 +2875,7 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                     const archiveText = combineToolArchiveText(text, frTexts);
                     if (countTokens(archiveText) < cfg.snipMinToolTokens) continue;
                     if (!isValidArchiveRef(opts.refByRawId[m.id])) continue;
-                    const softExcluded = isSoftExcludedFromCcrArchive(toolName, opts.excludeTools);
+                    const softExcluded = isSoftExcludedFromCcrArchive(toolName, opts.excludeTools, m.toolName);
                     const isErr = isToolResultError(m, archiveText, toolName);
                     if (!softExcluded && !isErr) passA.push(i);
                     else if (!softExcluded) passB.push(i);
@@ -3109,11 +2929,11 @@ export function applyBatchPrunePass<T extends BiliMessage>(
                         plannedSoftExcludedIds.add(candidate.messageId);
                     }
                     plannedSnipRawSavings += candidate.savedTokens;
-                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings));
+                    plannedTokens = Math.max(0, effectiveTokens - scaleSavings(plannedSnipRawSavings, plannedSnipMediaSavings));
                 }
             }
 
-            const plannedSnipSavings = scaleSavings(plannedSnipRawSavings);
+            const plannedSnipSavings = scaleSavings(plannedSnipRawSavings, plannedSnipMediaSavings);
             if (plannedSnipSavings > 0) {
                 const needToShed = Math.max(1, effectiveTokens - targetTokens);
                 const reachesTarget = effectiveTokens - plannedSnipSavings <= targetTokens;
@@ -3240,11 +3060,14 @@ export function applyBatchPrunePass<T extends BiliMessage>(
         },
         committedNow,
         committedSavingsTokens,
+        ...(committedMediaSavingsTokens > 0 && { committedMediaSavingsTokens }),
         replayedCount,
         replayedSavingsTokens,
+        ...(replayed.replayedMediaSavingsTokens && { replayedMediaSavingsTokens: replayed.replayedMediaSavingsTokens }),
         pendingCount,
         pendingSavingsTokens: remainingPendingSavings,
         gateReason,
+        ...(gateSelection.horizonComparison && { horizonComparison: gateSelection.horizonComparison }),
         contentStore: nextStore,
         contentStoreChanged: nextStore !== opts.contentStore,
         idleColdTriggered,

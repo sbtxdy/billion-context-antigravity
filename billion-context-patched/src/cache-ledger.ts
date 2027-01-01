@@ -21,7 +21,7 @@ import { log as loggerLog } from "./logger.js";
 import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "./fold-reconcile.js";
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
 import { isForeignMembership } from "./request-membership.js";
-import { billInputUsage, isGeminiLongContextModel, recordGeminiLongContextTurn, summarizeGeminiLongContextLines, type GeminiLongContextAggregate } from "./billing.js";
+import { billInputUsage, currentBilling, isGeminiLongContextModel, recordGeminiLongContextTurn, summarizeGeminiLongContextLines, type GeminiLongContextAggregate, type RequestBilling } from "./billing.js";
 import { applyEstimateCalibration, CALIBRATION_PROVENANCE_TEXT_ONLY, currentCalibrationFactor, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { getEffectiveTtlThresholdMs, recordTtlObservation } from "./ttl-calibration.js";
@@ -127,7 +127,7 @@ type RecoveryEvent =
     | { kind: "n"; at: number; p: number; tier: number | null }
     | { kind: "f"; at: number; S: number; seq: number; p: number; mode: "n" | "a"; pct?: number };
 
-interface LedgerLine {
+export interface LedgerLine {
     captureId?: string;
     captureRound?: number;
     evidence?: "out-of-order";
@@ -289,6 +289,8 @@ interface CacheLedger {
     foldSeqCounter: number;
     folds: LedgerFold[];
     lines: LedgerLine[];
+    /** Last origin with a positive Google cache read, retained across line eviction. */
+    googleCacheUp?: string;
     agg: {
         requests: number;
         input: number;
@@ -637,6 +639,7 @@ function originEvidenceJson(m: CoreMessage): string {
 // session.transient remains the fallback for callers outside the wrapper.
 type Capture = {
     session: Session;
+    billing: RequestBilling;
     requestId: string;
     round: number;
     sentBody?: SeamSlot;
@@ -658,9 +661,9 @@ let captureOrder = 0;
 /** Covers the entire forward, including awaited streaming/loop callbacks.
  *  Concurrent requests keep independent pending evidence; only settled pairs
  *  live on the session. It does not serialize upstream work or change the wire. */
-export async function withCacheCapture<T>(session: Session | undefined, fn: () => Promise<T>): Promise<T> {
+export async function withCacheCapture<T>(session: Session | undefined, fn: () => Promise<T>, billing?: RequestBilling): Promise<T> {
     if (!session) return fn();
-    return captures.run({ session, requestId: randomUUID(), round: 0 }, async () => {
+    return captures.run({ session, billing: billing ?? currentBilling(session), requestId: randomUUID(), round: 0 }, async () => {
         try { return await fn(); }
         finally {
             const capture = captures.getStore();
@@ -676,6 +679,19 @@ export async function withCacheCapture<T>(session: Session | undefined, fn: () =
             }
         }
     });
+}
+
+export function capturedBilling(session: Session): RequestBilling | undefined {
+    const capture = captures.getStore();
+    return capture?.session === session ? capture.billing : undefined;
+}
+
+function usageModel(session: Session, explicit?: string): string | undefined {
+    if (typeof explicit === "string" && explicit) return explicit;
+    const billing = capturedBilling(session);
+    if (billing) return billing.model;
+    const model = session.metadata?.lastModel;
+    return typeof model === "string" && model ? model : undefined;
 }
 
 function pendingCapture(session: Session): Capture | NonNullable<Session["transient"]> {
@@ -1223,6 +1239,17 @@ function isMidInsertionAppend(prev: Buffer, cur: Buffer, lcp: number): boolean {
     return lcp + lo === prev.length;
 }
 
+// A matched prefix may end in an append or rewind. Only an index strictly
+// inside BOTH lists establishes a message rewrite.
+function compareWireMessages(prev: SeamSlot, cur: SeamSlot) {
+    const a = prev.msgFps, b = cur.msgFps;
+    if (!a?.length || !b?.length) return;
+    const sysToolsChanged = prev.sysToolsFp !== undefined && cur.sysToolsFp !== undefined && prev.sysToolsFp !== cur.sysToolsFp;
+    let msgIndex = 0;
+    while (msgIndex < Math.min(a.length, b.length) && a[msgIndex] === b[msgIndex]) msgIndex++;
+    return { msgIndex, prevMsgs: a.length, curMsgs: b.length, sysToolsChanged };
+}
+
 function isEphemeralLoopReplacement(
     prev: SeamSlot,
     cur: SeamSlot,
@@ -1231,54 +1258,23 @@ function isEphemeralLoopReplacement(
     if (prev.endedWithLoopFrames !== true || prev.preLoopMsgs === undefined || prev.preLoopMsgs <= 0) {
         return false;
     }
-    const prevCapped = prev.bytes > SEAM_BODY_CAP;
-    const curCapped = cur.bytes > SEAM_BODY_CAP;
-    const hasFpPair =
-        prev.msgFps !== undefined &&
-        cur.msgFps !== undefined &&
-        prev.msgFps.length > 0 &&
-        cur.msgFps.length > 0;
-    let fpDivIdx = -1;
-    let sysToolsChanged = false;
-    if (hasFpPair) {
-        const pFps = prev.msgFps!;
-        const cFps = cur.msgFps!;
-        sysToolsChanged =
-            prev.sysToolsFp !== undefined &&
-            cur.sysToolsFp !== undefined &&
-            prev.sysToolsFp !== cur.sysToolsFp;
-        let k = 0;
-        const lim = Math.min(pFps.length, cFps.length);
-        while (k < lim && pFps[k] === cFps[k]) k++;
-        fpDivIdx = k;
-    } else if (!prevCapped && !curCapped) {
+    const pair = compareWireMessages(prev, cur);
+    if (pair?.sysToolsChanged) return false;
+    const complete = prev.bytes <= SEAM_BODY_CAP && cur.bytes <= SEAM_BODY_CAP;
+    if (!pair && complete) {
         try {
             const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
             const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
             if (pFp.sysToolsFp !== undefined && cFp.sysToolsFp !== undefined && pFp.sysToolsFp !== cFp.sysToolsFp) {
-                sysToolsChanged = true;
+                return false;
             }
         } catch { /* ignore unparseable */ }
     }
-    if (sysToolsChanged) return false;
-    const f = hasFpPair ? undefined : (parsedLcp ?? (!prevCapped && !curCapped ? seamLcp(prev.head, cur.head) : undefined));
-    const loopDivIdx = hasFpPair ? fpDivIdx : (f ? f.msgIndex : null);
-    const loopPrevMsgs = hasFpPair ? prev.msgFps!.length : (f ? f.prevMsgs : null);
-    const loopCurMsgs = hasFpPair ? cur.msgFps!.length : (f ? f.curMsgs : null);
-    return (
-        loopDivIdx !== null &&
-        loopPrevMsgs !== null &&
-        (
-            (loopDivIdx >= prev.preLoopMsgs && loopDivIdx < loopPrevMsgs) ||
-            (
-                prev.preLoopMsgs >= 2 &&
-                loopCurMsgs !== null &&
-                loopPrevMsgs > prev.preLoopMsgs &&
-                loopCurMsgs === prev.preLoopMsgs &&
-                loopDivIdx === prev.preLoopMsgs - 1
-            )
-        )
-    );
+    const f = pair ?? parsedLcp ?? (complete ? seamLcp(prev.head, cur.head) : undefined);
+    if (!f || f.msgIndex === null) return false;
+    return (f.msgIndex >= prev.preLoopMsgs && f.msgIndex < f.prevMsgs) ||
+        (prev.preLoopMsgs >= 2 && f.prevMsgs > prev.preLoopMsgs &&
+            f.curMsgs === prev.preLoopMsgs && f.msgIndex === prev.preLoopMsgs - 1);
 }
 
 // Only the idle interval before dispatch can expire the previous prefix.
@@ -1353,40 +1349,25 @@ function detectSeam(session: Session, led: CacheLedger, tailChange: () => Return
         f = !prevCapped && !curCapped
             ? seamLcp(prev.head, cur.head)
             : { lcpBytes: byteLcp(prev.head, cur.head), msgIndex: null, prevMsgs: 0, curMsgs: 0 };
-        const hasFpPair =
-            prev.msgFps !== undefined &&
-            cur.msgFps !== undefined &&
-            prev.msgFps.length > 0 &&
-            cur.msgFps.length > 0;
-        let fpDivIdx = -1;
-        let sysToolsChanged = false;
-        if (hasFpPair) {
-            const pFps = prev.msgFps!;
-            const cFps = cur.msgFps!;
-            sysToolsChanged =
-                prev.sysToolsFp !== undefined &&
-                cur.sysToolsFp !== undefined &&
-                prev.sysToolsFp !== cur.sysToolsFp;
-            let k = 0;
-            const lim = Math.min(pFps.length, cFps.length);
-            while (k < lim && pFps[k] === cFps[k]) k++;
-            fpDivIdx = k;
+        const pair = compareWireMessages(prev, cur);
+        const sysToolsChanged = pair?.sysToolsChanged ?? false;
+        if (pair) {
             // Refine capped/unknown forensics using exact send-time per-message
             // fingerprints + full-buffer byteLcp (when retained under BODY_FULL_CAP)
             // so >512 KiB payloads report the exact divergent msgIndex & byte offset.
             if (f.msgIndex === null || prevCapped || curCapped || sysToolsChanged) {
                 const exactLcp = prev.full !== null && cur.full !== null ? byteLcp(prev.full, cur.full) : f.lcpBytes;
-                const msgDiverged = fpDivIdx < Math.min(pFps.length, cFps.length);
-                if (sysToolsChanged && !msgDiverged && cFps.length >= pFps.length) {
+                const msgDiverged = pair.msgIndex < Math.min(pair.prevMsgs, pair.curMsgs);
+                if (sysToolsChanged && !msgDiverged && pair.curMsgs >= pair.prevMsgs) {
                     sysToolsOnly = true;
                     const changed = diffSysToolsFields(prev.sysToolsFieldFps, cur.sysToolsFieldFps);
                     if (changed.length > 0) sysToolsFields = changed;
                 }
                 f = {
                     lcpBytes: exactLcp,
-                    msgIndex: sysToolsChanged && !msgDiverged ? null : fpDivIdx,
-                    prevMsgs: pFps.length,
-                    curMsgs: cFps.length,
+                    msgIndex: sysToolsChanged && !msgDiverged ? null : pair.msgIndex,
+                    prevMsgs: pair.prevMsgs,
+                    curMsgs: pair.curMsgs,
                 };
             }
         }
@@ -1407,9 +1388,8 @@ function detectSeam(session: Session, led: CacheLedger, tailChange: () => Return
         // When both sides carry per-message fingerprints past SEAM_BODY_CAP, decide
         // rewind / pure-append / mid-history-break directly from those exact hashes
         // instead of blindly trusting the 512 KiB truncated head.
-        if (hasFpPair && (prevCapped || curCapped)) {
-            const pLen = prev.msgFps!.length;
-            const cLen = cur.msgFps!.length;
+        if (pair && (prevCapped || curCapped)) {
+            const { msgIndex: fpDivIdx, prevMsgs: pLen, curMsgs: cLen } = pair;
             if (!sysToolsChanged && fpDivIdx === cLen && cLen < pLen) {
                 line.prov = "rewind";
                 agg.rewinds += 1;
@@ -1422,7 +1402,7 @@ function detectSeam(session: Session, led: CacheLedger, tailChange: () => Return
             }
             // Otherwise: proven mid-history rewrite or sys/tools change past 512 KiB —
             // fall through to client / batch-prune / orphan-sweep / seam-suspect with exact msgIndex.
-        } else if (hasFpPair && sysToolsChanged) {
+        } else if (sysToolsChanged) {
             // Unified with the >512 KiB branch: a proven system/tools rewrite
             // under 512 KiB is never booked as a benign provider-side append miss.
         } else {
@@ -1473,7 +1453,7 @@ function detectSeam(session: Session, led: CacheLedger, tailChange: () => Return
                     // Same-length resend diverging strictly after the messages/contents array (tail params/notes);
                     // if send-time fingerprints were absent, verify post-array systemInstruction/tools stayed identical.
                     let sysChanged = false;
-                    if (!hasFpPair) {
+                    if (!pair) {
                         try {
                             const pFp = captureWireFingerprints(JSON.parse(prev.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
                             const cFp = captureWireFingerprints(JSON.parse(cur.head.toString("utf8")) as Record<string, unknown>, INBOUND_MSG_CAP);
@@ -1687,7 +1667,7 @@ export function getCacheLedger(session: Session): CacheLedger {
     return led;
 }
 
-type UsageSample = { at: number; sentAt?: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string; deferFoldClaim?: boolean };
+type UsageSample = { at: number; sentAt?: number; input: number; cached: number | null; output?: number; model?: string; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string; deferFoldClaim?: boolean };
 type UsageForkRow = { at: number; S: number; sigma: number; X?: number; V?: number; Vp?: number; bid: string };
 
 function pushFold(led: CacheLedger, f: Omit<LedgerFold, "seq" | "T" | "hPct" | "requestsAfter" | "k">, closeFrom: number): void {
@@ -1935,24 +1915,53 @@ const INVALIDATION_WARN_MIN_REMAINING_TOKENS = 1000;
  *  the upstream supports and reports implicit caching), a later `cached: null`
  *  with `input > 0` is a real 0-cached sample, NOT an unmeasurable provider. */
 function googleUpstreamConfirmedCaching(led: CacheLedger, upstream: string | undefined): boolean {
-    const up = typeof upstream === "string" && upstream !== "" ? upstream : undefined;
+    const up = upstream || "";
+    if (led.googleCacheUp === up) return true;
+    // Totals span routes. A zero on a new relay cannot inherit another relay's proof.
     for (let i = led.lines.length - 1; i >= 0; i--) {
         const l = led.lines[i]!;
-        if (l.unk === 1 || l.proto !== "google" || l.cached <= 0) continue;
-        if (up !== undefined && l.up !== undefined && l.up !== up) continue;
-        return true;
+        if (l.proto === "google" && (l.up ?? "") === up && l.input > 0 && l.cached > 0 && l.unk !== 1) return true;
     }
-    return (
-        led.agg.cached > 0 &&
-        led.lastKnownProto === "google" &&
-        (up === undefined || led.lastKnownUp === undefined || led.lastKnownUp === up)
-    );
+    return false;
 }
 
-export function recordCacheSample(
-    session: Session,
-    s: UsageSample,
-): void {
+export function recordCacheSample(session: Session, s: UsageSample): void {
+    appendCacheSample(session, s);
+}
+
+// #3307 / #4731: estimate the stable fraction of the billed wire, never
+// of the client's uncompressed history. Don't parse a clipped JSON head or
+// treat its length as the divergence point. Missing evidence keeps snapshot X.
+function wireFoldPrefix(session: Session): number | undefined {
+    const { sentBody: cur, inBody: curIn } = pendingEvidencePair(session);
+    const prev = session.transient?.settledBody;
+    if (!cur?.full || !prev?.full || cur.digest === prev.digest) return;
+    if (cur.order !== undefined && prev.order !== undefined && cur.order <= prev.order) return;
+    const prevIn = session.transient?.settledInBody ?? prev.carriedInBody;
+    const capped = prev.bytes > SEAM_BODY_CAP || cur.bytes > SEAM_BODY_CAP;
+    const sameRequest = cur.requestId !== undefined && cur.requestId === prev.requestId;
+    // Round 2+ has no new client history. Across requests require complete
+    // inbound evidence for large bodies; never credit #3023 client churn.
+    if (curIn && prevIn) {
+        if (prevIn.msgs > INBOUND_MSG_CAP || curIn.msgs > INBOUND_MSG_CAP ||
+            curIn.msgs < prevIn.msgs || firstDivergentInboundMsg(prevIn, curIn) !== null) return;
+    } else if (capped && !sameRequest) return;
+
+    const pair = compareWireMessages(prev, cur);
+    if (capped && !pair) return;
+    if (pair?.sysToolsChanged || isEphemeralLoopReplacement(prev, cur) || classifyTailMessagePartAppend(prev, cur)) return;
+    const diff = pair ?? seamLcp(prev.head, cur.head);
+    if (diff.msgIndex === null || diff.msgIndex >= Math.min(diff.prevMsgs, diff.curMsgs)) return;
+    const lcp = "lcpBytes" in diff ? diff.lcpBytes : byteLcp(prev.full, cur.full);
+    const shorter = prev.bytes <= cur.bytes ? prev.full : cur.full;
+    if (!lcp || lcp >= shorter.length || isMidInsertionAppend(prev.full, cur.full, lcp)) return;
+    // A volatile envelope field can diverge before a genuine message edit.
+    const bounds = messagesArrayBounds(shorter, lcp);
+    if (!bounds || lcp <= bounds.open || bounds.close !== null) return;
+    return lcp / cur.bytes;
+}
+
+function appendCacheSample(session: Session, s: UsageSample): LedgerLine {
     const led = getCacheLedger(session);
     detectNewFolds(session, led);
     detectOrphanSweeps(session, led);
@@ -2001,42 +2010,14 @@ export function recordCacheSample(
         viewBefore: f.V,
         viewAfter: f.Vp,
     }));
-    // #3307 P2-A: f.X (firstFoldStartTokens) is prefixTokensBeforeRef over the
-    // client's UN-SHRUNKEN resent history — for a stateless proxy client that far
-    // exceeds the billed input, so decomposeSample zeroes structuralExcess and the
-    // fold's re-pay falls into the unattributed seam bucket. When a genuine
-    // bili-side mid-history break is present, measure the stable prefix straight
-    // off the wire instead: the byte-LCP between this outbound and the previous
-    // marks where a summary replaced folded content, so (lcpBytes / cur.bytes) *
-    // billed input is a same-space lower bound on the pre-fold prefix. min() with
-    // the snapshot X leaves already-correct folds untouched. Gated to mid-list
-    // breaks only (a tail append lands lcpBytes near the end -> xMeasured ~= input
-    // -> no effect) and never on a client-side inbound rewrite (#3023), whose
-    // earlier divergence would understate the fold and mis-credit it.
-    if (pending.length > 0 && known && s.input > 0) {
-        const rawMissed = s.input - effCached;
-        if (rawMissed > 8192 && rawMissed > 0.3 * s.input) {
-            // #4731: both pending sides come from ONE source via
-            // pendingEvidencePair — on the relay lane the evidence lives in
-            // the #4430 ALS capture (session.transient.sentBody is never
-            // written there), on the loop lane it falls back to the transient
-            // slot byte-identically.
-            const { sentBody: curB, inBody: curIn } = pendingEvidencePair(session);
-            const prevB = session.transient?.settledBody;
-            if (curB !== undefined && prevB !== undefined && curB.bytes <= SEAM_BODY_CAP && prevB.bytes <= SEAM_BODY_CAP) {
-                const prevIn = session.transient?.settledInBody ?? session.transient?.settledBody?.carriedInBody;
-                const clientBreak = curIn !== undefined && prevIn !== undefined && curIn.msgs <= INBOUND_MSG_CAP && prevIn.msgs <= INBOUND_MSG_CAP && (() => {
-                    const k = firstDivergentInboundMsg(prevIn, curIn);
-                    return k !== null && k < Math.min(prevIn.msgs, curIn.msgs);
-                })();
-                if (!clientBreak) {
-                    const lcp = seamLcp(prevB.head, curB.head);
-                    if (lcp.msgIndex !== null && lcp.prevMsgs > 0 && lcp.msgIndex < lcp.prevMsgs && lcp.lcpBytes > 0 && lcp.lcpBytes < curB.head.byteLength) {
-                        const xMeasured = Math.round(s.input * (lcp.lcpBytes / curB.bytes));
-                        for (const p of pending) p.firstFoldStartTokens = Math.min(p.firstFoldStartTokens ?? Number.POSITIVE_INFINITY, xMeasured);
-                    }
-                }
-            }
+    // Only refine the local decomposition for a material miss. Keep an
+    // already earlier snapshot anchor and leave the persisted fold untouched.
+    const rawMissed = s.input - effCached;
+    if (pending.length && known && rawMissed > 8192 && rawMissed > 0.3 * s.input) {
+        const fraction = wireFoldPrefix(session);
+        if (fraction !== undefined) {
+            const measured = Math.round(s.input * fraction);
+            for (const p of pending) p.firstFoldStartTokens = Math.min(p.firstFoldStartTokens ?? Infinity, measured);
         }
     }
     const rawDec = decomposeSample(
@@ -2097,9 +2078,7 @@ export function recordCacheSample(
     const hitPct: number | null = known && s.input > 0 ? round1((effCached / s.input) * 100) : null;
     // Target identity (#1535 model, generalized to model|wire|upstream in #1536):
     // each component flags only when BOTH sides are known (unknown never flags).
-    const model = typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== ""
-        ? session.metadata.lastModel
-        : undefined;
+    const model = usageModel(session, s.model);
     const proto = typeof s.protocol === "string" && s.protocol !== "" ? s.protocol : undefined;
     const up = typeof s.upstream === "string" && s.upstream !== "" ? s.upstream : undefined;
     // #2131: credential fingerprint — the fourth identity component. Same
@@ -2248,7 +2227,7 @@ export function recordCacheSample(
         const base = agg.geminiLongContext ?? summarizeGeminiLongContextLines(led.lines);
         agg.geminiLongContext = recordGeminiLongContextTurn(base, { input: s.input, cached: effCached, model });
     }
-    led.lines.push({
+    const line: LedgerLine = {
         seq: led.sampleSeq,
         at: s.at,
         input: s.input,
@@ -2281,7 +2260,8 @@ export function recordCacheSample(
         nb: noBaseline ? 1 : undefined,
         ...(smallDeltaTailReprocess ? { sdtr: 1 as const } : {}),
         cause: known && cause !== null ? cause : undefined,
-    });
+    };
+    led.lines.push(line);
     if (retiring > 0) led.lines.splice(0, retiring);
     pruneOldLineForensics(led.lines);
     led.lastBoot = BOOT_ID;
@@ -2291,8 +2271,9 @@ export function recordCacheSample(
         // Unmeasurable: quarantine the whole billed prefix out of the closure.
         agg.unknownInput += s.input;
         agg.unknownSamples += 1;
-        return;
+        return line;
     }
+    if (proto === "google" && s.input > 0 && effCached > 0) led.googleCacheUp = up ?? "";
     agg.input += s.input;
     agg.cached += effCached;
     agg.nc += dec.newContent;
@@ -2372,16 +2353,9 @@ export function recordCacheSample(
         agg.nbSamples += 1;
         agg.nbInput += s.input;
     }
+    return line;
 }
 
-/** #1547: single settle path for one successful upstream turn's usage report.
- *  All three response shapes — loop SSE (recordUsage), plugin pipes
- *  (applyUsageSample) and the non-streaming rewriter (server.ts forward) —
- *  route their input-side stats + ledger sample through here, so session.stats
- *  and the cache ledger can never drift apart per response shape again. The
- *  caller keeps its own settle-decision gate, log line, collapse watch and
- *  outputTokens update; `reportedCached === null` means the provider reported
- *  no cache tokens (recordCacheSample quarantines that sample). */
 // #1933 F1: estimator calibration constants. The local chars/4 estimate is a
 // proxy whose ratio to real billing varies per upstream (observed 1.3–2.5× on
 // one relay vs ~1.0× on another in the same session; CJK-heavy content on
@@ -2451,7 +2425,7 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
         // (the #2129 regression class). The capture pair's model, when
         // known, is this request's own — it outranks the session's
         // last-known model (#5952).
-        const settleModel = capturePair?.model !== undefined ? capturePair.model : (typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel : undefined);
+        const settleModel = usageModel(session, capturePair?.model);
         let ring = session.stats.calibrationRing;
         if (!ring || ring.origin !== settleOrigin || (ring.model !== undefined && settleModel !== undefined && ring.model !== settleModel)) {
             ring = { origin: settleOrigin, model: settleModel, values: [] };
@@ -2535,15 +2509,9 @@ export function settleOverflowCalibration(
     session.stats.lastLocalTextEstimateOrigin = undefined;
 }
 
-/** #4383: the relay main-lane send stamp for per-send context evidence,
- *  extracted from the forward chokepoint so the write contract is nameable
- *  and testable: localInputEstimate/contextTokens carry the char-count upper
- *  bound (fail-closed caliber, #553/#728/#1493), contextEstimateTokens the
- *  k̂-scaled billing-caliber reading (#2117), and contextTokensSource=
- *  "estimate" is the cycle-freshness mark that only a real usage settle
- *  flips back to "usage" (settleUsageReport) — usageAnchorCycleStale
- *  (session.ts) reads exactly that flip. */
+/** #4383: restore both the live baseline and the exact reading buildRecord saves. */
 export interface OutboundEstimateSnapshot {
+    observation?: ContextObservation;
     localInputEstimate: number | undefined;
     contextEstimateTokens: number | undefined;
     contextEstimateCalibrated: boolean | undefined;
@@ -2557,6 +2525,7 @@ export interface OutboundEstimateSnapshot {
 
 export function snapshotOutboundContextEstimates(session: Session, sendSeqOverride?: number): OutboundEstimateSnapshot {
     return {
+        observation: currentContextObservation(session),
         localInputEstimate: session.stats.localInputEstimate,
         contextEstimateTokens: session.stats.contextEstimateTokens,
         contextEstimateCalibrated: session.stats.contextEstimateCalibrated,
@@ -2569,6 +2538,11 @@ export function snapshotOutboundContextEstimates(session: Session, sendSeqOverri
     };
 }
 
+export function restoreContextObservation(session: Session, observation: ContextObservation | undefined): void {
+    if (observation) (session.metadata ??= {}).publicContextObservation = observation;
+    else delete session.metadata?.publicContextObservation;
+}
+
 /** Restore the prior usage-grade context estimates when a client disconnects
  *  mid-request before any usage report settles for the aborted send. Never-
  *  reporting upstreams (#4383) are unaffected because their pre-send source is
@@ -2578,9 +2552,7 @@ export function restoreOutboundContextEstimatesOnAbort(
     snapshot: OutboundEstimateSnapshot | undefined,
 ): boolean {
     if (!snapshot) return false;
-    if (snapshot.sendSeq !== undefined && session.transient?.sendSeq !== undefined && session.transient.sendSeq !== snapshot.sendSeq) {
-        return false;
-    }
+    if (session.transient?.sendSeq !== snapshot.sendSeq) return false;
     if (session.stats.contextTokensSource !== "estimate") return false;
     if (snapshot.contextTokensSource !== "usage") return false;
     if (session.stats.inputTokens !== snapshot.inputTokensTotal) return false;
@@ -2591,6 +2563,7 @@ export function restoreOutboundContextEstimatesOnAbort(
     session.stats.contextTokensSource = snapshot.contextTokensSource;
     session.stats.lastLocalTextEstimate = snapshot.lastLocalTextEstimate;
     session.stats.lastLocalTextEstimateOrigin = snapshot.lastLocalTextEstimateOrigin;
+    restoreContextObservation(session, snapshot.observation);
     return true;
 }
 
@@ -2606,11 +2579,16 @@ export function noteOutboundContextEstimates(
     session.stats.contextTokensSource = "estimate";
 }
 
-export function settleUsageReport(
-    session: Session,
-    s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number; deferFoldClaim?: boolean; at?: number },
-    localTextEstimate?: number,
-): void {
+export type UsageReport = { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number; deferFoldClaim?: boolean; at?: number };
+
+/** #1547: all lanes settle billing and cache attribution together. */
+export function settleUsageReport(session: Session, s: UsageReport, localTextEstimate?: number): void {
+    settleUsageSample(session, s, localTextEstimate);
+}
+
+/** Return this request's attributed line for synchronous logging and collapse detection. */
+export function settleUsageSample(session: Session, s: UsageReport, localTextEstimate?: number): LedgerLine {
+    const stampedModel = usageModel(session, s.model);
     // #793: a zero-total sample carries no information (gateway placeholder or
     // relay echo) — it must not clobber the last trusted lastInputTokens.
     if (s.total > 0) {
@@ -2620,7 +2598,7 @@ export function settleUsageReport(
         // per-request stamped price, in lockstep with the token counters above
         // (foreign #4805 payloads bill too: the tokens were really spent, the
         // gate only protects this conversation's anchor family).
-        billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation });
+        billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation }, capturedBilling(session));
         // #4805: id-membership gate — a report produced by a request whose
         // message ids do not join this session's known id family is foreign
         // billing data under a colliding session key (auxiliary host personas
@@ -2661,16 +2639,7 @@ export function settleUsageReport(
         // it to demote the baseline when the current request routes elsewhere.
         const settleOrigin = normalizeUpstreamOrigin(s.upstream);
         if (settleOrigin !== undefined) session.stats.lastInputTokensOrigin = settleOrigin;
-        // Identity-fast-path: stamp which MODEL measured this baseline — the
-        // gate refuses to trust acceptance evidence across a model switch.
-        // Lanes that settle without an explicit model (streamed plugin pipes)
-        // fall back to metadata.lastModel: prepare re-covers it with the
-        // CURRENT request's model on every request, so in the normal case it
-        // is exactly this request's model (a concurrent interleaving can only
-        // produce one conservative demotion — the safe direction).
-        const stampedModel = typeof s.model === "string" && s.model !== "" ? s.model
-            : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel
-            : undefined;
+        // The acceptance gate, cache sample and vision learner share the send's model.
         if (stampedModel !== undefined) session.stats.lastInputTokensModel = stampedModel;
         // C4 (PR #7684): window ratchet — this session judged `stampedModel` on
         // the anonymous DEFAULT window (recorded per request in
@@ -2742,16 +2711,6 @@ export function settleUsageReport(
     session.stats.lastLocalTextEstimate = localTextEstimate;
     session.stats.lastLocalTextEstimateOrigin = localTextEstimate !== undefined ? normalizeUpstreamOrigin(s.upstream) : undefined;
     const led = getCacheLedger(session);
-    const effectiveReportedCached =
-        s.reportedCached !== null
-            ? s.reportedCached
-            : s.protocol === "google" && s.total > 0 && googleUpstreamConfirmedCaching(led, s.upstream)
-              ? 0
-              : null;
-    if (effectiveReportedCached !== null && s.total > 0) {
-        session.stats.cachedTokens += effectiveReportedCached;
-        session.stats.cacheSamples += 1;
-    }
     // #2131: the credential fingerprint captured at the send chokepoint rides
     // the seam slot — read it BEFORE recordCacheSample so the line it pushes
     // already carries the identity (kp/kw) without a second slot lookup.
@@ -2772,11 +2731,14 @@ export function settleUsageReport(
     // Only the responses lane stamps the mode. Other lanes may hold a stale value.
     const lastMode = s.protocol === "responses" ? (session.metadata?.[METADATA_LAST_RESPONSES_MODE] as unknown) : undefined;
     const curSlot = pendingCapture(session).sentBody;
-    const usageSample: UsageSample = { at: s.at ?? Date.now(), sentAt: curSlot?.sentAt, input: s.total, cached: effectiveReportedCached, output: s.output, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
-    recordCacheSample(session, usageSample);
+    const usageSample: UsageSample = { at: s.at ?? Date.now(), sentAt: curSlot?.sentAt, input: s.total, cached: s.reportedCached, output: s.output, model: stampedModel, protocol: s.protocol, upstream: s.upstream, keyFp: curKeyFp, sysFp: curSysFp, canonFp: curCanonFp, effFp: curEffFp, mode: lastMode === "plugin" || lastMode === "proxy" ? lastMode : undefined, ...(s.deferFoldClaim === true ? { deferFoldClaim: true } : {}) };
+    const sample = appendCacheSample(session, usageSample);
+    if (sample.hitPct !== null) {
+        session.stats.cachedTokens += sample.cached;
+        session.stats.cacheSamples += 1;
+    }
     const capture = captures.getStore();
-    const sample = led.lines[led.lines.length - 1];
-    if (capture?.session === session && sample) {
+    if (capture?.session === session) {
         sample.captureId = capture.requestId;
         sample.captureRound = capture.round;
     }
@@ -2855,13 +2817,7 @@ export function settleUsageReport(
     // #1843 L1: the usage total is ground truth for what the route's vision
     // encoder actually billed — fold any captured image facts into the learned
     // per-route cost (no-op when the request carried no images or no capture).
-    const imageLearningModel =
-        typeof s.model === "string" && s.model !== ""
-            ? s.model
-            : typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== ""
-                ? session.metadata.lastModel
-                : undefined;
-    settleImageLearning(session, s.total, s.upstream, imageLearningModel);
+    settleImageLearning(session, s.total, s.upstream, stampedModel);
     // #1592-family seam forensics: pair this settle with the body that was
     // actually sent (noteForwardedBody), then keep it as the next pair's
     // baseline. Lanes without body capture still get the aggregate flag.
@@ -2923,6 +2879,7 @@ export function settleUsageReport(
         delete settled.settledHotTailAnchor;
     }
     delete settled.pendingHotTailAnchor;
+    return sample;
 }
 
 /** [#1279] Price profile stamped by the last request (server.ts runPrepare).

@@ -144,11 +144,11 @@ export interface PersistedSession {
         contextTokens?: number;
         contextTokensSource?: string;
         // #2129: measurement-state fields buildRecord persists via spread —
-        // declared here so the on-disk schema documents what the loader must
-        // restore (the five decision-grade ones below plus the in-memory-only
-        // pendingFoldUsage / lastLocalTextEstimate(+Origin), which ride along
-        // but are deliberately not restored — see buildSession).
+        // Restore the measured baseline and its per-send estimate together.
+        // pendingFoldUsage / lastLocalTextEstimate(+Origin) are process-local.
         localInputEstimate?: number;
+        contextEstimateTokens?: number;
+        contextEstimateCalibrated?: boolean;
         lastUsagePayloadUpper?: number;
         lastUsageGradeTokens?: number;
         calibratedEstimate?: number;

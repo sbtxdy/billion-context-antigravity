@@ -1,5 +1,6 @@
 import type { MessageContentStore } from "acp-kernel";
 import { hydrateSlimCcrStore } from "./slim.js";
+import { provisionalColdRead, takePrefetchedBlock } from "./block-prefetch.js";
 import {
     messageRowReads,
     type BlockRow,
@@ -160,6 +161,71 @@ export function getMetadataJson(host: StoreHost, sessionId: string): string | nu
     return mergeColdBlobsIntoMetadataJson(row.metadata_json, readColdBlobs(host, sessionId));
 }
 
+interface BlockViewBytes {
+    block_id: string;
+    one_hash: string | null;
+    inline_summary_bytes: Buffer | Uint8Array | null;
+    cas_summary_bytes: Buffer | Uint8Array | null;
+    cas_summary_algo: string | null;
+    one_bytes: Buffer | Uint8Array | null;
+    one_algo: string | null;
+}
+
+function decodeBlockViews(row: BlockViewBytes): Pick<BlockRow, "blockId" | "summary" | "one"> {
+    return {
+        blockId: row.block_id,
+        summary: row.inline_summary_bytes !== null
+            ? decodeInlineBlockBytes(row.inline_summary_bytes)
+            : row.cas_summary_bytes !== null
+                ? decodeContentBytes(row.cas_summary_bytes, row.cas_summary_algo).toString("utf8")
+                : "",
+        one: row.one_hash && row.one_bytes !== null ? decodeContentBytes(row.one_bytes, row.one_algo).toString("utf8") : null,
+    };
+}
+
+type SnapshotHeader = { stats_json: string; next_block_id: number; payload_json: string; protocol: string | null; origin: string | null };
+
+function snapshotHeader(row: SnapshotHeader) {
+    const stats = JSON.parse(row.stats_json) as { requests?: number };
+    return { protocol: row.protocol, origin: row.origin, payloadJson: row.payload_json, requests: stats.requests ?? 0, nextBlockId: row.next_block_id };
+}
+
+/** The session status, progress, block identity and both views must come
+ *  from the same SQLite snapshot. No COUNTs, pages, refs or orphan journal. */
+export function getBlockSnapshot(host: StoreHost, sessionId: string, blockId: string) {
+    const warm = takePrefetchedBlock(host, sessionId, blockId);
+    if (warm) {
+        // CAS views are immutable. Re-prove both references, availability,
+        // precedence and the session progress together, without copying the
+        // BLOBs back to JS or inflating either a second time.
+        const header = host.db.prepare(`SELECT h.stats_json, h.next_block_id, h.protocol, h.origin, b.payload_json,
+                length(s.bytes) + coalesce(length(o.bytes), 0) AS blob_bytes
+            FROM blocks b JOIN sessions h ON h.session_id = b.session_id
+            JOIN content s ON s.hash = b.summary_hash
+            LEFT JOIN content o ON o.hash = b.one_hash
+            WHERE b.session_id = ? AND b.block_id = ? AND h.status <> 'archived'
+              AND b.summary_bytes IS NULL AND b.summary_hash = ? AND b.one_hash IS ?
+              AND s.byte_len = ? AND o.byte_len IS ? AND length(s.bytes) > 0
+              AND (b.one_hash IS NULL OR length(o.bytes) > 0)`)
+            .get(sessionId, blockId, warm.summaryHash, warm.oneHash, warm.bytes, warm.oneBytes) as
+                (SnapshotHeader & { blob_bytes: number }) | undefined;
+        if (header) return provisionalColdRead({
+            blockId, summary: warm.summary, one: warm.one, ...snapshotHeader(header),
+        }, header.blob_bytes);
+    }
+    const row = host.db.prepare(`SELECT h.stats_json, h.next_block_id, h.protocol, h.origin, b.block_id, b.payload_json, b.one_hash,
+            b.summary_bytes AS inline_summary_bytes, s.bytes AS cas_summary_bytes, s.algo AS cas_summary_algo,
+            o.bytes AS one_bytes, o.algo AS one_algo
+        FROM blocks b JOIN sessions h ON h.session_id = b.session_id
+        LEFT JOIN content s ON s.hash = b.summary_hash
+        LEFT JOIN content o ON o.hash = b.one_hash
+        WHERE b.session_id = ? AND b.block_id = ? AND h.status <> 'archived'`)
+        .get(sessionId, blockId) as (BlockViewBytes & SnapshotHeader) | undefined;
+    if (!row || (row.inline_summary_bytes === null && row.cas_summary_bytes === null) ||
+        (row.one_hash !== null && row.one_bytes === null)) return null;
+    return { ...decodeBlockViews(row), ...snapshotHeader(row) };
+}
+
 /** #4739: one bounded page of block-content CAS bytes for batched view
  *  decoding (storage-bounded-load / issue4739-storage-read-snapshot pin
  *  this shape). */
@@ -176,24 +242,8 @@ export function getBlockContents(
         LEFT JOIN content s ON s.hash = b.summary_hash
         LEFT JOIN content o ON o.hash = b.one_hash
         ORDER BY b.ord, b.block_id`)
-        .all(sessionId, opts.limit, opts.offset ?? 0) as {
-            block_id: string;
-            one_hash: string | null;
-            inline_summary_bytes: Buffer | Uint8Array | null;
-            cas_summary_bytes: Buffer | Uint8Array | null;
-            cas_summary_algo: string | null;
-            one_bytes: Buffer | Uint8Array | null;
-            one_algo: string | null;
-        }[];
-    return rows.map((row) => ({
-        blockId: row.block_id,
-        summary: row.inline_summary_bytes !== null
-            ? decodeInlineBlockBytes(row.inline_summary_bytes)
-            : row.cas_summary_bytes !== null
-                ? decodeContentBytes(row.cas_summary_bytes, row.cas_summary_algo).toString("utf8")
-                : "",
-        one: row.one_hash && row.one_bytes !== null ? decodeContentBytes(row.one_bytes, row.one_algo).toString("utf8") : null,
-    }));
+        .all(sessionId, opts.limit, opts.offset ?? 0) as BlockViewBytes[];
+    return rows.map(decodeBlockViews);
 }
 
 export function getSessionRow(host: StoreHost, sessionId: string): SessionRow | null {

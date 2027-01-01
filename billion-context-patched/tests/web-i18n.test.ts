@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCALES, MESSAGES, translate } from "../src/web/i18n.ts";
@@ -104,15 +104,14 @@ test("#1024: translate() interpolates vars and falls back to the key", () => {
 function collectRefs(): Set<string> {
     const pageSrc = readFileSync(join(here, "..", "src", "web", "page.ts"), "utf8");
     const clientSrc = readFileSync(join(here, "..", "src", "web", "client.ts"), "utf8");
-    const wave48Src = readFileSync(join(here, "..", "src", "web", "client-wave48.ts"), "utf8");
-    const opsSrc = readFileSync(join(here, "..", "src", "web", "client-ops.ts"), "utf8");
+    const web = join(here, "..", "src", "web");
+    const helpers = readdirSync(web).filter(file => /^client-.*\.ts$/.test(file)).map(file => readFileSync(join(web, file), "utf8"));
     const reportSrc = readFileSync(join(here, "..", "src", "web", "report.ts"), "utf8");
     const refs = new Set<string>();
     for (const m of pageSrc.matchAll(/data-i18n(?:-ph|-title)?="([\w.]+)"/g)) refs.add(m[1]);
     for (const m of pageSrc.matchAll(/zh\("([\w.]+)"\)/g)) refs.add(m[1]);
     for (const m of clientSrc.matchAll(/\bt\("([\w.]+)"/g)) refs.add(m[1]);
-    for (const m of wave48Src.matchAll(/\bt\("([\w.]+)"/g)) refs.add(m[1]);
-    for (const m of opsSrc.matchAll(/\bt\("([\w.]+)"/g)) refs.add(m[1]);
+    for (const helper of helpers) for (const m of helper.matchAll(/\bt\("([\w.]+)"/g)) refs.add(m[1]);
     for (const m of reportSrc.matchAll(/\bt\("([\w.]+)"/g)) refs.add(m[1]);
     for (const m of reportSrc.matchAll(/\btr\(\s*\w+,\s*"([\w.]+)"/g)) refs.add(m[1]);
     const fileExt = new Set(["json", "jsonl", "js", "mjs", "cjs", "ts", "tsx", "map", "db", "sqlite", "sqlite3", "pem", "crt", "cert", "txt", "md", "yml", "yaml", "toml", "lock", "html", "css", "sh", "bat", "ps1", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf"]);

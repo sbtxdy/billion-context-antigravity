@@ -1,6 +1,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { applyEdits as applyJsoncEdits, modify as modifyJsonc } from "jsonc-parser";
 import { renameWithRetrySync, unlinkWithRetrySync } from "../fs-retry.js";
@@ -113,7 +114,35 @@ function patchJsoncText(
     return text;
 }
 
+// Optional precondition for dashboard updates. Older clients may still PUT without it.
+function configRevision(raw?: string): string {
+    return raw === undefined ? "absent" : createHash("sha256").update(raw.replace(/^\uFEFF/, "")).digest("hex");
+}
+
+// Quick controls produce a full JSON document. Apply only their changed fields to
+// the existing JSONC text and require the validated target to survive verbatim in value.
+function patchQuickConfig(raw: string, prev: ConfigShape, next: ConfigShape): string {
+    const edits: Array<{ path: string[]; value: unknown }> = [];
+    const record = (x: unknown): x is Record<string, unknown> =>
+        !!x && typeof x === "object" && !Array.isArray(x);
+    function collect(before: Record<string, unknown>, after: Record<string, unknown>, parent: string[]) {
+        for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+            const a = Object.hasOwn(before, key) ? before[key] : undefined;
+            const b = Object.hasOwn(after, key) ? after[key] : undefined;
+            if (isDeepStrictEqual(a, b)) continue;
+            const path = [...parent, key];
+            if (record(a) && record(b)) collect(a, b, path);
+            else edits.push({ path, value: b });
+        }
+    }
+    collect(prev, next, []);
+    const text = patchJsoncText(raw, edits);
+    if (!isDeepStrictEqual(parseBiliConfig(text), next)) throw new Error("config merge mismatch");
+    return text;
+}
+
 export async function handleConfigGet(res: ServerResponse): Promise<void> {
+    const raw = existsSync(configFile()) ? readFileSync(configFile(), "utf8") : undefined;
     const upstream = readUpstreamSettings();
     const config = readConfig();
     const parseError = configParseError();
@@ -126,7 +155,8 @@ export async function handleConfigGet(res: ServerResponse): Promise<void> {
         upstreamProxyMode: upstream.mode,
         compress: config.compress ?? null,
         passthrough: passthroughState(process.env),
-        ...(existsSync(configFile()) ? { raw: readFileSync(configFile(), "utf8") } : {}),
+        raw,
+        revision: configRevision(raw),
         ...(parseError ? { parseError } : {}),
     }, null, 2));
 }
@@ -163,6 +193,13 @@ export async function handleConfigPut(
         restartRequired: boolean,
     ): boolean => {
         try {
+            if (body.revision !== undefined) {
+                const current = existsSync(configFile()) ? readFileSync(configFile(), "utf8") : undefined;
+                if (body.revision !== configRevision(prevRaw) || body.revision !== configRevision(current)) {
+                    sendError(res, 409, "config changed on disk");
+                    return false;
+                }
+            }
             atomicWriteRawConfig(nextRaw);
         } catch (error) {
             sendError(res, 500, `failed to write config: ${String(error)}`);
@@ -260,7 +297,12 @@ export async function handleConfigPut(
         const prev = readConfig();
         const restartKeys = diffRestartRequiredKeys(prev, next);
         const restartRequired = restartKeys.length > 0;
-        if (!commitConfigWithRollback(body.file.replace(/^\uFEFF/, ""), prevRaw, hadConfigFile, restartRequired)) return;
+        let nextRaw = body.file.replace(/^\uFEFF/, "");
+        if (body.preserveComments === true && typeof body.revision === "string" && prevRaw !== undefined) {
+            try { nextRaw = patchQuickConfig(prevRaw, prev, next); }
+            catch { return sendError(res, 409, "cannot preserve config comments; review the config file"); }
+        }
+        if (!commitConfigWithRollback(nextRaw, prevRaw, hadConfigFile, restartRequired)) return;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, applied: ["config file"], ...(restartRequired ? { restartRequired: true, restartKeys } : {}) }, null, 2));
         return;

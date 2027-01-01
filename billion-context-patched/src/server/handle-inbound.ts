@@ -3,7 +3,9 @@
 import http from "node:http";
 import { performance } from "node:perf_hooks";
 import type { CompressionCore, Config } from "acp-kernel";
-import { resolveCompress, resolveContextLimitValue } from "../compress-settings.js";
+import type { GoogleContent } from "acp-kernel/wire";
+import { redactGoogleContents } from "./google-ingress.js";
+import { resolveCompress, resolveContextLimitValue, type ResolvedKernelConfig } from "../compress-settings.js";
 import { resolveContextLimit, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
 import { peekRegistryContext } from "../registry.js";
@@ -363,7 +365,8 @@ export async function parseAndAdmitInbound(
                 resolveContextLimit(opts.routes, upstreamOrigin, v1Model)
                 ?? (v1Model ? capRegistryWindowByStandard(v1Model, peekRegistryContext(v1Model, v1Host), hasV1TierEvidence) : undefined)
                 ?? config.modelContextLimit;
-            const compressLimitRaw = resolveCompress(opts.routes, upstreamOrigin, v1Model, opts.compress).modelContextLimit;
+            const sideConfig = resolveCompress(opts.routes, upstreamOrigin, v1Model, opts.compress);
+            const compressLimitRaw = sideConfig.modelContextLimit;
             const window =
                 compressLimitRaw !== undefined
                     ? Math.min(baseWindow, resolveContextLimitValue(compressLimitRaw, baseWindow))
@@ -371,8 +374,19 @@ export async function parseAndAdmitInbound(
             const v1ImageTarget = route?.rewrittenUrl ?? upstreamOrigin;
             const v1ImageBilling = imageBillingFor(opts, v1ImageTarget);
             const v1ImageCap = imageTokenCapFor(opts, v1ImageTarget);
-            const guard = sideRequestGuard(unwrapped.inner, "google", window, v1ImageBilling, v1ImageCap);
             const requestTypeLabel = typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro";
+            // Utility requests can carry tool history without a bound session.
+            // Keep the monitoring payload and all non-tool fields untouched.
+            let redacted = false;
+            if (requestTypeLabel !== "agent_monitoring" && Array.isArray(unwrapped.inner.contents)) {
+                const ingest = sideConfig.ingestClean ?? (config as ResolvedKernelConfig).ingestClean;
+                const contents = redactGoogleContents(unwrapped.inner.contents as GoogleContent[], ingest);
+                if (contents !== unwrapped.inner.contents) {
+                    unwrapped.inner = { ...unwrapped.inner, contents };
+                    redacted = true;
+                }
+            }
+            const guard = sideRequestGuard(unwrapped.inner, "google", window, v1ImageBilling, v1ImageCap);
             const safetyEvt = requestTypeLabel === "agent_monitoring"
                 ? recordSafetyMonitorCall({ model: v1Model ?? "unknown", bytes: bodyBuffer.byteLength, estTokens: guard.estimate })
                 : undefined;
@@ -398,8 +412,11 @@ export async function parseAndAdmitInbound(
                 : undefined;
             const sideStatusCb = safetyStatusCb ?? checkpointStatusCb;
             if (!guard.blocked) {
-                log("info", `v1internal background utility call (requestType=${requestTypeLabel}${requestTypeLabel === "agent_monitoring" ? ` model=${v1Model ?? "unknown"} bytes=${bodyBuffer.byteLength} ~${guard.estimate}tok` : ""}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-                await forward({ req, res, opts, body: bodyBuffer, prepared: null, core, config, log, route, instanceId, throttleModelHint: v1Model ?? googleModel ?? vertexModel, onUpstreamStatus: sideStatusCb });
+                const sideBody = redacted
+                    ? Buffer.from(JSON.stringify(wrapV1Internal(unwrapped.inner, unwrapped.meta)), "utf8")
+                    : bodyBuffer;
+                log("info", `v1internal background utility call (requestType=${requestTypeLabel}${requestTypeLabel === "agent_monitoring" ? ` model=${v1Model ?? "unknown"} bytes=${bodyBuffer.byteLength} ~${guard.estimate}tok` : ""}) — ${sideBody === bodyBuffer ? "verbatim passthrough" : "tool output redacted"}, ACP state machine bypassed (#3129)`);
+                await forward({ req, res, opts, body: sideBody, prepared: null, core, config, log, route, instanceId, throttleModelHint: v1Model ?? googleModel ?? vertexModel, onUpstreamStatus: sideStatusCb });
                 return null;
             }
             // Over window: shrink inner.contents to fit (first user instruction

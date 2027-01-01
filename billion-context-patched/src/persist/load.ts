@@ -1,10 +1,11 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { flatFileNameFor, type PersistedEnvelope } from "acp-kernel/persist";
 import { restampContentStore, restampRefsToLedger, type CompressionState } from "acp-kernel";
 import { mergeState } from "../state-hydration.js";
-import { LazyBlockContents, isDroppedMetadata, type BlockContent } from "../session-lazy.js";
+import { LazyBlockContents, blockContentSnapshot, isDroppedMetadata, type BlockContent } from "../session-lazy.js";
 import type { Session } from "../session.js";
+import { confirmColdRead } from "../storage/block-prefetch.js";
 import { orphanContents } from "../storage/shadow.js";
 import { toLegacyLike, type LegacySessionLike } from "../storage/ingest.js";
 import {
@@ -24,6 +25,18 @@ import {
     viewToRecord,
 } from "./record.js";
 import { readEnvelopeFile } from "./envelope-io.js";
+
+// A canonical file may be locked when a later save lands. Neither the
+// boot-time directory index nor an unchanged canonical stat sees that spill.
+function envelopePair(file: string): [string, string] {
+    const base = file.replace(/(?:\.fb)?\.json$/, "");
+    return [base + ".json", base + ".fb.json"];
+}
+
+function indexedRoute(protocol: unknown, origin: unknown) {
+    if (protocol !== "google" && protocol !== "anthropic" && protocol !== "openai" && protocol !== "responses") return;
+    return { protocol, upstreamOrigin: typeof origin === "string" ? origin : undefined };
+}
 
 /** #3399: cross-route ledger recovery. The conversation id is the identity;
  *  the host prefix in the filename is display metadata derived from the
@@ -50,14 +63,14 @@ function loadNamespacedPool(
 ): PersistedEnvelope<PersistedSession> | null {
     const proto = meta.protocol;
     const dir = path.join(host.sessionsDir, proto);
-    const logicalFor = (file: string): string => file.endsWith(".fb.json") ? `${file.slice(0, -".fb.json".length)}.json` : file;
-    const candidates = new Set<string>([path.join(dir, path.basename(relPathFor(id, proto, meta.upstreamOrigin)))]);
+    const exact = path.join(dir, path.basename(relPathFor(id, proto, meta.upstreamOrigin)));
+    const candidates = new Set<string>(envelopePair(exact));
     const suffix = `_${path.basename(relPathFor(id))}`;
     for (const file of host.diskFiles) {
         const base = path.basename(file);
         if (base.endsWith(".content-store.json")) continue;
-        if (path.dirname(file) !== dir || !logicalFor(base).endsWith(suffix)) continue;
-        candidates.add(file);
+        if (path.dirname(file) !== dir || !envelopePair(base)[0].endsWith(suffix)) continue;
+        for (const paired of envelopePair(file)) candidates.add(paired);
     }
     const valid = new Map<string, { file: string; env: PersistedEnvelope<PersistedSession> }>();
     for (const file of candidates) {
@@ -66,11 +79,11 @@ function loadNamespacedPool(
         if (!env) continue;
         const savedProtocol = env.payload.meta?.protocol ?? env.payload.protocol;
         if (savedProtocol && savedProtocol !== proto) continue;
-        const prior = valid.get(logicalFor(file));
-        if (!prior || (env.savedAt ?? 0) > (prior.env.savedAt ?? 0)) valid.set(logicalFor(file), { file, env });
+        const key = envelopePair(file)[0];
+        const prior = valid.get(key);
+        if (!prior || (env.savedAt ?? 0) > (prior.env.savedAt ?? 0)) valid.set(key, { file, env });
     }
     if (valid.size === 0) return null;
-    const exact = path.join(host.sessionsDir, relPathFor(id, proto, meta.upstreamOrigin));
     const winner = [...valid.values()].sort((a, b) => {
         const ra = a.env.payload.stats?.requests ?? a.env.payload.requests ?? 0;
         const rb = b.env.payload.stats?.requests ?? b.env.payload.requests ?? 0;
@@ -87,6 +100,18 @@ function loadNamespacedPool(
         host.log("info", `[persist] restored ${id} from another upstream route (${path.basename(winner.file)}; ${winner.env.payload.stats?.requests ?? winner.env.payload.requests ?? 0} requests) under protocol ${proto} (#3399)`);
     }
     return winner.env;
+}
+
+/** Share the envelope candidate index, including cold and namespaced files,
+ *  between ordinary loads and read-only block probes. */
+function ensureEnvelopePaths(host: PersistHost): void {
+    if (!host.diskFilesSeeded && host.shadow) {
+        host.diskFiles = [
+            ...walkJsonFilesSync(host.sessionsDir),
+            ...(existsSync(`${host.sessionsDir}-cold`) ? walkJsonFilesSync(`${host.sessionsDir}-cold`) : []),
+        ].filter((f) => !path.basename(f).endsWith(".content-store.json"));
+        host.diskFilesSeeded = true;
+    }
 }
 
 /** Shared envelope probe for the sync read paths. When the request names
@@ -109,12 +134,17 @@ export function loadEnvelope(
         path.join(host.sessionsDir, relPathFor(id)),
         path.join(host.sessionsDir, flatFileNameFor(id)),
     ]);
-    for (const file of livePaths) {
-        if (!existsSync(file)) continue;
-        const envelope = readEnvelopeFile(host, file, id);
-        if (envelope) {
-            host.sourceFiles.set(id, file);
-            return envelope;
+    for (const name of livePaths) {
+        const [canonical, spill] = envelopePair(name);
+        const main = existsSync(canonical) ? readEnvelopeFile(host, canonical, id) : null;
+        const extra = existsSync(spill) ? readEnvelopeFile(host, spill, id) : null;
+        if (extra && (!main || extra.savedAt > main.savedAt)) {
+            host.sourceFiles.set(id, spill);
+            return extra;
+        }
+        if (main) {
+            host.sourceFiles.set(id, canonical);
+            return main;
         }
     }
     // #3931 step 3: network backends make the envelope the sync read
@@ -126,13 +156,7 @@ export function loadEnvelope(
     // in an in-flight chain) must still hydrate the pooled envelope off
     // disk — without this the legacy fallback silently returns null and
     // the session looks nonexistent until a full boot walk.
-    if (!host.diskFilesSeeded && host.shadow) {
-        host.diskFiles = [
-            ...walkJsonFilesSync(host.sessionsDir),
-            ...(existsSync(`${host.sessionsDir}-cold`) ? walkJsonFilesSync(`${host.sessionsDir}-cold`) : []),
-        ].filter((f) => !path.basename(f).endsWith(".content-store.json"));
-        host.diskFilesSeeded = true;
-    }
+    ensureEnvelopePaths(host);
     // A bounded boot does not seed the kernel's discovered-path map.
     // Probe indexed paths lazily, live before cold, and reject corrupt
     // matching files instead of silently resuming with empty fold state.
@@ -294,7 +318,8 @@ export function loadSync(
             // the index authoritative. Cold loads are rare (process
             // restart) — the one read+parse buys complete recovery
             // (#3128 availability over performance).
-            const envelope = host.loadEnvelope(id, meta);
+            const route = meta?.protocol ? meta : indexedRoute(unified.meta.protocol, unified.meta.upstreamOrigin);
+            const envelope = host.loadEnvelope(id, route ?? meta);
             if (envelope) {
                 const indexedRequests = Number(unified.stats.requests ?? 0);
                 const envRequests = Number(envelope.payload.stats?.requests ?? 0);
@@ -504,6 +529,73 @@ export function consumePendingLedgerAlign(host: PersistHost, session: Session): 
     // one ingestRowsNow late.
     host.durabilityArms.delete(session.id);
     host.maybeRestampToLedger(session);
+}
+
+/** SQLite wins a tie (#4323). Skip envelope decoding only when there is
+ *  no competing file, or the sole candidate is our exact landed write and
+ *  its progress matches the same SQLite statement that returned the views.
+ *  Aliases, spills and route twins leave arbitration to the normal loader. */
+function blockSourceProven(
+    host: PersistHost,
+    id: string,
+    row: { requests: number; nextBlockId: number; protocol: string | null; origin: string | null },
+    meta?: { protocol?: string; upstreamOrigin?: string },
+): boolean {
+    if (host.legacyAliases.has(id)) return false;
+    ensureEnvelopePaths(host);
+    const own = host.ownCommit.get(id);
+    const dbRoute = indexedRoute(row.protocol, row.origin);
+    const route = meta?.protocol ? meta : own?.meta ?? dbRoute;
+    const exact = path.join(host.sessionsDir, relPathFor(id, route?.protocol, route?.upstreamOrigin));
+    const unknown = relPathFor(id);
+    const flat = flatFileNameFor(id);
+    const candidates = new Set([exact, path.join(host.sessionsDir, unknown), path.join(host.sessionsDir, flat)]);
+    if (dbRoute) candidates.add(path.join(host.sessionsDir, relPathFor(id, dbRoute.protocol, dbRoute.upstreamOrigin)));
+    const known = host.sourceFiles.get(id);
+    if (known) candidates.add(known);
+    const base = path.basename(unknown);
+    for (const file of host.diskFiles) {
+        const name = envelopePair(path.basename(file))[0];
+        if (name === base || name === flat || name.endsWith(`_${base}`)) candidates.add(file);
+    }
+    let matched = false;
+    for (const file of new Set([...candidates].flatMap(envelopePair))) {
+        const stat = statSync(file, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (file !== exact || !own?.written || own.requests !== row.requests || own.nextBlockId !== row.nextBlockId ||
+            stat.size !== own.written.size || stat.mtimeMs !== own.written.mtimeMs) return false;
+        matched = true;
+    }
+    // The kernel can remember a post-boot spill not present in diskFiles.
+    return matched || host.store.loadSync(id) === null;
+}
+
+/** Optional read-only fast path. A miss always delegates to the caller's
+ *  original loader, including archived, orphan-only and legacy records. */
+export function readBlockSnapshot(
+    host: PersistHost,
+    id: string,
+    blockId: string,
+    meta?: { protocol?: string; upstreamOrigin?: string },
+): BlockContent | undefined {
+    if (!host.enabled || !host.shadow?.readsUnified || host.residentFieldsForBuild?.id === id) return undefined;
+    try {
+        const row = host.shadow.readBlockSnapshotFor(id, blockId);
+        if (!row || row.blockId !== blockId || !blockSourceProven(host, id, row, meta)) return undefined;
+        const block = JSON.parse(row.payloadJson) as { blockId: string; summary?: string };
+        if (block?.blockId !== blockId) return undefined;
+        const views = restoreBlockContents([[blockId, {
+            one: row.one === null ? null : JSON.parse(row.one),
+            full: JSON.parse(row.summary),
+        }]]);
+        const content = blockContentSnapshot(views, block);
+        if (content) confirmColdRead(row);
+        return content;
+    } catch {
+        // Parse errors can contain raw originals. Keep them out of logs.
+        host.log("warn", "[persist] single-block read failed, falling back to the normal loader");
+        return undefined;
+    }
 }
 
 /** Restore only the dropped fields, with the same source preference as loadSync.

@@ -14,6 +14,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const patchedRoot = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(patchedRoot, "..");
 const distEntry = path.join(patchedRoot, "dist", "index.js");
+const hookFile = "antigravity-post-tool.js";
 const sourceConfigPath = path.join(repoRoot, "bili-antigravity.json");
 
 const FRESHNESS_INPUT_DIRS = ["src", "kernel/src"];
@@ -27,15 +28,23 @@ const FRESHNESS_INPUT_FILES = [
 ];
 
 export function checkDistFreshness(rootDir = patchedRoot) {
-    const entry = path.join(rootDir, "dist", "index.js");
-    if (!existsSync(entry)) {
-        return {
-            ok: false,
-            reason: "missing",
-            message: "dist/index.js is missing — run `npm run build` first (or pass `--build`)",
-        };
+    let distMtimeMs = Infinity;
+    let oldestEntry;
+    for (const file of ["index.js", hookFile]) {
+        const entry = path.join(rootDir, "dist", file);
+        if (!existsSync(entry) || !statSync(entry).isFile()) {
+            return {
+                ok: false,
+                reason: "missing",
+                message: `dist/${file} is missing — run \`npm run build\` first (or pass \`--build\`)`,
+            };
+        }
+        const { mtimeMs } = statSync(entry);
+        if (mtimeMs < distMtimeMs) {
+            distMtimeMs = mtimeMs;
+            oldestEntry = file;
+        }
     }
-    const distMtimeMs = statSync(entry).mtimeMs;
     let checkedFiles = 0;
     let newestFile = null;
     let newestMtimeMs = 0;
@@ -73,7 +82,7 @@ export function checkDistFreshness(rootDir = patchedRoot) {
             newestFile,
             distMtimeMs,
             newestMtimeMs,
-            message: `dist/index.js is stale (older than ${newestFile}) — run \`npm run build\` first (or pass \`--build\`)`,
+            message: `dist/${oldestEntry} is stale (older than ${newestFile}) — run \`npm run build\` first (or pass \`--build\`)`,
         };
     }
     return { ok: true, reason: "fresh", checkedFiles, newestFile, distMtimeMs, newestMtimeMs };
@@ -280,6 +289,44 @@ async function closeHttpServer(server) {
     await new Promise((resolve) => server.close(() => resolve()));
 }
 
+function verifyPostToolHook() {
+    const hook = realpathSync(path.join(patchedRoot, "dist", hookFile));
+    function run(input, ...args) {
+        const child = spawnSync(process.execPath, [hook, ...args], {
+            input, encoding: "utf8", windowsHide: true, timeout: 5000, shell: false,
+        });
+        if (child.error || child.status !== 0 || child.stderr) throw new Error("native hook process failed");
+        return JSON.parse(child.stdout);
+    }
+    const spec = run("", "--config")["bili-numbered-search"]?.PostToolUse?.[0];
+    const handler = spec?.hooks?.[0];
+    const quote = p => process.platform === "win32" ? '"' + p + '"' : "'" + p.replaceAll("'", "'\\''") + "'";
+    const expected = [process.execPath, hook].map(quote).join(" ");
+    if (spec?.matcher !== "run_command" || handler?.type !== "command" || handler.command !== expected) {
+        throw new Error("missing native PostToolUse hook configuration");
+    }
+    const file = "src/some-project/long-directory-name/example.ts:";
+    const rows = Array.from({ length: 32 }, (_, i) => (i + 1) + ":样本 " + i);
+    const header = "Command exited with code 0.\n\n";
+    const event = { hookEventName: "PostToolUse", error: "", toolCall: { name: "run_command",
+        args: { CommandLine: "rg -nH example src" } }, result: header + rows.map(r => file + r).join("\n") };
+    const out = run(JSON.stringify(event));
+    if (out.overwriteResult !== header + file + "\n" + rows.join("\n")) throw new Error("native search grouping failed");
+    // Exercise the exact, verified command via the host shell (cmd.exe on
+    // Windows, sh elsewhere). Tool arguments and output travel only on stdin.
+    const launched = spawnSync(handler.command, {
+        input: JSON.stringify(event), encoding: "utf8", windowsHide: true, timeout: 5000, shell: true,
+    });
+    if (launched.error || launched.status !== 0 || launched.stderr ||
+        JSON.parse(launched.stdout).overwriteResult !== out.overwriteResult) {
+        throw new Error("configured PostToolUse shell command did not reproduce the direct hook result");
+    }
+    for (const input of ["{", Buffer.from([0xff]), " ".repeat(1024 * 1024) + JSON.stringify(event),
+        JSON.stringify({ ...event, result: out.overwriteResult }), JSON.stringify({ ...event, error: "failed" })]) {
+        if (Object.keys(run(input)).length) throw new Error("native hook unexpectedly changed unsupported output");
+    }
+}
+
 async function main() {
     const startMs = performance.now();
     const shouldBuild = process.argv.includes("--build");
@@ -304,6 +351,7 @@ async function main() {
     if (!freshness.ok && (freshness.reason === "missing" || !allowStaleDist)) {
         throw new Error(freshness.message);
     }
+    verifyPostToolHook();
 
     const tmpRoot = mkdtempSync(path.join(tmpdir(), "bili-verify-e2e-"));
     let child = null;
@@ -409,6 +457,21 @@ async function main() {
             }
         }
         assert(totalScriptChars > 1000, `expected non-trivial dashboard <script> body, got ${totalScriptChars} chars`);
+        // A minifier can turn an inline function call into a valid declaration
+        // followed by a comma expression. Exercise the actual bundled client.
+        const { tsImport } = await import("tsx/esm/api");
+        const { runWebClient, waitFor } = await tsImport("../tests/web-trajectory-harness.ts", import.meta.url);
+        const overviewRes = await fetch(`${baseUrl}/__bili/overview`);
+        assert(overviewRes.ok, "expected dashboard overview data");
+        const overview = await overviewRes.json();
+        assert(overview.contextRetrieval?.prefetch?.completed === 0, "expected fresh retrieval counters");
+        const { els } = runWebClient({
+            hash: "#/overview", script: scriptBodies.join("\n"),
+            fetchImpl: async url => ({ ok: true, status: 200, json: async () => url.endsWith("/overview") ? overview : {} }),
+        });
+        await waitFor(() => els.get("st-sessions")?.textContent === String(overview.overview.sessions));
+        assert(els.get("rt-overview")?.hidden === false && els.get("rt-forecast")?.textContent === "0 / 0",
+            "bundled dashboard did not render retrieval metrics");
 
         const dashHealthRes = await fetch(`${baseUrl}/__bili/dashboard-health`);
         assert(dashHealthRes.status === 200, `expected GET /__bili/dashboard-health -> 200, got ${dashHealthRes.status}`);

@@ -17,11 +17,14 @@ export type Prepared = {
     parsedBody?: unknown;
     session: Session;
     processedMessages: CoreMessage[];
+    ingressReceipt?: import("../context-feedback.js").IngressReceipt;
     /** Original CoreMessages from the protocol conversion, BEFORE processTurn
      *  folded/replaced anything. compress/decompress/acp_status need the raw
      *  text (collectBlockContent reads message text by id); processedMessages
      *  has compressed messages replaced with placeholders → empty content. */
     originalMessages: CoreMessage[];
+    /** Main-agent opt-in. Relay-only flag, never serialized into the wire body. */
+    prefetchContext?: boolean;
     /** #4241: set when the snapshot-render lane REPLACED the view this turn
      *  (renderMsgs !== inbound msgs, reference-checked): the outbound's ground
      *  truth is the SERVER-rendered transcript (summary anchors + store rows),
@@ -39,6 +42,9 @@ export type Prepared = {
      *  avoiding duplicate inbound capture/judge churn and stripping stale
      *  continuationToken on any loop Round-2 re-send. */
     continuationReplay?: boolean;
+    /** Digests only. A continuation may belong to a different send than the latest egress. */
+    v1ReplayIdentity?: import("../v1internal.js").V1ReplayIdentity;
+    v1ReplaySourceSeq?: number;
     /** Read-only token probe (`:countTokens`): skip mainSend accounting and shrink arms. */
     countTokensProbe?: boolean;
     /** True when the session is driven by a cooperative agent-side plugin
@@ -83,6 +89,8 @@ export type Prepared = {
      *  source). The relay's compress-loop rebuild keys its system prompt on it,
      *  so a wire without this field would rebuild against `undefined`. */
     model?: string;
+    /** Immutable model and price resolved before releasing the prepare lock. */
+    billing?: import("../billing.js").RequestBilling;
     /** Google wire: the client's own `systemInstruction` text (the kernel hoists
      *  it out of the fold space), the path-derived model, and the exact Round-1
      *  systemInstruction part list so Round 2+ re-requests preserve byte parity. */
@@ -106,10 +114,9 @@ export type Prepared = {
      *  session.metadata.latchedNudges only when upstream completes cleanly
      *  without a fold covering the turn. */
     pendingNudgeLatch?: PendingNudgeLatch;
-    /** Plain-text deferred retrieval / drop-note tails injected on THIS Google
-     *  turn, committed to session.metadata.latchedTails on clean completion
-     *  when their anchorId survives (preserves prefix KV cache & model recall). */
-    pendingTailLatches?: { anchorId: string; text: string; batchOrder?: number }[];
+    /** Text tails, including the version proof on a historical fact. Keep
+     *  the complete shape across dispatch, continuation and settlement. */
+    pendingTailLatches?: PendingNudgeLatch[];
     /** Deferred inline-media tails (e.g. acp_read_original_image) injected on
      *  THIS Google turn, committed to session.transient.latchedMediaTails on
      *  clean completion when their anchorId survives. */

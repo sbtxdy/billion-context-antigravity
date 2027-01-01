@@ -413,9 +413,9 @@ interface MockEl {
     appendChild(child: MockEl): MockEl;
     setAttribute(k: string, v: unknown): void;
     getAttribute(k: string): string | null;
-    querySelector(): null;
+    querySelector(selector: string): MockEl | null;
     querySelectorAll(): never[];
-    closest(): null;
+    closest(selector: string): MockEl | null;
     getContext(): null;
     remove(): void;
     focus(): void;
@@ -618,9 +618,34 @@ test("Wave 4.8 client rendering: headroom bar, collapsible project grouping, sub
     const storage = new Map<string, string>();
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const loc = { origin: "http://127.0.0.1:8787", pathname: "/", search: "", hash: "#/sessions" };
+    const tb = getEl("sessions-body");
+    let active: MockEl | null = null;
+    let preventScroll = false;
+    let poll!: () => Promise<void>;
+    // The mini-DOM has no HTML parser. Materialize just the group button
+    // and emulate browser blur when the focused row is replaced.
+    const appendRow = tb.appendChild.bind(tb);
+    tb.appendChild = (row) => {
+        const group = row.innerHTML.includes('class="proj-group-toggle"');
+        const button = group ? makeMockEl("button") : row.firstElementChild?.children.find(c => c.className === "child-toggle");
+        if (button) {
+            Object.assign(row, { parentElement: tb });
+            row.querySelector = sel => sel === (group ? ".proj-group-toggle" : ".child-toggle") ? button : null;
+            button.closest = sel => sel === "tr" ? row : null;
+            button.focus = (options?: { preventScroll?: boolean }) => {
+                preventScroll = !!options?.preventScroll;
+                active = button;
+            };
+        }
+        return appendRow(row);
+    };
     const docStub = {
         hidden: false,
         body: makeMockEl("body"),
+        get activeElement(): MockEl {
+            const row = active?.closest("tr");
+            return row && !tb.children.includes(row) ? this.body : active ?? this.body;
+        },
         documentElement: makeMockEl("html"),
         getElementById: (id: string) => getEl(id),
         createElement: (tag: string) => {
@@ -669,7 +694,7 @@ test("Wave 4.8 client rendering: headroom bar, collapsible project grouping, sub
         console,
         setTimeout: (fn: () => void, ms?: number) => { const t = setTimeout(fn, ms); timers.push(t); return t; },
         clearTimeout,
-        setInterval: () => 0,
+        setInterval: (fn: () => Promise<void>) => { poll = fn; return 0; },
         clearInterval() {},
         fetch: mockFetch,
         AbortController,
@@ -717,8 +742,19 @@ test("Wave 4.8 client rendering: headroom bar, collapsible project grouping, sub
             assert.ok(pred(), "timed out waiting for client DOM update");
         };
 
-        const tb = getEl("sessions-body");
         await waitFor(() => tb.innerHTML.includes("parent-bc"));
+        const parentToggle = () => tb.children.find(row => row.title === "parent-bc")?.querySelector(".child-toggle");
+        const flatToggle = parentToggle();
+        assert.ok(flatToggle);
+        assert.equal(flatToggle.getAttribute("aria-expanded"), "false");
+        flatToggle.focus();
+        await flatToggle.dispatch("click");
+        assert.equal(docStub.activeElement, parentToggle());
+        assert.equal(parentToggle()?.getAttribute("aria-expanded"), "true");
+        assert.ok(preventScroll);
+        await parentToggle()!.dispatch("click");
+        assert.equal(docStub.activeElement, parentToggle());
+        active = getEl("ses-group-project");
 
         // 1) Flat mode: list headroom indicator renders & XSS project tag is strictly escaped
         assert.ok(tb.innerHTML.includes("hr-mini-fill hr-critical"), "flat list shows critical headroom mini-bar");
@@ -764,13 +800,18 @@ test("Wave 4.8 client rendering: headroom bar, collapsible project grouping, sub
         assert.ok(childToggle.textContent.includes("2 子代理"), "subagent toggle counts L1+L2 descendants");
         assert.equal(tb.children.some((c) => c.title === "child-bc-1"), false, "subagent children collapsed initially");
 
+        childToggle.focus();
         await childToggle.dispatch("click");
+        assert.equal(docStub.activeElement, parentToggle());
+        assert.equal(parentToggle()?.getAttribute("aria-expanded"), "true");
+        assert.ok(preventScroll);
         assert.equal(tb.children.some((c) => c.title === "child-bc-1" && c.classList.contains("child-row")), true, "L1 subagent expands inside project group");
         assert.equal(tb.children.some((c) => c.title === "child-bc-2" && c.classList.contains("child-row")), true, "L2 subagent expands inside project group");
 
         // Collapse ONLY the billion-context project group; other project groups stay visible
         const bcHeader = tb.children.find((c) => c.className === "proj-group-row" && c.getAttribute("data-project-group") === "billion-context");
         assert.ok(bcHeader);
+        bcHeader.querySelector(".proj-group-toggle")!.focus();
         await bcHeader.dispatch("click");
         assert.equal(tb.children.some((c) => c.title === "parent-bc"), false, "collapsed project hides its parent row");
         assert.equal(tb.children.some((c) => c.title === "child-bc-1"), false, "collapsed project hides expanded children");
@@ -780,9 +821,29 @@ test("Wave 4.8 client rendering: headroom bar, collapsible project grouping, sub
         // Re-expand billion-context: parent + previously-expanded children return
         const bcHeaderCollapsed = tb.children.find((c) => c.className === "proj-group-row" && c.getAttribute("data-project-group") === "billion-context");
         assert.ok(bcHeaderCollapsed && bcHeaderCollapsed.innerHTML.includes('aria-expanded="false"'));
+        assert.equal(docStub.activeElement, bcHeaderCollapsed.querySelector(".proj-group-toggle"));
+        assert.ok(preventScroll);
         await bcHeaderCollapsed.dispatch("click");
         assert.equal(tb.children.some((c) => c.title === "parent-bc"), true, "re-expanding project restores parent");
         assert.equal(tb.children.some((c) => c.title === "child-bc-2"), true, "re-expanding project preserves subagent expansion state");
+
+        // Background refresh must match raw project names, including the empty key,
+        // and must not retake focus if the user has moved to search.
+        const groupButton = (key: string) => tb.children.find(row =>
+            row.getAttribute("data-project-group") === key)?.querySelector(".proj-group-toggle");
+        for (const key of [xssProject, ""]) {
+            const before = groupButton(key);
+            assert.ok(before);
+            before.focus();
+            await poll();
+            assert.notEqual(groupButton(key), before);
+            assert.equal(docStub.activeElement, groupButton(key));
+            assert.ok(preventScroll);
+        }
+        const refresh = poll();
+        active = getEl("ses-search");
+        await refresh;
+        assert.equal(docStub.activeElement, getEl("ses-search"));
 
         // 3) Session Detail headroom progress bar (Gemini 4 512K critical)
         const detailView = getEl("session-detail-view");

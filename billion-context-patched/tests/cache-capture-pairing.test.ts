@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import type { Session } from "../src/session.ts";
-import { buildSessionCacheReport, getCacheLedger, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
+import { createSession, type Session } from "../src/session.ts";
+import { billOutputUsage, currentBilling } from "../src/billing.ts";
+import { buildSessionCacheReport, capturedBilling, getCacheLedger, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, noteInboundMessages, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
 
 const testData = mkdtempSync(path.join(tmpdir(), "bili-capture-"));
 const priorData = process.env.XDG_DATA_HOME;
@@ -35,6 +36,31 @@ function gate() {
     const wait = new Promise<void>((resolve) => { open = resolve; });
     return { wait, open };
 }
+
+test("a request prepared without a price cannot borrow another model's price, even across multiple reports", async () => {
+    const s = createSession("billing-unpriced");
+    s.metadata.lastModel = "unpriced";
+    const prepared = currentBilling(s);
+    s.metadata.lastModel = "priced";
+    s.metadata.billingPrice = { input: 2, output: 5, cacheRead: 1, source: "config" };
+    await withCacheCapture(s, async () => {
+        for (let i = 0; i < 2; i++) {
+            noteForwardedBody(s, body("round " + i));
+            settle(s);
+            billOutputUsage(s, 50, capturedBilling(s));
+        }
+    }, prepared);
+    assert.deepEqual(getCacheLedger(s).lines.map(l => l.model), ["unpriced", "unpriced"]);
+    assert.equal(s.stats.costUsd, undefined);
+    assert.equal(s.stats.inputTokens, 200_000);
+    assert.equal(capturedBilling(s), undefined);
+    await withCacheCapture(s, async () => {
+        delete s.metadata.billingPrice;
+        settle(s);
+        billOutputUsage(s, 50, capturedBilling(s));
+    });
+    assert.deepEqual(s.stats.costUsd, { input: 0.16, output: 0.00025, cacheRead: 0.02, cacheWrite: 0 });
+});
 
 for (const reverse of [false, true]) {
     test(`overlapping captures keep body, inbound and image evidence paired; reverse=${reverse}`, async () => {

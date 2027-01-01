@@ -1,5 +1,6 @@
 import { hashId } from "./util.js";
 import { ClusterCounter } from "./message-id.js";
+import { attachGoogleMcpPolicies, GOOGLE_MCP_WRAPPER } from "./google-mcp-policy.js";
 import {
   CANONICAL_IMAGE_TEXT,
   canonicalToolArgs,
@@ -101,6 +102,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
   // the same name; calls always precede their responses on the wire, so one
   // forward pass is enough and the pairing is deterministic across passes.
   const unmatchedCalls = new Map<string, string[]>();
+  let hasMcpCall = false;
   const contents = Array.isArray(body.contents) ? body.contents : [];
 
   for (const [contentIndex, content] of contents.entries()) {
@@ -259,6 +261,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
     for (const part of parts) {
       const fc = part.functionCall;
       if (!fc || typeof fc.name !== "string") continue;
+      if (fc.name === GOOGLE_MCP_WRAPPER) hasMcpCall = true;
       const text = jsonText(fc.args ?? {});
       const wireId = typeof fc.id === "string" ? fc.id : undefined;
       // #3642: canonical args in the seed (key-sorted, compact — the same
@@ -292,6 +295,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
     }
   }
 
+  if (hasMcpCall) attachGoogleMcpPolicies(msgs, contents);
   return { msgs, systemText: googleSystemText(body) };
 }
 

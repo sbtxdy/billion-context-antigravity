@@ -75,6 +75,52 @@ test("redactSecretsInText scrubs major credential families deterministically and
     assert.equal(second.text, first.text);
 });
 
+test("HTTP credentials are masked in tool text, structured headers and replay without masking ordinary fields", () => {
+    const basic = Buffer.from("fixture:header-only").toString("base64");
+    const headers = {
+        Authorization: "Bearer xyz42",
+        "Proxy-Authorization": "Basic " + basic,
+        Cookie: "sid=one42; csrf=two43",
+        "Set-Cookie": ["sid=three44; HttpOnly", "other=four45; Secure"],
+    };
+    const raw = [
+        "found.log:9:Authorization: Basic " + basic,
+        "Cookie: a=b",
+        "Cookie: sid=one42; csrf=two43",
+        'Set-Cookie: sid="three44"; Secure',
+        JSON.stringify({ authorization: headers.Authorization, cookie: "key=four45", keep: 42 }),
+    ].join("\r\n");
+    const masked = redactSecretsInText(raw);
+    assert.ok(!masked.text.includes(basic));
+    assert.doesNotMatch(masked.text, /xyz42|one42|two43|three44|four45/);
+    assert.equal(JSON.parse(masked.text.split("\r\n").at(-1)!).keep, 42);
+    assert.equal(redactSecretsInText(masked.text).changed, false);
+    for (const cookie of ["sid=", 'sid="one42"; csrf=two43']) {
+        const json = redactSecretsInText(JSON.stringify({ cookie, keep: true }));
+        assert.deepEqual(JSON.parse(json.text), { cookie: "[REDACTED:http_cookie]", keep: true });
+        const trace = redactSecretsInText(JSON.stringify({ output: "Cookie: " + cookie, keep: true }));
+        assert.deepEqual(JSON.parse(trace.text), { output: "Cookie: [REDACTED:http_cookie]", keep: true });
+    }
+    assert.ok(redactSecretsInText("Cookie: a=b").changed);
+    assert.equal(redactSecretsInText("Basic authentication required. Cookie: string; Authorization: Bearer ${TOKEN}").changed, false);
+
+    const response = { description: headers.Authorization, headers, output: raw };
+    const msg: BiliMessage = {
+        id: "http1", role: "tool", contentType: "tool-result", toolName: "run_command",
+        text: JSON.stringify(response), rawGoogleParts: [{ functionResponse: { name: "run_command", response } }],
+    };
+    const config = { enabled: true, redactSecrets: true };
+    const first = applyLiveZoneIngestClean([msg], { config, ledger: createIngestCleanLedger() });
+    const clean = first.messages[0]!;
+    const parsed = JSON.parse(clean.text!);
+    assert.equal(parsed.description, headers.Authorization);
+    assert.deepEqual(clean.rawGoogleParts, [{ functionResponse: { name: "run_command", response: parsed } }]);
+    assert.ok(!clean.text!.includes(basic));
+    assert.doesNotMatch(JSON.stringify(parsed.headers), /xyz42|one42|two43|three44|four45/);
+    const next = applyLiveZoneIngestClean([msg], { config, ledger: first.ledger });
+    assert.deepEqual(next.messages, first.messages);
+});
+
 test("redactSecretsInText does not corrupt placeholders, code identifiers, or malformed PEM headers", () => {
     const safe = [
         "postgres://dev:your_password@localhost:5432/dev",

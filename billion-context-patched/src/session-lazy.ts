@@ -25,35 +25,49 @@ export type BlockContent = {
 export function blockContentSnapshot(
     contents: { get(blockId: string): BlockContent | undefined },
     block: { blockId: string; summary?: string },
+    mode: "single" | "bulk" = "single",
 ): BlockContent | undefined {
-    const content = contents.get(block.blockId);
+    // A bulk walk pays once for materialization instead of one query per block.
+    const content = mode === "single" && contents instanceof LazyBlockContents
+        ? contents.peekSnapshot(block.blockId)
+        : contents.get(block.blockId);
     if (content !== undefined && content.one === null && content.full.count === 0 && content.full.text === block.summary) return undefined;
     return content;
 }
 
 /** #3050 R3 ②b: block-contents map that folds away to (almost) nothing once
- *  a save has captured it, and re-materializes from the store on the first
- *  access. Idle sessions stop carrying every folded block's originals; the
- *  next touch (decompress, fork inheritance, export, or the next save's
- *  record build) pays one disk read and the full set is resident again for
- *  the rest of the burst. The loader closure is bound to the SessionStore
+ *  a save has captured it. Explicit snapshot reads can stay cold. Ordinary
+ *  Map operations (including writes and iteration) still restore the whole
+ *  set on first access. The loader closure is bound to the SessionStore
  *  instance that dropped the map, so multi-store processes (tests) never
  *  cross-wire directories. */
 export class LazyBlockContents extends Map<string, BlockContent> {
     private readonly sessionId: string;
     private readonly sessionMeta: { protocol?: string; upstreamOrigin?: string };
     private readonly load: (id: string, meta: { protocol?: string; upstreamOrigin?: string }) => Record<string, BlockContent> | null;
+    private readonly readOne?: (blockId: string) => BlockContent | undefined;
+    private readonly preload?: (blockId: string, signal: AbortSignal) => Promise<boolean>;
     private dropped = false;
 
     constructor(
         sessionId: string,
         meta: { protocol?: string; upstreamOrigin?: string },
         loader: (id: string, meta: { protocol?: string; upstreamOrigin?: string }) => Record<string, BlockContent> | null,
+        readOne?: (blockId: string) => BlockContent | undefined,
+        preload?: (blockId: string, signal: AbortSignal) => Promise<boolean>,
     ) {
         super();
         this.sessionId = sessionId;
         this.sessionMeta = meta;
         this.load = loader;
+        this.readOne = readOne;
+        this.preload = preload;
+    }
+
+    /** Speculation cannot materialize a dropped map or modify its contents. */
+    async prefetchSnapshot(blockId: string, signal: AbortSignal): Promise<boolean> {
+        if (!this.dropped || !this.readOne || !this.preload || signal.aborted) return false;
+        return await this.preload(blockId, signal) && this.dropped && !signal.aborted;
     }
 
     /** Fold the resident contents away. No-op without a wired loader — a map
@@ -78,6 +92,17 @@ export class LazyBlockContents extends Map<string, BlockContent> {
         }
         for (const [id, content] of Object.entries(record)) super.set(id, content);
         this.dropped = false;
+    }
+
+    /** A successful point read is never inserted into the backing Map.
+     *  Missing rows (including orphans) and uncertain sources use the
+     *  complete loader, preserving its refusal to serve a thinned record. */
+    peekSnapshot(key: string): BlockContent | undefined {
+        if (this.dropped) {
+            const snapshot = this.readOne?.(key);
+            if (snapshot !== undefined) return snapshot;
+        }
+        return this.get(key);
     }
 
     override get(key: string): BlockContent | undefined {

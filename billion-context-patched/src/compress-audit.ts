@@ -1,4 +1,7 @@
-import { detectErrorToolResult, type CoreMessage } from "acp-kernel";
+import {
+    detectErrorToolResult, indexToRef, refToIndex, visibleBlockAnchor,
+    type CompressionBlock, type CoreMessage,
+} from "acp-kernel";
 import { redactSecretsInText } from "./secret-redact.js";
 import {
     expandBracePathsForMatch,
@@ -47,6 +50,7 @@ interface DateGroundResult {
 
 type AuditFindingCode =
     | "missing_paths"
+    | "missing_open_objectives"
     | "missing_error_signal"
     | "false_resolution_risk"
     | "hallucinated_refs"
@@ -842,6 +846,103 @@ function detectDegenerateSummary(summary: string): string | null {
     return null;
 }
 
+// Only an explicitly labeled objective creates an obligation. A later status
+// must name its own ref. In particular a bare tool/subagent DONE closes nothing.
+const OPEN_HEADER = /^(?:open objectives?(?:\s*\/\s*next steps)?|(?:未完成|待完成|未决|待办|开放|进行中|尚未完成)(?:的)?(?:用户)?(?:目标|任务|事项)(?:\s*\/\s*下一步)?)(?:\s*[:：—–-]\s*|$)/i;
+const CLOSED_HEADER = /^(?:(?:completed|cancelled|canceled|superseded|done)(?: objectives?)?|(?:已完成|已取消|已替代|已取代)(?:的)?(?:目标|任务|事项)?)(?:\s*[:：—–-]\s*|$)/i;
+const CLOSED_STATUS = /\b(?:done|completed|cancelled|canceled)\b|已(?:经)?(?:完成|取消|撤销|废弃|替代|取代)|(?:完成|取消)了/i;
+const REPLACEMENT_STATUS = /\b(?:superseded|replaced)\b|(?:被|已由).{0,48}(?:替代|取代)/i;
+const UNCERTAIN_STATUS = /\b(?:not|never|pending|incomplete|partially|if|unless|when|isn't|wasn't|still open)\b|未|没有|尚待|部分完成|如果|是否|[?？]/i;
+const OBJECTIVE_REF = /\bm\d{3,7}\b/gi;
+// The kernel's T3 format can inline an objective without an anchor heading.
+const OPEN_T3 = /^["“]?Objective\s*\((m\d{3,7})\)\s*[—–:-]\s*(\S.*?),\s*still open[.!]?["”]?$/i;
+// A colon alone is common in task names. Only another summary slot at
+// the heading's own level can end a list of objectives.
+const SIBLING_LABEL = /^(?:session intent|files(?: & symbols touched)?|decisions?(?: & rationale)?|verification(?: & errors)?|notes?|constraints?|会话意图|文件(?:与符号)?|决策(?:与理由)?|验证(?:与错误)?|备注|约束)\s*[:：]/i;
+
+function visitObjectives(text: string, visit: (ref: string, closed: boolean, label: string) => void): void {
+    let section: "open" | "closed" | undefined;
+    let headingIndent = 0;
+    let afterHeading = false;
+    let fence: string | undefined;
+    for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        const marker = /^(?:```|~~~)/.exec(line)?.[0];
+        if (marker) {
+            if (!fence) fence = marker;
+            else if (marker === fence) fence = undefined;
+            section = undefined;
+            afterHeading = false;
+            continue;
+        }
+        if (fence) continue;
+        if (!line && afterHeading) continue; // Markdown often separates the heading from its list.
+        if (!line || line.startsWith(">")) {
+            section = undefined;
+            afterHeading = false;
+            continue;
+        }
+        const bullet = /^(?:[-*+•]\s+|\d+[.)、]\s*)/.exec(line)?.[0];
+        const indent = raw.length - raw.trimStart().length;
+        let body = line.slice(bullet?.length ?? 0).replace(/^#{1,6}\s*/, "").replace(/[*_`]/g, "");
+        body = body.replace(/^【([^】]+)】\s*[:：]?/, "$1:");
+        const compact = OPEN_T3.exec(body);
+        if (compact) {
+            const index = refToIndex(compact[1]!);
+            if (index !== null) visit(indexToRef(index), false, compact[2] + " (" + compact[1] + ")");
+            if (!bullet || section !== "open") section = undefined;
+            afterHeading = false;
+            continue;
+        }
+        const openHeader = OPEN_HEADER.exec(body);
+        const closedHeader = CLOSED_HEADER.exec(body);
+        const header = openHeader ?? closedHeader;
+        if (header) {
+            section = openHeader ? "open" : "closed";
+            headingIndent = indent;
+            body = body.slice(header[0].length);
+        } else if ((!bullet && !afterHeading) || (indent <= headingIndent && SIBLING_LABEL.test(body)) || /^#/.test(line)) {
+            section = undefined;
+        }
+        afterHeading = !!header && !body.trim();
+        // Keep items on one line independent, e.g. "m001 completed, m002 pending".
+        for (const part of body.split(/[,，;；。]|\.\s+|\b(?:and|but)\b/i)) {
+            const citations = part.match(OBJECTIVE_REF);
+            if (!citations) continue;
+            const replacement = REPLACEMENT_STATUS.test(part);
+            const closed = (section === "closed" || replacement || CLOSED_STATUS.test(part) || /^\[x\]/i.test(part))
+                && !UNCERTAIN_STATUS.test(part);
+            if (!closed && section !== "open") continue;
+            // "m001 superseded by m002" only closes the original objective.
+            for (const citation of closed && replacement ? citations.slice(0, 1) : citations) {
+                const index = refToIndex(citation);
+                if (index === null) continue;
+                const ref = indexToRef(index);
+                visit(ref, closed, body);
+            }
+        }
+        // An inline label does not turn following sibling bullets into objectives.
+        if ((header && !afterHeading) || /^done$/i.test(line)) section = undefined;
+    }
+}
+
+/** Source order matters. Only the referenced objective is closed, and
+ *  the label is untrusted until verified against its original user turn. */
+export function collectOpenObjectives(sources: readonly string[]): Map<string, { source: number; label: string }> {
+    const open = new Map<string, { source: number; label: string }>();
+    sources.forEach((text, source) => visitObjectives(text, (ref, closed, label) => {
+        if (closed) open.delete(ref);
+        else open.set(ref, { source, label });
+    }));
+    return open;
+}
+
+function missingObjectives(summary: string, sources: readonly string[]): string[] {
+    const open = collectOpenObjectives(sources);
+    if (open.size) visitObjectives(summary, ref => open.delete(ref));
+    return [...open.keys()];
+}
+
 interface AuditBlockOptions {
     config?: Partial<CompressAuditConfig>;
     knownRefs?: ReadonlySet<string>;
@@ -849,6 +950,8 @@ interface AuditBlockOptions {
     /** Summaries of sibling blocks created in the SAME multi-block compress call
      *  so paths anchored across a split-range boundary are not falsely flagged as lost. */
     siblingSummaries?: readonly string[];
+    /** Directly consumed summaries in transcript order, excluding unrelated siblings. */
+    consumedSummaries?: readonly string[];
 }
 
 /**
@@ -980,6 +1083,19 @@ export function auditCompressedBlock(
         });
     }
 
+    if (opts.consumedSummaries?.length) {
+        const missing = missingObjectives(summary, opts.consumedSummaries);
+        if (missing.length) {
+            const listed = missing.slice(0, 5);
+            findings.push({
+                code: "missing_open_objectives",
+                severity: "warn",
+                message: `check ${missing.length} omitted Open objectives ref(s): ${listed.join(", ")}`,
+                details: listed,
+            });
+        }
+    }
+
     let warningCount = 0;
     let criticalCount = 0;
     for (const f of findings) {
@@ -1042,9 +1158,31 @@ export function formatAuditReceipt(
  *  the same multi-block compress call share path retention across split boundaries. */
 export function auditCompressedBatch(
     blocks: ReadonlyArray<{ blockId: string; summary: string; compressedTokens: number; coveredMsgs: readonly CoreMessage[] }>,
-    opts: { config: Partial<CompressAuditConfig>; knownRefs?: ReadonlySet<string> },
+    opts: {
+        config: Partial<CompressAuditConfig>;
+        knownRefs?: ReadonlySet<string>;
+        blocks?: readonly CompressionBlock[];
+        sourceMessages?: readonly CoreMessage[];
+    },
 ): BlockAuditReport[] {
+    // A consumed child is inactive after the merge. Use the exact direct
+    // edges, never all inactive blocks or already superseded grandchildren.
+    const byId = new Map(opts.blocks?.map(b => [b.blockId, b]));
+    const positions = new Map<string, number>();
+    if (blocks.some(b => byId.get(b.blockId)?.directBlockIds?.length)) {
+        opts.sourceMessages?.forEach((m, i) => {
+            if (!positions.has(m.id)) positions.set(m.id, i);
+        });
+    }
     return blocks.map((entry) => {
+        const children = (byId.get(entry.blockId)?.directBlockIds ?? [])
+            .map(id => byId.get(id))
+            .filter((b): b is CompressionBlock => !!b)
+            .map(b => ({ block: b, anchor: visibleBlockAnchor(b, positions) }));
+        if (children.every(c => c.anchor !== null)) children.sort((a, b) => a.anchor! - b.anchor!);
+        else if (children.every(c => c.block.startSeq !== undefined)) {
+            children.sort((a, b) => a.block.startSeq! - b.block.startSeq!);
+        }
         const siblingSummaries = blocks.length > 1
             ? blocks.filter((other) => other.blockId !== entry.blockId).map((other) => other.summary)
             : undefined;
@@ -1052,6 +1190,7 @@ export function auditCompressedBatch(
             config: opts.config,
             knownRefs: opts.knownRefs,
             sourceTokens: entry.compressedTokens,
+            consumedSummaries: children.map(c => c.block.summary),
             ...(siblingSummaries && siblingSummaries.length > 0 ? { siblingSummaries } : {}),
         });
     });

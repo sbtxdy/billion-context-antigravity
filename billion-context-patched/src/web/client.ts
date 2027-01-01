@@ -1,7 +1,13 @@
 import { MESSAGES } from "./i18n.js";
+import { renderContextFeedback } from "./context-feedback-view.js";
+import { renderRetrievalMetrics } from "./retrieval-view.js";
 import { makeMdRender } from "./mdrender.js";
 import { WEB_CLIENT_WAVE48_HELPER } from "./client-wave48.js";
+import { WEB_CLIENT_SESSIONS_HELPER } from "./client-sessions.js";
 import { WEB_CLIENT_OPS_HELPER } from "./client-ops.js";
+import { WEB_CLIENT_CONFIG } from "./client-config.js";
+import { WEB_CLIENT_COPY } from "./client-feedback.js";
+import { WEB_CLIENT_MOTION } from "./client-motion.js";
 
 // #3572 (client half): the server accepts JSONC config files (comments +
 // trailing commas) since the parseBiliConfig fix, but the web editor still
@@ -128,13 +134,13 @@ export function adminRelayActiveInDraft(text: string): boolean {
     return (sec as Record<string, unknown>).adminRelay === true;
 }
 
-
 export const WEB_CLIENT = `(function () {
     "use strict";
     const stripJsoncComments = ${stripJsoncComments.toString()};
     const stripJsoncTrailingCommas = ${stripJsoncTrailingCommas.toString()};
     const parseConfigDraft = ${parseConfigDraft.toString()};
     const adminRelayActiveInDraft = ${adminRelayActiveInDraft.toString()};
+    const renderRetrievalMetrics = ${renderRetrievalMetrics.toString()};
     // Markdown + syntax-highlight core — the same single implementation the
     // server uses (web/mdrender.ts), inlined like the JSONC helpers above.
     // The factory is fully self-contained, so its (minified) source runs
@@ -351,12 +357,12 @@ export const WEB_CLIENT = `(function () {
             uniq.push(x);
         }
         const MAX_HINTS = 3;
-        let html = '<div style="margin-top:6px">' + t("conflict.hint_label");
+        let html = '<div class="detail-note">' + t("conflict.hint_label");
         if (uniq.length === 0) {
-            html += '<div class="mono small" style="margin-top:2px">' + escapeHtml(t("conflict.hint.generic")) + "</div>";
+            html += '<div class="mono small caption">' + escapeHtml(t("conflict.hint.generic")) + "</div>";
         } else {
             for (const cl of uniq.slice(0, MAX_HINTS)) {
-                html += '<div class="mono small" style="margin-top:2px">' + escapeHtml(conflictHintLine(cl)) + "</div>";
+                html += '<div class="mono small caption">' + escapeHtml(conflictHintLine(cl)) + "</div>";
             }
             if (uniq.length > MAX_HINTS) html += '<div class="dim small">' + t("conflict.hint_more", { n: uniq.length - MAX_HINTS }) + "</div>";
         }
@@ -365,15 +371,7 @@ export const WEB_CLIENT = `(function () {
     }
     window.bili_conflictHintBlock = conflictHintBlock;
     function $(id) { return document.getElementById(id); }
-    function toast(message, kind) {
-        const host = $("toast-host");
-        if (!host) return;
-        const el = document.createElement("div");
-        el.className = "toast " + (kind === "err" ? "err" : "ok");
-        el.textContent = message;
-        host.appendChild(el);
-        setTimeout(() => el.remove(), 2600);
-    }
+    const toast = (${WEB_CLIENT_MOTION})($);
     function busy(btn, on) {
         if (on) { btn.dataset.label = btn.innerHTML; btn.classList.add("busy"); btn.disabled = true; }
         else { btn.classList.remove("busy"); btn.disabled = false; if (btn.dataset.label !== undefined) btn.innerHTML = btn.dataset.label; }
@@ -385,11 +383,17 @@ export const WEB_CLIENT = `(function () {
         const fetchOpts = opts ? Object.assign({}, opts) : {};
         delete fetchOpts.timeoutMs;
         const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const owner = fetchOpts.signal;
+        const stop = () => ac.abort();
+        if (owner && ac) {
+            if (owner.aborted) stop();
+            else owner.addEventListener("abort", stop, { once: true });
+        }
         const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
         try {
             const res = await fetch(url, Object.assign(fetchOpts, ac ? { signal: ac.signal } : {}));
             let body = null;
-            try { body = await res.json(); } catch (e) {}
+            try { body = await res.json(); } catch (e) { if (e.name === "AbortError") throw e; }
             // #3488: server errors may be objects ({type, message}); String() on
             // them rendered "[object Object]" in the toast.
             if (!res.ok) {
@@ -400,10 +404,8 @@ export const WEB_CLIENT = `(function () {
             return body;
         } finally {
             if (timer !== null) clearTimeout(timer);
+            if (owner && ac) owner.removeEventListener("abort", stop);
         }
-    }
-    async function putCfg(btn, payload, opts) {
-        return await ops.putCfg(btn, payload, opts, loadConfig);
     }
     function fmtW(n) {
         if (n === null || n === undefined || isNaN(n)) return t("common.none");
@@ -417,7 +419,7 @@ export const WEB_CLIENT = `(function () {
         return String(n);
     }
     const wave48 = (${WEB_CLIENT_WAVE48_HELPER})({ escapeHtml, fmtW, t });
-    const ops = (${WEB_CLIENT_OPS_HELPER})({ $, escapeHtml, fmtBytes, t, busy, json, toast, API_ROOT, parseConfigDraft, sortKeysDeep, renderRestartBanner, loadOverview, loadDashboardHealth });
+    const ops = (${WEB_CLIENT_OPS_HELPER})({ $, escapeHtml, fmtBytes, t, busy, json, toast, API_ROOT, loadOverview, loadDashboardHealth });
     function fmtB(n) {
         if (n === null || n === undefined || isNaN(n)) return t("common.none");
         n = Number(n);
@@ -534,12 +536,10 @@ export const WEB_CLIENT = `(function () {
         });
     }
     function curTheme() { const el = document.documentElement; return (el && typeof el.getAttribute === "function" && el.getAttribute("data-theme")) || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); }
-    function applyThemeBtnIcon() { const btn = $("theme-toggle"); if (btn) btn.textContent = curTheme() === "dark" ? "☀️" : "🌙"; }
     function hydrate() {
         const de = document.documentElement;
         if (de) de.lang = locale;
         if (de && typeof de.getAttribute === "function" && !de.getAttribute("data-theme") && typeof de.setAttribute === "function") { try { const s = localStorage.getItem("bili-theme"); if (s === "light" || s === "dark") de.setAttribute("data-theme", s); } catch (e) {} }
-        applyThemeBtnIcon();
         document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
         document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-ph"))); });
         document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.setAttribute("title", t(el.getAttribute("data-i18n-title"))); });
@@ -548,53 +548,41 @@ export const WEB_CLIENT = `(function () {
 
     const PAGES = ["overview", "sessions", "config", "connect", "logs"];
     let current = "overview";
-    let sessionsCache = [];
+    let activeDetail = null;
+    let rowNavTimer;
+    let routeVersion = 0;
     // #1682: last overview alert payload — lets a dismiss re-render without refetching.
     let latestAlerts = [];
-    // #1937: server-side paging state for the session list (50 rows per page).
-    const SES_PAGE_SIZE = 50;
-    let sesPage = 1;
-    let sesPages = 1;
-    let sesTotal = 0;
-    let sesUnfilteredTotal = 0;
-    let sesRequestId = 0;
+    let lastOverviewAt = 0;
+    let overviewRequest = 0;
     // #1937: poll failure accounting — exponential backoff (5s → 10s → … cap 60s),
     // one persistent error strip instead of toast spam, and an in-flight guard so
     // slow responses never stack concurrent admin requests.
     let pollFailures = 0;
     let nextPollAt = 0;
     let pollBusy = false;
-    let lastErrMsg = "";
+    let overviewPending = false;
     function friendlyMsg(e) {
         const m = String((e && e.message) || "");
         if (/abort/i.test(m)) return t("data.timeout");
         return m || t("data.generic");
     }
-    function showDataError(msg) {
-        lastErrMsg = msg;
-        let el = $("bili-data-error");
-        if (!el) {
-            el = document.createElement("div");
-            el.id = "bili-data-error";
-            el.className = "banner err";
-            const host = document.querySelector ? (document.querySelector("main") || document.body) : document.body;
-            if (host && host.appendChild) host.prepend ? host.prepend(el) : host.appendChild(el);
-        }
-        el.textContent = t("data.error", { msg });
+    function showDataError() {
+        const el = $("bili-data-error");
+        if (!el) return;
+        const text = $("bili-error-text");
+        const stamp = lastOverviewAt && current === "overview" ? t("data.last", { time: new Date(lastOverviewAt).toLocaleTimeString("zh-CN", { hour12: false }) }) : "";
+        el.className = "banner err show";
         el.hidden = false;
+        if (text) text.textContent = [t("data.error"), stamp].filter(Boolean).join(" ");
     }
     function hideDataError() {
         const el = $("bili-data-error");
-        if (el) { el.hidden = true; el.textContent = ""; }
+        if (el) el.hidden = true;
     }
 
-    function sortKeysDeep(x) {
-        if (Array.isArray(x)) return x.map(sortKeysDeep);
-        if (x !== null && typeof x === "object") { const o = {}; Object.keys(x).sort().forEach((k) => { o[k] = sortKeysDeep(x[k]); }); return o; }
-        return x;
-    }
     function refreshDirtyFlag() {
-        ops.refreshAllDirtyFlags(pricingModels, syncPricingDraftFromDom);
+        configEditor.refreshDrafts();
         refreshRelayWarn();
     }
     // #3816: the admin-relay warning rides every editor change and the initial
@@ -630,9 +618,9 @@ export const WEB_CLIENT = `(function () {
         return '<a class="slink" href="' + href + '"><span class="row-title clip w-title' + (named ? "" : " faint") + '">' + escapeHtml(name) + "</span>"
             + (live ? ' <span class="badge live" title="' + escapeHtml(t("ses.badge_live_tip")) + '">' + t("common.live") + "</span>" : "")
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
-            + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
-            + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
-            + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "") + wave48.projectTagHtml(s)
+            + (s.selfHeal ? ' <span class="badge warn" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
+            + (s.autoModeForge ? ' <span class="badge proto" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
+            + (s.slowSession ? ' <span class="badge warn" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "") + wave48.projectTagHtml(s)
             + '<span class="row-id">' + escapeHtml(s.id) + "</span></a>";
     }
     // SAVED column prefers ledger-derived net savings; pre-tagging sessions fall back
@@ -654,17 +642,20 @@ export const WEB_CLIENT = `(function () {
         if (x.savedUsd == null) return "";
         return '<div class="dim small">' + (x.savedUsd >= 0 ? "≈ " : "") + "" + escapeHtml(fmtUsd(x.savedUsd)) + "</div>";
     }
-    // Compact single-line hit cell: (97.0%/−1.3%/−0.9%/−1.1%) = hit/new/compress/TTL.
+    function cacheCoverage(s) {
+        const excluded = s.inputTokens - s.cacheRateInput;
+        return excluded > 0 ? t("ses.cache_excluded", { pct: (100 * s.cacheRateInput / s.inputTokens).toFixed(1), n: fmtW(excluded) }) : "";
+    }
     function hitTd(s) {
-        if (s.cacheHitPct == null) return '<td class="num dim">' + t("common.none") + "</td>";
-        const main = s.cacheHitPct.toFixed(1) + "%";
-        if (s.missDropNew == null && s.missDropComp == null && s.missDropTtl == null) return '<td class="num">' + main + "</td>";
-        const parts = [main];
-        ["missDropNew", "missDropComp", "missDropTtl"].forEach((k) => {
-            const v = s[k];
-            parts.push(v == null ? "−" : (v === 0 ? "0%" : "−" + v + "%"));
-        });
-        return '<td class="num"><span class="hitc" title="' + escapeHtml(t("ses.drop_ph")) + '">(' + parts.join("/") + ")</span></td>";
+        const hit = s.cacheHitPct ?? s.hitPct;
+        const note = escapeHtml(cacheCoverage(s));
+        if (hit == null) return '<td class="num dim" title="' + note + '">' + t("common.none") + "</td>";
+        const main = hit.toFixed(1) + "%";
+        const drops = [s.missDropNew, s.missDropComp, s.missDropTtl];
+        if (drops.every(v => v == null)) return '<td class="num" title="' + note + '">' + main + "</td>";
+        const parts = [main, ...drops.map(v => v == null ? "−" : (v === 0 ? "0%" : "−" + v + "%"))];
+        const tip = escapeHtml(t("ses.drop_ph")) + (note ? " · " + note : "");
+        return '<td class="num"><span class="hitc" title="' + tip + '">(' + parts.join("/") + ")</span></td>";
     }
     // MODEL SWITCHES column (#1535): mid-session model changes re-bill the stable prefix;
     // shows count · dropped tokens, honest dash when none. #2131: appends 🔑 key
@@ -706,16 +697,16 @@ export const WEB_CLIENT = `(function () {
                 : '<span class="dim">' + t("common.none") + "</span>" + laneChip;
             tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + wave48.listHeadroomHtml(s) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
         }
-        let navTimer = null;
         tr.addEventListener("click", (ev) => {
+            clearTimeout(rowNavTimer);
             if (ev.target.closest && ev.target.closest("button,a,input,textarea,.copy-btn,.qmark")) return;
             if (window.getSelection && String(window.getSelection()).length > 0) return;
-            clearTimeout(navTimer);
-            navTimer = setTimeout(() => {
+            rowNavTimer = setTimeout(() => {
+                if (tr.isConnected === false || tr.closest("[hidden]")) return;
                 if (!window.getSelection || String(window.getSelection()).length === 0) location.hash = "#/session/" + encodeURIComponent(s.id);
             }, 250);
         });
-        tr.addEventListener("dblclick", () => clearTimeout(navTimer));
+        tr.addEventListener("dblclick", () => clearTimeout(rowNavTimer));
         return tr;
     }
 
@@ -725,12 +716,17 @@ export const WEB_CLIENT = `(function () {
         return escaped.replace(/(https?:\\/\\/[^\\s<>]+)/g, (u) => '<a href="' + u + '" target="_blank" rel="noopener noreferrer">' + u + "</a>");
     }
 
+    let healthRequest = 0;
     async function loadDashboardHealth() {
         const stEl = $("ag-health-storage");
         if (!stEl) return;
+        const request = ++healthRequest;
+        const feedback = $("ag-health-feedback");
         try {
             const h = await json(API_ROOT + '/dashboard-health');
-            if (!h || !h.ok) return;
+            if (request !== healthRequest) return;
+            if (!h?.ok) throw new Error("health");
+            if (feedback) feedback.hidden = true;
             const sg = h.storage;
             if (sg) {
                 const compText = sg.compressedRows > 0 && sg.uncompressedBytes > 0
@@ -793,13 +789,25 @@ export const WEB_CLIENT = `(function () {
                     sfEl.innerHTML = '<span class="badge ' + cls + '">' + escapeHtml(label) + '</span>' + reasons;
                 }
             }
-        } catch (e) { /* best-effort health card */ }
+        } catch (e) {
+            if (request === healthRequest && feedback) feedback.hidden = false;
+        }
     }
 
     async function loadOverview(silent) {
+        const request = ++overviewRequest;
+        const wait = $("overview-wait");
+        const content = $("overview-content");
+        overviewPending = true;
+        if (!silent) void loadDashboardHealth();
+        if (wait) wait.hidden = Boolean(lastOverviewAt);
+        if (content) content.setAttribute("aria-busy", "true");
         try {
             const d = await json(API_ROOT + "/overview");
-            const o = d.overview || {};
+            if (request !== overviewRequest) return null;
+            if (!d || !d.overview || typeof d.overview !== "object") throw new Error("overview");
+            const o = d.overview;
+            renderRetrievalMetrics(d.contextRetrieval, $, t, fmtBytes, fmtDT);
             // #1426: total splits live vs historical (disk-restored pool entries are history);
             // counters without usage samples render "—" instead of a misleading 0; the saved
             // counter labels how much comes from pre-tagging local estimates (no cache ledger).
@@ -867,7 +875,8 @@ export const WEB_CLIENT = `(function () {
                 const missSum = (o.missNewTotal || 0) + (o.missCompTotal || 0) + (o.missTtlTotal || 0);
                 const mi = o.missInputTotal || 0;
                 const f = (v) => fmtW(v) + (mi > 0 ? " (−" + ((v / mi) * 100).toFixed(1) + "%)" : "");
-                hs.textContent = missSum > 0 ? t("ov.miss_split", { n: f(o.missNewTotal || 0), c: f(o.missCompTotal || 0), x: f(o.missTtlTotal || 0) }) : t("common.none");
+                const split = missSum > 0 ? t("ov.miss_split", { n: f(o.missNewTotal || 0), c: f(o.missCompTotal || 0), x: f(o.missTtlTotal || 0) }) : "";
+                hs.textContent = [split, cacheCoverage(o)].filter(Boolean).join(" · ") || t("common.none");
                 if (o.missSplitUsdTotal)
                     hs.textContent += " · " + t("ov.miss_split_usd", { n: fmtUsd(o.missSplitUsdTotal.n), c: fmtUsd(o.missSplitUsdTotal.c), x: fmtUsd(o.missSplitUsdTotal.x) }) + (mra ? " " + t("ov.miss_rates", mra) : "");
             }
@@ -887,7 +896,7 @@ export const WEB_CLIENT = `(function () {
             if (!rows.length) pb.innerHTML = '<tr><td colspan="8" class="dim">' + t("common.empty") + "</td></tr>";
             rows.forEach((r) => {
                 const tr = document.createElement("tr");
-                tr.innerHTML = '<td>' + protoBadge(r.protocol) + '</td><td class="num">' + r.sessions + '</td><td class="num">' + (r.requests ? fmtW(r.requests) : t("common.none")) + '</td><td class="num">' + (r.inputTokens ? fmtW(r.inputTokens) : t("common.none")) + '</td><td class="num">' + (r.cachedTokens ? fmtW(r.cachedTokens) : t("common.none")) + '</td>' + hitTd({ cacheHitPct: r.hitPct, missDropNew: r.missDropNew, missDropComp: r.missDropComp, missDropTtl: r.missDropTtl }) + '<td class="' + (r.savedNet > 0 ? "num good-num" : "num") + '"' + (r.savedNet < 0 ? ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"' : "") + '">' + (r.savedNet ? fmtW(r.savedNet) : t("common.none")) + moneySub({ savedUsd: r.savedUsd }) + '</td><td class="num">' + (r.folds ? fmtW(r.folds) : t("common.none")) + "</td>";
+                tr.innerHTML = '<td>' + protoBadge(r.protocol) + '</td><td class="num">' + r.sessions + '</td><td class="num">' + (r.requests ? fmtW(r.requests) : t("common.none")) + '</td><td class="num">' + (r.inputTokens ? fmtW(r.inputTokens) : t("common.none")) + '</td><td class="num">' + (r.cachedTokens ? fmtW(r.cachedTokens) : t("common.none")) + '</td>' + hitTd(r) + '<td class="' + (r.savedNet > 0 ? "num good-num" : "num") + '"' + (r.savedNet < 0 ? ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"' : "") + '">' + (r.savedNet ? fmtW(r.savedNet) : t("common.none")) + moneySub({ savedUsd: r.savedUsd }) + '</td><td class="num">' + (r.folds ? fmtW(r.folds) : t("common.none")) + "</td>";
                 pb.appendChild(tr);
             });
             $("sys-version").textContent = d.version ? (d.commit ? d.version + " (" + d.commit + ")" : d.version) : "?";
@@ -895,17 +904,32 @@ export const WEB_CLIENT = `(function () {
             $("sys-inflight").textContent = String(d.inFlight || 0);
             ops.setLastInFlight(d.inFlight || 0);
             const rb = $("recent-body");
-            rb.innerHTML = "";
-            const recent = (o.recent || []).slice(0, 8);
-            if (!recent.length) rb.innerHTML = '<tr><td colspan="13" class="dim">' + t("common.empty") + "</td></tr>";
-            recent.forEach((s) => rb.appendChild(sessionRow(s, false)));
+            sessionList.replaceRows(rb, () => {
+                rb.innerHTML = "";
+                const recent = (o.recent || []).slice(0, 8);
+                if (!recent.length) rb.innerHTML = '<tr><td colspan="13" class="dim">' + t("common.empty") + "</td></tr>";
+                recent.forEach((s) => rb.appendChild(sessionRow(s, false)));
+            });
             renderBanners(d);
-            if (!silent) void loadDashboardHealth();
+            lastOverviewAt = Date.now();
+            if (content) content.hidden = false;
+            if (current === "overview") hideDataError();
             return true;
         } catch (e) {
-            lastErrMsg = friendlyMsg(e);
-            if (!silent) toast(t("toast.failed", { msg: lastErrMsg }), "err");
+            if (request !== overviewRequest) return null;
+            // Health is a separate request. Keep it usable even if the first
+            // summary failed; the still unknown figures are shown as dashes.
+            if (current === "overview") {
+                if (content) content.hidden = false;
+                showDataError();
+            }
             return false;
+        } finally {
+            if (request === overviewRequest) {
+                overviewPending = false;
+                if (wait) wait.hidden = true;
+                if (content) content.setAttribute("aria-busy", "false");
+            }
         }
     }
     let lastRestartKeys = [];
@@ -930,7 +954,7 @@ export const WEB_CLIENT = `(function () {
                     sb.hidden = false;
                     sb.classList.add("show");
                     sb.innerHTML = "<strong>" + t("sys.storage_degraded_title") + "</strong> " + escapeHtml(t("sys.storage_degraded", { reason: sg.reason || "" }))
-                        + '<div style="margin-top:8px;display:flex;gap:8px">'
+                        + '<div class="toolbar detail-note">'
                         + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
                         + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
                         + "</div>";
@@ -986,7 +1010,7 @@ export const WEB_CLIENT = `(function () {
                             peerPid: String(sb.peer.pid),
                             peerLane: laneOf(sb.peer),
                         }))
-                        + '<div style="margin-top:8px"><button id="split-brain-ack-btn" class="btn sm">' + escapeHtml(t("sys.split_brain_ack_btn")) + "</button></div>";
+                        + '<div class="detail-note"><button id="split-brain-ack-btn" class="btn sm">' + escapeHtml(t("sys.split_brain_ack_btn")) + "</button></div>";
                     const ackBtn = $("split-brain-ack-btn");
                     if (ackBtn) {
                         if (ops.isBannerBusy("splitBrainAck")) busy(ackBtn, true);
@@ -1166,171 +1190,17 @@ export const WEB_CLIENT = `(function () {
         });
     }
 
-    async function loadSessions(detailId) {
-        const listEl = $("sessions-list-view");
-        const detEl = $("session-detail-view");
-        if (detailId) {
-            listEl.hidden = true;
-            detEl.hidden = false;
-            await loadDetail(detailId);
-            return;
-        }
-        detEl.hidden = true;
-        listEl.hidden = false;
+    const sessionList = (${WEB_CLIENT_SESSIONS_HELPER})({ $, t, json, API_ROOT, wave48, sessionRow });
+    function loadSessions(detailId, returnTo) {
+        $("sessions-list-view").hidden = Boolean(detailId);
+        $("session-detail-view").hidden = !detailId;
+        if (detailId) return loadDetail(detailId);
         chartZooms.forEach((z) => { z.state = null; z.range = null; });
-        await refreshSessions(true);
-    }
-    let hiddenEmptyN = 0;
-    // #1937：服务端筛选后分页；改变筛选返回首页，翻页替换当前页。
-    async function refreshSessions(showToast, page) {
-        const requestId = ++sesRequestId;
-        try {
-            const requested = Math.max(1, Math.floor(Number(page) || 1));
-            const d = await json(sessionListUrl(requested));
-            if (requestId !== sesRequestId) return true;
-            const total = typeof d.total === "number" ? d.total : (d.sessions || []).length;
-            const pages = Math.max(1, Math.ceil(total / SES_PAGE_SIZE));
-            if (requested > pages) return await refreshSessions(showToast, pages);
-            sessionsCache = d.sessions || [];
-            sesTotal = total;
-            sesUnfilteredTotal = typeof d.unfilteredTotal === "number" ? d.unfilteredTotal : sesTotal;
-            sesPage = typeof d.page === "number" ? d.page : requested;
-            sesPages = pages;
-            hiddenEmptyN = d.hiddenEmpty || 0;
-            updateFacetOptions(d);
-            renderSessionTable();
-            updatePager();
-            return true;
-        } catch (e) {
-            if (requestId !== sesRequestId) return true;
-            lastErrMsg = friendlyMsg(e);
-            if (showToast) toast(t("toast.failed", { msg: lastErrMsg }), "err");
-            return false;
-        }
-    }
-    function sessionListUrl(page) {
-        const input = $("ses-search");
-        const q = ((input && input.value) || "").trim();
-        const protocol = filterValue("ses-protocol");
-        const client = filterValue("ses-client");
-        const state = filterValue("ses-state");
-        const kind = filterValue("ses-kind");
-        return API_ROOT + "/sessions?page=" + page + "&pageSize=" + SES_PAGE_SIZE +
-            (q ? "&q=" + encodeURIComponent(q) : "") +
-            (protocol ? "&protocol=" + encodeURIComponent(protocol) : "") +
-            (client ? "&client=" + encodeURIComponent(client) : "") +
-            (state ? "&state=" + encodeURIComponent(state) : "") +
-            (kind ? "&kind=" + encodeURIComponent(kind) : "");
-    }
-    function filterValue(id) {
-        const el = $(id);
-        return ((el && el.value) || "").trim();
-    }
-    function facetLabel(kind, value) {
-        if (kind === "protocol") return value === "unknown" ? t("ses.filter_unknown") : value;
-        return value;
-    }
-    function fillFacet(id, values, allLabel, kind) {
-        const sel = $(id);
-        if (!sel) return;
-        const active = sel.value || "";
-        const frag = document.createDocumentFragment ? document.createDocumentFragment() : document.createElement("div");
-        const all = document.createElement("option");
-        all.value = "";
-        all.textContent = allLabel;
-        frag.appendChild(all);
-        values.forEach((value) => {
-            const opt = document.createElement("option");
-            opt.value = value;
-            opt.textContent = facetLabel(kind, value);
-            frag.appendChild(opt);
-        });
-        sel.textContent = "";
-        sel.appendChild(frag);
-        if (active) sel.value = active;
-        if (active && sel.value !== active) {
-            const stale = document.createElement("option");
-            stale.value = active;
-            stale.textContent = facetLabel(kind, active);
-            sel.appendChild(stale);
-            sel.value = active;
-        }
-    }
-    function updateFacetOptions(d) {
-        fillFacet("ses-protocol", Array.isArray(d.protocols) ? d.protocols : [], t("ses.filter_all"), "protocol");
-        fillFacet("ses-client", Array.isArray(d.clients) ? d.clients : [], t("ses.filter_all_clients"), "client");
-    }
-    function hasActiveFilters() {
-        const q = (($("ses-search") && $("ses-search").value) || "").trim();
-        return Boolean(q || filterValue("ses-protocol") || filterValue("ses-client") || filterValue("ses-state") || filterValue("ses-kind"));
-    }
-    function updatePager() {
-        const prev = $("ses-prev");
-        const next = $("ses-next");
-        if (prev) prev.disabled = sesPage <= 1;
-        if (next) next.disabled = sesPage >= sesPages;
-        const label = $("ses-page-label");
-        if (label) label.textContent = t("ses.page_label", { page: sesPage, pages: sesPages });
-    }
-    async function goToSessionPage(page) {
-        const target = Math.min(Math.max(1, page), sesPages);
-        if (target === sesPage) return true;
-        const prev = $("ses-prev");
-        const next = $("ses-next");
-        if (prev) busy(prev, true);
-        if (next) busy(next, true);
-        try {
-            return await refreshSessions(true, target);
-        } finally {
-            if (prev) busy(prev, false);
-            if (next) busy(next, false);
-            updatePager();
-        }
-    }
-    function resetSessionFilters() {
-        const search = $("ses-search");
-        if (search) search.value = "";
-        ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => { const el = $(id); if (el) el.value = ""; });
-        return refreshSessions(false, 1);
-    }
-    const expandedParents = new Set();
-    function renderSessionTable() {
-        const rows = sessionsCache;
-        $("ses-count").textContent = hasActiveFilters() ? t("ses.filtered_count", { shown: sesTotal, total: sesUnfilteredTotal }) : t("ses.count", { count: sesTotal });
-        const heEl = $("ses-empty-hint");
-        if (heEl) { if (hiddenEmptyN > 0) { heEl.hidden = false; heEl.textContent = t("ses.empty_hidden", { n: hiddenEmptyN }); } else { heEl.hidden = true; heEl.textContent = ""; } }
-        const tb = $("sessions-body");
-        tb.innerHTML = "";
-        if (!rows.length) { tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>"; return; }
-        if (wave48.isGrouped()) { wave48.renderGrouped(tb, rows, filterValue("ses-kind") === "child", sessionRow, expandedParents, renderSessionTable); return; }
-        if (filterValue("ses-kind") === "child") { rows.forEach((s) => tb.appendChild(sessionRow(s, false))); return; }
-        const byId = new Map(rows.map((s) => [s.id, s])), kidsByParent = new Map(), topRows = [], seen = new Set();
-        rows.forEach((s) => {
-            if (s.parentSessionId && s.parentSessionId !== s.id && byId.has(s.parentSessionId)) { const l = kidsByParent.get(s.parentSessionId) || []; l.push(s); kidsByParent.set(s.parentSessionId, l); }
-            else topRows.push(s);
-        });
-        const collectDesc = (rootId) => {
-            const out = [], q = [...(kidsByParent.get(rootId) || [])];
-            while (q.length) { const cur = q.shift(); if (seen.has(cur.id)) continue; seen.add(cur.id); out.push(cur); const sub = kidsByParent.get(cur.id); if (sub) q.push(...sub); }
-            return out;
-        };
-        const appendParent = (s) => {
-            if (seen.has(s.id)) return; seen.add(s.id);
-            const tr = sessionRow(s, false), kids = collectDesc(s.id);
-            if (kids.length > 0) {
-                const open = expandedParents.has(s.id), btn = document.createElement("button");
-                btn.type = "button"; btn.className = "child-toggle"; btn.textContent = (open ? "▾ " : "▸ ") + t("ses.children_toggle", { n: kids.length });
-                btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); open ? expandedParents.delete(s.id) : expandedParents.add(s.id); renderSessionTable(); });
-                if (tr.firstElementChild) tr.firstElementChild.appendChild(btn);
-            }
-            tb.appendChild(tr);
-            if (kids.length > 0 && expandedParents.has(s.id)) kids.forEach((c) => { const ctr = sessionRow(c, false); ctr.classList.add("child-row"); tb.appendChild(ctr); });
-        };
-        topRows.forEach(appendParent); rows.forEach(appendParent);
+        return sessionList.open(returnTo);
     }
 
     function mini(parts, label, value, good, sub, info) {
-        if (info) label = label + '<span class="qmark" data-qtip="' + escapeHtml(info) + '">?</span>';
+        if (info) label += ' <button type="button" class="qmark" aria-label="' + escapeHtml(t("data.description", { label })) + '" aria-expanded="false" data-qtip="' + escapeHtml(info) + '">?</button>';
         parts.push('<div class="stat' + (good ? " good" : "") + '"><div class="k">' + label + '</div><div class="v' + (value == null ? " faint" : "") + '">' + (value == null ? t("common.none") : value) + "</div>" + (sub ? '<div class="s">' + sub + "</div>" : "") + "</div>");
     }
     function kv(parts, label, value, mono) {
@@ -1342,6 +1212,7 @@ export const WEB_CLIENT = `(function () {
     // #3484: per-sample miss-cause palette + labels shared by the trajectory gap bands
     // (#2929) and the hit-rate line markers — one definition so both charts paint the
     // same bucket membership the economics card aggregates.
+    // Serialized SVG swatches also identify the corresponding screen inks in the stylesheet.
     const CAUSE_COLOR = { cold: "#6e7681", comp: "#bf8700", seam: "#cf222e", pt: "#1a7f37", ps: "#f0883e", rw: "#57606a", ci: "#0969da", rest: "#9aa1a8" };
     const CAUSE_KEY = { cold: "det.cause_cold", comp: "det.cause_comp", seam: "det.legend_seam", pt: "det.leg_pttl", ps: "det.leg_pside", rw: "det.leg_rewind", ci: "det.leg_client", rest: "det.cause_ttl" };
     // #2929/#3484: per-sample causes follow the LEDGER's authoritative attribution
@@ -1518,7 +1389,7 @@ export const WEB_CLIENT = `(function () {
         const s = rec.summary || {};
         let head = t("det.rec_head2", { n: s.nudges || 0, f: s.folds || 0, nf: s.nudgeFolds || 0, a: s.activeFolds || 0, p: fmtW(s.totalPending || 0), s: fmtW(s.totalFolded || 0) });
         if ((s.totalFolded || 0) > (s.totalPending || 0)) head += " · " + t("det.rec_over_stock");
-        return '<div class="hint mono" style="margin:2px 0 4px 2px;font-size:12px">' + escapeHtml(head) + "</div>";
+        return '<div class="hint mono chart-summary">' + escapeHtml(head) + "</div>";
     }
     function recoveryRoundSvg(events, lines) {
   if (!events || !events.length) return "";
@@ -1767,7 +1638,10 @@ export const WEB_CLIENT = `(function () {
     var bcol = ep.pct != null ? colFor(ep.pct) : "#6e7781";
     var epF = ep.folded || 0, epP = ep.pending || 0, extra = ep.extra > 0 ? ep.extra : 0;
     parts.push('<path d="M' + x0.toFixed(1) + "," + (yb - 4).toFixed(1) + " L" + x0.toFixed(1) + "," + yb.toFixed(1) + " L" + bx.toFixed(1) + "," + yb.toFixed(1) + " L" + bx.toFixed(1) + "," + (yb - 4).toFixed(1) + '" fill="none" stroke="' + bcol + '" stroke-width="1"/>');
-    parts.push('<text x="' + ((x0 + bx) / 2).toFixed(1) + '" y="' + (yb + 10).toFixed(1) + '" text-anchor="middle" font-size="10" fill="' + bcol + '">' + escapeHtml((ep.open || ep.openRound) ? t("det.rec_bracket_open", { k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" }) : t("det.rec_bracket", { i: bi + 1, k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" })) + (extra > 0 ? t("det.rec_bracket_over", { s: fmtW(extra) }) : "") + "</text>");
+    // Point long round summaries inward near either edge, keeping the data marks fixed.
+    var labelX = (x0 + bx) / 2;
+    var anchor = labelX < W / 5 ? "start" : labelX > W * 4 / 5 ? "end" : "middle";
+    parts.push('<text x="' + labelX.toFixed(1) + '" y="' + (yb + 10).toFixed(1) + '" text-anchor="' + anchor + '" font-size="10" fill="' + bcol + '">' + escapeHtml((ep.open || ep.openRound) ? t("det.rec_bracket_open", { k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" }) : t("det.rec_bracket", { i: bi + 1, k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" })) + (extra > 0 ? t("det.rec_bracket_over", { s: fmtW(extra) }) : "") + "</text>");
   }
   return '<svg viewBox="0 0 ' + W + " " + H + '" xmlns="http://www.w3.org/2000/svg" role="img">' + parts.join("") + "</svg>";
 }
@@ -1909,9 +1783,8 @@ export const WEB_CLIENT = `(function () {
             + (stroke.trim() ? '<path d="' + stroke.trim() + '" fill="none" stroke="var(--accent)" stroke-width="1.8"/>' : "")
             + dots + singleDot + hovers + foldMarks + seamMarks + ticks + xt + "</svg>";
     }
-    function legendItem(style, label, dashed) {
-        if (dashed) return '<span><span class="dot" style="background:none;border-top:2px dashed #cf222e;height:0;border-radius:0;width:14px"></span>' + label + "</span>";
-        return '<span><span class="dot" style="' + style + '"></span>' + label + "</span>";
+    function legendItem(series, label, line = "") {
+        return '<span><span aria-hidden="true" class="dot series-' + series + (line ? " " + line : "") + '"></span>' + label + "</span>";
     }
     // #1609: cache-miss attribution (#1606). Defensive reads — servers predating #1606
     // carry no ledger.seam at all, and an all-zero shape must render nothing.
@@ -1944,6 +1817,9 @@ export const WEB_CLIENT = `(function () {
         return Math.max(0, Math.min(n - 1, Math.round(((x - TRAJ_PL) / iw) * (n - 1))));
     }
     const chartZooms = [];   // live instances — Esc resets any zoomed chart (#2489 behavior)
+    function cancelChartBrushes() {
+        chartZooms.forEach((z) => z.cancelDrag());
+    }
 
     function makeChartZoom(cfg) {
         // cfg: { elId, statusId, resetId, render(lines, folds, seams) -> svg, link?: { members } }
@@ -1999,6 +1875,7 @@ export const WEB_CLIENT = `(function () {
             updateStatus(v);
         };
         z.setRange = function setRange(r) {
+            cancelDrag();
             const nr = r && r[1] > r[0] ? [r[0], r[1]] : null;
             const same = (nr === null && z.range === null) || (nr !== null && z.range !== null && nr[0] === z.range[0] && nr[1] === z.range[1]);
             if (same) return;
@@ -2010,52 +1887,62 @@ export const WEB_CLIENT = `(function () {
             if (cfg.link && z.state) cfg.link.members.forEach((m) => { if (m !== z && m.state && m.state.lines.length === z.state.lines.length) m.setRange(nr); });
         };
         function localX(wrap, ev) {
-            const r = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
+            const r = wrap?.getBoundingClientRect?.();
             if (!r || !(r.width > 0)) return null;
             const x = (ev.clientX - r.left) * (TRAJ_W / r.width);
             return Math.max(TRAJ_PL, Math.min(TRAJ_W - TRAJ_PR, x));
         }
-        function overlayShow(wrap, xa, xb) {
-            if (!z.drag || !z.drag.overlay) return;
-            const r = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
-            if (!r || !(r.width > 0)) return;
-            const o = z.drag.overlay;
-            o.style.left = (Math.min(xa, xb) * (r.width / TRAJ_W)).toFixed(1) + "px";
-            o.style.width = (Math.abs(xb - xa) * (r.width / TRAJ_W)).toFixed(1) + "px";
-            o.style.top = (TRAJ_PT * (r.height / TRAJ_H)).toFixed(1) + "px";
-            o.style.height = ((TRAJ_H - TRAJ_PT - TRAJ_PB) * (r.height / TRAJ_H)).toFixed(1) + "px";
+        // One stationary layer clips the fill. Translate the two edges
+        // independently so even a tiny selection keeps both 1px strokes.
+        function overlayShow(x) {
+            const { x0, overlay, start, end } = z.drag;
+            const lo = 100 * Math.min(x0, x) / TRAJ_W;
+            const hi = 100 * Math.max(x0, x) / TRAJ_W;
+            overlay.style.clipPath = "inset(0 " + (100 - hi) + "% 0 " + lo + "%)";
+            start.style.transform = "translateX(" + lo + "%)";
+            end.style.transform = "translateX(calc(" + hi + "% - 1px))";
         }
+        function cancelDrag() {
+            if (!z.drag) return;
+            document.removeEventListener("mousemove", onMove);
+            document.removeEventListener("mouseup", onUp);
+            z.drag.overlay.remove();
+            z.drag = null;
+        }
+        z.cancelDrag = cancelDrag;
         function onDown(ev) {
             if (!z.state || ev.button !== 0) return;
             const wrap = $(cfg.elId);
             const v = z.visible();
             if (!wrap || !v || v.lines.length < TRAJ_MIN_SAMPLES) return;
             ev.preventDefault();
+            cancelChartBrushes();
             const x0 = localX(wrap, ev);
             if (x0 == null) return;
-            const o = document.createElement("div");
-            o.className = "chart-brush";
-            wrap.appendChild(o);
-            z.drag = { x0, cur: x0, n: v.lines.length, offset: v.offset, overlay: o };
-            overlayShow(wrap, x0, x0);
+            const overlay = document.createElement("div");
+            overlay.className = "chart-brush";
+            overlay.style.width = "100%";
+            overlay.style.top = (100 * TRAJ_PT / TRAJ_H) + "%";
+            overlay.style.height = (100 * (TRAJ_H - TRAJ_PT - TRAJ_PB) / TRAJ_H) + "%";
+            const start = overlay.appendChild(document.createElement("span"));
+            const end = overlay.appendChild(document.createElement("span"));
+            z.drag = { wrap, x0, n: v.lines.length, offset: v.offset, overlay, start, end };
+            overlayShow(x0);
+            wrap.appendChild(overlay);
             document.addEventListener("mousemove", onMove);
             document.addEventListener("mouseup", onUp);
         }
         function onMove(ev) {
             if (!z.drag) return;
-            const x = localX($(cfg.elId), ev);
-            if (x == null) return;
-            z.drag.cur = x;
-            overlayShow($(cfg.elId), z.drag.x0, x);
+            const x = localX(z.drag.wrap, ev);
+            if (x == null || ev.buttons === 0) return cancelDrag();
+            overlayShow(x);
         }
         function onUp(ev) {
-            document.removeEventListener("mousemove", onMove);
-            document.removeEventListener("mouseup", onUp);
-            if (!z.drag) return;
             const d0 = z.drag;
-            z.drag = null;
-            if (d0.overlay) d0.overlay.remove();
-            const x1 = localX($(cfg.elId), ev);
+            if (!d0 || ev.button !== 0) return;
+            const x1 = localX(d0.wrap, ev);
+            cancelDrag();
             if (x1 == null) return;
             const i0 = chartIdxFromX(Math.min(d0.x0, x1), d0.n);
             const i1 = chartIdxFromX(Math.max(d0.x0, x1), d0.n);
@@ -2064,6 +1951,7 @@ export const WEB_CLIENT = `(function () {
             z.setRange([d0.offset + i0, d0.offset + i1]);
         }
         z.bind = function bind(state) {
+            cancelDrag();
             z.state = state && state.lines.length ? state : null;
             z.range = null;
             const wrap = $(cfg.elId);
@@ -2573,7 +2461,7 @@ export const WEB_CLIENT = `(function () {
             });
             html += "</ul>";
         } else if (Number(b.directMessageCount) > 0) {
-            html += '<div class="dim small" style="margin:2px 0 8px">' + t("det.tree_msgs_unavailable") + "</div>";
+            html += '<div class="dim small block-note">' + t("det.tree_msgs_unavailable") + "</div>";
         }
         return html + "</div>";
     }    function blockNodeHtml(b, shape, idx, depth) {
@@ -2637,7 +2525,7 @@ export const WEB_CLIENT = `(function () {
             });
             html += "</ul>";
         } else if (Number(b.directMessageCount) > 0) {
-            html += '<div class="dim small" style="margin:2px 0 8px 24px">' + t("det.tree_msgs_unavailable") + "</div>";
+            html += '<div class="dim small block-note child">' + t("det.tree_msgs_unavailable") + "</div>";
         }
         if (depth < 32) kids.forEach(function (k) { html += blockNodeHtml(k, shape, idx, depth + 1); });
         return html + "</details>";
@@ -2648,7 +2536,7 @@ export const WEB_CLIENT = `(function () {
         const parts = [];
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.blocks_title") + '</span><span class="hint">' + t("det.blocks_count", { total: blocks.length, active: blocks.filter(function (b) { return b.active; }).length }) + '</span></div><div class="card-b">');
         if (!blocks.length) {
-            parts.push('<div class="dim small" style="padding:8px 0">' + t("det.blocks_empty") + "</div></div></div>");
+            parts.push('<div class="dim small block-note">' + t("det.blocks_empty") + "</div></div></div>");
             return parts.join("");
         }
         window.__biliDetailBlocks = blocks; // consumed by bindTreeModeActions() after insertion
@@ -2688,12 +2576,10 @@ export const WEB_CLIENT = `(function () {
     }
     function buildDetailHtml(d) {
         const parts = [];
-        // Hoisted above the page head so the tab count badge can share the same
-        // array (originally declared further down, inside the tree pane).
         const blocks = d.blockDetails || [];
         parts.push('<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>");
         parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>" + wave48.detailHeadroomHtml(d));
-        parts.push('<div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
+        parts.push('<div class="toolbar report-actions"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
         // #3917: the detail page splits into panes — overview (identity, usage,
         // cache economics), the compression tree, and the handoff document. The
         // blocks card moved out of the overview into its own tier-tree pane.
@@ -2703,7 +2589,7 @@ export const WEB_CLIENT = `(function () {
             + '<button class="det-tab" data-pane="handoff">' + t("det.tab_handoff") + "</button>"
             + "</div>");
         parts.push('<div class="det-pane" data-pane="overview">');
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
+        parts.push('<div class="card identity"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
         // Full title wraps in place, is hoverable (title attr) and carries a copy button.
         parts.push('<div class="k">' + t("common.title") + '</div><div class="v" title="' + escapeHtml(d.title || "") + '">' + (d.title ? escapeHtml(d.title) + ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : '<span class="faint">' + t("common.none") + "</span>") + "</div>");
         if (d.label && d.label !== d.id) kv(parts, t("common.label"), d.label);
@@ -2725,7 +2611,7 @@ export const WEB_CLIENT = `(function () {
         kv(parts, t("det.active_pack"), d.activePack || null, true);
         parts.push('<div class="k">' + t("det.log") + '</div><div class="v"><a href="#/logs?q=' + encodeURIComponent(d.id) + '">' + t("det.log_view") + "</a></div>");
         parts.push("</dl></div></div>");
-        parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.usage") + '</span></div><div class="card-b">');
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.usage") + '</span></div><div class="card-b">');
         parts.push('<div class="grid cols-4">');
         mini(parts, t("common.requests"), d.requests ? fmtW(d.requests) : null);
         // #4899 v4: every token figure gets its own ≈$ face even without folds
@@ -2743,28 +2629,25 @@ export const WEB_CLIENT = `(function () {
             d.costUsd && d.cachedTokens > 0 ? t("ov.money_eq", { n: fmtUsd(d.costUsd.cacheRead) }) + (drates ? " · " + t("ov.at_read", { v: drates.r }) : "") : "");
         const mt = d.ledger && d.ledger.totals;
         const missArgs = mt && mt.input > 0 ? { n: fmtW(mt.newContent || 0), c: fmtW(mt.compRepay || 0), x: fmtW(mt.ttlRepay || 0), pn: (((mt.newContent || 0) / mt.input) * 100).toFixed(1), pc: (((mt.compRepay || 0) / mt.input) * 100).toFixed(1), px: (((mt.ttlRepay || 0) / mt.input) * 100).toFixed(1) } : null;
-        // #2929: the headline hit-rate subline stays the three-bucket split only —
-        // the attribution chips (seam / provider / TTL / rewind / abort / prompt /
-        // projection) used to be appended here too, duplicating the 归因·未解释残差
-        // card lower on the page and mixing taxonomy levels in one line.
-        let hitSub = "";
-        if (missArgs) hitSub += t("det.miss_sub", { x: missArgs.px, c: missArgs.pc, n: missArgs.pn });
+        // Keep attribution chips in their own residual card (#2929).
+        const split = missArgs ? t("det.miss_sub", { x: missArgs.px, c: missArgs.pc, n: missArgs.pn }) : "";
+        let hitSub = [split, escapeHtml(cacheCoverage(d))].filter(Boolean).join(" · ");
         // #2734: the ledger only covers requests since its last (re)start — a
         // restore/restart window drop leaves older requests invisible to hit/miss
         // stats. Surface the gap and the restart drops explicitly so a frozen-
         // looking ledger reads as a window, not as "nothing happened".
         const ledTot = d.ledger && d.ledger.totals ? d.ledger.totals : null;
         if (ledTot && d.requests > ledTot.requests) {
-            hitSub += " · " + '<span style="color:#57606a" title="' + escapeHtml(t("det.ledger_gap_tip")) + '">' + escapeHtml(t("det.ledger_gap", { n: d.requests - ledTot.requests })) + "</span>";
+            hitSub += " · " + '<span class="dim" title="' + escapeHtml(t("det.ledger_gap_tip")) + '">' + escapeHtml(t("det.ledger_gap", { n: d.requests - ledTot.requests })) + "</span>";
         }
         const rdRaw = d.ledger && typeof d.ledger.restartDrops === "object" ? d.ledger.restartDrops : null;
         if (rdRaw && (Number(rdRaw.count) > 0)) {
-            hitSub += " · " + '<span style="color:#8250df" title="' + escapeHtml(t("det.attr_restart_tip")) + '">' + escapeHtml(t("det.attr_restart")) + " ×" + Number(rdRaw.count) + "</span>";
+            hitSub += " · " + '<span class="dim" title="' + escapeHtml(t("det.attr_restart_tip")) + '">' + escapeHtml(t("det.attr_restart")) + " ×" + Number(rdRaw.count) + "</span>";
         }
         // #4899: $ face under the missed-tokens split (current price table); tokens
         // only when no price resolves.
         const missLine = missArgs
-            ? t("det.miss_split_line", missArgs) + (d.missSplitUsd ? "<br>≈ " + escapeHtml(t("ov.miss_split_usd", { n: fmtUsd(d.missSplitUsd.n), c: fmtUsd(d.missSplitUsd.c), x: fmtUsd(d.missSplitUsd.x) })) + (drates ? " " + escapeHtml(t("ov.miss_rates", drates)) : "") : "")
+            ? t("det.miss_split_line", missArgs) + (d.missSplitUsd ? " · " + t("ov.miss_split_usd", { n: fmtUsd(d.missSplitUsd.n), c: fmtUsd(d.missSplitUsd.c), x: fmtUsd(d.missSplitUsd.x) }) + (drates ? " " + t("ov.miss_rates", drates) : "") : "")
             : "";
         mini(parts, t("det.hit_pct"), d.cacheHitPct == null ? null : d.cacheHitPct.toFixed(1) + "%", false, hitSub, missLine);
         mini(parts, t("ov.output_tokens"), d.outputTokens ? fmtW(d.outputTokens) : null, false,
@@ -2789,9 +2672,9 @@ export const WEB_CLIENT = `(function () {
             let badge = "";
             if (d.payback.breakevenTurns != null) {
                 const done = d.payback.actualTurns >= d.payback.breakevenTurns;
-                badge = ' <span style="color:' + (done ? "#1a7f37" : "#cf222e") + '">' + (done ? t("ov.payback_ok") : t("ov.payback_wait", { k: Math.max(1, Math.ceil(d.payback.breakevenTurns - d.payback.actualTurns)) })) + "</span>";
+                badge = ' <span class="' + (done ? "positive" : "negative") + '">' + (done ? t("ov.payback_ok") : t("ov.payback_wait", { k: Math.max(1, Math.ceil(d.payback.breakevenTurns - d.payback.actualTurns)) })) + "</span>";
             } else if (pnet >= 0) {
-                badge = ' <span style="color:#1a7f37">' + t("ov.payback_ok") + "</span>";
+                badge = ' <span class="positive">' + t("ov.payback_ok") + "</span>";
             }
             mini(parts, t("det.payback"), "\u2248 " + fmtUsd(pnet), pnet >= 0,
                 t("det.payback_split", { s: fmtUsd(d.payback.spentUsd), brk, v: fmtUsd(d.savedUsdGross) }) + badge);
@@ -2822,7 +2705,7 @@ export const WEB_CLIENT = `(function () {
         }
         // #4899 v3: money faces are live estimates at current list prices — say so where they appear.
         if (d.costUsd != null || d.savedUsd != null)
-            parts.push('<div class="dim small" style="margin-top:8px">' + escapeHtml(t("common.price_est_note")) + "</div>");
+            parts.push('<div class="dim small price-note">' + escapeHtml(t("common.price_est_note")) + "</div>");
         parts.push("</div>");
         // #1839: mark estimate-grade context numbers so a bounded local estimate
         // is never read as a measured value (the ghost-denominator incident).
@@ -2853,89 +2736,89 @@ export const WEB_CLIENT = `(function () {
                 const c = d.estimateCalibration;
                 ctxSubBits.push('<span title="' + escapeHtml(t("det.calib_tip", { n: c.samples, spread: c.spread.toFixed(1), origin: c.origin || "", model: c.model || "" })) + '">' + t("det.calib_chip", { k: c.factor.toFixed(2), n: c.samples, spread: c.spread.toFixed(1), origin: c.origin ? hostOf(c.origin) : "" }) + "</span>");
             }
-            if (ctxSubBits.length) parts.push('<div class="dim small" style="margin-top:4px">' + ctxSubBits.join(" · ") + "</div>");
+            if (ctxSubBits.length) parts.push('<div class="dim small caption">' + ctxSubBits.join(" · ") + "</div>");
         } else {
-            parts.push('<div class="dim small" style="margin-top:10px">' + t("common.context") + ctxMark + ": " + fmtW(ctxVal) + "</div>");
+            parts.push('<div class="dim small detail-note">' + t("common.context") + ctxMark + ": " + fmtW(ctxVal) + "</div>");
         }
-        if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small" style="margin-top:10px">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
-        if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
-        if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
+        if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small detail-note">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
+        if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small caption">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
+        if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small caption">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
         if (d.contextComposition && d.contextComposition.totalTokens > 0 && Array.isArray(d.contextComposition.buckets) && d.contextComposition.buckets.length > 0) {
-            const compColor = (k) => k === "system" ? "#8250df" : k === "user" ? "#1a7f37" : k === "assistant" ? "#2185d0" : k === "thinking" ? "#bf8700" : k === "fileRead" ? "#1b7c83" : k === "toolOutput" ? "#9a6700" : "#cf222e";
+            const compSeries = (k) => k === "system" ? "system" : k === "user" ? "user" : k === "assistant" ? "assistant" : k === "thinking" ? "thinking" : k === "fileRead" ? "file" : k === "toolOutput" ? "tool" : "media";
             const compLabel = (k) => k === "system" ? t("det.ctx_comp_system") : k === "user" ? t("det.ctx_comp_user") : k === "assistant" ? t("det.ctx_comp_assistant") : k === "thinking" ? t("det.ctx_comp_thinking") : k === "fileRead" ? t("det.ctx_comp_file_read") : k === "toolOutput" ? t("det.ctx_comp_tool_output") : t("det.ctx_comp_media");
-            const segs = d.contextComposition.buckets.map((b) => '<span style="display:inline-block;height:8px;width:' + Math.max(0.5, Number(b.pct) || 0) + '%;background:' + compColor(b.key) + '" title="' + escapeHtml(compLabel(b.key) + " " + fmtW(b.tokens) + " (" + b.pct + "%)") + '"></span>').join("");
-            const legs = d.contextComposition.buckets.map((b) => '<span class="small" style="display:inline-flex;align-items:center;gap:4px"><span style="width:8px;height:8px;border-radius:2px;background:' + compColor(b.key) + '"></span>' + escapeHtml(compLabel(b.key)) + " " + escapeHtml(fmtW(b.tokens)) + " (" + escapeHtml(String(b.pct)) + "%)</span>").join(" ");
-            parts.push('<div id="ctx-composition" style="margin-top:10px"><div class="dim small" style="margin-bottom:4px">' + escapeHtml(t("det.ctx_comp_title")) + '</div><div style="display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--bg-muted)">' + segs + '</div><div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">' + legs + "</div></div>");
+            const segs = d.contextComposition.buckets.map((b) => '<span class="series-' + compSeries(b.key) + '" style="width:' + Math.max(0.5, Number(b.pct) || 0) + '%" title="' + escapeHtml(compLabel(b.key) + " " + fmtW(b.tokens) + " (" + b.pct + "%)") + '"></span>').join("");
+            const legs = d.contextComposition.buckets.map((b) => legendItem(compSeries(b.key), escapeHtml(compLabel(b.key)) + " " + escapeHtml(fmtW(b.tokens)) + " (" + escapeHtml(String(b.pct)) + "%)")).join("");
+            parts.push('<div id="ctx-composition"><div class="dim small">' + escapeHtml(t("det.ctx_comp_title")) + '</div><div class="composition-track">' + segs + '</div><div class="chart-legend">' + legs + "</div></div>");
         }
         parts.push("</div></div>");
+        if (d.contextFeedback) parts.push((${renderContextFeedback.toString()})(d.contextFeedback, t, escapeHtml));
         const ledger = d.ledger || {};
         const lines = ledger.lines || [];
         // #1609: cache-miss attribution (#1606) — shared by the legend group below and
         // the brush state (bindTrajectoryBrush), so it stays a helper, not inline reads.
         const seam = detailSeam(ledger);
         const seamActive = detailSeamActive(seam);
-        parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.trajectory") + '</span><span class="hint">' + t("det.trajectory_sub") + '</span></div><div class="card-b">');
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.trajectory") + '</span><span class="hint">' + t("det.trajectory_sub") + '</span></div><div class="card-b">');
         if (!lines.length) {
             parts.push('<div class="chart-empty">' + t("det.trajectory_empty") + "</div>");
         } else {
             parts.push('<div class="chart-status" id="traj-status" hidden></div>');
             // #2489: the wrap starts empty — bindTrajectoryBrush() fills it on bind,
             // so every chart state (full and zoomed) comes from the single render path.
-            parts.push('<div class="chart-wrap" id="traj-chart"></div>');
+            parts.push('<div class="chart-scroll"><div class="chart-wrap" id="traj-chart"></div></div>');
             parts.push('<div class="chart-legend">');
-            parts.push(legendItem("background:var(--accent)", t("det.legend_input")));
-            parts.push(legendItem("background:var(--accent);opacity:.4", t("det.legend_cached"), false));
-            parts.push(legendItem("#cf222e", t("det.legend_fold"), true));
-            parts.push(legendItem("#cf222e", t("det.legend_window"), true));
-            // Swatches carry real backgrounds (a bare hex in style= renders nothing).
+            parts.push(legendItem("input", t("det.legend_input")));
+            parts.push(legendItem("cached", t("det.legend_cached")));
+            parts.push(legendItem("fold", t("det.legend_fold"), "dashed"));
+            parts.push(legendItem("window", t("det.legend_window"), "dashed"));
             // #2929: miss-cause swatches mirror the ledger buckets — the
             // unattributed family renders as ONE bordered group (外框) with its
             // sub-causes inside, so containment is visible, not implied.
-            parts.push(legendItem("background:#bf8700", t("det.cause_comp")));
-            parts.push(legendItem("background:#6e7681", t("det.cause_cold")));
+            parts.push(legendItem("comp", t("det.cause_comp")));
+            parts.push(legendItem("cold", t("det.cause_cold")));
             if (seam) {
                 const sub = [];
-                if (seam.missed > 0 || seam.suspects > 0) sub.push(legendItem("background:#cf222e", t("det.legend_seam")));
-                if (seam.providerTtl.count > 0) sub.push(legendItem("background:#1a7f37", t("det.leg_pttl")));
-                if (seam.providerSide.count > 0) sub.push(legendItem("background:#f0883e", t("det.leg_pside")));
-                if (seam.rewinds.count > 0) sub.push(legendItem("background:#57606a", t("det.leg_rewind")));
-                if (seam.client.count > 0) sub.push(legendItem("background:#0969da", t("det.leg_client")));
-                sub.push(legendItem("background:#9aa1a8", t("det.leg_rest")));
-                parts.push('<span style="display:inline-flex;align-items:center;gap:8px;border:1px solid #d0d7de;border-radius:6px;padding:2px 8px;margin:2px 0">'
-                    + legendItem("background:#8250df", t("det.cause_unattrib"))
+                if (seam.missed > 0 || seam.suspects > 0) sub.push(legendItem("seam", t("det.legend_seam")));
+                if (seam.providerTtl.count > 0) sub.push(legendItem("pt", t("det.leg_pttl")));
+                if (seam.providerSide.count > 0) sub.push(legendItem("ps", t("det.leg_pside")));
+                if (seam.rewinds.count > 0) sub.push(legendItem("rw", t("det.leg_rewind")));
+                if (seam.client.count > 0) sub.push(legendItem("ci", t("det.leg_client")));
+                sub.push(legendItem("rest", t("det.leg_rest")));
+                parts.push('<span class="legend-group">'
+                    + legendItem("unattributed", t("det.cause_unattrib"))
                     + '<span class="dim">⊇</span>'
                     + sub.join("")
                     + "</span>");
             } else {
-                parts.push(legendItem("background:#9aa1a8", t("det.cause_ttl")));
+                parts.push(legendItem("rest", t("det.cause_ttl")));
             }
-            if (d.systemPromptTokens || lines.length >= 20) parts.push(legendItem("border:1.5px solid #8b949e;background:#f2f5f7;", d.systemPromptTokens ? t("det.legend_base") : t("det.legend_base_est")));
+            if (d.systemPromptTokens || lines.length >= 20) parts.push(legendItem("baseline", d.systemPromptTokens ? t("det.legend_base") : t("det.legend_base_est")));
             parts.push("</div>");
-            parts.push('<div class="dim small" style="margin-top:4px">' + t("det.traj_zoom_hint") + "</div>");
-            if ((ledger.linesOmitted || 0) > 0) parts.push('<div class="dim small" style="margin-top:6px">' + t("det.omitted", { n: ledger.linesOmitted }) + "</div>");
+            parts.push('<div class="dim small caption">' + t("det.traj_zoom_hint") + "</div>");
+            if ((ledger.linesOmitted || 0) > 0) parts.push('<div class="dim small caption">' + t("det.omitted", { n: ledger.linesOmitted }) + "</div>");
         }
         parts.push("</div></div>");
         // #3484: hit-rate trend — same data as the trajectory chart above, plotted as
         // per-request hit % so dips (and their causes) read at a glance.
-        parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.hitrate") + '</span><span class="hint">' + t("det.hitrate_sub") + '</span></div><div class="card-b">');
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.hitrate") + '</span><span class="hint">' + t("det.hitrate_sub") + '</span></div><div class="card-b">');
         if (!lines.length) {
             parts.push('<div class="chart-empty">' + t("det.hitrate_empty") + "</div>");
         } else {
             parts.push('<div class="chart-status" id="hit-status" hidden></div>');
-            parts.push('<div class="chart-wrap" id="hit-chart"></div>');
+            parts.push('<div class="chart-scroll"><div class="chart-wrap" id="hit-chart"></div></div>');
             const hrCauses = classifyLineCauses(lines, ledger.folds || []);
             const present = {};
             hrCauses.forEach((c) => { if (c !== "new") present[c] = true; });
             parts.push('<div class="chart-legend">');
-            parts.push(legendItem("background:var(--accent)", t("det.legend_hitline")));
+            parts.push(legendItem("input", t("det.legend_hitline")));
             ["comp", "cold", "seam", "pt", "ps", "rw", "ci", "rest"].forEach((c) => {
-                if (present[c]) parts.push(legendItem("background:" + CAUSE_COLOR[c], t(CAUSE_KEY[c])));
+                if (present[c]) parts.push(legendItem(c, t(CAUSE_KEY[c])));
             });
-            if ((ledger.folds || []).length > 0) parts.push(legendItem("#cf222e", t("det.legend_fold"), true));
-            if (seamActive && seam.events.length > 0) parts.push(legendItem("#cf222e", t("det.legend_seam")));
+            if ((ledger.folds || []).length > 0) parts.push(legendItem("fold", t("det.legend_fold"), "dashed"));
+            if (seamActive && seam.events.length > 0) parts.push(legendItem("seam", t("det.legend_seam")));
             parts.push("</div>");
-            parts.push('<div class="dim small" style="margin-top:4px">' + t("det.traj_zoom_hint") + "</div>");
-            if ((ledger.linesOmitted || 0) > 0) parts.push('<div class="dim small" style="margin-top:6px">' + t("det.omitted", { n: ledger.linesOmitted }) + "</div>");
+            parts.push('<div class="dim small caption">' + t("det.traj_zoom_hint") + "</div>");
+            if ((ledger.linesOmitted || 0) > 0) parts.push('<div class="dim small caption">' + t("det.omitted", { n: ledger.linesOmitted }) + "</div>");
         }
         parts.push("</div></div>");
         // #6729: self-contained recovery view (nudge flags + per-call bars +
@@ -2944,32 +2827,32 @@ export const WEB_CLIENT = `(function () {
         // in made them untellable apart.
         const recLine = ledger.recovery;
         if (recLine && recLine.events && recLine.events.length) {
-            parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.rec_line_title") + '</span><span class="hint">' + t("det.rec_line_sub") + '</span></div><div class="card-b">');
+            parts.push('<div class="card"><div class="card-h"><span>' + t("det.rec_line_title") + '</span><span class="hint">' + t("det.rec_line_sub") + '</span></div><div class="card-b">');
             // #6729: the honest header is HTML above the chart (never overlaps the flags),
             // and the chart is a linked zoom member — drag-select on the trajectory or
             // hit-rate chart re-renders this one over the same window.
             parts.push(recoveryHeadHtml(recLine));
-            parts.push('<div id="rec-status" class="chart-status" style="min-height:0"></div>');
-            parts.push('<div id="rec-chart" class="chart-wrap"></div>');
+            parts.push('<div id="rec-status" class="chart-status"></div>');
+            parts.push('<div class="chart-scroll"><div id="rec-chart" class="chart-wrap"></div></div>');
             parts.push('<div class="chart-legend">');
-            parts.push(legendItem("background:#d29922", t("det.rec_leg_nudge")));
-            parts.push(legendItem("background:#2da44e", t("det.rec_line_g")));
-            parts.push(legendItem("background:#bf8700", t("det.rec_line_y")));
-            parts.push(legendItem("background:#cf222e", t("det.rec_line_r")));
-            parts.push(legendItem("background:#0969da", t("det.rec_leg_active")));
-            parts.push('<span><span class="dot" style="background:none;border-top:2px dashed #8250df;height:0;border-radius:0;width:14px"></span>' + t("det.rec_leg_cum") + "</span>");
-            parts.push(legendItem("background:#57606a", t("det.rec_leg_pt")));
-            parts.push('<span><span class="dot" style="background:none;border-top:3px solid #1b7c83;height:0;border-radius:0;width:14px"></span>' + t("det.rec_leg_growth") + "</span>");
+            parts.push(legendItem("nudge", t("det.rec_leg_nudge")));
+            parts.push(legendItem("good", t("det.rec_line_g")));
+            parts.push(legendItem("warn", t("det.rec_line_y")));
+            parts.push(legendItem("bad", t("det.rec_line_r")));
+            parts.push(legendItem("active", t("det.rec_leg_active")));
+            parts.push(legendItem("cumulative", t("det.rec_leg_cum"), "dashed"));
+            parts.push(legendItem("point", t("det.rec_leg_pt")));
+            parts.push(legendItem("growth", t("det.rec_leg_growth"), "solid"));
             parts.push("</div>");
-            parts.push('<div class="hint" style="margin-top:6px">' + escapeHtml(t("det.rec_note_t1")) + "<br>" + escapeHtml(t("det.rec_note_burst")) + "</div>");
+            parts.push('<div class="hint caption">' + escapeHtml(t("det.rec_note_t1")) + "<br>" + escapeHtml(t("det.rec_note_burst")) + "</div>");
             parts.push("</div></div>");
         }
         if (seamActive && seam.events.length > 0) {
             const evHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.seam_col_hit") + '</th><th class="num">' + t("det.seam_col_input") + '</th><th>' + t("det.seam_col_div") + "</th></tr>";
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.seam_events_tip")) + '"><b>' + t("det.seam_events", { n: seam.events.length }) + "</b></summary>"
-                + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + evHead + "</thead><tbody>");
+                + '<div class="fold-scroll event-scroll"><table class="data event-table"><thead>' + evHead + "</thead><tbody>");
             seam.events.forEach((ev) => {
-                const cli = ev.client ? ' · <span style="color:#0969da">' + t("det.attr_client") + " @" + escapeHtml(ev.client.idx) + " (" + escapeHtml(ev.client.role) + "/" + escapeHtml(ev.client.cls) + ", " + fmtB(ev.client.len || 0) + ")</span>" : "";
+                const cli = ev.client ? ' · <span class="accent">' + t("det.attr_client") + " @" + escapeHtml(ev.client.idx) + " (" + escapeHtml(ev.client.role) + "/" + escapeHtml(ev.client.cls) + ", " + fmtB(ev.client.len || 0) + ")</span>" : "";
                 const divLabel = ev.sysToolsChanged ? t("det.seam_systools", { scope: "system/tools" + (Array.isArray(ev.sysToolsFields) && ev.sysToolsFields.length ? "[" + ev.sysToolsFields.join(",") + "]" : ""), prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" }) : t("det.seam_msg", { i: ev.msgIndex != null ? ev.msgIndex : "?", prev: ev.prevMsgs != null ? ev.prevMsgs : "?", cur: ev.curMsgs != null ? ev.curMsgs : "?" });
                 parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + fmtB(ev.lcpBytes || 0) + " @ " + escapeHtml(divLabel) + cli + "</td></tr>");
             });
@@ -2981,7 +2864,7 @@ export const WEB_CLIENT = `(function () {
         if (keySw && keySw.count > 0 && keySw.events && keySw.events.length > 0) {
             const kHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.seam_col_hit") + '</th><th class="num">' + t("det.seam_col_input") + "</th><th>" + t("det.key_fp") + "</th></tr>";
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.key_events_tip")) + '"><b>' + t("det.key_events", { n: keySw.count }) + "</b></summary>"
-                + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + kHead + "</thead><tbody>");
+                + '<div class="fold-scroll event-scroll"><table class="data event-table"><thead>' + kHead + "</thead><tbody>");
             keySw.events.forEach((ev) => {
                 parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
@@ -2993,7 +2876,7 @@ export const WEB_CLIENT = `(function () {
         if (promptSw && promptSw.count > 0 && promptSw.events && promptSw.events.length > 0) {
             const pHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.seam_col_hit") + '</th><th class="num">' + t("det.seam_col_input") + "</th><th>" + t("det.prompt_fp") + "</th></tr>";
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.prompt_events_tip")) + '"><b>' + t("det.prompt_events", { n: promptSw.count }) + "</b></summary>"
-                + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + pHead + "</thead><tbody>");
+                + '<div class="fold-scroll event-scroll"><table class="data event-table"><thead>' + pHead + "</thead><tbody>");
             promptSw.events.forEach((ev) => {
                 parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
@@ -3004,7 +2887,7 @@ export const WEB_CLIENT = `(function () {
         if (projSw && projSw.count > 0 && projSw.events && projSw.events.length > 0) {
             const jHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.seam_col_hit") + '</th><th class="num">' + t("det.seam_col_input") + "</th><th>" + t("det.proj_fp") + "</th></tr>";
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.proj_events_tip")) + '"><b>' + t("det.proj_events", { n: projSw.count }) + "</b></summary>"
-                + '<div class="fold-scroll" style="max-height:320px;border:none;border-radius:0;padding:2px 8px 8px"><table class="data event-table"><thead>' + jHead + "</thead><tbody>");
+                + '<div class="fold-scroll event-scroll"><table class="data event-table"><thead>' + jHead + "</thead><tbody>");
             projSw.events.forEach((ev) => {
                 parts.push('<tr><td class="num">' + escapeHtml(ev.seq) + '</td><td class="num">' + (ev.at ? fmtDT(ev.at) : t("common.none")) + '</td><td class="num">' + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : t("common.none")) + '</td><td class="num">' + fmtW(ev.input || 0) + '</td><td class="mono small">' + escapeHtml(ev.from || "?") + " → " + escapeHtml(ev.to || "?") + "</td></tr>");
             });
@@ -3029,24 +2912,24 @@ export const WEB_CLIENT = `(function () {
             };
             const divParts = [];
             if (st.equal > 0) divParts.push('<span class="dim">' + escapeHtml(t("det.stab_identical")) + " <b>" + st.equal + "</b></span>");
-            if (st.head > 0) divParts.push('<span style="color:#bf8700">' + escapeHtml(t("det.stab_head")) + " <b>" + st.head + "</b></span>");
-            if (st.append > 0) divParts.push('<span style="color:#57606a">' + escapeHtml(t("det.stab_append")) + " <b>" + st.append + "</b></span>");
-            if (st.mid > 0) divParts.push('<span style="color:#cf222e">' + escapeHtml(t("det.stab_mid")) + " <b>" + st.mid + "</b></span>");
-            if (st.tail > 0) divParts.push('<span style="color:#57606a">' + escapeHtml(t("det.stab_tail")) + " <b>" + st.tail + "</b></span>");
+            if (st.head > 0) divParts.push('<span class="warn-text">' + escapeHtml(t("det.stab_head")) + " <b>" + st.head + "</b></span>");
+            if (st.append > 0) divParts.push('<span class="dim">' + escapeHtml(t("det.stab_append")) + " <b>" + st.append + "</b></span>");
+            if (st.mid > 0) divParts.push('<span class="negative">' + escapeHtml(t("det.stab_mid")) + " <b>" + st.mid + "</b></span>");
+            if (st.tail > 0) divParts.push('<span class="dim">' + escapeHtml(t("det.stab_tail")) + " <b>" + st.tail + "</b></span>");
             if (st.unknownOffset > 0) divParts.push('<span class="dim">' + escapeHtml(t("det.stab_unknown")) + " <b>" + st.unknownOffset + "</b></span>");
-            let stabBody = '<div class="mono small" style="line-height:1.8">' + escapeHtml(t("det.stab_pairs", { n: st.paired })) + ": " + (st.diverged > 0 ? '<span style="color:' + (st.mid > 0 ? "#cf222e" : "inherit") + '">' + st.diverged + " ↓</span>" : "0") + (divParts.length ? " — " + divParts.join(" · ") : "") + "</div>";
+            let stabBody = '<div class="mono small text-lines">' + escapeHtml(t("det.stab_pairs", { n: st.paired })) + ": " + (st.diverged > 0 ? '<span class="' + (st.mid > 0 ? "negative" : "") + '">' + st.diverged + " ↓</span>" : "0") + (divParts.length ? " — " + divParts.join(" · ") : "") + "</div>";
             const sb = st.sizeBuckets.filter((b) => b && (Number(b.n) || 0) >= 3);
             if (sb.length >= 2) {
-                stabBody += '<div class="dim small mono" style="margin-top:4px">' + escapeHtml(t("det.stab_size")) + ": " + sb.map((b) => Math.round(((Number(b.lo) || 0) / 1000)) + "K=" + (Number(b.hitMedian) || 0).toFixed(0) + "%").join("  ") + "</div>";
+                stabBody += '<div class="dim small mono caption">' + escapeHtml(t("det.stab_size")) + ": " + sb.map((b) => Math.round(((Number(b.lo) || 0) / 1000)) + "K=" + (Number(b.hitMedian) || 0).toFixed(0) + "%").join("  ") + "</div>";
             }
             if (st.gapSplit && st.gapSplit.lowHitMedGapMs != null && st.gapSplit.highHitMedGapMs != null) {
-                stabBody += '<div class="dim small mono" style="margin-top:4px">' + escapeHtml(t("det.stab_gap", { a: ((Number(st.gapSplit.lowHitMedGapMs) || 0) / 1000).toFixed(1), b: ((Number(st.gapSplit.highHitMedGapMs) || 0) / 1000).toFixed(1) })) + "</div>";
+                stabBody += '<div class="dim small mono caption">' + escapeHtml(t("det.stab_gap", { a: ((Number(st.gapSplit.lowHitMedGapMs) || 0) / 1000).toFixed(1), b: ((Number(st.gapSplit.highHitMedGapMs) || 0) / 1000).toFixed(1) })) + "</div>";
             }
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.stab_tip")) + '"><b>' + escapeHtml(t("det.stab_title")) + "</b></summary>"
-                + '<div style="padding:4px 8px 10px">' + stabBody + "</div></details>");
+                + '<div class="event-body">' + stabBody + "</div></details>");
         }
         const tot = ledger.totals;
-        parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.cache_econ") + "</span>" + (tot ? (tot.balanced ? ' <span class="badge ok">' + t("det.ce_balanced") + "</span>" : ' <span class="badge warn">' + t("det.ce_unbalanced") + "</span>") : "") + '</div><div class="card-b">' + (d.ledger ? '<div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:10px"><button id="cacherpt-copy" class="btn sm">' + t("common.copy") + '</button><button id="cacherpt-dl" class="btn sm">' + t("det.report_dl") + "</button></div>" : ""));
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.cache_econ") + "</span>" + (tot ? (tot.balanced ? ' <span class="badge ok">' + t("det.ce_balanced") + "</span>" : ' <span class="badge warn">' + t("det.ce_unbalanced") + "</span>") : "") + '</div><div class="card-b">' + (d.ledger ? '<div class="toolbar cache-actions"><button id="cacherpt-copy" class="btn sm">' + t("common.copy") + '</button><button id="cacherpt-dl" class="btn sm">' + t("det.report_dl") + "</button></div>" : ""));
         if (tot) {
             // #2929: percentages mirror the top-of-page basis — share of TOTAL
             // INPUT (same denominator as the cache-hit % above). The
@@ -3055,7 +2938,7 @@ export const WEB_CLIENT = `(function () {
             const inp = Number(tot.input) || 0;
             const parentU = Number(tot.ttlRepay) || 0;
             const pc = (x) => (x >= 10 ? x.toFixed(0) : x.toFixed(1)) + "%";
-            const pctIn = (v) => (+v > 0 && inp > 0) ? ' <span class="dim" style="font-size:.7em">' + pc((+v / inp) * 100) + "</span>" : "";
+            const pctIn = (v) => (+v > 0 && inp > 0) ? ' <span class="dim small">' + pc((+v / inp) * 100) + "</span>" : "";
             const pctU = (v) => (parentU > 0 && +v > 0) ? " (" + pc((+v / parentU) * 100) + ")" : "";
             parts.push('<div class="grid cols-4">');
             mini(parts, t("det.ce_new"), fmtW(tot.newContent || 0) + pctIn(tot.newContent || 0));
@@ -3066,17 +2949,17 @@ export const WEB_CLIENT = `(function () {
             const plainUnattrib = () => '<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + "</div></div>";
             if (seam && (seam.missed > 0 || seam.providerTtl.count > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0)) {
                 var uChips = [];
-                if (seam.missed > 0 || seam.suspects > 0) uChips.push('<span style="color:#cf222e" title="' + escapeHtml(t("det.attr_seam_tip")) + '">' + t("det.attr_seam") + " " + fmtW(seam.missed) + (seam.suspects > 0 ? " ×" + seam.suspects : "") + pctU(seam.missed) + "</span>");
-                if (seam.providerTtl.missed > 0 || seam.providerTtl.count > 0) uChips.push('<span style="color:#1a7f37" title="' + escapeHtml(t("det.attr_ttl_tip")) + '">' + t("det.attr_ttl") + " " + fmtW(seam.providerTtl.missed) + (seam.providerTtl.count > 0 ? " ×" + seam.providerTtl.count : "") + pctU(seam.providerTtl.missed) + "</span>");
-                if (seam.providerSide.missed > 0 || seam.providerSide.count > 0) uChips.push('<span style="color:#f0883e" title="' + escapeHtml(t("det.attr_provider_tip")) + '">' + t("det.attr_provider") + " " + fmtW(seam.providerSide.missed) + (seam.providerSide.count > 0 ? " ×" + seam.providerSide.count : "") + pctU(seam.providerSide.missed) + "</span>");
-                if (seam.rewinds.missed > 0 || seam.rewinds.count > 0) uChips.push('<span style="color:#57606a" title="' + escapeHtml(t("det.attr_rewind_tip")) + '">' + t("det.attr_rewind") + " " + fmtW(seam.rewinds.missed) + (seam.rewinds.count > 0 ? " ×" + seam.rewinds.count : "") + pctU(seam.rewinds.missed) + "</span>");
-                if (seam.client.missed > 0 || seam.client.count > 0) uChips.push('<span style="color:#0969da" title="' + escapeHtml(t("det.attr_client_tip")) + '">' + t("det.attr_client") + " " + fmtW(seam.client.missed) + (seam.client.count > 0 ? " ×" + seam.client.count : "") + pctU(seam.client.missed) + "</span>");
-                if (seam.abortCorrelated > 0) uChips.push('<span style="color:#d4a72c" title="' + escapeHtml(t("det.attr_abort_tip")) + '">' + t("det.attr_abort") + " ×" + seam.abortCorrelated + "</span>");
+                if (seam.missed > 0 || seam.suspects > 0) uChips.push('<span class="negative" title="' + escapeHtml(t("det.attr_seam_tip")) + '">' + t("det.attr_seam") + " " + fmtW(seam.missed) + (seam.suspects > 0 ? " ×" + seam.suspects : "") + pctU(seam.missed) + "</span>");
+                if (seam.providerTtl.missed > 0 || seam.providerTtl.count > 0) uChips.push('<span class="positive" title="' + escapeHtml(t("det.attr_ttl_tip")) + '">' + t("det.attr_ttl") + " " + fmtW(seam.providerTtl.missed) + (seam.providerTtl.count > 0 ? " ×" + seam.providerTtl.count : "") + pctU(seam.providerTtl.missed) + "</span>");
+                if (seam.providerSide.missed > 0 || seam.providerSide.count > 0) uChips.push('<span class="warn-text" title="' + escapeHtml(t("det.attr_provider_tip")) + '">' + t("det.attr_provider") + " " + fmtW(seam.providerSide.missed) + (seam.providerSide.count > 0 ? " ×" + seam.providerSide.count : "") + pctU(seam.providerSide.missed) + "</span>");
+                if (seam.rewinds.missed > 0 || seam.rewinds.count > 0) uChips.push('<span class="dim" title="' + escapeHtml(t("det.attr_rewind_tip")) + '">' + t("det.attr_rewind") + " " + fmtW(seam.rewinds.missed) + (seam.rewinds.count > 0 ? " ×" + seam.rewinds.count : "") + pctU(seam.rewinds.missed) + "</span>");
+                if (seam.client.missed > 0 || seam.client.count > 0) uChips.push('<span class="accent" title="' + escapeHtml(t("det.attr_client_tip")) + '">' + t("det.attr_client") + " " + fmtW(seam.client.missed) + (seam.client.count > 0 ? " ×" + seam.client.count : "") + pctU(seam.client.missed) + "</span>");
+                if (seam.abortCorrelated > 0) uChips.push('<span class="warn-text" title="' + escapeHtml(t("det.attr_abort_tip")) + '">' + t("det.attr_abort") + " ×" + seam.abortCorrelated + "</span>");
                 var uRest = Math.max(0, (tot.ttlRepay || 0) - seam.missed - seam.providerTtl.missed - seam.providerSide.missed - seam.rewinds.missed - seam.client.missed);
-                if (uRest > 8192) uChips.push('<span style="color:#9aa1a8" title="' + escapeHtml(t("det.attr_rest_tip")) + '">' + t("det.attr_rest", { x: fmtW(uRest) }) + pctU(uRest) + "</span>");
+                if (uRest > 8192) uChips.push('<span class="dim" title="' + escapeHtml(t("det.attr_rest_tip")) + '">' + t("det.attr_rest", { x: fmtW(uRest) }) + pctU(uRest) + "</span>");
                 if (uChips.length) {
                     parts.push('<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + '</div>'
-                        + '<div class="dim small mono" style="margin-top:6px;line-height:1.7"><span>' + escapeHtml(t("det.ce_breakdown")) + "</span><br>" + uChips.join("<br>") + "</div></div>");
+                        + '<div class="dim small mono caption"><span>' + escapeHtml(t("det.ce_breakdown")) + "</span><br>" + uChips.join("<br>") + "</div></div>");
                 } else {
                     parts.push(plainUnattrib());
                 }
@@ -3087,7 +2970,7 @@ export const WEB_CLIENT = `(function () {
             parts.push("</div>");
         }
         const folds = ledger.folds || [];
-        parts.push('<div class="section-label" style="margin-top:14px">' + t("det.folds") + "</div>");
+        parts.push('<div class="section-label">' + t("det.folds") + "</div>");
         if (!folds.length) parts.push('<div class="dim small">' + t("det.folds_empty") + "</div>");
         else {
             // All folds in one scrollable panel (same pattern as the compression blocks):
@@ -3107,27 +2990,27 @@ export const WEB_CLIENT = `(function () {
         parts.push("</div></div>");
         // #2904: no-ceiling output-budget pin — surface at the top of the detail
         // so GUI users see WHY long turns truncate (the /acp twin).
-        if (d.outputBudgetDegraded) parts.push('<div class="banner warn show" style="margin-bottom:12px">' + escapeHtml(t("det.obudget_degraded", { model: d.outputBudgetDegraded.model, value: d.outputBudgetDegraded.value })) + "</div>");
+        if (d.outputBudgetDegraded) parts.push('<div class="banner warn show">' + escapeHtml(t("det.obudget_degraded", { model: d.outputBudgetDegraded.model, value: d.outputBudgetDegraded.value })) + "</div>");
         if (d.contextAnalysis && d.contextAnalysis.text) {
             // Context analysis: init size / nudge cadence / harvest acceptance /
             // plain-language verdict — the question that used to take hours of
             // manual log forensics (session-aedc188c investigation, 2026-11-08).
             const ca = d.contextAnalysis;
             const lines = ca.text.split("\\n").map((l) => "<div>" + escapeHtml(l) + "</div>");
-            parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.context_analysis") + '</span><span class="hint">' + t("det.context_analysis_hint") + '</span></div><div class="card-b"><div class="mono small" style="line-height:1.8">' + lines.join("") + '</div></div></div>');
+            parts.push('<div class="card"><div class="card-h"><span>' + t("det.context_analysis") + '</span><span class="hint">' + t("det.context_analysis_hint") + '</span></div><div class="card-b"><div class="mono small text-lines">' + lines.join("") + '</div></div></div>');
         }
         if (Array.isArray(d.conflicts) && d.conflicts.length > 0) {
             // #2102: per-session evidence rows — the banner aggregates across sessions,
             // so this page is where its detail pointer lands.
-            parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.conflicts_title") + '</span><span class="hint">' + t("det.conflicts_hint") + '</span></div><div class="card-b">');
+            parts.push('<div class="card"><div class="card-h"><span>' + t("det.conflicts_title") + '</span><span class="hint">' + t("det.conflicts_hint") + '</span></div><div class="card-b">');
             // #2219: per-client remediation for THIS session — conflictClient is
             // resolved server-side (sessions-data), unknown/absent → generic hint.
-            parts.push('<div class="mono small dim" style="margin-bottom:8px">' + escapeHtml(conflictHintLine(d.conflictClient)) + "</div>");
+            parts.push('<div class="mono small dim block-note">' + escapeHtml(conflictHintLine(d.conflictClient)) + "</div>");
             for (const ev of d.conflicts.slice(-10).reverse()) {
                 parts.push('<div class="alert-row"><span class="mono">' + escapeHtml(fmtDT(ev.at)) + ' · ' + escapeHtml(ev.kind) + "</span><span>" + escapeHtml(ev.detail) + "</span></div>");
             }
             if (d.conflicts.length > 10) parts.push('<div class="dim small">' + t("det.conflicts_more", { n: d.conflicts.length - 10 }) + "</div>");
-            parts.push('<div style="margin-top:10px"><button id="session-conflicts-clear" class="btn sm">' + t("det.conflicts_clear") + "</button></div>");
+            parts.push('<div class="detail-note"><button id="session-conflicts-clear" class="btn sm">' + t("det.conflicts_clear") + "</button></div>");
             parts.push("</div></div>");
         }
         parts.push("</div>");
@@ -3135,8 +3018,8 @@ export const WEB_CLIENT = `(function () {
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + t("det.handoff_hint") + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
-        parts.push('<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap"><button id="handoff-copy-md" class="btn sm">' + t("det.handoff_copy_md") + '</button><button id="handoff-dl" class="btn sm">' + t("det.handoff_download") + "</button></div>");
-        if (d.handoffTruncated) parts.push('<div class="banner warn show" style="margin:0 0 10px">' + t("det.handoff_truncated") + "</div>");
+        parts.push('<div class="toolbar handoff-actions"><button id="handoff-copy-md" class="btn sm">' + t("det.handoff_copy_md") + '</button><button id="handoff-dl" class="btn sm">' + t("det.handoff_download") + "</button></div>");
+        if (d.handoffTruncated) parts.push('<div class="banner warn show">' + t("det.handoff_truncated") + "</div>");
         if (d.handoffMd) parts.push('<div class="handoff">' + renderHandoffMd(d.handoffMd) + "</div>");
         else if (d.handoffHtml) parts.push('<div class="handoff">' + d.handoffHtml + "</div>");
         else parts.push('<div class="dim small">' + t("common.empty") + "</div>");
@@ -3144,27 +3027,43 @@ export const WEB_CLIENT = `(function () {
         parts.push("</div>");
         return parts.join("");
     }
-    let detailRequest = 0;
+    // Keep reads, local actions and exports attached to the detail instance
+    // that created them, even if the user returns to the same id later.
+    let detailRead = null;
+    function ownsDetail(op) {
+        return op && op === detailRead && op.id === activeDetail && op.hash === location.hash;
+    }
+    function discardDetail() {
+        cancelChartBrushes();
+        cancelRawReads();
+        if (detailRead?.controller) detailRead.controller.abort();
+        detailRead = null;
+        lastMapSig = "";
+    }
     async function loadDetail(id) {
-        const request = ++detailRequest;
+        discardDetail();
+        const op = { id, hash: location.hash, controller: typeof AbortController === "function" ? new AbortController() : null };
+        detailRead = op;
         const host = $("session-detail-view");
-        host.innerHTML = '<div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div>";
-        let d = null;
-        try {
-            d = await json(API_ROOT + "/sessions/" + encodeURIComponent(id) + "/detail");
-        } catch (e) {
-            if (request !== detailRequest) return;
-            if (e.status !== 404) {
-                host.textContent = friendlyMsg(e);
-                return;
-            }
+        const back = '<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>";
+        host.innerHTML = back + '<div class="empty" role="status"><span class="spin"></span> ' + t("common.loading") + "</div>";
+        function failed(message) {
+            host.innerHTML = back + '<div class="empty"><p role="alert">' + escapeHtml(message) + '</p>'
+                + '<button type="button" id="detail-retry" class="btn">' + t("data.retry") + '</button></div>';
+            $("detail-retry")?.addEventListener("click", () => { if (ownsDetail(op)) void loadDetail(id); });
         }
-        if (request !== detailRequest) return;
-        if (!d) {
-            host.innerHTML = '<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>"
-                + '<div class="card" style="margin-top:12px"><div class="card-b"><div class="empty"><div class="big">🔍</div>' + t("det.not_found") + "<br>" + t("det.not_found_hint") + "</div></div></div>";
+        let d;
+        try {
+            d = await json(API_ROOT + "/sessions/" + encodeURIComponent(id) + "/detail", op.controller ? { signal: op.controller.signal } : {});
+        } catch (e) {
+            if (!ownsDetail(op)) return;
+            if (e.status === 404) {
+                host.innerHTML = back + '<div class="empty" role="status">' + t("det.not_found") + "<br>" + t("det.not_found_hint") + "</div>";
+            } else failed(e.name === "AbortError" ? t("data.timeout") : t("data.unavailable"));
             return;
         }
+        if (!ownsDetail(op)) return;
+        if (!d || d.id !== id) { failed(t("data.unavailable")); return; }
         try {
             host.innerHTML = buildDetailHtml(d);
             bindHandoffActions(d);
@@ -3180,13 +3079,17 @@ export const WEB_CLIENT = `(function () {
             const cc = $("session-conflicts-clear");
             if (cc) {
                 cc.addEventListener("click", async () => {
+                    if (!ownsDetail(op) || cc.disabled) return;
+                    if (typeof confirm !== "function" || !confirm(t("det.conflicts_confirm"))) return;
                     busy(cc, true);
                     try {
-                        await json(API_ROOT + "/conflicts/clear?session=" + encodeURIComponent(id), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+                        const result = await json(API_ROOT + "/conflicts/clear?session=" + encodeURIComponent(id), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+                        if (!ownsDetail(op)) return;
+                        if (!result?.ok) { toast(t("det.conflicts_failed"), "err"); return; }
                         toast(t("det.conflicts_cleared"), "ok");
                         await loadDetail(id);
                     } catch (e) {
-                        toast(e.message, "err");
+                        if (ownsDetail(op)) toast(t("det.conflicts_failed"), "err");
                     } finally {
                         busy(cc, false);
                     }
@@ -3195,42 +3098,10 @@ export const WEB_CLIENT = `(function () {
             const tc = $("title-copy");
             if (tc && d.title) tc.addEventListener("click", () => copyText(d.title, tc));
         } catch (e) {
-            host.innerHTML = '<a class="btn sm" href="#/sessions">' + t("common.back") + '</a><div class="card" style="margin-top:12px"><div class="card-b"><div class="empty">⚠️ ' + escapeHtml(e.message) + "</div></div></div>";
+            failed(t("data.unavailable"));
         }
     }
-    // Shared clipboard feedback: never swap the label — green state plus a transient
-    // “copied” bubble above the control so success is unmistakable.
-    function copiedHint(el) {
-        if (!el || !el.getBoundingClientRect) return;
-        const r = el.getBoundingClientRect();
-        const tip = document.createElement("span");
-        tip.className = "copied-hint";
-        tip.textContent = t("common.copied_hint");
-        tip.style.left = Math.max(60, Math.min(window.innerWidth - 60, r.left + r.width / 2)) + "px";
-        tip.style.top = Math.max(4, r.top - 38) + "px";
-        document.body.appendChild(tip);
-        setTimeout(() => { if (tip.parentNode) tip.parentNode.removeChild(tip); }, 1400);
-    }
-    function flashCopied(el) {
-        if (!el || !el.classList) return;
-        el.classList.add("copied");
-        setTimeout(() => { el.classList.remove("copied"); }, 1200);
-        copiedHint(el);
-    }
-    function copyText(text, btn) {
-        const done = () => flashCopied(btn);
-        const fallback = () => {
-            const ta = document.createElement("textarea");
-            ta.value = text;
-            document.body.appendChild(ta);
-            ta.select();
-            try { document.execCommand("copy"); } catch (e) {}
-            ta.remove();
-            done();
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done).catch(fallback);
-        else fallback();
-    }
+    const copyText = (${WEB_CLIENT_COPY})(t, toast);
     // #3040: generic report wiring shared by every warning banner — fetches the
     // topic's diagnostics report and binds #report-copy-btn (clipboard) +
     // #report-issue-link (prefilled GitHub issue) inside the given container.
@@ -3321,27 +3192,33 @@ export const WEB_CLIENT = `(function () {
         });
     }
     function bindSessionReportActions(d) {
+        const owner = detailRead;
         var mdBtn = $("sessrpt-md"), pngBtn = $("sessrpt-png");
         if (!mdBtn && !pngBtn) return;
         var safeId = String(d.id).replace(/[^A-Za-z0-9._-]/g, "_");
         var base = "billion-context-report-" + safeId;
         var q = "session=" + encodeURIComponent(d.id) + "&mask=on&lang=" + locale;
         if (mdBtn) mdBtn.addEventListener("click", async function () {
+            if (!ownsDetail(owner) || owner.id !== d.id) return;
             busy(mdBtn, true);
             try {
-                var r = await json(API_ROOT + "/session-report?format=md&" + q);
+                var r = await json(API_ROOT + "/session-report?format=md&" + q, { signal: owner.controller?.signal });
+                if (!ownsDetail(owner)) return;
                 if (!r || typeof r.md !== "string") throw new Error("no report");
                 downloadUrl(URL.createObjectURL(new Blob([r.md], { type: "text/markdown;charset=utf-8" })), base + ".md");
-            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(mdBtn, false); }
+            } catch (e) { if (ownsDetail(owner)) toast(t("data.unavailable"), "err"); } finally { busy(mdBtn, false); }
         });
         if (pngBtn) pngBtn.addEventListener("click", async function () {
+            if (!ownsDetail(owner) || owner.id !== d.id) return;
             busy(pngBtn, true);
             try {
-                var r = await json(API_ROOT + "/session-report?format=svg&" + q);
+                var r = await json(API_ROOT + "/session-report?format=svg&" + q, { signal: owner.controller?.signal });
+                if (!ownsDetail(owner)) return;
                 if (!r || !r.svg) throw new Error("no report");
                 var blob = await svgToPngBlob(r.svg, r.w || 920, r.h || 800);
+                if (!ownsDetail(owner)) return;
                 downloadUrl(URL.createObjectURL(blob), base + ".png");
-            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(pngBtn, false); }
+            } catch (e) { if (ownsDetail(owner)) toast(t("data.unavailable"), "err"); } finally { busy(pngBtn, false); }
         });
     }
     function bindBlocksActions(d) {
@@ -3371,7 +3248,13 @@ export const WEB_CLIENT = `(function () {
         if (!tabs) return;
         const panes = document.querySelectorAll("#session-detail-view .det-pane");
         const show = (want) => {
-            tabs.querySelectorAll(".det-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-pane") === want));
+            if (want !== "overview") cancelChartBrushes();
+            if (want !== "blocks") cancelRawReads();
+            tabs.querySelectorAll(".det-tab").forEach((b) => {
+                const selected = b.getAttribute("data-pane") === want;
+                b.classList.toggle("active", selected);
+                b.setAttribute("aria-pressed", String(selected));
+            });
             panes.forEach((p) => { p.hidden = p.getAttribute("data-pane") !== want; });
         };
         tabs.querySelectorAll(".det-tab").forEach((btn) => {
@@ -3408,75 +3291,91 @@ export const WEB_CLIENT = `(function () {
             btn.textContent = clamped ? t("det.tree_sum_more") : t("det.tree_sum_less");
         });
     }
+    // The two block views share one box. Keep a distinct owner per box so
+    // late success, error and cleanup cannot touch a newer choice.
+    const rawReads = new Map();
+    function cancelRawReads(scope) {
+        for (const [box, read] of rawReads) {
+            if (scope && box !== scope && !scope.contains(box)) continue;
+            rawReads.delete(box);
+            read.controller?.abort();
+            read.btn.setAttribute("aria-busy", "false");
+            box.hidden = true;
+            box.setAttribute("data-state", "idle");
+            box.textContent = "";
+        }
+    }
+    async function toggleRaw(btn, box, view, url) {
+        if (!box) return;
+        if (box.getAttribute("data-state") === "ok") {
+            if (!box.hidden && box.getAttribute("data-view") === view) { box.hidden = true; return; }
+            if (box.getAttribute("data-view") === view) { box.hidden = false; return; }
+        }
+        const pending = rawReads.get(box);
+        if (pending) {
+            cancelRawReads(box);
+            if (pending.btn === btn) return;
+        }
+        const read = { btn, controller: typeof AbortController === "function" ? new AbortController() : null };
+        rawReads.set(box, read);
+        btn.setAttribute("aria-busy", "true");
+        box.setAttribute("data-view", view);
+        box.setAttribute("data-state", "loading");
+        box.hidden = false;
+        box.innerHTML = '<div class="empty small" role="status"><span class="spin"></span> ' + t("common.loading") + "</div>";
+        try {
+            const r = await json(url, { signal: read.controller?.signal });
+            if (rawReads.get(box) !== read) return;
+            const meta = view === "message"
+                ? (r.toolName ? escapeHtml(r.toolName) + " · " : "") + escapeHtml(fmtB(r.totalBytes))
+                : escapeHtml(t("det.tree_orig_meta", { n: r.count, b: fmtB(r.totalBytes) }));
+            const truncated = r.truncated ? ' <span class="warn-text">' + escapeHtml(t("det.tree_orig_truncated", { b: fmtB(r.bytes) })) + "</span>" : "";
+            box.innerHTML = '<div class="blk-content-meta mono small">' + meta + truncated + '</div><pre class="blk-content-pre mono small">' + escapeHtml(r.text) + "</pre>";
+            box.setAttribute("data-state", "ok");
+        } catch (e) {
+            if (rawReads.get(box) !== read) return;
+            box.setAttribute("data-state", "err");
+            const msg = String(e.message || e);
+            const key = msg.includes("no-content-snapshot") ? "det.tree_orig_missing"
+                : msg.includes("unknown-message") ? "det.tree_msg_gone"
+                : e.name === "AbortError" ? "data.timeout" : "data.unavailable";
+            box.innerHTML = '<div class="dim small" role="alert">' + escapeHtml(t(key)) + "</div>";
+        } finally {
+            if (rawReads.get(box) === read) {
+                rawReads.delete(box);
+                btn.setAttribute("aria-busy", "false");
+            }
+        }
+    }
     function bindBlockContentActions(d, root) {
         const scope = root || document;
+        const base = API_ROOT + "/sessions/" + encodeURIComponent(d.id);
         scope.querySelectorAll(".blk-content-btn").forEach((btn) => {
-            btn.addEventListener("click", async (ev) => {
+            btn.addEventListener("click", (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
                 const bid = btn.getAttribute("data-bid") || "";
                 const view = btn.getAttribute("data-view") === "full" ? "full" : "one";
-                // #4608: classic list rows and the side panels share the
-                // .blk-content class, so resolve the target box inside the
-                // button's own card — getElementById would grab whichever
-                // card happens to come first.
-                const hostEl = btn.closest(".bd-panel") || btn.closest(".block-item");
-                const box = hostEl ? hostEl.querySelector(":scope > .blk-content") : null;
-                if (!box) return;
-                // #4173 review: pressing the same button again collapses the
-                // raw view (it used to be one-way, so users were stuck).
-                if (!box.hidden && box.getAttribute("data-view") === view) { box.hidden = true; return; }
-                if (box.getAttribute("data-state") === "ok" && box.getAttribute("data-view") === view) { box.hidden = false; return; }
-                box.hidden = false;
-                box.setAttribute("data-state", "loading");
-                box.innerHTML = '<div class="empty small"><span class="spin"></span> ' + t("common.loading") + "</div>";
-                busy(btn, true);
-                try {
-                    const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/block-content?blockId=" + encodeURIComponent(bid) + "&view=" + view);
-                    box.setAttribute("data-state", "ok");
-                    box.setAttribute("data-view", view);
-                    const head = '<div class="blk-content-meta mono small">' + escapeHtml(t("det.tree_orig_meta", { n: r.count, b: fmtB(r.totalBytes) })) + (r.truncated ? ' <span class="warn-text">' + escapeHtml(t("det.tree_orig_truncated", { b: fmtB(r.bytes) })) + "</span>" : "") + "</div>";
-                    box.innerHTML = head + '<pre class="blk-content-pre mono small">' + escapeHtml(r.text) + "</pre>";
-                } catch (e) {
-                    box.setAttribute("data-state", "err");
-                    const msg = String(e && e.message ? e.message : e);
-                    box.innerHTML = '<div class="dim small">' + escapeHtml(msg.indexOf("no-content-snapshot") >= 0 ? t("det.tree_orig_missing") : msg) + "</div>";
-                } finally {
-                    busy(btn, false);
-                }
+                // #4608: list and side panel can contain the same block.
+                const card = btn.closest(".bd-panel") || btn.closest(".block-item");
+                const box = card?.querySelector(":scope > .blk-content");
+                void toggleRaw(btn, box, view, base + "/block-content?blockId=" + encodeURIComponent(bid) + "&view=" + view);
             });
         });
-        // #3917: message leaves — first click fetches that one message's text.
         scope.querySelectorAll(".msg-row").forEach((btn) => {
-            btn.addEventListener("click", async (ev) => {
+            btn.addEventListener("click", (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
-                const row = btn.closest("li");
-                const box = row ? row.querySelector(".msg-body") : null;
-                if (!box) return;
-                if (!box.hidden) { box.hidden = true; return; }
-                if (box.getAttribute("data-state") === "ok") { box.hidden = false; return; }
-                box.hidden = false;
-                box.setAttribute("data-state", "loading");
-                box.innerHTML = '<div class="empty small"><span class="spin"></span> ' + t("common.loading") + "</div>";
-                try {
-                    const ref = btn.getAttribute("data-ref") || "";
-                    const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/message?ref=" + encodeURIComponent(ref));
-                    box.setAttribute("data-state", "ok");
-                    const meta = '<div class="blk-content-meta mono small">' + (r.toolName ? escapeHtml(r.toolName) + " · " : "") + escapeHtml(fmtB(r.totalBytes)) + (r.truncated ? ' <span class="warn-text">' + escapeHtml(t("det.tree_orig_truncated", { b: fmtB(r.bytes) })) + "</span>" : "") + "</div>";
-                    box.innerHTML = meta + '<pre class="blk-content-pre mono small">' + escapeHtml(r.text) + "</pre>";
-                } catch (e) {
-                    box.setAttribute("data-state", "err");
-                    const msg = String(e && e.message ? e.message : e);
-                    box.innerHTML = '<div class="dim small">' + escapeHtml(msg.indexOf("unknown-message") >= 0 ? t("det.tree_msg_gone") : msg) + "</div>";
-                }
+                const ref = btn.getAttribute("data-ref") || "";
+                const box = btn.closest("li")?.querySelector(".msg-body");
+                void toggleRaw(btn, box, "message", base + "/message?ref=" + encodeURIComponent(ref));
             });
         });
         // #4173 review: classic list rows start collapsed — measure each
         // row's clamp once on first expand (panels get the same treatment
         // on selection).
         if (!root) document.querySelectorAll("#tree-list .block-node").forEach((row) => {
-            row.addEventListener("toggle", () => { if (row.open) fixSumClamp(row); });
+            row.addEventListener("toggle", () => { if (row.open) fixSumClamp(row); else cancelRawReads(row); });
         });
     }
     // #4608: master-detail pane binder — the left frame shows the
@@ -3606,7 +3505,12 @@ export const WEB_CLIENT = `(function () {
             const panelsHost = $("bd-panels");
             let found = null;
             if (panelsHost) {
-                panelsHost.querySelectorAll(".bd-panel").forEach(function (pn) { const on = pn.getAttribute("data-bid") === bid; pn.hidden = !on; if (on) found = pn; });
+                panelsHost.querySelectorAll(".bd-panel").forEach(function (pn) {
+                    const on = pn.getAttribute("data-bid") === bid;
+                    pn.hidden = !on;
+                    if (on) found = pn;
+                    else cancelRawReads(pn);
+                });
                 if (!found && bid && blockIdxById[bid]) {
                     const rec = blockIdxById[bid], wrap = document.createElement("div");
                     wrap.innerHTML = sidePanelHtml(rec.b, rec.idx);
@@ -3624,6 +3528,8 @@ export const WEB_CLIENT = `(function () {
             return el;
         }
         function setMode(m) {
+            const leaving = m === "tree" ? listView : sideEl;
+            if (leaving) cancelRawReads(leaving);
             st.mode = m;
             try { sessionStorage.setItem("bili-tree-mode", m); } catch (e) {}
             graphView.hidden = m !== "tree";
@@ -3633,7 +3539,11 @@ export const WEB_CLIENT = `(function () {
             if (gridEl) gridEl.classList.toggle("list-mode", m === "list");
             if (sideEl) sideEl.hidden = m !== "tree";
             if (hintEl) hintEl.textContent = m === "tree" ? t("det.tree_interact") : t("det.tree_list_hint");
-            btns.forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-mode") === m); });
+            btns.forEach(function (b) {
+                const selected = b.getAttribute("data-mode") === m;
+                b.classList.toggle("active", selected);
+                b.setAttribute("aria-pressed", String(selected));
+            });
         }
         btns.forEach(function (b) {
             b.addEventListener("click", function (ev) { ev.preventDefault(); setMode(b.getAttribute("data-mode") === "list" ? "list" : "tree"); });
@@ -3689,20 +3599,16 @@ export const WEB_CLIENT = `(function () {
         const copyB = $("cacherpt-copy");
         const dlB = $("cacherpt-dl");
         if (!copyB || !dlB) return;
-        const grab = async () => {
-            const r = await json(API_ROOT + "/cache-report?session=" + encodeURIComponent(d.id));
+        const grab = async signal => {
+            const r = await json(API_ROOT + "/cache-report?session=" + encodeURIComponent(d.id), { signal });
             const rep = r && Array.isArray(r.reports) && r.reports[0] ? r.reports[0].report : null;
             if (!rep) throw new Error("no cache report for this session yet");
             return rep;
         };
         copyB.addEventListener("click", async () => {
             busy(copyB, true);
-            try {
-                const md = await grab();
-                try { await navigator.clipboard.writeText(md); }
-                catch (e) { const ta = document.createElement("textarea"); ta.value = md; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
-                flashCopied(copyB);
-            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(copyB, false); }
+            try { await copyText(grab, copyB); }
+            finally { busy(copyB, false); }
         });
         dlB.addEventListener("click", async () => {
             busy(dlB, true);
@@ -3738,21 +3644,7 @@ export const WEB_CLIENT = `(function () {
             return;
         }
         const md = d.handoffMd;
-        if (copyBtn) copyBtn.addEventListener("click", () => {
-            const done = () => flashCopied(copyBtn);
-            const fallback = () => {
-                const ta = document.createElement("textarea");
-                ta.value = md;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                try { document.execCommand("copy"); done(); } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); }
-                ta.remove();
-            };
-            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(md).then(done, fallback);
-            else fallback();
-        });
+        if (copyBtn) copyBtn.addEventListener("click", () => copyText(md, copyBtn));
         if (dlBtn) dlBtn.addEventListener("click", () => {
             const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
             const a = document.createElement("a");
@@ -3765,159 +3657,12 @@ export const WEB_CLIENT = `(function () {
         });
     }
 
-    async function loadConfig(opts) {
-        const scope = (opts && opts.scope) || "all";
-        let preservedFileDraft = false;
-        let preservedPricingDraft = false;
-        try {
-            const cfg = await json(API_ROOT + "/config");
-            const cfgPathEl = $("cfg-path");
-            if (cfgPathEl) cfgPathEl.textContent = cfg.path || t("common.empty");
-            const fileBtn = $("copy-cfg-file");
-            if (fileBtn && cfg.path) fileBtn.setAttribute("data-copy", cfg.path);
-            const errBox = $("cfg-parse-error");
-            if (cfg.parseError) {
-                errBox.hidden = false;
-                errBox.classList.add("show");
-                errBox.textContent = t("cfg.parse_error");
-            } else {
-                errBox.hidden = true;
-                errBox.classList.remove("show");
-                errBox.textContent = "";
-            }
-            // #1426: one raw config-file editor replaced the per-section JSON boxes
-            const fe = $("cfg-file-edit");
-            let val = typeof cfg.raw === "string" && cfg.raw.trim() ? cfg.raw : "";
-            if (!val) {
-                const o = {};
-                if (cfg.providers && typeof cfg.providers === "object" && Object.keys(cfg.providers).length) o.providers = cfg.providers;
-                if (cfg.upstreamProxyMode || cfg.upstreamProxy) { o.upstreamProxyMode = cfg.upstreamProxyMode || "auto"; if (cfg.upstreamProxy) o.upstreamProxy = cfg.upstreamProxy; }
-                if (cfg.compress && typeof cfg.compress === "object" && Object.keys(cfg.compress).length) o.compress = cfg.compress;
-                val = JSON.stringify(o, null, 2);
-            }
-            const partialScope = scope === "pricing" || scope === "upstream" || scope === "passthrough";
-            if (partialScope && ops.isFileDraftDirty()) {
-                preservedFileDraft = true;
-                ops.setFileSavedSnap(val);
-            } else {
-                if (fe) fe.value = val;
-                ops.setFileSavedSnap(fe ? fe.value : val);
-                hydrateQuickConfig(cfg);
-            }
-            const broken = Boolean(cfg.parseError);
-            ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-pricing"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
-            const ptState = $("pt-state");
-            const ptSource = $("pt-source");
-            const clearPt = $("clear-passthrough");
-            const pt = cfg.passthrough;
-            // #1426: passthrough shows where it came from; env-driven cannot be cleared from here
-            if (pt && pt.enabled) {
-                if (ptState) {
-                    ptState.className = "badge ok";
-                    ptState.textContent = t("cfg.pt_on");
-                }
-                if (ptSource) ptSource.textContent = pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file");
-                if (clearPt) clearPt.hidden = pt.source === "env";
-            } else {
-                if (ptState) {
-                    ptState.className = "badge disk";
-                    ptState.textContent = t("cfg.pt_off");
-                }
-                if (ptSource) ptSource.textContent = pt && pt.source ? (pt.source === "env" ? t("sys.pt_env") : t("sys.pt_file")) : "";
-                if (clearPt) clearPt.hidden = true;
-            }
-            if (scope === "all" || scope === "file" || scope === "upstream") loadUpstream(cfg);
-            const pricingDirty = ops.isPricingDraftDirty(pricingModels, syncPricingDraftFromDom);
-            if (scope === "all" || scope === "pricing") {
-                await loadPricing();
-            } else if (scope === "file") {
-                if (pricingDirty) preservedPricingDraft = true;
-                else await loadPricing();
-            } else if (pricingDirty) {
-                preservedPricingDraft = true;
-            }
-            refreshDirtyFlag();
-            return { preservedFileDraft, preservedPricingDraft };
-        } catch (e) {
-            toast(t("toast.failed", { msg: e.message }), "err");
-            return { preservedFileDraft, preservedPricingDraft };
-        }
-    }
-    // #4899: per-model billing price editor — GET /__bili/pricing renders one
-    // row per model the panel has seen (plus existing override keys); the
-    // models.dev registry defaults prefill the placeholders; Save PUTs
-    // {billing:{prices}} through the structured config section (hot-applied).
-    let pricingModels = [];
-    function priceBadge(m) {
-        if (m.override) return '<span class="badge ok">' + t("cfg.pricing_src_config") + "</span>";
-        if (m.price) return '<span class="badge disk">' + t("cfg.pricing_src_registry") + "</span>";
-        return '<span class="badge warn">' + t("cfg.pricing_src_none") + "</span>";
-    }
-    function priceInput(m, f, label) {
-        const ov = m.override && m.override[f] != null ? m.override[f] : "";
-        const def = m.price && m.price[f] != null ? m.price[f] : "";
-        return '<label style="flex:1;min-width:110px"><span class="dim small">' + label + '</span>'
-            + '<input class="field-input mono" data-f="' + f + '" value="' + escapeHtml(String(ov)) + '" placeholder="' + escapeHtml(String(def !== "" ? def : "—"))
-            + '" inputmode="decimal" spellcheck="false"></label>';
-    }
-    function syncPricingDraftFromDom() {
-        const host = $("pricing-fields");
-        if (!host) return;
-        const rows = host.querySelectorAll(".price-row");
-        if (!rows || !rows.length) return;
-        const byModel = new Map();
-        for (const m of pricingModels) byModel.set(m.model, m);
-        rows.forEach((row) => {
-            const model = row.getAttribute("data-model") || "";
-            const entry = byModel.get(model);
-            if (!entry) return;
-            const draft = {};
-            let hasAny = false;
-            for (const f of ["input", "output", "cacheRead", "cacheWrite"]) {
-                const el = row.querySelector('[data-f="' + f + '"]');
-                if (!el) continue;
-                const v = String(el.value || "").trim();
-                if (v !== "") {
-                    draft[f] = v;
-                    hasAny = true;
-                }
-            }
-            entry.override = hasAny ? draft : null;
-        });
-    }
-    function renderPricing() {
-        const host = $("pricing-fields");
-        if (!host) return;
-        if (!pricingModels.length) {
-            host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>";
-            ops.refreshPricingDirtyFlag(pricingModels);
-            return;
-        }
-        host.innerHTML = pricingModels.map((m) =>
-            '<div class="price-row" data-model="' + escapeHtml(m.model) + '" style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border,#e1e4e8)">'
-            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="mono small">' + escapeHtml(m.model) + "</span>" + priceBadge(m)
-            + '<button class="btn sm" data-del="1" title="' + escapeHtml(t("cfg.pricing_del")) + '">✕</button></div>'
-            + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
-            + priceInput(m, "input", t("cfg.pricing_input"))
-            + priceInput(m, "output", t("cfg.pricing_output"))
-            + priceInput(m, "cacheRead", t("cfg.pricing_cacheread"))
-            + priceInput(m, "cacheWrite", t("cfg.pricing_cachewrite"))
-            + "</div></div>").join("");
-        ops.refreshPricingDirtyFlag(pricingModels);
-    }
-    async function loadPricing() {
-        const host = $("pricing-fields");
-        if (!host) return;
-        try {
-            const data = await json(API_ROOT + "/pricing");
-            pricingModels = Array.isArray(data.models) ? data.models : [];
-            ops.setPricingSavedSnap(pricingModels);
-            renderPricing();
-        } catch (e) {
-            ops.resetPricingSnap();
-            host.innerHTML = '<span class="dim small">' + escapeHtml(t("toast.failed", { msg: e.message })) + "</span>";
-        }
-    }
+    const configEditor = (${WEB_CLIENT_CONFIG})({
+        $, API_ROOT, t, escapeHtml, json, toast, busy, parseConfigDraft, stripJsoncComments,
+        hydrateQuickConfig, syncQuickDraft: () => { if (onCfgFileDraftInput) onCfgFileDraftInput(); },
+        refreshDirtyFlag, renderRestartBanner, timeAgo
+    });
+    const loadConfig = configEditor.loadConfig;
     let onCfgFileDraftInput = null;
     function hydrateQuickConfig(cfg) {
         const box = $("quick-fields");
@@ -3993,21 +3738,19 @@ export const WEB_CLIENT = `(function () {
         const scopeNote = document.createElement("div");
         scopeNote.id = "quick-ag-scope";
         scopeNote.className = "banner info";
-        scopeNote.style.cssText = "margin:0;padding:8px 12px;font-size:12px";
         scopeNote.hidden = true;
         scopeNote.textContent = t("cfg.q_ag_scope");
         box.appendChild(scopeNote);
         const modelNote = document.createElement("div");
         modelNote.id = "quick-ag-model-note";
         modelNote.className = "banner warn";
-        modelNote.style.cssText = "margin:0;padding:8px 12px;font-size:12px";
         modelNote.hidden = true;
         box.appendChild(modelNote);
         const syncModelsRow = document.createElement("div");
-        syncModelsRow.style.cssText = "display:flex;gap:8px;align-items:center;font-size:12px";
+        syncModelsRow.className = "sync-models";
         syncModelsRow.hidden = true;
         const syncModelsLab = document.createElement("label");
-        syncModelsLab.style.cssText = "display:flex;gap:6px;align-items:center;cursor:pointer";
+        syncModelsLab.className = "check";
         const syncModelsInp = document.createElement("input");
         syncModelsInp.type = "checkbox";
         syncModelsInp.id = "quick-sync-model-overrides";
@@ -4016,7 +3759,7 @@ export const WEB_CLIENT = `(function () {
         syncModelsRow.appendChild(syncModelsLab);
         box.appendChild(syncModelsRow);
         const brokenNote = document.createElement("div");
-        brokenNote.style.cssText = "min-height:16px;font-size:12px;color:#cf222e";
+        brokenNote.className = "form-error small";
         box.appendChild(brokenNote);
         const qCtrls = [];
         qCtrls.push(syncModelsInp);
@@ -4026,9 +3769,7 @@ export const WEB_CLIENT = `(function () {
         }
         function freshDraft() {
             try {
-                const p = parseConfigDraft(fe && fe.value ? fe.value : "{}");
-                if (!p || typeof p !== "object" || Array.isArray(p)) return {};
-                return p;
+                return objOf(parseConfigDraft(fe.value));
             } catch (e) { quickBroken(true); return null; }
         }
         function syncAll() {
@@ -4059,7 +3800,7 @@ export const WEB_CLIENT = `(function () {
             rrRow.inp.checked = effectiveCompressVal(draft, "requireRecommendation") === true;
             const rawPack = effectiveCompressVal(draft, "promptPack");
             const pv = typeof rawPack === "string" ? rawPack : "default";
-            while (packSel.options.length > 0) packSel.removeChild(packSel.lastChild);
+            packSel.textContent = "";
             ["default", "lean"].forEach((name) => {
                 const o = document.createElement("option");
                 o.value = name;
@@ -4086,12 +3827,13 @@ export const WEB_CLIENT = `(function () {
             const rawPt = effectiveCompressVal(draft, "protectedTools");
             ptInp.value = Array.isArray(rawPt) ? rawPt.join(", ") : "";
             const nv = effectiveCompressVal(draft, "neverPreserveRecentTools");
-            neInp.value = Array.isArray(nv) ? nv.filter((x) => typeof x === "string").join(", ") : "";
+            neInp.value = Array.isArray(nv) ? (nv.length ? nv.filter((x) => typeof x === "string").join(", ") : "[]") : "";
         }
         function commit(mutate) {
             const fresh = freshDraft();
             if (fresh === null) return;
             draft = fresh;
+            if (!configEditor.allowQuickEdit(fe.value)) { syncAll(); return; }
             mutate(draft);
             if (fe) fe.value = JSON.stringify(draft, null, 2);
             quickBroken(false);
@@ -4100,16 +3842,14 @@ export const WEB_CLIENT = `(function () {
         }
         function row(id, label) {
             const w = document.createElement("div");
-            w.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+            w.className = "setting";
             const lab = document.createElement("label");
-            lab.style.cssText = "flex:0 1 auto;max-width:520px";
             const ctl = document.createElement("div");
-            ctl.style.flex = "0 0 auto";
             const inp = document.createElement("input");
             inp.type = "checkbox";
             inp.id = id;
             lab.appendChild(inp);
-            lab.append(document.createTextNode(" \u2009" + label));
+            lab.append(document.createTextNode(label));
             w.appendChild(lab);
             w.appendChild(ctl);
             box.appendChild(w);
@@ -4117,16 +3857,14 @@ export const WEB_CLIENT = `(function () {
         }
         function textRow(id, label, placeholder) {
             const w = document.createElement("div");
-            w.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+            w.className = "setting";
             const lab = document.createElement("label");
             lab.htmlFor = id;
-            lab.style.cssText = "flex:0 1 auto;max-width:520px";
             lab.textContent = label;
             const inp = document.createElement("input");
             inp.type = "text";
             inp.id = id;
             inp.className = "field-input mono";
-            inp.style.flex = "1 1 320px";
             inp.spellcheck = false;
             if (placeholder) inp.placeholder = placeholder;
             w.appendChild(lab);
@@ -4145,14 +3883,16 @@ export const WEB_CLIENT = `(function () {
         gcDaysInp.className = "field-input mono";
         gcDaysInp.min = "1";
         gcDaysInp.max = "365";
-        gcDaysInp.style.width = "74px";
         gcDaysInp.title = t("cfg.q_session_gc_days");
         qCtrls.push(gcDaysInp);
         const gcHint = document.createElement("span");
         gcHint.className = "dim small";
         gcHint.textContent = t("cfg.q_session_gc_hint");
-        gcRow.ctl.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap";
-        gcRow.ctl.append(gcDaysInp, gcHint);
+        gcRow.ctl.className = "toolbar gc-options";
+        const daysLabel = document.createElement("label");
+        daysLabel.htmlFor = gcDaysInp.id;
+        daysLabel.textContent = t("cfg.q_session_gc_days");
+        gcRow.ctl.append(daysLabel, gcDaysInp, gcHint);
         function syncSessionGc() {
             commit((d) => {
                 const days = Math.max(1, parseInt(gcDaysInp.value, 10) || 7);
@@ -4261,23 +4001,22 @@ export const WEB_CLIENT = `(function () {
         }));
         void tsRow.ctl;
         const pw = document.createElement("div");
-        pw.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+        pw.className = "setting";
         const plab = document.createElement("label");
         plab.htmlFor = "quick-pack";
-        plab.style.cssText = "flex:0 1 auto;max-width:520px";
         plab.textContent = t("cfg.q_pack");
         packSel.id = "quick-pack";
         pw.appendChild(plab);
         pw.appendChild(packSel);
         box.appendChild(pw);
         const packNote = document.createElement("div");
-        packNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
+        packNote.className = "setting-note";
         function updatePackNote() {
             if (packSel.value === "lean") packNote.textContent = t("cfg.q_pack_lean_desc");
             else if (packSel.value === "default") packNote.textContent = t("cfg.q_pack_default_desc");
             else packNote.textContent = t("cfg.q_pack_custom");
         }
-        box.appendChild(packNote);
+        pw.appendChild(packNote);
         packSel.addEventListener("change", () => commit((d) => {
             const target = ensureAgCompress(d);
             const topC = compressOf(d);
@@ -4294,20 +4033,19 @@ export const WEB_CLIENT = `(function () {
         nudge.type = "number";
         nudge.id = "quick-nudge";
         nudge.className = "field-input mono";
-        nudge.style.width = "140px";
         nudge.min = "1";
         nudge.step = "1000";
         nudge.spellcheck = false;
         qCtrls.push(nudge);
         const nnote = document.createElement("div");
-        nnote.style.cssText = "min-height:18px;font-size:12px;margin-top:2px";
+        nnote.className = "threshold-note small";
         function updateNudgeNote() {
             const v = parseInt(nudge.value, 10);
             nnote.textContent = "";
             nnote.style.color = "";
             if (!isNaN(v)) {
-                if (v < NUDGE_LOW) { nnote.textContent = t("cfg.q_nudge_low"); nnote.style.color = "#cf222e"; }
-                else if (v > NUDGE_HIGH) { nnote.textContent = t("cfg.q_nudge_high"); nnote.style.color = "#bf8700"; }
+                if (v < NUDGE_LOW) { nnote.textContent = t("cfg.q_nudge_low"); nnote.style.color = "var(--red)"; }
+                else if (v > NUDGE_HIGH) { nnote.textContent = t("cfg.q_nudge_high"); nnote.style.color = "var(--amber)"; }
             }
         }
         function syncNudge() {
@@ -4337,20 +4075,19 @@ export const WEB_CLIENT = `(function () {
             return b;
         }
         const nrow = document.createElement("div");
-        nrow.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+        nrow.className = "setting";
         const nlab = document.createElement("label");
         nlab.htmlFor = "quick-nudge";
-        nlab.style.cssText = "flex:0 1 auto;max-width:520px";
         nlab.textContent = t("cfg.q_nudge");
         const ng = document.createElement("div");
-        ng.style.cssText = "display:flex;gap:6px;align-items:center";
+        ng.className = "stepper";
         ng.appendChild(nudgeBtn("\u2212", -NUDGE_STEP));
         ng.appendChild(nudge);
         ng.appendChild(nudgeBtn("+", NUDGE_STEP));
         nrow.appendChild(nlab);
         nrow.appendChild(ng);
         const nwrap = document.createElement("div");
-        nwrap.style.cssText = "display:flex;flex-direction:column;gap:4px";
+        nwrap.className = "setting-group";
         nwrap.appendChild(nrow);
         nwrap.appendChild(nnote);
         box.appendChild(nwrap);
@@ -4372,7 +4109,6 @@ export const WEB_CLIENT = `(function () {
             inp.type = "number";
             inp.id = "quick-tiers-" + k;
             inp.className = "field-input mono";
-            inp.style.width = "84px";
             inp.min = "1";
             inp.step = String(NUDGE_STEP);
             inp.spellcheck = false;
@@ -4422,30 +4158,31 @@ export const WEB_CLIENT = `(function () {
             return b;
         }
         const trow = document.createElement("div");
-        trow.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+        trow.className = "setting";
         const tlab = document.createElement("label");
         tlab.htmlFor = "quick-tiers-t1";
-        tlab.style.cssText = "flex:0 1 auto;max-width:520px";
         tlab.textContent = t("cfg.q_tiers");
         const tg = document.createElement("div");
-        tg.style.cssText = "display:flex;gap:6px;align-items:center;flex-wrap:wrap";
-        ["t1", "t2", "t3"].forEach((k, i) => {
-            if (i > 0) tg.appendChild(document.createTextNode("/"));
+        tg.className = "tiers";
+        ["t1", "t2", "t3"].forEach((k) => {
+            const stepper = document.createElement("div");
+            stepper.className = "stepper";
             const tag = document.createElement("span");
-            tag.style.cssText = "font-size:12px;color:#57606a";
+            tag.className = "tier-name";
             tag.textContent = k.toUpperCase();
-            tg.appendChild(tag);
-            tg.appendChild(tierBtn(k, -NUDGE_STEP));
-            tg.appendChild(tierInps[k]);
-            tg.appendChild(tierBtn(k, NUDGE_STEP));
+            stepper.appendChild(tag);
+            stepper.appendChild(tierBtn(k, -NUDGE_STEP));
+            stepper.appendChild(tierInps[k]);
+            stepper.appendChild(tierBtn(k, NUDGE_STEP));
+            tg.appendChild(stepper);
         });
         trow.appendChild(tlab);
         trow.appendChild(tg);
         const twrap = document.createElement("div");
-        twrap.style.cssText = "display:flex;flex-direction:column;gap:4px";
+        twrap.className = "setting-group";
         twrap.appendChild(trow);
         const tnote = document.createElement("div");
-        tnote.style.cssText = "font-size:12px;color:#57606a";
+        tnote.className = "setting-note";
         tnote.textContent = t("cfg.q_tiers_desc");
         twrap.appendChild(tnote);
         box.appendChild(twrap);
@@ -4453,7 +4190,7 @@ export const WEB_CLIENT = `(function () {
         const ptInp = textRow("quick-ptools", t("cfg.q_ptools"), t("cfg.q_ptools_ph"));
         qCtrls.push(ptInp);
         const ptWarn = document.createElement("div");
-        ptWarn.style.cssText = "font-size:12px;color:#57606a";
+        ptWarn.className = "setting-note";
         ptWarn.textContent = t("cfg.q_ptools_warn");
         ptInp.parentElement.appendChild(ptWarn);
         ptInp.addEventListener("change", () => commit((d) => {
@@ -4471,7 +4208,6 @@ export const WEB_CLIENT = `(function () {
         const prm = textRow("quick-prm", t("cfg.q_prm"), t("cfg.q_prm_ph"));
         prm.type = "number";
         prm.min = "1";
-        prm.style.flex = "0 0 140px";
         qCtrls.push(prm);
         prm.addEventListener("change", () => commit((d) => {
             const target = ensureAgCompress(d);
@@ -4489,7 +4225,10 @@ export const WEB_CLIENT = `(function () {
         const sumfloor = textRow("quick-sumfloor", t("cfg.q_sumfloor"), t("cfg.q_sumfloor_ph"));
         sumfloor.type = "number";
         sumfloor.min = "0";
-        sumfloor.style.flex = "0 0 140px";
+        const floorNote = document.createElement("div");
+        floorNote.className = "setting-note";
+        floorNote.textContent = t("cfg.q_sumfloor_note");
+        sumfloor.parentElement.appendChild(floorNote);
         qCtrls.push(sumfloor);
         sumfloor.addEventListener("change", () => commit((d) => {
             const target = ensureAgCompress(d);
@@ -4504,51 +4243,39 @@ export const WEB_CLIENT = `(function () {
                 cleanupEmptyCompress(d);
             }
         }));
-        const NEVER_DEFAULT = ["decompress", "search_context", "read", "bash"];
         const neInp = textRow("quick-never", t("cfg.q_never"), t("cfg.q_never_ph"));
         qCtrls.push(neInp);
         const neNote = document.createElement("div");
-        neNote.style.cssText = "font-size:12px;color:#57606a";
+        neNote.className = "setting-note";
         neNote.textContent = t("cfg.q_never_note");
         neInp.parentElement.appendChild(neNote);
         neInp.addEventListener("change", () => commit((d) => {
-            const list = neInp.value.split(",").map((s) => s.trim()).filter(Boolean);
-            const sameAsDefault = list.length === NEVER_DEFAULT.length && NEVER_DEFAULT.every((x) => list.indexOf(x) >= 0);
+            // Only an unset field inherits. Preserve explicit overrides even if
+            // they happen to match the kernel defaults of a particular build.
+            const value = neInp.value.trim();
+            const list = value.split(",").map((s) => s.trim()).filter(Boolean);
             const target = ensureAgCompress(d);
-            const topC = compressOf(d);
-            const topHas = Boolean(topC && topC !== target && Array.isArray(topC.neverPreserveRecentTools) && topC.neverPreserveRecentTools.length > 0);
-            if (list.length === 0 || sameAsDefault) {
-                if (topHas) target.neverPreserveRecentTools = list.length === 0 ? [] : NEVER_DEFAULT.slice();
-                else delete target.neverPreserveRecentTools;
+            if (list.length === 0) {
+                delete target.neverPreserveRecentTools;
                 cleanupEmptyCompress(d);
             } else {
-                target.neverPreserveRecentTools = list;
+                target.neverPreserveRecentTools = value === "[]" ? [] : list;
             }
         }));
         const moreA = document.createElement("a");
         moreA.href = t("cfg.q_more_url");
         moreA.target = "_blank";
         moreA.rel = "noopener";
-        moreA.style.cssText = "font-size:12px;color:#0969da";
+        moreA.className = "more-link";
         moreA.textContent = t("cfg.q_more");
         box.appendChild(moreA);
-        onCfgFileDraftInput = () => quickBroken(freshDraft() === null);
+        onCfgFileDraftInput = () => {
+            const next = freshDraft();
+            quickBroken(!next);
+            if (next) { draft = next; syncAll(); }
+        };
         syncAll();
     }
-    async function loadUpstream(cfg) {
-        let up = null;
-        try { up = await json(API_ROOT + "/upstream"); } catch (e) {}
-        // #1426: mode/proxy are editable form fields again, not read-only labels
-        const mode = (up && up.mode) || cfg.upstreamProxyMode || "auto";
-        document.querySelectorAll('input[name="proxy-mode"]').forEach((el) => { el.checked = el.value === mode; });
-        const pu = $("proxy-url");
-        if (pu) pu.value = ((up && up.proxy) || cfg.upstreamProxy || "").replace(new RegExp("/+$"), "");
-        const st = $("up-state");
-        if (up && up.connected === true) { st.className = "badge ok"; st.textContent = "ok · " + (up.checkedAt ? timeAgo(up.checkedAt) : ""); }
-        else if (up && up.connected === false) { st.className = "badge warn"; st.textContent = up.error ? String(up.error) : "error"; }
-        else { st.className = "badge disk"; st.textContent = t("cfg.untested"); }
-    }
-
     function applyLogFilter(hq) {
         let q = "", lvl = "";
         try {
@@ -4567,16 +4294,34 @@ export const WEB_CLIENT = `(function () {
         else if (ctxChk && ctxChk.checked) parts.push("ctx=3");
         return parts.length ? "&" + parts.join("&") : "";
     }
-    let logRequest = 0;
+    let logTimer = null;
+    let logRequest = null;
+    let logQuery = null;
+    function cancelLogRead() {
+        clearTimeout(logTimer);
+        logTimer = null;
+        logRequest?.controller?.abort();
+        logRequest = null;
+    }
+    function pendingLogs() {
+        logQuery = null;
+        $("log-count").textContent = "";
+        $("log-body").textContent = t("common.loading");
+    }
     async function loadLogs() {
-        const request = ++logRequest;
         const qEl = $("log-search");
-        if (!qEl || !$("log-body")) return true;
+        if (!qEl || !$("log-body") || current !== "logs") return true;
+        cancelLogRead();
         const q = (qEl.value || "").trim();
+        const linesSel = $("log-lines");
+        const query = "?q=" + encodeURIComponent(q) + "&lines=" + (linesSel ? linesSel.value : "500") + logViewExtras();
+        if (logQuery !== query) pendingLogs();
+        const request = { controller: typeof AbortController === "function" ? new AbortController() : null };
+        logRequest = request;
         try {
-            const linesSel = $("log-lines");
-            const d = await json(API_ROOT + "/logs?q=" + encodeURIComponent(q) + "&lines=" + (linesSel ? linesSel.value : "500") + logViewExtras());
+            const d = await json(API_ROOT + "/logs" + query, { signal: request.controller?.signal });
             if (request !== logRequest) return true;
+            logQuery = query;
             $("log-path").textContent = d.path || t("logs.empty");
             $("copy-log-path").dataset.copy = d.path || "";
             $("log-count").textContent = d.total > 0
@@ -4598,13 +4343,16 @@ export const WEB_CLIENT = `(function () {
             return true;
         } catch (e) {
             if (request !== logRequest) return true;
-            lastErrMsg = friendlyMsg(e);
-            $("log-body").textContent = lastErrMsg;
+            $("log-count").textContent = "";
+            $("log-body").textContent = e.name === "AbortError" ? t("data.timeout") : t("data.unavailable");
             return false;
+        } finally {
+            if (request === logRequest) logRequest = null;
         }
     }
 
     function route() {
+        clearTimeout(rowNavTimer);
         const hash = location.hash || "#/overview";
         const qi = hash.indexOf("?");
         const hbase = qi < 0 ? hash : hash.slice(0, qi);
@@ -4619,120 +4367,90 @@ export const WEB_CLIENT = `(function () {
             const ses = hash.match(new RegExp("^#/sessions(?:/(.+))?$")) || hash.match(new RegExp("^#/session/(.+)$"));
             if (ses) {
                 name = "sessions";
-                if (ses[1]) detailId = decodeURIComponent(ses[1]);
+                if (ses[1]) {
+                    try { detailId = decodeURIComponent(ses[1]); }
+                    catch {
+                        window.history?.replaceState(null, "", "#/sessions");
+                        toast(t("det.not_found"), "err");
+                    }
+                }
             }
         }
+        if (current === "logs") cancelLogRead();
+        const previousDetail = activeDetail;
+        if (current === "sessions" && !activeDetail) sessionList.leave();
+        if (activeDetail) discardDetail();
+        activeDetail = detailId;
+        ++routeVersion;
+        ++overviewRequest;
+        overviewPending = false;
+        pollFailures = 0;
+        nextPollAt = 0;
+        hideDataError();
         PAGES.forEach((p) => {
             const sec = $("page-" + p);
             if (sec) sec.hidden = p !== name;
         });
-        document.querySelectorAll(".nav a[data-nav]").forEach((a) => a.classList.toggle("active", a.getAttribute("data-nav") === name));
+        document.querySelectorAll(".nav a[data-nav]").forEach((a) => {
+            const selected = a.getAttribute("data-nav") === name;
+            a.classList.toggle("active", selected);
+            a.setAttribute("aria-current", selected ? "page" : "false");
+        });
         current = name;
         if (name === "overview") loadOverview();
-        else if (name === "sessions") loadSessions(detailId);
+        else if (name === "sessions") loadSessions(detailId, previousDetail);
         else if (name === "config") loadConfig();
         else if (name === "logs") loadLogs();
     }
     window.addEventListener("hashchange", route);
-    // #2489: Esc resets a zoomed trajectory view from anywhere on the page.
-    document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") chartZooms.forEach((z) => { if (z.range) z.setRange(null); }); });
+    window.addEventListener("blur", cancelChartBrushes);
+    window.addEventListener("pagehide", cancelChartBrushes);
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+        document.addEventListener(type, ev => { if (ev.pointerType === "mouse") cancelChartBrushes(); });
+    }
+    // Esc must cancel a pending brush even before it has a committed range.
+    document.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Escape") return;
+        if (chartZooms.some(z => z.drag)) cancelChartBrushes();
+        else chartZooms.forEach(z => z.setRange(null));
+    });
 
     function initStaticHandlers() {
+        $("bili-retry")?.addEventListener("click", async () => {
+            const btn = $("bili-retry");
+            busy(btn, true);
+            try { await poll(true); } finally { busy(btn, false); }
+        });
+        $("ag-health-retry")?.addEventListener("click", async () => {
+            const btn = $("ag-health-retry");
+            busy(btn, true);
+            try { await loadDashboardHealth(); } finally { busy(btn, false); }
+        });
         const themeBtn = $("theme-toggle");
         if (themeBtn) themeBtn.addEventListener("click", () => {
             const next = curTheme() === "dark" ? "light" : "dark";
             document.documentElement.setAttribute("data-theme", next);
             try { localStorage.setItem("bili-theme", next); } catch (e) {}
-            applyThemeBtnIcon();
         });
         const agDiagCopyBtn = $("ag-diag-copy-btn");
         if (agDiagCopyBtn) agDiagCopyBtn.addEventListener("click", async () => {
             busy(agDiagCopyBtn, true);
             try {
-                const r = await json(API_ROOT + "/diagnostics");
-                const txt = (r && typeof r.blob === "string") ? r.blob : JSON.stringify(r, null, 2);
-                if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
-                else { const ta = document.createElement("textarea"); ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
-                toast(t("ov.ag_diag_copied"), "ok"); flashCopied(agDiagCopyBtn);
-            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(agDiagCopyBtn, false); }
+                await copyText(async signal => (await json(API_ROOT + "/diagnostics", { signal }))?.blob, agDiagCopyBtn);
+            } finally { busy(agDiagCopyBtn, false); }
         });
-        const reloadDiskBtn = $("reload-config-disk");
-        if (reloadDiskBtn) reloadDiskBtn.addEventListener("click", async () => {
-            busy(reloadDiskBtn, true);
-            try {
-                const r = await json(API_ROOT + "/config/reload", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-                const needRestart = Boolean(r && r.configRestartRequired);
-                renderRestartBanner(needRestart);
-                toast(t(needRestart ? "cfg.reloaded_restart" : "cfg.reloaded"), "ok"); loadConfig();
-            } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(reloadDiskBtn, false); }
-        });
-        const agBackupBtn = $("ag-backup-btn");
-        if (agBackupBtn) agBackupBtn.addEventListener("click", async () => {
-            busy(agBackupBtn, true);
-            try {
-                const r = await json(API_ROOT + '/storage/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', timeoutMs: 180000 });
-                toast(t("ov.ag_backup_ok", { size: fmtBytes(r && r.bytes), path: (r && r.path) || '' }), 'ok');
-                await loadDashboardHealth();
-            } catch (e) {
-                toast(t("toast.failed", { msg: e.message }), 'err');
-            } finally {
-                busy(agBackupBtn, false);
-            }
-        });
-        const agCompactBtn = $("ag-compact-btn");
-        if (agCompactBtn) agCompactBtn.addEventListener("click", async () => {
-            if (typeof confirm === 'function' && !confirm(t("ov.ag_compact_confirm"))) return;
-            busy(agCompactBtn, true);
-            try {
-                const r = await json(API_ROOT + '/storage/compact', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vacuum: 'incremental' }), timeoutMs: 180000 });
-                toast(ops.formatCompactToast(r), 'ok');
-                await Promise.all([loadOverview(true), loadDashboardHealth()]);
-            } catch (e) {
-                toast(t("toast.failed", { msg: e.message }), 'err');
-            } finally {
-                busy(agCompactBtn, false);
-            }
-        });
-        const agGcBtn = $("ag-gc-btn");
-        if (agGcBtn) agGcBtn.addEventListener("click", async () => {
-            if (typeof confirm === 'function' && !confirm(t("ov.ag_gc_confirm"))) return;
-            busy(agGcBtn, true);
-            try {
-                const r = await json(API_ROOT + '/storage/gc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'safe' }), timeoutMs: 180000 });
-                toast(t("ov.ag_gc_ok", {
-                    n: String((r && r.removedSessions) || 0),
-                    z: String((r && r.zeroRefDeleted) || 0),
-                    before: fmtBytes(r && r.bytesBefore),
-                    after: fmtBytes(r && r.bytesAfter),
-                }), 'ok');
-                await Promise.all([loadOverview(true), loadDashboardHealth()]);
-            } catch (e) {
-                toast(t("toast.failed", { msg: e.message }), 'err');
-            } finally {
-                busy(agGcBtn, false);
-            }
-        });
-        // #1937: search is server-side (?q=) — debounced re-query, not a local filter.
-        const search = $("ses-search");
-        if (search) {
-            let sesTimer = null;
-            search.addEventListener("input", () => { clearTimeout(sesTimer); sesTimer = setTimeout(() => refreshSessions(false, 1), 300); });
-        }
-        const sref = $("ses-refresh");
-        if (sref) sref.addEventListener("click", () => refreshSessions(true, sesPage));
-        ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => {
-            const el = $(id);
-            if (el) el.addEventListener("change", () => refreshSessions(false, 1));
-        });
-        const reset = $("ses-reset-filters");
-        if (reset) reset.addEventListener("click", resetSessionFilters); wave48.bindGroupToggle($("ses-group-project"), renderSessionTable);
-        const prev = $("ses-prev");
-        if (prev) prev.addEventListener("click", () => goToSessionPage(sesPage - 1));
-        const next = $("ses-next");
-        if (next) next.addEventListener("click", () => goToSessionPage(sesPage + 1));
-        let logTimer = null;
+        configEditor.bind();
+        ops.bindMaintenance("ag-backup-btn", "backup", {});
+        ops.bindMaintenance("ag-compact-btn", "compact", { vacuum: "incremental" }, "ov.ag_compact_confirm");
+        ops.bindMaintenance("ag-gc-btn", "gc", { mode: "safe" }, "ov.ag_gc_confirm");
+        sessionList.bind();
         const lsearch = $("log-search");
-        if (lsearch) lsearch.addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLogs, 400); });
+        if (lsearch) lsearch.addEventListener("input", () => {
+            // Invalidate immediately. Only the next read waits for typing to settle.
+            cancelLogRead();
+            pendingLogs();
+            logTimer = setTimeout(loadLogs, 400);
+        });
         const llines = $("log-lines");
         if (llines) llines.addEventListener("change", loadLogs);
         const llevel = $("log-level");
@@ -4794,109 +4512,6 @@ export const WEB_CLIENT = `(function () {
                 busy(testBtn, false);
             }
         });
-        const feInput = $("cfg-file-edit");
-        if (feInput) feInput.addEventListener("input", () => { if (onCfgFileDraftInput) onCfgFileDraftInput(); refreshDirtyFlag(); });
-        // #1426: restore the config editors lost in the web UI rewrite (PUT endpoints were already in place)
-        const su = $("save-upstream");
-        if (su) su.addEventListener("click", async () => {
-            const modeEl = document.querySelector('input[name="proxy-mode"]:checked');
-            const mode = modeEl ? modeEl.value : "auto";
-            const pu = $("proxy-url");
-            const val = pu ? pu.value.trim() : "";
-            await putCfg(su, { upstreamProxyMode: mode, upstreamProxy: val || null }, { scope: "upstream" });
-        });
-        // #1748: quick-config controls edit the same in-memory draft as the raw JSON
-        // editor; every change re-serializes into #cfg-file-edit, one Save writes once.
-        const sq = $("save-quick");
-        if (sq) sq.addEventListener("click", async () => {
-            const el = $("cfg-file-edit");
-            const raw = el ? el.value : "";
-            let parsed;
-            try { parsed = parseConfigDraft(raw || "{}"); } catch (e) { toast(t("cfg.invalid_json"), "err"); return; }
-            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) { toast(t("cfg.invalid_json"), "err"); return; }
-            await putCfg(sq, { file: raw }, { scope: "file" });
-        });
-        // #1426: single raw config-file editor — the server validates every known field
-        const sf = $("save-file");
-        // #4899: billing price editor events — add-model, per-row delete, and
-        // Save (validates every filled field, PUTs {billing:{prices}}).
-        const addBtn = $("pricing-add-btn");
-        if (addBtn) addBtn.addEventListener("click", () => {
-            const inp = $("pricing-add-model");
-            const model = inp ? inp.value.trim() : "";
-            if (!model) { toast(t("cfg.pricing_add_ph"), "err"); return; }
-            if (pricingModels.some((m) => m.model === model)) { toast(t("cfg.pricing_dup"), "err"); return; }
-            syncPricingDraftFromDom();
-            pricingModels.push({ model, price: null, override: null });
-            inp.value = "";
-            renderPricing();
-        });
-        const pf = $("pricing-fields");
-        if (pf) pf.addEventListener("click", (ev) => {
-            const del = ev.target && ev.target.closest ? ev.target.closest("[data-del]") : null;
-            if (!del) return;
-            const row = del.closest(".price-row");
-            if (!row) return;
-            const model = row.getAttribute("data-model") || "";
-            syncPricingDraftFromDom();
-            pricingModels = pricingModels.filter((m) => m.model !== model);
-            renderPricing();
-        });
-        if (pf) pf.addEventListener("input", () => { ops.refreshPricingDirtyFlag(pricingModels, syncPricingDraftFromDom); });
-        const spr = $("save-pricing");
-        if (spr) spr.addEventListener("click", async () => {
-            const prices = {};
-            try {
-                pf.querySelectorAll(".price-row").forEach((row) => {
-                    const model = row.getAttribute("data-model") || "";
-                    if (!model) return;
-                    const read = (f) => {
-                        const el = row.querySelector('[data-f="' + f + '"]');
-                        const v = el ? String(el.value || "").trim() : "";
-                        if (v === "") return undefined;
-                        const n = Number(v);
-                        if (!isFinite(n) || n < 0) throw new Error(model + ": " + f);
-                        return n;
-                    };
-                    const input = read("input");
-                    const output = read("output");
-                    const cacheRead = read("cacheRead");
-                    const cacheWrite = read("cacheWrite");
-                    if (input == null && output == null && cacheRead == null && cacheWrite == null) return;
-                    if (input == null || input <= 0) throw new Error(model + ": input (> 0)");
-                    const entry = { input };
-                    if (output != null) entry.output = output;
-                    if (cacheRead != null) entry.cacheRead = cacheRead;
-                    if (cacheWrite != null) entry.cacheWrite = cacheWrite;
-                    prices[model] = entry;
-                });
-            } catch (e) {
-                toast(t("cfg.pricing_invalid", { msg: e.message }), "err");
-                return;
-            }
-            await putCfg(spr, { billing: { prices } }, { scope: "pricing" });
-        });
-        if (sf) sf.addEventListener("click", async () => {
-            const el = $("cfg-file-edit");
-            const raw = el ? el.value : "";
-            let parsed;
-            try { parsed = parseConfigDraft(raw || "{}"); } catch (e) { toast(t("cfg.invalid_json"), "err"); return; }
-            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) { toast(t("cfg.invalid_json"), "err"); return; }
-            await putCfg(sf, { file: raw }, { scope: "file" });
-        });
-        const cp = $("clear-passthrough");
-        if (cp) cp.addEventListener("click", async () => {
-            busy(cp, true);
-            try {
-                await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ passthrough: null }) });
-                const loadRes = await loadConfig({ scope: "passthrough" });
-                toast(t("toast.passthrough_cleared") + ops.preservedDraftSuffix(loadRes), "ok");
-            } catch (e) {
-                toast(e.message, "err");
-            } finally {
-                busy(cp, false);
-            }
-        });
         document.addEventListener("click", (ev) => {
             const target = ev.target;
             if (!target || !target.closest) return;
@@ -4908,31 +4523,28 @@ export const WEB_CLIENT = `(function () {
                 const box = row && row.querySelector ? row.querySelector(".codebox") : null;
                 if (box) text = box.textContent || "";
             }
-            if (!text) return;
-            const done = () => flashCopied(btn);
-            const fallback = () => {
-                const ta = document.createElement("textarea");
-                ta.value = text;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                try { document.execCommand("copy"); done(); } catch (e) {}
-                ta.remove();
-            };
-            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
-            else fallback();
+            void copyText(text, btn);
         });
         // #1426 / AC-R2-6: "?" info marks (overview + session details) — single global delegated handler
         let qtipEl = null;
         let qtipFor = null;
-        const hideQTip = () => { if (qtipEl) { qtipEl.remove(); qtipEl = null; qtipFor = null; } };
+        const hideQTip = () => {
+            if (!qtipEl) return;
+            qtipFor.setAttribute("aria-expanded", "false");
+            qtipFor.removeAttribute?.("aria-describedby");
+            qtipEl.remove();
+            qtipEl = qtipFor = null;
+        };
         const showQTip = (el) => {
             hideQTip();
             const text = el.getAttribute("data-qtip") || "";
             if (!text) return;
             qtipEl = document.createElement("div");
             qtipEl.className = "qtip";
+            qtipEl.id = "metric-description";
+            qtipEl.setAttribute("role", "tooltip");
+            el.setAttribute("aria-describedby", qtipEl.id);
+            el.setAttribute("aria-expanded", "true");
             qtipEl.textContent = text;
             document.body.appendChild(qtipEl);
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, right: 0, bottom: 0 };
@@ -4979,8 +4591,10 @@ export const WEB_CLIENT = `(function () {
         let sid = m[1];
         try { sid = decodeURIComponent(sid); } catch { /* keep raw if malformed */ }
         mapBusy = true;
+        const owner = detailRead;
         try {
-            const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(sid) + "/tree");
+            const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(sid) + "/tree", { signal: owner?.controller?.signal });
+            if (!ownsDetail(owner) || view !== $("tree-graph")) return true;
             if (r && Array.isArray(r.blocks)) {
                 const sig = r.blocks.map(function (b) { return b.blockId + String(b.tier) + (b.active ? "a" : "") + ":" + (b.directBlockIds || []).join(","); }).join("|");
                 if (sig !== lastMapSig) {
@@ -5026,33 +4640,42 @@ export const WEB_CLIENT = `(function () {
     hydrate();
     initStaticHandlers();
     route();
-    // #1937: failures back off exponentially (5s → 10s → … cap 60s) with a
-    // persistent error strip instead of silent toast-spam retries, and a slow
-    // wedged response can never stack onto an in-flight poll.
-    async function loadStatusBanners() {
-        try { const d = await json(API_ROOT + "/status"); renderBanners(d); return true; }
-        catch (e) { lastErrMsg = friendlyMsg(e); return false; }
+    // A retry bypasses backoff but never starts a second concurrent poll.
+    async function loadStatusBanners(version) {
+        try {
+            const d = await json(API_ROOT + "/status");
+            if (version === routeVersion) renderBanners(d);
+            return true;
+        } catch (e) { return false; }
     }
-    setInterval(async () => {
-        if (document.hidden || pollBusy) return;
-        if (pollFailures > 0 && Date.now() < nextPollAt) return;
+    async function poll(manual = false) {
+        if (document.hidden || pollBusy || (current === "overview" && overviewPending)) return;
+        if (!manual && pollFailures > 0 && Date.now() < nextPollAt) return;
+        const version = routeVersion;
         pollBusy = true;
         try {
             const wasFailing = pollFailures > 0;
-            let ok = current === "overview" ? await loadOverview(true) : await loadStatusBanners();
-            // A paged-down or searched list must not be clobbered by the background refresh.
-            if (current === "sessions" && $("session-detail-view").hidden && sesPage === 1 && !hasActiveFilters()) ok = (await refreshSessions(false, 1)) && ok;
-            else if (current === "logs") { if (!($("log-pause") && $("log-pause").checked)) ok = (await loadLogs()) && ok; }
-            // #4173: session DETAIL view → keep the in-pane tree panorama live.
-            else if (current === "sessions") ok = (await refreshTreeMap()) && ok;
-            if (ok) { pollFailures = 0; nextPollAt = 0; hideDataError(); if (wasFailing && current === "overview") void loadDashboardHealth(); }
-            else {
-                pollFailures += 1;
+            let ok = current === "overview" ? await loadOverview(true) : await loadStatusBanners(version);
+            if (version !== routeVersion || ok === null) return;
+            if (current === "sessions" && !activeDetail) await sessionList.poll();
+            else if (current === "sessions") await refreshTreeMap();
+            else if (current === "logs" && !$("log-pause")?.checked && logTimer === null && !logRequest) {
+                ok = (await loadLogs()) && ok;
+            }
+            if (version !== routeVersion) return;
+            if (ok) {
+                pollFailures = 0;
+                nextPollAt = 0;
+                hideDataError();
+                if (wasFailing && current === "overview") void loadDashboardHealth();
+            } else {
+                pollFailures++;
                 nextPollAt = Date.now() + Math.min(5000 * Math.pow(2, pollFailures), 60000);
-                showDataError(lastErrMsg || t("data.generic"));
+                showDataError();
             }
         } finally {
             pollBusy = false;
         }
-    }, 5000);
+    }
+    setInterval(() => poll(), 5000);
 })();`;

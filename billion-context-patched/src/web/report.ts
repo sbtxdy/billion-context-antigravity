@@ -1,8 +1,19 @@
 import { MESSAGES } from "./i18n.js";
+import type { ContextFeedbackSummary } from "../context-feedback.js";
+import { renderContextFeedback } from "./context-feedback-view.js";
 
 // Dependency-free, DOM-free builders so they run in both the proxy (/__bili/session-report)
 // and unit tests; title/label (user PII) masked by default, upstream host + metrics kept.
 type Locale = "zh-CN";
+
+const MD_TRAJECTORY_LIMIT = 500;
+const MD_RECOVERY_LIMIT = 30;
+
+// Both exports cover the same tail. Keep original positions for older ledgers without seq.
+function recent<T>(all: T[], limit: number) {
+    const offset = Math.max(0, all.length - limit);
+    return { rows: all.slice(offset), offset };
+}
 
 interface ReportOpts {
     /** Mask title/label (user PII). Defaults to true. */
@@ -22,12 +33,15 @@ interface ReportData {
     requests?: number;
     inputTokens?: number;
     cachedTokens?: number;
+    cacheHitPct?: number | null;
+    cacheRateInput?: number;
     outputTokens?: number;
     systemPromptTokens?: number;
     contextTokens?: number;
     contextWindow?: number;
     contextTokensSource?: string;
     contextBest?: { tokens?: number };
+    contextFeedback?: ContextFeedbackSummary;
     retrieveCalls?: number;
     retrieveHits?: number;
     retrieveMisses?: number;
@@ -144,6 +158,19 @@ function readLedger(d: ReportData) {
     return { led, tot, seam, st, folds, lines, seamEvents, ctxBest, win, rec };
 }
 
+function reportCacheHit(d: ReportData, none: string): string {
+    // An explicit null means no measured usage. Only older payloads omit this field.
+    if (d.cacheHitPct !== undefined) return d.cacheHitPct === null ? none : d.cacheHitPct.toFixed(1) + "%";
+    return d.inputTokens && d.inputTokens > 0 ? ((d.cachedTokens ?? 0) / d.inputTokens * 100).toFixed(1) + "%" : none;
+}
+
+function reportCacheCoverage(d: ReportData, f: Fmt) {
+    const total = d.inputTokens ?? 0;
+    const measured = d.cacheRateInput ?? total;
+    if (measured >= total || total <= 0) return;
+    return { pct: (100 * measured / total).toFixed(1), n: f.W(total - measured) };
+}
+
 export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): string {
     const mask = opts.mask !== false;
     const lang = opts.lang === "en" || opts.lang === "ko" ? opts.lang : "zh-CN";
@@ -177,22 +204,25 @@ export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): stri
     L.push("| input tokens | " + f.W(Number(d.inputTokens) || 0) + " |");
     L.push("| cached tokens | " + f.W(Number(d.cachedTokens) || 0) + " |");
     L.push("| output tokens | " + f.W(Number(d.outputTokens) || 0) + " |");
-    L.push("| cache hit % | " + ((Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none) + " |");
+    L.push("| cache hit % | " + reportCacheHit(d, f.none) + " |");
+    const coverage = reportCacheCoverage(d, f);
+    if (coverage) L.push("| cache rate input | " + f.W(d.cacheRateInput) + " (" + coverage.pct + "%, " + coverage.n + " excluded) |");
     if ((Number(d.retrieveCalls) || 0) > 0) L.push("| retrieve calls | " + d.retrieveCalls + " (hits " + (Number(d.retrieveHits) || 0) + " / misses " + (Number(d.retrieveMisses) || 0) + ") |");
     if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) L.push("| decompress | " + (Number(d.wholeBlockRestores) || 0) + " whole-block (" + (Number(d.wholeBlockRestoresPreciseAvailable) || 0) + " cheaper precise path) · " + (Number(d.rangeRestores) || 0) + " range |");
     L.push("");
+    if (d.contextFeedback) L.push(renderContextFeedback(d.contextFeedback, t), "");
     L.push("## " + t("det.trajectory"));
     L.push("");
     if (!lines.length) { L.push(t("det.trajectory_empty")); L.push(""); }
     else {
         L.push("| # | input | cached | missed | hit % |");
         L.push("|---|---|---|---|---|");
-        const cap = 500;
-        lines.slice(0, cap).forEach((ln, i) => {
+        const { rows, offset } = recent(lines, MD_TRAJECTORY_LIMIT);
+        if (offset) L.push("| " + t("det.rpt_omitted", { n: offset }) + " | | | | |");
+        rows.forEach((ln, i) => {
             const inp = Number(ln.input) || 0, cac = Number(ln.cached) || 0;
-            L.push("| " + (i + 1) + " | " + f.W(inp) + " | " + f.W(cac) + " | " + f.W(inp - cac) + " | " + (inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-") + " |");
+            L.push("| " + (ln.seq ?? offset + i + 1) + " | " + f.W(inp) + " | " + f.W(cac) + " | " + f.W(inp - cac) + " | " + (inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-") + " |");
         });
-        if (lines.length > cap) L.push("| … +" + (lines.length - cap) + " more | | | | |");
         L.push("");
     }
     L.push("## " + t("det.seam_events", { n: seamEvents.length }));
@@ -263,12 +293,13 @@ export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): stri
         L.push("");
         L.push("| # | " + t("det.fold_time") + " | " + t("det.rec_kind") + " | " + t("det.rec_rec") + " | " + t("det.rec_folded") + " | " + t("det.rec_pct") + " |");
         L.push("|---|---|---|---|---|---|");
-        evs.slice(-30).forEach((ev, i) => {
+        const { rows, offset } = recent(evs, MD_RECOVERY_LIMIT);
+        rows.forEach((ev, i) => {
             const kind = ev.kind === "n" ? t("det.rec_kind_nudge") + (ev.tier != null ? " T" + ev.tier : "") : ev.mode === "a" ? t("det.rec_kind_active") : t("det.rec_kind_nf");
             const pct = ev.pct != null ? ev.pct.toFixed(1) + "%" : ev.kind === "n" && ev.paired === false ? t("det.rec_unfolded_short") : "-";
-            L.push("| " + (i + 1) + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + kind + " | " + f.W(ev.pending || 0) + " | " + (ev.folded != null ? f.W(ev.folded) : "-") + " | " + pct + " |");
+            L.push("| " + (offset + i + 1) + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + kind + " | " + f.W(ev.pending || 0) + " | " + (ev.folded != null ? f.W(ev.folded) : "-") + " | " + pct + " |");
         });
-        if (evs.length > 30) { L.push("- " + t("det.rec_note_window", { n: 30 })); L.push("… +" + (evs.length - 30) + " earlier events"); }
+        if (offset) L.push("", "- " + t("det.rec_note_window", { n: rows.length }), "- " + t("det.rpt_omitted", { n: offset }));
     }
     return L.join(NL);
 }
@@ -347,8 +378,10 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         [t("ov.input_tokens"), f.W(Number(d.inputTokens) || 0)],
         [t("ov.cached_tokens"), f.W(Number(d.cachedTokens) || 0)],
         [t("ov.output_tokens"), f.W(Number(d.outputTokens) || 0)],
-        [t("det.rpt_hit"), (Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none, ACC]
+        [t("det.rpt_hit"), reportCacheHit(d, f.none), ACC]
     ]);
+    const coverage = reportCacheCoverage(d, f);
+    if (coverage) noteLine(t("ses.cache_excluded", coverage));
     if ((Number(d.retrieveCalls) || 0) > 0) noteLine("retrieve " + d.retrieveCalls + " (hits " + (Number(d.retrieveHits) || 0) + " / misses " + (Number(d.retrieveMisses) || 0) + ")");
     if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) noteLine("decompress " + (Number(d.wholeBlockRestores) || 0) + " whole-block (" + (Number(d.wholeBlockRestoresPreciseAvailable) || 0) + " precise) · " + (Number(d.rangeRestores) || 0) + " range");
     section(t("det.trajectory"));
@@ -383,13 +416,12 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         y += CH + 8;
         const cols = [{ t: "#", w: 56 }, { t: t("det.rpt_input"), w: 180 }, { t: t("det.rpt_cached"), w: 180 }, { t: t("det.rpt_missed"), w: 180 }, { t: t("det.rpt_hit"), w: W - PAD * 2 - 596 }];
         tableHead(cols);
-        const show = lines.slice(-12);
-        const off = lines.length - show.length;
+        const { rows: show, offset } = recent(lines, 12);
         show.forEach((ln, i) => {
             const inp = Number(ln.input) || 0, cac = Number(ln.cached) || 0;
-            tableRow([String(off + i + 1), f.W(inp), f.W(cac), f.W(inp - cac), inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-"], [cols[0].w, cols[1].w, cols[2].w, cols[3].w, cols[4].w]);
+            tableRow([String(ln.seq ?? offset + i + 1), f.W(inp), f.W(cac), f.W(inp - cac), inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-"], [cols[0].w, cols[1].w, cols[2].w, cols[3].w, cols[4].w]);
         });
-        if (lines.length > 12) noteLine("… +" + (lines.length - 12) + " earlier calls (see .md)");
+        if (offset) noteLine(t("det.rpt_window", { total: lines.length, svg: show.length, md: Math.min(lines.length, MD_TRAJECTORY_LIMIT) }));
     }
     section(t("det.seam_events", { n: seamEvents.length }));
     if (!seamEvents.length) noteLine(t("common.empty"));
@@ -430,8 +462,9 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         if (folds.length) {
             const fcols = [{ t: "#", w: 48 }, { t: t("det.fold_time"), w: 120 }, { t: "S", w: 120 }, { t: "σ", w: 120 }, { t: t("det.rpt_hit"), w: 110 }, { t: "T", w: W - PAD * 2 - 518 }];
             tableHead(fcols);
-            folds.slice(-15).forEach((fd, i) => {
-                tableRow([String(fd.seq != null ? fd.seq : i + 1), fd.at ? f.DT(fd.at) : "-", f.W(fd.S), f.W(fd.sigma), fd.hPct == null ? "-" : fd.hPct.toFixed(1) + "%", f.W(fd.T)], [fcols[0].w, fcols[1].w, fcols[2].w, fcols[3].w, fcols[4].w, fcols[5].w]);
+            const { rows, offset } = recent(folds, 15);
+            rows.forEach((fd, i) => {
+                tableRow([String(fd.seq ?? offset + i + 1), fd.at ? f.DT(fd.at) : "-", f.W(fd.S), f.W(fd.sigma), fd.hPct == null ? "-" : fd.hPct.toFixed(1) + "%", f.W(fd.T)], [fcols[0].w, fcols[1].w, fcols[2].w, fcols[3].w, fcols[4].w, fcols[5].w]);
             });
             if (folds.length > 15) noteLine("… +" + (folds.length - 15) + " earlier folds (see .md)");
         }
@@ -448,7 +481,8 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         ]);
         noteLine(t("det.rec_note_t1"));
         noteLine(t("det.rec_note_burst"));
-        const revs = (rec.events || []).slice(-10);
+        const events = rec.events ?? [];
+        const { rows: revs, offset } = recent(events, 10);
         const rcols = [{ t: "#", w: 48 }, { t: t("det.fold_time"), w: 120 }, { t: t("det.rec_kind"), w: 150 }, { t: t("det.rec_rec"), w: 120 }, { t: t("det.rec_folded"), w: 120 }, { t: t("det.rec_pct"), w: W - PAD * 2 - 558 }];
         // #6729 follow-up v7: the recovery LINE is the compressions — one point per
         // compress() call (folded ÷ the nudge recommendation outstanding for it),
@@ -618,9 +652,12 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         tableHead(rcols);
         revs.forEach((ev, i) => {
             const kind = ev.kind === "n" ? t("det.rec_kind_nudge") + (ev.tier != null ? " T" + ev.tier : "") : ev.mode === "a" ? t("det.rec_kind_active") : t("det.rec_kind_nf");
-            tableRow([String(i + 1), ev.at ? f.DT(ev.at) : "-", kind, f.W(ev.pending || 0), ev.folded != null ? f.W(ev.folded) : "-", ev.pct != null ? ev.pct.toFixed(1) + "%" : ev.kind === "n" && ev.paired === false ? t("det.rec_unfolded_short") : "-"], [rcols[0].w, rcols[1].w, rcols[2].w, rcols[3].w, rcols[4].w, rcols[5].w]);
+            tableRow([String(offset + i + 1), ev.at ? f.DT(ev.at) : "-", kind, f.W(ev.pending || 0), ev.folded != null ? f.W(ev.folded) : "-", ev.pct != null ? ev.pct.toFixed(1) + "%" : ev.kind === "n" && ev.paired === false ? t("det.rec_unfolded_short") : "-"], [rcols[0].w, rcols[1].w, rcols[2].w, rcols[3].w, rcols[4].w, rcols[5].w]);
         });
-        if ((rec.events || []).length > 10) { noteLine(t("det.rec_note_window", { n: 10 })); noteLine("… +" + ((rec.events || []).length - 10) + " earlier events (see .md)"); }
+        if (offset) {
+            noteLine(t("det.rec_note_window", { n: revs.length }));
+            noteLine(t("det.rpt_window", { total: events.length, svg: revs.length, md: Math.min(events.length, MD_RECOVERY_LIMIT) }));
+        }
     }
     y += 24;
     const H = Math.ceil(y);

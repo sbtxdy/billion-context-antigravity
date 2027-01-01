@@ -6,8 +6,9 @@ import { noteClientAbort, restoreOutboundContextEstimatesOnAbort, withCacheCaptu
 import { log as loggerLog } from "../logger.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { maskHeaderForLog, maskHeadersForLog } from "../log-mask.js";
-import { markDirty, nextSendSeq } from "../session.js";
-import { commitRetrievalsWithRollback, dropRetrievals, rollbackCommittedRetrievals, type CommittedRetrievalRollback } from "../ccr-store.js";
+import { discardUnconfirmedV1Replay, markDirty, nextSendSeq } from "../session.js";
+import { confirmIngress, confirmReturns } from "../context-feedback.js";
+import { commitRetrievalsWithRollback, dropRetrievals, rollbackCommittedRetrievals, rollbackRangeFeedback, type CommittedRetrievalRollback } from "../ccr-store.js";
 import { v1UnwrapStream } from "../v1internal.js";
 import { connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { logDumpFailure } from "./observability.js";
@@ -26,7 +27,12 @@ export { isNonOverflowTransient5xx, isPrePayloadNetworkFailure, shouldArmFailure
 export { _setFirstByteWarnMsForTest, _resetFirstByteWarnedOriginsForTest, armFirstByteWatchdog } from "./relay-dispatch.js";
 
 export function forward(ctx: ForwardRequest): Promise<void> {
-    return withCacheCapture(ctx.prepared?.session, () => forwardCaptured(ctx));
+    const session = ctx.prepared?.session;
+    const replay = ctx.v1Meta && session ? { session, sendSeq: 0 } : undefined;
+    const result = withCacheCapture(session, () => forwardCaptured(ctx, replay), ctx.prepared?.billing);
+    // Cover every exit, including transport failures before response handling
+    // and rejected refolds that restored this send's original snapshot.
+    return replay ? result.finally(() => discardUnconfirmedV1Replay(replay.session, replay.sendSeq)) : result;
 }
 
 async function forwardCaptured({
@@ -47,7 +53,7 @@ async function forwardCaptured({
     onWireBody,
     releaseRequestInput,
     onUpstreamStatus,
-}: ForwardRequest): Promise<void> {
+}: ForwardRequest, replay?: { sendSeq: number }): Promise<void> {
     const forwardStartedAt = Date.now();
     const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
     const { upstreamUrl, headers, proxyUrl, skippedProxy } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
@@ -57,8 +63,8 @@ async function forwardCaptured({
     // the direct fetch sites; object-level via wireTransform below for loop re-sends.
     const v1Active = v1Meta !== undefined && prepared !== null;
     // #6963: a continuationToken is bound to the EXACT inner bytes upstream
-    // last saw, so every v1 egress records its inner on the session (latest-
-    // wins, in-memory only) for the continuation leg to replay. countTokens
+    // last saw, so each v1 egress tracks its own inner in memory for a
+    // matching continuation leg to replay. countTokens
     // egress never mints continuation tokens and must not clobber the cache.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
     const isCountTokensReq =
@@ -73,6 +79,7 @@ async function forwardCaptured({
         req.method !== "GET" &&
         req.method !== "HEAD";
     const mySendSeq = isMainTrackSend ? nextSendSeq(prepared!.session) : 0;
+    if (replay) replay.sendSeq = mySendSeq;
     const foldEpochAtStart = isMainTrackSend ? (prepared!.session.transient?.foldEpoch ?? 0) : 0;
     const relayState: RelayState = {
         prepared,
@@ -135,6 +142,7 @@ async function forwardCaptured({
         return;
     }
     res.on("close", () => {
+        relayState.cancelPrefetch?.();
         if (!res.writableEnded) {
             // #1647: without this, a client killed by its own undici bodyTimeout
             // (starved by upstream-caused silence) is indistinguishable in the log
@@ -227,7 +235,14 @@ async function forwardCaptured({
     // retaining a rollback snapshot in case the 2xx body/SSE stream truncates,
     // aborts, or carries an error payload before confirmed completion.
     let pendingRetrievalRollback: CommittedRetrievalRollback | undefined;
-    const finalizeAttachedRetrievals = (): void => {
+    const finalizeAttachedRetrievals = (accepted = true): void => {
+        if (activePrepared && pendingRetrievalRollback) {
+            const session = activePrepared.session;
+            const changed = accepted
+                ? confirmReturns(session.metadata, pendingRetrievalRollback.deferredItems.flatMap(p => p.returnFeedback ?? []))
+                : rollbackRangeFeedback(session, pendingRetrievalRollback);
+            if (changed) markDirty(session);
+        }
         pendingRetrievalRollback = undefined;
     };
     const rollbackAttachedRetrievals = (reason: string): void => {
@@ -385,7 +400,7 @@ async function forwardCaptured({
         // round-trip; preserves upstream traceId/metadata verbatim).
         if (v1Active && activePrepared !== null && useRewriter) {
             installV1ResponseFramer(res);
-            if (responseBody) responseBody = v1UnwrapStream(responseBody);
+            if (responseBody) responseBody = v1UnwrapStream(responseBody, v1Helpers.observeResponse);
         }
         // We only rewrite when THIS request actually had the compress tool
         // injected (per-request). Non-injected requests (OpenAI title-gen
@@ -406,16 +421,24 @@ async function forwardCaptured({
                 }
             }
             if (activePrepared !== null && responseBody) {
+                // A clean transport (including a lone [DONE]) can still lack
+                // a model acknowledgement. Keep the existing latch behavior.
+                let acceptedInput = false;
                 const completion = await pipeGoogleWithTagStrip(
                     responseBody,
                     res,
                     activePrepared.stream,
                     (msg) => log("info", `[${activePrepared.session.id}] ${msg}`),
-                    { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape, v1Wrapped: v1Active },
+                    { clientAborted: () => clientAbort.signal.aborted, streamErrorShape: opts.streamErrorShape, v1Wrapped: v1Active,
+                        observeResponse: (frame, accepted) => {
+                            acceptedInput ||= accepted;
+                            v1Helpers.observeResponse?.(frame);
+                        } },
                 );
                 if (completion !== "failed" && !activePrepared.sidePassthrough && !isCountTokensReq && !clientAbort.signal.aborted && !res.destroyed) {
+                    if (acceptedInput && confirmIngress(activePrepared.session.metadata, activePrepared.ingressReceipt)) markDirty(activePrepared.session);
                     if (completion === "clean") nudgeTracker.settle(activePrepared);
-                    finalizeAttachedRetrievals();
+                    finalizeAttachedRetrievals(acceptedInput);
                     const outcome = completion === "clean" ? "clean" : "truncated";
                     if (settleGoogleTurn(activePrepared, { sendSeq: mySendSeq, foldHappened: false, outcome })) {
                         markDirty(activePrepared.session);
@@ -477,6 +500,7 @@ async function forwardCaptured({
             });
         }
     } finally {
+        relayState.cancelPrefetch?.();
         // #411 safety net: clears on every exit — the early returns above, the
         // rewriter throws, and the fall-through completion. The rewriter paths
         // clear earlier in their own finallys (double-clear is idempotent);

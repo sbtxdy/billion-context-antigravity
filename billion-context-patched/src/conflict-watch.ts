@@ -119,22 +119,19 @@ export function conflictClientOf(session: Session): string | undefined {
  *  points here instead of duplicating the matrix. */
 export const CONFLICT_DOCS_POINTER = 'upstream docs/configuration.md → "Detecting other compression plugins (#1206)": https://github.com/ranxianglei/billion-context/blob/master/docs/configuration.md#detecting-other-compression-plugins-1206';
 
-// #2219: one-line per-client remediation for the conflict surfaces. Each entry
-// mirrors its upstream doc anchor (upstream README opencode section / docs/configuration.md claude
-// auto-compact alignment + BILI_CODEX_COMPACT / pi·omp carriage evidence
-// #851/#1382); keep each entry ONE line — these render inline in acp_status
-// text, the web banner, and launcher stderr.
+// #2219: imported sessions can name clients from the upstream distribution.
+// Keep hints on one line and avoid recommending launchers this build lacks.
 export function conflictRemediation(client: string | undefined): string {
     switch (client) {
         case "opencode":
-            return 'set "compaction": { "auto": false } in your opencode config (or use bili opencode / bili plugin install opencode, which set it for you)';
+            return 'set "compaction": { "auto": false } in your opencode config';
         case "claude":
-            return "launch through bili claude (it aligns CLAUDE_CODE_AUTO_COMPACT_WINDOW automatically), or set CLAUDE_CODE_AUTO_COMPACT_WINDOW to bili's effective window yourself";
+            return "manually align CLAUDE_CODE_AUTO_COMPACT_WINDOW with the client's effective window";
         case "codex":
-            return "BILI_CODEX_COMPACT=intercept by default: bili intercepts codex compaction in every form — explicit (/compact, /responses/compact, compaction_trigger) and the inline auto-compact that transits as an ordinary turn detected by its SUMMARIZATION_PROMPT template (#3008) — if you set pass, remove the override; a compaction bili merely observed (pass/gate) is rebased post-hoc (#2372)";
+            return "check the original Codex client's compaction settings. This Antigravity build does not intercept Codex compaction";
         case "pi":
         case "omp":
-            return "the bili extension cancels the client's native auto-compaction while it carries the conversation — seeing this suggests missing carriage evidence or an old version; report client + bili version";
+            return "check the original client's compaction settings. This Antigravity build ships no Pi or OMP extension";
         case "antigravity":
             return "Antigravity has no switch to disable native checkpoint compaction (triggers on model-reported promptTokenCount at 512K Gemini 4 / 840K Claude) — keep bili's modelContextLimit & thresholds below that ceiling in bili-antigravity.json and prefer bili's compress over manual /compact";
         default:

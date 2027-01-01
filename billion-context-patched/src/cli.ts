@@ -35,7 +35,7 @@ Options (override config file / env):
   --no-passthrough                 force compression on (overrides config)
   --no-auto-update                 accepted for compatibility (auto-update is always off)
 
-Docs: https://github.com/ranxianglei/billion-context
+Antigravity guide: https://github.com/sbtxdy/billion-context-antigravity#readme
 `;
 
 type Parsed = {

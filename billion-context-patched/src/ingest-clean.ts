@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ABSORBED_SUMMARY_PREFIX, isStoredPlaceholderText } from "acp-kernel";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { redactSecretsInText } from "./secret-redact.js";
+import { foldProgressFrames } from "./ingest-progress.js";
 import {
     ANTIGRAVITY_INGEST_EXCLUDE_TOOLS,
     IngestCleanLruCache,
@@ -113,6 +114,8 @@ type GoogleResponsePatch = GoogleResponsePatchV1 | GoogleResponsePatchV2;
  *  `sessions.metadata_json` with 2x copies of huge tool outputs. */
 interface IngestCleanRecleanRecipeV1 {
     __acpIngestCleanRecleanV1: "google-fr" | "plain";
+    /** Absent on old recipes which kept only the last non-empty CR frame. */
+    progressVersion?: 2;
     noiseClean: boolean;
     redactSecrets: boolean;
     redacted?: boolean;
@@ -245,7 +248,7 @@ function warmRecipeReplayCache(
 function cleanToolOutputText(
     text: string,
     cfg: Partial<IngestCleanConfig> = DEFAULT_INGEST_CLEAN_CONFIG,
-    opts?: { noiseClean?: boolean },
+    opts?: { noiseClean?: boolean; legacyCr?: boolean; header?: string },
 ): CleanTextResult {
     const resolved = resolveIngestCleanConfig(cfg);
     if (typeof text !== "string") {
@@ -256,8 +259,11 @@ function cleanToolOutputText(
     if (!runNoiseClean && !resolved.redactSecrets) {
         return { text, changed: false, savedChars: 0, redactedCount: 0 };
     }
-    const recipeKey = `${runNoiseClean ? 1 : 0}:${resolved.redactSecrets ? 1 : 0}:${resolved.minChars}:${resolved.maxConsecutiveBlankLines}:${resolved.repeatLineThreshold}:${resolved.minSavedChars}:${resolved.minSavedRatio}`;
-    const rawKey = buildRawQuickKey(text);
+    const recipeKey = `${opts?.legacyCr ? 1 : 2}:${runNoiseClean ? 1 : 0}:${resolved.redactSecrets ? 1 : 0}:${resolved.minChars}:${resolved.maxConsecutiveBlankLines}:${resolved.repeatLineThreshold}:${resolved.minSavedChars}:${resolved.minSavedRatio}`;
+    // A structured HTTP field can have the same value as an ordinary string.
+    // Keep those cache entries distinct, including during deterministic replay.
+    const prefix = opts?.header ? opts.header + ": " : "";
+    const rawKey = prefix + buildRawQuickKey(text);
     const cached = textCleanLru.get(rawKey, recipeKey);
     if (cached !== undefined) return cached;
 
@@ -268,29 +274,12 @@ function cleanToolOutputText(
         // 1. Strip ANSI CSI, OSC, charset and single-char ESC control sequences.
         let s = text.replace(ANSI_ESCAPE_RE, "");
 
-        // 2. Normalize CRLF (incl. pwsh multi-CR \r\r\n) and fold residual CR progress-bar overwrite frames.
+        // 2. Normalize CRLF (incl. pwsh multi-CR \r\r\n). Preserve structured payloads.
         s = s.replace(/\r+\n/g, "\n");
-        const rawLines = s.split("\n");
-        const crFoldedLines: string[] = new Array(rawLines.length);
-        for (let i = 0; i < rawLines.length; i++) {
-            const line = rawLines[i]!;
-            if (!line.includes("\r")) {
-                crFoldedLines[i] = line;
-                continue;
-            }
-            const segments = line.split("\r");
-            let chosen = "";
-            for (let j = segments.length - 1; j >= 0; j--) {
-                if (segments[j]!.length > 0) {
-                    chosen = segments[j]!;
-                    break;
-                }
-            }
-            crFoldedLines[i] = chosen;
-        }
+        const skipStep3 = shouldSkipStep3Cleaning(text) || (s.trim() !== text.trim() && shouldSkipStep3Cleaning(s));
+        const crFoldedLines = skipStep3 && !opts?.legacyCr ? s.split("\n") : foldProgressFrames(s, opts?.legacyCr);
 
         // 3. Fold consecutive identical non-blank lines (>= repeatLineThreshold), skipping git diff & valid JSON.
-        const skipStep3 = shouldSkipStep3Cleaning(text) || (s.trim() !== text.trim() && shouldSkipStep3Cleaning(s));
         let dedupedLines: string[] = crFoldedLines;
         if (!skipStep3) {
             const candidate: string[] = [];
@@ -359,9 +348,9 @@ function cleanToolOutputText(
     // 6. Optional deterministic credential redaction (independent of minChars/savings gates).
     let redactedCount = 0;
     if (resolved.redactSecrets) {
-        const red = redactSecretsInText(working);
+        const red = redactSecretsInText(prefix + working);
         if (red.changed) {
-            working = red.text;
+            working = red.text.slice(prefix.length);
             redactedCount = red.redactedCount;
         }
     }
@@ -401,6 +390,7 @@ function withUpdatedText<T extends BiliMessage>(m: T, nextText: string, extra?: 
 }
 
 function effectiveToolName(m: BiliMessage): string | undefined {
+    if (m.toolPolicy) return m.toolPolicy.name;
     if (typeof m.toolName === "string" && m.toolName.trim().length > 0) return m.toolName;
     if (Array.isArray(m.rawGoogleParts)) {
         for (const raw of m.rawGoogleParts) {
@@ -518,6 +508,7 @@ function parseRecleanRecipe(stored: string): IngestCleanRecleanRecipeV1 | undefi
         }
         return {
             __acpIngestCleanRecleanV1: mode,
+            ...(parsed.progressVersion === 2 ? { progressVersion: 2 } : {}),
             noiseClean: parsed.noiseClean,
             redactSecrets: parsed.redactSecrets,
             ...(parsed.redacted === true ? { redacted: true } : {}),
@@ -618,6 +609,7 @@ function encodeRecleanRecipe(
 ): string {
     const recipe: IngestCleanRecleanRecipeV1 = {
         __acpIngestCleanRecleanV1: mode,
+        progressVersion: 2,
         noiseClean,
         redactSecrets: cfg.redactSecrets,
         ...(redacted ? { redacted: true } : {}),
@@ -844,6 +836,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
     m: T,
     cfg: Required<IngestCleanConfig>,
     noiseClean: boolean,
+    legacyCr = false,
 ): { message: T; patch: GoogleResponsePatch; storedValue: string; savedChars: number; redactedCount: number } | undefined {
     if (!Array.isArray(m.rawGoogleParts)) return undefined;
     const partPatchesV1: Record<string, Record<string, string>> = {};
@@ -874,7 +867,9 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
                 depth: number,
             ): { value: unknown; changed: boolean } => {
                 if (typeof node === "string") {
-                    const res = cleanToolOutputText(node, cfg, { noiseClean });
+                    const key = path.at(typeof path.at(-1) === "number" ? -2 : -1);
+                    const header = typeof key === "string" && /^(?:(?:proxy-)?authorization|(?:set-)?cookie)$/i.test(key) ? key : undefined;
+                    const res = cleanToolOutputText(node, cfg, { noiseClean, legacyCr, header });
                     if (!res.changed) return { value: node, changed: false };
                     if (path.length === 1 && typeof path[0] === "string") {
                         topFieldMap[path[0]] = res.text;
@@ -944,7 +939,7 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
                 if (!isPlainRecord(sub) || isGoogleMediaFrPart(sub) || typeof sub.text !== "string") {
                     continue;
                 }
-                const res = cleanToolOutputText(sub.text, cfg, { noiseClean });
+                const res = cleanToolOutputText(sub.text, cfg, { noiseClean, legacyCr });
                 if (!res.changed) continue;
                 if (!clonedFrParts) clonedFrParts = fr.parts.slice();
                 clonedFrParts[subIdx] = { ...sub, text: res.text };
@@ -1019,6 +1014,13 @@ function cleanGoogleToolMessage<T extends BiliMessage>(
         savedChars: totalSaved,
         redactedCount: totalRedacted,
     };
+}
+
+/** Redact fallback or covered Google results without changing whitespace or progress frames. */
+export function redactGoogleToolParts(parts: GooglePart[]): GooglePart[] {
+    const m = { id: "", role: "tool", contentType: "tool-result", rawGoogleParts: parts } satisfies BiliMessage;
+    const cfg = { ...DEFAULT_INGEST_CLEAN_CONFIG, enabled: true, redactSecrets: true };
+    return cleanGoogleToolMessage(m, cfg, false)?.message.rawGoogleParts ?? parts;
 }
 
 function applyPlainStringToMessage<T extends BiliMessage>(m: T, cleanedText: string): T {
@@ -1202,8 +1204,9 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                     continue;
                 }
                 const recipeCfg = recipeToConfig(recipe, cfg.maxLedgerEntries);
+                const legacyCr = recipe.progressVersion === undefined;
                 if (targetMode === "google-fr") {
-                    const replayed = cleanGoogleToolMessage(m, recipeCfg, recipe.noiseClean);
+                    const replayed = cleanGoogleToolMessage(m, recipeCfg, recipe.noiseClean, legacyCr);
                     if (replayed) {
                         warmRecipeReplayCache(m, replayed.message, "google-fr", stored, { kind: "google-fr", patch: replayed.patch }, rawQuick);
                         out[i] = replayed.message;
@@ -1215,7 +1218,7 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
                     const rawText = readMessageText(m);
                     if (typeof rawText === "string") {
                         const { base: baseText, tail: absorbTail } = splitTrailingAbsorbPrompt(rawText);
-                        const res = cleanToolOutputText(baseText, recipeCfg, { noiseClean: recipe.noiseClean });
+                        const res = cleanToolOutputText(baseText, recipeCfg, { noiseClean: recipe.noiseClean, legacyCr });
                         if (res.changed) {
                             const updatedMsg = applyPlainStringToMessage(m, absorbTail ? `${res.text}${absorbTail}` : res.text);
                             warmRecipeReplayCache(m, updatedMsg, "plain", stored, { kind: "plain", text: res.text }, rawQuick);
@@ -1270,7 +1273,8 @@ export function applyLiveZoneIngestClean<T extends BiliMessage>(
         markSeen();
 
         const toolName = effectiveToolName(m);
-        const noiseClean = !needsDecompressReRedact && !isToolExcludedFromIngestClean(toolName, cfg.excludeTools);
+        const noiseClean = !needsDecompressReRedact && !isToolExcludedFromIngestClean(toolName, cfg.excludeTools) &&
+            (!m.toolPolicy || !isToolExcludedFromIngestClean(m.toolName, cfg.excludeTools));
         if (!noiseClean && !cfg.redactSecrets) {
             out[i] = m;
             continue;

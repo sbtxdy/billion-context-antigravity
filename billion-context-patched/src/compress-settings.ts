@@ -119,6 +119,7 @@ export function mergeCompress(
         deferInLoopFoldRefresh: pick("deferInLoopFoldRefresh"),
         cjkWeightedGates: pick("cjkWeightedGates"),
         partialPrefixCommit: pick("partialPrefixCommit"),
+        adaptiveContext: pick("adaptiveContext"),
         ingestClean: ingestCleanLevels.length > 0 ? Object.assign({}, ...ingestCleanLevels) : undefined,
         batchPrune: batchPruneLevels.length > 0 ? Object.assign({}, ...batchPruneLevels) : undefined,
         compressAudit: compressAuditLevels.length > 0 ? Object.assign({}, ...compressAuditLevels) : undefined,
@@ -383,7 +384,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
   *  - `neverPreserveRecentTools` → top-level Config (kernel recent-zone
   *    exclusion list, acp-kernel >= 0.0.92). Whole-array replace, deepest
   *    level wins; UNSET passes `base.neverPreserveRecentTools` through so the
-  *    kernel built-in default list (`decompress/search_context/read/bash`)
+  *    kernel built-in default list (`NEVER_PRESERVE_RECENT_TOOLS`)
   *    keeps governing, while an explicit array (including `[]` = exclude
   *    nothing) replaces it verbatim (#1277: the #1198 read-loop escape
   *    hatch).
@@ -423,6 +424,7 @@ export type ResolvedKernelConfig = Config & {
     preserveRecentTools?: string[];
     protectedUserPatterns?: string[];
     ingestClean?: Partial<IngestCleanConfig>;
+    adaptiveContext?: CompressSettings["adaptiveContext"];
     batchPrune?: Partial<BatchPruneConfig>;
     compressAudit?: Partial<CompressAuditConfig>;
     summaryModel?: string;
@@ -545,6 +547,9 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             maxHeadChars: s.ccr.maxHeadChars ?? d.maxHeadChars,
             ...(retrieveInlineTokens !== undefined ? { retrieveInlineTokens } : {}),
             ...(s.ccr.exemptErrors !== undefined ? { exemptErrors: s.ccr.exemptErrors } : {}),
+            ...(s.ccr.compactCommands !== undefined ? { compactCommands: s.ccr.compactCommands } : {}),
+            ...(s.ccr.incrementalReads !== undefined ? { incrementalReads: s.ccr.incrementalReads } : {}),
+            ...(s.ccr.taskFocus !== undefined ? { taskFocus: s.ccr.taskFocus } : {}),
             ...(s.ccr.previewMode !== undefined ? { previewMode: s.ccr.previewMode } : {}),
             ...(s.ccr.maxPreviewChars !== undefined ? { maxPreviewChars: s.ccr.maxPreviewChars } : {}),
             ...(s.ccr.maxPreviewLines !== undefined ? { maxPreviewLines: s.ccr.maxPreviewLines } : {}),
@@ -592,6 +597,7 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // #5765: one-switch opt-in — absent `s.blockOps` leaves base untouched
         // (off); a present block normalizes enabled (absent/false = off).
         ...(s.blockOps !== undefined ? { blockOps: { enabled: s.blockOps.enabled === true } } : {}),
+        ...(s.adaptiveContext !== undefined ? { adaptiveContext: s.adaptiveContext } : {}),
         ...(ccr !== undefined ? { ccr } : {}),
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
         ...(s.ingestClean !== undefined ? { ingestClean: s.ingestClean } : ((base as ResolvedKernelConfig).ingestClean !== undefined ? { ingestClean: (base as ResolvedKernelConfig).ingestClean } : {})),

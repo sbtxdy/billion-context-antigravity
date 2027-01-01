@@ -57,16 +57,17 @@ test("conflictClientOf: clean single tokens pass through as-is (#2219)", () => {
 test("conflictRemediation: one line per known client, generic fallback for the rest (#2219)", () => {
     const oc = conflictRemediation("opencode");
     assert.ok(oc.includes('"compaction": { "auto": false }'), oc);
-    assert.ok(oc.includes("bili opencode"), oc);
+    assert.doesNotMatch(oc, /bili (?:opencode|plugin install)/);
     const cl = conflictRemediation("claude");
     assert.ok(cl.includes("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), cl);
-    assert.ok(cl.includes("bili claude"), cl);
+    assert.ok(cl.includes("manually align"), cl);
+    assert.doesNotMatch(cl, /bili claude/);
     const cx = conflictRemediation("codex");
-    assert.ok(cx.includes("BILI_CODEX_COMPACT=intercept"), cx);
-    assert.ok(cx.includes("#3008"), cx);
+    assert.ok(cx.includes("does not intercept Codex compaction"), cx);
+    assert.doesNotMatch(cx, /BILI_CODEX_COMPACT/);
     assert.ok(!cx.includes("never transits"), "#3008: the inline auto-compact DOES transit as an ordinary turn — the old copy was false");
-    assert.equal(conflictRemediation("pi"), conflictRemediation("omp"), "pi and omp share the carriage-evidence hint");
-    assert.ok(conflictRemediation("pi").includes("report client + bili version"));
+    assert.equal(conflictRemediation("pi"), conflictRemediation("omp"), "pi and omp share the client-side hint");
+    assert.ok(conflictRemediation("pi").includes("ships no Pi or OMP extension"));
     const ag = conflictRemediation("antigravity");
     assert.ok(ag.includes("512K") && ag.includes("840K"), ag);
     assert.ok(ag.includes("bili-antigravity.json"), ag);
@@ -115,7 +116,7 @@ test("summarizeConflicts: distinct resolved clients of sessions carrying events,
     assert.equal(s.sessions, 4);
 });
 
-test("i18n: every conflict.hint.* key exists in BOTH locales; server map and web keys cover the same clients (#2219)", () => {
+test("i18n: all server conflict clients have Chinese web hints (#2219)", () => {
     const keys = [
         "conflict.hint_label",
         "conflict.hint.opencode",
@@ -167,9 +168,10 @@ test("web hint block: one line per client, unknown → generic, capped at 3, doc
     assert.ok(out.includes("#1206"), "docs pointer present");
 
     const many = f(["opencode", "claude", "codex", "pi"]);
-    assert.ok(many.includes("自动对齐 CLAUDE_CODE_AUTO_COMPACT_WINDOW"), many);
-    assert.ok(many.includes("去掉该覆盖即可"), many);
-    assert.ok(!many.includes("缺少接管证据"), "4th client capped out of the banner");
+    assert.ok(many.includes("手动对齐 CLAUDE_CODE_AUTO_COMPACT_WINDOW"), many);
+    assert.ok(many.includes("codex："), many);
+    assert.doesNotMatch(many, /bili (?:opencode|claude|plugin install)|BILI_CODEX_COMPACT/);
+    assert.ok(!many.includes("pi："), "4th client capped out of the banner");
     assert.ok(many.includes("另有 1 个客户端"), "overflow note names the hidden count");
 
     const agHint = f(["antigravity"]);
@@ -185,7 +187,7 @@ test("web hint block: zh locale renders the zh hint lines (#2219)", () => {
     const f = loadHintBlock("zh-CN");
     const out = f(["claude"]);
     assert.ok(out.includes("处置方法（按客户端）："), out);
-    assert.ok(out.includes("自动对齐 CLAUDE_CODE_AUTO_COMPACT_WINDOW"), out);
+    assert.ok(out.includes("手动对齐 CLAUDE_CODE_AUTO_COMPACT_WINDOW"), out);
 });
 
 test("web wiring: banner consumes conflicts.clients, session-detail card consumes conflictClient (#2219)", () => {

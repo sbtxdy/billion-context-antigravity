@@ -71,6 +71,33 @@ test("markdown: zh-CN single-locale renders consistent Chinese headings for any 
     assert.ok(zh.includes("api.example.com"));
 });
 
+test("reports: measured lines retain their request numbers across gaps and both detail windows", () => {
+    const lines = Array.from({ length: 600 }, (_, i) => ({ seq: 1001 + 2 * i, input: 100, cached: 50 }));
+    const data = { ledger: { lines, seam: { events: [{ seq: 2199, at: 1700000000000 }] } } };
+    const md = buildSessionReportMd(data);
+    const { svg } = buildSessionReportSvg(data);
+    const rows = [...md.matchAll(/^\| (\d+) \| 100 \| 50 \|/gm)].map(m => Number(m[1]));
+    assert.deepEqual(rows, lines.slice(-500).map(l => l.seq));
+    assert.equal(md.match(/^\| 2199 \|/gm)?.length, 2, "same request in trajectory and seam table");
+    assert.equal(svg.match(/>2199<\/text>/g)?.length, 2);
+    assert.match(md, /省略了更早的 100 条明细/);
+    assert.match(svg, /共 600 条明细.*最近 12 条.*Markdown.*最近 500 条/);
+});
+
+test("reports: legacy lines and recovery events keep positions when the two exports show different tails", () => {
+    const data = { ledger: {
+        lines: Array.from({ length: 501 }, () => ({ input: 100, cached: 50 })),
+        recovery: { events: Array.from({ length: 35 }, () => ({ kind: "n" as const })) }
+    } };
+    const md = buildSessionReportMd(data);
+    const { svg } = buildSessionReportSvg(data);
+    assert.match(md, /^\| 501 \| 100 \| 50 \|/m);
+    assert.match(svg, />501<\/text>/);
+    assert.match(md, /^\| 35 \| - \|/m);
+    assert.match(svg, />35<\/text>/);
+    assert.match(svg, /共 35 条明细.*最近 10 条.*Markdown.*最近 30 条/);
+});
+
 test("markdown: deterministic modulo timestamp", () => {
     assert.equal(stripTs(buildSessionReportMd(D)), stripTs(buildSessionReportMd(D)));
 });

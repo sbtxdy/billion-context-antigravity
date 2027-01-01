@@ -39,16 +39,21 @@ const RETIRED_TEXT_GC_PLACEHOLDER_HASH = sha256Hex(RETIRED_TEXT_GC_PLACEHOLDER);
 export interface UnifiedGcCandidateWithSubagent extends UnifiedGcCandidate {
     title?: string | null;
     metaJson?: string | null;
+    hasLegacyOrphans?: boolean;
 }
 
 type GcCandidateQueryRow = GcCandidateRow & {
     title?: string | null;
     meta_json?: string | null;
+    has_legacy_orphans: number | null;
 };
 
+// Older journals stay on the session row until first ingest. Treat even an
+// unreadable nonempty journal as protected without loading its contents into JS.
 const GC_CANDIDATE_SELECT =
     `SELECT s.session_id, s.updated_at, s.stats_json, s.metadata_json,
             s.title, s.meta_json,
+            s.orphans_json NOT IN ('', '{}') AS has_legacy_orphans,
             (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS block_count,
             (SELECT COUNT(*) FROM orphan_blocks o WHERE o.session_id = s.session_id) AS orphan_count,
             (SELECT COALESCE(SUM(c.byte_len), 0)
@@ -78,6 +83,7 @@ function mapExtendedGcCandidateRow(r: GcCandidateQueryRow): UnifiedGcCandidateWi
         ...base,
         ...(r.title ? { title: r.title } : {}),
         ...(r.meta_json ? { metaJson: r.meta_json } : {}),
+        ...(r.has_legacy_orphans ? { hasLegacyOrphans: true } : {}),
     };
 }
 
@@ -318,8 +324,8 @@ export function vacuum(host: StoreHost, mode: "full" | "incremental"): void {
  *  that converts a legacy INCREMENTAL-layout header to 0. `vacuum:
  *  'incremental'` hands the freelist back without the rewrite, but only
  *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
- *  default 0-layout it is a no-op — reclamation there is the offline
- *  full rewrite only. */
+ *  default 0-layout it is a no-op. Reclaim disk space with a full VACUUM
+ *  during an idle maintenance window or after stopping the proxy. */
 export function gc(
     host: StoreHost,
     opts: {

@@ -1,5 +1,6 @@
 import { baseIdOf, createInitialState, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
+import type { LatchedMediaTailEntry, PendingMediaTailLatch, PendingNudgeLatch } from "./nudge-latch.js";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
 import { VERSION } from "./version.js";
@@ -7,6 +8,7 @@ import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, se
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
 import type { WireProtocol } from "./util.js";
+import type { ReturnFeedback } from "./context-feedback.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
@@ -47,6 +49,7 @@ export function lastCompressSuffix(info: LastCompressInfo | undefined): string {
  *  undelivered-ledger + TTL + drop logging. Lifecycle: queued → attached →
  *  delivered | dropped (see ccr-store.ts). */
 export type PendingRetrieval = {
+    returnFeedback?: ReturnFeedback[];
     ref: string;
     tokens: number;
     chars: number;
@@ -148,6 +151,8 @@ export type Session = {
         lastBatchPruneDeferredSig?: string;
         /** Normalized upstream model prepared on the previous non-titleGen, non-internal turn (Wave 4.1). */
         lastPreparedModel?: string;
+        /** Short-lived, verified checkpoint history for retries of this anchor only. */
+        checkpointHint?: { anchorId: string; text: string; expiresAt: number };
         /** Wave 4.2: exact outbound tail anchor stamped by prepareGoogle, promoted on measured settle. */
         pendingHotTailAnchor?: { tailMessageId: string; trailingOverheadTokens: number; model?: string; ledgerSeq?: number };
         /** Wave 4.2: 1:1 settled anchor matching the latest measured ledger line. */
@@ -157,17 +162,22 @@ export type Session = {
         /** Guards cold-load derived lineage reconciliation (avoid repeat store scans per resident lifecycle). */
         derivedReconcileChecked?: boolean;
         /** Transient in-memory deferred media tails (original images) latched on Google wire. */
-        latchedMediaTails?: import("./nudge-latch.js").LatchedMediaTailEntry[];
+        latchedMediaTails?: LatchedMediaTailEntry[];
         /** #6963: the exact inner request bytes the last v1internal egress
          *  carried — what upstream minted any continuationToken for. A
          *  continuation leg replays them byte-identical (splicing back only
          *  the fresh maxOutputTokens and the token): re-running the stateful
          *  pipeline would mutate the body and upstream 400s the leg ("does
-         *  not match the continuation token"). Latest-wins, in-memory only —
-         *  a restart lapses to the pre-fix pipeline behavior (cache miss). */
+         *  not match the continuation token"). In-memory only. */
         v1ContinuationReplay?: {
             body: string;
             at: number;
+            identity?: import("./v1internal.js").V1ReplayIdentity;
+            tokenDigest?: string;
+            completion?: "clean" | "truncated";
+            /** A different continuation with this input expired or was evicted while this send was resident. */
+            implicitConflict?: boolean;
+            sourceSeq?: number;
             /** Epoch ms after which an idle replay entry is eligible for automatic
              *  reclamation (short grace after clean completion; longer window after
              *  MAX_TOKENS / truncation so leg 2 can still replay byte-identical). */
@@ -187,10 +197,12 @@ export type Session = {
             attachedTailMessages?: CoreMessage[];
             sanctionedLatchedTexts?: string[];
             sanctionedLatchedMediaFingerprints?: string[];
-            pendingNudgeLatch?: { anchorId: string; text: string; batchOrder?: number; emergency?: boolean };
-            pendingTailLatches?: { anchorId: string; text: string; batchOrder?: number }[];
-            pendingMediaTailLatches?: import("./nudge-latch.js").PendingMediaTailLatch[];
+            pendingNudgeLatch?: PendingNudgeLatch;
+            pendingTailLatches?: PendingNudgeLatch[];
+            pendingMediaTailLatches?: PendingMediaTailLatch[];
         };
+        /** Bounded outstanding/truncated sends displaced by another main request. */
+        v1ContinuationHistory?: V1ContinuationReplayEntry[];
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */
@@ -1137,10 +1149,87 @@ function v1ContinuationReplayExpiresAt(replay: V1ContinuationReplayEntry): numbe
         : replay.at + V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS;
 }
 
-function expireV1ContinuationReplay(session: Session): void {
-    delete session.transient!.v1ContinuationReplay;
+function removeV1ContinuationReplay(session: Session, replay: V1ContinuationReplayEntry): void {
+    const t = session.transient!;
+    if (t.v1ContinuationReplay === replay) delete t.v1ContinuationReplay;
+    else if (t.v1ContinuationHistory) t.v1ContinuationHistory = t.v1ContinuationHistory.filter(r => r !== replay);
     clearResidentWeight(session);
+}
+
+function expireV1ContinuationReplay(session: Session, replay: V1ContinuationReplayEntry): void {
+    removeV1ContinuationReplay(session, replay);
+    markV1ReplayConflicts(session, replay);
     replayExpired++;
+}
+
+// Dropping a candidate must not silently redirect a late token to a
+// different payload. Keep the ambiguity only on overlapping entries, never
+// in a separate token table. Exact tokens and the same chain remain usable.
+function markV1ReplayConflicts(session: Session, replay: V1ContinuationReplayEntry): void {
+    if (!replay.identity || (replay.completion !== "truncated" && !replay.tokenDigest)) return;
+    for (const peer of continuationEntries(session)) {
+        if (peer.tokenDigest || peer.identity?.scope !== replay.identity.scope ||
+            peer.identity.input !== replay.identity.input || peer.body === replay.body ||
+            (peer.sourceSeq !== undefined && peer.sourceSeq === replay.sendSeq)) continue;
+        peer.implicitConflict = true;
+    }
+}
+
+/** A failed send (including a rejected overflow retry) cannot mint a
+ *  continuation. Its source, if any, belongs to another send sequence. */
+export function discardUnconfirmedV1Replay(session: Session, sendSeq: number): void {
+    const replay = ownedV1ContinuationReplay(session, sendSeq);
+    if (replay && !replay.completion && !replay.tokenDigest) removeV1ContinuationReplay(session, replay);
+}
+
+function continuationEntries(session: Session): V1ContinuationReplayEntry[] {
+    const latest = session.transient?.v1ContinuationReplay;
+    const history = session.transient?.v1ContinuationHistory ?? [];
+    return latest ? [latest, ...history] : history;
+}
+
+// Keep at most two displaced sends for interleaved continuations. Ordinary
+// STOP traffic still holds a single body; the session pool counts all fields.
+export function storeV1ContinuationReplay(session: Session, entry: V1ContinuationReplayEntry): void {
+    const t = session.transient ??= {};
+    const latest = t.v1ContinuationReplay;
+    let history = t.v1ContinuationHistory ?? [];
+    const seq = entry.sendSeq;
+    // A newer send may have allocated a sequence and aborted before egress.
+    // In that case the latest slot still belongs to this loop resend.
+    if (seq !== undefined && latest?.sendSeq === seq) {
+        if (latest.implicitConflict) entry.implicitConflict = true;
+        t.v1ContinuationReplay = entry;
+    } else if (seq !== undefined && Math.max(t.sendSeq ?? 0, latest?.sendSeq ?? 0) > seq) {
+        // A late loop resend may update only its own slot, never resurrect
+        // an evicted one or replace a newer request's egress.
+        const i = history.findIndex(r => r.sendSeq === seq);
+        if (i < 0) return;
+        if (history[i]?.implicitConflict) entry.implicitConflict = true;
+        history[i] = entry;
+    } else {
+        if (latest && latest.sendSeq !== seq &&
+            (latest.tokenDigest || latest.completion === "truncated" || (!latest.completion && session.inFlight > 1))) {
+            history = [latest, ...history];
+        }
+        t.v1ContinuationReplay = entry;
+    }
+    if (history.length) {
+        // Confirmed sends take precedence (newest first). Among pending
+        // sends, retain the oldest so a burst cannot starve a slow response.
+        const rank = (r: V1ContinuationReplayEntry) =>
+            r.tokenDigest || r.completion === "truncated" ? -(r.sendSeq ?? 0) : (r.sendSeq ?? Number.MAX_SAFE_INTEGER);
+        history.sort((a, b) => rank(a) - rank(b));
+        let budget = Math.min(16 * 1024 * 1024, MAX_RESIDENT_BYTES / 4);
+        t.v1ContinuationHistory = history.filter(r => {
+            const bytes = Buffer.byteLength(r.body, "utf8");
+            if (bytes > budget) return false;
+            budget -= bytes;
+            return true;
+        }).slice(0, 2);
+        for (const r of history) if (!t.v1ContinuationHistory.includes(r)) markV1ReplayConflicts(session, r);
+    }
+    clearResidentWeight(session);
 }
 
 function scheduleV1ContinuationReplaySweep(earliestExp: number, now: number): void {
@@ -1167,18 +1256,17 @@ function pruneExpiredV1ContinuationReplays(now = Date.now()): void {
     let earliestExp = Infinity;
     for (const session of sessions.values()) {
         if (session.inFlight > 0) continue;
-        const replay = session.transient?.v1ContinuationReplay;
-        if (!replay) continue;
-        const expiresAt = v1ContinuationReplayExpiresAt(replay);
-        if (now >= expiresAt) expireV1ContinuationReplay(session);
-        else if (expiresAt < earliestExp) earliestExp = expiresAt;
+        for (const replay of continuationEntries(session)) {
+            const expiresAt = v1ContinuationReplayExpiresAt(replay);
+            if (now >= expiresAt) expireV1ContinuationReplay(session, replay);
+            else if (expiresAt < earliestExp) earliestExp = expiresAt;
+        }
     }
     scheduleV1ContinuationReplaySweep(earliestExp, now);
 }
 
 export function ownedV1ContinuationReplay(session: Session, sendSeq: number): V1ContinuationReplayEntry | undefined {
-    const replay = session.transient?.v1ContinuationReplay;
-    return sendSeq > 0 && replay?.sendSeq === sendSeq ? replay : undefined;
+    return sendSeq > 0 ? continuationEntries(session).find(r => r.sendSeq === sendSeq) : undefined;
 }
 
 /** Adjust the idle TTL of `session.transient.v1ContinuationReplay` when a main
@@ -1192,7 +1280,17 @@ export function armV1ContinuationReplayExpiry(
 ): boolean {
     const replay = ownedV1ContinuationReplay(session, sendSeq);
     if (!replay) return false;
+    replay.completion = mode;
     replay.expiresAt = now + (mode === "clean" ? V1_CONTINUATION_REPLAY_CLEAN_TTL_MS : V1_CONTINUATION_REPLAY_MAX_TOKENS_TTL_MS);
+    const t = session.transient!;
+    if (t.v1ContinuationHistory) {
+        // Retire the source only after successful delivery, not on dispatch:
+        // if the continuation failed the client may retry its original token.
+        t.v1ContinuationHistory = t.v1ContinuationHistory.filter(r =>
+            (replay.sourceSeq === undefined || r.sendSeq !== replay.sourceSeq) &&
+            (r !== replay || mode === "truncated" || r.tokenDigest !== undefined));
+        clearResidentWeight(session);
+    }
     if (session.inFlight === 0) scheduleV1ContinuationReplaySweep(replay.expiresAt, now);
     return true;
 }
@@ -1202,15 +1300,29 @@ export function armV1ContinuationReplayExpiry(
 export function readLiveV1ContinuationReplay(
     session: Session,
     now = Date.now(),
+    match?: import("./v1internal.js").V1ReplayIdentity & { token: string },
 ): { replay?: V1ContinuationReplayEntry; expiredAgeMs?: number } {
-    const replay = session.transient?.v1ContinuationReplay;
-    if (!replay) return {};
-    if (now >= v1ContinuationReplayExpiresAt(replay)) {
-        const expiredAgeMs = Math.max(0, now - replay.at);
-        expireV1ContinuationReplay(session);
-        return { expiredAgeMs };
-    }
-    return { replay };
+    const latest = session.transient?.v1ContinuationReplay;
+    const scoped = match ? continuationEntries(session).filter(r => r.identity?.scope === match.scope) : [];
+    const exact = scoped.filter(r => r.tokenDigest === match?.token);
+    // Never rebind a known token to another payload, even on expiry.
+    const candidates = !match ? (latest ? [latest] : []) : exact.length ? exact
+        : scoped.filter(r => !r.tokenDigest && r.completion && r.identity?.input === match.input);
+    let expiredAgeMs: number | undefined;
+    const fresh = candidates.filter(r => {
+        if (now < v1ContinuationReplayExpiresAt(r)) return true;
+        expiredAgeMs ??= Math.max(0, now - r.at);
+        expireV1ContinuationReplay(session, r);
+        return false;
+    });
+    // Expiring a later candidate above may invalidate an earlier implicit match.
+    const live = match && !exact.length ? fresh.filter(r => !r.implicitConflict) : fresh;
+    if (!live.length) return expiredAgeMs === undefined ? {} : { expiredAgeMs };
+    // Without a token, MAX_TOKENS is stronger evidence than a later STOP.
+    // Identical client inputs can produce distinct folded/nudged wire bodies.
+    const truncated = live.filter(r => r.completion === "truncated");
+    const best = !exact.length && truncated.length ? truncated : live;
+    return best.every(r => r.body === best[0]!.body) ? { replay: best[0] } : {};
 }
 
 function isColdLoadGraced(session: Session): boolean {
@@ -1281,9 +1393,9 @@ export function memoryReport(): MemoryReport {
     const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, contentStore: 0, state: 0, metadata: 0, other: 0, total: 0 };
     for (const session of sessions.values()) {
         const fields = residentBreakdown(session);
-        const entry = session.transient?.v1ContinuationReplay;
-        const replayBodyBytes = entry ? Buffer.byteLength(entry.body, "utf8") : 0;
-        if (entry) replay.replayCount++;
+        const entries = continuationEntries(session);
+        const replayBodyBytes = entries.reduce((bytes, entry) => bytes + Buffer.byteLength(entry.body, "utf8"), 0);
+        replay.replayCount += entries.length;
         replay.replayBodyBytes += replayBodyBytes;
         sums.lastMessages += fields.lastMessages;
         sums.pluginSnapshot += fields.pluginSnapshot;
@@ -1691,6 +1803,7 @@ export function resetSessionCompression(session: Session): void {
     session.pendingRetrievals.length = 0;
     delete session.metadata.ccrUndelivered;
     delete session.metadata.ccrDropNotes;
+    delete session.metadata.contextFeedback;
     delete session.metadata.batchPrune;
     delete session.metadata.emergencyTruncate;
     delete session.metadata.ingestClean;
@@ -1708,8 +1821,10 @@ export function resetSessionCompression(session: Session): void {
         delete session.transient.sysPromptNudgeDeferred;
         delete session.transient.unsettledArchiveSavingsByRawId;
         delete session.transient.v1ContinuationReplay;
+        delete session.transient.v1ContinuationHistory;
         delete session.transient.lastBatchPruneDeferredSig;
         delete session.transient.lastPreparedModel;
+        delete session.transient.checkpointHint;
         delete session.transient.pendingHotTailAnchor;
         delete session.transient.settledHotTailAnchor;
         delete session.transient.latchedMediaTails;
@@ -1742,6 +1857,7 @@ export function resetSessionCompression(session: Session): void {
     // #1569: pre-compaction billing evidence describes a payload lineage that
     // no longer exists — fall back to legacy sizing until a fresh report lands.
     delete session.stats.lastUsageGradeTokens;
+    delete session.stats.lastUsagePayloadUpper;
     // #1933: same rationale for the calibration pair and its provenance — k̂ was
     // learned against the pre-compaction content class, and the baseline's
     // measuring route no longer bounds this rebuilt session.
@@ -1766,6 +1882,8 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.postRebuildAnchor;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
+    delete session.metadata.publicContextObservation;
+    delete session.metadata.contextTokensAt;
     session.metadata.nativeCompactionAt = Date.now();
     markDirty(session);
 }
@@ -1778,11 +1896,15 @@ export function markNativeCompactionBoundary(session: Session): void {
     markDirty(session);
 }
 
-export function reconcileNativeCompactionBoundary(session: Session): boolean {
+function pendingNativeCompaction(session: Session): Record<string, unknown> | undefined {
     const boundary = session.metadata.nativeCompactionBoundary;
-    if (!boundary || typeof boundary !== "object" || !(boundary as Record<string, unknown>).pendingRebase) {
-        return false;
-    }
+    return boundary && typeof boundary === "object" && (boundary as Record<string, unknown>).pendingRebase
+        ? boundary as Record<string, unknown> : undefined;
+}
+
+export function reconcileNativeCompactionBoundary(session: Session): boolean {
+    const boundary = pendingNativeCompaction(session);
+    if (!boundary) return false;
     // #2592/F5: capture the pre-rebase ref high-water mark before the reset
     // wipes the map, and pin it back after — the compacted resend starts a
     // fresh counter at m00001, and a ref the model still remembers from the
@@ -1795,7 +1917,7 @@ export function reconcileNativeCompactionBoundary(session: Session): boolean {
         markDirty(session);
     }
     session.metadata.nativeCompactionBoundary = {
-        ...(boundary as Record<string, unknown>),
+        ...boundary,
         pendingRebase: false,
         rebasedAt: Date.now(),
     };
@@ -2264,6 +2386,7 @@ export function applyPreTurnRewriteRebase(
 interface V1CheckpointWitness {
     at: number;
     model?: string;
+    sameOrigin?: true;
     knownRefsAtCheckpoint: number;
     activeBlocksAtCheckpoint: number;
     nonShrinkTurns: number;
@@ -2287,6 +2410,7 @@ export function readV1CheckpointWitness(session: Session): V1CheckpointWitness |
     return {
         at: r.at,
         ...(typeof r.model === "string" && r.model.length > 0 ? { model: r.model } : {}),
+        ...(r.sameOrigin === true ? { sameOrigin: true } : {}),
         knownRefsAtCheckpoint: Math.max(0, Math.floor(r.knownRefsAtCheckpoint)),
         activeBlocksAtCheckpoint: Math.max(0, Math.floor(r.activeBlocksAtCheckpoint)),
         nonShrinkTurns: Math.max(0, Math.floor(r.nonShrinkTurns)),
@@ -2317,12 +2441,33 @@ export function recordV1CheckpointWitness(
     session.metadata[V1_CHECKPOINT_WITNESS_KEY] = {
         at: opts?.now ?? Date.now(),
         ...(opts?.model ? { model: opts.model } : {}),
+        ...(opts?.meta?.protocol === "google" && opts.meta.upstreamOrigin && opts.meta.upstreamOrigin === session.meta.upstreamOrigin
+            ? { sameOrigin: true as const } : {}),
         knownRefsAtCheckpoint,
         activeBlocksAtCheckpoint,
         nonShrinkTurns: 0,
     } satisfies V1CheckpointWitness;
     markDirty(session);
     return true;
+}
+
+/** Check a countTokens probe without consuming a boundary or expiring a
+ * witness. Only request a fold plan when it could change the decision. */
+export function previewGoogleHistoryRewrite(
+    session: Session, known: ReadonlySet<string>, messages: readonly { id: string }[],
+    plan: () => Pick<FoldReconcileResult, "kind" | "unmatched">,
+): "rebase" | "churn" | "none" {
+    if (pendingNativeCompaction(session)) return "rebase";
+    const witness = readV1CheckpointWitness(session);
+    const fresh = witness && Date.now() - witness.at <= V1_CHECKPOINT_WITNESS_TTL_MS;
+    if (!fresh && !session.state.blocks.length) return "none";
+    const ids = messages.map(m => m.id);
+    if (fresh && checkpointLanding(session, known, ids)) return "rebase";
+    if (!session.state.blocks.length || (!fresh && !detectPreTurnHistoryRewrite(session, known, ids).detected)) return "none";
+    const reconcile = plan();
+    if (fresh && checkpointLanding(session, known, ids, reconcile)) return "rebase";
+    const rewrite = detectPreTurnHistoryRewrite(session, known, ids, reconcile);
+    return rewrite.churnExplained ? "churn" : rewrite.detected ? "rebase" : "none";
 }
 
 /** Evaluate whether a previously witnessed Antigravity `requestType=checkpoint`
@@ -2346,6 +2491,24 @@ export function evaluateV1CheckpointWitnessPreTurn(
         markDirty(session);
         return { action: "expired" };
     }
+    const landing = checkpointLanding(session, knownRefsBefore, liveRawIds, reconcile);
+    if (landing) return { action: "rebase", witness, ...landing };
+    const nextTurns = witness.nonShrinkTurns + 1;
+    if (nextTurns >= 2) {
+        delete session.metadata[V1_CHECKPOINT_WITNESS_KEY];
+    } else {
+        session.metadata[V1_CHECKPOINT_WITNESS_KEY] = { ...witness, nonShrinkTurns: nextTurns };
+    }
+    markDirty(session);
+    return { action: "no-landing" };
+}
+
+function checkpointLanding(
+    session: Session,
+    knownRefsBefore: ReadonlySet<string>,
+    liveRawIds: Iterable<string>,
+    reconcile?: Pick<FoldReconcileResult, "kind" | "unmatched"> | null,
+) {
     const knownBefore = knownRefsBefore.size - (knownRefsBefore.has(REF_FLOOR_RAW_ID) ? 1 : 0);
     let incomingTotal = 0;
     let knownIncoming = 0;
@@ -2358,32 +2521,18 @@ export function evaluateV1CheckpointWitnessPreTurn(
             if (alt !== undefined && knownRefsBefore.has(alt)) knownIncoming++;
         }
     }
-    const recordNonShrink = (): void => {
-        const nextTurns = witness.nonShrinkTurns + 1;
-        if (nextTurns >= 2) {
-            delete session.metadata[V1_CHECKPOINT_WITNESS_KEY];
-        } else {
-            session.metadata[V1_CHECKPOINT_WITNESS_KEY] = { ...witness, nonShrinkTurns: nextTurns };
-        }
-        markDirty(session);
-    };
     if (
         (reconcile?.kind === "resend" || (reconcile?.kind === "reanchored" && reconcile.unmatched === 0)) &&
         knownBefore > 0 &&
         knownIncoming >= knownBefore * 0.75
     ) {
-        recordNonShrink();
-        return { action: "no-landing" };
+        return undefined;
     }
     const landed =
         knownBefore > 0 &&
         ((knownIncoming < knownBefore * 0.5 && incomingTotal < knownBefore) ||
             (reconcile != null && reconcile.unmatched > 0 && knownIncoming < knownBefore * 0.75));
-    if (landed) {
-        return { action: "rebase", witness, knownBefore, incomingTotal, knownIncoming };
-    }
-    recordNonShrink();
-    return { action: "no-landing" };
+    return landed ? { knownBefore, incomingTotal, knownIncoming } : undefined;
 }
 
 /** #1195: message ids are content hashes — if a client resends history whose

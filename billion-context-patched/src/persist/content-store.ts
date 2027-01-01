@@ -21,6 +21,7 @@ import {
     type PersistHost,
 } from "./types.js";
 import { boundedFoldedSnapshot } from "./record.js";
+import { readBlockSnapshot } from "./load.js";
 
 /** #4788 phase 2: candidate on-disk locations of id's content-store
  *  envelope, in probe order — the winning source's canonical sidecar
@@ -262,9 +263,17 @@ export function dropResidentBlockContents(host: PersistHost, session: Session): 
     }
     if (existing.size === 0) return;
     // #4739: one narrow read per field instead of a full-session rebuild.
-    const lazy = new LazyBlockContents(session.id, { protocol: session.meta.protocol, upstreamOrigin: session.meta.upstreamOrigin }, (id, meta) => {
-        return host.loadResidentFields(id, meta, { blockContents: true })?.blockContents ?? null;
-    });
+    const id = session.id;
+    const meta = { protocol: session.meta.protocol, upstreamOrigin: session.meta.upstreamOrigin };
+    const lazy = new LazyBlockContents(
+        id, meta,
+        (key, route) => host.loadResidentFields(key, route, { blockContents: true })?.blockContents ?? null,
+        (blockId) => readBlockSnapshot(host, id, blockId, meta),
+        (blockId, signal) => host.enabled && host.shadow?.readsUnified && host.residentFieldsForBuild?.id !== id &&
+            host.ownCommit.get(id)?.written && !host.legacyAliases.has(id)
+            ? host.shadow.prefetchBlockFor(id, blockId, signal)
+            : Promise.resolve(false),
+    );
     lazy.drop();
     session.blockContents = lazy;
 }

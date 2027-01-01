@@ -709,6 +709,17 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     assert.deepEqual(merged.protectedTools, ["read_file", "edit_file"]);
     assert.deepEqual(merged.neverPreserveRecentTools, ["bash", "grep"]);
 
+    const providerNever = byId.get("quick-never")!;
+    providerNever.value = "[]";
+    providerNever.dispatchEvent({ type: "change" });
+    const readProviderNever = () => JSON.parse(byId.get("cfg-file-edit")!.value).providers[AG_KEY].compress.neverPreserveRecentTools;
+    assert.deepEqual(readProviderNever(), [], "explicit empty list overrides inherited exclusions");
+    assert.equal(providerNever.value, "[]");
+    providerNever.value = "";
+    providerNever.dispatchEvent({ type: "change" });
+    assert.equal(readProviderNever(), undefined, "clearing the provider field restores inheritance");
+    assert.equal(providerNever.value, "read");
+
     // Unchecking quick-message-ts writes explicit false to top-level compress and disables via mergeCompress
     byId.get("quick-message-ts")!.checked = false;
     byId.get("quick-message-ts")!.dispatchEvent({ type: "change" });
@@ -726,4 +737,15 @@ test("AC-H5: dashboard Quick Config reads and writes all compress controls consi
     const plainEdited = JSON.parse(plainById.get("cfg-file-edit")!.value) as { compress?: Record<string, unknown> };
     assert.equal(plainEdited.compress?.requireNudge, true);
     assert.equal(plainEdited.compress?.preserveRecentMessages, 5);
+
+    const plainNever = plainById.get("quick-never")!;
+    const legacyList = ["decompress", "search_context", "read", "bash"];
+    plainNever.value = legacyList.join(", ");
+    plainNever.dispatchEvent({ type: "change" });
+    assert.deepEqual(JSON.parse(plainById.get("cfg-file-edit")!.value).compress.neverPreserveRecentTools, legacyList,
+        "the previous four-tool default is now an explicit override and must survive saving");
+    assert.equal(plainNever.value, legacyList.join(", "));
+    plainNever.value = "";
+    plainNever.dispatchEvent({ type: "change" });
+    assert.equal(JSON.parse(plainById.get("cfg-file-edit")!.value).compress.neverPreserveRecentTools, undefined);
 });

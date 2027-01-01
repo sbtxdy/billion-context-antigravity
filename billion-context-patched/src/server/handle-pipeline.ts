@@ -4,7 +4,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import type { BiliMessage, GoogleRequestBody } from "acp-kernel/wire";
-import { stabilizeGoogleStrippedMediaToolResults } from "./google-media-stabilize.js";
+import { stabilizeGoogleMessageIds } from "./google-media-stabilize.js";
 import { resolveCompress, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { findRoute } from "../config.js";
@@ -24,7 +24,7 @@ import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { emitPreflightError } from "../stream-error.js";
 import { provenCompletionReserve, type WireProtocol } from "../util.js";
 import { noInjectTool as knobNoInjectTool, rawDumpDir as knobRawDumpDir } from "../knobs.js";
-import { findV1Continuation, spliceV1ContinuationInner } from "../v1internal.js";
+import { findV1Continuation, spliceV1ContinuationInner, v1ReplayDigest, v1ReplayIdentity } from "../v1internal.js";
 import { safeSessionId } from "./headers.js";
 import { measureGoogleRebuild } from "./token-estimate.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
@@ -115,7 +115,7 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
         headroomOrigin,
         skipForV1Internal,
     } = headroom;
-    const imageIds = (msgs: BiliMessage[]) => stabilizeGoogleStrippedMediaToolResults(session, msgs, { readonly: true }).messages;
+    const imageIds = (msgs: BiliMessage[]) => stabilizeGoogleMessageIds(session, msgs, { readonly: true }).messages;
     let activeReqConfig = headroom.reqConfig;
     // #2155: self-heal evaluates once per HTTP request — the refold
     // re-runs prepare below but must not double-count a round.
@@ -123,6 +123,9 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
     // #5683: this round's merged three-level compress settings, captured
     // so the post-prepare gate stamp below can read the policy knobs.
     let preparedCs: CompressSettings | undefined;
+    let replayIdentity: Prepared["v1ReplayIdentity"];
+    let billing: Prepared["billing"];
+    const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
 
     return async (respondFailFast, overflowWindow): Promise<PreparedPipelineResult | null> => {
         if (decodingSignal.aborted || res.destroyed || res.writableEnded) {
@@ -152,6 +155,9 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             session.metadata.lastWindowSource = wsSourceForLog ?? null;
             storeEffectiveConfig(session, requestEffectiveConfig);
         }
+        // Resolve once per client request, including continuation fast paths.
+        // A late overflow refold must not reprice a send or another request.
+        billing ??= stampBillingPrice(session, requestModel, priceHost);
         // #6963: a v1internal continuation leg (continuationToken present)
         // must reach upstream BYTE-IDENTICAL to the input the token was
         // minted for — bili's own leg-1 egress. Re-running the stateful
@@ -165,8 +171,13 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
         const v1Cont = v1Meta !== undefined && protocol === "google" && !countTokens && v1ParsedInner !== null
             ? findV1Continuation(v1Meta, v1ParsedInner)
             : undefined;
-        if (v1Cont !== undefined) {
-            const { replay: v1Replay, expiredAgeMs } = readLiveV1ContinuationReplay(session);
+        if (v1Meta && protocol === "google" && !countTokens && v1ParsedInner) {
+            replayIdentity ??= v1ReplayIdentity(upstreamOrigin, v1Meta, v1ParsedInner);
+        }
+        if (v1Cont !== undefined && replayIdentity) {
+            const { replay: v1Replay, expiredAgeMs } = readLiveV1ContinuationReplay(session, Date.now(), {
+                ...replayIdentity, token: v1ReplayDigest(v1Cont.value),
+            });
             if (expiredAgeMs !== undefined) {
                 log("info", `[${session.id}] v1internal continuation replay: cached egress inner expired (age ${expiredAgeMs}ms) — running full pipeline`);
             }
@@ -193,7 +204,10 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
                     stream: googlePathKind(urlPath) === "stream-generate",
                     compressInjected: v1Replay.compressInjected ?? false,
                     continuationReplay: true,
+                    v1ReplayIdentity: v1Replay.identity,
+                    v1ReplaySourceSeq: v1Replay.sendSeq,
                     model: v1Model ?? googleModel,
+                    billing,
                     ...(v1Replay.google ? { google: v1Replay.google } : {}),
                     ...(v1Replay.prompts !== undefined ? { prompts: v1Replay.prompts as Prepared["prompts"] } : {}),
                     ...(v1Replay.surface !== undefined ? { surface: v1Replay.surface as Prepared["surface"] } : {}),
@@ -218,15 +232,11 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             tickPostRebuildAnchor(session);
             const cs = resolveCompress(opts.routes, providerDestUrl, requestModel, opts.compress);
             preparedCs = cs;
-            // #1279: stamp this request's effective cache-economics price
-            // profile on the session so request-context-free report faces
-            // (acp_cache / /acp-cache / __bili/cache-report) price folds
-            // with the profile that governed this turn; unset clears it
-            // (latest-wins, like activePack). User config at any level wins
-            // wholesale; when no level configures one, fall back to the
-            // model's models.dev price (absolute $/Mtok) so out-of-box
-            // reports read in real money instead of Anthropic-ratio
-            // guesses. Report-only — no trigger impact.
+            // #1279: cache reports and Batch Prune share the latest session
+            // profile. The commit gate compares expected cache-read savings
+            // with prefix rewrite cost using r and w. Prefer the merged user
+            // profile, then registry prices. Clear a stale profile if neither
+            // is available so consumers can apply their own defaults.
             // #4899 follow-up: the two sources carry DIFFERENT UNIT
             // SYSTEMS in one field — user-configured values are
             // dimensionless RATIOS (input ≡ 1), registry fallbacks are
@@ -235,7 +245,6 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
             // session's stamped billing price (or stay tokens-only)
             // while every existing consumer keeps reading the profile
             // verbatim. The flag clears with the profile.
-            const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
             if (cs.priceProfile !== undefined && Object.keys(cs.priceProfile).length > 0) {
                 session.metadata.cachePriceProfile = cs.priceProfile;
                 session.metadata.cachePriceProfileAbs = false;
@@ -249,12 +258,6 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
                     delete session.metadata.cachePriceProfileAbs;
                 }
             }
-            // #4899: stamp the billing price for this request's model
-            // (config `billing.prices` > models.dev) so the usage-report
-            // settle path bills USD without re-resolving. Model-less
-            // requests keep the previous stamp; a model with NO resolvable
-            // price clears it (tokens-only display, never fake dollars).
-            stampBillingPrice(session, requestModel, priceHost);
             const visibilityMarkers = cs.visibilityMarkers ?? true;
             // #1995/#2607: index recoverable historical images by ref from the RAW
             // inbound body on every request — archivable media folds by default
@@ -287,14 +290,18 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
                 session.stats.lastCalibrationPolicy = calibPolicy;
                 session.stats.lastCalibrationPolicyOrigin = calibPolicy ? destUrl : undefined;
             }
+            const mainAgent = v1Meta?.requestType === "agent" && v1Cont === undefined;
             if (countTokens) {
-                return prepareGoogleCountTokens(work as GoogleRequestBody, core, activeReqConfig, log, session, googleModel ?? v1Model);
+                return prepareGoogleCountTokens(work as GoogleRequestBody, core, activeReqConfig, log, session, googleModel ?? v1Model,
+                    mainAgent && !internalRebuild && req.headers["x-bili-zed-lane"] === undefined, opts.compress.reconcile, upstreamOrigin, opts);
             }
             const liveProvenReserve = provenCompletionReserve(session.stats, headroomOrigin, requestModel ?? (inbound.parsed as { model?: string }).model);
             const googleSeparateOutputBudget = liveProvenReserve === 0 && (headroomCap === 0 || skipForV1Internal);
             // pluginMode = false: Antigravity server-side proxy lane.
-            const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, activeReqConfig, reqPrompts, reqSurface, log, session, false, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild, googleSeparateOutputBudget);
+            const preparedOut = await prepareGoogle(work as GoogleRequestBody, opts, core, activeReqConfig, reqPrompts, reqSurface, log, session, false, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, internalRebuild, googleSeparateOutputBudget, mainAgent, cs.search);
             preparedOut.model = requestModel;
+            if (cs.search?.prefetch === true && mainAgent && !internalRebuild && preparedOut.compressInjected &&
+                session.meta.upstreamOrigin === upstreamOrigin) preparedOut.prefetchContext = true;
             return preparedOut;
         };
         const runPrepare = runPrepareInner;
@@ -546,6 +553,8 @@ export function createPreparedPipeline(input: PreparedPipelineInput): PreparedPi
         // forward — anything that queued during the turn is served
         // here rather than behind the response stream setup.
         await yieldToEventLoop();
+        if (replayIdentity) prepared.v1ReplayIdentity = replayIdentity;
+        prepared.billing = billing;
         return { body: prepared.body, prepared };
     };
 }

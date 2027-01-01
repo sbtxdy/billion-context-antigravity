@@ -20,12 +20,12 @@
 // remnant on persistent $XDG_CACHE_HOME keeps kill(pid,0) succeeding FOREVER
 // and permanently wedges every later run (#3406 item 10). Past STALE_LOCK_MS
 // the pid probe stops being trusted: the lock is treated as dead, reclaimed
-// with a loud warning. BILI_TEST_FORCE=1 remains the escape hatch in the
-// opposite direction (run unlocked despite a live fresh holder).
+// with a loud warning. The legacy BILI_TEST_FORCE switch bypasses both the
+// lock and the production session leak guard in both suite runners.
 //
 // Two modes (argv[2]):
 //   gate  NON-owning fast check, prepended to the `pretest` npm hook so a second
-//         `npm test` refuses within milliseconds (BEFORE the kernel/pi build)
+//         `npm test` refuses within milliseconds (BEFORE the kernel build)
 //         instead of spending a build cycle and then colliding. Exits 1 with a
 //         holder line only when a LIVE FRESH holder exists; exits 0 for no-lock,
 //         a dead holder, or a stale one (warns; the next `run` steals it).
@@ -80,8 +80,8 @@ export function isAlive(pid) {
     }
 }
 
-/** BILI_TEST_FORCE=1 (or true/yes) bypasses the lock entirely as a
- *  per-process test-infra escape hatch. */
+/** BILI_TEST_FORCE=1 (or true/yes) bypasses both the suite lock and the
+ *  production-session leak guard in this process. */
 export function forceEnabled(env = process.env) {
     const v = String(env.BILI_TEST_FORCE ?? "").trim().toLowerCase();
     return v !== "" && v !== "0" && v !== "false" && v !== "no";
@@ -100,7 +100,7 @@ export function forceEnabled(env = process.env) {
  * the whole `npm test` suite on one machine, whose worst historical run
  * (windows) ran ~1225s ≈ 20.4 min (#3143 measurement); the kernel suite
  * (outside this lock) finishes far under it. A genuinely longer local run that gets reclaimed must simply be
- * rerun — the steal warns loudly. BILI_TEST_FORCE=1 bypasses when needed.
+ * rerun — the steal warns loudly.
  */
 export const STALE_LOCK_MS = 30 * 60 * 1000;
 
@@ -115,7 +115,7 @@ export function staleStealMessage(holder, lockPath, now = Date.now()) {
         `⚠️  Stale test-suite lock at ${lockPath} — held ${formatAge(now - holder.ts)}, past the ${formatAge(STALE_LOCK_MS)} bound (#3406).`,
         `   holder: pid=${holder.pid} still answers kill(pid,0), but at this age that is presumed pid reuse,`,
         `   an unreaped orphan, or a reboot remnant — not the original suite. Reclaiming the lock; if a`,
-        `   suite genuinely ran this long, rerun it. BILI_TEST_FORCE=1 still bypasses the lock entirely.`,
+        `   suite genuinely ran this long, wait for both runs to finish before retrying.`,
     ];
     return lines.join("\n");
 }
@@ -143,9 +143,8 @@ export function blockedMessage(holder, lockPath, now = Date.now()) {
         `   holder:  pid=${holder.pid} · started ${formatAge(now - holder.ts)} ago`,
         `   command: ${shortCmdline(holder.cmdline)}`,
         `   lock:    ${lockPath}`,
-        "   Override anyway: BILI_TEST_FORCE=1 npm test",
-        "   Note: a killed suite's orphan daemons/fake-upstreams do NOT hold this lock",
-        "   and may still occupy ports — check with ps/ss before overriding.",
+        "   Wait for the running suite to finish, then retry your original command.",
+        "   After an interrupted run, check for orphan test processes that may still occupy ports.",
     ];
     return lines.join("\n");
 }
@@ -438,8 +437,8 @@ export function leakFailureMessage(prodDir, created) {
         "",
         "   The suite must stay hermetic (tests/preload-test-env.mjs redirects the ambient data roots).",
         "   A new file means a test bypassed the isolation — or a LIVE bili instance on this machine",
-        "   started a brand-new session while the suite ran. Rerun once settled, or disable:",
-        "   BILI_TEST_LEAK_GUARD=0 npm test",
+        "   started a brand-new session while the suite ran. Check the new files and test isolation.",
+        "   Once the live instance is idle, retry your original command with the guard enabled.",
     ];
     return lines.join("\n");
 }

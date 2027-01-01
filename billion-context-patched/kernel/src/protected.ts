@@ -172,6 +172,7 @@ export function isNeverPreserveRecent(
     return false;
   }
   if (!msg.toolName) return false;
+  if (msg.toolPolicy && preservePatterns?.some((p) => matchesToolName(msg, p))) return false;
   const base =
     patterns === undefined
       ? (NEVER_PRESERVE_RECENT_TOOLS as readonly string[])
@@ -182,10 +183,13 @@ export function isNeverPreserveRecent(
       : base.filter(
           (tool) => !preservePatterns.some((p) => matchToolPattern(tool, p)),
         );
-  for (const pattern of list) {
-    if (matchToolPattern(msg.toolName, pattern)) return true;
-  }
-  return false;
+  return list.some((pattern) => matchesToolName(msg, pattern));
+}
+
+/** Match a wrapper's policy alias without losing explicit wire-name overrides. */
+export function matchesToolName(msg: CoreMessage, pattern: string): boolean {
+  return (!!msg.toolPolicy && matchToolPattern(msg.toolPolicy.name, pattern)) ||
+    (!!msg.toolName && matchToolPattern(msg.toolName, pattern));
 }
 
 /** Match a tool name against a pattern: an exact name or a trailing-`*` prefix
@@ -244,7 +248,7 @@ function skillNameFromCallText(text: string | undefined): string | undefined {
  *  tool-CALL input only; a tool-result projects to its bare tool name (the
  *  result half of a protected call is covered by toolCallId pairing). */
 export function toolPathOf(msg: CoreMessage): string {
-  const toolName = msg.toolName ?? "";
+  const toolName = msg.toolPolicy?.name ?? msg.toolName ?? "";
   if (!toolName || msg.contentType !== "tool-call") return toolName;
   if (toolName.toLowerCase() === "skill") {
     const name = skillNameFromCallText(msg.text);
@@ -290,7 +294,8 @@ export function matchToolMessagePattern(
   if (!toolName) return false;
   return (
     matchToolPath(toolPathOf(msg), pattern) ||
-    matchToolPattern(toolName, pattern)
+    (msg.toolPolicy !== undefined && matchToolPath(toolName, pattern)) ||
+    matchesToolName(msg, pattern)
   );
 }
 
@@ -396,6 +401,7 @@ export function isMessageProtected(
     if (matchToolMessagePattern(msg, pattern)) return true;
   }
 
+  if (msg.toolPolicy && config.isToolProtected?.(msg.toolPolicy.name, msg.text)) return true;
   if (config.isToolProtected?.(msg.toolName, msg.text)) return true;
 
   return false;

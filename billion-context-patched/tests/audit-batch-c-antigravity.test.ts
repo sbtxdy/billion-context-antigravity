@@ -242,7 +242,9 @@ test("Batch C2: -Diagnose fixes fresh sessions & Antigravity CLOUD_CODE_URL fals
             },
         );
         assert.equal(missingBuildRes.status, 1, "missing dist/index.js must exit 1");
-        assert.match(missingBuildRes.stdout, /\[FAIL\] Build:.*npm install && npm --prefix kernel install && npm run build/);
+        const installSteps = /npm install --ignore-scripts --no-fund --no-audit\r?\n\s+npm --prefix kernel install --ignore-scripts --no-fund --no-audit\r?\n\s+npm run build/;
+        assert.match(missingBuildRes.stdout, /\[FAIL\] Build:.*dist\/index\.js missing/);
+        assert.match(missingBuildRes.stdout, installSteps);
         // Fresh uninitialized sessions dir with accessible parent is now PASS (not false WARN)
         assert.match(missingBuildRes.stdout, /\[PASS\] Sessions\/SQLite:.*fresh state/);
         // Matching inherited CLOUD_CODE_URL in Antigravity terminal is now PASS (not false WARN)
@@ -255,7 +257,7 @@ test("Batch C2: -Diagnose fixes fresh sessions & Antigravity CLOUD_CODE_URL fals
             { cwd: sandbox, env: cleanEnv({ BILI_SESSIONS_DIR: uninitializedSessions }), encoding: "utf8", timeout: 15_000 },
         );
         assert.equal(coldLaunchRes.status, 1);
-        assert.match(`${coldLaunchRes.stdout}\n${coldLaunchRes.stderr}`, /npm install && npm --prefix kernel install && npm run build/);
+        assert.match(`${coldLaunchRes.stdout}\n${coldLaunchRes.stderr}`, installSteps);
 
         // 2. Non-matching CLOUD_CODE_URL (wrong port) must still WARN
         const wrongPortEnvRes = spawnSync(

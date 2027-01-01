@@ -1,18 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-    ABSORBED_SUMMARY_PREFIX,
-    defaultCountTokens,
-    isStoredPlaceholderText,
-    type CompressionBlock,
-} from "acp-kernel";
+import { defaultCountTokens, type CompressionBlock } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
-import {
-    CWD_ARG_KEYS,
-    extractPathArg,
-    firstNonEmptyStringField,
-    pairToolCallsAndResults,
-    resolveEffectiveCwd,
-} from "./batch-prune.js";
+import { pairToolCallsAndResults, resolveEffectiveCwd, resolveReadTarget } from "./batch-prune.js";
 import {
     extractAntigravityMutationPaths,
     isAntigravityMutationTool,
@@ -270,24 +259,15 @@ function scanCrossFoldHits(params: {
 
         if (!isAntigravityReadTool(call.toolName)) continue;
         const result = resultByCall.get(call);
-        if (!result || result.isError) continue;
-        if (
-            result.text.startsWith("[acp-pruned:") ||
-            result.text.startsWith(ABSORBED_SUMMARY_PREFIX) ||
-            isStoredPlaceholderText(result.text)
-        ) {
-            continue;
-        }
-
-        const pathInfo = extractPathArg(call.args);
-        if (!pathInfo) continue;
-        const callCwd = firstNonEmptyStringField(call.args, CWD_ARG_KEYS) ?? "";
-        const normPath = callCwd ? resolveEffectiveCwd(callCwd, pathInfo.rawPath) : normalizeFilePath(pathInfo.rawPath);
+        if (!result) continue;
+        const target = resolveReadTarget(call, result);
+        if (!target) continue;
+        const { normPath, range: { slice } } = target;
         const pathKey = pathCompareKey(normPath);
-
-        const normBody = normalizeReadResultBody(result.text);
+        const normBody = slice?.body ?? normalizeReadResultBody(result.text);
         if (normBody.length < MIN_REREAD_BODY_CHARS) continue;
-        const fp = fingerprintBody(normBody);
+        // A targeted slice is never interchangeable with a normal file read.
+        const fp = slice ? `slice:${slice.key}:${fingerprintBody(normBody)}` : fingerprintBody(normBody);
 
         const coveringBlockId =
             blockByMsgId.get(call.messageId) ?? blockByMsgId.get(result.message.id);

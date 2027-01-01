@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import ts from "typescript";
 import { defineConfig } from "tsup";
+import { WEB_STYLES } from "./src/web/styles.js";
 
 const require = createRequire(import.meta.url);
 const undiciRoot = path.dirname(require.resolve("undici/package.json"));
@@ -42,29 +43,13 @@ const minifyWebAssetsPlugin: esbuild.Plugin = {
     name: "bili-minify-web-assets",
     setup(build) {
         build.onLoad({ filter: /[\\/]src[\\/]web[\\/](client|styles)\.ts$/ }, (args) => {
-            const raw = fs.readFileSync(args.path, "utf8");
-            const sf = ts.createSourceFile(args.path, raw, ts.ScriptTarget.Latest, true);
             if (args.path.endsWith("styles.ts")) {
-                let css: string | null = null;
-                ts.forEachChild(sf, (node) => {
-                    if (!ts.isVariableStatement(node)) return;
-                    for (const d of node.declarationList.declarations) {
-                        if (
-                            ts.isIdentifier(d.name) &&
-                            d.name.text === "WEB_STYLES" &&
-                            d.initializer &&
-                            ts.isTaggedTemplateExpression(d.initializer) &&
-                            ts.isNoSubstitutionTemplateLiteral(d.initializer.template)
-                        ) {
-                            css = d.initializer.template.rawText ?? d.initializer.template.text;
-                        }
-                    }
-                });
-                if (css === null) return null;
-                const minCss = esbuild.transformSync(css, { loader: "css", minify: true }).code;
+                // Minify the assembled stylesheet, including shared theme tokens.
+                const minCss = esbuild.transformSync(WEB_STYLES, { loader: "css", minify: true }).code;
                 return { contents: `export const WEB_STYLES = ${JSON.stringify(minCss)};\n`, loader: "ts" };
             }
-
+            const raw = fs.readFileSync(args.path, "utf8");
+            const sf = ts.createSourceFile(args.path, raw, ts.ScriptTarget.Latest, true);
             let tplNode: ts.TemplateExpression | null = null;
             ts.forEachChild(sf, (node) => {
                 if (!ts.isVariableStatement(node)) return;
@@ -137,7 +122,7 @@ function pruneEmptySubdirs(dir: string, isRoot = true): boolean {
 }
 
 export default defineConfig({
-    entry: ["src/index.ts"],
+    entry: ["src/index.ts", "src/antigravity-post-tool.ts"],
     format: ["esm"],
     target: "node22",
     platform: "node",

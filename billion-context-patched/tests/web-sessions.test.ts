@@ -13,6 +13,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { VERSION } from "../src/version.ts";
 import type { Session } from "../src/session.ts";
 import { getSession, _resetSessionsForTest } from "../src/session.ts";
+import { settleUsageReport } from "../src/cache-ledger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { markdownToHtml } from "../src/web/markdown.ts";
 import { WEB_CLIENT } from "../src/web/client.ts";
@@ -500,7 +501,7 @@ test("web endpoints serve overview, session list and per-session detail", async 
     }
 });
 
-test("/__bili/stats rows carry decompress usage counters (#3671 direction 4)", async () => {
+test("/__bili/stats rows carry decompress usage counters (#3671 direction 4) and measurable cache rates", async () => {
     const root = path.join(tmpdir(), `bili-web-sess-dec-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });
     const biliConfig = path.join(root, "billion-context.json");
@@ -546,11 +547,19 @@ test("/__bili/stats rows carry decompress usage counters (#3671 direction 4)", a
         s.stats.wholeBlockRestoresPreciseAvailable = 9;
         s.stats.rangeRestores = 3;
         s.state.blocks.push({ blockId: "b1", runId: "r1", tier: 1, topic: "T", summary: "S", directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 100, createdAt: Date.now(), survivedCount: 1, generation: "young", active: true });
+        const measured = getSession("stats-google", { protocol: "google" });
+        settleUsageReport(measured, { protocol: "google", total: 100_000, reportedCached: null });
+        settleUsageReport(measured, { protocol: "google", total: 102_400, reportedCached: 98_304 });
+        const legacy = getSession("stats-legacy", { protocol: "google" });
+        Object.assign(legacy.stats, { inputTokens: 1_000, cachedTokens: 400 });
         const res = await fetch(`http://127.0.0.1:${port}/__bili/stats`);
         assert.equal(res.status, 200);
-        const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; wholeBlockRestoresPreciseAvailable?: number; rangeRestores?: number; blocks?: number }> };
+        const body = (await res.json()) as { sessions: Array<{ id: string; cacheHitPct: number | null; wholeBlockRestores?: number; wholeBlockRestoresPreciseAvailable?: number; rangeRestores?: number; blocks?: number }> };
+        assert.equal(body.sessions.find((x) => x.id === measured.id)?.cacheHitPct, 96);
+        assert.equal(body.sessions.find((x) => x.id === legacy.id)?.cacheHitPct, 40, "positive cached tokens are evidence in old stats-only sessions");
         const row = body.sessions.find((x) => x.id === "dec-live");
         assert.ok(row, "live session row present");
+        assert.equal(row.cacheHitPct, null, "stats without a cache sample remain unmeasurable");
         assert.equal(row!.wholeBlockRestores, 26);
         assert.equal(row!.wholeBlockRestoresPreciseAvailable, 9);
         assert.equal(row!.rangeRestores, 3);
@@ -689,6 +698,30 @@ async function waitFor(predicate: () => boolean, message: string, timeoutMs = 30
     }
     assert.fail(message);
 }
+
+withSessionsDir("cache coverage is visible in the overview, protocol, recent session and detail", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const session = getSession("coverage", { protocol: "google" });
+    settleUsageReport(session, { protocol: "google", total: 100_000, reportedCached: null });
+    settleUsageReport(session, { protocol: "google", total: 102_400, reportedCached: 98_304 });
+    const overview = await buildOverview();
+    const detail = await buildSessionDetail(session.id);
+    const render = (hash: string) => runWebClient("http://session-ui.test", hash, [], async (url) =>
+        Response.json(url.endsWith("/overview") ? { overview } : url.endsWith("/detail") ? detail : {}));
+    const page = await render("#/");
+    await waitFor(() => !!page.get("recent-body")?.innerHTML.includes("coverage"), "recent session must render");
+    assert.equal(page.get("st-hitpct")?.textContent, "96.0%");
+    const coverage = /统计覆盖 50\.6%，100K 输入未计入命中率/;
+    assert.match(page.get("st-hit-split")!.textContent, coverage);
+    for (const id of ["recent-body", "protocol-body"]) {
+        const html = page.get(id)!.innerHTML;
+        assert.match(html, /96\.0%\/−2\.3%\/0%\/−1\.7%/);
+        assert.match(html, coverage);
+    }
+    const view = await render("#/session/coverage");
+    await waitFor(() => !!view.get("session-detail-view")?.innerHTML.includes("96.0%"), "detail hit rate must render");
+    assert.match(view.get("session-detail-view")!.innerHTML, coverage);
+});
 
 test("#1535: web UI stays aligned with the model-switch column", async () => {
     const root = path.join(tmpdir(), `bili-web-sess-ui-${process.pid}-${Date.now()}`);

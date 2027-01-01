@@ -185,6 +185,14 @@ export class UnifiedShadow {
         return viewForShadow(this.opsHost(), id);
     }
 
+    prefetchBlockFor(id: string, blockId: string, signal: AbortSignal): Promise<boolean> {
+        return this.readsUnified && !this.closed ? this.sync.prefetchBlock(id, blockId, signal) : Promise.resolve(false);
+    }
+
+    readBlockSnapshotFor(id: string, blockId: string) {
+        return this.readsUnified ? this.sync.getBlockSnapshot(id, blockId) : null;
+    }
+
     /** Lazy resident fields share the same source header without rebuilding a session. */
     readResidentFieldsFor(id: string, fields: { metadata?: boolean; blockContents?: boolean }): ResidentFields | null {
         return readResidentFieldsShadow(this.opsHost(), id, fields);

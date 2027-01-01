@@ -7,6 +7,7 @@ import { bumpFoldEpoch, type Session, cacheBlockContent, markDirty, residentPres
 import { withoutOutboundSynthetics } from "./turn-separator.js";
 import { COMPRESS_TOOL_NAME, coreMessageTimestamps, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { recordCompressCommit } from "./context-analysis.js";
+import { recordFoldSavings } from "./context-feedback.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, ccrEnabled, contentStoreOf } from "./ccr-store.js";
 import { peekStoredTailView } from "./persist.js";
@@ -36,6 +37,8 @@ export type RewriteCtx = {
     core: CompressionCore;
     config: Config;
     messages: CoreMessage[];
+    /** Non-stream JSON keeps the original view for tool semantics and caches. */
+    feedbackMessages?: CoreMessage[];
     /** View handed to applyCompression. Defaults to `messages`; hosts whose
      *  `messages` view has pruned/hidden content (so block anchors can't
      *  resolve) pass the unpruned log here (billion-context-pi#195). */
@@ -1258,6 +1261,7 @@ function liveViewStatsForApply(
     beforeBlocksById: ReadonlyMap<string, CompressionBlock>,
     resState: CompressionState,
     isCompressTool?: (toolName: string) => boolean,
+    measuredRawTokens?: ReadonlyMap<string, number>,
 ): {
     viewTokById: Map<string, number>;
     viewTokens: number;
@@ -1300,7 +1304,7 @@ function liveViewStatsForApply(
         }
         const hiddenOrphanRefSet = new Set<string>(resState.hiddenOrphanRefs ?? []);
         for (const m of compressMessages) {
-            const t = countMessageTokens(m);
+            const t = measuredRawTokens?.get(m.id) ?? countMessageTokens(m);
             if (!rawTokById.has(m.id)) rawTokById.set(m.id, t);
             rawViewTokens += t;
             if (!nonEmptyView || liveTokById.has(m.id)) continue;
@@ -1701,7 +1705,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 touchedBlocks.push({ blockId: b.blockId, summary: b.summary, compressedTokens: b.compressedTokens, coveredMsgs });
             }
             if (auditCfg.enabled && touchedBlocks.length > 0) {
-                auditReports.push(...auditCompressedBatch(touchedBlocks, { config: auditCfg, knownRefs }));
+                auditReports.push(...auditCompressedBatch(touchedBlocks, { config: auditCfg, knownRefs, blocks: res.state.blocks, sourceMessages: view }));
             }
             if (auditCfg.enabled && auditCfg.mode === "strict") {
                 const criticalReports = auditReports.filter((rep) => rep.criticalCount > 0);
@@ -1746,25 +1750,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 }
             }
         }
-        // Compute live-wire token sizes from ctx.messages (with own <acp> tags
-        // stripped so untouched messages match raw kernel counts byte-for-byte).
+        // Strip own <acp> tags so untouched messages match raw kernel counts.
         const { viewTokById, viewTokens, rawViewTokens, liveSavingsByBlockId } = liveViewStatsForApply(
-            ctx.messages,
-            ctx.compressMessages,
-            beforeIds,
-            beforeBlocksById,
-            res.state,
-            ctx.config.isCompressTool,
+            ctx.messages, ctx.compressMessages, beforeIds, beforeBlocksById, res.state, ctx.config.isCompressTool,
         );
-        // #2748: net-benefit gate runs BEFORE the commit. applyCompression
-        // returns a FRESH cloned state — the assignment below is the act that
-        // rewrites the context prefix and re-pays the prefix cache, so the
-        // accept/reject decision must fall on the clone first. Old behavior
-        // committed first and only appended a "[Net context change]" honesty
-        // note afterwards, silently accepting zero/negative net folds plus the
-        // unavoidable cache re-pay they force (issue #2748). Net delta per
-        // touched block: new blocks remove their live wire tokens and add their
-        // (wrapped) summary mass; refolds swap old summary mass for new.
+        // #2748: reject non-shrinking folds on the clone before committing the
+        // prefix rewrite. Refolds replace only the previous summary.
         let netDelta = 0;
         let touchedBlocks = 0;
         for (const b of res.state.blocks) {
@@ -1801,7 +1792,17 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // cold session's very first fold is never skipped as pre-existing.
             getCacheLedger(ctx.session);
         }
+        // The JSON lane applies folds to originals. Charge only the material
+        // still visible after CCR and pruning, without changing its receipts.
+        let feedbackDelta = netDelta;
+        if (r.blocksCreated > 0 && ctx.feedbackMessages?.length && ctx.feedbackMessages !== ctx.messages) {
+            const observed = liveViewStatsForApply(
+                ctx.feedbackMessages, ctx.messages, beforeIds, beforeBlocksById, res.state, ctx.config.isCompressTool, viewTokById,
+            );
+            for (const [id, tokens] of observed.liveSavingsByBlockId) feedbackDelta += tokens - (liveSavingsByBlockId.get(id) ?? tokens);
+        }
         ctx.session.state = res.state;
+        if (r.blocksCreated > 0) recordFoldSavings(ctx.session.metadata, feedbackDelta);
         // #2627 backstop: no committed state may carry outbound-only turn-
         // separator ids in coverage (a polluted child would otherwise re-
         // poison higher folds via effectiveMessageIds inheritance). Runs

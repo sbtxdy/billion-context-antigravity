@@ -2,8 +2,7 @@ import type { MessageContentStore } from "./content-store.js";
 
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
-export type MessageContentType =
-  "text" | "tool-call" | "tool-result" | "reasoning";
+export type MessageContentType = "text" | "tool-call" | "tool-result" | "reasoning";
 
 export interface CoreMessage {
   id: string;
@@ -12,6 +11,7 @@ export interface CoreMessage {
   text?: string;
   toolName?: string;
   toolCallId?: string;
+  toolPolicy?: { name: string; args: Record<string, unknown> }; // Derived only. Never a wire identity.
   /** Host-projected token count of the reasoning/thinking payload that rides
    *  along with this message every request but is NOT part of `text` (e.g. Pi's
    *  `{type:"thinking"}` parts, which are resent each turn but invisible in the
@@ -286,27 +286,27 @@ export interface CcrConfig {
   enabled: boolean;
   /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
   toolName: string;
-  /** Only tool results >= this many tokens are stored + replaced. 0 = all. */
+  /** Normal storage threshold in tokens. 0 = all. */
   minToolTokens: number;
-  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. */
+  /** Request-local inputs. Never persist these in the latch digest. */
+  ingressTrial?: { ids: ReadonlySet<string>; floor: number; observe: boolean };
+  ingressPreviews?: ReadonlyMap<string, { title: string; preview: string; baseId?: string }>;
+  ingressFocus?: { request: CoreMessage; ids: ReadonlySet<string> };
+  compactCommands?: boolean;
+  incrementalReads?: boolean;
+  taskFocus?: boolean;
+  /** Exclude from ordinary size-based storage. Protected tools always stay intact. */
   excludeTools: string[];
   /** Max characters for the placeholder's head/command preview. */
   maxHeadChars: number;
-  /** Retrieved originals below this many tokens are inlined into the
-   *  acp_retrieve tool result; at/above it they are exported to a file under
-   *  the host-provided export dir (pointer rides the tool result). Default
-   *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
+  /** Export rather than inline at this size (default 4000 tokens). */
   retrieveInlineTokens?: number;
-  /** Exempt error/failed tool results (non-zero exit, stack traces, test
-   *  failures, structured error JSON) from CCR placeholder replacement so
-   *  diagnostics remain immediately visible. Default false (opt-in). */
+  /** Keep failed results visible, including nonzero exits, traces and structured errors. Default false. */
   exemptErrors?: boolean;
-  /** Placeholder preview format: "head" (legacy single line) or "structured"
-   *  (deterministic tiered preview: json/diff/code/log/prose). Default "head". */
+  /** Single-line head (default) or deterministic structured preview. */
   previewMode?: "head" | "structured";
-  /** Maximum characters for structured preview body. Default 600. */
+  /** Structured preview budgets default to 600 characters and 12 lines. */
   maxPreviewChars?: number;
-  /** Maximum lines for structured preview body. Default 12. */
   maxPreviewLines?: number;
 }
 
@@ -646,8 +646,8 @@ export interface Config {
    *  message). Matching tool calls/results stay compressible even while they
    *  sit in the recent tail, so large spent results (file bodies, command
    *  output) can be reclaimed immediately instead of aging out of the window.
-   *  `undefined` = built-in default list (decompress/search_context/read/bash);
-   *  an explicit array — including `[]` — replaces the default verbatim
+   *  `undefined` uses NEVER_PRESERVE_RECENT_TOOLS from protected.ts.
+   *  An explicit array — including `[]` — replaces the default verbatim
    *  (`[]` excludes nothing: every recent tool result keeps its zone
    *  protection while in the window). */
   neverPreserveRecentTools?: string[];
@@ -895,10 +895,10 @@ export interface ProcessTurnResult {
   /** Set when emergency truncation ran at/above its threshold but reclaimed
    *  nothing — hosts should warn-log this (it was silent before, #300). */
   truncationSkipped?: string;
-  /** Per-session content store after this turn (pass back as input.contentStore
-   *  next turn and persist via the host's own mechanism). Always present;
-   *  empty until CCR stores something. */
+  /** Always present. Persist and pass back as input.contentStore next turn. */
   contentStore: MessageContentStore;
+  /** Incremental candidates and net token savings, projected in observe mode. */
+  ccrTrial?: { count: number; saved: number };
   /** Effective token count after applying any host-requested inbound delta
    *  projection (equals input.tokenCount when projection is absent or 0). */
   effectiveTokenCount?: number;

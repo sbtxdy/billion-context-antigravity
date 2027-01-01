@@ -27,6 +27,7 @@ import { setSimhashAdoptionEnabled } from "../prefix-affinity.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePricingGet, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { invalidateSessionWebCache, listObservedSessionModels, loadSessionById } from "../web/sessions-data.js";
 import { buildSessionReportMd, buildSessionReportSvg } from "../web/report.js";
+import { sessionCacheRates } from "../web/cache-rates.js";
 import { queryLogFiles } from "../web/logs-query.js";
 import { buildDiagnostics } from "../web/diagnostics.js";
 import { FAVICON_ICO_BASE64 } from "../web/favicon.js";
@@ -35,6 +36,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 import { getSafetyMonitorSummary } from "../safety-monitor.js";
+import { retrievalSnapshot } from "../retrieval-metrics.js";
 import { cachedStorageDiskSummaryAsync, invalidateStorageDiskSummaryCache } from "./storage-health-cache.js";
 
 let storageMaintInProgress = false;
@@ -402,7 +404,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url?.startsWith("/__bili/cache-report")) return sendCacheReport(res, req.url);
     if (req.method === "GET" && req.url?.startsWith("/__bili/session-report")) return sendSessionReport(res, req.url);
     if (req.method === "GET" && req.url === "/__bili/status") return sendStatus(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined, ctx.bootConfigSnapshot);
-    if (req.method === "GET" && req.url === "/__bili/overview") return sendOverview(res, opts, typeof req.headers.host === "string" ? req.headers.host : undefined, ctx.bootConfigSnapshot);
+    if (req.method === "GET" && req.url === "/__bili/overview") return sendOverview(res, opts, instanceStartedAt, typeof req.headers.host === "string" ? req.headers.host : undefined, ctx.bootConfigSnapshot);
     // #5146: per-host upstream health (alerts + open circuits) for DSH's frame-level
     // banner — loopback-gated like every other /__bili/* route above. The DSH
     // renderer polls this CROSS-ORIGIN from its own web port, so echo the
@@ -697,7 +699,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // of the same lane asks a strictly-older resident to run its graceful
     // shutdown path (session flush + registry cleanup + port release), then
     // binds the freed port itself. Loopback-gated like every /__bili/ route;
-    // the response is immediate — exit completes asynchronously (≤10s backstop).
+    // the response is immediate. Exit is asynchronous and live connections
+    // can extend the server's drain window (see SHUTDOWN_DRAIN_MAX_PASSES).
     if (req.method === "POST" && req.url === "/__bili/shutdown") {
         ctx.requestShutdown?.("rotation-requested (#3544)");
         log("info", `[admin] POST /__bili/shutdown — graceful shutdown requested`);
@@ -1041,6 +1044,7 @@ function sendStats(res: http.ServerResponse): void {
         const ks = readKeySwitchStats(s);
         const ps = readPromptSwitchStats(s);
         const js = readProjSwitchStats(s);
+        const rates = sessionCacheRates(s.stats, s.metadata.cacheLedger);
         return {
             id: s.id,
             protocol: s.meta.protocol,
@@ -1054,7 +1058,7 @@ function sendStats(res: http.ServerResponse): void {
             cachedTokens: s.stats.cachedTokens,
             outputTokens: s.stats.outputTokens,
             cacheSamples: s.stats.cacheSamples,
-            cacheHitPct: s.stats.cacheSamples > 0 && s.stats.inputTokens > 0 ? Math.round(s.stats.cachedTokens / s.stats.inputTokens * 100) : null,
+            cacheHitPct: rates.cacheHitPct,
             lastModel: typeof s.metadata.lastModel === "string" ? s.metadata.lastModel : undefined,
             modelSwitches: sw?.count ?? 0,
             switchMissedTokens: sw?.missedTokens ?? 0,
@@ -1096,7 +1100,7 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
     res.end(JSON.stringify({ version: VERSION, commit: getBuildCommit(), origin: laneHost ?? null, resolverWedge: getResolverWedgeState(), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource }, alerts: getUpstreamAlerts(), storage: storageStatusWire(), configRestartRequired: getConfigReloadState(opts, bootSnapshot).configRestartRequired }, null, 2));
 }
 
-async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string, bootSnapshot?: Record<string, string>): Promise<void> {
+async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, instanceStartedAt: number, laneHost?: string, bootSnapshot?: Record<string, string>): Promise<void> {
     let overview;
     try {
         overview = await buildOverview();
@@ -1109,6 +1113,7 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         overview,
+        contextRetrieval: retrievalSnapshot(instanceStartedAt, opts.compress.search),
         version: VERSION,
         origin: laneHost ?? null,
         commit: getBuildCommit(),
